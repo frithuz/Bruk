@@ -97,8 +97,6 @@ impl Exposure {
 pub enum InternalPurpose {
     /// Reusable named App-level GitHub PAT, selectable per project.
     GitHubPat,
-    /// OpenRouter API key referenced by `OpenRouterKey.secret_id`.
-    OpenRouterKey,
     /// Auth token for 1Password Service Account or a Command Manager (MUST be Keychain-backed).
     ManagerAuth { manager: ManagerId },
     /// Secret backing a Claude or Codex spawn-settings env var.

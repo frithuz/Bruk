@@ -27,7 +27,7 @@ echo '{"loggedIn":true,"authMethod":"claude.ai","email":"system-user@example.com
 
     let mut app = start_with_db_and_claude_path(db_path, bin_dir.as_os_str().to_os_string());
 
-    // Open Preferences (⌘,); Claude is selected by default when no OpenRouter keys exist.
+    // Open Preferences (⌘,); Claude is selected by default.
     app.press_key("mod+,").unwrap();
     app.wait_for("system-user@example.com").unwrap();
 

@@ -53,6 +53,8 @@ pub struct PersistedWorkflowRun {
 
 const PREFERENCES_KEY: &str = "app_preferences";
 const SECRET_STORE_INSTANCE_ID_KEY: &str = "secret_store_instance_id";
+/// `InternalPurpose` of the OpenRouter API keys Bruk saved before OpenRouter was removed.
+const RETIRED_OPENROUTER_PURPOSE: &str = "open_router_key";
 const SECRET_STORE_LAST_PATH_KEY: &str = "secret_store_last_path";
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -148,6 +150,7 @@ impl ProjectDatabase {
         };
         db.init_schema()?;
         db.ensure_unique_project_names()?;
+        db.retire_openrouter_secrets()?;
         log::info!("db.open path={}", path.display());
         Ok(db)
     }
@@ -158,6 +161,7 @@ impl ProjectDatabase {
         let db = Self { conn, path: None };
         db.init_schema()?;
         db.ensure_unique_project_names()?;
+        db.retire_openrouter_secrets()?;
         Ok(db)
     }
 
@@ -204,6 +208,68 @@ impl ProjectDatabase {
             "CREATE UNIQUE INDEX IF NOT EXISTS projects_name_unique ON projects (name COLLATE NOCASE)",
         )?;
         Ok(())
+    }
+
+    /// Deletes the secret records of OpenRouter API keys, saved before OpenRouter was removed.
+    /// Their purpose no longer exists, so one left in place would keep every secret from
+    /// loading. A Keychain-backed one is tombstoned so the launch sweep deletes its Keychain item.
+    fn retire_openrouter_secrets(&self) -> Result<(), StorageError> {
+        let internal_rows: Vec<(String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, detail_json FROM secrets WHERE kind = 'internal'")?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let retired: Vec<(String, bool)> = internal_rows
+            .into_iter()
+            .filter_map(|(id, detail_raw)| {
+                let detail: serde_json::Value = serde_json::from_str(&detail_raw).ok()?;
+                let purpose = detail.get("kind")?.get("purpose")?.as_str()?;
+                if purpose != RETIRED_OPENROUTER_PURPOSE {
+                    return None;
+                }
+                let in_keychain = detail
+                    .get("source")
+                    .and_then(|source| source.get("source"))
+                    .and_then(|source| source.as_str())
+                    == Some("keychain");
+                Some((id, in_keychain))
+            })
+            .collect();
+        if retired.is_empty() {
+            return Ok(());
+        }
+        // Keychain items are keyed by the database's instance id; without one, none exist.
+        let instance_id = self
+            .get_app_setting_raw(SECRET_STORE_INSTANCE_ID_KEY)?
+            .filter(|id| !id.trim().is_empty());
+
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<(), StorageError> {
+            for (id, in_keychain) in &retired {
+                self.conn
+                    .execute("DELETE FROM secrets WHERE id = ?1", params![id])?;
+                if *in_keychain && let Some(instance_id) = instance_id.as_deref() {
+                    self.conn.execute(
+                        "INSERT OR REPLACE INTO secret_tombstones (id, account_key) VALUES (?1, ?2)",
+                        params![id, keychain_account_key(instance_id, id)],
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                log::info!("db.retired_openrouter_secrets count={}", retired.len());
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
     }
 
     fn init_schema(&self) -> Result<(), StorageError> {
@@ -1985,6 +2051,75 @@ mod tests {
     }
 
     #[test]
+    fn opening_drops_openrouter_secrets_and_tombstones_their_keychain_items() {
+        use factory_secrets::{InternalPurpose, MemoryStore};
+
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("bruk.db");
+        let store = MemoryStore::new();
+        let (pat_id, keychain_key_id, manager_key_id, instance_id) = {
+            let db = ProjectDatabase::open(&db_path).unwrap();
+            let instance_id = db.ensure_db_instance_id().unwrap();
+            let pat = SecretRecord::new_keychain(
+                "Work PAT",
+                SecretKind::Internal {
+                    purpose: InternalPurpose::GitHubPat,
+                },
+                100,
+            );
+            db.insert_secret_row(&pat).unwrap();
+            // Rows as Bruk saved OpenRouter keys before OpenRouter was removed.
+            let insert_openrouter_row = |id: &str, name: &str, source: &str| {
+                db.conn
+                    .execute(
+                        "INSERT INTO secrets (id, project_id, name, kind, state, detail_json)
+                         VALUES (?1, NULL, ?2, 'internal', 'ready', ?3)",
+                        params![
+                            id,
+                            name,
+                            format!(
+                                r#"{{"kind":{{"kind":"internal","purpose":"open_router_key"}},"source":{source},"description":"OpenRouter API key","preview":null}}"#
+                            )
+                        ],
+                    )
+                    .unwrap();
+            };
+            insert_openrouter_row("or-keychain", "Personal", r#"{"source":"keychain"}"#);
+            insert_openrouter_row(
+                "or-manager",
+                "Team",
+                r#"{"source":"manager","manager":"1password","reference":"op://Team/OpenRouter"}"#,
+            );
+            store
+                .set(
+                    &keychain_account_key(&instance_id, "or-keychain"),
+                    "Bruk: OpenRouter — Personal",
+                    &SecretString::from("sk-or-v1-legacy-key"),
+                )
+                .unwrap();
+            (pat.id, "or-keychain", "or-manager", instance_id)
+        };
+
+        let reopened = ProjectDatabase::open(&db_path).unwrap();
+        let secrets = reopened.list_secrets().unwrap();
+        assert_eq!(
+            secrets.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec![pat_id.as_str()]
+        );
+        assert!(reopened.get_secret(manager_key_id).unwrap().is_none());
+        // Only the Keychain-backed key needs its item deleted.
+        assert_eq!(
+            reopened.list_tombstones().unwrap(),
+            vec![(
+                keychain_key_id.to_owned(),
+                keychain_account_key(&instance_id, keychain_key_id)
+            )]
+        );
+        assert_eq!(reopened.sweep_secret_tombstones(&store, true).unwrap(), 1);
+        assert!(store.is_empty());
+    }
+
+    #[test]
     fn persists_app_preferences_across_reopen() {
         let temp = TempDir::new().unwrap();
         let db_path = temp.path().join("factory.db");
@@ -1996,10 +2131,7 @@ mod tests {
             let mut prefs = AppPreferences::sample();
             prefs.appearance.mode = factory_types::AppearanceMode::Dark;
             prefs
-                .make_default_openrouter_key("openrouter-acme")
-                .unwrap();
-            prefs
-                .add_openrouter_key("Sandbox", "sk-or-v1-abcd1234ef56", "50", "openrouter/auto")
+                .update_provider_model("claude", "claude-opus-5-5")
                 .unwrap();
             db.save_preferences(&prefs).unwrap();
         }
@@ -2007,8 +2139,7 @@ mod tests {
         let reopened = ProjectDatabase::open(&db_path).unwrap();
         let loaded = reopened.load_preferences().unwrap().unwrap();
         assert_eq!(loaded.appearance.mode, factory_types::AppearanceMode::Dark);
-        assert!(loaded.openrouter_key("openrouter-acme").unwrap().is_default);
-        assert_eq!(loaded.openrouter_keys.len(), 3);
+        assert_eq!(loaded.claude.default_model, "claude-opus-5-5");
     }
 
     #[test]
@@ -2028,7 +2159,6 @@ mod tests {
         assert!(!migrated.demo_mode);
         assert!(!migrated.claude.connected);
         assert!(migrated.codex.is_none());
-        assert!(migrated.openrouter_keys.is_empty());
         assert!(migrated.modules.entries.is_empty());
         assert_eq!(
             migrated.appearance.mode,
@@ -2080,8 +2210,6 @@ mod tests {
         v2.claude.custom_cli_path = Some("/opt/bin/claude".to_owned());
         v2.claude.default_model = "sonnet".to_owned();
         v2.add_codex_account("codex", "gpt-5.3-codex").unwrap();
-        v2.add_openrouter_key("Personal", "sk-or-v1-abcd1234ef56", "25", "openrouter/auto")
-            .unwrap();
         db.save_preferences(&v2).unwrap();
 
         let migrated = db.load_preferences().unwrap().unwrap();
@@ -2095,7 +2223,6 @@ mod tests {
             Some("/opt/bin/claude")
         );
         assert_eq!(migrated.claude.default_model, "sonnet");
-        assert_eq!(migrated.openrouter_keys.len(), 1);
         assert!(migrated.claude_spawn_settings.is_empty());
         assert!(migrated.codex_spawn_settings.is_empty());
     }

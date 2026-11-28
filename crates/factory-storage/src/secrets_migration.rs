@@ -5,7 +5,7 @@
 //! 2. `ProjectEnvVar` with `is_secret == true` -> Project Env secret (`Exposure::AgentAndSteps`)
 //! 3. Inline MCP tokens (including disabled servers, App & Project) -> `${NAME}` / `Bearer ${NAME}`
 //! 4. Claude & Codex spawn-settings credential env vars -> `Internal { purpose: ProviderSpawnEnv }`
-//! 5. OpenRouter keys -> App `Internal { purpose: OpenRouterKey }` in `NeedsValue`, updated `cap_note`
+//! 5. (Retired) OpenRouter keys; OpenRouter was removed, so there is nothing left to migrate
 //! 6. Structured JSON transcript scrubbing (`workflow_runs`, `chat_sessions`, `chat_usage`)
 //! 7. `DROP TABLE project_secrets`, `PRAGMA wal_checkpoint(TRUNCATE)`, `VACUUM`, `secrets_migration_v1`
 //! 8. Legacy `factory.db` + `-wal`/`-shm` scanner & user-confirmed deletion helper
@@ -59,8 +59,6 @@ pub struct MigrationReport {
     pub aborted_reason: Option<String>,
     /// Names of value-bearing credentials migrated to the OS Keychain (advised to rotate).
     pub migrated_names: Vec<String>,
-    /// Names of OpenRouter keys created in `NeedsValue` (raw key was never previously stored).
-    pub openrouter_needs_value: Vec<String>,
     /// Names of migrated Project Env vars kept at `AgentAndSteps` for review.
     pub agent_and_steps_for_review: Vec<String>,
     /// Number of persisted workflow runs / chats scrubbed in Step 6.
@@ -71,9 +69,7 @@ pub struct MigrationReport {
 
 impl MigrationReport {
     pub fn has_user_notice(&self) -> bool {
-        !self.migrated_names.is_empty()
-            || !self.openrouter_needs_value.is_empty()
-            || !self.agent_and_steps_for_review.is_empty()
+        !self.migrated_names.is_empty() || !self.agent_and_steps_for_review.is_empty()
     }
 
     pub fn rotation_notice_body(&self) -> String {
@@ -83,12 +79,6 @@ impl MigrationReport {
                 "Migrated {} credential(s) into the OS Keychain: {}. Because plaintext previously existed in SQLite and OS backups, consider rotating these credentials.",
                 self.migrated_names.len(),
                 self.migrated_names.join(", ")
-            ));
-        }
-        if !self.openrouter_needs_value.is_empty() {
-            lines.push(format!(
-                "OpenRouter key(s) needing re-entry (raw keys were not saved previously): {}.",
-                self.openrouter_needs_value.join(", ")
             ));
         }
         if !self.agent_and_steps_for_review.is_empty() {
@@ -547,32 +537,6 @@ pub fn migrate_plaintext_secrets(
         }
     }
 
-    // -----------------------------------------------------------------------------------------
-    // Step 5: OpenRouter keys -> App Internal { OpenRouterKey } in NeedsValue (does NOT block Step 7)
-    // -----------------------------------------------------------------------------------------
-    for or_key in &mut prefs.openrouter_keys {
-        if or_key.secret_id.is_none() {
-            let record = SecretRecord {
-                id: new_secret_id(),
-                name: or_key.name.clone(),
-                kind: SecretKind::Internal {
-                    purpose: InternalPurpose::OpenRouterKey,
-                },
-                source: SecretSource::Keychain,
-                state: SecretState::NeedsValue,
-                description: format!("OpenRouter API key '{}'", or_key.name),
-                preview: None,
-                created_at: now,
-                updated_at: now,
-                last_used_at: None,
-            };
-            db.insert_secret_row(&record)?;
-            or_key.secret_id = Some(record.id);
-            or_key.cap_note = "Key needs to be re-entered in Preferences › Providers or Secrets (previous versions did not store the raw key).".to_owned();
-            report.openrouter_needs_value.push(or_key.name.clone());
-            prefs_dirty = true;
-        }
-    }
     if prefs_dirty {
         db.save_preferences(&prefs)?;
     }
@@ -600,10 +564,9 @@ pub fn migrate_plaintext_secrets(
     }
 
     log::info!(
-        "secrets.migration.completed migrated={} scrubbed={} openrouter_needs_value={} disk_cleanup={} had_failures={had_value_bearing_failure}",
+        "secrets.migration.completed migrated={} scrubbed={} disk_cleanup={} had_failures={had_value_bearing_failure}",
         report.migrated_names.len(),
         report.scrubbed_records,
-        report.openrouter_needs_value.len(),
         report.disk_cleanup_completed,
     );
     Ok(report)
@@ -800,7 +763,7 @@ mod tests {
     use super::*;
     use factory_chat::{ChatEntry, ChatSession, ChatWorkspace};
     use factory_config::{
-        AppPreferences, OpenRouterKey, ProjectSettings,
+        AppPreferences, ProjectSettings,
         mcp::{McpServerDef, McpTransport},
     };
     use factory_secrets::{
@@ -870,7 +833,7 @@ mod tests {
         });
         db.save_project_settings(project.id, &settings).unwrap();
 
-        // 3) Preferences with Claude & Codex spawn credential env vars + OpenRouter key
+        // 3) Preferences with Claude & Codex spawn credential env vars
         let mut prefs = AppPreferences::empty();
         prefs
             .claude_spawn_settings
@@ -880,20 +843,6 @@ mod tests {
             .codex_spawn_settings
             .set_env_var("OPENAI_API_KEY", "sk-openai-legacy-spawn-8888")
             .unwrap();
-        prefs.openrouter_keys.push(OpenRouterKey {
-            id: "or-1".to_owned(),
-            name: "Team".to_owned(),
-            key_prefix: "sk-or-v1-".to_owned(),
-            key_last4: "1234".to_owned(),
-            secret_id: None,
-            is_default: true,
-            monthly_cap_cents: Some(5000),
-            monthly_used_cents: 0,
-            cap_note: "No cap".to_owned(),
-            default_model: "openrouter/auto".to_owned(),
-            used_by_projects: Vec::new(),
-            test_state: factory_config::ConnectionTestState::Untested,
-        });
         db.save_preferences(&prefs).unwrap();
 
         // 4) Chat session containing a leaked secret in JSON
@@ -924,7 +873,6 @@ mod tests {
         assert!(!report.skipped);
         assert!(report.disk_cleanup_completed);
         assert!(report.migrated_names.len() >= 6);
-        assert_eq!(report.openrouter_needs_value, vec!["Team".to_owned()]);
         assert_eq!(
             report.agent_and_steps_for_review,
             vec!["STRIPE_SECRET_KEY (api)".to_owned()]
@@ -989,7 +937,6 @@ mod tests {
                 .secret_env_vars
                 .contains_key("OPENAI_API_KEY")
         );
-        assert!(reloaded_prefs.openrouter_keys[0].secret_id.is_some());
 
         // Verify Step 6 JSON scrubbing kept chat JSON valid & redacted the leaked value.
         let chats = db.list_chat_sessions().unwrap();

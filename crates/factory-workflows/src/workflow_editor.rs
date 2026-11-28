@@ -60,7 +60,6 @@ pub enum StepTypeKind {
     ClaudeTask,
     CodexTask,
     AntigravityTask,
-    ModelCall,
     Loop,
     Condition,
     ApprovalGate,
@@ -80,7 +79,6 @@ impl StepTypeKind {
         Self::ClaudeTask,
         Self::CodexTask,
         Self::AntigravityTask,
-        Self::ModelCall,
         Self::Loop,
         Self::Condition,
         Self::ApprovalGate,
@@ -95,9 +93,7 @@ impl StepTypeKind {
 
     pub fn category(self) -> PaletteCategory {
         match self {
-            Self::ClaudeTask | Self::CodexTask | Self::AntigravityTask | Self::ModelCall => {
-                PaletteCategory::Agents
-            }
+            Self::ClaudeTask | Self::CodexTask | Self::AntigravityTask => PaletteCategory::Agents,
             Self::Loop | Self::Condition | Self::ApprovalGate | Self::ShellCommand => {
                 PaletteCategory::Control
             }
@@ -114,7 +110,6 @@ impl StepTypeKind {
             Self::ClaudeTask => "Claude task",
             Self::CodexTask => "Codex task",
             Self::AntigravityTask => "Antigravity task",
-            Self::ModelCall => "Model call",
             Self::Loop => "Loop",
             Self::Condition => "Condition",
             Self::ApprovalGate => "Approval gate",
@@ -133,7 +128,6 @@ impl StepTypeKind {
             Self::ClaudeTask => "Claude Code in the project",
             Self::CodexTask => "Codex CLI in the project",
             Self::AntigravityTask => "Antigravity CLI in the project",
-            Self::ModelCall => "One OpenRouter request",
             Self::Loop => "Repeat steps until a check passes",
             Self::Condition => "Branch on an output",
             Self::ApprovalGate => "Waits for a person",
@@ -153,7 +147,6 @@ impl StepTypeKind {
             Self::ClaudeTask => Some("Cl"),
             Self::CodexTask => Some("Cx"),
             Self::AntigravityTask => Some("Ag"),
-            Self::ModelCall => Some("OR"),
             Self::Loop => None,
             Self::Condition => Some("If"),
             Self::ApprovalGate => Some("Ap"),
@@ -181,7 +174,6 @@ impl StepTypeKind {
             Self::ClaudeTask => "Claude",
             Self::CodexTask => "Codex",
             Self::AntigravityTask => "Antigravity",
-            Self::ModelCall => "OpenRouter",
             Self::Loop => "Loop",
             Self::Condition => "Condition",
             Self::ApprovalGate => "You",
@@ -200,7 +192,6 @@ impl StepTypeKind {
             Self::ClaudeTask => "wfe-palette-claude-task",
             Self::CodexTask => "wfe-palette-codex-task",
             Self::AntigravityTask => "wfe-palette-antigravity-task",
-            Self::ModelCall => "wfe-palette-model-call",
             Self::Loop => "wfe-palette-loop",
             Self::Condition => "wfe-palette-condition",
             Self::ApprovalGate => "wfe-palette-approval-gate",
@@ -1628,7 +1619,6 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             let kind = match resolved_provider {
                 Some(ProviderKind::Codex) => StepTypeKind::CodexTask,
                 Some(ProviderKind::Antigravity) => StepTypeKind::AntigravityTask,
-                Some(ProviderKind::OpenRouter) => StepTypeKind::ModelCall,
                 _ => StepTypeKind::ClaudeTask,
             };
             let provider_label = resolved_provider.map(|p| p.label()).unwrap_or("Claude");
@@ -1980,18 +1970,6 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             outputs: Vec::new(),
             mcp: step.mcp.clone(),
         }),
-        StepTypeKind::ModelCall => WorkflowNodeDef::AgentTask(AgentTaskStepDef {
-            id: step.id.clone(),
-            name: step.name.clone(),
-            agent: step.agent_ref.clone(),
-            provider: Some(ProviderKind::OpenRouter),
-            model: None,
-            skills: step.skills.clone(),
-            prompt: step.detail.clone(),
-            inputs: BTreeMap::new(),
-            outputs: Vec::new(),
-            mcp: step.mcp.clone(),
-        }),
         StepTypeKind::ShellCommand => WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
             id: step.id.clone(),
             name: step.name.clone(),
@@ -2073,8 +2051,6 @@ fn infer_step_kind(actor: &str, name: &str) -> StepTypeKind {
         StepTypeKind::AntigravityTask
     } else if actor_lower.contains("claude") {
         StepTypeKind::ClaudeTask
-    } else if actor_lower.contains("openrouter") {
-        StepTypeKind::ModelCall
     } else if actor_lower.contains("shell") {
         StepTypeKind::ShellCommand
     } else if actor_lower == "you"

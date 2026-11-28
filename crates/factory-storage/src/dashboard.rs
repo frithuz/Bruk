@@ -861,11 +861,7 @@ impl DashboardDataset {
         let provider_footnote = if providers.is_empty() && billed_cost_cents == 0 {
             "No provider usage recorded yet.".to_owned()
         } else {
-            format!(
-                "Claude, Codex and Antigravity use your subscriptions. OpenRouter billed {} this {}.",
-                format_currency(billed_cost_cents),
-                period_unit
-            )
+            "Claude, Codex and Antigravity use your subscriptions.".to_owned()
         };
 
         let highest_token_runs: Vec<HighTokenRun> = period
@@ -1034,7 +1030,7 @@ impl DashboardDataset {
                     tokens: 6_800_000,
                 },
                 ProviderUsage {
-                    provider_name: "OpenRouter".to_owned(),
+                    provider_name: "Antigravity".to_owned(),
                     tokens: 2_500_000,
                 },
             ],
@@ -1220,7 +1216,7 @@ impl DashboardDataset {
                     tokens: 6_100_000,
                 },
                 ProviderUsage {
-                    provider_name: "OpenRouter".to_owned(),
+                    provider_name: "Antigravity".to_owned(),
                     tokens: 2_100_000,
                 },
             ],
@@ -1403,7 +1399,7 @@ impl DashboardDataset {
                     tokens: 5_400_000,
                 },
                 ProviderUsage {
-                    provider_name: "OpenRouter".to_owned(),
+                    provider_name: "Antigravity".to_owned(),
                     tokens: 1_800_000,
                 },
             ],
@@ -1553,7 +1549,7 @@ impl DashboardDataset {
                     tokens: 5_000_000,
                 },
                 ProviderUsage {
-                    provider_name: "OpenRouter".to_owned(),
+                    provider_name: "Antigravity".to_owned(),
                     tokens: 1_800_000,
                 },
             ],
@@ -1692,7 +1688,7 @@ impl DashboardDataset {
                     tokens: 23_300_000,
                 },
                 ProviderUsage {
-                    provider_name: "OpenRouter".to_owned(),
+                    provider_name: "Antigravity".to_owned(),
                     tokens: 8_200_000,
                 },
             ],
@@ -1856,7 +1852,7 @@ impl DashboardDataset {
                     tokens: 19_400_000,
                 },
                 ProviderUsage {
-                    provider_name: "OpenRouter".to_owned(),
+                    provider_name: "Antigravity".to_owned(),
                     tokens: 7_000_000,
                 },
             ],

@@ -71,7 +71,6 @@ pub fn keychain_item_label(record: &SecretRecord, project_name: Option<&str>) ->
         },
         SecretKind::Internal { purpose } => match purpose {
             InternalPurpose::GitHubPat => format!("Bruk: GitHub PAT — {}", record.name),
-            InternalPurpose::OpenRouterKey => format!("Bruk: OpenRouter — {}", record.name),
             InternalPurpose::ManagerAuth { .. } => format!("Bruk: Manager Auth — {}", record.name),
             InternalPurpose::ProviderSpawnEnv => format!("Bruk: Provider Env — {}", record.name),
         },

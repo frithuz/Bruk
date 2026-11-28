@@ -918,8 +918,8 @@ impl SecretResolver {
         resolved
     }
 
-    /// Resolves a sealed `Internal` credential by [`SecretId`] (for `gh`, OpenRouter, manager auth,
-    /// or Claude/Codex spawn-settings secret env vars).
+    /// Resolves a sealed `Internal` credential by [`SecretId`] (for `gh`, manager auth, or
+    /// Claude/Codex spawn-settings secret env vars).
     pub fn resolve_internal(
         &self,
         id: &SecretId,
