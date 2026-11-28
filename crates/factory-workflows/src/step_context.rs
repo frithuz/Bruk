@@ -496,7 +496,6 @@ pub fn compile_step_context(
                 preflight_mcp_servers(&mut mcp, &lookup);
             }
         }
-        ProviderKind::OpenRouter => {}
     }
 
     Ok(StepContextBundle {
@@ -672,7 +671,7 @@ pub fn provider_effort_levels(provider: ProviderKind) -> &'static [&'static str]
     match provider {
         ProviderKind::Claude => &CLAUDE_EFFORT_LEVELS,
         ProviderKind::Codex => &CODEX_EFFORT_LEVELS,
-        ProviderKind::Antigravity | ProviderKind::OpenRouter => &[],
+        ProviderKind::Antigravity => &[],
     }
 }
 

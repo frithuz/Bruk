@@ -139,7 +139,7 @@ pub use model::{
 pub use preferences::{
     AdvancedSettings, AppPreferences, AppearanceMode, AppearanceSettings, CliAccount,
     ConnectionTestState, DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, DefaultLandingView,
-    FontPreference, GeneralSettings, MachinesSettings, ModuleEntry, ModulesSettings, OpenRouterKey,
+    FontPreference, GeneralSettings, MachinesSettings, ModuleEntry, ModulesSettings,
     PreferencesError, PreferencesTab, ProviderKind, SSH_AGENT_PRESETS, SSH_AUTH_SOCK_ENV,
     SshAgentPreset, detected_ssh_auth_sock, format_dollars_cents, format_whole_or_cents,
 };

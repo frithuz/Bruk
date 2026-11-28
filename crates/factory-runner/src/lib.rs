@@ -1080,9 +1080,6 @@ fn execute_agent_step(
             plan.args.push(format!("--print={prompt}"));
             plan.to_command()
         }
-        ProviderKind::OpenRouter => {
-            return Err(RunnerError::ProviderBinaryMissing(ProviderKind::OpenRouter));
-        }
     };
 
     cmd.stdin(Stdio::null())
@@ -1159,7 +1156,6 @@ fn execute_agent_step(
                 ProviderKind::Claude => parse_claude_stream_json_line(&line),
                 ProviderKind::Codex => parse_codex_json_line(&line),
                 ProviderKind::Antigravity => parse_antigravity_json_line(&line),
-                ProviderKind::OpenRouter => None,
             };
 
             match parsed {

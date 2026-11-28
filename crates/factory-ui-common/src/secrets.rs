@@ -161,7 +161,6 @@ pub fn preferences_secrets_tab() -> impl IntoElement {
                     ))
                     .child(internal_credentials_card(
                         &pat_secrets,
-                        prefs.openrouter_keys.len(),
                         add_pat_open,
                         draft_pat_name,
                         draft_pat_value,
@@ -849,10 +848,8 @@ fn app_secret_row(
     row
 }
 
-#[allow(clippy::too_many_arguments)]
 fn internal_credentials_card(
     pats: &[SecretRecord],
-    openrouter_count: usize,
     add_pat_open: Signal<bool>,
     draft_pat_name: Signal<String>,
     draft_pat_value: Signal<String>,
@@ -1084,26 +1081,7 @@ fn internal_credentials_card(
         );
     }
 
-    card.child(card_divider()).child(
-        view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .px(px(16.0))
-            .py(px(10.0))
-            .child(
-                text(format!(
-                    "OpenRouter API keys ({openrouter_count} configured) are managed in Preferences › Providers."
-                ))
-                .text_size(px(11.5))
-                .text_color(palette::text_muted()),
-            )
-            .child(secondary_button(
-                "prefs-secrets-open-providers",
-                "Open Providers",
-                || store::set_preferences_tab(factory_config::PreferencesTab::Providers),
-            )),
-    )
+    card
 }
 
 #[allow(clippy::too_many_arguments)]

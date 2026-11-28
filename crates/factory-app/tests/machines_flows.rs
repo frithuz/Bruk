@@ -322,9 +322,7 @@ fn preferences_machines_tab_renders_reference_mockup_and_interactive_flows() {
         app.screen()
             .shows("/home/bruk/.local/bin/codex · isolated config · signed in inside Bruk")
     );
-    assert!(app.screen().shows(
-        "The project's key is sent per session from this Mac's Keychain, never stored on the machine"
-    ));
+    assert!(!app.screen().shows("OpenRouter"));
 
     // Work card and bottom Remove Machine action
     assert!(app.screen().shows("Work"));

@@ -23,7 +23,7 @@ use factory_providers::{
         build_codex_spawn_plan,
     },
 };
-use factory_secrets::{SecretId, SecretsSettings};
+use factory_secrets::SecretsSettings;
 
 use crate::bruk_home::BrukHome;
 
@@ -261,59 +261,6 @@ impl CliAccount {
     }
 }
 
-/// OpenRouter API key configuration stored as metadata (secret stays in OS Keychain / secret manager).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpenRouterKey {
-    pub id: String,
-    pub name: String,
-    /// Link to the `Internal { purpose: OpenRouterKey }` secret record holding the raw key.
-    #[serde(default)]
-    pub secret_id: Option<SecretId>,
-    pub key_prefix: String,
-    pub key_last4: String,
-    pub monthly_cap_cents: Option<u64>,
-    pub monthly_used_cents: u64,
-    pub cap_note: String,
-    pub default_model: String,
-    pub is_default: bool,
-    pub used_by_projects: Vec<String>,
-    pub test_state: ConnectionTestState,
-}
-
-impl OpenRouterKey {
-    /// Masked API key display (never exposes raw credentials).
-    pub fn masked_key(&self) -> String {
-        format!("{}••••••••••••{}", self.key_prefix, self.key_last4)
-    }
-
-    /// Compact subtitle displayed in the left provider account list.
-    pub fn list_subtitle(&self) -> String {
-        let cap_text = match self.monthly_cap_cents {
-            Some(cents) => format!("{} a month", format_whole_or_cents(cents)),
-            None => "No monthly cap".to_owned(),
-        };
-        format!("Key ••{} · {cap_text}", self.key_last4)
-    }
-
-    /// Summary string displayed in the "Monthly spending cap" row.
-    pub fn cap_summary(&self) -> String {
-        let used = format_dollars_cents(self.monthly_used_cents);
-        match self.monthly_cap_cents {
-            Some(cap) => format!("{} · {used} used", format_dollars_cents(cap)),
-            None => format!("No cap · {used} used"),
-        }
-    }
-
-    /// Formatted project usage string for the "Used by" card.
-    pub fn used_by_projects_display(&self) -> String {
-        if self.used_by_projects.is_empty() {
-            "None".to_owned()
-        } else {
-            self.used_by_projects.join(" · ")
-        }
-    }
-}
-
 /// General startup and workflow behavior preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeneralSettings {
@@ -546,16 +493,8 @@ impl AdvancedSettings {
 /// Validation and lookup errors returned when mutating [`AppPreferences`].
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PreferencesError {
-    #[error("name cannot be empty")]
-    EmptyName,
-    #[error("a key named '{0}' already exists")]
-    DuplicateKeyName(String),
-    #[error("API key must be at least 8 characters")]
-    InvalidApiKey,
     #[error("model identifier cannot be empty")]
     EmptyModel,
-    #[error("spending cap must be a valid non-negative dollar amount")]
-    InvalidSpendingCap,
     #[error("provider account '{0}' was not found")]
     ProviderNotFound(String),
 }
@@ -567,7 +506,7 @@ pub enum PreferencesError {
 ///   accounts and modules and are automatically cleaned on load.
 /// - Version 3 makes the Codex CLI provider opt-in (`Option<CliAccount>`); v2
 ///   rows that only carried the default unconnected Codex placeholder are cleared
-///   automatically while preserving Claude, OpenRouter, and all other settings.
+///   automatically while preserving Claude and all other settings.
 pub const PREFERENCES_SCHEMA_VERSION: u32 = 4;
 
 /// Complete persisted application preferences aggregate.
@@ -589,7 +528,6 @@ pub struct AppPreferences {
     /// The Antigravity CLI (`agy`), registered on request like Codex.
     #[serde(default)]
     pub antigravity: Option<CliAccount>,
-    pub openrouter_keys: Vec<OpenRouterKey>,
     #[serde(default)]
     pub secrets: SecretsSettings,
     pub machines: MachinesSettings,
@@ -597,12 +535,6 @@ pub struct AppPreferences {
     #[serde(alias = "extensions")]
     pub modules: ModulesSettings,
     pub advanced: AdvancedSettings,
-    #[serde(default = "default_next_key_seq")]
-    next_key_seq: u64,
-}
-
-fn default_next_key_seq() -> u64 {
-    3
 }
 
 impl Default for AppPreferences {
@@ -643,12 +575,10 @@ impl AppPreferences {
             codex: None,
             codex_spawn_settings: CodexSpawnSettings::default(),
             antigravity: None,
-            openrouter_keys: Vec::new(),
             secrets: SecretsSettings::default(),
             machines: MachinesSettings::default(),
             modules: ModulesSettings::empty(),
             advanced: AdvancedSettings::default(),
-            next_key_seq: 1,
         }
     }
 
@@ -847,41 +777,10 @@ impl AppPreferences {
                 test_state: ConnectionTestState::Works,
                 used_by_projects: vec!["marketing-site".to_owned()],
             }),
-            openrouter_keys: vec![
-                OpenRouterKey {
-                    id: "openrouter-personal".to_owned(),
-                    name: "Personal".to_owned(),
-                    secret_id: None,
-                    key_prefix: "sk-or-".to_owned(),
-                    key_last4: "3f9a".to_owned(),
-                    monthly_cap_cents: Some(2_500),
-                    monthly_used_cents: 890,
-                    cap_note: "Configured on your personal OpenRouter account. Bruk stops starting OpenRouter steps on this key when the cap is reached.".to_owned(),
-                    default_model: "openrouter/auto".to_owned(),
-                    is_default: true,
-                    used_by_projects: vec!["mobile-app".to_owned()],
-                    test_state: ConnectionTestState::Works,
-                },
-                OpenRouterKey {
-                    id: "openrouter-acme".to_owned(),
-                    name: "Acme team".to_owned(),
-                    secret_id: None,
-                    key_prefix: "sk-or-".to_owned(),
-                    key_last4: "81c0".to_owned(),
-                    monthly_cap_cents: Some(20_000),
-                    monthly_used_cents: 4_120,
-                    cap_note: "Set by the Acme team admin on OpenRouter. Bruk stops starting OpenRouter steps on this key when the cap is reached.".to_owned(),
-                    default_model: "openrouter/auto".to_owned(),
-                    is_default: false,
-                    used_by_projects: vec!["api-gateway".to_owned(), "marketing-site".to_owned()],
-                    test_state: ConnectionTestState::Works,
-                },
-            ],
             secrets: SecretsSettings::default(),
             machines: MachinesSettings::default(),
             modules: ModulesSettings::sample(),
             advanced: AdvancedSettings::default(),
-            next_key_seq: 3,
         }
     }
 
@@ -901,9 +800,7 @@ impl AppPreferences {
             let clean = Self::empty();
             self.claude = clean.claude;
             self.codex = clean.codex;
-            self.openrouter_keys = clean.openrouter_keys;
             self.modules = clean.modules;
-            self.next_key_seq = clean.next_key_seq;
         } else if self.schema_version < 3
             && self
                 .codex
@@ -921,11 +818,6 @@ impl AppPreferences {
         }
         self.schema_version = PREFERENCES_SCHEMA_VERSION;
         true
-    }
-
-    /// Looks up an OpenRouter key by id.
-    pub fn openrouter_key(&self, id: &str) -> Option<&OpenRouterKey> {
-        self.openrouter_keys.iter().find(|key| key.id == id)
     }
 
     /// Looks up a registered CLI account by id (`"claude"`, `"codex"` or `"antigravity"`).
@@ -961,7 +853,6 @@ impl AppPreferences {
             ProviderKind::Claude => Some(&self.claude),
             ProviderKind::Codex => self.codex.as_ref(),
             ProviderKind::Antigravity => self.antigravity.as_ref(),
-            ProviderKind::OpenRouter => None,
         }
     }
 
@@ -1192,167 +1083,17 @@ impl AppPreferences {
         Ok(self.claude.id.clone())
     }
 
-    /// Adds a new OpenRouter key after validating its label, key format, spending cap, and model.
-    pub fn add_openrouter_key(
-        &mut self,
-        name: &str,
-        raw_api_key: &str,
-        monthly_cap_input: &str,
-        default_model: &str,
-    ) -> Result<String, PreferencesError> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(PreferencesError::EmptyName);
-        }
-        if self
-            .openrouter_keys
-            .iter()
-            .any(|k| k.name.eq_ignore_ascii_case(name))
-        {
-            return Err(PreferencesError::DuplicateKeyName(name.to_owned()));
-        }
-
-        let (key_prefix, key_last4) = extract_key_preview(raw_api_key)?;
-        let monthly_cap_cents = parse_dollar_amount(monthly_cap_input)?;
-        let model = default_model.trim();
-        let default_model = if model.is_empty() {
-            "openrouter/auto".to_owned()
-        } else {
-            model.to_owned()
-        };
-
-        let id = format!("openrouter-{}", self.next_key_seq);
-        self.next_key_seq += 1;
-        let is_default = self.openrouter_keys.is_empty();
-
-        self.openrouter_keys.push(OpenRouterKey {
-            id: id.clone(),
-            name: name.to_owned(),
-            secret_id: None,
-            key_prefix,
-            key_last4,
-            monthly_cap_cents,
-            monthly_used_cents: 0,
-            cap_note: "Stored securely in the OS Keychain. Bruk stops starting OpenRouter steps on this key when the cap is reached.".to_owned(),
-            default_model,
-            is_default,
-            used_by_projects: Vec::new(),
-            test_state: ConnectionTestState::Works,
-        });
-
-        Ok(id)
-    }
-
-    /// Replaces the API key secret metadata for an existing OpenRouter key.
-    pub fn replace_openrouter_key_secret(
-        &mut self,
-        id: &str,
-        raw_api_key: &str,
-    ) -> Result<(), PreferencesError> {
-        let (prefix, last4) = extract_key_preview(raw_api_key)?;
-        let key = self
-            .openrouter_keys
-            .iter_mut()
-            .find(|k| k.id == id)
-            .ok_or_else(|| PreferencesError::ProviderNotFound(id.to_owned()))?;
-        key.key_prefix = prefix;
-        key.key_last4 = last4;
-        key.test_state = ConnectionTestState::Works;
-        Ok(())
-    }
-
-    /// Updates the monthly spending cap for an OpenRouter key from user text input.
-    pub fn update_openrouter_cap(
-        &mut self,
-        id: &str,
-        monthly_cap_input: &str,
-    ) -> Result<(), PreferencesError> {
-        let cap_cents = parse_dollar_amount(monthly_cap_input)?;
-        let key = self
-            .openrouter_keys
-            .iter_mut()
-            .find(|k| k.id == id)
-            .ok_or_else(|| PreferencesError::ProviderNotFound(id.to_owned()))?;
-        key.monthly_cap_cents = cap_cents;
-        Ok(())
-    }
-
-    /// Updates the default model for an OpenRouter key or CLI account.
+    /// Updates the default model for a CLI account.
     pub fn update_provider_model(&mut self, id: &str, model: &str) -> Result<(), PreferencesError> {
         let model = model.trim();
         if model.is_empty() {
             return Err(PreferencesError::EmptyModel);
         }
-        if let Some(account) = self.cli_account_mut(id) {
-            account.default_model = model.to_owned();
-            return Ok(());
-        }
-        let key = self
-            .openrouter_keys
-            .iter_mut()
-            .find(|k| k.id == id)
+        let account = self
+            .cli_account_mut(id)
             .ok_or_else(|| PreferencesError::ProviderNotFound(id.to_owned()))?;
-        key.default_model = model.to_owned();
+        account.default_model = model.to_owned();
         Ok(())
-    }
-
-    /// Marks the specified OpenRouter key as the default key.
-    pub fn make_default_openrouter_key(&mut self, id: &str) -> Result<(), PreferencesError> {
-        if !self.openrouter_keys.iter().any(|k| k.id == id) {
-            return Err(PreferencesError::ProviderNotFound(id.to_owned()));
-        }
-        for key in &mut self.openrouter_keys {
-            key.is_default = key.id == id;
-        }
-        Ok(())
-    }
-
-    /// Renames an OpenRouter key.
-    pub fn rename_openrouter_key(
-        &mut self,
-        id: &str,
-        new_name: &str,
-    ) -> Result<(), PreferencesError> {
-        let new_name = new_name.trim();
-        if new_name.is_empty() {
-            return Err(PreferencesError::EmptyName);
-        }
-        if self
-            .openrouter_keys
-            .iter()
-            .any(|k| k.id != id && k.name.eq_ignore_ascii_case(new_name))
-        {
-            return Err(PreferencesError::DuplicateKeyName(new_name.to_owned()));
-        }
-        let key = self
-            .openrouter_keys
-            .iter_mut()
-            .find(|k| k.id == id)
-            .ok_or_else(|| PreferencesError::ProviderNotFound(id.to_owned()))?;
-        key.name = new_name.to_owned();
-        Ok(())
-    }
-
-    /// Removes an OpenRouter key, promoting the first remaining key to default if needed.
-    /// Returns the next provider id to select.
-    pub fn remove_openrouter_key(&mut self, id: &str) -> Result<String, PreferencesError> {
-        let index = self
-            .openrouter_keys
-            .iter()
-            .position(|k| k.id == id)
-            .ok_or_else(|| PreferencesError::ProviderNotFound(id.to_owned()))?;
-        let removed = self.openrouter_keys.remove(index);
-        if removed.is_default
-            && let Some(first) = self.openrouter_keys.first_mut()
-        {
-            first.is_default = true;
-        }
-        let next_selected = self
-            .openrouter_keys
-            .get(index.min(self.openrouter_keys.len().saturating_sub(1)))
-            .map(|k| k.id.clone())
-            .unwrap_or_else(|| self.claude.id.clone());
-        Ok(next_selected)
     }
 
     /// Runs a lightweight local check for the specified provider account.
@@ -1376,17 +1117,7 @@ impl AppPreferences {
             };
             return Ok(account.test_state.clone());
         }
-        let key = self
-            .openrouter_keys
-            .iter_mut()
-            .find(|k| k.id == id)
-            .ok_or_else(|| PreferencesError::ProviderNotFound(id.to_owned()))?;
-        key.test_state = if key.key_last4.len() == 4 {
-            ConnectionTestState::Works
-        } else {
-            ConnectionTestState::Failed("Key format looks invalid".to_owned())
-        };
-        Ok(key.test_state.clone())
+        Err(PreferencesError::ProviderNotFound(id.to_owned()))
     }
 
     /// Connects or disconnects a registered CLI provider account (`"claude"`, `"codex"` or
@@ -1688,64 +1419,6 @@ fn toggle_account_model_family(account: &mut CliAccount, family: &str) -> bool {
     }
 }
 
-/// Extracts a safe prefix + last-4 preview from a raw API key without storing the secret.
-pub fn extract_key_preview(raw_key: &str) -> Result<(String, String), PreferencesError> {
-    let trimmed = raw_key.trim();
-    if trimmed.len() < 8 {
-        return Err(PreferencesError::InvalidApiKey);
-    }
-    let chars: Vec<char> = trimmed.chars().collect();
-    let last4: String = chars[chars.len() - 4..].iter().collect();
-    let prefix = if trimmed.starts_with("sk-or-v1-") || trimmed.starts_with("sk-or-") {
-        "sk-or-".to_owned()
-    } else if trimmed.starts_with("sk-") {
-        "sk-".to_owned()
-    } else {
-        "key-".to_owned()
-    };
-    Ok((prefix, last4))
-}
-
-/// Parses a user-entered dollar cap string (`""` / `"none"` -> `None`, `"200"` / `"$200.50"` -> cents).
-pub fn parse_dollar_amount(input: &str) -> Result<Option<u64>, PreferencesError> {
-    let trimmed = input.trim().trim_start_matches('$').trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
-        return Ok(None);
-    }
-    if trimmed.starts_with('-') {
-        return Err(PreferencesError::InvalidSpendingCap);
-    }
-    let parts: Vec<&str> = trimmed.split('.').collect();
-    if parts.len() > 2 {
-        return Err(PreferencesError::InvalidSpendingCap);
-    }
-    let dollars_str = parts[0].replace(',', "");
-    let dollars: u64 = if dollars_str.is_empty() {
-        0
-    } else {
-        dollars_str
-            .parse()
-            .map_err(|_| PreferencesError::InvalidSpendingCap)?
-    };
-    let cents: u64 = if parts.len() == 2 {
-        let frac = parts[1];
-        if frac.is_empty() || frac.len() > 2 || !frac.chars().all(|c| c.is_ascii_digit()) {
-            return Err(PreferencesError::InvalidSpendingCap);
-        }
-        let parsed: u64 = frac
-            .parse()
-            .map_err(|_| PreferencesError::InvalidSpendingCap)?;
-        if frac.len() == 1 { parsed * 10 } else { parsed }
-    } else {
-        0
-    };
-    dollars
-        .checked_mul(100)
-        .and_then(|d| d.checked_add(cents))
-        .map(Some)
-        .ok_or(PreferencesError::InvalidSpendingCap)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1782,96 +1455,53 @@ mod tests {
             prefs.codex.as_ref().unwrap().list_subtitle(),
             "jonathan@garbee.me · Pro"
         );
-        assert_eq!(prefs.openrouter_keys.len(), 2);
-
-        let personal = prefs.openrouter_key("openrouter-personal").unwrap();
-        assert!(personal.is_default);
-        assert_eq!(personal.list_subtitle(), "Key ••3f9a · $25 a month");
-
-        let acme = prefs.openrouter_key("openrouter-acme").unwrap();
-        assert!(!acme.is_default);
-        assert_eq!(acme.masked_key(), "sk-or-••••••••••••81c0");
-        assert_eq!(acme.list_subtitle(), "Key ••81c0 · $200 a month");
-        assert_eq!(acme.cap_summary(), "$200.00 · $41.20 used");
-        assert_eq!(acme.default_model, "openrouter/auto");
-        assert_eq!(
-            acme.used_by_projects_display(),
-            "api-gateway · marketing-site"
-        );
     }
 
     #[test]
-    fn openrouter_key_lifecycle_and_validation() {
+    fn preferences_saved_with_openrouter_keys_still_load() {
+        // Bruk used to keep OpenRouter keys in preferences; rows saved then must still load.
+        let mut json = serde_json::to_value(AppPreferences::empty()).unwrap();
+        let object = json.as_object_mut().unwrap();
+        object.insert(
+            "openrouter_keys".to_owned(),
+            serde_json::json!([{
+                "id": "openrouter-1",
+                "name": "Personal",
+                "secret_id": "5f2c8e1a-0000-4000-8000-000000000001",
+                "key_prefix": "sk-or-",
+                "key_last4": "3f9a",
+                "monthly_cap_cents": 2500,
+                "monthly_used_cents": 0,
+                "cap_note": "",
+                "default_model": "openrouter/auto",
+                "is_default": true,
+                "used_by_projects": [],
+                "test_state": { "state": "works" }
+            }]),
+        );
+        object.insert("next_key_seq".to_owned(), serde_json::json!(2));
+
+        let loaded: AppPreferences = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded, AppPreferences::empty());
+    }
+
+    #[test]
+    fn update_provider_model_targets_cli_accounts_only() {
         let mut prefs = AppPreferences::sample();
-
-        // Add new key
-        let id = prefs
-            .add_openrouter_key(
-                "Staging CI",
-                "sk-or-v1-abcdef12345699ab",
-                "$75.50",
-                "anthropic/claude-sonnet-4",
-            )
-            .unwrap();
-        let added = prefs.openrouter_key(&id).unwrap();
-        assert_eq!(added.masked_key(), "sk-or-••••••••••••99ab");
-        assert_eq!(added.monthly_cap_cents, Some(7_550));
-        assert_eq!(added.default_model, "anthropic/claude-sonnet-4");
-        assert!(!added.is_default);
-
-        // Duplicate name rejected
-        assert!(matches!(
-            prefs.add_openrouter_key("staging ci", "sk-or-12345678", "", ""),
-            Err(PreferencesError::DuplicateKeyName(_))
-        ));
-
-        // Make default switches default flag cleanly
-        prefs.make_default_openrouter_key(&id).unwrap();
-        assert!(prefs.openrouter_key(&id).unwrap().is_default);
-        assert!(
-            !prefs
-                .openrouter_key("openrouter-personal")
-                .unwrap()
-                .is_default
-        );
-
-        // Rename, replace secret, update cap & model
-        prefs.rename_openrouter_key(&id, "Production CI").unwrap();
         prefs
-            .replace_openrouter_key_secret(&id, "sk-or-v1-zzzzzzzz42ef")
+            .update_provider_model("claude", "claude-opus-5-5")
             .unwrap();
-        prefs.update_openrouter_cap(&id, "500").unwrap();
-        prefs
-            .update_provider_model(&id, "google/gemini-2.5-pro")
-            .unwrap();
-        let updated = prefs.openrouter_key(&id).unwrap();
-        assert_eq!(updated.name, "Production CI");
-        assert_eq!(updated.masked_key(), "sk-or-••••••••••••42ef");
-        assert_eq!(updated.monthly_cap_cents, Some(50_000));
-        assert_eq!(updated.default_model, "google/gemini-2.5-pro");
-
-        // Removing the default key promotes the first remaining key
-        let next = prefs.remove_openrouter_key(&id).unwrap();
-        assert_eq!(prefs.openrouter_keys.len(), 2);
-        assert!(
-            prefs
-                .openrouter_key("openrouter-personal")
-                .unwrap()
-                .is_default
+        assert_eq!(prefs.claude.default_model, "claude-opus-5-5");
+        assert_eq!(
+            prefs.update_provider_model("claude", "  "),
+            Err(PreferencesError::EmptyModel)
         );
-        assert!(!next.is_empty());
-    }
-
-    #[test]
-    fn dollar_amount_parser_handles_valid_and_invalid_inputs() {
-        assert_eq!(parse_dollar_amount("").unwrap(), None);
-        assert_eq!(parse_dollar_amount("none").unwrap(), None);
-        assert_eq!(parse_dollar_amount("200").unwrap(), Some(20_000));
-        assert_eq!(parse_dollar_amount("$200.00").unwrap(), Some(20_000));
-        assert_eq!(parse_dollar_amount("$1,250.5").unwrap(), Some(125_050));
-        assert!(parse_dollar_amount("-10").is_err());
-        assert!(parse_dollar_amount("abc").is_err());
-        assert!(parse_dollar_amount("12.345").is_err());
+        assert_eq!(
+            prefs.update_provider_model("openrouter-acme", "openrouter/auto"),
+            Err(PreferencesError::ProviderNotFound(
+                "openrouter-acme".to_owned()
+            ))
+        );
     }
 
     #[test]

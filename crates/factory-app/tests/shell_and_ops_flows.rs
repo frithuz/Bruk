@@ -179,40 +179,21 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
         // Sidebar does not expose a Preferences button; open via the app menu shortcut (⌘,).
         assert!(!app.screen().matches("role:button[Preferences]").unwrap());
         app.press_key("mod+,").unwrap();
-        app.wait_for("sk-or-••••••••••••81c0").unwrap();
+        app.wait_for("jonathan@garbee.me · Max").unwrap();
         assert!(app.window_state("preferences").unwrap().is_some());
 
-        // Verify reference Providers tab content matches 17 Preferences.png.
-        assert!(app.screen().shows("Acme team"));
-        assert!(app.screen().shows("OpenRouter · API key"));
-        assert!(app.screen().shows("Key works"));
-        assert!(app.screen().shows("$200.00 · $41.20 used"));
-        assert!(app.screen().shows("openrouter/auto"));
-        assert!(app.screen().shows("api-gateway · marketing-site"));
+        // Providers lists the agent CLIs only, with Claude selected.
+        assert!(app.screen().shows("jonathan@garbee.me · Pro"));
+        assert!(!app.screen().shows("OpenRouter"));
+        assert!(!app.screen().shows("Acme team"));
 
-        // Promote Acme team to default OpenRouter key.
-        app.press("role:button[Make Default]").unwrap();
-        app.wait_for("Updated default OpenRouter key.").unwrap();
-
-        // Update monthly spending cap inline.
-        app.press("role:button[Edit...]").unwrap();
-        let cap_selector = "id:prefs-inline-input";
-        app.clear(cap_selector).unwrap();
-        app.type_text(cap_selector, "350").unwrap();
-        app.press("role:button[Save Cap]").unwrap();
-        app.wait_for("$350.00 · $41.20 used").unwrap();
-
-        // Add a new OpenRouter key via Add Account menu.
+        // The Add Account menu offers CLI accounts only.
         app.press("role:button[Add Account]").unwrap();
-        app.wait_for("Add OpenRouter key...").unwrap();
-        app.press("role:button[Add OpenRouter key...]").unwrap();
-        app.wait_for("Add OpenRouter API key").unwrap();
-        app.type_text("id:prefs-new-key-name", "CI Runner").unwrap();
-        app.type_text("id:prefs-new-key-secret", "sk-or-v1-testsecret99ef")
-            .unwrap();
-        app.press("role:button[Add Key]").unwrap();
-        app.wait_for("sk-or-••••••••••••99ef").unwrap();
-        assert!(app.screen().shows("CI Runner"));
+        app.wait_for("Manage Claude CLI account").unwrap();
+        assert!(app.screen().shows("Manage Codex CLI account"));
+        assert!(!app.screen().shows("Add OpenRouter key..."));
+        app.press("role:button[Add Account]").unwrap();
+        assert!(!app.screen().shows("Manage Claude CLI account"));
 
         // Switch across other Preferences tabs and verify their controls.
         app.press("id:prefs-tab-appearance").unwrap();
@@ -241,37 +222,27 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
     {
         let mut real_app = start_with_db(real_db_path.clone());
         real_app.press_key("mod+,").unwrap();
-        real_app.wait_for("No OpenRouter keys configured").unwrap();
+        real_app.wait_for("No Codex account configured").unwrap();
         assert!(!real_app.screen().shows("Acme team"));
+        assert!(!real_app.screen().shows("OpenRouter"));
 
-        real_app.press("role:button[Add Account]").unwrap();
-        real_app.wait_for("Add OpenRouter key...").unwrap();
-        real_app
-            .press("role:button[Add OpenRouter key...]")
-            .unwrap();
-        real_app.wait_for("Add OpenRouter API key").unwrap();
-        real_app
-            .type_text("id:prefs-new-key-name", "CI Runner")
-            .unwrap();
-        real_app
-            .type_text("id:prefs-new-key-secret", "sk-or-v1-testsecret99ef")
-            .unwrap();
-        real_app.press("role:button[Add Key]").unwrap();
-        real_app.wait_for("sk-or-••••••••••••99ef").unwrap();
-
-        real_app.press("role:button[Edit...]").unwrap();
-        let cap_selector = "id:prefs-inline-input";
-        real_app.clear(cap_selector).unwrap();
-        real_app.type_text(cap_selector, "350").unwrap();
-        real_app.press("role:button[Save Cap]").unwrap();
-        real_app.wait_for("$350.00 · $0.00 used").unwrap();
+        real_app.press("id:prefs-tab-appearance").unwrap();
+        real_app.wait_for("Log & code font size").unwrap();
+        real_app.press("role:button[Dark]").unwrap();
         real_app.press_window_close("preferences").unwrap();
     }
 
+    let saved = factory_core::ProjectDatabase::open(&real_db_path)
+        .unwrap()
+        .load_preferences()
+        .unwrap()
+        .unwrap();
+    assert!(!saved.demo_mode);
+    assert_eq!(saved.appearance.mode, factory_core::AppearanceMode::Dark);
+
     let mut reopened = start_with_db(real_db_path);
     reopened.press_key("mod+,").unwrap();
-    reopened.wait_for("CI Runner").unwrap();
-    assert!(reopened.screen().shows("$350.00 · $0.00 used"));
+    reopened.wait_for("No Codex account configured").unwrap();
     assert!(!reopened.screen().shows("Acme team"));
 }
 
@@ -300,7 +271,7 @@ fn application_menu_shortcuts_navigate_views_toggle_sidebar_and_control_runs() {
 
     // App › Settings… (⌘,) and File › Close Window (⌘W) closes Preferences when focused.
     app.press_key("mod+,").unwrap();
-    app.wait_for("sk-or-••••••••••••81c0").unwrap();
+    app.wait_for("jonathan@garbee.me · Max").unwrap();
     assert!(app.window_state("preferences").unwrap().is_some());
 
     app.press_key("mod+w").unwrap();
@@ -586,7 +557,8 @@ fn fresh_launch_without_demo_mode_shows_proper_empty_states_across_views() {
     // Preferences shows unconfigured providers and no fake modules.
     app.press_key("mod+,").unwrap();
     app.wait_for("No Codex account configured").unwrap();
-    assert!(app.screen().shows("No OpenRouter keys configured"));
+    assert!(app.screen().shows("No Antigravity account configured"));
+    assert!(!app.screen().shows("OpenRouter"));
     assert!(!app.screen().matches("role:button[Codex]").unwrap());
     assert!(!app.screen().shows("jonathan@garbee.me"));
     assert!(!app.screen().shows("Acme team"));
@@ -678,7 +650,9 @@ fn registered_project_without_demo_mode_shows_clean_empty_project_views() {
     assert!(!app.screen().shows("STAGING_API_TOKEN"));
 
     app.press("id:ps-tab-providers").unwrap();
-    app.wait_for("No OpenRouter keys configured").unwrap();
+    app.wait_for("Choose which provider this project uses by default.")
+        .unwrap();
+    assert!(!app.screen().shows("OpenRouter"));
     assert!(!app.screen().shows("Codex CLI"));
     assert!(!app.screen().matches("role:button[Codex]").unwrap());
 }

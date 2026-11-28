@@ -202,8 +202,9 @@ pub struct ProjectSettings {
     pub link_pr_closes_issue: bool,
 
     // Providers
+    /// A provider Bruk no longer offers (such as the removed OpenRouter) loads as Claude.
+    #[serde(deserialize_with = "deserialize_default_provider")]
     pub default_provider: ProviderKind,
-    pub openrouter_key_id: Option<String>,
     pub model_override: String,
 
     // Workflows
@@ -241,6 +242,26 @@ pub struct ProjectSettings {
 
     next_rule_id: u64,
     next_env_id: u64,
+}
+
+/// Reads a saved default provider, falling back to Claude for one Bruk no longer offers (such
+/// as `open_router`, from before OpenRouter was removed) so older settings keep loading.
+fn deserialize_default_provider<'de, D>(deserializer: D) -> Result<ProviderKind, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::IntoDeserializer;
+
+    let raw = String::deserialize(deserializer)?;
+    let provider = ProviderKind::deserialize(
+        IntoDeserializer::<serde::de::value::Error>::into_deserializer(raw.as_str()),
+    );
+    Ok(provider.unwrap_or_else(|_| {
+        log::warn!(
+            "project_settings.default_provider_unsupported provider={raw:?} fallback=claude"
+        );
+        ProviderKind::Claude
+    }))
 }
 
 impl ProjectSettings {
@@ -283,7 +304,6 @@ impl ProjectSettings {
             link_pr_closes_issue: true,
 
             default_provider: ProviderKind::Claude,
-            openrouter_key_id: None,
             model_override: String::new(),
 
             workflows_dir: ".agents/bruk".to_owned(),
@@ -392,7 +412,6 @@ impl ProjectSettings {
             link_pr_closes_issue: true,
 
             default_provider: ProviderKind::Claude,
-            openrouter_key_id: Some("openrouter-acme".to_owned()),
             model_override: String::new(),
 
             workflows_dir: ".agents/bruk".to_owned(),
@@ -415,7 +434,7 @@ impl ProjectSettings {
                     name: "Triage new issues".to_owned(),
                     file_path: ".agents/bruk/workflows/triage-new-issues.yaml".to_owned(),
                     trigger_label: "Intake".to_owned(),
-                    summary: "2 steps · OpenRouter".to_owned(),
+                    summary: "2 steps · Claude".to_owned(),
                     enabled: true,
                 },
                 ProjectWorkflowSetting {
@@ -501,7 +520,6 @@ impl ProjectSettings {
         settings.open_issues_count = 9;
         settings.last_synced_label = "synced 2 min ago".to_owned();
         settings.default_provider = ProviderKind::Codex;
-        settings.openrouter_key_id = Some("openrouter-personal".to_owned());
         settings.monthly_budget_cents = 8_500;
         settings
     }
@@ -513,7 +531,6 @@ impl ProjectSettings {
         settings.github_repo = format!("acme/{project_name}");
         settings.open_issues_count = 4;
         settings.last_synced_label = "synced just now".to_owned();
-        settings.openrouter_key_id = None;
         settings
     }
 
@@ -990,6 +1007,33 @@ impl ProjectSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_saved_with_openrouter_load_with_claude_as_default_provider() {
+        // Before OpenRouter was removed, a project could pick it as its default provider and an
+        // OpenRouter key; settings saved then must still load.
+        let mut json =
+            serde_json::to_value(ProjectSettings::empty("api", "/tmp/api", "main")).unwrap();
+        let object = json.as_object_mut().unwrap();
+        object.insert(
+            "default_provider".to_owned(),
+            serde_json::json!("open_router"),
+        );
+        object.insert(
+            "openrouter_key_id".to_owned(),
+            serde_json::json!("openrouter-acme"),
+        );
+
+        let loaded: ProjectSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.default_provider, ProviderKind::Claude);
+        assert_eq!(loaded, ProjectSettings::empty("api", "/tmp/api", "main"));
+
+        let mut codex = ProjectSettings::empty("api", "/tmp/api", "main");
+        codex.default_provider = ProviderKind::Codex;
+        let round_trip: ProjectSettings =
+            serde_json::from_str(&serde_json::to_string(&codex).unwrap()).unwrap();
+        assert_eq!(round_trip.default_provider, ProviderKind::Codex);
+    }
 
     #[test]
     fn issue_source_saved_as_extension_loads_as_module() {

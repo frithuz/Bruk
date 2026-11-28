@@ -1724,46 +1724,12 @@ fn providers_tab() -> impl IntoElement {
                         || store::set_project_default_provider(ProviderKind::Antigravity),
                     ));
                 }
-                let provider_picker = provider_picker.child(segment_button(
-                    "OpenRouter",
-                    settings.default_provider == ProviderKind::OpenRouter,
-                    || store::set_project_default_provider(ProviderKind::OpenRouter),
-                ));
-
-                let mut or_picker = view().flex_row().flex_wrap().gap(px(6.0));
-                or_picker = or_picker.child(pill_choice(
-                    "Workspace default",
-                    settings.openrouter_key_id.is_none(),
-                    || store::set_project_openrouter_key(None),
-                ));
-                for key in &prefs.openrouter_keys {
-                    let key_id = key.id.clone();
-                    let active = settings.openrouter_key_id.as_deref() == Some(key.id.as_str());
-                    or_picker = or_picker.child(pill_choice(
-                        format!("{} (••{})", key.name, key.key_last4),
-                        active,
-                        move || store::set_project_openrouter_key(Some(key_id.clone())),
-                    ));
-                }
-
-                let selected_or_summary = settings
-                    .openrouter_key_id
-                    .as_deref()
-                    .and_then(|id| prefs.openrouter_key(id))
-                    .map(|k| format!("{} · {}", k.name, k.cap_summary()))
-                    .unwrap_or_else(|| {
-                        if prefs.openrouter_keys.is_empty() {
-                            "No OpenRouter keys configured".to_owned()
-                        } else {
-                            "Workspace default OpenRouter key".to_owned()
-                        }
-                    });
 
                 view()
                     .gap(px(18.0))
                     .child(section_heading(
                         "Providers",
-                        "Choose which provider accounts and OpenRouter key this project uses by default.",
+                        "Choose which provider this project uses by default.",
                     ))
                     .child(
                         grouped_card("Routing & credentials")
@@ -1773,29 +1739,6 @@ fn providers_tab() -> impl IntoElement {
                                 "Used when a workflow step does not pin an explicit provider.",
                                 provider_picker,
                             ))
-                            .child(card_divider())
-                            .child(
-                                view()
-                                    .px(px(16.0))
-                                    .py(px(12.0))
-                                    .gap(px(8.0))
-                                    .child(
-                                        view()
-                                            .gap(px(2.0))
-                                            .child(
-                                                text("OpenRouter key")
-                                                    .text_size(px(13.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(palette::text_primary()),
-                                            )
-                                            .child(
-                                                text("Workflow files name a provider, never a key. Pick which Keychain key bills this repository.")
-                                                    .text_size(px(11.5))
-                                                    .text_color(palette::text_muted()),
-                                            ),
-                                    )
-                                    .child(or_picker),
-                            )
                             .child(card_divider())
                             .child(
                                 view()
@@ -1811,7 +1754,9 @@ fn providers_tab() -> impl IntoElement {
                                             .flex_1()
                                             .value(settings.model_override.clone())
                                             .on_change(store::set_project_model_override)
-                                            .placeholder("Inherit provider default (e.g. claude-sonnet-4-5)")
+                                            .placeholder(
+                                                "Inherit provider default (e.g. claude-sonnet-4-5)",
+                                            )
                                             .app_class("font-mono")
                                             .px(px(10.0))
                                             .py(px(6.0))
@@ -1838,10 +1783,7 @@ fn providers_tab() -> impl IntoElement {
                         if let Some(codex) = &prefs.codex {
                             accounts_card = accounts_card.child(card_divider()).child(static_row(
                                 "Codex CLI",
-                                format!(
-                                    "{} · Inherited from Preferences",
-                                    codex.list_subtitle()
-                                ),
+                                format!("{} · Inherited from Preferences", codex.list_subtitle()),
                                 false,
                             ));
                         }
@@ -1856,20 +1798,14 @@ fn providers_tab() -> impl IntoElement {
                             ));
                         }
                         accounts_card
-                            .child(card_divider())
-                            .child(static_row("OpenRouter", selected_or_summary, false))
                     })
-                    .child(
-                        view().flex_row().justify_end().child(secondary_button(
-                            "ps-open-provider-prefs",
-                            "Open Provider Preferences...",
-                            || {
-                                store::open_preferences_tab(
-                                    factory_config::PreferencesTab::Providers,
-                                );
-                            },
-                        )),
-                    )
+                    .child(view().flex_row().justify_end().child(secondary_button(
+                        "ps-open-provider-prefs",
+                        "Open Provider Preferences...",
+                        || {
+                            store::open_preferences_tab(factory_config::PreferencesTab::Providers);
+                        },
+                    )))
             })),
     )
 }
@@ -3156,36 +3092,6 @@ fn segment_button(
                 } else {
                     palette::text_muted()
                 }),
-        )
-}
-
-fn pill_choice(
-    label: impl Into<String>,
-    active: bool,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    button()
-        .on_press(on_press)
-        .px(px(10.0))
-        .py(px(5.5))
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(if active {
-            palette::card_selected_border()
-        } else {
-            palette::border_color()
-        })
-        .bg(if active {
-            palette::card_selected_bg()
-        } else {
-            palette::control_bg()
-        })
-        .active(|s| s.opacity(0.85))
-        .child(
-            text(label.into())
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::text_primary()),
         )
 }
 

@@ -2243,6 +2243,41 @@ mod tests {
     }
 
     #[test]
+    fn openrouter_provider_in_project_files_reports_a_diagnostic() {
+        // OpenRouter was removed; files that still name it are reported, not loaded, and the
+        // rest of the catalog keeps loading.
+        let temp = TempDir::new().unwrap();
+        let project = temp.path().join("repo");
+        let project_bruk = project.join(BRUK_CONFIG_DIR);
+        fs::create_dir_all(project_bruk.join("agents")).unwrap();
+        fs::create_dir_all(project_bruk.join("workflows")).unwrap();
+        fs::write(
+            project_bruk.join("agents/summarizer.md"),
+            "---\nid: summarizer\nname: Summarizer\nprovider: open_router\n---\nSummarize.\n",
+        )
+        .unwrap();
+        fs::write(
+            project_bruk.join("workflows/triage.yaml"),
+            "id: triage\nname: Triage\nnodes:\n  - kind: agent_task\n    id: sum\n    name: Summarize\n    provider: open_router\n    prompt: Summarize the issue\n",
+        )
+        .unwrap();
+
+        let catalog = BrukCatalog::load_for_project(&project);
+        assert!(catalog.resolve_agent("project/summarizer").is_err());
+        assert!(catalog.resolve_workflow("triage").is_none());
+        assert!(catalog.resolve_workflow("fix-issue").is_some());
+        let subjects: Vec<&str> = catalog
+            .load_diagnostics
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .map(|d| d.subject.as_str())
+            .collect();
+        assert_eq!(subjects.len(), 2, "{:?}", catalog.load_diagnostics);
+        assert!(subjects.iter().any(|s| s.ends_with("summarizer.md")));
+        assert!(subjects.iter().any(|s| s.ends_with("triage.yaml")));
+    }
+
+    #[test]
     fn three_layer_precedence_project_beats_module_beats_builtin() {
         let temp = TempDir::new().unwrap();
         let project = temp.path().join("my-repo");

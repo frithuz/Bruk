@@ -665,8 +665,8 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     assert!(app.screen().shows("Claude Code in the project"));
     assert!(app.screen().shows("Codex task"));
     assert!(app.screen().shows("Codex CLI in the project"));
-    assert!(app.screen().shows("Model call"));
-    assert!(app.screen().shows("One OpenRouter request"));
+    assert!(!app.screen().shows("Model call"));
+    assert!(!app.screen().shows("One OpenRouter request"));
     assert!(app.screen().shows("Control"));
     assert!(app.screen().shows("Loop"));
     assert!(app.screen().shows("Repeat steps until a check passes"));

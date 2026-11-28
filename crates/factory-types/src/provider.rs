@@ -13,7 +13,6 @@ pub enum ProviderKind {
     Claude,
     Codex,
     Antigravity,
-    OpenRouter,
 }
 
 impl ProviderKind {
@@ -26,7 +25,6 @@ impl ProviderKind {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
             Self::Antigravity => "Antigravity",
-            Self::OpenRouter => "OpenRouter",
         }
     }
 
@@ -35,7 +33,6 @@ impl ProviderKind {
             Self::Claude => "Cl",
             Self::Codex => "Cx",
             Self::Antigravity => "Ag",
-            Self::OpenRouter => "OR",
         }
     }
 
@@ -45,19 +42,12 @@ impl ProviderKind {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
-            Self::OpenRouter => "openrouter",
         }
-    }
-
-    /// Whether this provider is an agent CLI (as opposed to an API key).
-    pub fn is_cli(self) -> bool {
-        !matches!(self, Self::OpenRouter)
     }
 
     pub fn group_hint(self) -> &'static str {
         match self {
             Self::Claude | Self::Codex | Self::Antigravity => "one account",
-            Self::OpenRouter => "one or more keys",
         }
     }
 }

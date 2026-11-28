@@ -1,8 +1,6 @@
 //! Native macOS Preferences window (`⌘,`) with tabbed settings and provider account management.
 
-use factory_config::{
-    CliAccount, ConnectionTestState, DefaultLandingView, OpenRouterKey, PreferencesTab,
-};
+use factory_config::{CliAccount, ConnectionTestState, DefaultLandingView, PreferencesTab};
 use factory_machines::{
     CoreUpdatePolicy, MachineAgentKind, MachineConnectionStatus, MachinePlatform, MachineRecord,
     SchemaCompatibility,
@@ -11,7 +9,7 @@ use factory_providers::format_reset_schedule_now;
 use factory_types::{
     AppearanceMode, ClaudeModelOption, ClaudeQuotaReset, ClaudeUsageSummary, ClaudeUsageWindow,
     DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, FontPreference, ProviderKind,
-    format_whole_or_cents, model_family_from_id,
+    model_family_from_id,
 };
 use nsh_base::{button, input};
 use nsh_core::{
@@ -32,14 +30,10 @@ use crate::{
 /// Active inline editor inside the Providers detail pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProviderEditor {
-    AddOpenRouterKey,
     AddCodexAccount,
     AddAntigravityAccount,
-    ReplaceKey(String),
-    EditCap(String),
     EditCliPath(String),
     ChangeModel(String),
-    RenameKey(String),
     ConfirmRemove(String),
 }
 
@@ -240,8 +234,6 @@ fn providers_tab() -> impl IntoElement {
 
     // Form draft signals for inline editors.
     let draft_primary = signal(String::new());
-    let draft_secondary = signal(String::new());
-    let draft_cap = signal(String::new());
     let draft_model = signal(String::new());
     let claude_spawn_ui = ClaudeSpawnUiState::new();
     let codex_spawn_ui = CodexSpawnUiState::new();
@@ -260,16 +252,12 @@ fn providers_tab() -> impl IntoElement {
                         active_editor,
                         add_menu_open,
                         draft_primary,
-                        draft_secondary,
-                        draft_cap,
                         draft_model,
                     ))
                     .child(providers_detail_column(
                         active_editor,
                         add_menu_open,
                         draft_primary,
-                        draft_secondary,
-                        draft_cap,
                         draft_model,
                         claude_spawn_ui,
                         codex_spawn_ui,
@@ -277,7 +265,7 @@ fn providers_tab() -> impl IntoElement {
             )
             .child(
                 text(
-                    "Claude, Codex and Antigravity use your existing system CLI logins on PATH (or a custom binary path if installed elsewhere). OpenRouter keys stay in the macOS Keychain. Workflow and agent files name a provider, never a key, so they stay portable; each project picks its OpenRouter key in Project Settings › Providers.",
+                    "Claude, Codex and Antigravity use your existing system CLI logins on PATH (or a custom binary path if installed elsewhere).",
                 )
                 .text_size(px(12.0))
                 .text_color(palette::text_muted()),
@@ -289,8 +277,6 @@ fn providers_left_rail(
     active_editor: Signal<Option<ProviderEditor>>,
     add_menu_open: Signal<bool>,
     draft_primary: Signal<String>,
-    draft_secondary: Signal<String>,
-    draft_cap: Signal<String>,
     draft_model: Signal<String>,
 ) -> impl IntoElement {
     view()
@@ -302,11 +288,7 @@ fn providers_left_rail(
             let selected_id = store::selected_provider_id();
             let is_adding_account = matches!(
                 active_editor.get(),
-                Some(
-                    ProviderEditor::AddOpenRouterKey
-                        | ProviderEditor::AddCodexAccount
-                        | ProviderEditor::AddAntigravityAccount
-                )
+                Some(ProviderEditor::AddCodexAccount | ProviderEditor::AddAntigravityAccount)
             );
 
             let mut card = view()
@@ -325,7 +307,6 @@ fn providers_left_rail(
                     ProviderKind::Claude.badge(),
                     prefs.claude.display_name.clone(),
                     prefs.claude.list_subtitle(),
-                    false,
                     selected_id == prefs.claude.id && !is_adding_account,
                     active_editor,
                     add_menu_open,
@@ -339,7 +320,6 @@ fn providers_left_rail(
                     ProviderKind::Codex.badge(),
                     codex.display_name.clone(),
                     codex.list_subtitle(),
-                    false,
                     selected_id == codex.id && !is_adding_account,
                     active_editor,
                     add_menu_open,
@@ -362,7 +342,6 @@ fn providers_left_rail(
                     ProviderKind::Antigravity.badge(),
                     antigravity.display_name.clone(),
                     antigravity.list_subtitle(),
-                    false,
                     selected_id == antigravity.id && !is_adding_account,
                     active_editor,
                     add_menu_open,
@@ -375,33 +354,6 @@ fn providers_left_rail(
                         .text_size(px(12.0))
                         .text_color(palette::text_muted()),
                 );
-            }
-
-            // OpenRouter group
-            card = card.child(provider_group_header(ProviderKind::OpenRouter));
-            if prefs.openrouter_keys.is_empty() {
-                card = card.child(
-                    text("No OpenRouter keys configured")
-                        .px(px(6.0))
-                        .py(px(4.0))
-                        .text_size(px(12.0))
-                        .text_color(palette::text_muted()),
-                );
-            } else {
-                let mut or_list = view().gap(px(4.0));
-                for key in &prefs.openrouter_keys {
-                    or_list = or_list.child(provider_list_row(
-                        key.id.clone(),
-                        ProviderKind::OpenRouter.badge(),
-                        key.name.clone(),
-                        key.list_subtitle(),
-                        key.is_default,
-                        selected_id == key.id && !is_adding_account,
-                        active_editor,
-                        add_menu_open,
-                    ));
-                }
-                card = card.child(or_list);
             }
 
             card
@@ -487,15 +439,6 @@ fn providers_left_rail(
                                 .bg(palette::card_bg())
                                 .p(px(4.0))
                                 .gap(px(2.0))
-                                .child(menu_option_button("Add OpenRouter key...", move || {
-                                    add_menu_open.set(false);
-                                    store::clear_preferences_messages();
-                                    draft_primary.set(String::new());
-                                    draft_secondary.set(String::new());
-                                    draft_cap.set("50".to_owned());
-                                    draft_model.set("openrouter/auto".to_owned());
-                                    active_editor.set(Some(ProviderEditor::AddOpenRouterKey));
-                                }))
                                 .child(menu_option_button("Manage Claude CLI account", move || {
                                     add_menu_open.set(false);
                                     active_editor.set(None);
@@ -528,13 +471,11 @@ fn provider_group_header(kind: ProviderKind) -> impl IntoElement {
         )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn provider_list_row(
     id: String,
     badge: &'static str,
     title: String,
     subtitle: String,
-    is_default: bool,
     selected: bool,
     active_editor: Signal<Option<ProviderEditor>>,
     add_menu_open: Signal<bool>,
@@ -607,52 +548,10 @@ fn provider_list_row(
                         .min_w(px(0.0))
                         .gap(px(1.5))
                         .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    text(title)
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(title_color),
-                                )
-                                .child(when(
-                                    move || is_default,
-                                    move || {
-                                        view()
-                                            .px(px(5.5))
-                                            .py(px(1.0))
-                                            .rounded(px(4.5))
-                                            .border_1()
-                                            .border_color(if selected {
-                                                AdaptiveColor::new(
-                                                    rgba(0xFFFFFF66),
-                                                    rgba(0xFFFFFF66),
-                                                )
-                                            } else {
-                                                palette::border_color()
-                                            })
-                                            .bg(if selected {
-                                                AdaptiveColor::new(
-                                                    rgba(0xFFFFFF22),
-                                                    rgba(0xFFFFFF22),
-                                                )
-                                            } else {
-                                                palette::card_inset_bg()
-                                            })
-                                            .child(
-                                                text("Default")
-                                                    .text_size(px(10.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(if selected {
-                                                        palette::nav_active_fg()
-                                                    } else {
-                                                        palette::text_secondary()
-                                                    }),
-                                            )
-                                    },
-                                )),
+                            text(title)
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(title_color),
                         )
                         .child(
                             text(subtitle)
@@ -681,13 +580,10 @@ fn menu_option_button(label: &'static str, on_press: impl Fn() + 'static) -> imp
         )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn providers_detail_column(
     active_editor: Signal<Option<ProviderEditor>>,
     add_menu_open: Signal<bool>,
     draft_primary: Signal<String>,
-    draft_secondary: Signal<String>,
-    draft_cap: Signal<String>,
     draft_model: Signal<String>,
     claude_spawn_ui: ClaudeSpawnUiState,
     codex_spawn_ui: CodexSpawnUiState,
@@ -698,16 +594,6 @@ fn providers_detail_column(
         .gap(px(14.0))
         .child(dynamic(move || {
             let editor = active_editor.get();
-            if editor == Some(ProviderEditor::AddOpenRouterKey) {
-                return add_openrouter_key_card(
-                    active_editor,
-                    draft_primary,
-                    draft_secondary,
-                    draft_cap,
-                    draft_model,
-                )
-                .into_element();
-            }
             if editor == Some(ProviderEditor::AddCodexAccount) {
                 return add_cli_account_card(
                     ProviderKind::Codex,
@@ -729,17 +615,7 @@ fn providers_detail_column(
 
             let prefs = store::preferences();
             let selected_id = store::selected_provider_id();
-            if let Some(key) = prefs.openrouter_key(&selected_id).cloned() {
-                openrouter_detail_pane(
-                    key,
-                    active_editor,
-                    add_menu_open,
-                    draft_primary,
-                    draft_cap,
-                    draft_model,
-                )
-                .into_element()
-            } else if let Some(account) = prefs.cli_account(&selected_id).cloned() {
+            if let Some(account) = prefs.cli_account(&selected_id).cloned() {
                 cli_account_detail_pane(
                     account,
                     active_editor,
@@ -765,145 +641,6 @@ fn providers_detail_column(
         }))
 }
 
-fn add_openrouter_key_card(
-    active_editor: Signal<Option<ProviderEditor>>,
-    draft_name: Signal<String>,
-    draft_key: Signal<String>,
-    draft_cap: Signal<String>,
-    draft_model: Signal<String>,
-) -> impl IntoElement {
-    let submit = move || {
-        let name = draft_name.get_untracked();
-        let api_key = draft_key.get_untracked();
-        let cap = draft_cap.get_untracked();
-        let model = draft_model.get_untracked();
-        if store::add_openrouter_key(&name, &api_key, &cap, &model) {
-            draft_name.set(String::new());
-            draft_key.set(String::new());
-            active_editor.set(None);
-        }
-    };
-
-    view()
-        .gap(px(12.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(detail_badge("OR"))
-                .child(
-                    view()
-                        .gap(px(1.5))
-                        .child(
-                            text("Add OpenRouter API key")
-                                .text_size(px(15.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::text_primary()),
-                        )
-                        .child(
-                            text("Stored in the macOS Keychain · selectable per project")
-                                .text_size(px(12.0))
-                                .text_color(palette::text_muted()),
-                        ),
-                ),
-        )
-        .child(
-            grouped_card("New key").child(card_divider()).child(
-                view()
-                    .p(px(16.0))
-                    .gap(px(12.0))
-                    .child(form_field(
-                        "Key name",
-                        input()
-                            .test_id("prefs-new-key-name")
-                            .value(move || draft_name.get())
-                            .on_change(move |v: &str| draft_name.set(v.to_owned()))
-                            .placeholder("e.g. Client team or CI")
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .border_1()
-                            .border_color(palette::border_color())
-                            .bg(palette::card_inset_bg())
-                            .rounded(px(7.0))
-                            .text_color(palette::text_primary()),
-                    ))
-                    .child(form_field(
-                        "API key",
-                        input()
-                            .test_id("prefs-new-key-secret")
-                            .masked(true)
-                            .value(move || draft_key.get())
-                            .on_change(move |v: &str| draft_key.set(v.to_owned()))
-                            .placeholder("sk-or-v1-...")
-                            .app_class("font-mono")
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .border_1()
-                            .border_color(palette::border_color())
-                            .bg(palette::card_inset_bg())
-                            .rounded(px(7.0))
-                            .text_color(palette::text_primary()),
-                    ))
-                    .child(
-                        view()
-                            .flex_row()
-                            .gap(px(12.0))
-                            .child(
-                                view().flex_1().child(form_field(
-                                    "Monthly spending cap (USD)",
-                                    input()
-                                        .test_id("prefs-new-key-cap")
-                                        .value(move || draft_cap.get())
-                                        .on_change(move |v: &str| draft_cap.set(v.to_owned()))
-                                        .placeholder("Blank for no cap")
-                                        .px(px(10.0))
-                                        .py(px(7.0))
-                                        .border_1()
-                                        .border_color(palette::border_color())
-                                        .bg(palette::card_inset_bg())
-                                        .rounded(px(7.0))
-                                        .text_color(palette::text_primary()),
-                                )),
-                            )
-                            .child(
-                                view().flex_1().child(form_field(
-                                    "Default model",
-                                    input()
-                                        .test_id("prefs-new-key-model")
-                                        .value(move || draft_model.get())
-                                        .on_change(move |v: &str| draft_model.set(v.to_owned()))
-                                        .placeholder("openrouter/auto")
-                                        .app_class("font-mono")
-                                        .px(px(10.0))
-                                        .py(px(7.0))
-                                        .border_1()
-                                        .border_color(palette::border_color())
-                                        .bg(palette::card_inset_bg())
-                                        .rounded(px(7.0))
-                                        .text_color(palette::text_primary()),
-                                )),
-                            ),
-                    )
-                    .child(preferences_error_banner())
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(8.0))
-                            .child(secondary_button("Cancel", move || {
-                                draft_key.set(String::new());
-                                store::clear_preferences_messages();
-                                active_editor.set(None);
-                            }))
-                            .child(primary_button("Add Key", submit)),
-                    ),
-            ),
-        )
-}
-
-/// The form that registers an opt-in CLI provider (Codex or Antigravity).
 fn add_cli_account_card(
     provider: ProviderKind,
     active_editor: Signal<Option<ProviderEditor>>,
@@ -1026,389 +763,6 @@ fn add_cli_account_card(
         )
 }
 
-fn openrouter_detail_pane(
-    key: OpenRouterKey,
-    active_editor: Signal<Option<ProviderEditor>>,
-    add_menu_open: Signal<bool>,
-    draft_primary: Signal<String>,
-    draft_cap: Signal<String>,
-    draft_model: Signal<String>,
-) -> impl IntoElement {
-    let key_id_replace = key.id.clone();
-    let key_id_cap = key.id.clone();
-    let key_id_model = key.id.clone();
-    let key_id_rename = key.id.clone();
-    let key_id_remove = key.id.clone();
-
-    let current_cap_text = key
-        .monthly_cap_cents
-        .map(format_whole_or_cents)
-        .map(|s| s.trim_start_matches('$').to_owned())
-        .unwrap_or_default();
-    let current_model = key.default_model.clone();
-    let current_name = key.name.clone();
-    let current_name_for_confirm = key.name.clone();
-    let is_default = key.is_default;
-    let editor = active_editor.get();
-
-    let is_replacing_key = editor == Some(ProviderEditor::ReplaceKey(key.id.clone()));
-    let is_editing_cap = editor == Some(ProviderEditor::EditCap(key.id.clone()));
-    let is_changing_model = editor == Some(ProviderEditor::ChangeModel(key.id.clone()));
-    let is_renaming = editor == Some(ProviderEditor::RenameKey(key.id.clone()));
-    let is_confirming_remove = editor == Some(ProviderEditor::ConfirmRemove(key.id.clone()));
-
-    view()
-        .gap(px(14.0))
-        .child(detail_header(
-            ProviderKind::OpenRouter.badge(),
-            key.name.clone(),
-            "OpenRouter · API key".to_owned(),
-            &key.test_state,
-            "Key works",
-        ))
-        .child(
-            grouped_card("Key")
-                .child(card_divider())
-                .child(
-                    view()
-                        .gap(px(8.0))
-                        .px(px(16.0))
-                        .py(px(11.0))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.0))
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(12.0))
-                                        .child(row_label("API key"))
-                                        .child(
-                                            text(key.masked_key())
-                                                .app_class("font-mono")
-                                                .text_size(px(12.5))
-                                                .text_color(palette::text_primary()),
-                                        ),
-                                )
-                                .child(secondary_button("Replace...", move || {
-                                    add_menu_open.set(false);
-                                    store::clear_preferences_messages();
-                                    draft_primary.set(String::new());
-                                    active_editor.set(Some(ProviderEditor::ReplaceKey(
-                                        key_id_replace.clone(),
-                                    )));
-                                })),
-                        )
-                        .child(when(
-                            move || is_replacing_key,
-                            move || {
-                                inline_masked_field_editor(
-                                    draft_primary,
-                                    "Enter new OpenRouter API key",
-                                    "Save Key",
-                                    move || {
-                                        if store::replace_selected_openrouter_key(
-                                            &draft_primary.get_untracked(),
-                                        ) {
-                                            draft_primary.set(String::new());
-                                            active_editor.set(None);
-                                        }
-                                    },
-                                    move || {
-                                        draft_primary.set(String::new());
-                                        store::clear_preferences_messages();
-                                        active_editor.set(None);
-                                    },
-                                )
-                            },
-                        )),
-                )
-                .child(card_divider())
-                .child(
-                    view()
-                        .gap(px(8.0))
-                        .px(px(16.0))
-                        .py(px(11.0))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.0))
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(12.0))
-                                        .child(row_label("Monthly spending cap"))
-                                        .child(
-                                            text(key.cap_summary())
-                                                .text_size(px(13.0))
-                                                .tabular_nums()
-                                                .text_color(palette::text_primary()),
-                                        ),
-                                )
-                                .child(secondary_button("Edit...", move || {
-                                    add_menu_open.set(false);
-                                    store::clear_preferences_messages();
-                                    draft_cap.set(current_cap_text.clone());
-                                    active_editor
-                                        .set(Some(ProviderEditor::EditCap(key_id_cap.clone())));
-                                })),
-                        )
-                        .child(when(
-                            move || is_editing_cap,
-                            move || {
-                                inline_single_field_editor(
-                                    draft_cap,
-                                    "Monthly cap in USD (blank for no cap)",
-                                    false,
-                                    "Save Cap",
-                                    move || {
-                                        if store::update_selected_openrouter_cap(
-                                            &draft_cap.get_untracked(),
-                                        ) {
-                                            active_editor.set(None);
-                                        }
-                                    },
-                                    move || {
-                                        store::clear_preferences_messages();
-                                        active_editor.set(None);
-                                    },
-                                )
-                            },
-                        )),
-                )
-                .child(card_divider())
-                .child(
-                    view().px(px(16.0)).py(px(11.0)).child(
-                        text(key.cap_note.clone())
-                            .text_size(px(12.0))
-                            .text_color(palette::text_muted()),
-                    ),
-                ),
-        )
-        .child(
-            grouped_card("Defaults for this key")
-                .child(card_divider())
-                .child(
-                    view()
-                        .gap(px(8.0))
-                        .px(px(16.0))
-                        .py(px(11.0))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.0))
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(12.0))
-                                        .child(row_label("Model"))
-                                        .child(
-                                            text(key.default_model.clone())
-                                                .app_class("font-mono")
-                                                .text_size(px(12.5))
-                                                .text_color(palette::text_primary()),
-                                        ),
-                                )
-                                .child(secondary_button("Change...", move || {
-                                    add_menu_open.set(false);
-                                    store::clear_preferences_messages();
-                                    draft_model.set(current_model.clone());
-                                    active_editor.set(Some(ProviderEditor::ChangeModel(
-                                        key_id_model.clone(),
-                                    )));
-                                })),
-                        )
-                        .child(when(
-                            move || is_changing_model,
-                            move || {
-                                model_picker_editor(
-                                    draft_model,
-                                    &[
-                                        "openrouter/auto",
-                                        "anthropic/claude-sonnet-4",
-                                        "openai/gpt-5",
-                                        "google/gemini-2.5-pro",
-                                    ],
-                                    active_editor,
-                                )
-                            },
-                        )),
-                ),
-        )
-        .child(
-            grouped_card("Used by")
-                .child(card_divider())
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(12.0))
-                        .px(px(16.0))
-                        .py(px(11.0))
-                        .child(row_label("Default OpenRouter key"))
-                        .child(
-                            text(if is_default { "Yes" } else { "No" })
-                                .text_size(px(13.0))
-                                .text_color(palette::text_primary()),
-                        ),
-                )
-                .child(card_divider())
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(12.0))
-                        .px(px(16.0))
-                        .py(px(11.0))
-                        .child(row_label("Projects"))
-                        .child(
-                            text(key.used_by_projects_display())
-                                .text_size(px(13.0))
-                                .text_color(palette::text_primary()),
-                        ),
-                ),
-        )
-        .child(preferences_error_banner())
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    button()
-                        .disabled(is_default)
-                        .on_press(store::make_selected_openrouter_default)
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .active(|s| s.opacity(0.8))
-                        .disabled_style(|s| s.opacity(0.45))
-                        .child(
-                            text("Make Default")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::text_primary()),
-                        ),
-                )
-                .child(secondary_button("Rename...", move || {
-                    add_menu_open.set(false);
-                    store::clear_preferences_messages();
-                    draft_primary.set(current_name.clone());
-                    active_editor.set(Some(ProviderEditor::RenameKey(key_id_rename.clone())));
-                }))
-                .child(
-                    button()
-                        .on_press(move || {
-                            add_menu_open.set(false);
-                            store::clear_preferences_messages();
-                            active_editor
-                                .set(Some(ProviderEditor::ConfirmRemove(key_id_remove.clone())));
-                        })
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .active(|s| s.opacity(0.8))
-                        .child(
-                            text("Remove...")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::destructive_text()),
-                        ),
-                ),
-        )
-        .child(when(
-            move || is_renaming,
-            move || {
-                inline_single_field_editor(
-                    draft_primary,
-                    "New key name",
-                    false,
-                    "Save Name",
-                    move || {
-                        if store::rename_selected_openrouter_key(&draft_primary.get_untracked()) {
-                            active_editor.set(None);
-                        }
-                    },
-                    move || {
-                        store::clear_preferences_messages();
-                        active_editor.set(None);
-                    },
-                )
-            },
-        ))
-        .child(when(
-            move || is_confirming_remove,
-            move || {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .p(px(12.0))
-                    .rounded(px(9.0))
-                    .border_1()
-                    .border_color(palette::destructive_text())
-                    .bg(palette::card_bg())
-                    .child(
-                        text(format!(
-                            "Remove '{}' from Keychain and Bruk?",
-                            current_name_for_confirm
-                        ))
-                        .text_size(px(12.5))
-                        .text_color(palette::text_primary()),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(secondary_button("Cancel", move || {
-                                active_editor.set(None);
-                            }))
-                            .child(
-                                button()
-                                    .on_press(move || {
-                                        store::remove_selected_openrouter_key();
-                                        active_editor.set(None);
-                                    })
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(7.0))
-                                    .bg(palette::destructive_text())
-                                    .active(|s| s.opacity(0.8))
-                                    .child(
-                                        text("Remove Key")
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette::nav_active_fg()),
-                                    ),
-                            ),
-                    )
-            },
-        ))
-        .child(preferences_feedback_caption())
-}
-
 fn cli_account_detail_pane(
     account: CliAccount,
     active_editor: Signal<Option<ProviderEditor>>,
@@ -1490,7 +844,6 @@ fn cli_account_detail_pane(
                 .unwrap_or(true)
         })
         .collect(),
-        ProviderKind::OpenRouter => vec!["openrouter/auto"],
     };
 
     let projects_display = if account.used_by_projects.is_empty() {
@@ -2713,41 +2066,6 @@ fn inline_single_field_editor(
     if monospace {
         field = field.app_class("font-mono");
     }
-
-    view()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .pt(px(2.0))
-        .child(field)
-        .child(secondary_button("Cancel", on_cancel))
-        .child(primary_button(save_label, on_save))
-}
-
-fn inline_masked_field_editor(
-    value: Signal<String>,
-    placeholder: &'static str,
-    save_label: &'static str,
-    on_save: impl Fn() + Clone + 'static,
-    on_cancel: impl Fn() + 'static,
-) -> impl IntoElement {
-    let on_submit = on_save.clone();
-    let field = input()
-        .test_id("prefs-inline-input")
-        .masked(true)
-        .value(move || value.get())
-        .on_change(move |v: &str| value.set(v.to_owned()))
-        .on_submit(move |_: &str| on_submit())
-        .placeholder(placeholder)
-        .app_class("font-mono")
-        .flex_1()
-        .px(px(10.0))
-        .py(px(6.5))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::card_inset_bg())
-        .rounded(px(7.0))
-        .text_color(palette::text_primary());
 
     view()
         .flex_row()
@@ -4288,14 +3606,7 @@ fn machine_prefs_detail_pane(
         .child(card_divider())
         .child(claude_row)
         .child(card_divider())
-        .child(codex_row)
-        .child(card_divider())
-        .child(static_row(
-            "OpenRouter",
-            "The project's key is sent per session from this Mac's Keychain, never stored on the machine"
-                .to_owned(),
-            false,
-        ));
+        .child(codex_row);
 
     // --- Work card ---
     let sessions_row = view()

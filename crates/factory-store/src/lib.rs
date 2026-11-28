@@ -1725,13 +1725,7 @@ fn draft_defaults_for_selection(
 }
 
 fn default_selected_provider_id(prefs: &AppPreferences) -> String {
-    if prefs.openrouter_key("openrouter-acme").is_some() {
-        "openrouter-acme".to_owned()
-    } else if let Some(first) = prefs.openrouter_keys.first() {
-        first.id.clone()
-    } else {
-        prefs.claude.id.clone()
-    }
+    prefs.claude.id.clone()
 }
 
 fn landing_to_active_view(landing: DefaultLandingView) -> ActiveView {
@@ -3436,7 +3430,6 @@ impl AppState {
             ProviderKind::Claude => true,
             ProviderKind::Codex => self.preferences.codex.is_some(),
             ProviderKind::Antigravity => self.preferences.antigravity.is_some(),
-            ProviderKind::OpenRouter => false,
         }
     }
 
@@ -3473,7 +3466,6 @@ impl AppState {
             ProviderKind::Claude => Some(&self.preferences.claude),
             ProviderKind::Codex => self.preferences.codex.as_ref(),
             ProviderKind::Antigravity => self.preferences.antigravity.as_ref(),
-            ProviderKind::OpenRouter => None,
         }
     }
 
@@ -7765,155 +7757,6 @@ fn antigravity_probe_feedback(s: &mut AppState, probe: &AntigravityCliProbe, ver
     }
 }
 
-pub fn add_openrouter_key(
-    name: &str,
-    raw_api_key: &str,
-    monthly_cap: &str,
-    default_model: &str,
-) -> bool {
-    let mut added = false;
-    state().update(|s| {
-        let mut created_secret_id = None;
-        if !s.demo_mode
-            && let Some(db_arc) = s.db.as_ref()
-            && let Ok(db) = db_arc.lock()
-        {
-            let trimmed_name = name.trim();
-            if !trimmed_name.is_empty() && !raw_api_key.trim().is_empty() {
-                let record = SecretRecord::new_keychain(
-                    trimmed_name,
-                    SecretKind::Internal {
-                        purpose: InternalPurpose::OpenRouterKey,
-                    },
-                    current_unix_seconds(),
-                );
-                let secret = SecretString::from(raw_api_key.to_owned());
-                match db.create_keychain_secret(s.secret_store.as_ref(), record, &secret, None) {
-                    Ok(saved) => created_secret_id = Some(saved.id),
-                    Err(err) => {
-                        s.preferences_error =
-                            Some(format!("Could not store API key in Keychain: {err}"));
-                        return;
-                    }
-                }
-            }
-        }
-        match s
-            .preferences
-            .add_openrouter_key(name, raw_api_key, monthly_cap, default_model)
-        {
-            Ok(new_id) => {
-                if let Some(secret_id) = created_secret_id
-                    && let Some(key) = s
-                        .preferences
-                        .openrouter_keys
-                        .iter_mut()
-                        .find(|k| k.id == new_id)
-                {
-                    key.secret_id = Some(secret_id);
-                }
-                s.selected_provider_id = new_id;
-                s.preferences_error = None;
-                s.preferences_feedback = Some(format!("Added OpenRouter key '{}'.", name.trim()));
-                s.persist_preferences();
-                added = true;
-            }
-            Err(err) => {
-                if let Some(secret_id) = created_secret_id
-                    && let Some(db_arc) = s.db.as_ref()
-                    && let Ok(db) = db_arc.lock()
-                {
-                    let _ = db.delete_secret(s.secret_store.as_ref(), &secret_id);
-                }
-                s.preferences_error = Some(err.to_string());
-            }
-        }
-    });
-    added
-}
-
-pub fn replace_selected_openrouter_key(raw_api_key: &str) -> bool {
-    let mut updated = false;
-    state().update(|s| {
-        let id = s.selected_provider_id.clone();
-        if !s.demo_mode
-            && let Some(key) = s.preferences.openrouter_key(&id).cloned()
-            && let Some(db_arc) = s.db.as_ref()
-            && let Ok(db) = db_arc.lock()
-        {
-            let secret = SecretString::from(raw_api_key.to_owned());
-            if let Some(secret_id) = key.secret_id.as_deref() {
-                if let Err(err) =
-                    db.replace_keychain_secret(s.secret_store.as_ref(), secret_id, &secret, None)
-                {
-                    s.preferences_error =
-                        Some(format!("Could not update API key in Keychain: {err}"));
-                    return;
-                }
-            } else {
-                let record = SecretRecord::new_keychain(
-                    &key.name,
-                    SecretKind::Internal {
-                        purpose: InternalPurpose::OpenRouterKey,
-                    },
-                    current_unix_seconds(),
-                );
-                match db.create_keychain_secret(s.secret_store.as_ref(), record, &secret, None) {
-                    Ok(saved) => {
-                        if let Some(k) = s
-                            .preferences
-                            .openrouter_keys
-                            .iter_mut()
-                            .find(|k| k.id == id)
-                        {
-                            k.secret_id = Some(saved.id);
-                        }
-                    }
-                    Err(err) => {
-                        s.preferences_error =
-                            Some(format!("Could not store API key in Keychain: {err}"));
-                        return;
-                    }
-                }
-            }
-        }
-        match s
-            .preferences
-            .replace_openrouter_key_secret(&id, raw_api_key)
-        {
-            Ok(()) => {
-                s.preferences_error = None;
-                s.preferences_feedback = Some("API key updated in Keychain.".to_owned());
-                s.persist_preferences();
-                updated = true;
-            }
-            Err(err) => {
-                s.preferences_error = Some(err.to_string());
-            }
-        }
-    });
-    updated
-}
-
-pub fn update_selected_openrouter_cap(monthly_cap_input: &str) -> bool {
-    let mut updated = false;
-    state().update(|s| {
-        let id = s.selected_provider_id.clone();
-        match s.preferences.update_openrouter_cap(&id, monthly_cap_input) {
-            Ok(()) => {
-                s.preferences_error = None;
-                s.preferences_feedback = Some("Monthly spending cap updated.".to_owned());
-                s.persist_preferences();
-                updated = true;
-            }
-            Err(err) => {
-                s.preferences_error = Some(err.to_string());
-            }
-        }
-    });
-    updated
-}
-
 pub fn update_selected_provider_model(model: &str) -> bool {
     let mut updated = false;
     state().update(|s| {
@@ -7931,82 +7774,6 @@ pub fn update_selected_provider_model(model: &str) -> bool {
         }
     });
     updated
-}
-
-pub fn make_selected_openrouter_default() {
-    state().update(|s| {
-        let id = s.selected_provider_id.clone();
-        match s.preferences.make_default_openrouter_key(&id) {
-            Ok(()) => {
-                s.preferences_error = None;
-                s.preferences_feedback = Some("Updated default OpenRouter key.".to_owned());
-                s.persist_preferences();
-            }
-            Err(err) => {
-                s.preferences_error = Some(err.to_string());
-            }
-        }
-    });
-}
-
-pub fn rename_selected_openrouter_key(new_name: &str) -> bool {
-    let mut renamed = false;
-    state().update(|s| {
-        let id = s.selected_provider_id.clone();
-        let linked_secret_id = s
-            .preferences
-            .openrouter_key(&id)
-            .and_then(|k| k.secret_id.clone());
-        match s.preferences.rename_openrouter_key(&id, new_name) {
-            Ok(()) => {
-                if !s.demo_mode
-                    && let Some(secret_id) = linked_secret_id
-                    && let Some(db_arc) = s.db.as_ref()
-                    && let Ok(db) = db_arc.lock()
-                    && let Ok(Some(mut record)) = db.get_secret(&secret_id)
-                {
-                    record.name = new_name.trim().to_owned();
-                    let _ = db.update_secret_metadata(s.secret_store.as_ref(), record, None);
-                }
-                s.preferences_error = None;
-                s.preferences_feedback = Some(format!("Renamed key to '{}'.", new_name.trim()));
-                s.persist_preferences();
-                renamed = true;
-            }
-            Err(err) => {
-                s.preferences_error = Some(err.to_string());
-            }
-        }
-    });
-    renamed
-}
-
-pub fn remove_selected_openrouter_key() {
-    state().update(|s| {
-        let id = s.selected_provider_id.clone();
-        let linked_secret_id = s
-            .preferences
-            .openrouter_key(&id)
-            .and_then(|k| k.secret_id.clone());
-        match s.preferences.remove_openrouter_key(&id) {
-            Ok(next_selected) => {
-                if !s.demo_mode
-                    && let Some(secret_id) = linked_secret_id
-                    && let Some(db_arc) = s.db.as_ref()
-                    && let Ok(db) = db_arc.lock()
-                {
-                    let _ = db.delete_secret(s.secret_store.as_ref(), &secret_id);
-                }
-                s.selected_provider_id = next_selected;
-                s.preferences_error = None;
-                s.preferences_feedback = Some("Removed OpenRouter key.".to_owned());
-                s.persist_preferences();
-            }
-            Err(err) => {
-                s.preferences_error = Some(err.to_string());
-            }
-        }
-    });
 }
 
 pub fn add_codex_account(cli_binary: &str, default_model: &str) -> bool {
@@ -11124,13 +10891,6 @@ pub fn toggle_project_archived() {
 pub fn set_project_default_provider(provider: ProviderKind) {
     state().update(|s| {
         s.ensure_project_settings_mut().default_provider = provider;
-        s.persist_active_project_settings();
-    });
-}
-
-pub fn set_project_openrouter_key(key_id: Option<String>) {
-    state().update(|s| {
-        s.ensure_project_settings_mut().openrouter_key_id = key_id;
         s.persist_active_project_settings();
     });
 }
@@ -14442,7 +14202,6 @@ mod tests {
         assert!(clean.inbox.pending.is_empty());
         assert!(clean.machines_fleet.machines.is_empty());
         assert!(clean.deploy_watch_entries.is_empty());
-        assert!(clean.preferences.openrouter_keys.is_empty());
         assert!(!clean.preferences.claude.connected);
         assert!(clean.preferences.codex.is_none());
 
@@ -14464,7 +14223,6 @@ mod tests {
         assert_eq!(demo.inbox.pending.len(), 5);
         assert_eq!(demo.machines_fleet.machines.len(), 5);
         assert_eq!(demo.deploy_watch_entries.len(), 2);
-        assert_eq!(demo.preferences.openrouter_keys.len(), 2);
         assert!(demo.preferences.claude.connected);
 
         // Saving preferences while in Demo Mode must NOT leak sample providers/modules to SQLite.
@@ -14475,7 +14233,6 @@ mod tests {
         assert_eq!(saved_in_db.appearance.mode, AppearanceMode::Dark);
         assert!(!saved_in_db.claude.connected);
         assert!(saved_in_db.codex.is_none());
-        assert!(saved_in_db.openrouter_keys.is_empty());
         assert!(saved_in_db.modules.entries.is_empty());
 
         // Registering a real project and disabling Demo Mode preserves the real project with empty queues.

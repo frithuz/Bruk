@@ -335,12 +335,12 @@ impl WorkflowRunViewData {
                 status: RunStepStatus::Done,
                 duration: Some("0:41".to_owned()),
                 loop_badge: None,
-                actor_badge: "OpenRouter · Acme team".to_owned(),
+                actor_badge: "Antigravity".to_owned(),
                 agent: StepAgentInfo {
                     agent_name: "release-collector".to_owned(),
                     agent_scope: Some("repository".to_owned()),
-                    provider: "OpenRouter · Acme team".to_owned(),
-                    model: "openrouter/auto".to_owned(),
+                    provider: "Antigravity CLI".to_owned(),
+                    model: "gemini-4-neon-medium".to_owned(),
                     sandbox: "Read only".to_owned(),
                     config: "Isolated · Bruk-managed".to_owned(),
                     approvals: "Auto-approve".to_owned(),
@@ -368,7 +368,7 @@ impl WorkflowRunViewData {
                 }],
                 transcript: vec![
                     StepTranscriptEntry::AgentTurn {
-                        badge: "OR".to_owned(),
+                        badge: "Ag".to_owned(),
                         attempt_banner: None,
                         body: "Collected 19 commits merged since tag v2.7.3 across routing, auth session handling, and Redis rate limiting.".to_owned(),
                     },
@@ -1050,9 +1050,9 @@ impl WorkflowRunViewData {
         if let Some(step) = self.steps.get_mut(idx) {
             let badge = match step.actor_badge.as_str() {
                 "Codex" => "Cx",
-                "Claude" => "Cl",
+                "Antigravity" => "Ag",
                 "You" => "You",
-                _ => "OR",
+                _ => "Cl",
             }
             .to_owned();
             step.transcript.push(StepTranscriptEntry::UserSteering {

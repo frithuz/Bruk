@@ -1899,8 +1899,6 @@ pub enum ChatTurnError {
     EmptyMessage,
     #[error("The {0} CLI isn't set up. Add it in Settings › Providers.")]
     ProviderMissing(&'static str),
-    #[error("{0} chats aren't supported yet. Pick Claude or Codex.")]
-    UnsupportedProvider(&'static str),
     #[error("{0}")]
     StepContext(#[from] StepContextError),
     #[error("{0}")]
@@ -2364,9 +2362,6 @@ fn build_chat_command(
                 redactor,
             })
         }
-        ProviderKind::OpenRouter => Err(ChatTurnError::UnsupportedProvider(
-            ProviderKind::OpenRouter.label(),
-        )),
     }
 }
 
@@ -2601,7 +2596,6 @@ fn run_chat_turn(
                 ProviderKind::Claude => parse_claude_chat_line(&line),
                 ProviderKind::Codex => parse_codex_chat_line(&line),
                 ProviderKind::Antigravity => parse_antigravity_chat_line(&line),
-                ProviderKind::OpenRouter => Vec::new(),
             };
             if items.is_empty() {
                 let trimmed = line.trim();
@@ -2911,9 +2905,6 @@ pub fn query_chat_context(request: &ChatTurnRequest, now: i64) -> Result<ChatCon
         ProviderKind::Claude => query_claude_context(request, now),
         ProviderKind::Codex => read_codex_context(&request.runtime_dir, session_id, now),
         ProviderKind::Antigravity => read_antigravity_chat_context(request, session_id, now),
-        ProviderKind::OpenRouter => {
-            Err(ChatTurnError::UnsupportedProvider(ProviderKind::OpenRouter.label()).to_string())
-        }
     };
     let elapsed_ms = started.elapsed().as_millis();
     match &result {
