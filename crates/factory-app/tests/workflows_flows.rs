@@ -183,7 +183,7 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
     app.press("id:sidebar-workflow-1-release-prep").unwrap();
     app.wait_for("api-gateway · Run #42").unwrap();
 
-    // Verify top header, sidebar extensions, and footer status bar.
+    // Verify top header, sidebar modules, and footer status bar.
     assert!(app.screen().shows("Release prep"));
     assert!(app.screen().shows("Search or run a command"));
     assert!(app.screen().shows("Edit Workflow"));
@@ -197,7 +197,7 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
     );
     assert!(app.screen().shows("Elapsed 4:02"));
     assert!(app.screen().shows("Est. cost $0.84"));
-    assert!(app.screen().shows("4 extensions active"));
+    assert!(app.screen().shows("4 modules active"));
 
     // Verify run header and all 5 step pipeline cards.
     assert!(app.screen().shows("Run #42"));
@@ -332,8 +332,8 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
         app.screen()
             .shows("Work items delegated to an agent member")
     );
-    assert!(app.screen().shows("From an extension"));
-    assert!(app.screen().shows("No issue source extensions installed"));
+    assert!(app.screen().shows("From a module"));
+    assert!(app.screen().shows("No issue source modules installed"));
     assert_eq!(
         app.screen().input_text("id:ps-github-repo").unwrap(),
         Some("acme/api-gateway")
@@ -678,7 +678,7 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     assert!(app.screen().shows("Two-model review"));
     assert!(app.screen().shows("Issues"));
     assert!(app.screen().shows("Set issue status"));
-    assert!(app.screen().shows("From extensions"));
+    assert!(app.screen().shows("From modules"));
     assert!(app.screen().shows("Post update"));
     assert!(app.screen().shows("Chat Notifier"));
 
@@ -1095,14 +1095,14 @@ fn real_project_loads_layered_agents_bruk_catalog_and_copy_on_edit_saves_yaml() 
     app.press("role:button[Link Project]").unwrap();
     app.wait_for("Registered project 'catalog-repo'").unwrap();
 
-    // Workflows overview shows Built-in workflows + Module workflow with layer badges.
+    // Workflows overview shows Built-in workflows + definition pack workflow with layer badges.
     app.press("id:sidebar-workflows-1").unwrap();
     app.wait_for("catalog-repo · 3 workflows · 0 running")
         .unwrap();
     assert!(app.screen().shows("Fix issue"));
     assert!(app.screen().shows("Built-in"));
     assert!(app.screen().shows("Security Scan"));
-    assert!(app.screen().shows("Module · acme"));
+    assert!(app.screen().shows("Definition pack · acme"));
 
     // Open Built-in `Fix issue` in editor, validate, and Save -> copy-on-edit writes `.agents/bruk/workflows/fix-issue.yaml`.
     app.press("id:wfo-row-fix-issue").unwrap();

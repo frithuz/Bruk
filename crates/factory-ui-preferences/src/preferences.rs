@@ -119,8 +119,8 @@ fn preferences_surface() -> impl IntoElement {
                     machines_tab,
                 ))
                 .child(when(
-                    || store::preferences_tab() == PreferencesTab::Extensions,
-                    extensions_tab,
+                    || store::preferences_tab() == PreferencesTab::Modules,
+                    modules_tab,
                 ))
                 .child(when(
                     || store::preferences_tab() == PreferencesTab::Secrets,
@@ -180,7 +180,7 @@ fn toolbar_tab_button(tab: PreferencesTab) -> impl IntoElement {
         PreferencesTab::Appearance => "prefs-tab-appearance",
         PreferencesTab::Providers => "prefs-tab-providers",
         PreferencesTab::Machines => "prefs-tab-machines",
-        PreferencesTab::Extensions => "prefs-tab-extensions",
+        PreferencesTab::Modules => "prefs-tab-modules",
         PreferencesTab::Secrets => "prefs-tab-secrets",
         PreferencesTab::Advanced => "prefs-tab-advanced",
     };
@@ -226,7 +226,7 @@ fn tab_icon(tab: PreferencesTab, color: impl IntoReactive<AdaptiveColor> + 'stat
         PreferencesTab::Appearance => icons::appearance(color).into_element(),
         PreferencesTab::Providers => icons::providers(color).into_element(),
         PreferencesTab::Machines => icons::machines_toolbar(color).into_element(),
-        PreferencesTab::Extensions => icons::extensions(color).into_element(),
+        PreferencesTab::Modules => icons::modules(color).into_element(),
         PreferencesTab::Secrets => icons::secrets(color).into_element(),
         PreferencesTab::Advanced => icons::advanced(color).into_element(),
     }
@@ -4864,27 +4864,27 @@ fn slugify(value: &str) -> String {
         .replace(|c: char| !c.is_ascii_alphanumeric(), "-")
 }
 
-// --- Extensions Tab ---------------------------------------------------------------------
+// --- Modules Tab ------------------------------------------------------------------------
 
-fn extensions_tab() -> impl IntoElement {
+fn modules_tab() -> impl IntoElement {
     scroll().flex_1().bg(palette::canvas_bg()).child(
         view()
             .flex_1()
             .p(px(22.0))
             .gap(px(16.0))
             .child(dynamic(move || {
-                let prefs = store::preferences().extensions;
-                let mut list_card = grouped_card("Installed Extensions");
+                let prefs = store::preferences().modules;
+                let mut list_card = grouped_card("Installed Modules");
                 if prefs.entries.is_empty() {
                     list_card = list_card.child(card_divider()).child(
                         view().p(px(16.0)).gap(px(4.0)).child(
-                            text("No extensions installed")
+                            text("No modules installed")
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::text_primary()),
                         )
                         .child(
-                            text("Extensions that add issue sources, workflow steps, or status widgets will appear here.")
+                            text("Modules that add issue sources, workflow steps, or status widgets will appear here.")
                                 .text_size(px(12.0))
                                 .text_color(palette::text_muted()),
                         ),
@@ -4897,7 +4897,7 @@ fn extensions_tab() -> impl IntoElement {
                             label,
                             entry.description,
                             entry.enabled,
-                            move || store::toggle_extension(&entry_id),
+                            move || store::toggle_module(&entry_id),
                         ));
                     }
                 }

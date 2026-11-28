@@ -536,7 +536,7 @@ fn tab_button(
     tab: RunDetailTab,
     is_active: bool,
     badge_count: Option<usize>,
-    is_extension: bool,
+    is_module: bool,
 ) -> impl IntoElement {
     let mut row = view()
         .flex_row()
@@ -545,8 +545,8 @@ fn tab_button(
         .pb(px(9.0))
         .pt(px(2.0));
 
-    if is_extension {
-        row = row.child(icons::extension_puzzle(
+    if is_module {
+        row = row.child(icons::module_puzzle(
             12.5,
             if is_active {
                 palette::text_primary()
@@ -1166,7 +1166,7 @@ fn diff_file_card(
     card
 }
 
-// --- Coverage Extension Tab -------------------------------------------------------------
+// --- Coverage Module Tab ----------------------------------------------------------------
 
 fn coverage_tab_view(run: &WorkflowRunViewData) -> impl IntoElement {
     let mut table = view()
@@ -1190,14 +1190,14 @@ fn coverage_tab_view(run: &WorkflowRunViewData) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap(px(7.0))
-                        .child(icons::extension_puzzle(13.0, palette::text_secondary()))
+                        .child(icons::module_puzzle(13.0, palette::text_secondary()))
                         .child(
                             text("Test Coverage Report")
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette::text_primary()),
                         )
-                        .child(extension_pill()),
+                        .child(module_pill()),
                 )
                 .child(
                     text(if run.coverage.is_empty() {
@@ -1401,7 +1401,7 @@ fn step_inspector_panel() -> impl IntoElement {
                 .child(inspector_inputs_section(step))
                 // Outputs section
                 .child(inspector_outputs_section(step))
-                // Budget Guard extension card
+                // Budget Guard module card
                 .child(budget_guard_card(&run));
 
             if let Some((callout_title, callout_body)) = &step.next_callout {
@@ -1649,7 +1649,7 @@ fn budget_guard_card(run: &WorkflowRunViewData) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap(px(5.5))
-                        .child(icons::extension_puzzle(12.5, palette::text_secondary()))
+                        .child(icons::module_puzzle(12.5, palette::text_secondary()))
                         .child(
                             text("Budget Guard")
                                 .text_size(px(12.0))
@@ -1771,7 +1771,7 @@ fn inspector_kv_row(label: &'static str, value: String, monospace: bool) -> impl
         .child(val_el)
 }
 
-fn extension_pill() -> impl IntoElement {
+fn module_pill() -> impl IntoElement {
     view()
         .px(px(6.0))
         .py(px(1.5))
@@ -1780,7 +1780,7 @@ fn extension_pill() -> impl IntoElement {
         .border_1()
         .border_color(palette::divider_color())
         .child(
-            text("Extension")
+            text("Module")
                 .text_size(px(10.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_muted()),

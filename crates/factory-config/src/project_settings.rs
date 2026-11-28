@@ -156,8 +156,8 @@ pub enum ProjectSettingsError {
     EmptyEnvKey,
     #[error("environment variable '{0}' already exists")]
     DuplicateEnvKey(String),
-    #[error("no issue source extensions are installed")]
-    NoExtensionsInstalled,
+    #[error("no issue source modules are installed")]
+    NoModulesInstalled,
 }
 
 /// Complete settings state for a single project (initialized with realistic placeholder data).
@@ -640,7 +640,7 @@ impl ProjectSettings {
                     )
                 }
             }
-            IssueSourceKind::Extension => "No issue source extensions installed".to_owned(),
+            IssueSourceKind::Module => "No issue source modules installed".to_owned(),
         }
     }
 
@@ -742,7 +742,7 @@ impl ProjectSettings {
                     self.itsaplan_agent_member
                 )
             }
-            IssueSourceKind::Extension => "Managed by extension".to_owned(),
+            IssueSourceKind::Module => "Managed by a module".to_owned(),
         }
     }
 
@@ -761,8 +761,8 @@ impl ProjectSettings {
         &mut self,
         source: IssueSourceKind,
     ) -> Result<(), ProjectSettingsError> {
-        if source == IssueSourceKind::Extension {
-            return Err(ProjectSettingsError::NoExtensionsInstalled);
+        if source == IssueSourceKind::Module {
+            return Err(ProjectSettingsError::NoModulesInstalled);
         }
         self.issue_source = source;
         Ok(())
@@ -990,6 +990,19 @@ impl ProjectSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_source_saved_as_extension_loads_as_module() {
+        assert_eq!(
+            serde_json::from_str::<IssueSourceKind>(r#""extension""#).unwrap(),
+            IssueSourceKind::Module
+        );
+        assert_eq!(
+            serde_json::to_string(&IssueSourceKind::Module).unwrap(),
+            r#""module""#
+        );
+        assert_eq!(IssueSourceKind::Module.title(), "From a module");
+    }
 
     #[test]
     fn sample_api_gateway_matches_reference_project_settings_mockup() {

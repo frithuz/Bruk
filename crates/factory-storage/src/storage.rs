@@ -2029,7 +2029,7 @@ mod tests {
         assert!(!migrated.claude.connected);
         assert!(migrated.codex.is_none());
         assert!(migrated.openrouter_keys.is_empty());
-        assert!(migrated.extensions.entries.is_empty());
+        assert!(migrated.modules.entries.is_empty());
         assert_eq!(
             migrated.appearance.mode,
             factory_types::AppearanceMode::Dark

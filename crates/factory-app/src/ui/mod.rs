@@ -812,7 +812,7 @@ fn sidebar_deploy_watch_section() -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap(px(5.0))
-                        .child(icons::extension_puzzle(12.0, palette::text_muted()))
+                        .child(icons::module_puzzle(12.0, palette::text_muted()))
                         .child(
                             text("Deploy Watch")
                                 .text_size(px(11.5))
@@ -829,7 +829,7 @@ fn sidebar_deploy_watch_section() -> impl IntoElement {
                         .border_1()
                         .border_color(palette::divider_color())
                         .child(
-                            text("Extension")
+                            text("Module")
                                 .text_size(px(9.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::text_muted()),
@@ -1682,13 +1682,13 @@ fn workflow_run_footer_bar() -> impl IntoElement {
         }))
         .child(
             button()
-                .accessibility_label("Active extensions")
-                .on_press(|| store::open_preferences_tab(PreferencesTab::Extensions))
+                .accessibility_label("Active modules")
+                .on_press(|| store::open_preferences_tab(PreferencesTab::Modules))
                 .hover(|s| s.opacity(0.8))
                 .child(
                     text(move || {
-                        let count = store::active_workflow_run().active_extensions_count;
-                        format!("{count} extensions active")
+                        let count = store::active_workflow_run().active_modules_count;
+                        format!("{count} modules active")
                     })
                     .text_size(px(11.0))
                     .text_color(palette::text_muted()),

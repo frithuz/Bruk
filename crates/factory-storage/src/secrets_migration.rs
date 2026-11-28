@@ -316,7 +316,7 @@ pub fn migrate_plaintext_secrets(
     // Step 3: Inline MCP tokens (including disabled servers, App & Project)
     // -----------------------------------------------------------------------------------------
     // 3a: User-all-projects MCP servers -> App Env secrets (AllProjects, McpOnly)
-    let mut user_mcp_servers = prefs.extensions.mcp_servers.clone();
+    let mut user_mcp_servers = prefs.modules.mcp_servers.clone();
     let mut user_mcp_changed = false;
     for server in &mut user_mcp_servers {
         let extracted = extract_mcp_server_secrets(server, &mut all_taken_lower);
@@ -370,7 +370,7 @@ pub fn migrate_plaintext_secrets(
         }
     }
     if user_mcp_changed {
-        prefs.extensions.mcp_servers = user_mcp_servers;
+        prefs.modules.mcp_servers = user_mcp_servers;
         db.save_preferences(&prefs)?;
         prefs_dirty = true;
     }

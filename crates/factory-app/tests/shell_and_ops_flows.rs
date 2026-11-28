@@ -222,8 +222,8 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
         app.press("id:prefs-tab-general").unwrap();
         app.wait_for("Default landing view").unwrap();
 
-        app.press("id:prefs-tab-extensions").unwrap();
-        app.wait_for("Installed Extensions").unwrap();
+        app.press("id:prefs-tab-modules").unwrap();
+        app.wait_for("Installed Modules").unwrap();
         assert!(app.screen().shows("GitHub Issues & Pull Requests  v1.2.0"));
 
         app.press("id:prefs-tab-advanced").unwrap();
@@ -373,7 +373,7 @@ fn machines_stay_unreachable_without_the_machines_build_flag() {
 
         // Preferences has no Machines tab and does not offer Machines as a landing view.
         app.press_key("mod+,").unwrap();
-        app.wait_for("id:prefs-tab-extensions").unwrap();
+        app.wait_for("id:prefs-tab-modules").unwrap();
         assert!(!app.screen().matches("id:prefs-tab-machines").unwrap());
         app.press("id:prefs-tab-general").unwrap();
         app.wait_for("Default landing view").unwrap();
@@ -583,7 +583,7 @@ fn fresh_launch_without_demo_mode_shows_proper_empty_states_across_views() {
     assert!(!app.screen().shows("Answered today · 6"));
     assert!(!app.screen().shows("@vitest/coverage-v8"));
 
-    // Preferences shows unconfigured providers and no fake extensions.
+    // Preferences shows unconfigured providers and no fake modules.
     app.press_key("mod+,").unwrap();
     app.wait_for("No Codex account configured").unwrap();
     assert!(app.screen().shows("No OpenRouter keys configured"));
@@ -591,8 +591,8 @@ fn fresh_launch_without_demo_mode_shows_proper_empty_states_across_views() {
     assert!(!app.screen().shows("jonathan@garbee.me"));
     assert!(!app.screen().shows("Acme team"));
 
-    app.press("id:prefs-tab-extensions").unwrap();
-    app.wait_for("No extensions installed").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for("No modules installed").unwrap();
     assert!(!app.screen().shows("GitHub Issues & Pull Requests  v1.2.0"));
 
     app.press_window_close("preferences").unwrap();

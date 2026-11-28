@@ -238,9 +238,9 @@ fn issue_source_section(
                     token_editor_open,
                 ))
                 .child(source_option_card(
-                    "ps-source-extension",
-                    IssueSourceKind::Extension,
-                    selected_source == IssueSourceKind::Extension,
+                    "ps-source-module",
+                    IssueSourceKind::Module,
+                    selected_source == IssueSourceKind::Module,
                     true,
                     token_editor_open,
                 ))
