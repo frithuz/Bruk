@@ -22,7 +22,7 @@ Everything Bruk stores lives in one folder, `~/Bruk` by default:
 ├── projects/<name>/  Repositories Bruk cloned for you
 ├── runs/<run-id>/    Per-run step bundles and isolated git worktrees
 ├── chats/<chat-id>/  Per-chat agent instructions, Codex's isolated home, attachments, and the chat's worktree
-└── cache/modules/    Git modules fetched for .agents/bruk/bruk.yaml
+└── cache/modules/    Git definition packs fetched for .agents/bruk/bruk.yaml
 ```
 
 On first launch Bruk asks where to create this folder. Picking anything other than `~/Bruk`
@@ -138,7 +138,7 @@ Workflow steps and chats get MCP servers from three places, added together:
   when that file doesn't exist (never both). The format is the usual `mcpServers` object;
   remote servers can give their address as `url`, `serverUrl` or `httpUrl`.
 - **Yours for one project**: Project Settings › MCP servers.
-- **Yours for every project**: Preferences › Extensions.
+- **Yours for every project**: Preferences › Modules.
 
 Your servers only add to the project's: one with the same name as a project server is skipped,
 so a workflow always gets the project's definition. Put secrets in as `${VAR}` and set the
@@ -157,7 +157,7 @@ variable in Project Settings › Environment; values never land in a file or an 
 ```
 
 Project servers run commands from the repository, so they load only once you approve the file
-(Project Settings › MCP servers), and again after it changes. Preferences › Extensions can turn
+(Project Settings › MCP servers), and again after it changes. Preferences › Modules can turn
 project servers off altogether. Bruk reads the file from the project's checkout when a run or
 turn starts, never from a run's worktree, so one step can't give the next new servers.
 

@@ -420,7 +420,7 @@ fn antigravity_probe_outcome(probe: &AntigravityCliProbe) -> &'static str {
     }
 }
 
-/// Loads a project's definitions catalog, caching git modules in the Bruk folder.
+/// Loads a project's definitions catalog, caching git definition packs in the Bruk folder.
 fn load_catalog(home: Option<&BrukHome>, project_root: &Path) -> BrukCatalog {
     let options = CatalogLoadOptions {
         module_cache_dir: home.map(BrukHome::module_cache_dir),
@@ -3377,7 +3377,7 @@ impl AppState {
         factory_config::mcp::McpSources::gather(
             &factory_config::mcp::load_project_mcp(project_root),
             settings,
-            &self.preferences.extensions,
+            &self.preferences.modules,
         )
     }
 
@@ -9994,8 +9994,8 @@ pub fn available_machine_project_names() -> Vec<String> {
 
 pub fn toggle_allow_project_mcp_servers() {
     state().update(|s| {
-        s.preferences.extensions.allow_project_mcp_servers =
-            !s.preferences.extensions.allow_project_mcp_servers;
+        s.preferences.modules.allow_project_mcp_servers =
+            !s.preferences.modules.allow_project_mcp_servers;
         s.persist_preferences();
     });
 }
@@ -10032,14 +10032,14 @@ pub fn project_mcp_overview() -> ProjectMcpOverview {
             .unwrap_or_default();
         let settings = s.project_settings.get(&name);
         let sources =
-            factory_config::mcp::McpSources::gather(&state, settings, &s.preferences.extensions);
+            factory_config::mcp::McpSources::gather(&state, settings, &s.preferences.modules);
         let approved = sources.project_trusted();
         ProjectMcpOverview {
             changed_since_approval: !approved
                 && sources.approved_fingerprint.is_some()
                 && state.config().is_some(),
             state,
-            allow_project_servers: s.preferences.extensions.allow_project_mcp_servers,
+            allow_project_servers: s.preferences.modules.allow_project_mcp_servers,
             approved,
             project_extras: sources.project_extras,
             user_extras: sources.user_extras,
@@ -10048,7 +10048,7 @@ pub fn project_mcp_overview() -> ProjectMcpOverview {
 }
 
 pub fn user_mcp_servers() -> Vec<factory_config::mcp::McpServerDef> {
-    state().with(|s| s.preferences.extensions.mcp_servers.clone())
+    state().with(|s| s.preferences.modules.mcp_servers.clone())
 }
 
 /// Approves the project's current MCP file, so its servers load until it changes.
@@ -10243,7 +10243,7 @@ pub fn add_mcp_server_with_secret_lines(
                         s.persist_active_project_settings();
                     }
                     McpServerScope::User => {
-                        let servers = &mut s.preferences.extensions.mcp_servers;
+                        let servers = &mut s.preferences.modules.mcp_servers;
                         match servers.iter_mut().find(|x| x.name == server.name) {
                             Some(existing) => *existing = server,
                             None => servers.push(server),
@@ -10270,10 +10270,7 @@ pub fn remove_mcp_server(scope: McpServerScope, name: &str) {
             }
         }
         McpServerScope::User => {
-            s.preferences
-                .extensions
-                .mcp_servers
-                .retain(|x| x.name != name);
+            s.preferences.modules.mcp_servers.retain(|x| x.name != name);
             s.preferences_feedback = Some(format!("Removed MCP server '{name}'."));
             s.persist_preferences();
         }
@@ -10296,7 +10293,7 @@ pub fn toggle_mcp_server(scope: McpServerScope, name: &str) {
         McpServerScope::User => {
             if let Some(server) = s
                 .preferences
-                .extensions
+                .modules
                 .mcp_servers
                 .iter_mut()
                 .find(|x| x.name == name)
@@ -10338,7 +10335,7 @@ pub fn apply_mcp_fix(project_name: Option<&str>, fix: &factory_config::mcp::McpF
         | McpFix::EditExtra {
             origin: McpOrigin::UserExtra,
             ..
-        } => open_preferences_tab(PreferencesTab::Extensions),
+        } => open_preferences_tab(PreferencesTab::Modules),
         McpFix::ChangeProvider | McpFix::None => {}
     }
 }
@@ -10570,9 +10567,9 @@ pub fn inbox_dismiss_setup_item() {
     }
 }
 
-pub fn toggle_extension(id: &str) {
+pub fn toggle_module(id: &str) {
     state().update(|s| {
-        s.preferences.toggle_extension(id);
+        s.preferences.toggle_module(id);
         s.persist_preferences();
     });
 }
@@ -13144,7 +13141,7 @@ pub fn projects_using_github_pat(secret_id: &str) -> Vec<String> {
 pub fn mcp_servers_referencing_var(var_name: &str) -> Vec<String> {
     state().with(|s| {
         let mut names = BTreeSet::new();
-        for server in &s.preferences.extensions.mcp_servers {
+        for server in &s.preferences.modules.mcp_servers {
             if server.env_references().iter().any(|r| r == var_name) {
                 names.insert(format!("{} (all projects)", server.name));
             }
@@ -13262,7 +13259,7 @@ pub fn active_project_needed_mcp_vars() -> Vec<NeededMcpVarView> {
                 }
             }
         }
-        for server in &s.preferences.extensions.mcp_servers {
+        for server in &s.preferences.modules.mcp_servers {
             if !server.disabled {
                 for var in server.env_references() {
                     by_var.entry(var).or_default().push(server.name.clone());
@@ -14470,7 +14467,7 @@ mod tests {
         assert_eq!(demo.preferences.openrouter_keys.len(), 2);
         assert!(demo.preferences.claude.connected);
 
-        // Saving preferences while in Demo Mode must NOT leak sample providers/extensions to SQLite.
+        // Saving preferences while in Demo Mode must NOT leak sample providers/modules to SQLite.
         demo.preferences.appearance.mode = AppearanceMode::Dark;
         demo.persist_preferences();
         let saved_in_db = db.load_preferences().unwrap().unwrap();
@@ -14479,7 +14476,7 @@ mod tests {
         assert!(!saved_in_db.claude.connected);
         assert!(saved_in_db.codex.is_none());
         assert!(saved_in_db.openrouter_keys.is_empty());
-        assert!(saved_in_db.extensions.entries.is_empty());
+        assert!(saved_in_db.modules.entries.is_empty());
 
         // Registering a real project and disabling Demo Mode preserves the real project with empty queues.
         db.register_project("real-app", "/workspace/real-app", "main", "")

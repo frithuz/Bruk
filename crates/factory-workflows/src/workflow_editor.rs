@@ -28,7 +28,9 @@ pub enum PaletteCategory {
     Control,
     Composites,
     Issues,
-    FromExtensions,
+    /// Was `from_extensions` before Extensions were renamed to Modules.
+    #[serde(alias = "from_extensions")]
+    FromModules,
 }
 
 impl PaletteCategory {
@@ -37,7 +39,7 @@ impl PaletteCategory {
         Self::Control,
         Self::Composites,
         Self::Issues,
-        Self::FromExtensions,
+        Self::FromModules,
     ];
 
     pub fn label(self) -> &'static str {
@@ -46,7 +48,7 @@ impl PaletteCategory {
             Self::Control => "Control",
             Self::Composites => "Composites",
             Self::Issues => "Issues",
-            Self::FromExtensions => "From extensions",
+            Self::FromModules => "From modules",
         }
     }
 }
@@ -68,7 +70,9 @@ pub enum StepTypeKind {
     CompositeTwoModelReview,
     CommentOnIssue,
     SetIssueStatus,
-    ExtensionPostUpdate,
+    /// Was `extension_post_update` before Extensions were renamed to Modules.
+    #[serde(alias = "extension_post_update")]
+    ModulePostUpdate,
 }
 
 impl StepTypeKind {
@@ -86,7 +90,7 @@ impl StepTypeKind {
         Self::CompositeTwoModelReview,
         Self::CommentOnIssue,
         Self::SetIssueStatus,
-        Self::ExtensionPostUpdate,
+        Self::ModulePostUpdate,
     ];
 
     pub fn category(self) -> PaletteCategory {
@@ -101,7 +105,7 @@ impl StepTypeKind {
             | Self::CompositeReviewAndOpenPr
             | Self::CompositeTwoModelReview => PaletteCategory::Composites,
             Self::CommentOnIssue | Self::SetIssueStatus => PaletteCategory::Issues,
-            Self::ExtensionPostUpdate => PaletteCategory::FromExtensions,
+            Self::ModulePostUpdate => PaletteCategory::FromModules,
         }
     }
 
@@ -120,7 +124,7 @@ impl StepTypeKind {
             Self::CompositeTwoModelReview => "Two-model review",
             Self::CommentOnIssue => "Comment on issue",
             Self::SetIssueStatus => "Set issue status",
-            Self::ExtensionPostUpdate => "Post update",
+            Self::ModulePostUpdate => "Post update",
         }
     }
 
@@ -139,7 +143,7 @@ impl StepTypeKind {
             Self::CompositeTwoModelReview => "Review Kit · diff → findings",
             Self::CommentOnIssue => "Uses the project's issue source",
             Self::SetIssueStatus => "Label or column",
-            Self::ExtensionPostUpdate => "Chat Notifier",
+            Self::ModulePostUpdate => "Chat Notifier",
         }
     }
 
@@ -159,7 +163,7 @@ impl StepTypeKind {
             | Self::CompositeTwoModelReview => None,
             Self::CommentOnIssue => Some("Co"),
             Self::SetIssueStatus => Some("St"),
-            Self::ExtensionPostUpdate => Some("CN"),
+            Self::ModulePostUpdate => Some("CN"),
         }
     }
 
@@ -187,7 +191,7 @@ impl StepTypeKind {
             Self::CompositeTwoModelReview => "Review Kit",
             Self::CommentOnIssue => "Issue source",
             Self::SetIssueStatus => "Issue source",
-            Self::ExtensionPostUpdate => "Chat Notifier",
+            Self::ModulePostUpdate => "Chat Notifier",
         }
     }
 
@@ -206,7 +210,7 @@ impl StepTypeKind {
             Self::CompositeTwoModelReview => "wfe-palette-comp-two-model",
             Self::CommentOnIssue => "wfe-palette-comment-issue",
             Self::SetIssueStatus => "wfe-palette-set-issue-status",
-            Self::ExtensionPostUpdate => "wfe-palette-post-update",
+            Self::ModulePostUpdate => "wfe-palette-post-update",
         }
     }
 
@@ -1998,7 +2002,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             name: step.name.clone(),
             prompt: step.detail.clone(),
         }),
-        StepTypeKind::CommentOnIssue | StepTypeKind::ExtensionPostUpdate => {
+        StepTypeKind::CommentOnIssue | StepTypeKind::ModulePostUpdate => {
             WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
                 id: step.id.clone(),
                 name: step.name.clone(),
@@ -2252,7 +2256,7 @@ mod tests {
         assert!(report.is_valid);
         assert!(report.summary.contains("6 steps"));
 
-        let new_id = doc.add_from_palette(StepTypeKind::ExtensionPostUpdate);
+        let new_id = doc.add_from_palette(StepTypeKind::ModulePostUpdate);
         assert_eq!(doc.total_step_count(), 7);
         assert_eq!(doc.selected, EditorSelection::Step(new_id.clone()));
         assert_eq!(doc.step_number(&new_id), Some(7));
@@ -2262,9 +2266,22 @@ mod tests {
     }
 
     #[test]
+    fn palette_names_saved_before_the_modules_rename_still_load() {
+        assert_eq!(
+            serde_json::from_str::<PaletteCategory>(r#""from_extensions""#).unwrap(),
+            PaletteCategory::FromModules
+        );
+        assert_eq!(
+            serde_json::from_str::<StepTypeKind>(r#""extension_post_update""#).unwrap(),
+            StepTypeKind::ModulePostUpdate
+        );
+        assert_eq!(PaletteCategory::FromModules.label(), "From modules");
+    }
+
+    #[test]
     fn palette_search_filters_by_title_subtitle_and_category() {
         assert!(StepTypeKind::CodexTask.matches_query("codex"));
-        assert!(StepTypeKind::ExtensionPostUpdate.matches_query("chat notifier"));
+        assert!(StepTypeKind::ModulePostUpdate.matches_query("chat notifier"));
         assert!(StepTypeKind::ApprovalGate.matches_query("control"));
         assert!(!StepTypeKind::ClaudeTask.matches_query("chat notifier"));
     }

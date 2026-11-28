@@ -6,7 +6,7 @@
 //! ├── bruk.db           SQLite: projects, preferences, project settings, secrets, run history
 //! ├── projects/<name>/  Repositories Bruk cloned for you
 //! ├── runs/<run-id>/    Per-run step bundles and isolated git worktrees
-//! └── cache/modules/    Git modules fetched for `.agents/bruk/bruk.yaml`
+//! └── cache/modules/    Git definition packs fetched for `.agents/bruk/bruk.yaml`
 //! ```
 //!
 //! External projects (clones that already exist elsewhere on disk) stay where they are;
@@ -43,7 +43,7 @@ pub const HOME_PROJECTS_DIR: &str = "projects";
 pub const HOME_RUNS_DIR: &str = "runs";
 /// Per-chat runtime files (agent instructions, Codex's isolated home) inside the Bruk folder.
 pub const HOME_CHATS_DIR: &str = "chats";
-/// Directory holding fetched git modules.
+/// Directory holding fetched git definition packs (`modules:` in `bruk.yaml`).
 pub const HOME_MODULE_CACHE_DIR: &str = "cache/modules";
 
 const LOCATOR_APP_DIR: &str = "Bruk";

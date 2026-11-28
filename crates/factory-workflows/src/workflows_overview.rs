@@ -229,7 +229,8 @@ pub struct WorkflowOverviewEntry {
 }
 
 impl WorkflowOverviewEntry {
-    /// Returns a compact layer badge (`Built-in`, `Module · <name>`, `Project`) for catalog workflows.
+    /// Returns a compact layer badge (`Built-in`, `Definition pack · <name>`, `Project`) for
+    /// catalog workflows.
     pub fn origin_badge(&self) -> Option<String> {
         self.origin.as_ref().map(DefinitionOrigin::badge_label)
     }

@@ -1,4 +1,4 @@
-//! MCP server UI shared by Project Settings › MCP servers, Preferences › Extensions, chats,
+//! MCP server UI shared by Project Settings › MCP servers, Preferences › Modules, chats,
 //! workflow runs and the Inbox: the project's tracked servers and their approval, the user's own
 //! servers, and the banner shown when a server doesn't reach an agent.
 
@@ -166,7 +166,7 @@ fn project_file_card(overview: &store::ProjectMcpOverview) -> View {
         ProjectMcpState::Loaded(config) => {
             if !overview.allow_project_servers {
                 card = card.child(divider()).child(problem_row(
-                    "Project MCP servers are turned off in Preferences › Extensions.",
+                    "Project MCP servers are turned off in Preferences › Modules.",
                 ));
             } else if overview.changed_since_approval {
                 card = card.child(divider()).child(problem_row(
@@ -256,9 +256,9 @@ fn approval_control(overview: &store::ProjectMcpOverview) -> AnyElement {
     }
 }
 
-// --- Preferences › Extensions -------------------------------------------------------------
+// --- Preferences › Modules ----------------------------------------------------------------
 
-/// The user's servers for every project, for Preferences › Extensions.
+/// The user's servers for every project, for Preferences › Modules.
 pub fn user_mcp_servers_section() -> impl IntoElement {
     let form = AddServerForm::new();
     view().gap(px(12.0)).child(dynamic(move || {

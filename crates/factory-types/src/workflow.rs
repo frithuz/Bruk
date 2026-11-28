@@ -9,7 +9,9 @@ pub enum IssueSourceKind {
     #[default]
     GitHubIssues,
     ItsAPlan,
-    Extension,
+    /// Was `extension` before Extensions were renamed to Modules.
+    #[serde(alias = "extension")]
+    Module,
 }
 
 impl IssueSourceKind {
@@ -17,7 +19,7 @@ impl IssueSourceKind {
         match self {
             Self::GitHubIssues => "GH",
             Self::ItsAPlan => "IP",
-            Self::Extension => "+",
+            Self::Module => "+",
         }
     }
 
@@ -25,7 +27,7 @@ impl IssueSourceKind {
         match self {
             Self::GitHubIssues => "GitHub Issues",
             Self::ItsAPlan => "itsaplan",
-            Self::Extension => "From an extension",
+            Self::Module => "From a module",
         }
     }
 
@@ -33,7 +35,7 @@ impl IssueSourceKind {
         match self {
             Self::GitHubIssues => "Issues and labels from one repository",
             Self::ItsAPlan => "Work items delegated to an agent member",
-            Self::Extension => "No issue source extensions installed",
+            Self::Module => "No issue source modules installed",
         }
     }
 }

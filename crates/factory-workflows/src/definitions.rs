@@ -4,10 +4,14 @@
 //! user-global layer so workflow behavior never drifts across developer machines:
 //!
 //! 1. **Built-in** (`builtin/*`) — embedded into `factory-core`.
-//! 2. **Modules** (`<module>/*`) — explicitly declared in `<project>/.agents/bruk/bruk.yaml`.
+//! 2. **Definition packs** (`<pack>/*`) — explicitly declared under `modules:` in
+//!    `<project>/.agents/bruk/bruk.yaml`. The YAML key keeps its name for backward
+//!    compatibility; everywhere else these are definition packs, not to be confused with
+//!    installed Bruk modules.
 //! 3. **Project** (`project/*`) — `<project>/.agents/bruk/`.
 //!
-//! Precedence for unqualified references is `Project > Modules (last declared wins) > Built-in`.
+//! Precedence for unqualified references is
+//! `Project > Definition packs (last declared wins) > Built-in`.
 //! Qualified references (`<namespace>/<id>`) pin an exact layer.
 
 use std::{
@@ -36,7 +40,7 @@ pub const BRUK_COMPOSITES_SUBDIR: &str = "composites";
 pub const BRUK_AGENTS_SUBDIR: &str = "agents";
 /// Relative directory for project skills inside [`BRUK_CONFIG_DIR`].
 pub const BRUK_SKILLS_SUBDIR: &str = "skills";
-/// Manifest filename inside a project or module Bruk config root.
+/// Manifest filename inside a project or definition pack Bruk config root.
 pub const BRUK_MANIFEST_FILE: &str = "bruk.yaml";
 /// Namespace assigned to built-in definitions embedded in Bruk.
 pub const BUILTIN_NAMESPACE: &str = "builtin";
@@ -93,7 +97,7 @@ const BUILTIN_WORKFLOW_FILES: &[(&str, &str)] = &[
 pub enum CatalogError {
     #[error("invalid identifier '{0}': expected lowercase letters, digits, '-' or '_'")]
     InvalidIdentifier(String),
-    #[error("invalid namespace '{0}': reserved or malformed module name")]
+    #[error("invalid namespace '{0}': reserved or malformed definition pack name")]
     InvalidModuleName(String),
     #[error("failed to read '{path}': {source}")]
     ReadFile {
@@ -113,7 +117,7 @@ pub enum CatalogError {
     YamlSerialize(String),
     #[error("invalid Markdown frontmatter in '{path}': {message}")]
     Frontmatter { path: String, message: String },
-    #[error("module '{name}' could not be loaded: {message}")]
+    #[error("definition pack '{name}' could not be loaded: {message}")]
     ModuleLoad { name: String, message: String },
     #[error("agent '{0}' was not found in catalog")]
     AgentNotFound(String),
@@ -140,7 +144,7 @@ pub enum DefinitionOrigin {
 }
 
 impl DefinitionOrigin {
-    /// Canonical namespace for this layer (`"builtin"`, module name, or `"project"`).
+    /// Canonical namespace for this layer (`"builtin"`, definition pack name, or `"project"`).
     pub fn namespace(&self) -> &str {
         match self {
             Self::BuiltIn => BUILTIN_NAMESPACE,
@@ -153,7 +157,7 @@ impl DefinitionOrigin {
     pub fn badge_label(&self) -> String {
         match self {
             Self::BuiltIn => "Built-in".to_owned(),
-            Self::Module { name, .. } => format!("Module · {name}"),
+            Self::Module { name, .. } => format!("Definition pack · {name}"),
             Self::Project { .. } => "Project".to_owned(),
         }
     }
@@ -226,11 +230,12 @@ fn default_max_attempts() -> u32 {
     3
 }
 
-/// Project or module manifest loaded from `<project>/.agents/bruk/bruk.yaml`.
+/// Project or definition pack manifest loaded from `<project>/.agents/bruk/bruk.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrukManifest {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
+    /// Definition packs, read from the `modules:` key (named so for backward compatibility).
     #[serde(default)]
     pub modules: Vec<ModuleDecl>,
 }
@@ -244,20 +249,20 @@ impl Default for BrukManifest {
     }
 }
 
-/// One shared module dependency declared in `bruk.yaml`.
+/// One definition pack declared under `modules:` in `bruk.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleDecl {
     pub name: String,
     pub source: ModuleSource,
 }
 
-/// Where a shared module's definitions are loaded from.
+/// Where a definition pack's definitions are loaded from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ModuleSource {
     /// Local directory path (relative paths resolve against the project root).
     Path { path: String },
-    /// Git repository (cloned/fetched into Bruk's module cache).
+    /// Git repository (cloned/fetched into Bruk's definition pack cache).
     Git {
         git: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,15 +292,16 @@ impl ModuleSource {
     }
 }
 
-/// Policy controlling whether git modules may hit the network when loading a catalog.
+/// Policy controlling whether git definition packs may hit the network when loading a catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ModuleFetchPolicy {
-    /// Never invoke `git clone`/`git fetch`; only load already-cached git modules and local paths.
+    /// Never invoke `git clone`/`git fetch`; only load already-cached git definition packs and
+    /// local paths.
     #[default]
     CacheOnly,
-    /// Clone missing git modules into the cache directory if not yet present.
+    /// Clone missing git definition packs into the cache directory if not yet present.
     FetchIfMissing,
-    /// Fetch and update cached git modules before loading.
+    /// Fetch and update cached git definition packs before loading.
     Refresh,
 }
 
@@ -303,7 +309,8 @@ pub enum ModuleFetchPolicy {
 #[derive(Debug, Clone, Default)]
 pub struct CatalogLoadOptions {
     pub module_fetch_policy: ModuleFetchPolicy,
-    /// Override cache directory for git modules (defaults to `<Bruk folder>/cache/modules`).
+    /// Override cache directory for git definition packs (defaults to
+    /// `<Bruk folder>/cache/modules`).
     pub module_cache_dir: Option<PathBuf>,
 }
 
@@ -924,7 +931,7 @@ pub struct CatalogDiagnostic {
     pub message: String,
 }
 
-/// Status summary for a module declared in `bruk.yaml`.
+/// Status summary for a definition pack declared in `bruk.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadedModuleInfo {
     pub name: String,
@@ -934,7 +941,7 @@ pub struct LoadedModuleInfo {
     pub error: Option<String>,
 }
 
-/// Unified 3-layer catalog (`Built-in -> Modules -> Project`) for one project.
+/// Unified 3-layer catalog (`Built-in -> Definition packs -> Project`) for one project.
 #[derive(Debug, Clone, Default)]
 pub struct BrukCatalog {
     pub project_root: Option<PathBuf>,
@@ -966,13 +973,14 @@ impl BrukCatalog {
         catalog
     }
 
-    /// Loads the full 3-layer catalog (`Built-in -> Modules -> Project`) for `project_root`
-    /// using cached modules (no network calls).
+    /// Loads the full 3-layer catalog (`Built-in -> Definition packs -> Project`) for
+    /// `project_root` using cached definition packs (no network calls).
     pub fn load_for_project(project_root: impl AsRef<Path>) -> Self {
         Self::load_for_project_with_options(project_root, &CatalogLoadOptions::default())
     }
 
-    /// Loads the full 3-layer catalog for `project_root` with explicit module fetch options.
+    /// Loads the full 3-layer catalog for `project_root` with explicit definition pack fetch
+    /// options.
     pub fn load_for_project_with_options(
         project_root: impl AsRef<Path>,
         options: &CatalogLoadOptions,
@@ -1012,7 +1020,8 @@ impl BrukCatalog {
             }
         }
 
-        // Layer 2: Modules explicitly declared in `<project>/.agents/bruk/bruk.yaml`.
+        // Layer 2: Definition packs declared under `modules:` in
+        // `<project>/.agents/bruk/bruk.yaml`.
         let modules = catalog.manifest.modules.clone();
         for module in modules {
             if let Err(err) = validate_module_name(&module.name) {
@@ -1529,7 +1538,8 @@ impl BrukCatalog {
         }
 
         // Unqualified self-ID `extends` (e.g. `project/implementer` extending `implementer`):
-        // walk strictly lower layers (earlier modules, then builtin) so it doesn't self-cycle.
+        // walk strictly lower layers (earlier definition packs, then builtin) so it doesn't
+        // self-cycle.
         let lower_namespaces = self.lower_namespaces_for(&child.origin);
         for ns in lower_namespaces {
             let key = format!("{ns}/{}", parsed.id);
@@ -1870,7 +1880,7 @@ fn resolve_module_directory(
             if trimmed.is_empty() {
                 return Err(CatalogError::ModuleLoad {
                     name: module.name.clone(),
-                    message: "module path cannot be empty".to_owned(),
+                    message: "definition pack path cannot be empty".to_owned(),
                 });
             }
             let raw = PathBuf::from(trimmed);
@@ -1904,7 +1914,7 @@ fn resolve_module_directory(
                     return Err(CatalogError::ModuleLoad {
                         name: module.name.clone(),
                         message: format!(
-                            "git module '{}' is not cached locally yet (expected {})",
+                            "git definition pack '{}' is not cached locally yet (expected {})",
                             git,
                             repo_dir.display()
                         ),
@@ -1912,7 +1922,7 @@ fn resolve_module_directory(
                 }
                 fs::create_dir_all(&cache_root).map_err(|err| CatalogError::ModuleLoad {
                     name: module.name.clone(),
-                    message: format!("failed to create module cache dir: {err}"),
+                    message: format!("failed to create definition pack cache dir: {err}"),
                 })?;
                 run_git(
                     &cache_root,
@@ -1955,7 +1965,7 @@ fn resolve_module_directory(
                 return Err(CatalogError::ModuleLoad {
                     name: module.name.clone(),
                     message: format!(
-                        "module directory '{}' was not found inside git repository",
+                        "definition pack directory '{}' was not found inside git repository",
                         target_dir.display()
                     ),
                 });
@@ -1965,7 +1975,7 @@ fn resolve_module_directory(
     }
 }
 
-/// Default cache directory for fetched git modules: `<Bruk folder>/cache/modules`
+/// Default cache directory for fetched git definition packs: `<Bruk folder>/cache/modules`
 /// (never holds user-authored definitions).
 pub fn default_module_cache_dir() -> Result<PathBuf, CatalogError> {
     factory_config::bruk_home::resolve_system_home()
@@ -2238,7 +2248,7 @@ mod tests {
         let project = temp.path().join("my-repo");
         let module_dir = temp.path().join("acme-module");
 
-        // Module defines a custom reviewer and a new skill.
+        // Definition pack defines a custom reviewer and a new skill.
         fs::create_dir_all(module_dir.join("agents")).unwrap();
         fs::create_dir_all(module_dir.join("skills")).unwrap();
         fs::write(
@@ -2252,7 +2262,8 @@ mod tests {
         )
         .unwrap();
 
-        // Project declares the module and adds its own workflow + additive agent extension.
+        // Project declares the definition pack and adds its own workflow + additive agent
+        // extension.
         let project_bruk = project.join(BRUK_CONFIG_DIR);
         fs::create_dir_all(project_bruk.join("agents")).unwrap();
         fs::create_dir_all(project_bruk.join("workflows")).unwrap();

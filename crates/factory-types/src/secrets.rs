@@ -412,7 +412,7 @@ pub enum McpFix {
     SetEnvVar(String),
     /// Open Project Settings › MCP Servers to review and approve the project file.
     ApproveProjectServers,
-    /// Open Preferences › Extensions to turn project servers back on.
+    /// Open Preferences › Modules to turn project servers back on.
     AllowProjectServers,
     /// Open the editor for one of the user's own servers.
     EditExtra {
@@ -433,7 +433,7 @@ impl McpFix {
         match self {
             Self::SetEnvVar(_) => Some("Set Variable…"),
             Self::ApproveProjectServers => Some("Review Servers…"),
-            Self::AllowProjectServers => Some("Open Extensions…"),
+            Self::AllowProjectServers => Some("Open Modules…"),
             Self::EditExtra { .. } => Some("Edit Server…"),
             Self::EditProjectFile(_) | Self::InstallCommand(_) => Some("Open MCP Servers…"),
             Self::ChangeProvider | Self::None => None,

@@ -117,8 +117,8 @@ pub fn machines_toolbar(color: impl IntoReactive<AdaptiveColor>) -> impl IntoEle
     .text_color(color)
 }
 
-/// Puzzle piece icon for the Preferences Extensions tab.
-pub fn extensions(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+/// Puzzle piece icon for the Preferences Modules tab.
+pub fn modules(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 4.2a1.7 1.7 0 0 1 3.4 0h3.3a1.3 1.3 0 0 1 1.3 1.3v3.3a1.7 1.7 0 0 1 0 3.4v3.3a1.3 1.3 0 0 1-1.3 1.3H5.5a1.3 1.3 0 0 1-1.3-1.3V5.5a1.3 1.3 0 0 1 1.3-1.3h2Z"/></svg>"#,
         20.0,
@@ -396,8 +396,8 @@ pub fn clock_progress(size_px: f32, color: impl IntoReactive<AdaptiveColor>) -> 
     .text_color(color)
 }
 
-/// Compact puzzle piece icon for extension-contributed tabs, cards, and sidebar widgets.
-pub fn extension_puzzle(size_px: f32, color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
+/// Compact puzzle piece icon for module-contributed tabs, cards, and sidebar widgets.
+pub fn module_puzzle(size_px: f32, color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M6.2 3.3a1.3 1.3 0 0 1 2.6 0h2.4a1 1 0 0 1 1 1v2.4a1.3 1.3 0 0 1 0 2.6v2.4a1 1 0 0 1-1 1H4.8a1 1 0 0 1-1-1V4.3a1 1 0 0 1 1-1h1.4Z"/></svg>"#,
         size_px,

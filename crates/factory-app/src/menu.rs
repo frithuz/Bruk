@@ -20,8 +20,8 @@ use nsh_core::{
 
 use crate::store;
 
-/// Inline SVG puzzle-piece template icon for "From extensions" section headers.
-const EXTENSIONS_ICON_URI: &str = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyMCAyMCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJibGFjayIgc3Ryb2tlLXdpZHRoPSIxLjUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBhdGggZD0iTTcuNSA0LjJhMS43IDEuNyAwIDAgMSAzLjQgMGgzLjNhMS4zIDEuMyAwIDAgMSAxLjMgMS4zdjMuM2ExLjcgMS43IDAgMCAxIDAgMy40djMuM2ExLjMgMS4zIDAgMCAxLTEuMyAxLjNINS41YTEuMyAxLjMgMCAwIDEtMS4zLTEuM1Y1LjVhMS4zIDEuMyAwIDAgMSAxLjMtMS4zaDJaIi8+PC9zdmc+";
+/// Inline SVG puzzle-piece template icon for "From modules" section headers.
+const MODULES_ICON_URI: &str = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyMCAyMCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJibGFjayIgc3Ryb2tlLXdpZHRoPSIxLjUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBhdGggZD0iTTcuNSA0LjJhMS43IDEuNyAwIDAgMSAzLjQgMGgzLjNhMS4zIDEuMyAwIDAgMSAxLjMgMS4zdjMuM2ExLjcgMS43IDAgMCAxIDAgMy40djMuM2ExLjMgMS4zIDAgMCAxLTEuMyAxLjNINS41YTEuMyAxLjMgMCAwIDEtMS4zLTEuM1Y1LjVhMS4zIDEuMyAwIDAgMSAxLjMtMS4zaDJaIi8+PC9zdmc+";
 
 /// Minimal reactive slice of application state that affects the menu bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,8 +147,8 @@ fn app_menu(snapshot: &MenuSnapshot) -> MenuItem {
             MenuItem::new("Settings…")
                 .shortcut("mod+,")
                 .on_select(store::open_preferences),
-            MenuItem::new("Extensions…")
-                .on_select(|| store::open_preferences_tab(PreferencesTab::Extensions)),
+            MenuItem::new("Modules…")
+                .on_select(|| store::open_preferences_tab(PreferencesTab::Modules)),
             MenuItem::separator(),
             MenuItem::new("Demo Mode")
                 .checked(snapshot.demo_mode)
@@ -294,7 +294,7 @@ fn view_menu(snapshot: &MenuSnapshot) -> MenuItem {
                 .shortcut("ctrl+cmd+f")
                 .on_select(move || toggle_full_screen(is_full_screen)),
             MenuItem::separator(),
-            from_extensions_header(),
+            from_modules_header(),
             MenuItem::new("Coverage")
                 .shortcut("mod+4")
                 .disabled(!snapshot.on_workflow_run)
@@ -362,7 +362,7 @@ fn workflow_menu(snapshot: &MenuSnapshot) -> MenuItem {
                 .disabled(!snapshot.on_workflow_editor)
                 .on_select(store::toggle_workflow_editor_history),
             MenuItem::separator(),
-            from_extensions_header(),
+            from_modules_header(),
             MenuItem::new("Post Update to Chat").disabled(true),
         ],
     )
@@ -412,7 +412,7 @@ fn run_menu(snapshot: &MenuSnapshot) -> MenuItem {
                 .disabled(!snapshot.has_projects)
                 .on_select(open_run_history),
             MenuItem::separator(),
-            from_extensions_header(),
+            from_modules_header(),
             MenuItem::new("Set Run Budget…").disabled(true),
         ],
     )
@@ -455,16 +455,16 @@ fn help_menu() -> MenuItem {
         [
             MenuItem::new("Bruk Help").disabled(true),
             MenuItem::new("Workflow Reference").disabled(true),
-            MenuItem::new("Extension API").disabled(true),
+            MenuItem::new("Module API").disabled(true),
             MenuItem::separator(),
             MenuItem::new("Report an Issue…").disabled(true),
         ],
     )
 }
 
-fn from_extensions_header() -> MenuItem {
-    MenuItem::new("From extensions")
-        .icon(EXTENSIONS_ICON_URI)
+fn from_modules_header() -> MenuItem {
+    MenuItem::new("From modules")
+        .icon(MODULES_ICON_URI)
         .disabled(true)
 }
 

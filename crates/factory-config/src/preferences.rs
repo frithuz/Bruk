@@ -37,7 +37,9 @@ pub enum PreferencesTab {
     Providers,
     Secrets,
     Machines,
-    Extensions,
+    /// Was `extensions` before Extensions were renamed to Modules.
+    #[serde(alias = "extensions")]
+    Modules,
     Advanced,
 }
 
@@ -48,7 +50,7 @@ impl PreferencesTab {
         Self::Providers,
         Self::Secrets,
         Self::Machines,
-        Self::Extensions,
+        Self::Modules,
         Self::Advanced,
     ];
 
@@ -72,7 +74,7 @@ impl PreferencesTab {
             Self::Providers => "Providers",
             Self::Secrets => "Secrets",
             Self::Machines => "Machines",
-            Self::Extensions => "Extensions",
+            Self::Modules => "Modules",
             Self::Advanced => "Advanced",
         }
     }
@@ -377,9 +379,9 @@ impl Default for MachinesSettings {
     }
 }
 
-/// One toggleable integration or extension entry.
+/// One installed module listed in Preferences › Modules, which can be turned on or off.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExtensionEntry {
+pub struct ModuleEntry {
     pub id: String,
     pub name: String,
     pub description: String,
@@ -387,26 +389,26 @@ pub struct ExtensionEntry {
     pub enabled: bool,
 }
 
-/// Extensions and tool integration preferences.
+/// Preferences › Modules: installed modules and tool integrations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExtensionsSettings {
+pub struct ModulesSettings {
     /// Whether projects' tracked MCP servers may load at all (each project's file still needs
     /// approving).
     pub allow_project_mcp_servers: bool,
-    pub entries: Vec<ExtensionEntry>,
+    pub entries: Vec<ModuleEntry>,
     /// Servers this user adds to every project.
     #[serde(default)]
     pub mcp_servers: Vec<crate::mcp::McpServerDef>,
 }
 
-impl Default for ExtensionsSettings {
+impl Default for ModulesSettings {
     fn default() -> Self {
         Self::empty()
     }
 }
 
-impl ExtensionsSettings {
-    /// Clean default with no mock extensions installed.
+impl ModulesSettings {
+    /// Clean default with no mock modules installed.
     pub fn empty() -> Self {
         Self {
             allow_project_mcp_servers: true,
@@ -415,20 +417,20 @@ impl ExtensionsSettings {
         }
     }
 
-    /// Sample extensions populated in Demo Mode.
+    /// Sample modules populated in Demo Mode.
     pub fn sample() -> Self {
         Self {
             allow_project_mcp_servers: true,
             mcp_servers: Vec::new(),
             entries: vec![
-                ExtensionEntry {
+                ModuleEntry {
                     id: "github".to_owned(),
                     name: "GitHub Issues & Pull Requests".to_owned(),
                     description: "Sync issues, open draft PRs, and monitor CI checks.".to_owned(),
                     version: "1.2.0".to_owned(),
                     enabled: true,
                 },
-                ExtensionEntry {
+                ModuleEntry {
                     id: "itsaplan".to_owned(),
                     name: "itsaplan Issue Tracker".to_owned(),
                     description: "Pull project tasks and update issue status on run completion."
@@ -436,7 +438,7 @@ impl ExtensionsSettings {
                     version: "0.9.4".to_owned(),
                     enabled: true,
                 },
-                ExtensionEntry {
+                ModuleEntry {
                     id: "git-worktrees".to_owned(),
                     name: "Isolated Git Worktrees".to_owned(),
                     description: "Run parallel agent workflows in clean per-run worktrees."
@@ -444,7 +446,7 @@ impl ExtensionsSettings {
                     version: "1.0.0".to_owned(),
                     enabled: true,
                 },
-                ExtensionEntry {
+                ModuleEntry {
                     id: "mcp-bridge".to_owned(),
                     name: "Local MCP Tool Bridge".to_owned(),
                     description: "Expose local developer tools to agent steps over stdio."
@@ -562,7 +564,7 @@ pub enum PreferencesError {
 ///
 /// - Version 2 separates real user preferences from Demo Mode fixtures; older
 ///   pre-Demo-Mode rows (`schema_version < 2`) were pre-seeded with mock provider
-///   accounts and extensions and are automatically cleaned on load.
+///   accounts and modules and are automatically cleaned on load.
 /// - Version 3 makes the Codex CLI provider opt-in (`Option<CliAccount>`); v2
 ///   rows that only carried the default unconnected Codex placeholder are cleared
 ///   automatically while preserving Claude, OpenRouter, and all other settings.
@@ -591,7 +593,9 @@ pub struct AppPreferences {
     #[serde(default)]
     pub secrets: SecretsSettings,
     pub machines: MachinesSettings,
-    pub extensions: ExtensionsSettings,
+    /// Saved as `extensions` before Extensions were renamed to Modules.
+    #[serde(alias = "extensions")]
+    pub modules: ModulesSettings,
     pub advanced: AdvancedSettings,
     #[serde(default = "default_next_key_seq")]
     next_key_seq: u64,
@@ -642,7 +646,7 @@ impl AppPreferences {
             openrouter_keys: Vec::new(),
             secrets: SecretsSettings::default(),
             machines: MachinesSettings::default(),
-            extensions: ExtensionsSettings::empty(),
+            modules: ModulesSettings::empty(),
             advanced: AdvancedSettings::default(),
             next_key_seq: 1,
         }
@@ -875,7 +879,7 @@ impl AppPreferences {
             ],
             secrets: SecretsSettings::default(),
             machines: MachinesSettings::default(),
-            extensions: ExtensionsSettings::sample(),
+            modules: ModulesSettings::sample(),
             advanced: AdvancedSettings::default(),
             next_key_seq: 3,
         }
@@ -883,7 +887,7 @@ impl AppPreferences {
 
     /// Migrates older persisted preferences schemas to [`PREFERENCES_SCHEMA_VERSION`].
     ///
-    /// - `< 2`: clears legacy pre-Demo-Mode sample providers and extensions while
+    /// - `< 2`: clears legacy pre-Demo-Mode sample providers and modules while
     ///   preserving general/appearance settings.
     /// - `2`: clears the previously always-seeded unconnected Codex CLI placeholder
     ///   now that Codex is an opt-in registered provider.
@@ -898,7 +902,7 @@ impl AppPreferences {
             self.claude = clean.claude;
             self.codex = clean.codex;
             self.openrouter_keys = clean.openrouter_keys;
-            self.extensions = clean.extensions;
+            self.modules = clean.modules;
             self.next_key_seq = clean.next_key_seq;
         } else if self.schema_version < 3
             && self
@@ -1658,9 +1662,9 @@ impl AppPreferences {
         build_codex_spawn_plan(binary, default_model, &self.codex_spawn_settings, options)
     }
 
-    /// Toggles an extension entry by id.
-    pub fn toggle_extension(&mut self, id: &str) {
-        if let Some(entry) = self.extensions.entries.iter_mut().find(|e| e.id == id) {
+    /// Toggles a module entry by id.
+    pub fn toggle_module(&mut self, id: &str) {
+        if let Some(entry) = self.modules.entries.iter_mut().find(|e| e.id == id) {
             entry.enabled = !entry.enabled;
         }
     }
@@ -1745,6 +1749,30 @@ pub fn parse_dollar_amount(input: &str) -> Result<Option<u64>, PreferencesError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferences_saved_before_the_modules_rename_still_load() {
+        let mut prefs = AppPreferences::sample();
+        prefs.modules.allow_project_mcp_servers = false;
+        let mut json = serde_json::to_value(&prefs).unwrap();
+        let object = json.as_object_mut().unwrap();
+        let modules = object.remove("modules").expect("saved under the new key");
+        object.insert("extensions".to_owned(), modules);
+
+        let loaded: AppPreferences = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.modules, prefs.modules);
+        assert_eq!(loaded.modules.entries.len(), 4);
+        assert!(!loaded.modules.allow_project_mcp_servers);
+
+        assert_eq!(
+            serde_json::from_str::<PreferencesTab>(r#""extensions""#).unwrap(),
+            PreferencesTab::Modules
+        );
+        assert_eq!(
+            serde_json::to_string(&PreferencesTab::Modules).unwrap(),
+            r#""modules""#
+        );
+    }
 
     #[test]
     fn sample_preferences_match_reference_providers() {

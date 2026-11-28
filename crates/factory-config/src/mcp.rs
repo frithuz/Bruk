@@ -498,7 +498,7 @@ impl McpSourcesPolicy {
 pub struct McpSources {
     /// The project's tracked servers, as read from its checkout.
     pub project: ProjectMcpState,
-    /// Whether the user allows project servers at all (Preferences › Extensions).
+    /// Whether the user allows project servers at all (Preferences › Modules).
     pub allow_project_servers: bool,
     /// The fingerprint of the project file the user approved, if any.
     pub approved_fingerprint: Option<String>,
@@ -512,14 +512,14 @@ impl McpSources {
     pub fn gather(
         project: &ProjectMcpState,
         settings: Option<&crate::project_settings::ProjectSettings>,
-        extensions: &crate::preferences::ExtensionsSettings,
+        modules: &crate::preferences::ModulesSettings,
     ) -> Self {
         Self {
             project: project.clone(),
-            allow_project_servers: extensions.allow_project_mcp_servers,
+            allow_project_servers: modules.allow_project_mcp_servers,
             approved_fingerprint: settings.and_then(|s| s.approved_mcp_fingerprint.clone()),
             project_extras: settings.map(|s| s.mcp_servers.clone()).unwrap_or_default(),
-            user_extras: extensions.mcp_servers.clone(),
+            user_extras: modules.mcp_servers.clone(),
         }
     }
 
@@ -699,7 +699,7 @@ pub fn resolve_mcp_servers(
                         server: None,
                         origin: Some(origin),
                         reason: format!(
-                            "Project MCP servers are turned off in Preferences › Extensions, so the {} servers in {} don't load.",
+                            "Project MCP servers are turned off in Preferences › Modules, so the {} servers in {} don't load.",
                             enabled.len(),
                             config.file.relative_path()
                         ),

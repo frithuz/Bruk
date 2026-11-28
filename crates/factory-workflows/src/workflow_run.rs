@@ -198,7 +198,7 @@ pub struct RunStepDetail {
 
 pub use factory_types::{DiffFileChange, DiffLine, DiffLineKind};
 
-/// One file row shown in the Coverage extension tab.
+/// One file row shown in the Coverage module tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoverageFileRow {
     pub path: String,
@@ -208,7 +208,7 @@ pub struct CoverageFileRow {
     pub status: String,
 }
 
-/// Budget Guard extension widget state in the inspector.
+/// Budget Guard module widget state in the inspector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetGuardState {
     pub spent_cents: u64,
@@ -233,7 +233,7 @@ impl BudgetGuardState {
     }
 }
 
-/// Sidebar Deploy Watch extension status entry.
+/// Sidebar Deploy Watch module status entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeployWatchEntry {
     pub environment: String,
@@ -263,7 +263,9 @@ pub struct WorkflowRunViewData {
     pub active_provider_name: String,
     pub attempt_summary: Option<String>,
     pub total_elapsed: String,
-    pub active_extensions_count: usize,
+    /// Saved as `active_extensions_count` before Extensions were renamed to Modules.
+    #[serde(alias = "active_extensions_count")]
+    pub active_modules_count: usize,
     pub steps: Vec<RunStepDetail>,
     pub diffs: Vec<DiffFileChange>,
     pub coverage: Vec<CoverageFileRow>,
@@ -285,7 +287,7 @@ impl WorkflowRunViewData {
             active_provider_name: String::new(),
             attempt_summary: None,
             total_elapsed: "0:00".to_owned(),
-            active_extensions_count: 0,
+            active_modules_count: 0,
             steps: Vec::new(),
             diffs: Vec::new(),
             coverage: Vec::new(),
@@ -823,7 +825,7 @@ impl WorkflowRunViewData {
             active_provider_name: "Codex".to_owned(),
             attempt_summary: Some("attempt 2 of 5".to_owned()),
             total_elapsed: "4:02".to_owned(),
-            active_extensions_count: 4,
+            active_modules_count: 4,
             steps,
             diffs,
             coverage,
@@ -933,7 +935,7 @@ impl WorkflowRunViewData {
         run
     }
 
-    /// Sidebar Deploy Watch extension mock entries.
+    /// Sidebar Deploy Watch module mock entries.
     pub fn sample_deploy_watch() -> Vec<DeployWatchEntry> {
         vec![
             DeployWatchEntry {
