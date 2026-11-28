@@ -59,8 +59,8 @@ use factory_secrets::{
     ManagerId, ManagerStatus, MemoryStore, ONE_PASSWORD_MANAGER_ID, OnePasswordAuthMode,
     OnePasswordManager, SecretFix, SecretId, SecretKind, SecretManager, SecretProblem,
     SecretRecord, SecretRedactor, SecretResolver, SecretState, SecretStore,
-    SecretsMetadataSnapshot, Sharing, StoreStatus, contains_env_reference, default_secret_store,
-    sanitize_env_segment, validate_env_name, validate_secret_value,
+    SecretsMetadataSnapshot, Sharing, StoreStatus, default_secret_store, validate_env_name,
+    validate_secret_value,
 };
 use factory_storage::{
     DashboardDataset, DashboardGranularity, DashboardQuery, DashboardSnapshot,
@@ -3361,20 +3361,6 @@ pub struct ChatEntryRow {
 impl AppState {
     /// The extra environment every agent process gets: the project's variables, plus the
     /// `SSH_AUTH_SOCK` from Preferences when one is set (a project's own value wins).
-    /// The MCP servers a run or chat turn chooses from. The project's file is read from its
-    /// checkout now (never from a run's worktree), so edits show up without reloading.
-    fn mcp_sources(
-        &self,
-        project_root: &std::path::Path,
-        settings: Option<&ProjectSettings>,
-    ) -> factory_config::mcp::McpSources {
-        factory_config::mcp::McpSources::gather(
-            &factory_config::mcp::load_project_mcp(project_root),
-            settings,
-            &self.preferences.modules,
-        )
-    }
-
     fn agent_env(&self, settings: Option<&ProjectSettings>) -> BTreeMap<String, String> {
         let mut env: BTreeMap<String, String> = settings
             .map(|settings| {
@@ -3705,7 +3691,6 @@ impl AppState {
         let settings = self.project_settings.get(&project.name).cloned();
         let launch = self.provider_launch();
         let project_env = self.agent_env(settings.as_ref());
-        let mcp = self.mcp_sources(&project.root_path, settings.as_ref());
         let secrets_cache = self.ensure_chat_secrets_cache(chat_id);
         let secret_resolver = if self.demo_mode {
             None
@@ -3745,7 +3730,6 @@ impl AppState {
                 .map(|s| s.model_override.trim().to_owned())
                 .filter(|m| !m.is_empty()),
             project_env,
-            mcp,
             claude_binary: launch.claude_binary,
             claude_default_model: Some(self.preferences.claude.default_model.clone()),
             claude_settings: self.preferences.claude_spawn_settings.clone(),
@@ -9759,322 +9743,21 @@ pub fn available_machine_project_names() -> Vec<String> {
     })
 }
 
-pub fn toggle_allow_project_mcp_servers() {
-    state().update(|s| {
-        s.preferences.modules.allow_project_mcp_servers =
-            !s.preferences.modules.allow_project_mcp_servers;
-        s.persist_preferences();
-    });
-}
-
 // --- MCP servers ------------------------------------------------------------------------
 
-/// Whose servers an MCP list edits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpServerScope {
-    /// This user's servers for the selected project.
-    Project,
-    /// This user's servers for every project.
-    User,
-}
-
-/// What Project Settings › MCP Servers shows for the selected project.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectMcpOverview {
-    pub state: factory_config::mcp::ProjectMcpState,
-    pub allow_project_servers: bool,
-    pub approved: bool,
-    /// A file was approved, but its contents changed since.
-    pub changed_since_approval: bool,
-    pub project_extras: Vec<factory_config::mcp::McpServerDef>,
-    pub user_extras: Vec<factory_config::mcp::McpServerDef>,
-}
-
-pub fn project_mcp_overview() -> ProjectMcpOverview {
+/// What Project Settings › MCP Servers shows for the selected project: its MCP file as the
+/// project's checkout has it.
+pub fn project_mcp_state() -> factory_config::mcp::ProjectMcpState {
     state().with(|s| {
-        let name = s.selected_project_name();
-        let state = s
-            .project_root_by_name(&name)
+        s.project_root_by_name(&s.selected_project_name())
             .map(|root| factory_config::mcp::load_project_mcp(&root))
-            .unwrap_or_default();
-        let settings = s.project_settings.get(&name);
-        let sources =
-            factory_config::mcp::McpSources::gather(&state, settings, &s.preferences.modules);
-        let approved = sources.project_trusted();
-        ProjectMcpOverview {
-            changed_since_approval: !approved
-                && sources.approved_fingerprint.is_some()
-                && state.config().is_some(),
-            state,
-            allow_project_servers: s.preferences.modules.allow_project_mcp_servers,
-            approved,
-            project_extras: sources.project_extras,
-            user_extras: sources.user_extras,
-        }
+            .unwrap_or_default()
     })
-}
-
-pub fn user_mcp_servers() -> Vec<factory_config::mcp::McpServerDef> {
-    state().with(|s| s.preferences.modules.mcp_servers.clone())
-}
-
-/// Approves the project's current MCP file, so its servers load until it changes.
-pub fn approve_project_mcp_servers() {
-    let mut cleared = Vec::new();
-    state().update(|s| {
-        let name = s.selected_project_name();
-        let Some(root) = s.project_root_by_name(&name) else {
-            return;
-        };
-        let Some(config) = factory_config::mcp::load_project_mcp(&root)
-            .config()
-            .cloned()
-        else {
-            s.project_settings_error =
-                Some("This project has no MCP servers to approve.".to_owned());
-            return;
-        };
-        let settings = s.ensure_project_settings_mut();
-        settings.approved_mcp_fingerprint = Some(config.fingerprint.clone());
-        s.project_settings_error = None;
-        s.project_settings_feedback = Some(format!(
-            "Approved the MCP servers in {}. They load until the file changes.",
-            config.file.relative_path()
-        ));
-        s.persist_active_project_settings();
-        cleared = s.inbox.clear_mcp_problems(&name, |p| {
-            p.fix == factory_config::mcp::McpFix::ApproveProjectServers
-        });
-        s.sync_inbox_selection_and_drafts();
-    });
-    close_notifications(cleared);
-}
-
-pub fn revoke_project_mcp_servers() {
-    state().update(|s| {
-        s.ensure_project_settings_mut().approved_mcp_fingerprint = None;
-        s.project_settings_error = None;
-        s.project_settings_feedback =
-            Some("Project MCP servers won't load until you approve them again.".to_owned());
-        s.persist_active_project_settings();
-    });
-}
-
-/// Adds one of this user's servers from the add-server form, optionally moving marked inline
-/// values into Keychain as `McpOnly` secrets and rewriting them to `${VAR}` (or `Bearer ${VAR}`).
-pub fn add_mcp_server_with_secret_lines(
-    scope: McpServerScope,
-    name: &str,
-    command_or_url: &str,
-    args_text: &str,
-    pairs_text: &str,
-    secret_line_indices: &BTreeSet<usize>,
-) -> bool {
-    let mut added = false;
-    state().update(|s| {
-        let mut rewritten_lines = Vec::new();
-        let mut extracted_count = 0usize;
-        let is_url = command_or_url.trim().starts_with("http://")
-            || command_or_url.trim().starts_with("https://");
-        let target_project = match scope {
-            McpServerScope::Project => {
-                let pname = s.selected_project_name();
-                s.project_id_by_name(&pname).map(|pid| (pid, pname))
-            }
-            McpServerScope::User => None,
-        };
-        let mut existing_names: BTreeSet<String> = s
-            .secrets
-            .iter()
-            .filter_map(|rec| match rec.kind {
-                SecretKind::Env { .. } => Some(rec.name.to_ascii_uppercase()),
-                SecretKind::Internal { .. } => None,
-            })
-            .collect();
-
-        for (line_idx, raw_line) in pairs_text.lines().enumerate() {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() || !secret_line_indices.contains(&line_idx) {
-                rewritten_lines.push(raw_line.to_owned());
-                continue;
-            }
-            let sep = if is_url { ':' } else { '=' };
-            let Some((raw_k, raw_v)) = trimmed.split_once(sep) else {
-                rewritten_lines.push(raw_line.to_owned());
-                continue;
-            };
-            let k = raw_k.trim();
-            let v = raw_v.trim();
-            if v.is_empty() || contains_env_reference(v) {
-                rewritten_lines.push(raw_line.to_owned());
-                continue;
-            }
-            let (was_bearer, secret_val) = if is_url && k.eq_ignore_ascii_case("authorization") {
-                if let Some(rest) = v
-                    .strip_prefix("Bearer ")
-                    .or_else(|| v.strip_prefix("bearer "))
-                {
-                    (true, rest.trim())
-                } else {
-                    (false, v)
-                }
-            } else {
-                (false, v)
-            };
-            if secret_val.is_empty() {
-                rewritten_lines.push(raw_line.to_owned());
-                continue;
-            }
-            let base = format!("{}_{}", sanitize_env_segment(name), sanitize_env_segment(k));
-            let mut env_name = base.clone();
-            let mut suffix = 2usize;
-            while existing_names.contains(&env_name) {
-                env_name = format!("{base}_{suffix}");
-                suffix += 1;
-            }
-            existing_names.insert(env_name.clone());
-
-            if !s.demo_mode
-                && let Some(db_arc) = s.db.as_ref()
-                && let Ok(db) = db_arc.lock()
-            {
-                let (env_scope, proj_name_opt) = match &target_project {
-                    Some((pid, pname)) => (EnvScope::Project(*pid), Some(pname.as_str())),
-                    None => (
-                        EnvScope::App {
-                            shared_with: Sharing::AllProjects,
-                        },
-                        None,
-                    ),
-                };
-                let record = SecretRecord::new_keychain(
-                    &env_name,
-                    SecretKind::Env {
-                        scope: env_scope,
-                        exposure: Exposure::McpOnly,
-                    },
-                    current_unix_seconds(),
-                );
-                let secret = SecretString::from(secret_val.to_owned());
-                if let Err(err) = db.create_keychain_secret(
-                    s.secret_store.as_ref(),
-                    record,
-                    &secret,
-                    proj_name_opt,
-                ) {
-                    let msg = format!("Could not store MCP secret {env_name} in Keychain: {err}");
-                    match scope {
-                        McpServerScope::Project => s.project_settings_error = Some(msg),
-                        McpServerScope::User => s.preferences_error = Some(msg),
-                    }
-                    return;
-                }
-                extracted_count += 1;
-            }
-            let replacement = if was_bearer {
-                format!("{k}: Bearer ${{{env_name}}}")
-            } else if is_url {
-                format!("{k}: ${{{env_name}}}")
-            } else {
-                format!("{k}=${{{env_name}}}")
-            };
-            rewritten_lines.push(replacement);
-        }
-
-        let final_pairs = rewritten_lines.join("\n");
-        let parsed = factory_config::mcp::McpServerDef::from_form(
-            name,
-            command_or_url,
-            args_text,
-            &final_pairs,
-        );
-        match parsed {
-            Err(err) => match scope {
-                McpServerScope::Project => s.project_settings_error = Some(err),
-                McpServerScope::User => s.preferences_error = Some(err),
-            },
-            Ok(server) => {
-                let message = if extracted_count > 0 {
-                    format!(
-                        "Added MCP server '{}' ({extracted_count} secret(s) stored in Keychain).",
-                        server.name
-                    )
-                } else {
-                    format!("Added MCP server '{}'.", server.name)
-                };
-                match scope {
-                    McpServerScope::Project => {
-                        s.ensure_project_settings_mut().upsert_mcp_server(server);
-                        s.project_settings_error = None;
-                        s.project_settings_feedback = Some(message);
-                        s.persist_active_project_settings();
-                    }
-                    McpServerScope::User => {
-                        let servers = &mut s.preferences.modules.mcp_servers;
-                        match servers.iter_mut().find(|x| x.name == server.name) {
-                            Some(existing) => *existing = server,
-                            None => servers.push(server),
-                        }
-                        s.preferences_error = None;
-                        s.preferences_feedback = Some(message);
-                        s.persist_preferences();
-                    }
-                }
-                s.refresh_secrets_state();
-                added = true;
-            }
-        }
-    });
-    added
-}
-
-pub fn remove_mcp_server(scope: McpServerScope, name: &str) {
-    state().update(|s| match scope {
-        McpServerScope::Project => {
-            if s.ensure_project_settings_mut().remove_mcp_server(name) {
-                s.project_settings_feedback = Some(format!("Removed MCP server '{name}'."));
-                s.persist_active_project_settings();
-            }
-        }
-        McpServerScope::User => {
-            s.preferences.modules.mcp_servers.retain(|x| x.name != name);
-            s.preferences_feedback = Some(format!("Removed MCP server '{name}'."));
-            s.persist_preferences();
-        }
-    });
-}
-
-pub fn toggle_mcp_server(scope: McpServerScope, name: &str) {
-    state().update(|s| match scope {
-        McpServerScope::Project => {
-            if let Some(server) = s
-                .ensure_project_settings_mut()
-                .mcp_servers
-                .iter_mut()
-                .find(|x| x.name == name)
-            {
-                server.disabled = !server.disabled;
-                s.persist_active_project_settings();
-            }
-        }
-        McpServerScope::User => {
-            if let Some(server) = s
-                .preferences
-                .modules
-                .mcp_servers
-                .iter_mut()
-                .find(|x| x.name == name)
-            {
-                server.disabled = !server.disabled;
-                s.persist_preferences();
-            }
-        }
-    });
 }
 
 /// Takes the user to where `fix` gets done (for notifications, banners and the Inbox).
 pub fn apply_mcp_fix(project_name: Option<&str>, fix: &factory_config::mcp::McpFix) {
-    use factory_config::mcp::{McpFix, McpOrigin};
+    use factory_config::mcp::McpFix;
     if let Some(name) = project_name {
         state().update(|s| {
             if let Some(project) = s.factory.projects().iter().find(|p| p.name == name) {
@@ -10091,18 +9774,7 @@ pub fn apply_mcp_fix(project_name: Option<&str>, fix: &factory_config::mcp::McpF
                 ));
             });
         }
-        McpFix::ApproveProjectServers
-        | McpFix::EditProjectFile(_)
-        | McpFix::InstallCommand(_)
-        | McpFix::EditExtra {
-            origin: McpOrigin::ProjectExtra | McpOrigin::Project(_),
-            ..
-        } => open_project_settings_tab(ProjectSettingsTab::McpServers),
-        McpFix::AllowProjectServers
-        | McpFix::EditExtra {
-            origin: McpOrigin::UserExtra,
-            ..
-        } => open_preferences_tab(PreferencesTab::Modules),
+        McpFix::EditProjectFile(_) => open_project_settings_tab(ProjectSettingsTab::McpServers),
         McpFix::ChangeProvider | McpFix::None => {}
     }
 }
@@ -11350,7 +11022,6 @@ pub fn create_overview_workflow(
                     issue_labels: label.map(|l| vec![l.to_owned()]).unwrap_or_default(),
                 },
                 inputs: BTreeMap::new(),
-                mcp_sources: Default::default(),
                 nodes: vec![WorkflowNodeDef::AgentTask(AgentTaskStepDef {
                     id: "step_1".to_owned(),
                     name: "Run task".to_owned(),
@@ -11428,7 +11099,6 @@ pub fn create_workflow_from_template(template: WorkflowTemplateKind) {
                     draft: true,
                     triggers: WorkflowTriggersDef::default(),
                     inputs: BTreeMap::new(),
-                    mcp_sources: Default::default(),
                     nodes: vec![WorkflowNodeDef::AgentTask(AgentTaskStepDef {
                         id: "step_1".to_owned(),
                         name: "Step 1".to_owned(),
@@ -12087,12 +11757,6 @@ pub fn toggle_workflow_editor_trigger_ad_hoc() {
     });
 }
 
-pub fn toggle_workflow_editor_mcp_project_only() {
-    state().update(|s| {
-        s.ensure_workflow_editor_mut().toggle_mcp_project_only();
-    });
-}
-
 pub fn validate_workflow_editor() {
     state().update(|s| {
         let doc = s.active_workflow_editor_clone();
@@ -12403,7 +12067,6 @@ fn spawn_real_workflow_run(
                 path_env: s.claude_path_lookup.resolve_path_env(),
                 ssh_auth_sock: Some(s.preferences.advanced.ssh_auth_sock.trim().to_owned())
                     .filter(|sock| !sock.is_empty()),
-                mcp: s.mcp_sources(&project.root_path, Some(&settings)),
                 secret_resolver,
                 runtime_root,
                 budget_limit_cents: settings.per_run_budget_cents,
@@ -12897,26 +12560,14 @@ pub fn projects_using_github_pat(secret_id: &str) -> Vec<String> {
     })
 }
 
-/// Projects' MCP servers (tracked + user + project extra) referencing a secret's env var name.
+/// Projects' MCP servers (in their checkouts' MCP files) referencing a secret's env var name.
 pub fn mcp_servers_referencing_var(var_name: &str) -> Vec<String> {
     state().with(|s| {
         let mut names = BTreeSet::new();
-        for server in &s.preferences.modules.mcp_servers {
-            if server.env_references().iter().any(|r| r == var_name) {
-                names.insert(format!("{} (all projects)", server.name));
-            }
-        }
         for project in s.factory.projects() {
             if let Some(config) = factory_config::mcp::load_project_mcp(&project.root_path).config()
             {
                 for server in &config.servers {
-                    if server.env_references().iter().any(|r| r == var_name) {
-                        names.insert(format!("{} ({})", server.name, project.name));
-                    }
-                }
-            }
-            if let Some(ps) = s.project_settings.get(&project.name) {
-                for server in &ps.mcp_servers {
                     if server.env_references().iter().any(|r| r == var_name) {
                         names.insert(format!("{} ({})", server.name, project.name));
                     }
@@ -13007,22 +12658,6 @@ pub fn active_project_needed_mcp_vars() -> Vec<NeededMcpVarView> {
                     for var in server.env_references() {
                         by_var.entry(var).or_default().push(server.name.clone());
                     }
-                }
-            }
-        }
-        if let Some(ps) = settings {
-            for server in &ps.mcp_servers {
-                if !server.disabled {
-                    for var in server.env_references() {
-                        by_var.entry(var).or_default().push(server.name.clone());
-                    }
-                }
-            }
-        }
-        for server in &s.preferences.modules.mcp_servers {
-            if !server.disabled {
-                for var in server.env_references() {
-                    by_var.entry(var).or_default().push(server.name.clone());
                 }
             }
         }
@@ -14157,7 +13792,6 @@ mod tests {
             draft: false,
             triggers: Default::default(),
             inputs: BTreeMap::new(),
-            mcp_sources: Default::default(),
             nodes: vec![WorkflowNodeDef::Composite(
                 factory_workflows::definitions::CompositeStepDef {
                     id: "outer".to_owned(),

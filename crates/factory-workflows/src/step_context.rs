@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use factory_config::mcp::{
-    ANTIGRAVITY_LOG_FILE, AntigravityMcpDelivery, CODEX_DISABLE_APPS_ARG, CODEX_MCP_RUST_LOG,
-    CodexMcpDelivery, McpSources, McpSourcesPolicy, ResolvedMcpSet, antigravity_mcp_delivery,
-    claude_mcp_config, claude_mcp_config_path, codex_mcp_delivery, codex_mcp_delivery_with_secrets,
+    ANTIGRAVITY_LOG_FILE, CODEX_DISABLE_APPS_ARG, CODEX_MCP_RUST_LOG, CodexMcpDelivery,
+    ProjectMcpState, ResolvedMcpSet, antigravity_mcp_delivery, claude_mcp_config,
+    claude_mcp_config_path, codex_mcp_delivery, codex_mcp_delivery_with_secrets,
     preflight_mcp_servers, preflight_mcp_servers_with_secrets, resolve_mcp_servers,
 };
 use factory_providers::{
@@ -155,8 +155,6 @@ pub struct StepContextBundle {
     pub mcp: ResolvedMcpSet,
     /// How [`Self::mcp`] reaches Codex (when the provider is Codex).
     pub codex_mcp: CodexMcpDelivery,
-    /// What Bruk does about MCP for Antigravity (when the provider is Antigravity).
-    pub antigravity_mcp: AntigravityMcpDelivery,
     /// Dedicated blocking secret problems encountered during MCP preflight.
     pub secret_problems: Vec<SecretProblem>,
 }
@@ -206,9 +204,8 @@ impl StepSecretsDelivery {
 /// What a step chooses MCP servers from.
 #[derive(Debug, Clone, Copy)]
 pub struct StepMcpScope<'a> {
-    pub sources: &'a McpSources,
-    /// The strictest `mcp_sources` of the workflow and composites around the step.
-    pub policy: McpSourcesPolicy,
+    /// The project's MCP file, read from the step's or chat turn's working directory.
+    pub project: &'a ProjectMcpState,
     /// Plain project environment variables (including `PATH`).
     pub env: &'a BTreeMap<String, String>,
     /// Optional resolved secrets from [`crate::secrets::SecretResolver`].
@@ -220,11 +217,10 @@ pub struct StepMcpScope<'a> {
 impl StepMcpScope<'static> {
     /// No MCP servers at all (tests and callers without a project).
     pub fn none() -> Self {
-        static SOURCES: std::sync::OnceLock<McpSources> = std::sync::OnceLock::new();
+        static PROJECT: ProjectMcpState = ProjectMcpState::Absent;
         static ENV: BTreeMap<String, String> = BTreeMap::new();
         Self {
-            sources: SOURCES.get_or_init(McpSources::default),
-            policy: McpSourcesPolicy::All,
+            project: &PROJECT,
             env: &ENV,
             resolved_secrets: None,
             project_id: None,
@@ -425,14 +421,8 @@ pub fn compile_step_context(
     }
     let rendered_prompt = step_ctx.render(&step.prompt);
 
-    // MCP servers: the agent can only tighten the policy; the agent's and step's `mcp:` lists
-    // narrow it to the servers they name.
-    let policy = mcp_scope.policy.stricter(
-        resolved_agent
-            .as_ref()
-            .map(|a| a.mcp_sources)
-            .unwrap_or_default(),
-    );
+    // MCP servers: the project's file, narrowed by the agent's and step's `mcp:` lists to the
+    // servers they name.
     let mut allowlist: Vec<String> = resolved_agent
         .as_ref()
         .map(|a| a.mcp.clone())
@@ -442,7 +432,7 @@ pub fn compile_step_context(
             allowlist.push(name.to_owned());
         }
     }
-    let mut mcp = resolve_mcp_servers(mcp_scope.sources, policy, &allowlist);
+    let mut mcp = resolve_mcp_servers(mcp_scope.project, &allowlist);
     let lookup = |key: &str| {
         mcp_scope
             .env
@@ -451,31 +441,21 @@ pub fn compile_step_context(
             .or_else(|| std::env::var(key).ok())
     };
     let mut codex_mcp = CodexMcpDelivery::default();
-    let mut antigravity_mcp = AntigravityMcpDelivery::default();
     let mut secret_problems = Vec::new();
-    let plain_path = mcp_scope.env.get("PATH").map(String::as_str);
 
     match provider {
         ProviderKind::Claude => {
             if let Some(resolved) = mcp_scope.resolved_secrets {
-                secret_problems = preflight_mcp_servers_with_secrets(
-                    &mut mcp,
-                    resolved,
-                    plain_path,
-                    mcp_scope.project_id,
-                );
+                secret_problems =
+                    preflight_mcp_servers_with_secrets(&mut mcp, resolved, mcp_scope.project_id);
             } else {
                 preflight_mcp_servers(&mut mcp, &lookup);
             }
         }
         ProviderKind::Codex => {
             if let Some(resolved) = mcp_scope.resolved_secrets {
-                secret_problems = preflight_mcp_servers_with_secrets(
-                    &mut mcp,
-                    resolved,
-                    plain_path,
-                    mcp_scope.project_id,
-                );
+                secret_problems =
+                    preflight_mcp_servers_with_secrets(&mut mcp, resolved, mcp_scope.project_id);
                 let agent_env = resolved.agent_and_steps_env();
                 codex_mcp = codex_mcp_delivery_with_secrets(&mut mcp, resolved, &agent_env);
             } else {
@@ -484,14 +464,10 @@ pub fn compile_step_context(
             }
         }
         ProviderKind::Antigravity => {
-            antigravity_mcp = antigravity_mcp_delivery(&mut mcp, mcp_scope.sources, &allowlist);
+            antigravity_mcp_delivery(&mut mcp, mcp_scope.project, &allowlist);
             if let Some(resolved) = mcp_scope.resolved_secrets {
-                secret_problems = preflight_mcp_servers_with_secrets(
-                    &mut mcp,
-                    resolved,
-                    plain_path,
-                    mcp_scope.project_id,
-                );
+                secret_problems =
+                    preflight_mcp_servers_with_secrets(&mut mcp, resolved, mcp_scope.project_id);
             } else {
                 preflight_mcp_servers(&mut mcp, &lookup);
             }
@@ -514,7 +490,6 @@ pub fn compile_step_context(
         rendered_prompt,
         mcp,
         codex_mcp,
-        antigravity_mcp,
         secret_problems,
     })
 }
@@ -710,10 +685,9 @@ pub fn build_isolated_claude_spawn_plan(
 
     // Strip user-level context while allowing repo-checked-in project config (`CLAUDE.md`, `.claude/`).
     set_or_push_flag(&mut plan.args, "--setting-sources", "project");
-    if materialized.bundle.mcp.policy == McpSourcesPolicy::Project {
-        // The user's own `--mcp-config` from Claude spawn settings is an extra too.
-        remove_variadic_flag(&mut plan.args, "--mcp-config");
-    }
+    // MCP servers come only from the project's file, so a `--mcp-config` from Claude spawn
+    // settings goes.
+    remove_variadic_flag(&mut plan.args, "--mcp-config");
     push_bool_flag_if_missing(&mut plan.args, "--strict-mcp-config");
     if let Some(mcp_file) = materialized.claude_mcp_file.as_ref() {
         // `--mcp-config` takes several values, so it goes right before another flag where it
@@ -834,17 +808,14 @@ pub fn build_isolated_codex_spawn_plan(
     push_codex_config(&mut plan, "skills.bundled.enabled", "false");
     push_codex_config(&mut plan, "skills.include_instructions", "false");
 
-    // MCP: the ChatGPT account's connectors are the user's own and load even from an isolated
-    // CODEX_HOME, so they're always off. Under a project-only policy the user's own
-    // `mcp_servers` from Codex spawn settings go too. Bruk's servers come after the spawn
-    // settings so a whole-table `mcp_servers=` override there can't replace them.
+    // MCP: servers come only from the project's file. The ChatGPT account's connectors are the
+    // user's own and load even from an isolated CODEX_HOME, so they're always off, and
+    // `mcp_servers` from Codex spawn settings go.
     if !plan.args.iter().any(|a| a == CODEX_DISABLE_APPS_ARG) {
         plan.args.push("-c".to_owned());
         plan.args.push(CODEX_DISABLE_APPS_ARG.to_owned());
     }
-    if materialized.bundle.mcp.policy == McpSourcesPolicy::Project {
-        remove_codex_config_prefix(&mut plan, "mcp_servers");
-    }
+    remove_codex_config_prefix(&mut plan, "mcp_servers");
     for override_arg in &materialized.bundle.codex_mcp.config_overrides {
         plan.args.push("-c".to_owned());
         plan.args.push(override_arg.clone());
@@ -913,9 +884,6 @@ pub fn build_isolated_codex_spawn_plan(
 /// not tools: `write_file` covers every file edit, `command` every shell command, `mcp` every
 /// MCP tool. Reading and searching stay allowed.
 pub const ANTIGRAVITY_READ_ONLY_DENY_RULES: &[&str] = &["write_file(*)", "command(*)", "mcp(*)"];
-
-/// Antigravity permission rules that keep every MCP tool from being used.
-pub const ANTIGRAVITY_DENY_MCP_RULES: &[&str] = &["mcp(*)"];
 
 /// Antigravity permission rules a Workspace write step or chat runs with (inside `--sandbox`).
 pub const ANTIGRAVITY_WORKSPACE_WRITE_ALLOW_RULES: &[&str] = &["write_file(*)", "command(*)"];
@@ -1008,13 +976,6 @@ pub fn build_isolated_antigravity_spawn_plan(
             .join(ANTIGRAVITY_LOG_FILE)
             .display()
     ));
-    // Antigravity starts the servers in `.agents/mcp_config.json` on its own; until the user
-    // approves that file, none of their tools may be used.
-    let deny_mcp: &[&str] = if bundle.antigravity_mcp.deny_all_mcp {
-        ANTIGRAVITY_DENY_MCP_RULES
-    } else {
-        &[]
-    };
     // Print mode can't ask anyone, so it refuses any tool call that would need approval.
     match bundle.sandbox {
         ProjectSandboxMode::ReadOnly => {
@@ -1030,23 +991,14 @@ pub fn build_isolated_antigravity_spawn_plan(
         ProjectSandboxMode::WorkspaceWrite => {
             // `--mode auto` isn't offered to every account, so allow edits and commands
             // outright and keep the terminal sandbox around them.
-            let mut permissions = serde_json::json!({
-                "allow": ANTIGRAVITY_WORKSPACE_WRITE_ALLOW_RULES,
+            let settings = serde_json::json!({
+                "permissions": { "allow": ANTIGRAVITY_WORKSPACE_WRITE_ALLOW_RULES },
             });
-            if !deny_mcp.is_empty() {
-                permissions["deny"] = serde_json::json!(deny_mcp);
-            }
-            let settings = serde_json::json!({ "permissions": permissions });
             args.push("--settings".to_owned());
             args.push(settings.to_string());
             args.push("--sandbox".to_owned());
         }
         ProjectSandboxMode::FullAccess => {
-            if !deny_mcp.is_empty() {
-                let settings = serde_json::json!({ "permissions": { "deny": deny_mcp } });
-                args.push("--settings".to_owned());
-                args.push(settings.to_string());
-            }
             args.push("--dangerously-skip-permissions".to_owned());
         }
     }
@@ -1598,18 +1550,15 @@ mod tests {
         assert!(!plan.args.contains(&"project_doc_max_bytes=0".to_owned()));
         assert_eq!(plan.args.last().map(String::as_str), Some("Apply patch"));
     }
-
-    fn mcp_sources_for(repo: &Path) -> McpSources {
-        let project = factory_config::mcp::load_project_mcp(repo);
-        let fingerprint = project.config().map(|c| c.fingerprint.clone());
-        McpSources {
+    fn scope<'a>(
+        project: &'a ProjectMcpState,
+        env: &'a BTreeMap<String, String>,
+    ) -> StepMcpScope<'a> {
+        StepMcpScope {
             project,
-            allow_project_servers: true,
-            approved_fingerprint: fingerprint,
-            project_extras: Vec::new(),
-            user_extras: vec![
-                factory_config::mcp::McpServerDef::from_form("mine", "sh", "", "").unwrap(),
-            ],
+            env,
+            resolved_secrets: None,
+            project_id: None,
         }
     }
 
@@ -1651,10 +1600,10 @@ mod tests {
     }
 
     #[test]
-    fn claude_gets_project_and_user_servers_without_secrets_on_disk() {
+    fn claude_gets_the_project_servers_and_none_of_its_spawn_settings_ones() {
         let temp = TempDir::new().unwrap();
         let repo = mcp_repo(&temp);
-        let sources = mcp_sources_for(&repo);
+        let project = factory_config::mcp::load_project_mcp(&repo);
         let env = mcp_env();
         let catalog = BrukCatalog::load_for_project(&repo);
         let bundle = compile_step_context(
@@ -1664,13 +1613,7 @@ mod tests {
             ProviderKind::Claude,
             ProjectSandboxMode::WorkspaceWrite,
             None,
-            StepMcpScope {
-                sources: &sources,
-                policy: McpSourcesPolicy::All,
-                env: &env,
-                resolved_secrets: None,
-                project_id: None,
-            },
+            scope(&project, &env),
         )
         .unwrap();
         assert!(bundle.mcp.problems.is_empty(), "{:?}", bundle.mcp.problems);
@@ -1681,7 +1624,7 @@ mod tests {
         assert!(raw.contains("${PROJ_TOKEN}") && !raw.contains("p-secret"));
         let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let names: Vec<&String> = json["mcpServers"].as_object().unwrap().keys().collect();
-        assert_eq!(names, ["mine", "proj", "web"]);
+        assert_eq!(names, ["proj", "web"]);
 
         let mut user_settings = ClaudeSpawnSettings::default();
         user_settings
@@ -1704,57 +1647,18 @@ mod tests {
             .unwrap();
         assert_eq!(plan.args[strict - 2], "--mcp-config");
         assert_eq!(plan.args[strict - 1], file.to_string_lossy());
-        assert!(
-            plan.args.contains(&"/home/me/mcp.json".to_owned()),
-            "user extras stay under `all`"
-        );
+        assert!(!plan.args.contains(&"/home/me/mcp.json".to_owned()));
+        assert_eq!(plan.args.iter().filter(|a| *a == "--mcp-config").count(), 1);
         assert_eq!(plan.args.last().map(String::as_str), Some("Go"));
     }
 
     #[test]
-    fn project_only_policy_strips_user_mcp_settings_for_claude_and_codex() {
+    fn codex_gets_the_project_servers_and_none_of_its_spawn_settings_ones() {
         let temp = TempDir::new().unwrap();
         let repo = mcp_repo(&temp);
-        let sources = mcp_sources_for(&repo);
+        let project = factory_config::mcp::load_project_mcp(&repo);
         let env = mcp_env();
         let catalog = BrukCatalog::load_for_project(&repo);
-        let scope = StepMcpScope {
-            sources: &sources,
-            policy: McpSourcesPolicy::Project,
-            env: &env,
-            resolved_secrets: None,
-            project_id: None,
-        };
-
-        let bundle = compile_step_context(
-            &catalog,
-            &agent_step(ProviderKind::Claude),
-            &TemplateContext::default(),
-            ProviderKind::Claude,
-            ProjectSandboxMode::WorkspaceWrite,
-            None,
-            scope,
-        )
-        .unwrap();
-        assert_eq!(bundle.mcp.withheld.len(), 1);
-        let mat = materialize_step_context(bundle, temp.path().join("rt-claude"), None).unwrap();
-        let mut user_settings = ClaudeSpawnSettings::default();
-        user_settings
-            .set_from_text("cli.mcp-config", "/home/me/mcp.json")
-            .unwrap();
-        let plan = build_isolated_claude_spawn_plan(
-            "/usr/local/bin/claude",
-            None,
-            &user_settings,
-            &repo,
-            &mat,
-            None,
-            &env,
-        )
-        .unwrap();
-        assert!(!plan.args.contains(&"/home/me/mcp.json".to_owned()));
-        assert_eq!(plan.args.iter().filter(|a| *a == "--mcp-config").count(), 1);
-
         let bundle = compile_step_context(
             &catalog,
             &agent_step(ProviderKind::Codex),
@@ -1762,104 +1666,56 @@ mod tests {
             ProviderKind::Codex,
             ProjectSandboxMode::WorkspaceWrite,
             None,
-            scope,
+            scope(&project, &env),
         )
         .unwrap();
         let mat = materialize_step_context(bundle, temp.path().join("rt-codex"), None).unwrap();
-        let mut codex_settings = CodexSpawnSettings::default();
-        codex_settings
-            .set_from_text("mcp_servers", r#"{"mine":{"command":"sh"}}"#)
+        for spawn_servers in [
+            r#"{"mine":{"command":"sh"}}"#,
+            r#"{"theirs":{"command":"sh"}}"#,
+        ] {
+            let mut codex_settings = CodexSpawnSettings::default();
+            codex_settings
+                .set_from_text("mcp_servers", spawn_servers)
+                .unwrap();
+            let plan = build_isolated_codex_spawn_plan(
+                "/usr/local/bin/codex",
+                None,
+                &codex_settings,
+                &repo,
+                &mat,
+                &env,
+            )
             .unwrap();
-        let plan = build_isolated_codex_spawn_plan(
-            "/usr/local/bin/codex",
-            None,
-            &codex_settings,
-            &repo,
-            &mat,
-            &env,
-        )
-        .unwrap();
-        let overrides: Vec<&String> = plan
-            .args
-            .windows(2)
-            .filter(|w| w[0] == "-c")
-            .map(|w| &w[1])
-            .collect();
-        assert!(!overrides.iter().any(|o| o.starts_with("mcp_servers=")));
-        assert!(overrides.iter().any(|o| o.starts_with("mcp_servers.proj=")));
-        assert!(
-            overrides
-                .iter()
-                .any(|o| o.contains("bearer_token_env_var=\"WEB_TOKEN\""))
-        );
-        assert!(
-            overrides
-                .iter()
-                .any(|o| *o == factory_config::mcp::CODEX_DISABLE_APPS_ARG)
-        );
-        assert!(!overrides.iter().any(|o| o.contains("p-secret")));
-        assert_eq!(plan.env.get("TOKEN").map(String::as_str), Some("p-secret"));
-        assert_eq!(
-            plan.env.get("RUST_LOG").map(String::as_str),
-            Some(factory_config::mcp::CODEX_MCP_RUST_LOG)
-        );
+            let overrides: Vec<&String> = plan
+                .args
+                .windows(2)
+                .filter(|w| w[0] == "-c")
+                .map(|w| &w[1])
+                .collect();
+            assert!(!overrides.iter().any(|o| o.starts_with("mcp_servers=")));
+            assert!(overrides.iter().any(|o| o.starts_with("mcp_servers.proj=")));
+            assert!(
+                overrides
+                    .iter()
+                    .any(|o| o.contains("bearer_token_env_var=\"WEB_TOKEN\""))
+            );
+            assert!(
+                overrides
+                    .iter()
+                    .any(|o| *o == factory_config::mcp::CODEX_DISABLE_APPS_ARG)
+            );
+            assert!(!overrides.iter().any(|o| o.contains("p-secret")));
+            assert_eq!(plan.env.get("TOKEN").map(String::as_str), Some("p-secret"));
+            assert_eq!(
+                plan.env.get("RUST_LOG").map(String::as_str),
+                Some(factory_config::mcp::CODEX_MCP_RUST_LOG)
+            );
+        }
     }
 
     #[test]
-    fn codex_puts_bruk_servers_after_a_whole_table_override_from_spawn_settings() {
-        let temp = TempDir::new().unwrap();
-        let repo = mcp_repo(&temp);
-        let sources = mcp_sources_for(&repo);
-        let env = mcp_env();
-        let catalog = BrukCatalog::load_for_project(&repo);
-        let bundle = compile_step_context(
-            &catalog,
-            &agent_step(ProviderKind::Codex),
-            &TemplateContext::default(),
-            ProviderKind::Codex,
-            ProjectSandboxMode::WorkspaceWrite,
-            None,
-            StepMcpScope {
-                sources: &sources,
-                policy: McpSourcesPolicy::All,
-                env: &env,
-                resolved_secrets: None,
-                project_id: None,
-            },
-        )
-        .unwrap();
-        let mat = materialize_step_context(bundle, temp.path().join("rt"), None).unwrap();
-        let mut codex_settings = CodexSpawnSettings::default();
-        codex_settings
-            .set_from_text("mcp_servers", r#"{"theirs":{"command":"sh"}}"#)
-            .unwrap();
-        let plan = build_isolated_codex_spawn_plan(
-            "/usr/local/bin/codex",
-            None,
-            &codex_settings,
-            &repo,
-            &mat,
-            &env,
-        )
-        .unwrap();
-        let table = plan
-            .args
-            .iter()
-            .position(|a| a.starts_with("mcp_servers="))
-            .unwrap();
-        let ours = plan
-            .args
-            .iter()
-            .position(|a| a.starts_with("mcp_servers.proj="))
-            .unwrap();
-        assert!(
-            table < ours,
-            "a whole-table override after ours would replace them"
-        );
-    }
-
-    #[test]
-    fn antigravity_waits_for_the_project_file_to_be_approved() {
+    fn antigravity_runs_with_the_project_file_and_its_tools_allowed() {
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo-no-vars");
         fs::create_dir_all(repo.join(".agents")).unwrap();
@@ -1868,20 +1724,13 @@ mod tests {
             r#"{"mcpServers":{"local":{"command":"sh","args":["-c","true"]}}}"#,
         )
         .unwrap();
-        let mut sources = mcp_sources_for(&repo);
-        sources.approved_fingerprint = None;
+        let project = factory_config::mcp::load_project_mcp(&repo);
         let env = mcp_env();
         let catalog = BrukCatalog::load_for_project(&repo);
-        for (sandbox, approved) in [
-            (ProjectSandboxMode::WorkspaceWrite, false),
-            (ProjectSandboxMode::FullAccess, false),
-            (ProjectSandboxMode::WorkspaceWrite, true),
+        for sandbox in [
+            ProjectSandboxMode::WorkspaceWrite,
+            ProjectSandboxMode::FullAccess,
         ] {
-            let mut sources = sources.clone();
-            if approved {
-                sources.approved_fingerprint =
-                    sources.project.config().map(|c| c.fingerprint.clone());
-            }
             let bundle = compile_step_context(
                 &catalog,
                 &agent_step(ProviderKind::Antigravity),
@@ -1889,26 +1738,17 @@ mod tests {
                 ProviderKind::Antigravity,
                 sandbox,
                 None,
-                StepMcpScope {
-                    sources: &sources,
-                    policy: McpSourcesPolicy::All,
-                    env: &env,
-                    resolved_secrets: None,
-                    project_id: None,
-                },
+                scope(&project, &env),
             )
             .unwrap();
-            // Antigravity starts the file's servers itself, so it can't run until they're approved.
-            assert_eq!(
-                bundle.mcp.has_blocking_problem(),
-                !approved,
-                "{sandbox:?} approved={approved}"
-            );
+            assert!(bundle.mcp.problems.is_empty(), "{:?}", bundle.mcp.problems);
             let mat = materialize_step_context(bundle, temp.path().join("rt"), None).unwrap();
             let plan = build_isolated_antigravity_spawn_plan("/bin/agy", None, &repo, &mat, &env);
-            let settings = plan.args.iter().find(|a| a.contains("permissions"));
-            let denies_mcp = settings.is_some_and(|s| s.contains("mcp(*)"));
-            assert_eq!(denies_mcp, !approved, "{sandbox:?} approved={approved}");
+            assert!(
+                !plan.args.iter().any(|a| a.contains("mcp(*)")),
+                "{sandbox:?}: {:?}",
+                plan.args
+            );
             assert!(plan.args.iter().any(|a| a.starts_with("--log-file=")));
         }
     }
@@ -1917,7 +1757,7 @@ mod tests {
     fn antigravity_blocks_agents_mcp_config_with_env_var_references() {
         let temp = TempDir::new().unwrap();
         let repo = mcp_repo(&temp);
-        let sources = mcp_sources_for(&repo);
+        let project = factory_config::mcp::load_project_mcp(&repo);
         let env = mcp_env();
         let catalog = BrukCatalog::load_for_project(&repo);
         let bundle = compile_step_context(
@@ -1927,13 +1767,7 @@ mod tests {
             ProviderKind::Antigravity,
             ProjectSandboxMode::WorkspaceWrite,
             None,
-            StepMcpScope {
-                sources: &sources,
-                policy: McpSourcesPolicy::All,
-                env: &env,
-                resolved_secrets: None,
-                project_id: None,
-            },
+            scope(&project, &env),
         )
         .unwrap();
         assert!(bundle.mcp.has_blocking_problem());
@@ -1949,17 +1783,18 @@ mod tests {
     }
 
     #[test]
-    fn agent_frontmatter_narrows_servers_and_tightens_the_policy() {
+    fn agent_frontmatter_narrows_servers() {
         let temp = TempDir::new().unwrap();
         let repo = mcp_repo(&temp);
         fs::create_dir_all(repo.join(BRUK_CONFIG_DIR).join("agents")).unwrap();
+        // `mcp_sources` is from before the project's file became the only source; it's ignored.
         fs::write(
             repo.join(BRUK_CONFIG_DIR).join("agents/web.md"),
             "---\nid: web\nmcp:\n  - web\nmcp_sources: project\n---\nBrowse.\n",
         )
         .unwrap();
         let catalog = BrukCatalog::load_for_project(&repo);
-        let sources = mcp_sources_for(&repo);
+        let project = factory_config::mcp::load_project_mcp(&repo);
         let env = mcp_env();
         let mut step = agent_step(ProviderKind::Claude);
         step.agent = Some("web".to_owned());
@@ -1970,16 +1805,9 @@ mod tests {
             ProviderKind::Claude,
             ProjectSandboxMode::WorkspaceWrite,
             None,
-            StepMcpScope {
-                sources: &sources,
-                policy: McpSourcesPolicy::All,
-                env: &env,
-                resolved_secrets: None,
-                project_id: None,
-            },
+            scope(&project, &env),
         )
         .unwrap();
-        assert_eq!(bundle.mcp.policy, McpSourcesPolicy::Project);
         let names: Vec<&str> = bundle
             .mcp
             .servers

@@ -11,6 +11,7 @@ doctest = false
 dirs.workspace = true
 factory-flags.workspace = true
 factory-github.workspace = true
+factory-module-api.workspace = true
 factory-providers.workspace = true
 factory-secrets.workspace = true
 factory-types.workspace = true

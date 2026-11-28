@@ -23,8 +23,8 @@ use thiserror::Error;
 use factory_config::{
     inbox::ReviewFileStat,
     mcp::{
-        ANTIGRAVITY_LOG_FILE, McpFailureTracker, McpOrigin, McpProblem, McpSources,
-        McpSourcesPolicy, antigravity_log_failures, claude_init_failures, codex_stderr_failure,
+        ANTIGRAVITY_LOG_FILE, McpFailureTracker, McpOrigin, McpProblem, ProjectMcpState,
+        antigravity_log_failures, claude_init_failures, codex_stderr_failure, load_project_mcp,
         resolve_mcp_servers,
     },
 };
@@ -128,8 +128,6 @@ pub struct WorkflowRunRequest {
     pub path_env: Option<OsString>,
     /// `SSH_AUTH_SOCK` for pushing the run's branch (Preferences › Advanced), when configured.
     pub ssh_auth_sock: Option<String>,
-    /// MCP servers the run's steps choose from, gathered when the run starts.
-    pub mcp: McpSources,
     pub runtime_root: Option<PathBuf>,
     pub budget_limit_cents: u64,
 }
@@ -450,7 +448,6 @@ pub fn execute_workflow_blocking(
         next_step_index: 0,
         total_tokens: 0,
         total_cost_cents: 0,
-        mcp_policy: request.workflow.mcp_sources,
         secrets_cache: RunSecretsCache::new(),
         redactor: SecretRedactor::empty(),
         internal_secrets_for_redaction: Vec::new(),
@@ -552,8 +549,6 @@ struct ExecutionCursor<'a> {
     next_step_index: usize,
     total_tokens: u64,
     total_cost_cents: u64,
-    /// The strictest `mcp_sources` of the workflow and the composites the cursor is inside.
-    mcp_policy: McpSourcesPolicy,
     /// Per-run secret cache; cleared and zeroized on ApprovalGate suspension.
     secrets_cache: RunSecretsCache,
     /// Structured redactor built from all resolved secrets used in this run.
@@ -632,7 +627,7 @@ fn preflight_workflow_secrets(cursor: &mut ExecutionCursor<'_>) -> Result<(), Ru
     let req = collect_workflow_secret_requirements(
         &cursor.request.workflow,
         &cursor.request.catalog,
-        &cursor.request.mcp,
+        &load_project_mcp(cursor.working_dir),
         cursor.request.github_auth_mode,
     );
     let resolved = resolver.resolve_for_execution(
@@ -820,6 +815,10 @@ fn execute_agent_step(
         }
     }
 
+    // The project's MCP file, read from the run's working directory for every step, so the
+    // branch's servers apply (including edits an earlier step made to the file).
+    let project_mcp = load_project_mcp(cursor.working_dir);
+
     // Collect MCP `${VAR}` names referenced by this step so `SecretResolver` injects ONLY
     // this step's referenced `McpOnly` secrets plus active `AgentAndSteps` secrets.
     let resolved_secrets_opt = if let Some(resolver) = cursor.request.secret_resolver.as_ref() {
@@ -827,12 +826,6 @@ fn execute_agent_step(
             .agent
             .as_deref()
             .and_then(|a| cursor.request.catalog.resolve_agent(a).ok());
-        let step_policy = cursor.mcp_policy.stricter(
-            resolved_agent
-                .as_ref()
-                .map(|a| a.mcp_sources)
-                .unwrap_or_default(),
-        );
         let mut allowlist: Vec<String> = resolved_agent
             .as_ref()
             .map(|a| a.mcp.clone())
@@ -847,7 +840,7 @@ fn execute_agent_step(
                 allowlist.push(name.to_owned());
             }
         }
-        let preview_mcp = resolve_mcp_servers(&cursor.request.mcp, step_policy, &allowlist);
+        let preview_mcp = resolve_mcp_servers(&project_mcp, &allowlist);
         let mut referenced_vars = BTreeSet::new();
         for srv in &preview_mcp.servers {
             for var in srv.def.env_references() {
@@ -875,8 +868,7 @@ fn execute_agent_step(
         cursor.request.default_sandbox,
         cursor.request.model_override.as_deref(),
         StepMcpScope {
-            sources: &cursor.request.mcp,
-            policy: cursor.mcp_policy,
+            project: &project_mcp,
             env: &cursor.request.project_env,
             resolved_secrets: resolved_secrets_opt.as_ref(),
             project_id: Some(cursor.request.project_id),
@@ -1783,12 +1775,9 @@ fn execute_composite(
         child_ctx.inputs.insert(k.clone(), rendered);
     }
 
-    let outer_policy = cursor.mcp_policy;
-    cursor.mcp_policy = outer_policy.stricter(comp.mcp_sources);
     cursor.composite_stack.push(canonical);
     let result = execute_node_list(cursor, &comp.nodes, &mut child_ctx);
     cursor.composite_stack.pop();
-    cursor.mcp_policy = outer_policy;
     result?;
 
     let mut primary_output = String::new();
@@ -2425,16 +2414,15 @@ pub struct WorkflowSecretRequirements {
 pub fn collect_workflow_secret_requirements(
     workflow: &WorkflowDef,
     catalog: &BrukCatalog,
-    mcp_sources: &factory_config::mcp::McpSources,
+    project_mcp: &ProjectMcpState,
     github_auth_mode: IssueSourceAuthMode,
 ) -> WorkflowSecretRequirements {
     let mut req = WorkflowSecretRequirements::default();
     let mut visited_composites = std::collections::BTreeSet::new();
     walk_workflow_secret_nodes(
         &workflow.nodes,
-        workflow.mcp_sources,
         catalog,
-        mcp_sources,
+        project_mcp,
         github_auth_mode,
         &mut visited_composites,
         &mut req,
@@ -2444,9 +2432,8 @@ pub fn collect_workflow_secret_requirements(
 
 fn walk_workflow_secret_nodes(
     nodes: &[WorkflowNodeDef],
-    policy: factory_config::mcp::McpSourcesPolicy,
     catalog: &BrukCatalog,
-    mcp_sources: &factory_config::mcp::McpSources,
+    project_mcp: &ProjectMcpState,
     github_auth_mode: IssueSourceAuthMode,
     visited_composites: &mut std::collections::BTreeSet<String>,
     req: &mut WorkflowSecretRequirements,
@@ -2459,12 +2446,6 @@ fn walk_workflow_secret_nodes(
                     .agent
                     .as_deref()
                     .and_then(|a| catalog.resolve_agent(a).ok());
-                let step_policy = policy.stricter(
-                    resolved_agent
-                        .as_ref()
-                        .map(|a| a.mcp_sources)
-                        .unwrap_or_default(),
-                );
                 let mut allowlist: Vec<String> = resolved_agent
                     .as_ref()
                     .map(|a| a.mcp.clone())
@@ -2474,8 +2455,7 @@ fn walk_workflow_secret_nodes(
                         allowlist.push(name.to_owned());
                     }
                 }
-                let set =
-                    factory_config::mcp::resolve_mcp_servers(mcp_sources, step_policy, &allowlist);
+                let set = resolve_mcp_servers(project_mcp, &allowlist);
                 for server in &set.servers {
                     for var in server.def.env_references() {
                         req.mcp_referenced_vars.insert(var);
@@ -2496,12 +2476,10 @@ fn walk_workflow_secret_nodes(
                 if let Some(comp) = catalog.resolve_composite(&step.uses) {
                     let key = comp.canonical_id();
                     if visited_composites.insert(key.clone()) {
-                        let child_policy = policy.stricter(comp.mcp_sources);
                         walk_workflow_secret_nodes(
                             &comp.nodes,
-                            child_policy,
                             catalog,
-                            mcp_sources,
+                            project_mcp,
                             github_auth_mode,
                             visited_composites,
                             req,
@@ -2513,9 +2491,8 @@ fn walk_workflow_secret_nodes(
             WorkflowNodeDef::Loop(lp) => {
                 walk_workflow_secret_nodes(
                     &lp.steps,
-                    policy,
                     catalog,
-                    mcp_sources,
+                    project_mcp,
                     github_auth_mode,
                     visited_composites,
                     req,
@@ -2523,9 +2500,8 @@ fn walk_workflow_secret_nodes(
                 if let Some(fallback) = lp.fallback.as_deref() {
                     walk_workflow_secret_nodes(
                         std::slice::from_ref(fallback),
-                        policy,
                         catalog,
-                        mcp_sources,
+                        project_mcp,
                         github_auth_mode,
                         visited_composites,
                         req,
@@ -3251,7 +3227,6 @@ echo '{"type":"result","total_cost_usd":0.05,"usage":{"input_tokens":400,"output
             draft: false,
             triggers: WorkflowTriggersDef::default(),
             inputs: BTreeMap::new(),
-            mcp_sources: Default::default(),
             nodes: vec![
                 WorkflowNodeDef::Loop(LoopNodeDef {
                     id: "fix_loop".to_owned(),
@@ -3336,7 +3311,6 @@ echo '{"type":"result","total_cost_usd":0.05,"usage":{"input_tokens":400,"output
             project_env: BTreeMap::new(),
             path_env: None,
             ssh_auth_sock: None,
-            mcp: Default::default(),
             runtime_root: Some(runtime_root.clone()),
             budget_limit_cents: 500,
         };
@@ -3389,27 +3363,60 @@ echo '{"type":"result","total_cost_usd":0.05,"usage":{"input_tokens":400,"output
             "fixed\n"
         );
     }
+    const TWO_SERVERS: &str =
+        r#"{"mcpServers":{"proj":{"command":"sh"},"other":{"command":"sh"}}}"#;
 
-    /// Runs a one-step Claude workflow against a fake `claude` that reports `statuses` for the
-    /// MCP servers it was given, returning every event and whether the fake CLI ran.
+    /// A one-step-per-entry Claude workflow run in `repo` (its own checkout, no worktree) with
+    /// `fake_claude` as the CLI. Each entry of `steps` is a step's `mcp:` list.
+    fn mcp_run_request(
+        repo: &Path,
+        fake_claude: PathBuf,
+        steps: &[&[&str]],
+        runtime_root: PathBuf,
+    ) -> WorkflowRunRequest {
+        let nodes = steps
+            .iter()
+            .enumerate()
+            .map(|(i, mcp)| {
+                WorkflowNodeDef::AgentTask(AgentTaskStepDef {
+                    id: format!("work{i}"),
+                    name: format!("Work {i}"),
+                    agent: None,
+                    provider: Some(ProviderKind::Claude),
+                    model: None,
+                    skills: Vec::new(),
+                    prompt: "Go".to_owned(),
+                    inputs: BTreeMap::new(),
+                    outputs: Vec::new(),
+                    mcp: mcp.iter().map(|n| (*n).to_owned()).collect(),
+                })
+            })
+            .collect();
+        let mut req = tool_only_request(repo, nodes, runtime_root);
+        req.run_id = "run-mcp".to_owned();
+        req.claude_binary = Some(fake_claude);
+        req.use_isolated_worktrees = false;
+        req
+    }
+
+    /// Runs a one-step Claude workflow (the step's `mcp:` is `step_mcp`) against a fake
+    /// `claude` that reports `statuses` for the MCP servers it was given, with `mcp_file` as
+    /// the project's `.agents/mcp_config.json`. Returns every event and whether the fake ran.
     fn run_mcp_workflow(
-        policy: McpSourcesPolicy,
-        approved: bool,
+        mcp_file: &str,
+        step_mcp: &[&str],
         statuses: &str,
     ) -> (Vec<RunnerEvent>, bool) {
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo");
         fs::create_dir_all(repo.join(".agents")).unwrap();
-        fs::write(
-            repo.join(".agents/mcp_config.json"),
-            r#"{"mcpServers":{"proj":{"command":"sh"},"other":{"command":"sh"}}}"#,
-        )
-        .unwrap();
+        fs::write(repo.join(".agents/mcp_config.json"), mcp_file).unwrap();
         let marker = temp.path().join("ran");
         let fake_claude = temp.path().join("fake-claude");
-        fs::write(
-            &fake_claude,
-            format!(
+        write_fake_cli(
+            temp.path(),
+            "fake-claude",
+            &format!(
                 r#"#!/bin/sh
 echo "$@" | grep -q -- "--mcp-config" || {{ echo "missing mcp-config" >&2; exit 2; }}
 touch "{marker}"
@@ -3419,89 +3426,9 @@ echo '{{"type":"result","total_cost_usd":0.01,"usage":{{"input_tokens":1,"output
 "#,
                 marker = marker.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let project = factory_config::mcp::load_project_mcp(&repo);
-        let fingerprint = project.config().map(|c| c.fingerprint.clone());
-        let workflow = WorkflowDef {
-            id: "mcp".to_owned(),
-            name: "MCP".to_owned(),
-            description: String::new(),
-            draft: false,
-            triggers: WorkflowTriggersDef::default(),
-            inputs: BTreeMap::new(),
-            mcp_sources: policy,
-            nodes: vec![WorkflowNodeDef::AgentTask(AgentTaskStepDef {
-                id: "work".to_owned(),
-                name: "Work".to_owned(),
-                agent: None,
-                provider: Some(ProviderKind::Claude),
-                model: None,
-                skills: Vec::new(),
-                prompt: "Go".to_owned(),
-                inputs: BTreeMap::new(),
-                outputs: Vec::new(),
-                mcp: Vec::new(),
-            })],
-            origin: factory_workflows::definitions::DefinitionOrigin::BuiltIn,
-        };
-        let req = WorkflowRunRequest {
-            run_id: "run-mcp".to_owned(),
-            run_number: 1,
-            project_id: 1,
-            project_name: "repo".to_owned(),
-            project_root: repo.clone(),
-            default_branch: "main".to_owned(),
-            workflow,
-            catalog: BrukCatalog::builtin_only(),
-            inputs: BTreeMap::new(),
-            issue_number: None,
-            github_repo: None,
-            github_auth: None,
-            github_auth_mode: IssueSourceAuthMode::GitHubCli,
-            github_pat_secret_id: None,
-            secret_resolver: None,
-            default_provider: ProviderKind::Claude,
-            default_sandbox: ProjectSandboxMode::WorkspaceWrite,
-            model_override: None,
-            claude_binary: Some(fake_claude),
-            claude_default_model: None,
-            claude_settings: ClaudeSpawnSettings::default(),
-            codex_binary: None,
-            codex_default_model: None,
-            codex_settings: CodexSpawnSettings::default(),
-            source_codex_home: None,
-            antigravity_binary: None,
-            antigravity_default_model: None,
-            use_isolated_worktrees: false,
-            branch_prefix: "agent/".to_owned(),
-            open_prs_as_draft: false,
-            link_pr_closes_issue: false,
-            project_env: BTreeMap::new(),
-            path_env: None,
-            ssh_auth_sock: None,
-            mcp: McpSources {
-                project,
-                allow_project_servers: true,
-                approved_fingerprint: if approved { fingerprint } else { None },
-                project_extras: Vec::new(),
-                user_extras: Vec::new(),
-            },
-            runtime_root: Some(temp.path().join("rt")),
-            budget_limit_cents: 500,
-        };
-        let (_control, rx) = spawn_workflow_run(req);
-        let mut events = Vec::new();
-        for event in rx {
-            let done = matches!(event, RunnerEvent::RunFinished { .. });
-            events.push(event);
-            if done {
-                break;
-            }
-        }
-        (events, marker.exists())
+        );
+        let req = mcp_run_request(&repo, fake_claude, &[step_mcp], temp.path().join("rt"));
+        (run_to_end(req), marker.exists())
     }
 
     fn run_status(events: &[RunnerEvent]) -> Option<RunExecutionState> {
@@ -3522,10 +3449,10 @@ echo '{{"type":"result","total_cost_usd":0.01,"usage":{{"input_tokens":1,"output
     }
 
     #[test]
-    fn project_only_workflow_stops_when_a_project_server_fails_to_start() {
+    fn a_step_stops_when_a_server_it_names_fails_to_start() {
         let (events, ran) = run_mcp_workflow(
-            McpSourcesPolicy::Project,
-            true,
+            TWO_SERVERS,
+            &["proj"],
             r#"{"name":"proj","status":"failed"},{"name":"other","status":"connected"}"#,
         );
         assert!(ran);
@@ -3542,26 +3469,29 @@ echo '{{"type":"result","total_cost_usd":0.01,"usage":{{"input_tokens":1,"output
     }
 
     #[test]
-    fn project_only_workflow_doesnt_start_the_agent_with_an_unapproved_project_file() {
-        let (events, ran) = run_mcp_workflow(McpSourcesPolicy::Project, false, "");
+    fn a_step_doesnt_start_the_agent_without_a_server_it_names() {
+        let (events, ran) = run_mcp_workflow(TWO_SERVERS, &["missing"], "");
         assert!(
             !ran,
             "the agent must not start without the servers it needs"
         );
         assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
         let problems = mcp_problems(&events);
+        assert_eq!(problems[0].server.as_deref(), Some("missing"));
         assert_eq!(
             problems[0].fix,
-            factory_config::mcp::McpFix::ApproveProjectServers
+            factory_config::mcp::McpFix::EditProjectFile(
+                factory_types::ProjectMcpFile::AgentsMcpConfig
+            )
         );
         assert!(problems[0].blocking);
     }
 
     #[test]
-    fn permissive_workflow_continues_and_reports_failed_and_ready_servers() {
+    fn a_step_that_names_no_servers_continues_and_reports_failed_and_ready_ones() {
         let (events, ran) = run_mcp_workflow(
-            McpSourcesPolicy::All,
-            true,
+            TWO_SERVERS,
+            &[],
             r#"{"name":"proj","status":"failed"},{"name":"other","status":"connected"}"#,
         );
         assert!(ran);
@@ -3587,6 +3517,50 @@ echo '{{"type":"result","total_cost_usd":0.01,"usage":{{"input_tokens":1,"output
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn every_step_reads_the_mcp_file_from_the_working_directory_again() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(repo.join(".agents")).unwrap();
+        let mcp_file = repo.join(".agents/mcp_config.json");
+        fs::write(&mcp_file, r#"{"mcpServers":{"proj":{"command":"sh"}}}"#).unwrap();
+        let seen = temp.path().join("seen");
+        // Records the servers each step got, then adds one to the file, as an agent might.
+        write_fake_cli(
+            temp.path(),
+            "fake-claude",
+            &format!(
+                r#"#!/bin/sh
+cfg=""
+prev=""
+for a in "$@"; do
+  [ "$prev" = "--mcp-config" ] && cfg="$a"
+  prev="$a"
+done
+tr -d ' \n' < "$cfg" >> "{seen}"
+echo >> "{seen}"
+printf '%s' '{{"mcpServers":{{"proj":{{"command":"sh"}},"added":{{"command":"sh"}}}}}}' > "{file}"
+echo '{{"type":"result","total_cost_usd":0.01,"usage":{{"input_tokens":1,"output_tokens":1}}}}'
+"#,
+                seen = seen.display(),
+                file = mcp_file.display()
+            ),
+        );
+        let req = mcp_run_request(
+            &repo,
+            temp.path().join("fake-claude"),
+            &[&[], &[]],
+            temp.path().join("rt"),
+        );
+        let events = run_to_end(req);
+        assert_eq!(run_status(&events), Some(RunExecutionState::Succeeded));
+        let seen = fs::read_to_string(&seen).unwrap();
+        let steps: Vec<&str> = seen.lines().collect();
+        assert_eq!(steps.len(), 2, "{seen}");
+        assert!(steps[0].contains("\"proj\"") && !steps[0].contains("\"added\""));
+        assert!(steps[1].contains("\"added\""), "{seen}");
     }
 
     fn git_ok(dir: &Path, args: &[&str]) -> String {
@@ -3630,7 +3604,6 @@ echo '{{"type":"result","total_cost_usd":0.01,"usage":{{"input_tokens":1,"output
                 draft: false,
                 triggers: WorkflowTriggersDef::default(),
                 inputs: BTreeMap::new(),
-                mcp_sources: McpSourcesPolicy::All,
                 nodes,
                 origin: factory_workflows::definitions::DefinitionOrigin::BuiltIn,
             },
@@ -3661,7 +3634,6 @@ echo '{{"type":"result","total_cost_usd":0.01,"usage":{{"input_tokens":1,"output
             project_env: BTreeMap::new(),
             path_env: None,
             ssh_auth_sock: None,
-            mcp: Default::default(),
             runtime_root: Some(runtime_root),
             budget_limit_cents: 500,
         }

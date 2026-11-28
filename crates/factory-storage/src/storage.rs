@@ -613,6 +613,25 @@ impl ProjectDatabase {
         }
     }
 
+    /// Saves per-project settings exactly as `json`, for tests of settings saved by older
+    /// versions.
+    #[cfg(test)]
+    pub(crate) fn save_project_settings_json(
+        &self,
+        project_id: ProjectId,
+        json: &str,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO project_settings (project_id, value_json, updated_at)
+             VALUES (?1, ?2, unixepoch())
+             ON CONFLICT(project_id) DO UPDATE SET
+                 value_json = excluded.value_json,
+                 updated_at = unixepoch()",
+            params![project_id as i64, json],
+        )?;
+        Ok(())
+    }
+
     /// Saves per-project settings as JSON in SQLite.
     pub fn save_project_settings(
         &self,

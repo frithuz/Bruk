@@ -884,6 +884,7 @@ dependencies = [
  "dirs",
  "factory-flags",
  "factory-github",
+ "factory-module-api",
  "factory-providers",
  "factory-secrets",
  "factory-types",
@@ -1087,6 +1088,7 @@ dependencies = [
  "dirs",
  "libc",
  "serde",
+ "serde_json",
  "tempfile",
 ]
 

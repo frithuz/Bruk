@@ -337,15 +337,17 @@ pub struct ModuleEntry {
 }
 
 /// Preferences › Modules: installed modules and tool integrations.
+///
+/// Preferences saved before the repository's MCP file became the only MCP source also hold an
+/// `allow_project_mcp_servers` switch, which is ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModulesSettings {
-    /// Whether projects' tracked MCP servers may load at all (each project's file still needs
-    /// approving).
-    pub allow_project_mcp_servers: bool,
     pub entries: Vec<ModuleEntry>,
-    /// Servers this user adds to every project.
-    #[serde(default)]
-    pub mcp_servers: Vec<crate::mcp::McpServerDef>,
+    /// The MCP servers this user once added to every project, from before the repository's
+    /// file became the only source. Never used, and never saved again: read only so the
+    /// plaintext-secrets migration can drop any credential written in them.
+    #[serde(default, rename = "mcp_servers", skip_serializing)]
+    pub legacy_mcp_servers: Vec<crate::mcp::McpServerDef>,
 }
 
 impl Default for ModulesSettings {
@@ -358,17 +360,15 @@ impl ModulesSettings {
     /// Clean default with no mock modules installed.
     pub fn empty() -> Self {
         Self {
-            allow_project_mcp_servers: true,
             entries: Vec::new(),
-            mcp_servers: Vec::new(),
+            legacy_mcp_servers: Vec::new(),
         }
     }
 
     /// Sample modules populated in Demo Mode.
     pub fn sample() -> Self {
         Self {
-            allow_project_mcp_servers: true,
-            mcp_servers: Vec::new(),
+            legacy_mcp_servers: Vec::new(),
             entries: vec![
                 ModuleEntry {
                     id: "github".to_owned(),
@@ -1425,8 +1425,7 @@ mod tests {
 
     #[test]
     fn preferences_saved_before_the_modules_rename_still_load() {
-        let mut prefs = AppPreferences::sample();
-        prefs.modules.allow_project_mcp_servers = false;
+        let prefs = AppPreferences::sample();
         let mut json = serde_json::to_value(&prefs).unwrap();
         let object = json.as_object_mut().unwrap();
         let modules = object.remove("modules").expect("saved under the new key");
@@ -1435,7 +1434,6 @@ mod tests {
         let loaded: AppPreferences = serde_json::from_value(json).unwrap();
         assert_eq!(loaded.modules, prefs.modules);
         assert_eq!(loaded.modules.entries.len(), 4);
-        assert!(!loaded.modules.allow_project_mcp_servers);
 
         assert_eq!(
             serde_json::from_str::<PreferencesTab>(r#""extensions""#).unwrap(),
@@ -1445,6 +1443,29 @@ mod tests {
             serde_json::to_string(&PreferencesTab::Modules).unwrap(),
             r#""modules""#
         );
+    }
+
+    #[test]
+    fn preferences_saved_with_bruks_own_mcp_servers_load_and_save_without_them() {
+        let mut json = serde_json::to_value(AppPreferences::sample()).unwrap();
+        let modules = json["modules"].as_object_mut().unwrap();
+        modules.insert("allow_project_mcp_servers".to_owned(), false.into());
+        modules.insert(
+            "mcp_servers".to_owned(),
+            serde_json::json!([{
+                "name": "mine",
+                "transport": {"type": "stdio", "command": "npx", "env": {"TOKEN": "inline"}}
+            }]),
+        );
+
+        let loaded: AppPreferences = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.modules.legacy_mcp_servers.len(), 1);
+        assert_eq!(loaded.modules.legacy_mcp_servers[0].name, "mine");
+
+        let saved = serde_json::to_value(&loaded).unwrap();
+        let modules = saved["modules"].as_object().unwrap();
+        assert!(!modules.contains_key("mcp_servers"));
+        assert!(!modules.contains_key("allow_project_mcp_servers"));
     }
 
     #[test]

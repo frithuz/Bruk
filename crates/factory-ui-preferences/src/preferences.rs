@@ -4213,20 +4213,7 @@ fn modules_tab() -> impl IntoElement {
                     }
                 }
 
-                view()
-                    .gap(px(16.0))
-                    .child(list_card)
-                    .child(
-                        grouped_card("Project MCP Tools")
-                            .child(card_divider())
-                            .child(toggle_row(
-                                "Allow project-defined MCP servers",
-                                "Let repositories give agents the MCP servers in .agents/mcp_config.json (or .mcp.json). Each project's file still needs approving in Project Settings › MCP servers.",
-                                prefs.allow_project_mcp_servers,
-                                store::toggle_allow_project_mcp_servers,
-                            )),
-                    )
-                    .child(factory_ui_common::mcp::user_mcp_servers_section())
+                view().gap(px(16.0)).child(list_card)
             })),
     )
 }
