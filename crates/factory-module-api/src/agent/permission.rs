@@ -61,6 +61,18 @@ pub struct PermissionRequest {
     pub diffs: Vec<FileDiff>,
     #[serde(default)]
     pub raw_input: Option<Value>,
+    /// The host the agent asks to reach, when the request is for network access (Claude's
+    /// sandbox asks per host, as a [`ToolKind::Other`] request with the host in its input). The
+    /// module fills it in from the agent's input so the host's policy never reads
+    /// [`raw_input`](Self::raw_input), whose shape differs from agent to agent.
+    #[serde(default)]
+    pub network_host: Option<String>,
+    /// Approving lets the tool call run outside the agent's command sandbox altogether, rather
+    /// than inside it with more access (a Codex `workspace-write` escalation runs completely
+    /// unsandboxed). The host's policy and its approval prompts tell these apart from sandboxed
+    /// commands.
+    #[serde(default)]
+    pub escapes_sandbox: bool,
     pub options: Vec<PermissionOption>,
 }
 
@@ -74,6 +86,8 @@ impl PermissionRequest {
             locations: Vec::new(),
             diffs: Vec::new(),
             raw_input: None,
+            network_host: None,
+            escapes_sandbox: false,
             options: Vec::new(),
         }
     }
@@ -100,6 +114,8 @@ setters!(PermissionRequest {
     with_location(locations): push FileLocation;
     with_diff(diffs): push FileDiff;
     with_raw_input(raw_input): some_exact Value;
+    with_network_host(network_host): some String;
+    with_escapes_sandbox(escapes_sandbox): exact bool;
     with_option(options): push PermissionOption;
 });
 
@@ -165,6 +181,38 @@ mod tests {
             request.choose(&[PermissionOptionKind::RejectAlways]),
             PermissionDecision::Cancelled
         );
+    }
+
+    #[test]
+    fn network_and_sandbox_escapes_are_structured_fields() {
+        let network = PermissionRequest::new("t2", "Reach example.com", ToolKind::Other)
+            .with_raw_input(serde_json::json!({ "host": "example.com" }))
+            .with_network_host("example.com");
+        let escalation = PermissionRequest::new("t3", "Run make", ToolKind::Execute)
+            .with_command("make")
+            .with_escapes_sandbox(true);
+
+        let json = serde_json::to_value([&network, &escalation]).unwrap();
+        assert_eq!(json[0]["network_host"], "example.com");
+        assert_eq!(json[0]["escapes_sandbox"], false);
+        assert_eq!(json[1]["network_host"], serde_json::Value::Null);
+        assert_eq!(json[1]["escapes_sandbox"], true);
+        let back: Vec<PermissionRequest> = serde_json::from_value(json).unwrap();
+        assert_eq!(back, [network, escalation]);
+    }
+
+    #[test]
+    fn requests_without_the_structured_fields_still_parse() {
+        let request: PermissionRequest = serde_json::from_value(serde_json::json!({
+            "tool_call_id": "t1",
+            "title": "Run cargo test",
+            "kind": "execute",
+            "command": "cargo test",
+            "options": [{ "id": "once", "label": "Once", "kind": "allow_once" }],
+        }))
+        .unwrap();
+        assert_eq!(request.network_host, None);
+        assert!(!request.escapes_sandbox);
     }
 
     #[test]

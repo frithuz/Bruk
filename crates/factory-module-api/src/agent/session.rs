@@ -331,6 +331,9 @@ pub enum StopReason {
     MaxTokens,
     MaxTurnRequests,
     Refusal,
+    /// The turn was stopped: by [`AgentSession::cancel`] or its `CancelToken`, or, for an agent
+    /// with [`AgentCapabilities::refusal_cancels_turn`](super::AgentCapabilities::refusal_cancels_turn),
+    /// because a permission request was refused.
     Cancelled,
 }
 
