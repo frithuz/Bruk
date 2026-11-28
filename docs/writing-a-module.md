@@ -1,0 +1,440 @@
+# Writing a Bruk module
+
+A module adds behaviour to Bruk. It implements traits from the `factory-module-api` crate, Bruk
+calls it through them, and in return Bruk gives it host services for everything that touches the
+machine. Bruk's own agents (Claude, Codex and Antigravity) are written as modules this way, each in
+its own crate, and compiled into the app. Modules from outside Bruk will use the same API.
+
+This guide covers version 0.1 of the module API. It has one contribution point, **agent
+providers** (`agent.provider`): an agent Bruk can install, sign in to, configure and run sessions
+with. The examples come from the agent modules. For a complete module with tests, see
+[`crates/factory-module-api/tests/example_module.rs`](../crates/factory-module-api/tests/example_module.rs).
+
+Run `cargo doc -p factory-module-api --open` for the reference documentation of every type.
+
+## Contents
+
+- [The crate](#the-crate)
+- [The manifest and capabilities](#the-manifest-and-capabilities)
+- [How Bruk loads a module](#how-bruk-loads-a-module)
+- [Host services](#host-services)
+- [Agent providers](#agent-providers)
+  - [Describing the agent](#describing-the-agent)
+  - [Status, installing and updating](#status-installing-and-updating)
+  - [Signing in](#signing-in)
+  - [Settings](#settings)
+  - [Sessions](#sessions)
+- [Testing](#testing)
+- [Compatibility](#compatibility)
+- [What Bruk does for every module](#what-bruk-does-for-every-module)
+
+## The crate
+
+A module is a library crate named `factory-module-<name>`:
+
+```toml
+[package]
+name = "factory-module-codex"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+factory-module-api.workspace = true
+factory-acp.workspace = true          # the shared ACP client, for agents that speak ACP
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+```
+
+A module crate may depend on `factory-module-api`, on shared libraries that themselves depend only
+on it (`factory-acp`), and on external crates. It never depends on another `factory-*` crate,
+Bruk's UI crates included; CI checks this. Everything a module needs from Bruk comes through the
+API.
+
+The crate's root implements `Module`:
+
+```rust
+use std::sync::Arc;
+
+use factory_module_api::{
+    AgentProviderId, Capability, Module, ModuleId, ModuleManifest, agent::AgentProvider,
+};
+
+pub struct CodexModule;
+
+impl Module for CodexModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static("bruk.codex"), "Codex", env!("CARGO_PKG_VERSION"))
+            .with_description("OpenAI's Codex, over the Agent Client Protocol.")
+            .with_capability(Capability::process_with_login_shell_path())
+            .with_capability(Capability::Storage)
+            .with_capability(Capability::network(["cdn.agentclientprotocol.com", "nodejs.org"]))
+            .with_capability(Capability::Settings)
+            .with_capability(Capability::Notifications)
+            .with_agent_provider(AgentProviderId::from_static("codex"))
+    }
+
+    fn agent_providers(&self) -> Vec<Arc<dyn AgentProvider>> {
+        vec![Arc::new(CodexAgent::default())]
+    }
+}
+```
+
+## The manifest and capabilities
+
+`ModuleManifest::new` takes the module's id, name and version, and records the API version the
+crate was built against (`API_VERSION`). Ids are lowercase letters, digits, `.`, `-` and `_`;
+built-in modules use `bruk.<name>`. The id names the module's folder
+(`<Bruk home>/modules/<id>/`), its settings, and its log category (`bruk::module::<id>`).
+
+Capabilities say which host services the module may use. Bruk refuses every call the manifest
+doesn't cover, for built-in modules too, so a missing capability shows up the first time the code
+runs, in tests as well.
+
+| Capability | Lets the module | The agent modules use it for |
+|---|---|---|
+| `Capability::process()` | run processes, and spawn them with pipes | the agent itself, `--version` probes |
+| `Capability::process_with_login_shell_path()` | also read the login shell's `PATH` | finding the user's Node.js when Bruk starts from Finder |
+| `Capability::Storage` | use `data`, `cache` and scratch folders under `<Bruk home>/modules/<id>/` | installed agent versions, a private `CODEX_HOME` or `GEMINI_HOME` |
+| `Capability::network([hosts])` | fetch from and download from those hosts | the ACP Registry, `nodejs.org` |
+| `Capability::Settings` | load and save its own settings | what people chose on the agent's settings page |
+| `Capability::AgentEnvironment` | read a session's variables and secrets | rarely needed; see [Host services](#host-services) |
+| `Capability::Notifications` | post macOS notifications and Inbox › Setup items | "Codex needs Node.js 20 or later" |
+
+Ask for as little as you can. Modules from outside Bruk will show this list to people before they
+can be turned on.
+
+## How Bruk loads a module
+
+1. Bruk calls `Module::manifest`, checks it with `ModuleManifest::validate`, and checks its API
+   version against its own (`ApiVersion::check_supports`). A module that fails either isn't
+   loaded. Keep `manifest` cheap, and return the same manifest every time.
+2. It calls `Module::init` once, with a `ModuleContext`. The context carries the module's id,
+   facts about the host (`HostInfo`: Bruk's version, the OS and architecture) and the host
+   services. It is cheap to clone, so keep a copy if the module needs it later.
+3. It asks for each contribution point the module contributes to: `Module::agent_providers`. The
+   ids of the providers returned have to be exactly the ones listed in the manifest's
+   `contributions`.
+4. When the module is turned off or Bruk quits, Bruk closes every session the module opened and
+   calls `Module::shutdown`.
+
+Every call into a module also gets the `ModuleContext`, so most modules never store it.
+
+Calls come from Bruk's worker threads, never from the UI thread, and can come from several threads
+at once. Traits are synchronous: block in them as needed, and check the `CancelToken` a long call
+is given.
+
+## Host services
+
+A module reaches the machine only through the services on its context. It doesn't start processes
+with `std::process::Command`, open network connections, read the Keychain, or open Bruk's
+database. Bruk applies the same rules to everything that goes through the services: processes run
+in their own process group and stop with Stop or when Bruk quits, downloads are verified before
+they land, secrets are removed from log lines.
+
+| Service | Methods |
+|---|---|
+| `ctx.process()` | `run`, `spawn_piped`, `login_shell_path` |
+| `ctx.storage()` | `data_dir`, `cache_dir`, `create_temp_dir` |
+| `ctx.http()` | `get`, `download_file` |
+| `ctx.settings()` | `load`, `save` (per `SettingsScope::Global` or `SettingsScope::Project(id)`) |
+| `ctx.environment()` | `project_plain_vars`, `agent_env` |
+| `ctx.log()` | `log`, `error`, `warn`, `info`, `debug` |
+| `ctx.notifications()` | `notify`, `clear` |
+
+**Processes.** Describe a process with `ProcessSpec` and choose its environment with
+`ProcessEnvMode`. `Minimal` gives the child only `PATH`, `HOME`, `LANG` and `TMPDIR`, plus what
+the spec sets; use it for installs and probes. `Session(token)` gives it the session's
+environment: the project's variables, its "Agent and steps" secrets and `SSH_AUTH_SOCK`, with
+Bruk's own credentials removed. The module passes the token along and never sees the values.
+
+```rust
+// Probing Node.js for the Codex module: no project secrets needed.
+let probe = ProcessSpec::new(&node)
+    .with_arg("--version")
+    .with_env_remove_prefix("npm_config_")
+    .with_timeout_secs(10);
+let output = ctx.process().run(probe, cancel)?;
+
+// Starting the agent for a session: the session's environment, plus the module's own CODEX_HOME.
+let agent = ProcessSpec::new(&codex_acp)
+    .with_current_dir(&request.working_dir)
+    .with_env_mode(ProcessEnvMode::Session(request.env_token.clone()))
+    .with_env("CODEX_HOME", codex_home.display().to_string());
+let child = ctx.process().spawn_piped(agent, cancel)?;
+```
+
+`EnvironmentService::agent_env` reads the same variables, secrets included, and needs
+`Capability::AgentEnvironment`. Only use it when a value has to be read by the module itself
+rather than reach a child process.
+
+**Storage.** `data_dir` is kept until the module is removed; `cache_dir` may be cleared by Bruk at
+any time. Both are created on first use.
+
+**Downloads.** `download_file` writes to a `.part` file next to the destination, checks the size
+and the checksum (`Checksum::Sha256Hex` or npm's `Checksum::Sri`), and only then renames it into
+place, so a failed download leaves nothing behind. The destination has to be inside the module's
+data or cache folder. Progress goes to the `ProgressSink` the install was given.
+
+```rust
+let destination = ctx.storage().data_dir()?.join(&version).join("codex-acp.tgz");
+let download = DownloadRequest::new(tarball_url, destination)
+    .with_checksum(Checksum::Sri(integrity))
+    .with_max_bytes(200 * 1024 * 1024);
+ctx.http().download_file(download, progress, cancel)?;
+```
+
+**Notifications.** A notification with `with_inbox_setup(true)` stays in Inbox › Setup until the
+module clears it by its `dedupe_key`. Give it an action to take people to the fix:
+
+```rust
+ctx.notifications().notify(
+    Notification::new("node-missing", "Codex needs Node.js", "Install Node.js 20 or later.")
+        .with_tone(NoticeTone::Warning)
+        .with_inbox_setup(true)
+        .with_action(NotificationAction::new(
+            "Open Codex settings",
+            ActionTarget::OpenAgentSettings { provider: AgentProviderId::from_static("codex") },
+        )),
+)?;
+// ... and once Node.js is found:
+ctx.notifications().clear("node-missing")?;
+```
+
+## Agent providers
+
+An agent provider implements `AgentProvider`. Only `descriptor`, `status` and `open_session` are
+required. The other methods (`settings_schema`, `invoke_setting_action`, `install_or_update`,
+`pin_version`, `rollback_version`, `sign_in`, `sign_out`) default to "not supported" or an empty
+settings page.
+
+The shapes follow the Agent Client Protocol (sessions, prompt turns, streamed updates, tool calls
+and permission requests), so an ACP agent maps onto them directly, but nothing in the API depends on
+an ACP crate. The three built-in agents share that mapping in `factory-acp`.
+
+### Describing the agent
+
+`descriptor` says who the agent is and what it supports. Bruk hides what an agent can't do and
+works around the rest:
+
+```rust
+fn descriptor(&self) -> AgentDescriptor {
+    AgentDescriptor::new(AgentProviderId::from_static("antigravity"), "Antigravity", "Ag")
+        .with_description("Antigravity (`agy`), over the Agent Client Protocol.")
+        .with_capabilities(
+            AgentCapabilities::new()
+                .with_session_load(true)
+                .with_cancel(true)
+                .with_mcp_stdio(true)
+                .with_context_window(true)
+                .with_prompt(PromptCapabilities::new().with_images(true)),
+        )
+        .with_side_effects(
+            WorkspaceSideEffects::new().with_git_exclude_path("skills/system/run-workflow/SKILL.md"),
+        )
+        .with_caveat(Notice::new(
+            "shared-login",
+            NoticeTone::Info,
+            "Uses your Antigravity login",
+            "Antigravity keeps its login in your keychain, shared with your own agy.",
+        ))
+}
+```
+
+A few capabilities change what Bruk does:
+
+- `enforces_read_only`: leave it off unless the agent itself keeps a read-only session from
+  changing files. When it's off, Bruk checks the workspace after a read-only step and reverts what
+  changed.
+- `supports_cancel`: when it's off, Stop ends the agent's process instead of asking it to stop.
+- `supports_cost_reporting` and `supports_context_window`: whether `UsageReport`s carry a cost
+  and the context window's size, which decide what the budget and context displays show.
+- `supports_mcp_stdio`, `supports_mcp_http`, `supports_mcp_sse`: Bruk only passes the agent MCP
+  servers it can start.
+- `side_effects.git_exclude_paths`: files the agent writes into the workspace, which Bruk adds to a
+  worktree's `.git/info/exclude` so they don't show up as changes.
+
+### Status, installing and updating
+
+`status` reports an `AgentStatus`: whether the agent is installed (`InstallStatus`), whether it is
+signed in (`AuthStatus`), the models it offers, and any warnings. Bruk calls it whenever it needs
+to know, off the UI thread, and ignores answers that come back after a newer call, so it can run
+probes.
+
+When the agent isn't installed and the module can install it, return
+`InstallStatus::NotInstalled` with a `DownloadPreview`: what will be downloaded, from where, how
+big it is and under which license. Bruk shows it before the first download.
+
+```rust
+InstallStatus::NotInstalled {
+    download_preview: Some(
+        DownloadPreview::new(&latest.package, &latest.version, &latest.url)
+            .with_estimated_size_bytes(latest.size)
+            .with_license_name(&latest.license),
+    ),
+}
+```
+
+`install_or_update` gets an `InstallRequest` (install or update to the latest, install an exact
+version, or only check for an update) and returns the new `InstallStatus`. Report progress as you
+go; Bruk throttles what it shows. A module that keeps earlier versions in `data_dir` can also offer
+`pin_version` and `rollback_version` (and sets `supports_version_pinning` and `supports_rollback`).
+
+### Signing in
+
+`AuthStatus::SignedOut` lists the `AuthMethod`s the agent offers. `sign_in` gets the chosen
+method, plus what the user typed for an API key (`SignInRequest::secret_input`, a `SecretString`
+whose `Debug` output hides it). Send what people need to see while it runs through the
+`AuthEventSink`: a URL to open, a device code, or a status line. Give up when the `CancelToken`
+fires or `timeout_secs` passes.
+
+Set `shared_machine_wide` on `AuthStatus::SignedIn` when the login lives in the user's keychain or
+home folder and is shared with their own copy of the agent.
+
+### Settings
+
+An agent's settings page is a `SettingsSchema` that Bruk draws with its own controls, so a module
+never depends on Bruk's UI. A schema has sections, and a section has:
+
+- `Field`s, typed by `FieldKind`: `Bool`, `Choice`, `Text`, `Integer`, `Number`, `StringList`,
+  `Path` and `Json`. A field can have a default, be required, and be shown only when a
+  `FieldCondition` on other fields holds.
+- `InfoRow`s: read-only values, such as the Node.js version and path the Codex module found.
+- `Notice`s: callouts, such as the caveats on Antigravity's settings page.
+- `SettingAction`s: buttons, such as Codex's *Re-detect*. Pressing one calls
+  `invoke_setting_action` with its id and the values on the page; return
+  `SettingActionOutcome::RefreshSchema` or `RefreshStatus` to have Bruk ask again.
+
+```rust
+fn settings_schema(&self, ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
+    let node = self.detect_node(ctx)?;
+    Ok(SettingsSchema::new()
+        .with_section(
+            SettingsSection::new("defaults", "Defaults").with_item(
+                Field::new("model", "Model", FieldKind::Choice {
+                    options: self.known_models(),
+                    allow_custom: true,
+                })
+                .with_default("gpt-5.3-codex")
+                .with_session_option_key("model"),
+            ),
+        )
+        .with_section(
+            SettingsSection::new("node", "Node.js")
+                .with_item(InfoRow::new("node", "Found", node.describe()).with_monospace(true))
+                .with_item(SettingAction::new("redetect", "Re-detect")),
+        ))
+}
+```
+
+Bruk stores the values through the module's `SettingsStore`, so the module reads them with
+`ctx.settings().load(..)`. A field with a `session_option_key` (`model`, `reasoning_effort`,
+`mode`, ...) is the default that a workflow step or a chat can override for one session; Bruk puts
+the result in the `SessionStartRequest`. `SettingsSchema::validate` checks a schema and
+`check_values` checks values against it; call both in the module's tests.
+
+### Sessions
+
+`open_session` starts a session for a workflow step or a chat turn, or loads an earlier one when
+`resume_session_id` is set. The `SessionStartRequest` has everything the agent needs: the working
+directory and any extra readable folders, whether that directory is a worktree Bruk made, the
+`SandboxMode`, the Bruk agent's instructions, the model and reasoning effort, the MCP servers to
+start (already chosen and with every `${VAR}` filled in, so treat them as secret: their `Debug`
+output hides values), and the session's `SessionEnvToken`.
+
+The session reports through the `AgentSessionCallbacks` it is given, which it keeps until it is
+closed. `AgentSession::prompt` runs one turn and blocks until the turn ends; along the way the
+session sends `AgentEvent`s:
+
+- `MessageChunk` and `ThoughtChunk` as the reply and the agent's reasoning stream in, each block
+  ended by `MessageBoundary` or `ThoughtBoundary`;
+- `ToolCallStarted` and `ToolCallUpdated`, with the files they touch and their diffs;
+- `PlanUpdated`, `Usage`, `ModeChanged`, `ConfigOptionsUpdated`, `McpServerStatus` and `Warning`.
+
+**Send a boundary when a block is complete, and not otherwise.** Bruk redacts secrets from the
+message and thought streams as they arrive, and has to hold back the end of each stream in case a
+secret continues in the next chunk. It only flushes a stream at its boundary (and when the turn
+ends). Tool calls, usage and the other events never flush, so they can be sent at any time.
+
+Before the agent does something that needs permission, call
+`AgentSessionCallbacks::request_permission` with a `PermissionRequest` (what kind of tool, the
+command, the files and diffs, and the options the agent offers) and pass Bruk's
+`PermissionDecision` back to the agent. Bruk decides from the session's `SandboxMode`, or asks the
+user, and never chooses an "always" option on its own. A module never answers a permission
+request itself.
+
+`cancel` and `steer` are called from another thread while `prompt` runs; `cancel` asks the agent
+to stop the turn, and `prompt` then returns `StopReason::Cancelled`. `close` ends the session and
+everything it started.
+
+Errors are `AgentError`s, and Bruk acts on the variant: `NotInstalled` and `AuthRequired` offer the
+fix, `QuotaExceeded` says when to try again, and `McpServerFailed` with `blocks_session` offers to
+start again without that server. An MCP server that fails without stopping the session is an
+`McpServerStatus` event with `McpServerState::Failed` instead.
+
+## Testing
+
+`factory_module_api::testing::TestHost` gives a module real host services backed by fakes, so a
+module crate's tests need neither the app nor the network:
+
+```rust
+use factory_module_api::{services::ProcessOutput, testing::TestHost};
+
+#[test]
+fn reports_the_installed_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = CodexModule;
+    // Grants exactly the capabilities in the manifest, as Bruk does.
+    let host = TestHost::for_module(&module, dir.path());
+    host.process().stub("codex-acp", ["--version"], ProcessOutput::ok("0.40.0\n"));
+
+    let codex = host.load(&module).unwrap().remove(0);
+    let status = codex.status(&host.context()).unwrap();
+
+    assert_eq!(status.install.usable_version(), Some("0.40.0"));
+}
+```
+
+`TestHost::load` loads the module as Bruk does (manifest, API version, `init`, and the providers
+against the manifest). The fakes behind `host.context()`:
+
+| Fake | What it does |
+|---|---|
+| `host.process()` | Answers stubbed programs, records every `ProcessSpec` (check arguments, `env_mode` and removed variables), shows the environment a child would get (`resolve_env`), and really runs programs you allow (`allow_passthrough`), such as a fake ACP agent. Anything else fails as not found. |
+| `host.http()` | Answers from fixtures per URL, simulates checksum failures (`fail_checksum`), and downloads into the module's real temporary folders with progress. |
+| `host.storage()` | Real folders under the temporary directory, laid out like Bruk's. |
+| `host.settings()` | Settings in memory. |
+| `host.environment()` | Session environments you set up (`add_session` returns the token). |
+| `host.log()`, `host.notifications()` | Remember what was logged, posted and cleared. |
+
+For sessions, pass a `RecordingSessionCallbacks`: it keeps every event (`message_text()` joins the
+reply) and answers permission requests with `allowing_once()`, the default refusal, or a policy of
+your own (`with_policy`). `RecordingAuthEvents` and `RecordingProgress` do the same for sign-in
+and installs.
+
+## Compatibility
+
+- The crate follows semver, and each manifest records the `ApiVersion` it was built against. Bruk
+  loads a module when the major versions match and the module's minor version isn't newer than
+  Bruk's. Minor versions only add: new contribution points (as `Module` methods with defaults), new
+  services, new optional fields and new enum variants.
+- Types that may grow are `#[non_exhaustive]`. Build structs with their constructor and `with_*`
+  setters rather than struct literals, and give every `match` on an API enum a wildcard arm.
+- Every type that crosses the boundary is `Serialize + Deserialize`, and new fields have defaults,
+  so the same API can later be offered to modules running in their own process.
+
+## What Bruk does for every module
+
+- **Redaction.** Bruk removes secret values from every event, tool input and output, diff,
+  warning, error and log line a module sends, keeping separate streaming redactors for messages
+  and thoughts.
+- **Permission policy.** Bruk answers every permission request from the session's `SandboxMode`,
+  and checks and reverts a read-only step's workspace for agents that don't enforce read-only
+  themselves.
+- **Process containment.** Every process a module starts runs in its own process group without
+  Bruk's own credentials, and is stopped on Stop, at its deadline, and when Bruk quits.
+- **Capabilities.** Every host service call is checked against the manifest.
+
+None of this can be turned off from a module, so a module can't skip it.

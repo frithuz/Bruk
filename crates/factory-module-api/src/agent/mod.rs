@@ -1,0 +1,141 @@
+//! The `agent.provider` contribution point: an agent Bruk can install, sign in to, configure,
+//! and run sessions with.
+//!
+//! The shapes follow the Agent Client Protocol (sessions, prompt turns, streamed updates, tool
+//! calls, permission requests) so ACP agents map onto them directly, but nothing here depends on
+//! an ACP crate. Bruk's runner and chats talk to every agent through [`AgentProvider`] and
+//! [`AgentSession`].
+//!
+//! The host stands between a session and the rest of Bruk. It redacts secrets from every
+//! [`AgentEvent`] (see the event's docs for the streaming rules), answers
+//! [`AgentSessionCallbacks::request_permission`] from the session's [`SandboxMode`], and checks
+//! a read-only step's workspace afterwards when the agent doesn't enforce read-only itself.
+
+mod auth;
+mod descriptor;
+mod error;
+mod events;
+mod install;
+mod permission;
+mod session;
+
+use std::sync::Arc;
+
+pub use auth::{AuthEvent, AuthEventSink, AuthMethod, AuthMethodKind, AuthStatus, SignInRequest};
+pub use descriptor::{
+    AgentCapabilities, AgentDescriptor, IconRef, PromptCapabilities, WorkspaceSideEffects,
+};
+pub use error::AgentError;
+pub use events::{
+    AgentEvent, AgentSessionCallbacks, FileDiff, FileLocation, McpServerState, PlanEntry,
+    PlanEntryStatus, PlanPriority, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind, UsageReport,
+    UsageScope,
+};
+pub use install::{AgentStatus, DownloadPreview, InstallRequest, InstallStatus};
+pub use permission::{
+    PermissionDecision, PermissionOption, PermissionOptionKind, PermissionRequest,
+};
+pub use session::{
+    AgentSession, McpServerConfig, McpServerTransport, PromptContent, PromptOutcome, PromptRequest,
+    SandboxMode, SessionConfigOption, SessionStartRequest, StopReason,
+};
+
+use crate::{
+    CancelToken, ModuleContext, ModuleError, ProgressSink,
+    settings::{SettingActionOutcome, SettingsMap, SettingsSchema},
+};
+
+/// An agent a module contributes.
+///
+/// Bruk calls these from worker threads, never the UI thread, and may call them concurrently, so
+/// implementations synchronise their own state. Only [`AgentProvider::descriptor`],
+/// [`AgentProvider::status`] and [`AgentProvider::open_session`] are required; the rest default
+/// to [`ModuleError::Unsupported`] or an empty settings page.
+pub trait AgentProvider: Send + Sync {
+    /// Who the agent is and what it supports. Called when the module loads; return the same
+    /// descriptor every time.
+    fn descriptor(&self) -> AgentDescriptor;
+
+    /// The agent's settings page. The host stores the values (see
+    /// [`SettingsStore`](crate::services::SettingsStore)); fields with a
+    /// [`session_option_key`](crate::settings::Field::session_option_key) become the defaults of
+    /// the matching [`SessionStartRequest`] fields. Called again after
+    /// [`SettingActionOutcome::RefreshSchema`].
+    fn settings_schema(&self, _ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
+        Ok(SettingsSchema::default())
+    }
+
+    /// Runs one of the schema's [`SettingAction`](crate::settings::SettingAction) buttons, with
+    /// the values currently on the page.
+    fn invoke_setting_action(
+        &self,
+        _ctx: &ModuleContext,
+        action_id: &str,
+        _values: &SettingsMap,
+    ) -> Result<SettingActionOutcome, ModuleError> {
+        Err(ModuleError::unsupported(format!(
+            "the setting action `{action_id}`"
+        )))
+    }
+
+    /// Whether the agent is installed and signed in, and which models it offers. The host calls
+    /// it off the UI thread and ignores answers that arrive after a newer request.
+    fn status(&self, ctx: &ModuleContext) -> Result<AgentStatus, ModuleError>;
+
+    /// Installs, updates or checks for an update, reporting progress.
+    fn install_or_update(
+        &self,
+        _ctx: &ModuleContext,
+        _request: InstallRequest,
+        _progress: &dyn ProgressSink,
+        _cancel: &CancelToken,
+    ) -> Result<InstallStatus, ModuleError> {
+        Err(ModuleError::unsupported("installing this agent"))
+    }
+
+    /// Keeps the agent at `version`, or lets it update again with `None`. Offered when
+    /// [`AgentCapabilities::supports_version_pinning`] is set.
+    fn pin_version(
+        &self,
+        _ctx: &ModuleContext,
+        _version: Option<String>,
+    ) -> Result<InstallStatus, ModuleError> {
+        Err(ModuleError::unsupported("pinning this agent's version"))
+    }
+
+    /// Goes back to the version installed before the last update. Offered when
+    /// [`AgentCapabilities::supports_rollback`] is set.
+    fn rollback_version(&self, _ctx: &ModuleContext) -> Result<InstallStatus, ModuleError> {
+        Err(ModuleError::unsupported("rolling this agent back"))
+    }
+
+    /// Signs in with one of the methods from [`AuthStatus`], streaming URLs to open and device
+    /// codes to show through `events` as they come. Give up when `cancel` fires or
+    /// [`SignInRequest::timeout_secs`] passes.
+    fn sign_in(
+        &self,
+        _ctx: &ModuleContext,
+        _request: SignInRequest,
+        _events: &dyn AuthEventSink,
+        _cancel: &CancelToken,
+    ) -> Result<AuthStatus, ModuleError> {
+        Err(ModuleError::unsupported("signing in to this agent"))
+    }
+
+    /// Signs out. Offered when [`AgentCapabilities::supports_sign_out`] is set.
+    fn sign_out(&self, _ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
+        Err(ModuleError::unsupported("signing out of this agent"))
+    }
+
+    /// Starts a session (or loads one, with [`SessionStartRequest::resume_session_id`]).
+    ///
+    /// The session sends everything it reports through `callbacks`, which it keeps until it is
+    /// closed. `cancel` covers starting up only; each prompt gets its own token.
+    fn open_session(
+        &self,
+        ctx: &ModuleContext,
+        request: SessionStartRequest,
+        callbacks: Arc<dyn AgentSessionCallbacks>,
+        cancel: &CancelToken,
+    ) -> Result<Arc<dyn AgentSession>, AgentError>;
+}

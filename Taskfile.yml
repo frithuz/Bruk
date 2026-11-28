@@ -90,6 +90,7 @@ tasks:
         cargo test
         -p factory-types
         -p factory-flags
+        -p factory-module-api
         -p factory-machines
         -p factory-github
         -p factory-secrets
