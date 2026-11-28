@@ -816,6 +816,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory-acp"
+version = "0.0.0"
+dependencies = [
+ "factory-module-api",
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zip",
+]
+
+[[package]]
 name = "factory-app"
 version = "0.0.0"
 dependencies = [

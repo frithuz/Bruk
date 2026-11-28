@@ -1,0 +1,24 @@
+[package]
+name = "factory-acp"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Shared support for Bruk's ACP agent modules: the ACP Registry, and installing agents from it."
+
+[lib]
+doctest = false
+
+# Agent modules depend on this crate, and a module may depend on no factory-* crate but
+# factory-module-api. Keep it that way: everything else comes through the host services.
+[dependencies]
+factory-module-api.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

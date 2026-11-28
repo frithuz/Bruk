@@ -1,0 +1,20 @@
+//! Shared support for Bruk's agent modules that speak the Agent Client Protocol (ACP).
+//!
+//! Like a module, this crate depends only on `factory-module-api` and external crates, and reaches
+//! the machine only through the host services in the [`ModuleContext`] it is handed, so the
+//! capabilities in the calling module's manifest apply to everything it does.
+//!
+//! - [`registry`]: the live ACP Registry, with the last copy kept for offline use and refreshed
+//!   at launch and periodically.
+//! - [`install`]: installing an agent the registry distributes as a binary archive, verified
+//!   against the registry's SHA-256, side by side with the previous version for rolling back,
+//!   with pinning, and starting whichever version is current.
+//! - [`archive`]: unpacking zip and gzip-compressed tar archives without letting anything land
+//!   outside the destination folder.
+//!
+//! [`ModuleContext`]: factory_module_api::ModuleContext
+
+pub mod archive;
+mod fsutil;
+pub mod install;
+pub mod registry;

@@ -91,6 +91,7 @@ tasks:
         -p factory-types
         -p factory-flags
         -p factory-module-api
+        -p factory-acp
         -p factory-machines
         -p factory-github
         -p factory-secrets
