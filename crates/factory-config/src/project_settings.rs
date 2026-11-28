@@ -231,14 +231,13 @@ pub struct ProjectSettings {
     pub sandbox_mode: ProjectSandboxMode,
     pub preferred_runner: String,
 
-    // MCP servers
-    /// Servers this user adds for this project on top of the project's tracked ones.
-    #[serde(default)]
-    pub mcp_servers: Vec<McpServerDef>,
-    /// Fingerprint of the project's MCP file the user approved; servers load only while the
-    /// file still matches it.
-    #[serde(default)]
-    pub approved_mcp_fingerprint: Option<String>,
+    // MCP servers come only from the repository's file. Settings saved before then can also
+    // hold `approved_mcp_fingerprint`, which is ignored.
+    /// The MCP servers this user once added for this project. Never used, and never saved
+    /// again: read only so the plaintext-secrets migration can drop any credential written in
+    /// them.
+    #[serde(default, rename = "mcp_servers", skip_serializing)]
+    pub legacy_mcp_servers: Vec<McpServerDef>,
 
     next_rule_id: u64,
     next_env_id: u64,
@@ -325,8 +324,7 @@ impl ProjectSettings {
             sandbox_mode: ProjectSandboxMode::WorkspaceWrite,
             preferred_runner: "Any available machine".to_owned(),
 
-            mcp_servers: Vec::new(),
-            approved_mcp_fingerprint: None,
+            legacy_mcp_servers: Vec::new(),
             next_rule_id: 1,
             next_env_id: 1,
         }
@@ -494,8 +492,7 @@ impl ProjectSettings {
             sandbox_mode: ProjectSandboxMode::WorkspaceWrite,
             preferred_runner: "Auto".to_owned(),
 
-            mcp_servers: Vec::new(),
-            approved_mcp_fingerprint: None,
+            legacy_mcp_servers: Vec::new(),
             next_rule_id: 4,
             next_env_id: 5,
         }
@@ -975,20 +972,6 @@ impl ProjectSettings {
         Ok(id)
     }
 
-    /// Adds (or replaces, by name) one of this user's servers for the project.
-    pub fn upsert_mcp_server(&mut self, server: McpServerDef) {
-        match self.mcp_servers.iter_mut().find(|s| s.name == server.name) {
-            Some(existing) => *existing = server,
-            None => self.mcp_servers.push(server),
-        }
-    }
-
-    pub fn remove_mcp_server(&mut self, name: &str) -> bool {
-        let before = self.mcp_servers.len();
-        self.mcp_servers.retain(|s| s.name != name);
-        self.mcp_servers.len() != before
-    }
-
     /// Removes a project environment variable by id.
     pub fn remove_env_var(&mut self, id: u64) -> bool {
         let before = self.env_vars.len();
@@ -1033,6 +1016,27 @@ mod tests {
         let round_trip: ProjectSettings =
             serde_json::from_str(&serde_json::to_string(&codex).unwrap()).unwrap();
         assert_eq!(round_trip.default_provider, ProviderKind::Codex);
+    }
+
+    #[test]
+    fn settings_saved_with_bruks_own_mcp_servers_load_and_save_without_them() {
+        let mut json =
+            serde_json::to_value(ProjectSettings::empty("api", "/tmp/api", "main")).unwrap();
+        let object = json.as_object_mut().unwrap();
+        object.insert(
+            "approved_mcp_fingerprint".to_owned(),
+            serde_json::json!("abc"),
+        );
+        object.insert(
+            "mcp_servers".to_owned(),
+            serde_json::json!([{"name": "mine", "transport": {"type": "http", "url": "https://x/mcp"}}]),
+        );
+
+        let loaded: ProjectSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.legacy_mcp_servers.len(), 1);
+        let saved = serde_json::to_value(&loaded).unwrap();
+        assert!(saved.get("mcp_servers").is_none());
+        assert!(saved.get("approved_mcp_fingerprint").is_none());
     }
 
     #[test]

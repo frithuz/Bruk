@@ -33,8 +33,8 @@ use serde_json::Value;
 use thiserror::Error;
 
 use factory_config::mcp::{
-    ANTIGRAVITY_LOG_FILE, McpFailureTracker, McpOrigin, McpProblem, McpSources, McpSourcesPolicy,
-    ResolvedMcpSet, antigravity_log_failures, claude_init_failures, codex_stderr_failure,
+    ANTIGRAVITY_LOG_FILE, McpFailureTracker, McpOrigin, McpProblem, ResolvedMcpSet,
+    antigravity_log_failures, claude_init_failures, codex_stderr_failure, load_project_mcp,
     resolve_mcp_servers,
 };
 use factory_providers::{claude_settings::ClaudeSpawnSettings, codex_settings::CodexSpawnSettings};
@@ -1938,8 +1938,6 @@ pub struct ChatTurnRequest {
     pub secret_resolver: Option<Arc<SecretResolver>>,
     /// Per-chat secret cache (10-min idle TTL, invalidated on `secrets_generation` bump).
     pub secrets_cache: Option<Arc<Mutex<ChatSecretsCache>>>,
-    /// MCP servers the chat's agent chooses from, gathered when the turn starts.
-    pub mcp: McpSources,
     pub claude_binary: Option<PathBuf>,
     pub claude_default_model: Option<String>,
     pub claude_settings: ClaudeSpawnSettings,
@@ -2067,6 +2065,10 @@ fn build_chat_command(
         mcp: Vec::new(),
     };
 
+    // The project's MCP file, read from the chat's working directory (its worktree, once the
+    // turn has made it) every turn, so the branch's servers apply.
+    let project_mcp = load_project_mcp(&request.working_dir);
+
     // Resolve secrets off the UI thread when a SecretResolver is supplied.
     let mut secret_problems: Vec<SecretProblem> = Vec::new();
     let mut internal_secrets: Vec<SecretString> = Vec::new();
@@ -2076,17 +2078,11 @@ fn build_chat_command(
             .agent
             .as_deref()
             .and_then(|a| request.catalog.resolve_agent(a).ok());
-        let policy = McpSourcesPolicy::All.stricter(
-            resolved_agent
-                .as_ref()
-                .map(|a| a.mcp_sources)
-                .unwrap_or_default(),
-        );
         let allowlist: Vec<String> = resolved_agent
             .as_ref()
             .map(|a| a.mcp.clone())
             .unwrap_or_default();
-        let preview_mcp = resolve_mcp_servers(&request.mcp, policy, &allowlist);
+        let preview_mcp = resolve_mcp_servers(&project_mcp, &allowlist);
         let mut referenced_vars = BTreeSet::new();
         for srv in &preview_mcp.servers {
             for var in srv.def.env_references() {
@@ -2167,8 +2163,7 @@ fn build_chat_command(
         request.sandbox,
         request.project_model_override.as_deref(),
         StepMcpScope {
-            sources: &request.mcp,
-            policy: McpSourcesPolicy::All,
+            project: &project_mcp,
             env: &request.project_env,
             resolved_secrets: resolved_secrets_opt.as_ref(),
             project_id: Some(request.project_id),
@@ -4310,7 +4305,6 @@ mod tests {
             project_env: BTreeMap::new(),
             secret_resolver: None,
             secrets_cache: None,
-            mcp: Default::default(),
             claude_binary: (provider == ProviderKind::Claude).then(|| binary.to_path_buf()),
             claude_default_model: None,
             claude_settings: ClaudeSpawnSettings::default(),
@@ -4332,6 +4326,39 @@ mod tests {
             session.apply_event(&event, 0);
         }
         status
+    }
+
+    #[test]
+    fn chat_turns_get_the_mcp_servers_of_their_working_directory() {
+        let temp = TempDir::new().unwrap();
+        let claude = write_script(temp.path(), "claude", "#!/bin/sh\n");
+        let mut req = request(&temp, ProviderKind::Claude, &claude);
+        let write_mcp = |dir: &Path, server: &str| {
+            fs::create_dir_all(dir.join(".agents")).unwrap();
+            fs::write(
+                dir.join(".agents/mcp_config.json"),
+                format!(r#"{{"mcpServers":{{"{server}":{{"command":"sh"}}}}}}"#),
+            )
+            .unwrap();
+        };
+        write_mcp(&temp.path().join("repo"), "checkout");
+        let worktree = temp.path().join("worktree");
+        write_mcp(&worktree, "branch");
+        req.working_dir = worktree.clone();
+
+        let names = |req: &ChatTurnRequest| -> Vec<String> {
+            build_chat_command(req, ChatCommandPurpose::Turn, &CancellationToken::new())
+                .unwrap()
+                .mcp
+                .servers
+                .iter()
+                .map(|s| s.def.name.clone())
+                .collect()
+        };
+        assert_eq!(names(&req), ["branch"]);
+        // An edit to the file reaches the next turn.
+        write_mcp(&worktree, "edited");
+        assert_eq!(names(&req), ["edited"]);
     }
 
     #[test]

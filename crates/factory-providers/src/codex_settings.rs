@@ -2880,7 +2880,7 @@ pub const CODEX_SETTING_SPECS: &[CodexSettingSpec] = &[
         id: "mcp_servers",
         label: "MCP Servers (JSON)",
         display_key: "mcp_servers",
-        description: "MCP server definitions keyed by server name (serialized to TOML inline table).",
+        description: "MCP server definitions keyed by server name (serialized to TOML inline table). Workflow steps and chats ignore it: their MCP servers come only from the project's MCP file.",
         category: CodexSettingCategory::McpPluginsAndHooks,
         target: CodexSettingTarget::ConfigToml {
             path: "mcp_servers",

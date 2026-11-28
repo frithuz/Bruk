@@ -1420,7 +1420,7 @@ pub const CLAUDE_SETTING_SPECS: &[ClaudeSettingSpec] = &[
         id: "cli.mcp-config",
         label: "MCP Config Files / JSON",
         display_key: "--mcp-config",
-        description: "Load MCP servers from one or more JSON files or inline JSON strings.",
+        description: "Load MCP servers from one or more JSON files or inline JSON strings. Workflow steps and chats ignore it: their MCP servers come only from the project's MCP file.",
         category: ClaudeSettingCategory::CliFlags,
         target: ClaudeSettingTarget::CliFlag(CliFlagEncoding::MultiValueFlag("--mcp-config")),
         kind: ClaudeSettingKind::StringList {

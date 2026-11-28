@@ -1168,14 +1168,14 @@ esac
 }
 
 #[test]
-fn project_mcp_servers_need_approval_and_users_can_add_their_own() {
+fn project_mcp_servers_come_from_the_repository_file_without_approval() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo = temp.path().join("mcp-service");
     std::fs::create_dir_all(repo.join(".agents")).unwrap();
     std::fs::write(
         repo.join(".agents/mcp_config.json"),
-        r#"{"mcpServers":{"playwright":{"command":"npx","args":["-y","@playwright/mcp"]}}}"#,
+        r#"{"mcpServers":{"playwright":{"command":"npx","args":["-y","@playwright/mcp"]},"docs":{"url":"https://docs.example/mcp","headers":{"Authorization":"Bearer ${DOCS_TOKEN}"}}}}"#,
     )
     .unwrap();
 
@@ -1195,36 +1195,11 @@ fn project_mcp_servers_need_approval_and_users_can_add_their_own() {
     app.wait_for("Project servers").unwrap();
     assert!(app.screen().shows(".agents/mcp_config.json"));
     assert!(app.screen().shows("npx -y @playwright/mcp"));
-    assert!(app.screen().shows(
-        "These servers run commands from the repository. Review them, then approve to let agents use them."
-    ));
-
-    app.press("id:ps-mcp-approve").unwrap();
-    app.wait_for("Approved").unwrap();
-    assert!(app.screen().matches("id:ps-mcp-revoke").unwrap());
-
-    app.press("id:mcp-add-server").unwrap();
-    app.wait_for("id:mcp-form-name").unwrap();
-    app.type_text("id:mcp-form-name", "docs").unwrap();
-    app.type_text("id:mcp-form-target", "https://docs.example/mcp")
-        .unwrap();
-    app.type_text("id:mcp-form-pairs", "Authorization: Bearer ${DOCS_TOKEN}")
-        .unwrap();
-    app.press("id:mcp-form-save").unwrap();
-    app.wait_for("Added MCP server 'docs'.").unwrap();
     assert!(app.screen().shows("https://docs.example/mcp"));
     assert!(app.screen().shows("Needs DOCS_TOKEN"));
-
-    // Approval and the user's server are kept in bruk.db.
-    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
-    let project = db.list_projects().unwrap().into_iter().next().unwrap();
-    let settings = db.load_project_settings(project.id).unwrap().unwrap();
-    assert_eq!(settings.mcp_servers.len(), 1);
-    let config = factory_core::mcp::load_project_mcp(&repo);
-    assert_eq!(
-        settings.approved_mcp_fingerprint.as_deref(),
-        config.config().map(|c| c.fingerprint.as_str())
-    );
+    // Nothing to approve, and no servers of Bruk's own to add.
+    assert!(!app.screen().matches("id:ps-mcp-approve").unwrap());
+    assert!(!app.screen().matches("id:mcp-add-server").unwrap());
 }
 
 #[test]

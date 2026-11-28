@@ -3,7 +3,8 @@
 //! Implements §11 of the Bruk Secret Storage specification:
 //! 1. `project_secrets` GitHub PATs -> named App `Internal { purpose: GitHubPat }`
 //! 2. `ProjectEnvVar` with `is_secret == true` -> Project Env secret (`Exposure::AgentAndSteps`)
-//! 3. Inline MCP tokens (including disabled servers, App & Project) -> `${NAME}` / `Bearer ${NAME}`
+//! 3. Bruk's own MCP server lists (App & Project), which no longer exist: dropped, with their
+//!    inline tokens scrubbed from transcripts
 //! 4. Claude & Codex spawn-settings credential env vars -> `Internal { purpose: ProviderSpawnEnv }`
 //! 5. (Retired) OpenRouter keys; OpenRouter was removed, so there is nothing left to migrate
 //! 6. Structured JSON transcript scrubbing (`workflow_runs`, `chat_sessions`, `chat_usage`)
@@ -30,7 +31,7 @@ use crate::storage::{ProjectDatabase, StorageError};
 
 use factory_secrets::{
     EnvScope, Exposure, InternalPurpose, SecretKind, SecretRecord, SecretSource, SecretState,
-    Sharing, compute_preview, contains_env_reference, keychain_account_key, keychain_item_label,
+    compute_preview, contains_env_reference, keychain_account_key, keychain_item_label,
     looks_like_secret_key, new_secret_id,
     redactor::SecretRedactor,
     sanitize_env_segment,
@@ -61,6 +62,9 @@ pub struct MigrationReport {
     pub migrated_names: Vec<String>,
     /// Names of migrated Project Env vars kept at `AgentAndSteps` for review.
     pub agent_and_steps_for_review: Vec<String>,
+    /// Bruk's own MCP servers (`name` or `name (project)`) that were dropped with credentials
+    /// written in them.
+    pub removed_mcp_servers: Vec<String>,
     /// Number of persisted workflow runs / chats scrubbed in Step 6.
     pub scrubbed_records: usize,
     /// True once Step 7 (`DROP TABLE project_secrets`, checkpoint, `VACUUM`) completed.
@@ -69,7 +73,9 @@ pub struct MigrationReport {
 
 impl MigrationReport {
     pub fn has_user_notice(&self) -> bool {
-        !self.migrated_names.is_empty() || !self.agent_and_steps_for_review.is_empty()
+        !self.migrated_names.is_empty()
+            || !self.agent_and_steps_for_review.is_empty()
+            || !self.removed_mcp_servers.is_empty()
     }
 
     pub fn rotation_notice_body(&self) -> String {
@@ -85,6 +91,12 @@ impl MigrationReport {
             lines.push(format!(
                 "Migrated project env secret(s) kept as 'Agent and steps' to preserve existing workflows (review in Project Settings › Environment & Secrets): {}.",
                 self.agent_and_steps_for_review.join(", ")
+            ));
+        }
+        if !self.removed_mcp_servers.is_empty() {
+            lines.push(format!(
+                "Removed the MCP servers you had added in Bruk that held credentials in plaintext: {}. MCP servers now come only from each repository's .agents/mcp_config.json (or .mcp.json); consider rotating those credentials.",
+                self.removed_mcp_servers.join(", ")
             ));
         }
         lines.join("\n\n")
@@ -303,129 +315,41 @@ pub fn migrate_plaintext_secrets(
     }
 
     // -----------------------------------------------------------------------------------------
-    // Step 3: Inline MCP tokens (including disabled servers, App & Project)
+    // Step 3: Bruk's own MCP server lists (App & Project), which no longer exist
     // -----------------------------------------------------------------------------------------
-    // 3a: User-all-projects MCP servers -> App Env secrets (AllProjects, McpOnly)
-    let mut user_mcp_servers = prefs.modules.mcp_servers.clone();
-    let mut user_mcp_changed = false;
-    for server in &mut user_mcp_servers {
-        let extracted = extract_mcp_server_secrets(server, &mut all_taken_lower);
-        for item in extracted {
-            let record = SecretRecord {
-                id: new_secret_id(),
-                name: item.secret_name.clone(),
-                kind: SecretKind::Env {
-                    scope: EnvScope::App {
-                        shared_with: Sharing::AllProjects,
-                    },
-                    exposure: Exposure::McpOnly,
-                },
-                source: SecretSource::Keychain,
-                state: SecretState::NeedsValue,
-                description: format!("Migrated from MCP server '{}'", server.name),
-                preview: None,
-                created_at: now,
-                updated_at: now,
-                last_used_at: None,
-            };
-            let secret_val = SecretString::from(item.raw_value.clone());
-            let mut updated_server = server.clone();
-            apply_mcp_replacement(
-                &mut updated_server,
-                &item.field_key,
-                &item.replacement_value,
-                item.is_header,
+    // MCP servers come only from each repository's file now, so these lists are dropped rather
+    // than migrated: saving no longer writes them. Credentials written in them (disabled
+    // servers included) were plaintext in SQLite, so they're scrubbed from transcripts and the
+    // notice names their servers.
+    let user_mcp_servers = std::mem::take(&mut prefs.modules.legacy_mcp_servers);
+    if !user_mcp_servers.is_empty() {
+        for server in &user_mcp_servers {
+            note_removed_mcp_server(
+                server,
+                server.name.clone(),
+                &mut report,
+                &mut migrated_raw_pairs,
             );
-            match atomic_migrate_keychain_secret(
-                db,
-                store,
-                &db_instance_id,
-                &record,
-                &secret_val,
-                None,
-                || {
-                    *server = updated_server.clone();
-                    Ok(())
-                },
-            ) {
-                Ok(()) => {
-                    user_mcp_changed = true;
-                    report.migrated_names.push(item.secret_name.clone());
-                    migrated_raw_pairs.push((item.secret_name, item.raw_value));
-                }
-                Err(_) => {
-                    had_value_bearing_failure = true;
-                }
-            }
         }
-    }
-    if user_mcp_changed {
-        prefs.modules.mcp_servers = user_mcp_servers;
-        db.save_preferences(&prefs)?;
         prefs_dirty = true;
     }
-
-    // 3b: Project-extra MCP servers -> Project Env secrets (McpOnly)
     for p in &projects {
-        let Some(mut ps) = project_settings_map.get(&p.id).cloned() else {
+        let Some(ps) = project_settings_map.get_mut(&p.id) else {
             continue;
         };
-        let mut changed = false;
-        for server in &mut ps.mcp_servers {
-            let extracted = extract_mcp_server_secrets(server, &mut all_taken_lower);
-            for item in extracted {
-                let record = SecretRecord {
-                    id: new_secret_id(),
-                    name: item.secret_name.clone(),
-                    kind: SecretKind::Env {
-                        scope: EnvScope::Project(p.id),
-                        exposure: Exposure::McpOnly,
-                    },
-                    source: SecretSource::Keychain,
-                    state: SecretState::NeedsValue,
-                    description: format!("Migrated from MCP server '{}' ({})", server.name, p.name),
-                    preview: None,
-                    created_at: now,
-                    updated_at: now,
-                    last_used_at: None,
-                };
-                let secret_val = SecretString::from(item.raw_value.clone());
-                let mut updated_server = server.clone();
-                apply_mcp_replacement(
-                    &mut updated_server,
-                    &item.field_key,
-                    &item.replacement_value,
-                    item.is_header,
-                );
-                match atomic_migrate_keychain_secret(
-                    db,
-                    store,
-                    &db_instance_id,
-                    &record,
-                    &secret_val,
-                    Some(&p.name),
-                    || {
-                        *server = updated_server.clone();
-                        Ok(())
-                    },
-                ) {
-                    Ok(()) => {
-                        changed = true;
-                        report
-                            .migrated_names
-                            .push(format!("{} ({})", item.secret_name, p.name));
-                        migrated_raw_pairs.push((item.secret_name, item.raw_value));
-                    }
-                    Err(_) => {
-                        had_value_bearing_failure = true;
-                    }
-                }
-            }
+        let servers = std::mem::take(&mut ps.legacy_mcp_servers);
+        if servers.is_empty() {
+            continue;
         }
-        if changed {
-            db.save_project_settings(p.id, &ps)?;
-            project_settings_map.insert(p.id, ps);
+        for server in &servers {
+            note_removed_mcp_server(
+                server,
+                format!("{} ({})", server.name, p.name),
+                &mut report,
+                &mut migrated_raw_pairs,
+            );
         }
+        db.save_project_settings(p.id, ps)?;
     }
 
     // -----------------------------------------------------------------------------------------
@@ -603,110 +527,53 @@ fn atomic_migrate_keychain_secret(
     Ok(())
 }
 
-struct ExtractedMcpSecret {
-    field_key: String,
-    is_header: bool,
-    secret_name: String,
-    raw_value: String,
-    replacement_value: String,
+/// The credentials written straight into one of Bruk's removed MCP servers, as
+/// `(field, value)`: env values and headers whose names look secret and that aren't a
+/// `${VAR}` reference. For `Authorization: Bearer …` the value is the token.
+fn inline_mcp_secrets(server: &McpServerDef) -> Vec<(String, String)> {
+    let fields = match &server.transport {
+        McpTransport::Stdio { env, .. } => env,
+        McpTransport::Http { headers, .. } => headers,
+    };
+    fields
+        .iter()
+        .filter(|(key, value)| {
+            looks_like_secret_key(key) && !value.trim().is_empty() && !contains_env_reference(value)
+        })
+        .map(|(key, value)| {
+            let token = value
+                .trim()
+                .strip_prefix("Bearer ")
+                .map(str::trim)
+                .filter(|t| key.eq_ignore_ascii_case("authorization") && !t.is_empty());
+            (key.clone(), token.unwrap_or(value).to_owned())
+        })
+        .collect()
 }
 
-fn extract_mcp_server_secrets(
+/// Notes one of Bruk's removed MCP servers: its inline credentials are scrubbed from
+/// transcripts, and when it had any, `label` goes in the rotation notice.
+fn note_removed_mcp_server(
     server: &McpServerDef,
-    taken_lower: &mut BTreeSet<String>,
-) -> Vec<ExtractedMcpSecret> {
-    let mut out = Vec::new();
-    match &server.transport {
-        McpTransport::Stdio { env, .. } => {
-            for (key, value) in env {
-                if !looks_like_secret_key(key)
-                    || value.trim().is_empty()
-                    || contains_env_reference(value)
-                {
-                    continue;
-                }
-                let secret_name = unique_migrated_name(&server.name, key, taken_lower);
-                out.push(ExtractedMcpSecret {
-                    field_key: key.clone(),
-                    is_header: false,
-                    replacement_value: format!("${{{secret_name}}}"),
-                    secret_name,
-                    raw_value: value.clone(),
-                });
-            }
-        }
-        McpTransport::Http { headers, .. } => {
-            for (key, value) in headers {
-                if !looks_like_secret_key(key)
-                    || value.trim().is_empty()
-                    || contains_env_reference(value)
-                {
-                    continue;
-                }
-                let secret_name = unique_migrated_name(&server.name, key, taken_lower);
-                // Preserve `Bearer ${NAME}` when Authorization starts with `Bearer ` (Codex compatibility).
-                let (raw_value, replacement_value) = if key.eq_ignore_ascii_case("authorization")
-                    && let Some(token_part) = value.trim().strip_prefix("Bearer ")
-                    && !token_part.trim().is_empty()
-                {
-                    (
-                        token_part.trim().to_owned(),
-                        format!("Bearer ${{{secret_name}}}"),
-                    )
-                } else {
-                    (value.clone(), format!("${{{secret_name}}}"))
-                };
-                out.push(ExtractedMcpSecret {
-                    field_key: key.clone(),
-                    is_header: true,
-                    secret_name,
-                    raw_value,
-                    replacement_value,
-                });
-            }
-        }
-    }
-    out
-}
-
-fn apply_mcp_replacement(
-    server: &mut McpServerDef,
-    field_key: &str,
-    replacement: &str,
-    is_header: bool,
+    label: String,
+    report: &mut MigrationReport,
+    raw_pairs: &mut Vec<(String, String)>,
 ) {
-    match (&mut server.transport, is_header) {
-        (McpTransport::Stdio { env, .. }, false) => {
-            env.insert(field_key.to_owned(), replacement.to_owned());
-        }
-        (McpTransport::Http { headers, .. }, true) => {
-            headers.insert(field_key.to_owned(), replacement.to_owned());
-        }
-        _ => {}
+    let secrets = inline_mcp_secrets(server);
+    if secrets.is_empty() {
+        return;
     }
-}
-
-fn unique_migrated_name(
-    server_name: &str,
-    key: &str,
-    taken_lower: &mut BTreeSet<String>,
-) -> String {
-    let base = format!(
-        "{}_{}",
-        sanitize_env_segment(server_name),
-        sanitize_env_segment(key)
-    );
-    if taken_lower.insert(base.to_ascii_lowercase()) {
-        return base;
+    for (key, raw) in secrets {
+        raw_pairs.push((
+            format!(
+                "{}_{}",
+                sanitize_env_segment(&server.name),
+                sanitize_env_segment(&key)
+            ),
+            raw,
+        ));
     }
-    let mut suffix = 2u32;
-    loop {
-        let candidate = format!("{base}_{suffix}");
-        if taken_lower.insert(candidate.to_ascii_lowercase()) {
-            return candidate;
-        }
-        suffix += 1;
-    }
+    report.removed_mcp_servers.push(label);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -797,41 +664,59 @@ mod tests {
         settings
             .add_env_var("PUBLIC_API_URL", "https://api.example.com", false)
             .unwrap();
-        settings.upsert_mcp_server(McpServerDef {
-            name: "linear".to_owned(),
-            transport: McpTransport::Http {
-                url: "https://mcp.linear.app/mcp".to_owned(),
-                headers: [
-                    (
-                        "Authorization".to_owned(),
-                        "Bearer lin_api_inline_secret_abc12345".to_owned(),
-                    ),
-                    (
-                        "X-Keep-Ref".to_owned(),
-                        "Bearer ${EXISTING_REF_VAR}".to_owned(),
-                    ),
-                ]
-                .into_iter()
-                .collect(),
-                sse: false,
+        // Bruk's own servers for the project, saved before they were removed: an inline secret,
+        // an existing `Bearer ${REF}`, and a disabled server.
+        let legacy_servers = vec![
+            McpServerDef {
+                name: "linear".to_owned(),
+                transport: McpTransport::Http {
+                    url: "https://mcp.linear.app/mcp".to_owned(),
+                    headers: [
+                        (
+                            "Authorization".to_owned(),
+                            "Bearer lin_api_inline_secret_abc12345".to_owned(),
+                        ),
+                        (
+                            "X-Keep-Ref".to_owned(),
+                            "Bearer ${EXISTING_REF_VAR}".to_owned(),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    sse: false,
+                },
+                disabled: false,
             },
-            disabled: false,
-        });
-        settings.upsert_mcp_server(McpServerDef {
-            name: "disabled-srv".to_owned(),
-            transport: McpTransport::Stdio {
-                command: "npx".to_owned(),
-                args: vec!["-y".to_owned(), "disabled-mcp".to_owned()],
-                env: [(
-                    "API_KEY".to_owned(),
-                    "disabled_inline_secret_xyz9876".to_owned(),
-                )]
-                .into_iter()
-                .collect(),
+            McpServerDef {
+                name: "disabled-srv".to_owned(),
+                transport: McpTransport::Stdio {
+                    command: "npx".to_owned(),
+                    args: vec!["-y".to_owned(), "disabled-mcp".to_owned()],
+                    env: [(
+                        "API_KEY".to_owned(),
+                        "disabled_inline_secret_xyz9876".to_owned(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                },
+                disabled: true,
             },
-            disabled: true,
-        });
-        db.save_project_settings(project.id, &settings).unwrap();
+            McpServerDef {
+                name: "refs-only".to_owned(),
+                transport: McpTransport::Stdio {
+                    command: "npx".to_owned(),
+                    args: Vec::new(),
+                    env: [("API_KEY".to_owned(), "${SOME_KEY}".to_owned())]
+                        .into_iter()
+                        .collect(),
+                },
+                disabled: false,
+            },
+        ];
+        let mut settings_json = serde_json::to_value(&settings).unwrap();
+        settings_json["mcp_servers"] = serde_json::to_value(&legacy_servers).unwrap();
+        db.save_project_settings_json(project.id, &settings_json.to_string())
+            .unwrap();
 
         // 3) Preferences with Claude & Codex spawn credential env vars
         let mut prefs = AppPreferences::empty();
@@ -858,7 +743,8 @@ mod tests {
         );
         chat.workspace = ChatWorkspace::Checkout;
         chat.entries.push(ChatEntry::Assistant {
-            text: "Leaked sk_live_legacy_stripe_123456 here".to_owned(),
+            text: "Leaked sk_live_legacy_stripe_123456 and lin_api_inline_secret_abc12345 here"
+                .to_owned(),
             streaming: false,
         });
         db.save_chat_session(&chat).unwrap();
@@ -872,11 +758,17 @@ mod tests {
         let report = migrate_plaintext_secrets(&db, &store, false, true).unwrap();
         assert!(!report.skipped);
         assert!(report.disk_cleanup_completed);
-        assert!(report.migrated_names.len() >= 6);
+        assert!(report.migrated_names.len() >= 4);
         assert_eq!(
             report.agent_and_steps_for_review,
             vec!["STRIPE_SECRET_KEY (api)".to_owned()]
         );
+        assert_eq!(
+            report.removed_mcp_servers,
+            ["linear (api)", "disabled-srv (api)"],
+            "only the servers that held credentials"
+        );
+        assert!(report.rotation_notice_body().contains("linear (api)"));
         assert!(report.scrubbed_records >= 1);
         assert!(report.has_user_notice());
 
@@ -884,32 +776,19 @@ mod tests {
         let second = migrate_plaintext_secrets(&db, &store, false, true).unwrap();
         assert!(second.skipped);
 
-        // Verify project settings updated cleanly.
+        // Verify project settings updated cleanly, with Bruk's own MCP servers gone.
         let reloaded_ps = db.load_project_settings(project.id).unwrap().unwrap();
         assert!(reloaded_ps.github_pat_id.is_some());
         assert_eq!(reloaded_ps.env_vars.len(), 1);
         assert_eq!(reloaded_ps.env_vars[0].key, "PUBLIC_API_URL");
-        let linear = reloaded_ps
-            .mcp_servers
-            .iter()
-            .find(|s| s.name == "linear")
-            .unwrap();
-        if let McpTransport::Http { headers, .. } = &linear.transport {
-            assert!(headers["Authorization"].starts_with("Bearer ${"));
-            assert_eq!(headers["X-Keep-Ref"], "Bearer ${EXISTING_REF_VAR}");
-        } else {
-            panic!("expected http transport");
-        }
-        let disabled = reloaded_ps
-            .mcp_servers
-            .iter()
-            .find(|s| s.name == "disabled-srv")
-            .unwrap();
-        if let McpTransport::Stdio { env, .. } = &disabled.transport {
-            assert!(env["API_KEY"].starts_with("${"));
-        } else {
-            panic!("expected stdio transport");
-        }
+        assert!(reloaded_ps.legacy_mcp_servers.is_empty());
+        assert!(
+            !db.list_secrets()
+                .unwrap()
+                .iter()
+                .any(|r| r.description.contains("MCP server")),
+            "dropped, not moved to the Keychain"
+        );
 
         // Verify spawn settings moved secrets out of plaintext env_vars.
         let reloaded_prefs = db.load_preferences().unwrap().unwrap();
@@ -943,6 +822,7 @@ mod tests {
         assert_eq!(chats.len(), 1);
         if let ChatEntry::Assistant { text, .. } = &chats[0].entries[0] {
             assert!(!text.contains("sk_live_legacy_stripe_123456"));
+            assert!(!text.contains("lin_api_inline_secret_abc12345"));
             assert!(text.contains("[secret:"));
         } else {
             panic!("expected assistant entry");

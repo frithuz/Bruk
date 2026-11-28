@@ -24,7 +24,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use factory_config::mcp::{McpSourcesPolicy, ProjectMcpState};
+use factory_config::mcp::ProjectMcpState;
 use factory_types::{
     ExitField, ExitOperator, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween,
     ProjectSandboxMode, ProviderKind,
@@ -359,9 +359,6 @@ struct AgentFrontmatter {
     /// MCP servers this agent needs; when set, it gets only these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     mcp: Vec<String>,
-    /// `project` keeps the user's own MCP servers away from this agent.
-    #[serde(default, skip_serializing_if = "McpSourcesPolicy::is_default")]
-    mcp_sources: McpSourcesPolicy,
 }
 
 /// Raw agent definition parsed from `agents/<id>.md`.
@@ -380,12 +377,9 @@ pub struct AgentDef {
     pub skills: Vec<String>,
     pub subagents: Vec<String>,
     pub include_repo_instructions: Option<bool>,
-    /// MCP servers this agent needs (`mcp:`); empty means every server the policy allows.
+    /// MCP servers this agent needs (`mcp:`); empty means every server in the project's file.
     #[serde(default)]
     pub mcp: Vec<String>,
-    /// `mcp_sources: project` withholds the user's own MCP servers.
-    #[serde(default)]
-    pub mcp_sources: McpSourcesPolicy,
     pub instructions: String,
     #[serde(skip)]
     pub origin: DefinitionOrigin,
@@ -447,7 +441,6 @@ impl AgentDef {
             subagents: dedup_strings(fm.subagents),
             include_repo_instructions: fm.include_repo_instructions,
             mcp: dedup_strings(fm.mcp),
-            mcp_sources: fm.mcp_sources,
             instructions: body.trim().to_owned(),
             origin,
         })
@@ -469,7 +462,6 @@ impl AgentDef {
             subagents: self.subagents.clone(),
             include_repo_instructions: self.include_repo_instructions,
             mcp: self.mcp.clone(),
-            mcp_sources: self.mcp_sources,
         };
         let yaml = serde_saphyr::to_string(&fm)
             .map_err(|err| CatalogError::YamlSerialize(err.to_string()))?;
@@ -501,10 +493,9 @@ pub struct ResolvedAgent {
     pub subagents: Vec<String>,
     /// Whether repo-checked-in `CLAUDE.md` / `AGENTS.md` files remain active (default `true`).
     pub include_repo_instructions: bool,
-    /// MCP servers the agent (and its bases) need; empty means every allowed server.
+    /// MCP servers the agent (and its bases) need; empty means every server in the project's
+    /// file.
     pub mcp: Vec<String>,
-    /// The strictest `mcp_sources` along the `extends` chain.
-    pub mcp_sources: McpSourcesPolicy,
     pub instructions: String,
     /// Non-fatal notices (e.g., child tried to change an already-set base scalar under `extends`).
     pub notices: Vec<String>,
@@ -803,10 +794,6 @@ pub struct CompositeDef {
     pub inputs: BTreeMap<String, InputParamDef>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outputs: BTreeMap<String, String>,
-    /// `project` runs this composite's steps with only the project's MCP servers, even inside
-    /// a workflow that allows the user's own.
-    #[serde(default, skip_serializing_if = "McpSourcesPolicy::is_default")]
-    pub mcp_sources: McpSourcesPolicy,
     #[serde(default)]
     pub nodes: Vec<WorkflowNodeDef>,
     #[serde(skip)]
@@ -860,10 +847,6 @@ pub struct WorkflowDef {
     pub triggers: WorkflowTriggersDef,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, InputParamDef>,
-    /// `project` withholds the user's own MCP servers from every step, so the workflow runs
-    /// with exactly the servers the repository declares.
-    #[serde(default, skip_serializing_if = "McpSourcesPolicy::is_default")]
-    pub mcp_sources: McpSourcesPolicy,
     #[serde(default)]
     pub nodes: Vec<WorkflowNodeDef>,
     #[serde(skip)]
@@ -948,8 +931,9 @@ pub struct BrukCatalog {
     pub manifest: BrukManifest,
     pub loaded_modules: Vec<LoadedModuleInfo>,
     pub load_diagnostics: Vec<CatalogDiagnostic>,
-    /// The project's tracked MCP servers (`.agents/mcp_config.json`, else `.mcp.json`), read
-    /// from the project's checkout when the catalog loads.
+    /// The project's MCP servers (`.agents/mcp_config.json`, else `.mcp.json`), read from the
+    /// project's checkout when the catalog loads, to report a broken file. Steps and chat turns
+    /// read the file from their own working directory.
     pub project_mcp: ProjectMcpState,
 
     /// All definitions indexed by canonical `<namespace>/<id>`.
@@ -1405,7 +1389,6 @@ impl BrukCatalog {
         let mut skills = Vec::new();
         let mut subagents = Vec::new();
         let mut mcp = Vec::new();
-        let mut mcp_sources = McpSourcesPolicy::All;
         let mut instruction_blocks = Vec::new();
         let mut notices = Vec::new();
 
@@ -1454,7 +1437,6 @@ impl BrukCatalog {
             append_unique(&mut skills, &agent.skills);
             append_unique(&mut subagents, &agent.subagents);
             append_unique(&mut mcp, &agent.mcp);
-            mcp_sources = mcp_sources.stricter(agent.mcp_sources);
 
             let trimmed_body = agent.instructions.trim();
             if !trimmed_body.is_empty() {
@@ -1488,7 +1470,6 @@ impl BrukCatalog {
             subagents,
             include_repo_instructions: include_repo_instructions.unwrap_or(true),
             mcp,
-            mcp_sources,
             instructions: instruction_blocks.join("\n\n"),
             notices,
         })
@@ -2434,7 +2415,6 @@ mod tests {
                 issue_labels: Vec::new(),
             },
             inputs: BTreeMap::new(),
-            mcp_sources: Default::default(),
             nodes: vec![
                 WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
                     id: "clippy".to_owned(),
@@ -2524,7 +2504,9 @@ mod tests {
     }
 
     #[test]
-    fn mcp_settings_survive_yaml_and_the_workflow_editor() {
+    fn step_mcp_lists_survive_yaml_and_the_workflow_editor() {
+        // `mcp_sources` is from before the project's file became the only MCP source; a
+        // workflow that still has it loads, and saving it drops the key.
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path();
         fs::create_dir_all(repo.join(".agents/bruk/workflows")).unwrap();
@@ -2543,8 +2525,12 @@ mod tests {
             catalog.project_mcp.file(),
             Some(factory_types::ProjectMcpFile::RootMcpJson)
         );
+        assert!(
+            catalog.load_diagnostics.is_empty(),
+            "{:?}",
+            catalog.load_diagnostics
+        );
         let wf = catalog.resolve_workflow("strict").cloned().unwrap();
-        assert_eq!(wf.mcp_sources, McpSourcesPolicy::Project);
         let WorkflowNodeDef::AgentTask(step) = &wf.nodes[0] else {
             panic!("expected an agent step, got {:?}", wf.nodes[0]);
         };
@@ -2554,11 +2540,12 @@ mod tests {
             "repo", &wf, &catalog,
         );
         let saved = doc.to_workflow_def();
-        assert_eq!(saved.mcp_sources, McpSourcesPolicy::Project);
         let WorkflowNodeDef::AgentTask(step) = &saved.nodes[0] else {
             panic!("expected an agent step");
         };
         assert_eq!(step.mcp, ["playwright"]);
-        assert!(saved.to_yaml().unwrap().contains("mcp_sources: project"));
+        let yaml = saved.to_yaml().unwrap();
+        assert!(yaml.contains("playwright"));
+        assert!(!yaml.contains("mcp_sources"));
     }
 }

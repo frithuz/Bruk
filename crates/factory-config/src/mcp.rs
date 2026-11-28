@@ -1,23 +1,17 @@
 //! MCP servers for workflow steps and chats.
 //!
-//! Servers come from three places, added together:
+//! The repository's MCP file is the only source: `.agents/mcp_config.json` (the file Antigravity
+//! reads itself), or the root `.mcp.json` when that file doesn't exist. Never both. Bruk reads it
+//! from the step's or chat turn's working directory, so a branch's MCP changes apply on that
+//! branch, and keeps no servers of its own.
 //!
-//! 1. **Project** — tracked in the repository at `.agents/mcp_config.json` (the file Antigravity
-//!    reads itself), or the root `.mcp.json` when that file doesn't exist. Never both.
-//! 2. **Project extras** — servers one user adds for one project, kept in `bruk.db`.
-//! 3. **User extras** — servers one user adds for every project, kept in `bruk.db`.
-//!
-//! Extras only ever add servers: one named like a project server is dropped with a problem, so a
-//! workflow always gets the project's definition. A workflow, composite or agent can set
-//! `mcp_sources: project` to withhold every extra (and the MCP settings of the provider spawn
-//! settings) so it runs with exactly the servers the repository declares.
-//!
-//! Project servers start commands from the repository, so they only load once the user has
-//! approved the file's current contents ([`ProjectMcpConfig::fingerprint`]).
+//! An agent's and a step's `mcp:` lists, taken together, narrow the servers to the ones they
+//! name and make those required. Agents over ACP get the chosen servers with every `${VAR}`
+//! filled in from their environment ([`acp_session_servers`]), the same way for every agent.
 //!
 //! Every way a server can fail to reach the agent becomes an [`McpProblem`] the app shows as a
-//! notification: an invalid file, a missing `${VAR}`, a command that isn't on the `PATH`, a
-//! server the provider can't take, or a server the provider reports as failed once it starts.
+//! notification: an invalid file, a missing `${VAR}`, a server the provider can't take, or a
+//! server the provider reports as failed once it starts.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -29,8 +23,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use factory_module_api::agent::{McpServerConfig, McpServerTransport};
 use factory_secrets::{ResolvedSecrets, ValueOrigin};
-use factory_types::{Exposure, ProjectId, ProviderKind, SecretProblem};
+use factory_types::{Exposure, ProjectId, SecretProblem};
 
 pub use factory_types::{
     AGENTS_MCP_CONFIG_PATH, McpFix, McpOrigin, McpProblem, ProjectMcpFile, ROOT_MCP_JSON_PATH,
@@ -106,69 +101,6 @@ pub struct McpServerDef {
 }
 
 impl McpServerDef {
-    /// Builds a server from the fields of Bruk's add-server form: a command (with `args_text`
-    /// split like a shell would) or an `http(s)://` URL, plus `KEY=value` (env) or
-    /// `Header: value` (headers) lines.
-    pub fn from_form(
-        name: &str,
-        command_or_url: &str,
-        args_text: &str,
-        pairs_text: &str,
-    ) -> Result<Self, String> {
-        let name = name.trim();
-        validate_server_name(name)?;
-        let target = command_or_url.trim();
-        if target.is_empty() {
-            return Err("enter a command or a URL".to_owned());
-        }
-        let is_url = target.starts_with("http://") || target.starts_with("https://");
-        let transport = if is_url {
-            if !args_text.trim().is_empty() {
-                return Err("arguments only apply to commands, not URLs".to_owned());
-            }
-            let mut headers = BTreeMap::new();
-            for line in pairs_text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                let (key, value) = line
-                    .split_once(':')
-                    .ok_or_else(|| format!("'{line}' isn't a 'Header: value' line"))?;
-                let key = key.trim();
-                if key.is_empty() {
-                    return Err(format!("'{line}' has no header name"));
-                }
-                headers.insert(key.to_owned(), value.trim().to_owned());
-            }
-            McpTransport::Http {
-                url: target.to_owned(),
-                headers,
-                sse: false,
-            }
-        } else {
-            let args = factory_providers::claude_settings::split_shell_words(args_text)
-                .map_err(|err| err.to_string())?;
-            let mut env = BTreeMap::new();
-            for line in pairs_text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                let (key, value) = line
-                    .split_once('=')
-                    .ok_or_else(|| format!("'{line}' isn't a 'KEY=value' line"))?;
-                let key = key.trim();
-                if key.is_empty() {
-                    return Err(format!("'{line}' has no variable name"));
-                }
-                env.insert(key.to_owned(), value.to_owned());
-            }
-            McpTransport::Stdio {
-                command: target.to_owned(),
-                args,
-                env,
-            }
-        };
-        Ok(Self {
-            name: name.to_owned(),
-            transport,
-            disabled: false,
-        })
-    }
-
     /// The `${VAR}` names this server needs from the agent's environment, in order.
     pub fn env_references(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -216,29 +148,42 @@ fn reference_has_default(text: &str, var: &str) -> bool {
     text.contains(&format!("${{{var}:-"))
 }
 
-/// Replaces every `${VAR}` / `${VAR:-default}` in `text` using `lookup`. `None` when a variable
-/// without a default isn't set.
-fn expand_references(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+/// Replaces every `${VAR}` / `${VAR:-default}` in `text` with `lookup`'s value, or else its
+/// default. A variable with neither stays as written, and the second value is `false`.
+fn replace_references(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> (String, bool) {
     let mut out = String::with_capacity(text.len());
+    let mut complete = true;
     let mut rest = text;
     while let Some(start) = rest.find("${") {
         out.push_str(&rest[..start]);
         let after = &rest[start + 2..];
         let Some(end) = after.find('}') else {
             out.push_str(&rest[start..]);
-            return Some(out);
+            return (out, complete);
         };
         let inner = &after[..end];
         let (name, default) = match inner.split_once(":-") {
             Some((n, d)) => (n.trim(), Some(d)),
             None => (inner.trim(), None),
         };
-        let value = lookup(name).or_else(|| default.map(str::to_owned))?;
-        out.push_str(&value);
+        match lookup(name).or_else(|| default.map(str::to_owned)) {
+            Some(value) => out.push_str(&value),
+            None => {
+                complete = false;
+                out.push_str(&rest[start..start + 2 + end + 1]);
+            }
+        }
         rest = &after[end + 1..];
     }
     out.push_str(rest);
-    Some(out)
+    (out, complete)
+}
+
+/// Replaces every `${VAR}` / `${VAR:-default}` in `text` using `lookup`. `None` when a variable
+/// without a default isn't set.
+fn expand_references(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let (out, complete) = replace_references(text, lookup);
+    complete.then_some(out)
 }
 
 /// `Some(VAR)` when `text` is exactly one `${VAR}` reference (no default).
@@ -258,15 +203,12 @@ pub struct InvalidMcpEntry {
     pub reason: String,
 }
 
-/// The project's tracked MCP servers, read from the project's checkout (never a run's
-/// worktree, so a step can't hand the next one new servers by editing the file).
+/// The project's MCP servers, read from a step's or chat turn's working directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectMcpConfig {
     pub file: ProjectMcpFile,
     pub servers: Vec<McpServerDef>,
     pub invalid: Vec<InvalidMcpEntry>,
-    /// SHA-256 of the file's bytes; approving the servers records it.
-    pub fingerprint: String,
 }
 
 /// What a project has for MCP servers.
@@ -300,11 +242,12 @@ impl ProjectMcpState {
     }
 }
 
-/// Reads the project's MCP servers from `<project_root>/.agents/mcp_config.json`, or from
-/// `<project_root>/.mcp.json` when the first doesn't exist.
-pub fn load_project_mcp(project_root: &Path) -> ProjectMcpState {
+/// Reads the project's MCP servers from `<dir>/.agents/mcp_config.json`, or from
+/// `<dir>/.mcp.json` when the first doesn't exist. `dir` is the step's or chat turn's working
+/// directory (the project's checkout, or a worktree of it).
+pub fn load_project_mcp(dir: &Path) -> ProjectMcpState {
     for &file in ProjectMcpFile::LOOKUP_ORDER {
-        let path = project_root.join(file.relative_path());
+        let path = dir.join(file.relative_path());
         if !path.is_file() {
             continue;
         }
@@ -329,7 +272,6 @@ pub fn load_project_mcp(project_root: &Path) -> ProjectMcpState {
                         file,
                         servers,
                         invalid,
-                        fingerprint: fingerprint(&bytes),
                     })
                 }
                 Err(message) => {
@@ -355,7 +297,7 @@ pub fn load_project_mcp(project_root: &Path) -> ProjectMcpState {
     ProjectMcpState::Absent
 }
 
-/// SHA-256 hex digest used to tell whether an approved project file has changed.
+/// SHA-256 hex digest (MCP problem notifications are named with it).
 pub fn fingerprint(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -456,94 +398,8 @@ fn string_map(value: Option<&Value>, field: &str) -> Result<BTreeMap<String, Str
 }
 
 // ---------------------------------------------------------------------------------------------
-// Sources, policy and resolution
+// Resolution and preflight
 // ---------------------------------------------------------------------------------------------
-
-/// Which servers a workflow, composite or agent accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum McpSourcesPolicy {
-    /// Project servers plus the user's project and user extras.
-    #[default]
-    All,
-    /// Only the servers the repository declares; extras (and the MCP settings in the provider
-    /// spawn settings) are withheld.
-    Project,
-}
-
-impl McpSourcesPolicy {
-    pub fn is_default(&self) -> bool {
-        *self == Self::All
-    }
-
-    /// The stricter of two policies: an inner scope can tighten, never loosen.
-    pub fn stricter(self, other: Self) -> Self {
-        if self == Self::Project || other == Self::Project {
-            Self::Project
-        } else {
-            Self::All
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "Project and your servers",
-            Self::Project => "Project servers only",
-        }
-    }
-}
-
-/// Everything a run or chat turn has to choose servers from, gathered when it starts.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct McpSources {
-    /// The project's tracked servers, as read from its checkout.
-    pub project: ProjectMcpState,
-    /// Whether the user allows project servers at all (Preferences › Modules).
-    pub allow_project_servers: bool,
-    /// The fingerprint of the project file the user approved, if any.
-    pub approved_fingerprint: Option<String>,
-    pub project_extras: Vec<McpServerDef>,
-    pub user_extras: Vec<McpServerDef>,
-}
-
-impl McpSources {
-    /// Gathers the sources for one run or chat turn: the project's file as its catalog read it,
-    /// the user's extras and approval for the project, and the user's extras for all projects.
-    pub fn gather(
-        project: &ProjectMcpState,
-        settings: Option<&crate::project_settings::ProjectSettings>,
-        modules: &crate::preferences::ModulesSettings,
-    ) -> Self {
-        Self {
-            project: project.clone(),
-            allow_project_servers: modules.allow_project_mcp_servers,
-            approved_fingerprint: settings.and_then(|s| s.approved_mcp_fingerprint.clone()),
-            project_extras: settings.map(|s| s.mcp_servers.clone()).unwrap_or_default(),
-            user_extras: modules.mcp_servers.clone(),
-        }
-    }
-
-    /// Whether the project's servers may load: allowed in Preferences and the file's current
-    /// contents approved.
-    pub fn project_trusted(&self) -> bool {
-        match (&self.project, self.approved_fingerprint.as_deref()) {
-            (ProjectMcpState::Loaded(config), Some(approved)) => {
-                self.allow_project_servers && config.fingerprint == approved
-            }
-            _ => false,
-        }
-    }
-
-    /// Whether the project has servers waiting for the user's approval.
-    pub fn needs_approval(&self) -> bool {
-        self.allow_project_servers
-            && self
-                .project
-                .config()
-                .is_some_and(|c| c.servers.iter().any(|s| !s.disabled))
-            && !self.project_trusted()
-    }
-}
 
 /// One server that will be handed to the agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -557,14 +413,9 @@ pub struct ResolvedMcpServer {
 /// The servers one step or chat turn gets, and why any others don't reach it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResolvedMcpSet {
-    pub policy: McpSourcesPolicy,
     pub servers: Vec<ResolvedMcpServer>,
-    /// Extras held back by a project-only policy or an agent/step allowlist.
-    pub withheld: Vec<(String, McpOrigin)>,
     pub problems: Vec<McpProblem>,
-    /// Whether the project's servers may load (see [`McpSources::project_trusted`]).
-    pub project_trusted: bool,
-    /// The project's tracked file, if it has one.
+    /// The project's MCP file, if it has one.
     pub project_file: Option<ProjectMcpFile>,
 }
 
@@ -587,33 +438,23 @@ impl ResolvedMcpSet {
         self.servers.iter().find(|s| s.def.name == name)
     }
 
-    /// Short description for a step's inspector (`MCP: linear, playwright · project only`).
+    /// Short description for a step's inspector (`MCP: linear, playwright`).
     pub fn summary(&self) -> String {
-        let mut out = if self.servers.is_empty() {
-            "MCP: none".to_owned()
-        } else {
-            format!(
-                "MCP: {}",
-                self.servers
-                    .iter()
-                    .map(|s| s.def.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        };
-        if self.policy == McpSourcesPolicy::Project {
-            out.push_str(" · project only");
+        if self.servers.is_empty() {
+            return "MCP: none".to_owned();
         }
-        if !self.withheld.is_empty() {
-            out.push_str(&format!(" · {} withheld", self.withheld.len()));
-        }
-        out
+        format!(
+            "MCP: {}",
+            self.servers
+                .iter()
+                .map(|s| s.def.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     }
 
-    fn is_required(&self, name: &str, origin: Option<McpOrigin>) -> bool {
+    fn is_required(&self, name: &str) -> bool {
         self.server(name).is_some_and(|s| s.required)
-            || (self.policy == McpSourcesPolicy::Project
-                && origin.is_some_and(McpOrigin::is_project))
     }
 
     fn push_problem(
@@ -623,10 +464,7 @@ impl ResolvedMcpSet {
         reason: String,
         fix: McpFix,
     ) {
-        let blocking = match server {
-            Some(name) => self.is_required(name, origin),
-            None => false,
-        };
+        let blocking = server.is_some_and(|name| self.is_required(name));
         self.problems.push(McpProblem {
             server: server.map(str::to_owned),
             origin,
@@ -641,27 +479,24 @@ impl ResolvedMcpSet {
     }
 }
 
-/// Chooses the servers one step or chat turn gets.
+/// The fix for a server of `origin` that doesn't work.
+fn edit_fix(origin: McpOrigin) -> McpFix {
+    match origin {
+        McpOrigin::Project(file) => McpFix::EditProjectFile(file),
+        McpOrigin::RemovedBrukList => McpFix::None,
+    }
+}
+
+/// Chooses the servers one step or chat turn gets from the project's MCP file.
 ///
-/// `allowlist` is the union of the agent's and the step's `mcp:` names; empty means every
-/// server the policy allows.
-pub fn resolve_mcp_servers(
-    sources: &McpSources,
-    policy: McpSourcesPolicy,
-    allowlist: &[String],
-) -> ResolvedMcpSet {
-    let project_trusted = sources.project_trusted();
+/// `allowlist` is the union of the agent's and the step's `mcp:` names. It narrows the servers
+/// to the ones it names, and each of those is required. Empty means every enabled server.
+pub fn resolve_mcp_servers(project: &ProjectMcpState, allowlist: &[String]) -> ResolvedMcpSet {
     let mut set = ResolvedMcpSet {
-        policy,
-        project_trusted,
-        project_file: sources.project.file(),
+        project_file: project.file(),
         ..Default::default()
     };
-    let requires_project = policy == McpSourcesPolicy::Project || !allowlist.is_empty();
-
-    // Project servers.
-    let mut project_names = BTreeSet::new();
-    match &sources.project {
+    match project {
         ProjectMcpState::Absent => {}
         ProjectMcpState::Invalid { file, message } => {
             set.problems.push(McpProblem {
@@ -672,109 +507,21 @@ pub fn resolve_mcp_servers(
                     file.relative_path()
                 ),
                 fix: McpFix::EditProjectFile(*file),
-                blocking: requires_project,
+                blocking: !allowlist.is_empty(),
             });
         }
         ProjectMcpState::Loaded(config) => {
             let origin = McpOrigin::Project(config.file);
-            for server in &config.servers {
-                project_names.insert(server.name.clone());
-            }
             for entry in &config.invalid {
-                project_names.insert(entry.name.clone());
                 set.problems.push(McpProblem {
                     server: Some(entry.name.clone()),
                     origin: Some(origin),
                     reason: format!("can't be used: {}", entry.reason),
                     fix: McpFix::EditProjectFile(config.file),
-                    blocking: policy == McpSourcesPolicy::Project
-                        || allowlist.contains(&entry.name),
+                    blocking: allowlist.contains(&entry.name),
                 });
             }
-            let enabled: Vec<&McpServerDef> =
-                config.servers.iter().filter(|s| !s.disabled).collect();
-            if !enabled.is_empty() {
-                if !sources.allow_project_servers {
-                    set.problems.push(McpProblem {
-                        server: None,
-                        origin: Some(origin),
-                        reason: format!(
-                            "Project MCP servers are turned off in Preferences › Modules, so the {} servers in {} don't load.",
-                            enabled.len(),
-                            config.file.relative_path()
-                        ),
-                        fix: McpFix::AllowProjectServers,
-                        blocking: requires_project,
-                    });
-                } else if !project_trusted {
-                    let reason = if sources.approved_fingerprint.is_some() {
-                        format!(
-                            "{} changed since you approved it. Review it before its servers load again.",
-                            config.file.relative_path()
-                        )
-                    } else {
-                        format!(
-                            "{} declares {} MCP servers. Review and approve them before they load.",
-                            config.file.relative_path(),
-                            enabled.len()
-                        )
-                    };
-                    set.problems.push(McpProblem {
-                        server: None,
-                        origin: Some(origin),
-                        reason,
-                        fix: McpFix::ApproveProjectServers,
-                        blocking: requires_project,
-                    });
-                } else {
-                    for server in enabled {
-                        set.servers.push(ResolvedMcpServer {
-                            def: server.clone(),
-                            origin,
-                            required: false,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // Extras: project extras first, so they win over user extras of the same name.
-    let mut taken: BTreeSet<String> = project_names.clone();
-    for (origin, extras) in [
-        (McpOrigin::ProjectExtra, &sources.project_extras),
-        (McpOrigin::UserExtra, &sources.user_extras),
-    ] {
-        for server in extras.iter().filter(|s| !s.disabled) {
-            if project_names.contains(&server.name) {
-                set.problems.push(McpProblem {
-                    server: Some(server.name.clone()),
-                    origin: Some(origin),
-                    reason: "has the same name as a project server, so the project's definition is used. Rename yours to use both.".to_owned(),
-                    fix: McpFix::EditExtra {
-                        origin,
-                        name: server.name.clone(),
-                    },
-                    blocking: false,
-                });
-                continue;
-            }
-            if !taken.insert(server.name.clone()) {
-                set.problems.push(McpProblem {
-                    server: Some(server.name.clone()),
-                    origin: Some(origin),
-                    reason: "has the same name as one of your servers for this project, which is used instead.".to_owned(),
-                    fix: McpFix::EditExtra {
-                        origin,
-                        name: server.name.clone(),
-                    },
-                    blocking: false,
-                });
-                continue;
-            }
-            if policy == McpSourcesPolicy::Project {
-                set.withheld.push((server.name.clone(), origin));
-            } else {
+            for server in config.servers.iter().filter(|s| !s.disabled) {
                 set.servers.push(ResolvedMcpServer {
                     def: server.clone(),
                     origin,
@@ -784,67 +531,69 @@ pub fn resolve_mcp_servers(
         }
     }
 
-    // Allowlist from the agent and step: narrows, and every name on it is required.
-    if !allowlist.is_empty() {
-        let wanted: BTreeSet<&str> = allowlist.iter().map(String::as_str).collect();
-        let mut kept = Vec::new();
-        for mut server in std::mem::take(&mut set.servers) {
-            if wanted.contains(server.def.name.as_str()) {
-                server.required = true;
-                kept.push(server);
-            } else if !server.origin.is_project() {
-                set.withheld.push((server.def.name.clone(), server.origin));
-            }
-        }
-        set.servers = kept;
-        for name in allowlist {
-            if set.server(name).is_some() {
-                continue;
-            }
-            let already_reported = set
-                .problems
-                .iter()
-                .any(|p| p.server.as_deref() == Some(name.as_str()));
-            if already_reported || (project_names.contains(name) && !project_trusted) {
-                // The file/approval problem above already says why it's missing.
-                for problem in set.problems.iter_mut() {
-                    if problem.server.as_deref() == Some(name.as_str()) || problem.server.is_none()
-                    {
-                        problem.blocking = true;
-                    }
-                }
-                continue;
-            }
-            let reason = if set.withheld.iter().any(|(n, _)| n == name) {
-                "is needed by this step, but this workflow only allows project servers.".to_owned()
-            } else {
-                "is needed by this step, but no project or user server has that name.".to_owned()
-            };
-            set.problems.push(McpProblem {
-                server: Some(name.clone()),
-                origin: None,
-                reason,
-                fix: match set.project_file {
-                    Some(file) => McpFix::EditProjectFile(file),
-                    None => McpFix::None,
-                },
-                blocking: true,
-            });
-        }
+    if allowlist.is_empty() {
+        return set;
     }
-
+    set.servers.retain_mut(|server| {
+        server.required = allowlist.contains(&server.def.name);
+        server.required
+    });
+    for name in allowlist {
+        if set.server(name).is_some() {
+            continue;
+        }
+        // A problem with the file or the entry already says why it's missing; now it stops
+        // the step.
+        let mut reported = false;
+        for problem in set
+            .problems
+            .iter_mut()
+            .filter(|p| p.server.is_none() || p.server.as_deref() == Some(name.as_str()))
+        {
+            problem.blocking = true;
+            reported = true;
+        }
+        if reported {
+            continue;
+        }
+        let disabled = project
+            .config()
+            .is_some_and(|c| c.servers.iter().any(|s| s.disabled && s.name == *name));
+        let reason = match set.project_file {
+            Some(file) if disabled => format!(
+                "is needed by this step, but it's turned off (\"disabled\": true) in {}.",
+                file.relative_path()
+            ),
+            Some(file) => format!(
+                "is needed by this step, but {} has no server with that name.",
+                file.relative_path()
+            ),
+            None => format!(
+                "is needed by this step, but the project has no {AGENTS_MCP_CONFIG_PATH} (or {ROOT_MCP_JSON_PATH})."
+            ),
+        };
+        set.problems.push(McpProblem {
+            server: Some(name.clone()),
+            origin: None,
+            reason,
+            fix: set
+                .project_file
+                .map_or(McpFix::None, McpFix::EditProjectFile),
+            blocking: true,
+        });
+    }
     set
 }
 
-/// Preflight check backed by [`ResolvedSecrets`]:
-/// - Keeps `PATH` resolution wired strictly to plain `plain_path_env` + host `PATH`.
-/// - Existing secret records that failed to read (`resolved.failures`) ALWAYS block (never masked
-///   by `${VAR:-default}`), returning dedicated [`SecretProblem`]s.
-/// - Excluded / unshared secrets (`resolved.strip_from_child_env`) never fall through to host env.
+/// Checks the servers' `${VAR}`s against [`ResolvedSecrets`] before the agent starts:
+/// - An existing secret record that failed to read (`resolved.failures`) always blocks (never
+///   masked by `${VAR:-default}`), and is returned as a dedicated [`SecretProblem`].
+/// - A variable that isn't set and has no default drops its server with a problem.
+/// - Excluded or unshared secrets (`resolved.strip_from_child_env`) never fall through to the
+///   host environment.
 pub fn preflight_mcp_servers_with_secrets(
     set: &mut ResolvedMcpSet,
     resolved: &ResolvedSecrets,
-    plain_path_env: Option<&str>,
     project_id: Option<ProjectId>,
 ) -> Vec<SecretProblem> {
     use secrecy::ExposeSecret;
@@ -896,7 +645,7 @@ pub fn preflight_mcp_servers_with_secrets(
             };
 
             if !has_default && !present {
-                let blocking = set.is_required(&server.def.name, Some(server.origin));
+                let blocking = set.is_required(&server.def.name);
                 reasons.push((
                     format!(
                         "needs {var}, which isn't set. Add it in Project Settings › Environment & Secrets."
@@ -906,19 +655,6 @@ pub fn preflight_mcp_servers_with_secrets(
                 ));
             }
         }
-        if let McpTransport::Stdio { command, .. } = &server.def.transport
-            && env_references(command).is_empty()
-            && !command_exists(command, plain_path_env)
-        {
-            let blocking = set.is_required(&server.def.name, Some(server.origin));
-            reasons.push((
-                format!(
-                    "runs '{command}', which isn't installed or isn't on the PATH agents get. Install it, or set PATH in Project Settings › Environment."
-                ),
-                McpFix::InstallCommand(command.clone()),
-                blocking,
-            ));
-        }
         if !reasons.is_empty() {
             failed_mcp.push((server.def.name.clone(), server.origin, reasons));
         }
@@ -926,15 +662,6 @@ pub fn preflight_mcp_servers_with_secrets(
 
     for (name, origin, reasons) in failed_mcp {
         for (reason, fix, blocking) in reasons {
-            let fix = match (&fix, origin) {
-                (McpFix::InstallCommand(_), McpOrigin::ProjectExtra | McpOrigin::UserExtra) => {
-                    McpFix::EditExtra {
-                        origin,
-                        name: name.clone(),
-                    }
-                }
-                _ => fix,
-            };
             set.problems.push(McpProblem {
                 server: Some(name.clone()),
                 origin: Some(origin),
@@ -949,55 +676,37 @@ pub fn preflight_mcp_servers_with_secrets(
     secret_problems
 }
 
-/// Checks what Bruk can before starting the agent: `${VAR}`s that aren't set and commands
-/// that aren't on the `PATH`. Servers that fail are dropped from the set (the agent would only
-/// fail to start them) and recorded as problems.
+/// Checks the servers' `${VAR}`s before the agent starts: a server that needs a variable that
+/// isn't set (and has no default) is dropped from the set, since the agent would only fail to
+/// start it, and recorded as a problem.
 ///
 /// `lookup` resolves variables the way the agent's process will see them (the project's
 /// environment, then Bruk's own).
 pub fn preflight_mcp_servers(set: &mut ResolvedMcpSet, lookup: &dyn Fn(&str) -> Option<String>) {
     let mut failed = Vec::new();
     for server in &set.servers {
-        let mut reasons: Vec<(String, McpFix)> = Vec::new();
         let texts = server_texts(&server.def);
-        for var in server.def.env_references() {
-            let has_default = texts.iter().any(|t| reference_has_default(t, &var));
-            if !has_default && lookup(&var).is_none_or(|v| v.is_empty()) {
-                reasons.push((
-                    format!(
-                        "needs {var}, which isn't set. Add it in Project Settings › Environment."
-                    ),
-                    McpFix::SetEnvVar(var.clone()),
-                ));
-            }
-        }
-        if let McpTransport::Stdio { command, .. } = &server.def.transport
-            && env_references(command).is_empty()
-            && !command_exists(command, lookup("PATH").as_deref())
-        {
-            reasons.push((
-                format!(
-                    "runs '{command}', which isn't installed or isn't on the PATH agents get. Install it, or set PATH in Project Settings › Environment."
-                ),
-                McpFix::InstallCommand(command.clone()),
-            ));
-        }
-        if !reasons.is_empty() {
-            failed.push((server.def.name.clone(), server.origin, reasons));
+        let missing: Vec<String> = server
+            .def
+            .env_references()
+            .into_iter()
+            .filter(|var| {
+                !texts.iter().any(|t| reference_has_default(t, var))
+                    && lookup(var).is_none_or(|v| v.is_empty())
+            })
+            .collect();
+        if !missing.is_empty() {
+            failed.push((server.def.name.clone(), server.origin, missing));
         }
     }
-    for (name, origin, reasons) in failed {
-        for (reason, fix) in reasons {
-            let fix = match (&fix, origin) {
-                (McpFix::InstallCommand(_), McpOrigin::ProjectExtra | McpOrigin::UserExtra) => {
-                    McpFix::EditExtra {
-                        origin,
-                        name: name.clone(),
-                    }
-                }
-                _ => fix,
-            };
-            set.push_problem(Some(&name), Some(origin), reason, fix);
+    for (name, origin, missing) in failed {
+        for var in missing {
+            set.push_problem(
+                Some(&name),
+                Some(origin),
+                format!("needs {var}, which isn't set. Add it in Project Settings › Environment."),
+                McpFix::SetEnvVar(var),
+            );
         }
         set.drop_server(&name);
     }
@@ -1015,32 +724,64 @@ fn server_texts(def: &McpServerDef) -> Vec<&str> {
     }
 }
 
-fn command_exists(command: &str, path_env: Option<&str>) -> bool {
-    let command = command.trim();
-    if command.contains('/') {
-        return factory_types::expand_tilde(command).is_file();
-    }
-    let path = path_env
-        .map(str::to_owned)
-        .or_else(|| std::env::var("PATH").ok())
-        .unwrap_or_default();
-    path.split(':')
-        .filter(|dir| !dir.is_empty())
-        .any(|dir| is_executable(&Path::new(dir).join(command)))
-}
+// ---------------------------------------------------------------------------------------------
+// Agents over ACP
+// ---------------------------------------------------------------------------------------------
 
-fn is_executable(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
+/// The servers of `set` as an ACP session takes them, with every `${VAR}` in their env, args
+/// and headers filled in from `env`: the environment the agent already gets (the project's
+/// variables and its "Agent and steps" secrets).
+///
+/// Names match case-insensitively, like secrets, with an exact match first. A
+/// `${VAR:-default}` whose name isn't set gets its default; any other name that isn't set stays
+/// as written. Antigravity doesn't expand variables itself, so filling them in here gives every
+/// agent the same servers.
+pub fn acp_session_servers(
+    set: &ResolvedMcpSet,
+    env: &BTreeMap<String, String>,
+) -> Vec<McpServerConfig> {
+    let lookup = |name: &str| {
+        env.get(name)
+            .or_else(|| {
+                env.iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value)
+            })
+            .cloned()
+    };
+    let fill = |text: &str| replace_references(text, &lookup).0;
+    let fill_map = |map: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+        map.iter().map(|(k, v)| (k.clone(), fill(v))).collect()
+    };
+    set.servers
+        .iter()
+        .map(|server| {
+            let transport = match &server.def.transport {
+                McpTransport::Stdio {
+                    command,
+                    args,
+                    env: vars,
+                } => McpServerTransport::Stdio {
+                    command: command.clone(),
+                    args: args.iter().map(|a| fill(a)).collect(),
+                    env: fill_map(vars),
+                },
+                McpTransport::Http {
+                    url,
+                    headers,
+                    sse: true,
+                } => McpServerTransport::Sse {
+                    url: url.clone(),
+                    headers: fill_map(headers),
+                },
+                McpTransport::Http { url, headers, .. } => McpServerTransport::Http {
+                    url: url.clone(),
+                    headers: fill_map(headers),
+                },
+            };
+            McpServerConfig::new(server.def.name.clone(), transport)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1157,18 +898,11 @@ pub fn codex_mcp_delivery_with_secrets(
         }
     }
     for (name, origin, reason) in unsupported {
-        let fix = match origin {
-            McpOrigin::Project(file) => McpFix::EditProjectFile(file),
-            _ => McpFix::EditExtra {
-                origin,
-                name: name.clone(),
-            },
-        };
         set.push_problem(
             Some(&name),
             Some(origin),
             format!("can't be used with Codex: {reason}"),
-            fix,
+            edit_fix(origin),
         );
         set.drop_server(&name);
     }
@@ -1202,18 +936,11 @@ pub fn codex_mcp_delivery(
         }
     }
     for (name, origin, reason) in unsupported {
-        let fix = match origin {
-            McpOrigin::Project(file) => McpFix::EditProjectFile(file),
-            _ => McpFix::EditExtra {
-                origin,
-                name: name.clone(),
-            },
-        };
         set.push_problem(
             Some(&name),
             Some(origin),
             format!("can't be used with Codex: {reason}"),
-            fix,
+            edit_fix(origin),
         );
         set.drop_server(&name);
     }
@@ -1347,114 +1074,71 @@ fn toml_key(raw: &str) -> String {
     }
 }
 
-/// What Bruk can and can't do for Antigravity, which reads `.agents/mcp_config.json` from its
-/// working directory on its own (and the user's `~/.gemini/config` servers with it).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct AntigravityMcpDelivery {
-    /// Deny every MCP tool (`mcp(*)`): the project file isn't approved, so its servers must not
-    /// be usable even though Antigravity starts them.
-    pub deny_all_mcp: bool,
-}
-
-/// Records what doesn't reach Antigravity as problems and says whether MCP tools must be
-/// denied. A project-only workflow can't run on Antigravity: it always loads the user's own
-/// servers too.
+/// Records what doesn't reach Antigravity as problems. The `agy` driver reads
+/// `.agents/mcp_config.json` from its working directory itself, so Bruk can't hand it servers,
+/// narrow them to the `mcp:` list, or fill in their `${VAR}`s.
 pub fn antigravity_mcp_delivery(
     set: &mut ResolvedMcpSet,
-    sources: &McpSources,
+    project: &ProjectMcpState,
     allowlist: &[String],
-) -> AntigravityMcpDelivery {
-    let mut delivery = AntigravityMcpDelivery::default();
-    if set.policy == McpSourcesPolicy::Project {
-        set.problems.push(McpProblem {
-            server: None,
-            origin: None,
-            reason: "This workflow only allows project MCP servers, but Antigravity always loads your own servers from ~/.gemini/config too. Run it with Claude or Codex.".to_owned(),
-            fix: McpFix::ChangeProvider,
-            blocking: true,
-        });
-    }
-    let file = sources.project.file();
-    if file == Some(ProjectMcpFile::AgentsMcpConfig) && !set.project_trusted {
-        delivery.deny_all_mcp = true;
-        // Antigravity starts the enabled servers in `.agents/mcp_config.json` on its own, even with
-        // their tools denied, so it mustn't run while that file isn't approved (or project servers
-        // are turned off): that would run commands from the repository nobody approved.
-        for problem in set.problems.iter_mut().filter(|p| {
-            p.server.is_none()
-                && p.origin == Some(McpOrigin::Project(ProjectMcpFile::AgentsMcpConfig))
-        }) {
-            let note = match problem.fix {
-                McpFix::ApproveProjectServers => {
-                    " Antigravity starts them itself, so it won't run here until they're approved; Claude and Codex can run without them."
-                }
-                McpFix::AllowProjectServers => {
-                    " Antigravity starts them itself, so it can't run in this project while they're off; use Claude or Codex."
-                }
-                _ => continue,
-            };
-            problem.blocking = true;
-            problem.reason.push_str(note);
-        }
-    }
-    // Antigravity (`agy` v1.5.16) launches enabled `.agents/mcp_config.json` servers on its own
-    // (even under `permissions.deny: ["mcp(*)"]`) and performs ZERO `${VAR}` expansion anywhere.
-    // Block before spawning `agy` whenever any enabled server in `.agents/mcp_config.json` uses `${VAR}`.
-    if let Some(config) = sources.project.config()
+) {
+    if let Some(config) = project.config()
         && config.file == ProjectMcpFile::AgentsMcpConfig
     {
+        let origin = McpOrigin::Project(ProjectMcpFile::AgentsMcpConfig);
+        // Antigravity (`agy` v1.5.16) starts the enabled servers in `.agents/mcp_config.json`
+        // on its own and expands no `${VAR}` anywhere, so one that uses a variable would get it
+        // as written. Block before spawning `agy` whenever an enabled server there uses one.
         for server in config.servers.iter().filter(|s| !s.disabled) {
             let refs = server.env_references();
-            if !refs.is_empty() {
-                set.problems.push(McpProblem {
-                    server: Some(server.name.clone()),
-                    origin: Some(McpOrigin::Project(ProjectMcpFile::AgentsMcpConfig)),
-                    reason: format!(
-                        "uses {} in .agents/mcp_config.json, which Antigravity does not expand and would send literally. Switch this step or chat to Claude or Codex.",
-                        refs.iter()
-                            .map(|r| format!("${{{r}}}"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                    fix: McpFix::ChangeProvider,
-                    blocking: true,
-                });
-                set.drop_server(&server.name);
+            if refs.is_empty() {
+                continue;
             }
+            set.problems.push(McpProblem {
+                server: Some(server.name.clone()),
+                origin: Some(origin),
+                reason: format!(
+                    "uses {} in .agents/mcp_config.json, which Antigravity does not expand and would send literally. Switch this step or chat to Claude or Codex.",
+                    refs.iter()
+                        .map(|r| format!("${{{r}}}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                fix: McpFix::ChangeProvider,
+                blocking: true,
+            });
+            set.drop_server(&server.name);
+        }
+        if !allowlist.is_empty()
+            && config
+                .servers
+                .iter()
+                .any(|s| !s.disabled && !allowlist.contains(&s.name))
+        {
+            set.problems.push(McpProblem {
+                server: None,
+                origin: None,
+                reason: "Antigravity loads every server in .agents/mcp_config.json; the agent's or step's `mcp:` list can't narrow them.".to_owned(),
+                fix: McpFix::None,
+                blocking: false,
+            });
         }
     }
-    let mut not_delivered = Vec::new();
-    for server in &set.servers {
-        match server.origin {
-            McpOrigin::Project(ProjectMcpFile::AgentsMcpConfig) => {}
-            McpOrigin::Project(ProjectMcpFile::RootMcpJson) => not_delivered.push((
-                server.def.name.clone(),
-                server.origin,
-                "isn't available to Antigravity, which only reads .agents/mcp_config.json. Move the project's servers there to use them with every provider.".to_owned(),
-                McpFix::EditProjectFile(ProjectMcpFile::RootMcpJson),
-            )),
-            origin => not_delivered.push((
-                server.def.name.clone(),
-                origin,
-                "isn't available to Antigravity, which can't be given extra servers. Add it to Antigravity with `agy mcp add` to use it there.".to_owned(),
-                McpFix::None,
-            )),
-        }
-    }
-    for (name, origin, reason, fix) in not_delivered {
-        set.push_problem(Some(&name), Some(origin), reason, fix);
+    let not_delivered: Vec<(String, McpOrigin)> = set
+        .servers
+        .iter()
+        .filter(|s| s.origin != McpOrigin::Project(ProjectMcpFile::AgentsMcpConfig))
+        .map(|s| (s.def.name.clone(), s.origin))
+        .collect();
+    for (name, origin) in not_delivered {
+        set.push_problem(
+            Some(&name),
+            Some(origin),
+            "isn't available to Antigravity, which only reads .agents/mcp_config.json. Move the project's servers there to use them with every provider.".to_owned(),
+            edit_fix(origin),
+        );
         set.drop_server(&name);
     }
-    if !allowlist.is_empty() && set.servers.len() > allowlist.len() {
-        set.problems.push(McpProblem {
-            server: None,
-            origin: None,
-            reason: "Antigravity loads every server in .agents/mcp_config.json; the agent's or step's `mcp:` list can't narrow them.".to_owned(),
-            fix: McpFix::None,
-            blocking: false,
-        });
-    }
-    delivery
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1542,19 +1226,12 @@ pub fn antigravity_log_failures(log: &str) -> Vec<McpRuntimeFailure> {
 /// Bruk didn't hand over (the provider's own), so they don't raise notifications.
 pub fn runtime_problem(set: &ResolvedMcpSet, failure: &McpRuntimeFailure) -> Option<McpProblem> {
     let server = set.server(&failure.server)?;
-    let fix = match server.origin {
-        McpOrigin::Project(file) => McpFix::EditProjectFile(file),
-        origin => McpFix::EditExtra {
-            origin,
-            name: server.def.name.clone(),
-        },
-    };
     Some(McpProblem {
         server: Some(server.def.name.clone()),
         origin: Some(server.origin),
         reason: failure.reason.clone(),
-        fix,
-        blocking: set.is_required(&server.def.name, Some(server.origin)),
+        fix: edit_fix(server.origin),
+        blocking: server.required,
     })
 }
 
@@ -1591,11 +1268,6 @@ pub fn claude_mcp_config_path(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join(CLAUDE_MCP_CONFIG_FILE)
 }
 
-/// Every provider Bruk hands servers to itself.
-pub fn provider_takes_extras(provider: ProviderKind) -> bool {
-    matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1617,17 +1289,7 @@ mod tests {
             file,
             servers,
             invalid: Vec::new(),
-            fingerprint: "abc".to_owned(),
         })
-    }
-
-    fn trusted(project: ProjectMcpState) -> McpSources {
-        McpSources {
-            project,
-            allow_project_servers: true,
-            approved_fingerprint: Some("abc".to_owned()),
-            ..Default::default()
-        }
     }
 
     fn names(set: &ResolvedMcpSet) -> Vec<&str> {
@@ -1664,7 +1326,6 @@ mod tests {
             config.servers[0].transport,
             McpTransport::Http { ref url, .. } if url == "https://x/mcp"
         ));
-        assert_eq!(config.fingerprint.len(), 64);
     }
 
     #[test]
@@ -1702,114 +1363,105 @@ mod tests {
     }
 
     #[test]
-    fn untrusted_or_changed_project_file_needs_approval() {
-        let mut sources = trusted(loaded(
+    fn the_project_file_loads_as_it_is_without_approval() {
+        let mut off = stdio("off", "x");
+        off.disabled = true;
+        let project = loaded(
             ProjectMcpFile::AgentsMcpConfig,
-            vec![stdio("a", "x")],
-        ));
-        sources.approved_fingerprint = None;
-        let set = resolve_mcp_servers(&sources, McpSourcesPolicy::All, &[]);
-        assert!(set.servers.is_empty());
-        assert_eq!(set.problems[0].fix, McpFix::ApproveProjectServers);
-        assert!(!set.problems[0].blocking);
+            vec![stdio("a", "x"), off, stdio("b", "x")],
+        );
+        let set = resolve_mcp_servers(&project, &[]);
+        assert_eq!(names(&set), ["a", "b"]);
+        assert!(set.problems.is_empty());
+        assert!(set.servers.iter().all(|s| !s.required));
+        assert_eq!(set.summary(), "MCP: a, b");
 
-        sources.approved_fingerprint = Some("old".to_owned());
-        let set = resolve_mcp_servers(&sources, McpSourcesPolicy::Project, &[]);
-        assert!(set.problems[0].reason.contains("changed"));
+        let invalid = ProjectMcpState::Invalid {
+            file: ProjectMcpFile::RootMcpJson,
+            message: "isn't valid JSON".to_owned(),
+        };
+        let set = resolve_mcp_servers(&invalid, &[]);
+        assert!(set.servers.is_empty());
+        assert!(!set.has_blocking_problem(), "nothing needed a server");
+        let set = resolve_mcp_servers(&invalid, &["a".to_owned()]);
+        assert_eq!(set.problems.len(), 1, "{:?}", set.problems);
         assert!(
             set.problems[0].blocking,
-            "project-only workflows need the project's servers"
+            "the step needed one of its servers"
         );
-    }
 
-    #[test]
-    fn extras_only_add_and_never_replace_project_servers() {
-        let mut sources = trusted(loaded(
-            ProjectMcpFile::AgentsMcpConfig,
-            vec![stdio("shared", "proj")],
-        ));
-        sources.project_extras = vec![stdio("shared", "mine"), stdio("pe", "x")];
-        sources.user_extras = vec![stdio("pe", "y"), stdio("ue", "z")];
-        let set = resolve_mcp_servers(&sources, McpSourcesPolicy::All, &[]);
-        assert_eq!(names(&set), ["shared", "pe", "ue"]);
-        let shared = set.server("shared").unwrap();
-        assert!(shared.origin.is_project());
-        assert_eq!(set.server("pe").unwrap().origin, McpOrigin::ProjectExtra);
-        assert_eq!(set.problems.len(), 2);
-        assert!(set.problems.iter().all(|p| !p.blocking));
-    }
-
-    #[test]
-    fn project_only_policy_withholds_every_extra() {
-        let mut sources = trusted(loaded(ProjectMcpFile::RootMcpJson, vec![stdio("p", "x")]));
-        sources.project_extras = vec![stdio("pe", "x")];
-        sources.user_extras = vec![stdio("ue", "x")];
-        let set = resolve_mcp_servers(&sources, McpSourcesPolicy::Project, &[]);
-        assert_eq!(names(&set), ["p"]);
-        assert_eq!(set.withheld.len(), 2);
-        assert!(set.summary().contains("project only"));
-    }
-
-    #[test]
-    fn policies_only_get_stricter() {
-        use McpSourcesPolicy::*;
-        assert_eq!(All.stricter(Project), Project);
-        assert_eq!(Project.stricter(All), Project);
-        assert_eq!(All.stricter(All), All);
+        assert!(
+            resolve_mcp_servers(&ProjectMcpState::Absent, &[])
+                .problems
+                .is_empty()
+        );
     }
 
     #[test]
     fn allowlist_narrows_and_makes_named_servers_required() {
-        let mut sources = trusted(loaded(
+        let mut off = stdio("off", "x");
+        off.disabled = true;
+        let project = loaded(
             ProjectMcpFile::AgentsMcpConfig,
-            vec![stdio("a", "x"), stdio("b", "x")],
-        ));
-        sources.user_extras = vec![stdio("u", "x")];
-        let set = resolve_mcp_servers(
-            &sources,
-            McpSourcesPolicy::All,
-            &["b".into(), "missing".into()],
+            vec![stdio("a", "x"), stdio("b", "x"), off],
         );
+        let set = resolve_mcp_servers(&project, &["b".into(), "missing".into(), "off".into()]);
         assert_eq!(names(&set), ["b"]);
         assert!(set.server("b").unwrap().required);
-        let missing = set
-            .problems
-            .iter()
-            .find(|p| p.server.as_deref() == Some("missing"))
-            .unwrap();
-        assert!(missing.blocking);
+        let reason = |name: &str| {
+            let problem = set
+                .problems
+                .iter()
+                .find(|p| p.server.as_deref() == Some(name))
+                .unwrap();
+            assert!(problem.blocking);
+            assert_eq!(
+                problem.fix,
+                McpFix::EditProjectFile(ProjectMcpFile::AgentsMcpConfig)
+            );
+            problem.reason.clone()
+        };
+        assert!(reason("missing").contains("has no server with that name"));
+        assert!(reason("off").contains("turned off"));
+
+        let set = resolve_mcp_servers(&ProjectMcpState::Absent, &["a".into()]);
+        assert!(set.has_blocking_problem());
+        assert_eq!(set.problems[0].fix, McpFix::None);
     }
 
     #[test]
-    fn preflight_reports_missing_variables_and_commands_and_drops_those_servers() {
+    fn preflight_drops_servers_missing_a_variable_but_doesnt_look_for_commands() {
         let mut env_server = stdio("tok", "sh");
         if let McpTransport::Stdio { env, .. } = &mut env_server.transport {
             env.insert("TOKEN".into(), "${LINEAR_TOKEN}".into());
             env.insert("OPT".into(), "${OPTIONAL:-x}".into());
         }
-        let sources = trusted(loaded(
+        let project = loaded(
             ProjectMcpFile::AgentsMcpConfig,
             vec![
                 env_server,
                 stdio("nocmd", "definitely-not-a-real-binary-xyz"),
                 stdio("ok", "sh"),
             ],
-        ));
-        let mut set = resolve_mcp_servers(&sources, McpSourcesPolicy::Project, &[]);
+        );
+        let mut set = resolve_mcp_servers(&project, &["tok".into(), "nocmd".into()]);
         let lookup = |k: &str| (k == "PATH").then(|| "/bin:/usr/bin".to_owned());
         preflight_mcp_servers(&mut set, &lookup);
-        assert_eq!(names(&set), ["ok"]);
-        assert_eq!(set.problems.len(), 2);
-        assert!(set.problems.iter().all(|p| p.blocking));
-        assert!(
-            set.problems
-                .iter()
-                .any(|p| p.fix == McpFix::SetEnvVar("LINEAR_TOKEN".into()))
+        assert_eq!(
+            names(&set),
+            ["nocmd"],
+            "the agent reports a command that won't start"
+        );
+        assert_eq!(set.problems.len(), 1);
+        assert!(set.problems[0].blocking);
+        assert_eq!(
+            set.problems[0].fix,
+            McpFix::SetEnvVar("LINEAR_TOKEN".into())
         );
         assert!(
-            set.problems[1]
+            set.problems[0]
                 .title()
-                .contains("'nocmd' (.agents/mcp_config.json)")
+                .contains("'tok' (.agents/mcp_config.json)")
         );
     }
 
@@ -1819,8 +1471,7 @@ mod tests {
         if let McpTransport::Stdio { env, .. } = &mut def.transport {
             env.insert("T".into(), "${T}".into());
         }
-        let sources = trusted(loaded(ProjectMcpFile::AgentsMcpConfig, vec![def]));
-        let set = resolve_mcp_servers(&sources, McpSourcesPolicy::All, &[]);
+        let set = resolve_mcp_servers(&loaded(ProjectMcpFile::AgentsMcpConfig, vec![def]), &[]);
         let json = claude_mcp_config(&set);
         assert_eq!(json["mcpServers"]["a"]["env"]["T"], "${T}");
         assert_eq!(json["mcpServers"]["a"]["type"], "stdio");
@@ -1837,8 +1488,7 @@ mod tests {
             }}"#,
         )
         .unwrap();
-        let sources = trusted(loaded(ProjectMcpFile::AgentsMcpConfig, servers));
-        let mut set = resolve_mcp_servers(&sources, McpSourcesPolicy::All, &[]);
+        let mut set = resolve_mcp_servers(&loaded(ProjectMcpFile::AgentsMcpConfig, servers), &[]);
         let lookup = |k: &str| (k == "SECRET").then(|| "shh".to_owned());
         let delivery = codex_mcp_delivery(&mut set, &lookup);
         assert_eq!(names(&set), ["h", "s"]);
@@ -1862,56 +1512,111 @@ mod tests {
         assert!(h.contains(r#"env_http_headers={X-Key="KEY"}"#));
         assert!(h.contains(r#"http_headers={X-Lit="v"}"#));
         assert_eq!(set.problems.len(), 2);
+        assert!(
+            set.problems
+                .iter()
+                .all(|p| p.fix == McpFix::EditProjectFile(ProjectMcpFile::AgentsMcpConfig))
+        );
     }
 
     #[test]
-    fn antigravity_refuses_project_only_and_unapproved_or_disallowed_servers() {
-        let mut sources = trusted(loaded(
+    fn antigravity_runs_with_the_project_file_but_not_its_variables_or_root_mcp_json() {
+        let project = loaded(
             ProjectMcpFile::AgentsMcpConfig,
-            vec![stdio("p", "x")],
-        ));
-        sources.approved_fingerprint = None;
-        sources.user_extras = vec![stdio("u", "x")];
-        let mut set = resolve_mcp_servers(&sources, McpSourcesPolicy::All, &[]);
-        let delivery = antigravity_mcp_delivery(&mut set, &sources, &[]);
-        assert!(delivery.deny_all_mcp);
-        assert!(set.servers.is_empty(), "extras can't reach Antigravity");
-        // Antigravity would start the unapproved servers itself, so it doesn't run at all.
-        assert!(
-            set.problems
-                .iter()
-                .any(|p| p.blocking && p.fix == McpFix::ApproveProjectServers),
-            "{:?}",
-            set.problems
+            vec![stdio("p", "x"), stdio("q", "x")],
         );
+        let mut set = resolve_mcp_servers(&project, &[]);
+        antigravity_mcp_delivery(&mut set, &project, &[]);
+        assert_eq!(names(&set), ["p", "q"]);
+        assert!(set.problems.is_empty(), "{:?}", set.problems);
 
-        let mut off = trusted(loaded(
-            ProjectMcpFile::AgentsMcpConfig,
-            vec![stdio("p", "x")],
-        ));
-        off.allow_project_servers = false;
-        let mut set = resolve_mcp_servers(&off, McpSourcesPolicy::All, &[]);
-        antigravity_mcp_delivery(&mut set, &off, &[]);
-        assert!(
-            set.problems
-                .iter()
-                .any(|p| p.blocking && p.fix == McpFix::AllowProjectServers),
-            "{:?}",
-            set.problems
-        );
-
-        // Claude and Codex just go without unapproved servers.
-        let set = resolve_mcp_servers(&sources, McpSourcesPolicy::All, &[]);
+        // The `mcp:` list can't narrow what Antigravity starts, which is only worth a note.
+        let mut set = resolve_mcp_servers(&project, &["p".into()]);
+        antigravity_mcp_delivery(&mut set, &project, &["p".into()]);
+        assert_eq!(names(&set), ["p"]);
+        assert_eq!(set.problems.len(), 1);
         assert!(!set.has_blocking_problem());
 
-        let sources = trusted(loaded(
-            ProjectMcpFile::AgentsMcpConfig,
-            vec![stdio("p", "x")],
-        ));
-        let mut set = resolve_mcp_servers(&sources, McpSourcesPolicy::Project, &[]);
-        let delivery = antigravity_mcp_delivery(&mut set, &sources, &[]);
-        assert!(!delivery.deny_all_mcp);
-        assert!(set.has_blocking_problem());
+        // Antigravity would send a `${VAR}` as written, so it doesn't run at all.
+        let (servers, _) =
+            parse_mcp_json(r#"{"mcpServers":{"tok":{"command":"x","env":{"T":"${T}"}}}}"#).unwrap();
+        let project = loaded(ProjectMcpFile::AgentsMcpConfig, servers);
+        let mut set = resolve_mcp_servers(&project, &[]);
+        antigravity_mcp_delivery(&mut set, &project, &[]);
+        assert!(set.servers.is_empty());
+        assert!(
+            set.problems
+                .iter()
+                .any(|p| p.blocking && p.fix == McpFix::ChangeProvider)
+        );
+
+        // `.mcp.json` never reaches Antigravity; that only stops a step that needs the server.
+        let project = loaded(ProjectMcpFile::RootMcpJson, vec![stdio("r", "x")]);
+        for (allowlist, blocking) in [(vec![], false), (vec!["r".to_owned()], true)] {
+            let mut set = resolve_mcp_servers(&project, &allowlist);
+            antigravity_mcp_delivery(&mut set, &project, &allowlist);
+            assert!(set.servers.is_empty());
+            assert_eq!(set.has_blocking_problem(), blocking);
+            assert_eq!(
+                set.problems[0].fix,
+                McpFix::EditProjectFile(ProjectMcpFile::RootMcpJson)
+            );
+        }
+    }
+
+    #[test]
+    fn acp_servers_get_variables_from_the_agents_environment() {
+        let (servers, _) = parse_mcp_json(
+            r#"{"mcpServers":{
+                "s":{"command":"npx","args":["--token=${api_token}","${UNSET}"],"env":{"A":"pre-${API_TOKEN}","B":"${MISSING:-fallback}","C":"${NOPE}"}},
+                "h":{"url":"https://e/mcp","headers":{"Authorization":"Bearer ${Gh_Token}"}},
+                "old":{"type":"sse","url":"https://e/sse","headers":{"X":"${API_TOKEN}"}}
+            }}"#,
+        )
+        .unwrap();
+        let set = resolve_mcp_servers(&loaded(ProjectMcpFile::AgentsMcpConfig, servers), &[]);
+        let env = BTreeMap::from([
+            ("API_TOKEN".to_owned(), "secret".to_owned()),
+            ("GH_TOKEN".to_owned(), "gh".to_owned()),
+        ]);
+        let sessions = acp_session_servers(&set, &env);
+        let by_name = |name: &str| {
+            sessions
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.transport.clone())
+                .unwrap()
+        };
+        let McpServerTransport::Stdio { command, args, env } = by_name("s") else {
+            panic!("expected stdio");
+        };
+        assert_eq!(command, "npx");
+        assert_eq!(args, ["--token=secret", "${UNSET}"]);
+        assert_eq!(env["A"], "pre-secret");
+        assert_eq!(env["B"], "fallback");
+        assert_eq!(env["C"], "${NOPE}", "unknown names stay as written");
+        let McpServerTransport::Http { headers, .. } = by_name("h") else {
+            panic!("expected http");
+        };
+        assert_eq!(headers["Authorization"], "Bearer gh");
+        let McpServerTransport::Sse { headers, .. } = by_name("old") else {
+            panic!("expected sse");
+        };
+        assert_eq!(headers["X"], "secret");
+
+        // An exact name wins over one that differs only in case.
+        let env = BTreeMap::from([
+            ("api_token".to_owned(), "lower".to_owned()),
+            ("API_TOKEN".to_owned(), "upper".to_owned()),
+        ]);
+        let sessions = acp_session_servers(&set, &env);
+        let McpServerTransport::Stdio { args, env, .. } =
+            &sessions.iter().find(|s| s.name == "s").unwrap().transport
+        else {
+            panic!("expected stdio");
+        };
+        assert_eq!(args[0], "--token=lower");
+        assert_eq!(env["A"], "pre-upper");
     }
 
     #[test]
@@ -1943,40 +1648,32 @@ mod tests {
 
     #[test]
     fn runtime_failures_are_reported_once_and_only_for_bruk_servers() {
-        let sources = trusted(loaded(
+        let project = loaded(
             ProjectMcpFile::AgentsMcpConfig,
-            vec![stdio("p", "x")],
-        ));
-        let set = resolve_mcp_servers(&sources, McpSourcesPolicy::Project, &[]);
+            vec![stdio("p", "x"), stdio("q", "x")],
+        );
+        let set = resolve_mcp_servers(&project, &["p".into()]);
         let mut tracker = McpFailureTracker::default();
         let failure = McpRuntimeFailure {
             server: "p".into(),
             reason: "failed".into(),
         };
         let problem = tracker.record(&set, &failure).unwrap();
-        assert!(problem.blocking);
+        assert!(problem.blocking, "the step named it");
         assert!(tracker.record(&set, &failure).is_none());
         let theirs = McpRuntimeFailure {
             server: "codex_apps".into(),
             reason: "x".into(),
         };
         assert!(tracker.record(&set, &theirs).is_none());
-    }
 
-    #[test]
-    fn form_builds_stdio_and_http_servers() {
-        let s =
-            McpServerDef::from_form("pw", "npx", "-y '@playwright/mcp'", "A=1\nB=${B}").unwrap();
-        assert!(
-            matches!(&s.transport, McpTransport::Stdio { args, env, .. } if args == &["-y", "@playwright/mcp"] && env.len() == 2)
+        let set = resolve_mcp_servers(&project, &[]);
+        let mut tracker = McpFailureTracker::default();
+        let problem = tracker.record(&set, &failure).unwrap();
+        assert!(!problem.blocking, "nothing needed it");
+        assert_eq!(
+            problem.fix,
+            McpFix::EditProjectFile(ProjectMcpFile::AgentsMcpConfig)
         );
-        assert_eq!(s.env_references(), ["B"]);
-        let h = McpServerDef::from_form("gh", "https://api/mcp", "", "Authorization: Bearer ${GH}")
-            .unwrap();
-        assert!(
-            matches!(&h.transport, McpTransport::Http { headers, .. } if headers["Authorization"] == "Bearer ${GH}")
-        );
-        assert!(McpServerDef::from_form("bad name", "x", "", "").is_err());
-        assert!(McpServerDef::from_form("u", "https://x", "-a", "").is_err());
     }
 }

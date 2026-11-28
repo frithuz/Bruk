@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use factory_config::mcp::McpSourcesPolicy;
 use factory_types::ProviderKind;
 
 use crate::{
@@ -375,9 +374,6 @@ pub struct WorkflowEditorDocument {
     pub description: String,
     #[serde(default)]
     pub is_draft: bool,
-    /// `project` runs every step with only the project's MCP servers.
-    #[serde(default)]
-    pub mcp_sources: McpSourcesPolicy,
     #[serde(default)]
     pub origin: Option<DefinitionOrigin>,
     pub has_unsaved_changes: bool,
@@ -407,7 +403,6 @@ impl WorkflowEditorDocument {
             workflow_name: "Fix issue".to_owned(),
             description: String::new(),
             is_draft: false,
-            mcp_sources: McpSourcesPolicy::All,
             origin: None,
             has_unsaved_changes: true,
             trigger: EditorTriggerConfig {
@@ -652,7 +647,6 @@ impl WorkflowEditorDocument {
             workflow_name: entry.name.clone(),
             description: String::new(),
             is_draft: false,
-            mcp_sources: McpSourcesPolicy::All,
             origin: None,
             has_unsaved_changes: false,
             trigger: EditorTriggerConfig {
@@ -694,7 +688,6 @@ impl WorkflowEditorDocument {
             workflow_name: name.to_owned(),
             description: String::new(),
             is_draft: false,
-            mcp_sources: McpSourcesPolicy::All,
             origin: None,
             has_unsaved_changes: false,
             trigger: EditorTriggerConfig {
@@ -1159,15 +1152,6 @@ impl WorkflowEditorDocument {
         self.has_unsaved_changes = true;
     }
 
-    /// Switches between giving steps the user's own MCP servers too, or only the project's.
-    pub fn toggle_mcp_project_only(&mut self) {
-        self.mcp_sources = match self.mcp_sources {
-            McpSourcesPolicy::All => McpSourcesPolicy::Project,
-            McpSourcesPolicy::Project => McpSourcesPolicy::All,
-        };
-        self.has_unsaved_changes = true;
-    }
-
     /// Validates the workflow graph and returns structured diagnostics.
     pub fn validate(&self) -> ValidationReport {
         let mut issues = Vec::new();
@@ -1424,7 +1408,6 @@ impl WorkflowEditorDocument {
             workflow_name: workflow.name.clone(),
             description: workflow.description.clone(),
             is_draft: workflow.draft,
-            mcp_sources: workflow.mcp_sources,
             origin: Some(workflow.origin.clone()),
             has_unsaved_changes: false,
             trigger: EditorTriggerConfig {
@@ -1495,7 +1478,6 @@ impl WorkflowEditorDocument {
                 issue_labels,
             },
             inputs,
-            mcp_sources: self.mcp_sources,
             nodes,
             origin: self.origin.clone().unwrap_or_default(),
         }

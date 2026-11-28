@@ -383,17 +383,20 @@ impl ProjectMcpFile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "file", rename_all = "snake_case")]
 pub enum McpOrigin {
+    /// The repository's MCP file, the only place servers come from.
     Project(ProjectMcpFile),
-    ProjectExtra,
-    UserExtra,
+    /// One of Bruk's own server lists (for one project or for all of them), which no longer
+    /// exist. Only problems saved in chats, runs and the Inbox before they were removed name
+    /// it; it's kept so those still load.
+    #[serde(other)]
+    RemovedBrukList,
 }
 
 impl McpOrigin {
     pub fn label(self) -> &'static str {
         match self {
             Self::Project(file) => file.relative_path(),
-            Self::ProjectExtra => "your servers for this project",
-            Self::UserExtra => "your servers for all projects",
+            Self::RemovedBrukList => "a server list Bruk no longer keeps",
         }
     }
 
@@ -404,36 +407,61 @@ impl McpOrigin {
 
 /// What the notification's button does to fix an MCP problem.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "action", content = "target", rename_all = "snake_case")]
+#[serde(
+    tag = "action",
+    content = "target",
+    rename_all = "snake_case",
+    from = "SavedMcpFix"
+)]
 pub enum McpFix {
     /// Open Project Settings › Environment to add this variable.
     SetEnvVar(String),
-    /// Open Project Settings › MCP Servers to review and approve the project file.
-    ApproveProjectServers,
-    /// Open Preferences › Modules to turn project servers back on.
-    AllowProjectServers,
-    /// Open the editor for one of the user's own servers.
-    EditExtra {
-        origin: McpOrigin,
-        name: String,
-    },
     /// The project file needs fixing (in the repository).
     EditProjectFile(ProjectMcpFile),
-    /// Install the command or put it on the agents' `PATH` (Project Settings › Environment).
-    InstallCommand(String),
     /// Use another provider for this step or chat.
     ChangeProvider,
     None,
+}
+
+/// How an [`McpFix`] is read back. Problems saved in chats, runs and the Inbox can name fixes
+/// that no longer exist (approving the project's file, turning project servers on, editing one
+/// of Bruk's own servers, installing a command); they load as [`McpFix::None`].
+#[derive(Deserialize)]
+#[serde(tag = "action", content = "target", rename_all = "snake_case")]
+enum SavedMcpFix {
+    SetEnvVar(String),
+    EditProjectFile(ProjectMcpFile),
+    ChangeProvider,
+    None,
+    ApproveProjectServers,
+    AllowProjectServers,
+    EditExtra(serde::de::IgnoredAny),
+    InstallCommand(serde::de::IgnoredAny),
+    #[serde(other)]
+    Unknown,
+}
+
+impl From<SavedMcpFix> for McpFix {
+    fn from(saved: SavedMcpFix) -> Self {
+        match saved {
+            SavedMcpFix::SetEnvVar(key) => Self::SetEnvVar(key),
+            SavedMcpFix::EditProjectFile(file) => Self::EditProjectFile(file),
+            SavedMcpFix::ChangeProvider => Self::ChangeProvider,
+            SavedMcpFix::None
+            | SavedMcpFix::ApproveProjectServers
+            | SavedMcpFix::AllowProjectServers
+            | SavedMcpFix::EditExtra(_)
+            | SavedMcpFix::InstallCommand(_)
+            | SavedMcpFix::Unknown => Self::None,
+        }
+    }
 }
 
 impl McpFix {
     pub fn button_label(&self) -> Option<&'static str> {
         match self {
             Self::SetEnvVar(_) => Some("Set Variable…"),
-            Self::ApproveProjectServers => Some("Review Servers…"),
-            Self::AllowProjectServers => Some("Open Modules…"),
-            Self::EditExtra { .. } => Some("Edit Server…"),
-            Self::EditProjectFile(_) | Self::InstallCommand(_) => Some("Open MCP Servers…"),
+            Self::EditProjectFile(_) => Some("Open MCP Servers…"),
             Self::ChangeProvider | Self::None => None,
         }
     }
@@ -492,4 +520,41 @@ pub fn env_references(text: &str) -> Vec<String> {
         rest = &after[end + 1..];
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_problems_saved_with_removed_fixes_and_origins_still_load() {
+        let saved = [
+            r#"{"server":null,"origin":{"kind":"project","file":"agents_mcp_config"},"reason":"r","fix":{"action":"approve_project_servers"},"blocking":false}"#,
+            r#"{"server":null,"origin":null,"reason":"r","fix":{"action":"allow_project_servers"},"blocking":true}"#,
+            r#"{"server":"x","origin":{"kind":"user_extra"},"reason":"r","fix":{"action":"edit_extra","target":{"origin":{"kind":"project_extra"},"name":"x"}},"blocking":false}"#,
+            r#"{"server":"x","origin":{"kind":"project_extra"},"reason":"r","fix":{"action":"install_command","target":"npx"},"blocking":false}"#,
+        ];
+        for raw in saved {
+            let problem: McpProblem =
+                serde_json::from_str(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(problem.fix, McpFix::None, "{raw}");
+            assert!(problem.fix.button_label().is_none());
+        }
+        let extra: McpProblem = serde_json::from_str(saved[2]).unwrap();
+        assert_eq!(extra.origin, Some(McpOrigin::RemovedBrukList));
+        assert!(extra.title().contains("a server list Bruk no longer keeps"));
+
+        let current = McpProblem {
+            server: Some("x".into()),
+            origin: Some(McpOrigin::Project(ProjectMcpFile::RootMcpJson)),
+            reason: "r".into(),
+            fix: McpFix::EditProjectFile(ProjectMcpFile::RootMcpJson),
+            blocking: true,
+        };
+        let json = serde_json::to_string(&current).unwrap();
+        assert_eq!(serde_json::from_str::<McpProblem>(&json).unwrap(), current);
+        let env = McpFix::SetEnvVar("TOKEN".into());
+        let json = serde_json::to_string(&env).unwrap();
+        assert_eq!(serde_json::from_str::<McpFix>(&json).unwrap(), env);
+    }
 }

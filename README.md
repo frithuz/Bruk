@@ -134,17 +134,13 @@ workflow runs, even after the chat is deleted.
 
 ## MCP Servers
 
-Workflow steps and chats get MCP servers from three places, added together:
-
-- **The project**: tracked in the repository at `.agents/mcp_config.json`, or at `.mcp.json`
-  when that file doesn't exist (never both). The format is the usual `mcpServers` object;
-  remote servers can give their address as `url`, `serverUrl` or `httpUrl`.
-- **Yours for one project**: Project Settings › MCP servers.
-- **Yours for every project**: Preferences › Modules.
-
-Your servers only add to the project's: one with the same name as a project server is skipped,
-so a workflow always gets the project's definition. Put secrets in as `${VAR}` and set the
-variable in Project Settings › Environment; values never land in a file or an argument.
+Workflow steps and chats get MCP servers from one place: the repository's MCP file,
+`.agents/mcp_config.json`, or `.mcp.json` when that file doesn't exist (never both). The
+format is the usual `mcpServers` object; remote servers can give their address as `url`,
+`serverUrl` or `httpUrl`. Bruk keeps no servers of its own and there's nothing to approve:
+every server in the file loads, except those marked `"disabled": true`. Put secrets in as
+`${VAR}` and set the variable in Project Settings › Environment; values never land in a file
+or an argument.
 
 ```json
 {
@@ -158,40 +154,42 @@ variable in Project Settings › Environment; values never land in a file or an 
 }
 ```
 
-Project servers run commands from the repository, so they load only once you approve the file
-(Project Settings › MCP servers), and again after it changes. Preferences › Modules can turn
-project servers off altogether. Bruk reads the file from the project's checkout when a run or
-turn starts, never from a run's worktree, so one step can't give the next new servers.
+Bruk reads the file from the working directory of each step and chat turn as it starts: the
+run's or chat's worktree, or the project's checkout. A branch's MCP changes apply on that
+branch. Edits in your checkout reach a worktree run only once they're committed, and an
+agent's edit to the file in its worktree applies from the next step or turn.
 
-**Isolation.** A workflow (or a composite, or an agent) with `mcp_sources: project` gets only
-the project's servers: yours are withheld, and so are the MCP settings in Claude's and Codex's
-spawn settings. An agent or step can also name the servers it needs (`mcp: [linear]`); it then
-gets only those. A scope inside another can only make this stricter.
+**Narrowing.** An agent or step can name the servers it needs (`mcp: [linear]`); it then gets
+only those, the agent's and the step's lists together, and each of them has to work.
 
 ```yaml
-id: release
-name: Release
-mcp_sources: project
+nodes:
+  - kind: agent_task
+    id: triage
+    name: Triage
+    prompt: Triage the issue.
+    mcp:
+      - linear
 ```
 
-**When a server doesn't work**, Bruk says so before the agent starts if it can tell (a `${VAR}`
-that isn't set, a command that isn't on the `PATH`, an unapproved file), and afterwards from what
-the provider reports. Either way the step or chat shows a banner, the Inbox gets a **Setup**
-item with a button to the fix, and macOS shows a notification. The item clears once the server
-starts. A project server that fails in a project-only workflow, or a server an agent or step
-names, stops the work; otherwise the agent carries on without it.
+**When a server doesn't work**, Bruk says so before the agent starts if it can tell (an invalid
+file, a `${VAR}` that isn't set, a server a step names that the file doesn't have), and
+afterwards from what the provider reports. Either way the step or chat shows a banner, the
+Inbox gets a **Setup** item with a button to the fix, and macOS shows a notification. The item
+clears once the server starts. A server an agent or step names stops the work when it fails;
+otherwise the agent carries on without it.
 
 Per provider:
 
 - **Claude** gets the servers in an `--mcp-config` file, with `--strict-mcp-config` so nothing
-  else loads.
+  else loads (an `--mcp-config` in Claude's spawn settings is dropped).
 - **Codex** gets them as `-c mcp_servers.<name>=…`, forwarding secrets through its environment.
-  The ChatGPT account's connectors are always off (`features.apps=false`): they're your own and
-  would otherwise load even in Bruk's isolated `CODEX_HOME`.
-- **Antigravity** reads `.agents/mcp_config.json` itself, so it doesn't see `.mcp.json` or your
-  extra servers, and can't run project-only workflows (it also loads `~/.gemini/config`). It
-  starts that file's servers on its own, so until the file is approved (and while project servers
-  are turned off) Antigravity steps and chats don't start in that project.
+  `mcp_servers` in Codex's spawn settings is dropped, and the ChatGPT account's connectors are
+  always off (`features.apps=false`): they're your own and would otherwise load even in Bruk's
+  isolated `CODEX_HOME`.
+- **Antigravity** reads `.agents/mcp_config.json` itself, so it doesn't see `.mcp.json`, and an
+  agent's or step's `mcp:` list can't narrow what it starts. It doesn't expand `${VAR}` either,
+  so while an enabled server in that file uses one, Antigravity steps and chats don't start.
 
 ## Prerequisites
 
