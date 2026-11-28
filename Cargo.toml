@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/factory-types",
     "crates/factory-flags",
+    "crates/factory-module-api",
     "crates/factory-machines",
     "crates/factory-github",
     "crates/factory-secrets",

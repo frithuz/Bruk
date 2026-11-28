@@ -1,0 +1,62 @@
+//! The module API: what a Bruk module implements, and the services Bruk offers it.
+//!
+//! A module adds behaviour to Bruk through contribution points. Version 0.1 has one,
+//! [`agent::AgentProvider`] (`agent.provider`): an agent Bruk can install, sign in to, configure,
+//! and run sessions with. Bruk's own agents (Claude, Codex, Antigravity) are modules built against
+//! this crate exactly as an external module would be, just compiled into the app.
+//!
+//! # Rules
+//!
+//! - This is the only Bruk crate a module depends on, and it depends on no other `factory-*`
+//!   crate.
+//! - A module reaches processes, the network, its storage and settings, a session's secrets,
+//!   logging and notifications only through [`HostServices`]. The host checks each call against
+//!   the [`Capability`]s the module's [`ModuleManifest`] asks for.
+//! - The host redacts secrets from everything a module reports and applies Bruk's sandbox policy
+//!   to its permission requests, so no module can skip either.
+//! - Traits are synchronous and object-safe (`Send + Sync`), with no async runtime to match. Long
+//!   calls take a [`CancelToken`], and a [`ProgressSink`] where progress makes sense.
+//! - Every type that crosses the boundary is `Serialize + Deserialize`, so the same contract can
+//!   later be offered to modules running in their own process.
+//! - Types that may grow are `#[non_exhaustive]`: build structs with their constructors and
+//!   `with_*` setters, and give `match`es on enums a wildcard arm.
+//!
+//! # Versioning
+//!
+//! The crate follows semver, and every manifest records the [`ApiVersion`] it was built against.
+//! A host offering [`API_VERSION`] loads a module when the major versions match and the module's
+//! minor version isn't newer than its own ([`ApiVersion::supports`]). Minor versions only add.
+//!
+//! # Testing
+//!
+//! [`testing::TestHost`] provides scripted and in-memory host services, so module crates can be
+//! unit-tested without the app. `docs/writing-a-module.md` walks through writing and testing a
+//! module.
+
+#[macro_use]
+mod macros;
+
+pub mod agent;
+mod cancel;
+mod context;
+mod error;
+mod id;
+mod manifest;
+mod module;
+mod progress;
+pub mod secret;
+pub mod services;
+pub mod settings;
+pub mod testing;
+mod version;
+
+pub use cancel::{CancelRegistration, CancelToken};
+pub use context::{HostInfo, HostServices, ModuleContext};
+pub use error::ModuleError;
+pub use id::{AgentProviderId, IdError, MAX_ID_LEN, ModuleId};
+pub use manifest::{
+    Capability, CapabilityRequest, ContributionManifest, ManifestError, ModuleManifest,
+};
+pub use module::Module;
+pub use progress::{NoProgress, ProgressReport, ProgressSink, ProgressUnit};
+pub use version::{API_VERSION, ApiVersion, ApiVersionMismatch};

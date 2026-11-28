@@ -6,8 +6,9 @@ A native macOS desktop application built in **Rust** with **[Native Shell (`nsh`
 
 ## Architecture
 
-This repository is a Cargo workspace split into two crates:
+This repository is a Cargo workspace. Its main crates:
 
+- **`crates/factory-module-api`** — The module API: what a Bruk module implements (version 0.1: agent providers), the host services Bruk offers it, and a test host for module crates. It depends on no other Bruk crate. See [Writing a Bruk module](docs/writing-a-module.md).
 - **`crates/factory-core`** — Pure Rust domain model, the Bruk folder (`BrukHome`), SQLite project persistence (`ProjectDatabase`), and workflow execution engine (`Project`, `Workflow`, `WorkflowStep`, `WorkflowRun`, `StepExecutor`, and `FactoryState`), independent of UI/AppKit so workflows can be tested or reused from a CLI or daemon.
 - **`crates/factory-app`** — Native Shell (`nsh-core`, `nsh-base`, `nsh-platform-macos`) macOS AppKit desktop application providing first-launch setup, a Project Registration view (clone into the Bruk folder or link an existing clone), project & workflow sidebar, task launcher, run list, and step/log inspector.
 - **`nsh.json`** — Native Shell manifest pointing at `crates/factory-app` and its `App` root component.
