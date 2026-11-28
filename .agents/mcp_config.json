@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "planner": {
+      "type": "http",
+      "url": "https://plan.frithuz.dev/api/mcp"
+    }
+  }
+}
