@@ -288,6 +288,57 @@ version, or only check for an update) and returns the new `InstallStatus`. Repor
 go; Bruk throttles what it shows. A module that keeps earlier versions in `data_dir` can also offer
 `pin_version` and `rollback_version` (and sets `supports_version_pinning` and `supports_rollback`).
 
+#### Agents from the ACP Registry
+
+`factory-acp` installs the agents the [ACP Registry](https://agentclientprotocol.com) distributes
+as binaries (Claude's `claude-acp`, Antigravity's `antigravity-acp`), so an agent module only
+names its registry entry and forwards the calls:
+
+```rust
+use factory_acp::{
+    install::{BinaryAgentInstaller, BinaryAgentSpec},
+    registry::{RegistryClient, RegistryRefresher},
+};
+
+let registry = Arc::new(RegistryClient::new());
+let installer = BinaryAgentInstaller::new(
+    BinaryAgentSpec::new("claude-acp", "Claude").with_estimated_download_bytes(202 * 1024 * 1024),
+    registry.clone(),
+);
+// In Module::init: fetch the registry now, then every hour. Drop it in Module::shutdown.
+let refresher = RegistryRefresher::start(registry, ctx.clone());
+
+// status, install_or_update, pin_version and rollback_version forward to the installer:
+let status = AgentStatus::new(installer.status(ctx), auth);
+// open_session starts the current version, and keeps its lease while the agent runs:
+let launch = installer.launch(ctx)?;
+let agent = launch
+    .process_spec()
+    .with_current_dir(&request.working_dir)
+    .with_env_mode(ProcessEnvMode::Session(request.env_token.clone()));
+```
+
+- **The registry** is read live, so agents update as fast as their authors ship. The client fetches
+  it at most once an hour, keeps the last copy in the module's cache folder, and uses that copy
+  when the registry can't be reached.
+- **Before the first install**, `status` is `NotInstalled` with a `DownloadPreview` of the archive
+  for this Mac (`darwin-aarch64` or `darwin-x86_64`): where it comes from, the estimated size, and
+  the vendor's license or terms, which Bruk links rather than ships.
+- **Installing** downloads the archive through `download_file` with the registry's SHA-256, checks
+  it again before unpacking, and unpacks it whole into `<data>/versions/<version>/`, so files the
+  program runs from beside it stay together. Entries without a SHA-256 aren't installed, and an
+  archive with an entry that would land outside its folder is refused.
+- **Updates** install beside the current version, which stays usable meanwhile; the next session
+  starts the new one. The previous version is kept for `rollback_version` (which pins it, so updates
+  leave it there until it is unpinned), and older ones are pruned once no session holds their lease.
+- **Failures** show as `InstallStatus::Error`, with `retryable` set when trying again might work and
+  the version that still works, if any.
+
+The module needs `Capability::Storage` and `Capability::network` with
+`factory_acp::registry::REGISTRY_HOST` and every host the archive comes from or redirects to:
+`github.com`, `objects.githubusercontent.com` and `release-assets.githubusercontent.com` for Claude,
+`dl.google.com` for Antigravity. Set `supports_version_pinning` and `supports_rollback`.
+
 ### Signing in
 
 `AuthStatus::SignedOut` lists the `AuthMethod`s the agent offers. `sign_in` gets the chosen

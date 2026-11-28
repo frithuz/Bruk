@@ -25,6 +25,7 @@ DOMAIN_CRATES = frozenset(
         "factory-types",
         "factory-flags",
         "factory-module-api",
+        "factory-acp",
         "factory-machines",
         "factory-github",
         "factory-secrets",
