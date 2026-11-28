@@ -42,7 +42,7 @@ use factory_secrets::{
     CancellationToken, ChatSecretsCache, SecretProblem, SecretRedactor, SecretResolver,
     StreamingRedactor,
 };
-use factory_types::{ProjectId, ProjectSandboxMode, ProviderKind, terminate_pid};
+use factory_types::{ProjectId, ProjectSandboxMode, ProviderKind, terminate_process_tree};
 use factory_workflows::{
     definitions::{AgentTaskStepDef, BrukCatalog},
     step_context::{
@@ -1990,7 +1990,7 @@ impl ChatTurnControl {
         self.shared.cancel.cancel();
         let pid = self.shared.child_pid.swap(0, Ordering::SeqCst);
         if pid > 0 {
-            terminate_pid(pid);
+            terminate_process_tree(pid);
         }
     }
 

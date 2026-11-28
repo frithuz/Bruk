@@ -39,7 +39,7 @@ use factory_secrets::{
 };
 use factory_types::{
     DiffFileChange, ExitField, ExitOperator, IssueSourceAuthMode, LoopExhaustedAction,
-    LoopRepeatMode, ProjectId, ProjectSandboxMode, ProviderKind, terminate_pid,
+    LoopRepeatMode, ProjectId, ProjectSandboxMode, ProviderKind, terminate_process_tree,
 };
 use factory_workflows::{
     definitions::{
@@ -195,7 +195,7 @@ impl RunControlHandle {
         self.shared.cancel.cancel();
         let pid = self.shared.active_child_pid.swap(0, Ordering::SeqCst);
         if pid > 0 {
-            terminate_pid(pid);
+            terminate_process_tree(pid);
         }
         let mut guard = self.shared.gate.lock().expect("gate mutex poisoned");
         guard.decision = Some(GateDecision::Stop);

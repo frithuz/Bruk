@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use factory_types::kill_process_tree;
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 use zeroize::Zeroize;
@@ -81,7 +82,7 @@ impl CancellationToken {
             std::mem::take(&mut *guard)
         };
         for pid in pids {
-            terminate_pid(pid);
+            kill_process_tree(pid);
         }
     }
 
@@ -91,13 +92,13 @@ impl CancellationToken {
 
     pub fn register_pid(&self, pid: u32) {
         if self.is_cancelled() {
-            terminate_pid(pid);
+            kill_process_tree(pid);
             return;
         }
         let mut guard = self.inner.pids.lock().expect("cancel pids mutex poisoned");
         if self.is_cancelled() {
             drop(guard);
-            terminate_pid(pid);
+            kill_process_tree(pid);
         } else {
             guard.push(pid);
         }
@@ -106,33 +107,6 @@ impl CancellationToken {
     pub fn unregister_pid(&self, pid: u32) {
         let mut guard = self.inner.pids.lock().expect("cancel pids mutex poisoned");
         guard.retain(|&p| p != pid);
-    }
-}
-
-fn terminate_pid(pid: u32) {
-    if pid == 0 {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        let _ = Command::new("/bin/kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
     }
 }
 
