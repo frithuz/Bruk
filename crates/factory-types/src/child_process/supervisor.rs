@@ -1,0 +1,405 @@
+//! The bookkeeping behind every child: who reaps it, when it is signalled, and the list
+//! [`terminate_all_children`] walks when Bruk quits.
+//!
+//! Each child gets a waiter thread, which blocks until the child exits but leaves it unreaped,
+//! and, while a deadline or a `SIGKILL` is due, a timer thread. The child is reaped once its
+//! owner has let go of it and no `SIGKILL` is still due, so every signal reaches the child's own
+//! process group and never one that has since been given its id.
+
+use std::{
+    collections::BTreeMap,
+    io,
+    process::{Child, ExitStatus},
+    sync::{Arc, Condvar, Mutex, MutexGuard, Weak},
+    thread,
+    time::{Duration, Instant},
+};
+
+use super::sys::{self, Signal};
+
+/// Children that haven't been reaped, by pid.
+static LIVE: Mutex<BTreeMap<u32, Weak<Supervised>>> = Mutex::new(BTreeMap::new());
+
+fn live() -> MutexGuard<'static, BTreeMap<u32, Weak<Supervised>>> {
+    LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Stops every child started with [`ChildCommand`](super::ChildCommand) that is still running,
+/// for when Bruk quits: each process group gets `SIGTERM`, and whatever is left after `grace`
+/// gets `SIGKILL`. Blocks for up to `grace`, and returns how many children hadn't exited by
+/// then.
+pub fn terminate_all_children(grace: Duration) -> usize {
+    let children: Vec<Arc<Supervised>> = live().values().filter_map(Weak::upgrade).collect();
+    for child in &children {
+        child.terminate();
+    }
+    let deadline = Instant::now().checked_add(grace);
+    for child in &children {
+        let remaining = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let _ = child.wait_for_exit(remaining);
+    }
+    children.iter().filter(|child| child.kill_now()).count()
+}
+
+/// How the child ended, as the waiter thread saw it.
+#[derive(Debug)]
+enum Exit {
+    Status(ExitStatus),
+    /// Waiting failed, most likely because something else reaped the child.
+    Lost(io::ErrorKind, String),
+}
+
+impl Exit {
+    fn to_result(&self) -> io::Result<ExitStatus> {
+        match self {
+            Self::Status(status) => Ok(*status),
+            Self::Lost(kind, message) => Err(io::Error::new(*kind, message.clone())),
+        }
+    }
+}
+
+/// What a wait for the child ended on.
+pub(super) enum Waited {
+    Exited(io::Result<ExitStatus>),
+    /// The deadline passed and the child was sent `SIGTERM`.
+    TimedOut,
+    /// The wait's own timeout passed first.
+    Pending,
+}
+
+struct State {
+    /// Kept until the child is reaped.
+    child: Option<Child>,
+    exit: Option<Exit>,
+    reaped: bool,
+    term_sent: Option<Instant>,
+    kill_sent: bool,
+    timed_out: bool,
+    /// The owner is done with the child: it can be reaped once it has exited.
+    released: bool,
+    timer_running: bool,
+}
+
+pub(super) struct Supervised {
+    pid: u32,
+    grace: Duration,
+    deadline: Option<Instant>,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Supervised {
+    /// Takes charge of a freshly spawned child, which must lead its own process group.
+    pub(super) fn start(
+        child: Child,
+        grace: Duration,
+        timeout: Option<Duration>,
+    ) -> io::Result<Arc<Self>> {
+        let pid = child.id();
+        let supervised = Arc::new(Self {
+            pid,
+            grace,
+            deadline: timeout.and_then(|timeout| Instant::now().checked_add(timeout)),
+            state: Mutex::new(State {
+                child: Some(child),
+                exit: None,
+                reaped: false,
+                term_sent: None,
+                kill_sent: false,
+                timed_out: false,
+                released: false,
+                timer_running: false,
+            }),
+            changed: Condvar::new(),
+        });
+
+        // Listed before the waiter starts, so a waiter that finds the child already reaped
+        // elsewhere can take it off the list again.
+        live().insert(pid, Arc::downgrade(&supervised));
+        let waiter = Arc::clone(&supervised);
+        if let Err(err) = thread::Builder::new()
+            .name("child-process-wait".to_owned())
+            .spawn(move || waiter.wait_in_background())
+        {
+            // Nothing is waiting on the child yet, so it can be killed and reaped right here.
+            let mut state = supervised.lock();
+            sys::signal_tree(pid, Signal::Kill);
+            if let Some(mut child) = state.child.take() {
+                let _ = child.wait();
+            }
+            state.reaped = true;
+            supervised.unregister();
+            return Err(err);
+        }
+
+        if supervised.deadline.is_some() {
+            let mut state = supervised.lock();
+            if !supervised.ensure_timer(&mut state) {
+                sys::signal_tree(pid, Signal::Kill);
+                state.kill_sent = true;
+                state.released = true;
+                supervised.reap_if_done(&mut state);
+                return Err(io::Error::other(
+                    "couldn't start a thread to enforce the timeout",
+                ));
+            }
+        }
+        Ok(supervised)
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(super) fn timed_out(&self) -> bool {
+        self.lock().timed_out
+    }
+
+    /// Sends the process group `SIGTERM`, then `SIGKILL` once the grace period has passed. Does
+    /// nothing once the child has been reaped or a `SIGTERM` was already sent.
+    pub(super) fn terminate(self: &Arc<Self>) {
+        let mut state = self.lock();
+        self.terminate_locked(&mut state);
+    }
+
+    /// The owner is done with the child: stop it if it is still running, and reap it once it
+    /// has exited.
+    pub(super) fn release(self: &Arc<Self>) {
+        let mut state = self.lock();
+        state.released = true;
+        if state.exit.is_none() {
+            self.terminate_locked(&mut state);
+        }
+        self.reap_if_done(&mut state);
+    }
+
+    /// Waits up to `timeout` (forever for `None`) for the child to exit or its deadline to pass.
+    pub(super) fn wait_event(&self, timeout: Option<Duration>) -> Waited {
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        let mut state = self.lock();
+        loop {
+            if let Some(exit) = &state.exit {
+                return Waited::Exited(exit.to_result());
+            }
+            if state.timed_out {
+                return Waited::TimedOut;
+            }
+            state = match self.wait_until(state, deadline) {
+                Some(state) => state,
+                None => return Waited::Pending,
+            };
+        }
+    }
+
+    /// Waits up to `timeout` (forever for `None`) for the child to exit.
+    pub(super) fn wait_for_exit(
+        &self,
+        timeout: Option<Duration>,
+    ) -> Option<io::Result<ExitStatus>> {
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        let mut state = self.lock();
+        loop {
+            if let Some(exit) = &state.exit {
+                return Some(exit.to_result());
+            }
+            state = self.wait_until(state, deadline)?;
+        }
+    }
+
+    /// Sends `SIGKILL` now unless the child was reaped or already killed, and says whether it
+    /// was still running.
+    fn kill_now(&self) -> bool {
+        let mut state = self.lock();
+        let running = state.exit.is_none();
+        if !state.reaped && !state.kill_sent {
+            sys::signal_tree(self.pid, Signal::Kill);
+            state.kill_sent = true;
+            self.reap_if_done(&mut state);
+            self.changed.notify_all();
+        }
+        running
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// One wait on the condition variable, or `None` once `deadline` has passed.
+    fn wait_until<'a>(
+        &self,
+        state: MutexGuard<'a, State>,
+        deadline: Option<Instant>,
+    ) -> Option<MutexGuard<'a, State>> {
+        let Some(deadline) = deadline else {
+            return Some(
+                self.changed
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+        };
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        Some(
+            self.changed
+                .wait_timeout(state, remaining)
+                .map(|(state, _)| state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner().0),
+        )
+    }
+
+    fn terminate_locked(self: &Arc<Self>, state: &mut State) {
+        if state.reaped || state.term_sent.is_some() {
+            return;
+        }
+        sys::signal_tree(self.pid, Signal::Terminate);
+        state.term_sent = Some(Instant::now());
+        if !self.ensure_timer(state) {
+            // Without a timer nothing would follow up, so don't wait for the grace period.
+            sys::signal_tree(self.pid, Signal::Kill);
+            state.kill_sent = true;
+            self.reap_if_done(state);
+        }
+        self.changed.notify_all();
+    }
+
+    /// Reaps the child once it has exited, its owner has released it, and no `SIGKILL` is due.
+    fn reap_if_done(&self, state: &mut State) {
+        let kill_due = state.term_sent.is_some() && !state.kill_sent;
+        if state.reaped || !state.released || state.exit.is_none() || kill_due {
+            return;
+        }
+        if let Some(mut child) = state.child.take() {
+            let _ = child.wait();
+        }
+        state.reaped = true;
+        self.unregister();
+        self.changed.notify_all();
+    }
+
+    fn unregister(&self) {
+        let mut live = live();
+        if live
+            .get(&self.pid)
+            .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+        {
+            live.remove(&self.pid);
+        }
+    }
+
+    /// Starts the timer thread unless it is running; `false` if it couldn't be started.
+    fn ensure_timer(self: &Arc<Self>, state: &mut State) -> bool {
+        if state.timer_running {
+            return true;
+        }
+        let timer = Arc::clone(self);
+        let started = thread::Builder::new()
+            .name("child-process-timer".to_owned())
+            .spawn(move || timer.run_timer())
+            .is_ok();
+        state.timer_running = started;
+        started
+    }
+
+    /// Sends `SIGTERM` at the deadline and `SIGKILL` once the grace period after a `SIGTERM` has
+    /// passed, reaping the child when that was all it waited for. Ends when nothing is due.
+    fn run_timer(self: Arc<Self>) {
+        let mut state = self.lock();
+        loop {
+            let now = Instant::now();
+            if !state.reaped {
+                if let Some(deadline) = self.deadline
+                    && state.exit.is_none()
+                    && state.term_sent.is_none()
+                    && now >= deadline
+                {
+                    state.timed_out = true;
+                    sys::signal_tree(self.pid, Signal::Terminate);
+                    state.term_sent = Some(now);
+                    self.changed.notify_all();
+                }
+                if let Some(term_sent) = state.term_sent
+                    && !state.kill_sent
+                    && term_sent
+                        .checked_add(self.grace)
+                        .is_some_and(|kill_at| now >= kill_at)
+                {
+                    sys::signal_tree(self.pid, Signal::Kill);
+                    state.kill_sent = true;
+                    self.changed.notify_all();
+                }
+                self.reap_if_done(&mut state);
+            }
+            let next = if state.reaped {
+                None
+            } else {
+                self.next_due(&state)
+            };
+            let Some(next) = next else {
+                state.timer_running = false;
+                return;
+            };
+            state = self
+                .changed
+                .wait_timeout(state, next.saturating_duration_since(now))
+                .map(|(state, _)| state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner().0);
+        }
+    }
+
+    fn next_due(&self, state: &State) -> Option<Instant> {
+        let deadline = self
+            .deadline
+            .filter(|_| state.exit.is_none() && state.term_sent.is_none());
+        let kill_at = state
+            .term_sent
+            .filter(|_| !state.kill_sent)
+            .and_then(|term_sent| term_sent.checked_add(self.grace));
+        deadline.into_iter().chain(kill_at).min()
+    }
+
+    fn wait_in_background(self: Arc<Self>) {
+        let exit = self.block_until_exit();
+        let mut state = self.lock();
+        if matches!(exit, Exit::Lost(..)) {
+            // Its pid may already belong to another process, so never signal it again.
+            state.child = None;
+            state.reaped = true;
+            self.unregister();
+        }
+        state.exit = Some(exit);
+        self.reap_if_done(&mut state);
+        self.changed.notify_all();
+    }
+
+    #[cfg(unix)]
+    fn block_until_exit(&self) -> Exit {
+        match sys::wait_for_exit_unreaped(self.pid) {
+            Ok(status) => Exit::Status(status),
+            Err(err) => Exit::Lost(err.kind(), err.to_string()),
+        }
+    }
+
+    /// Windows keeps a pid from being reused while we hold the process handle, so polling
+    /// `try_wait`, which doesn't close it, is enough.
+    #[cfg(not(unix))]
+    fn block_until_exit(&self) -> Exit {
+        loop {
+            {
+                let mut state = self.lock();
+                match state.child.as_mut().map(Child::try_wait) {
+                    Some(Ok(Some(status))) => return Exit::Status(status),
+                    Some(Ok(None)) => {}
+                    Some(Err(err)) => return Exit::Lost(err.kind(), err.to_string()),
+                    None => {
+                        return Exit::Lost(io::ErrorKind::Other, "the child is gone".to_owned());
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}

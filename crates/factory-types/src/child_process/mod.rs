@@ -1,0 +1,715 @@
+//! One way to start child processes, so they all get the same lifecycle.
+//!
+//! - **Process groups.** Every child leads a process group of its own, and stopping it signals
+//!   the whole group, so helpers it started (an agent's MCP servers, a shell step's pipeline)
+//!   stop with it.
+//! - **`SIGTERM`, then `SIGKILL`.** Stopping sends `SIGTERM`, then `SIGKILL` once
+//!   [`ChildCommand::grace`] has passed. A child that has exited is kept unreaped until its
+//!   owner is done with it and any `SIGKILL` that is due has been sent, so a signal never
+//!   reaches a group that has since been given the same id.
+//! - **Deadlines and cancellation.** [`ChildCommand::timeout`] stops the group when it passes;
+//!   [`ChildCommand::run_cancellable`] stops it when the caller cancels.
+//! - **Bounded pipe draining.** [`ChildCommand::run`] reads stdout and stderr on their own
+//!   threads, and stops waiting for them [`ChildCommand::drain_timeout`] after the child exits,
+//!   so a background process that holds the pipes open can't hang the caller.
+//! - **Lossy decoding.** [`ChildOutput::stdout_text`] and [`lossy_lines`] replace invalid UTF-8
+//!   rather than failing on it.
+//! - **App-quit cleanup.** [`terminate_all_children`] stops every child that is still running.
+//!
+//! [`ChildCommand::spawn_piped`] hands the caller the child's pipes for talking to it, such as an
+//! agent over JSON-RPC, with the same lifecycle. [`login_shell_path`] gives the user's login-shell
+//! `PATH`, which an app started from Finder doesn't inherit.
+
+mod lines;
+mod login_shell;
+mod supervisor;
+mod sys;
+
+#[cfg(all(test, unix))]
+mod tests;
+
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
+    fmt, io,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub use lines::{LossyLines, lossy_lines};
+pub use login_shell::{
+    LOGIN_SHELL_TIMEOUT, LoginShellPathError, RESOLVING_ENVIRONMENT_VAR, login_shell_path,
+    query_login_shell_path, refresh_login_shell_path, user_login_shell,
+};
+pub use supervisor::terminate_all_children;
+
+use supervisor::{Supervised, Waited};
+use sys::Signal;
+
+/// How long a child gets to exit after `SIGTERM` before it is sent `SIGKILL`.
+pub const DEFAULT_GRACE: Duration = Duration::from_secs(2);
+
+/// How long [`ChildCommand::run`] waits for the pipes to close after the child exits.
+pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How often [`ChildCommand::run_cancellable`] asks whether it has been cancelled.
+const CANCEL_POLL: Duration = Duration::from_millis(20);
+
+/// Sends `SIGTERM` to `pid` and, when it leads a process group, to everything in that group.
+///
+/// For code that only kept a child's pid. It sends the one signal: nothing follows up with
+/// `SIGKILL`, which children started with [`ChildCommand`] get from [`ChildTerminator`]. Only
+/// pass the pid of a child that hasn't been reaped yet; once it has, the pid can belong to
+/// another process. On Windows it runs `taskkill /T`.
+pub fn terminate_process_tree(pid: u32) {
+    sys::signal_tree(pid, Signal::Terminate);
+}
+
+/// Sends `SIGKILL` to `pid` and, when it leads a process group, to everything in that group.
+/// The same caveats as [`terminate_process_tree`] apply. On Windows it runs `taskkill /T /F`.
+pub fn kill_process_tree(pid: u32) {
+    sys::signal_tree(pid, Signal::Kill);
+}
+
+/// A child process to start: the program, its arguments and environment, and the limits it runs
+/// under.
+///
+/// The environment is Bruk's own unless [`ChildCommand::env_clear`] is used, minus what
+/// [`ChildCommand::env_remove`] and [`ChildCommand::env_remove_prefix`] remove, plus what
+/// [`ChildCommand::env`] sets. Removals apply to the inherited environment only, so a variable
+/// set with `env` is always passed. A bare program name is looked up on the child's `PATH`.
+#[derive(Clone)]
+#[must_use = "a ChildCommand does nothing until it is run"]
+pub struct ChildCommand {
+    program: PathBuf,
+    args: Vec<OsString>,
+    current_dir: Option<PathBuf>,
+    env: BTreeMap<OsString, OsString>,
+    env_clear: bool,
+    env_remove: BTreeSet<OsString>,
+    env_remove_prefixes: Vec<String>,
+    stdin_bytes: Option<Vec<u8>>,
+    timeout: Option<Duration>,
+    grace: Duration,
+    drain_timeout: Duration,
+    new_session: bool,
+}
+
+impl ChildCommand {
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            current_dir: None,
+            env: BTreeMap::new(),
+            env_clear: false,
+            env_remove: BTreeSet::new(),
+            env_remove_prefixes: Vec::new(),
+            stdin_bytes: None,
+            timeout: None,
+            grace: DEFAULT_GRACE,
+            drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            new_session: false,
+        }
+    }
+
+    pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn current_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.current_dir = Some(dir.into());
+        self
+    }
+
+    /// Sets a variable. It is passed even if a removal matches it.
+    pub fn env(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.env.insert(name.into(), value.into());
+        self
+    }
+
+    /// Sets several variables, as [`ChildCommand::env`] does.
+    pub fn envs<I, K, V>(mut self, vars: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<OsString>,
+        V: Into<OsString>,
+    {
+        self.env.extend(
+            vars.into_iter()
+                .map(|(name, value)| (name.into(), value.into())),
+        );
+        self
+    }
+
+    /// Starts from an empty environment instead of Bruk's.
+    pub fn env_clear(mut self) -> Self {
+        self.env_clear = true;
+        self
+    }
+
+    /// Doesn't pass the inherited variable `name`.
+    pub fn env_remove(mut self, name: impl Into<OsString>) -> Self {
+        self.env_remove.insert(name.into());
+        self
+    }
+
+    /// Doesn't pass inherited variables whose names start with `prefix`, ignoring ASCII case, so
+    /// `npm_config_` also removes `NPM_CONFIG_REGISTRY`.
+    pub fn env_remove_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.env_remove_prefixes.push(prefix.into());
+        self
+    }
+
+    /// Bytes [`ChildCommand::run`] writes to the child's stdin before closing it. Without them
+    /// the child's stdin is `/dev/null`.
+    pub fn stdin_bytes(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.stdin_bytes = Some(bytes.into());
+        self
+    }
+
+    /// Stops the child's process group this long after it starts.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// How long the child gets to exit after `SIGTERM` before `SIGKILL`; [`DEFAULT_GRACE`]
+    /// unless set.
+    pub fn grace(mut self, grace: Duration) -> Self {
+        self.grace = grace;
+        self
+    }
+
+    /// How long [`ChildCommand::run`] waits for stdout and stderr to close once the child has
+    /// exited; [`DEFAULT_DRAIN_TIMEOUT`] unless set.
+    pub fn drain_timeout(mut self, drain_timeout: Duration) -> Self {
+        self.drain_timeout = drain_timeout;
+        self
+    }
+
+    /// Starts the child in a new session (`setsid`) rather than just a new process group, so it
+    /// has no controlling terminal: when Bruk runs from a terminal, a child that would open
+    /// `/dev/tty` to prompt, or an interactive shell that takes over the terminal, can't stop
+    /// waiting on it. Unix only; ignored elsewhere.
+    pub fn new_session(mut self) -> Self {
+        self.new_session = true;
+        self
+    }
+
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    /// Whether [`ChildCommand::env_remove`] or [`ChildCommand::env_remove_prefix`] remove the
+    /// inherited variable `name`.
+    pub fn removes_var(&self, name: impl AsRef<OsStr>) -> bool {
+        let name = name.as_ref();
+        if self.env_remove.contains(name) {
+            return true;
+        }
+        let name = name.as_encoded_bytes();
+        self.env_remove_prefixes.iter().any(|prefix| {
+            name.len() >= prefix.len()
+                && name[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        })
+    }
+
+    /// Runs the child to completion and collects its output.
+    pub fn run(&self) -> Result<ChildOutput, ChildError> {
+        self.run_inner(None)
+    }
+
+    /// Runs the child to completion and collects its output, stopping its process group as soon
+    /// as `cancelled` returns `true`, which is checked every few milliseconds.
+    pub fn run_cancellable(&self, cancelled: &dyn Fn() -> bool) -> Result<ChildOutput, ChildError> {
+        self.run_inner(Some(cancelled))
+    }
+
+    /// Starts the child with piped stdin, stdout and stderr, for talking to it.
+    ///
+    /// The returned [`PipedChild`] holds the pipes. Read stdout and stderr on threads of their
+    /// own: a child blocks once a pipe it writes to is full. [`ChildCommand::timeout`] applies,
+    /// and dropping the handle stops the child if it is still running.
+    pub fn spawn_piped(&self) -> Result<PipedChild, ChildError> {
+        self.start(Stdio::piped())
+    }
+
+    fn run_inner(&self, cancelled: Option<&dyn Fn() -> bool>) -> Result<ChildOutput, ChildError> {
+        let is_cancelled = || cancelled.is_some_and(|cancelled| cancelled());
+        if is_cancelled() {
+            return Err(ChildError::Cancelled);
+        }
+        let stdin = if self.stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
+        let mut child = self.start(stdin)?;
+        if let (Some(bytes), Some(mut stdin)) = (self.stdin_bytes.clone(), child.stdin.take()) {
+            thread::spawn(move || {
+                let _ = stdin.write_all(&bytes);
+            });
+        }
+        let collector = Collector::start(child.stdout.take(), child.stderr.take());
+        let poll = cancelled.map(|_| CANCEL_POLL);
+
+        let status = loop {
+            match child.supervised.wait_event(poll) {
+                Waited::Exited(status) => break status,
+                Waited::TimedOut => return Err(self.timed_out_error()),
+                Waited::Pending if is_cancelled() => {
+                    child.terminate();
+                    return Err(ChildError::Cancelled);
+                }
+                Waited::Pending => {}
+            }
+        };
+        if child.timed_out() {
+            return Err(self.timed_out_error());
+        }
+        let status = status.map_err(|source| ChildError::Wait {
+            program: self.program_label(),
+            source,
+        })?;
+
+        let drained_by = Instant::now().checked_add(self.drain_timeout);
+        let complete = loop {
+            let step = poll.map(|poll| Instant::now() + poll);
+            let until = match (drained_by, step) {
+                (Some(drained_by), Some(step)) => Some(drained_by.min(step)),
+                (drained_by, step) => drained_by.or(step),
+            };
+            if collector.wait_closed(until) {
+                break true;
+            }
+            if drained_by.is_some_and(|drained_by| Instant::now() >= drained_by) {
+                break false;
+            }
+            if is_cancelled() {
+                child.terminate();
+                return Err(ChildError::Cancelled);
+            }
+        };
+        let (stdout, stderr) = collector.finish();
+        Ok(ChildOutput {
+            status,
+            stdout,
+            stderr,
+            output_incomplete: !complete,
+        })
+    }
+
+    fn start(&self, stdin: Stdio) -> Result<PipedChild, ChildError> {
+        if let Some(dir) = &self.current_dir
+            && !dir.is_dir()
+        {
+            return Err(ChildError::Spawn {
+                program: self.program_label(),
+                source: io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("the working directory {} doesn't exist", dir.display()),
+                ),
+            });
+        }
+        let mut child = self
+            .command()
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| self.spawn_error(err))?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let supervised = Supervised::start(child, self.grace, self.timeout)
+            .map_err(|err| self.spawn_error(err))?;
+        Ok(PipedChild {
+            stdin,
+            stdout,
+            stderr,
+            supervised,
+        })
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(&self.args);
+        if let Some(dir) = &self.current_dir {
+            command.current_dir(dir);
+        }
+        if self.env_clear || !self.env_remove.is_empty() || !self.env_remove_prefixes.is_empty() {
+            command.env_clear();
+            if !self.env_clear {
+                command.envs(std::env::vars_os().filter(|(name, _)| !self.removes_var(name)));
+            }
+        }
+        command.envs(&self.env);
+        sys::isolate(&mut command, self.new_session);
+        command
+    }
+
+    fn program_label(&self) -> String {
+        self.program.display().to_string()
+    }
+
+    fn spawn_error(&self, source: io::Error) -> ChildError {
+        if source.kind() == io::ErrorKind::NotFound {
+            ChildError::NotFound {
+                program: self.program_label(),
+            }
+        } else {
+            ChildError::Spawn {
+                program: self.program_label(),
+                source,
+            }
+        }
+    }
+
+    fn timed_out_error(&self) -> ChildError {
+        ChildError::TimedOut {
+            program: self.program_label(),
+            after: self.timeout.unwrap_or_default(),
+        }
+    }
+}
+
+/// Lists variable names but not their values, which can be secrets.
+impl fmt::Debug for ChildCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChildCommand")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("current_dir", &self.current_dir)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("env_clear", &self.env_clear)
+            .field("env_remove", &self.env_remove)
+            .field("env_remove_prefixes", &self.env_remove_prefixes)
+            .field("stdin_bytes", &self.stdin_bytes.as_ref().map(Vec::len))
+            .field("timeout", &self.timeout)
+            .field("grace", &self.grace)
+            .field("drain_timeout", &self.drain_timeout)
+            .field("new_session", &self.new_session)
+            .finish()
+    }
+}
+
+/// What a [`ChildCommand::run`] child printed, and how it ended.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ChildOutput {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// The pipes were still open [`ChildCommand::drain_timeout`] after the child exited,
+    /// because something it left running in the background holds them, so output written after
+    /// that isn't here. That process keeps running.
+    pub output_incomplete: bool,
+}
+
+impl ChildOutput {
+    pub fn success(&self) -> bool {
+        self.status.success()
+    }
+
+    /// Stdout as UTF-8, with invalid bytes replaced by `U+FFFD`.
+    pub fn stdout_text(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(&self.stdout)
+    }
+
+    /// Stderr as UTF-8, with invalid bytes replaced by `U+FFFD`.
+    pub fn stderr_text(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(&self.stderr)
+    }
+}
+
+/// Gives the size of the output but not its content, which can hold secrets.
+impl fmt::Debug for ChildOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChildOutput")
+            .field("status", &self.status)
+            .field("stdout_len", &self.stdout.len())
+            .field("stderr_len", &self.stderr.len())
+            .field("output_incomplete", &self.output_incomplete)
+            .finish()
+    }
+}
+
+/// Why a child couldn't be run to completion.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ChildError {
+    /// The program doesn't exist.
+    NotFound { program: String },
+    /// The program couldn't be started.
+    Spawn { program: String, source: io::Error },
+    /// [`ChildCommand::timeout`] passed, and the child's process group was stopped.
+    TimedOut { program: String, after: Duration },
+    /// The caller cancelled, and the child's process group was stopped.
+    Cancelled,
+    /// Waiting for the child failed.
+    Wait { program: String, source: io::Error },
+}
+
+impl fmt::Display for ChildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound { program } => write!(f, "`{program}` wasn't found"),
+            Self::Spawn { program, source } => write!(f, "couldn't start `{program}`: {source}"),
+            Self::TimedOut { program, after } => {
+                write!(
+                    f,
+                    "`{program}` didn't finish within {}",
+                    format_duration(*after)
+                )
+            }
+            Self::Cancelled => f.write_str("cancelled"),
+            Self::Wait { program, source } => {
+                write!(f, "couldn't wait for `{program}`: {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ChildError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn { source, .. } | Self::Wait { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+fn format_duration(duration: Duration) -> String {
+    if duration.subsec_nanos() == 0 {
+        format!("{}s", duration.as_secs())
+    } else {
+        format!("{}ms", duration.as_millis())
+    }
+}
+
+/// A running child with piped stdin, stdout and stderr, from [`ChildCommand::spawn_piped`].
+///
+/// Take the pipes out of the fields. Waiting and stopping take `&self`, so one thread can block
+/// in [`PipedChild::wait`] while another stops the child, or hand a [`ChildTerminator`] to a
+/// cancel hook. Dropping the handle stops the child's process group if the child is still
+/// running; once it has exited, whatever it left running is left alone.
+pub struct PipedChild {
+    pub stdin: Option<ChildStdin>,
+    pub stdout: Option<ChildStdout>,
+    pub stderr: Option<ChildStderr>,
+    supervised: Arc<Supervised>,
+}
+
+impl PipedChild {
+    /// The child's pid, which is also its process group's id.
+    pub fn pid(&self) -> u32 {
+        self.supervised.pid()
+    }
+
+    /// Blocks until the child exits. Close stdin first (drop `stdin`) if the child reads it to
+    /// the end.
+    pub fn wait(&self) -> io::Result<ExitStatus> {
+        self.supervised
+            .wait_for_exit(None)
+            .unwrap_or_else(|| Err(io::Error::other("the child was never waited for")))
+    }
+
+    /// Blocks until the child exits or `timeout` passes; `None` if it is still running.
+    pub fn wait_timeout(&self, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+        self.supervised.wait_for_exit(Some(timeout)).transpose()
+    }
+
+    /// How the child ended, or `None` if it is still running.
+    pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        self.wait_timeout(Duration::ZERO)
+    }
+
+    /// Stops the child's process group: `SIGTERM` now, `SIGKILL` after the grace period. Returns
+    /// at once. After the child has exited, this still stops what it left running, until the
+    /// handle is dropped.
+    pub fn terminate(&self) {
+        self.supervised.terminate();
+    }
+
+    /// A handle that can stop the child from elsewhere, such as a cancel hook.
+    pub fn terminator(&self) -> ChildTerminator {
+        ChildTerminator {
+            supervised: Arc::clone(&self.supervised),
+        }
+    }
+
+    /// Whether [`ChildCommand::timeout`] passed and stopped the child.
+    pub fn timed_out(&self) -> bool {
+        self.supervised.timed_out()
+    }
+}
+
+impl Drop for PipedChild {
+    fn drop(&mut self) {
+        self.supervised.release();
+    }
+}
+
+impl fmt::Debug for PipedChild {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PipedChild")
+            .field("pid", &self.pid())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Stops a [`PipedChild`] from another thread. Cloning is cheap.
+#[derive(Clone)]
+pub struct ChildTerminator {
+    supervised: Arc<Supervised>,
+}
+
+impl ChildTerminator {
+    pub fn pid(&self) -> u32 {
+        self.supervised.pid()
+    }
+
+    /// As [`PipedChild::terminate`]. Does nothing once the child has been reaped.
+    pub fn terminate(&self) {
+        self.supervised.terminate();
+    }
+}
+
+impl fmt::Debug for ChildTerminator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChildTerminator")
+            .field("pid", &self.pid())
+            .finish()
+    }
+}
+
+/// Reads stdout and stderr to the end on threads of their own.
+struct Collector {
+    shared: Arc<(Mutex<Collected>, Condvar)>,
+}
+
+struct Collected {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    open: usize,
+    /// Cleared once the caller has taken the output; later reads are thrown away.
+    keep: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Stream {
+    Stdout,
+    Stderr,
+}
+
+impl Collector {
+    fn start(stdout: Option<ChildStdout>, stderr: Option<ChildStderr>) -> Self {
+        let collector = Self {
+            shared: Arc::new((
+                Mutex::new(Collected {
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    open: usize::from(stdout.is_some()) + usize::from(stderr.is_some()),
+                    keep: true,
+                }),
+                Condvar::new(),
+            )),
+        };
+        if let Some(stdout) = stdout {
+            collector.read_in_background(stdout, Stream::Stdout);
+        }
+        if let Some(stderr) = stderr {
+            collector.read_in_background(stderr, Stream::Stderr);
+        }
+        collector
+    }
+
+    fn read_in_background(&self, mut pipe: impl Read + Send + 'static, stream: Stream) {
+        let shared = Arc::clone(&self.shared);
+        thread::spawn(move || {
+            let (collected, closed) = &*shared;
+            let mut chunk = [0_u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        let mut collected = lock(collected);
+                        if collected.keep {
+                            match stream {
+                                Stream::Stdout => {
+                                    collected.stdout.extend_from_slice(&chunk[..read])
+                                }
+                                Stream::Stderr => {
+                                    collected.stderr.extend_from_slice(&chunk[..read])
+                                }
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            lock(collected).open -= 1;
+            closed.notify_all();
+        });
+    }
+
+    /// Waits until both pipes have closed (`true`) or `until` passes (`false`).
+    fn wait_closed(&self, until: Option<Instant>) -> bool {
+        let (collected, closed) = &*self.shared;
+        let mut state = lock(collected);
+        loop {
+            if state.open == 0 {
+                return true;
+            }
+            state = match until {
+                None => closed
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                Some(until) => {
+                    let Some(remaining) = until
+                        .checked_duration_since(Instant::now())
+                        .filter(|remaining| !remaining.is_zero())
+                    else {
+                        return false;
+                    };
+                    closed
+                        .wait_timeout(state, remaining)
+                        .map(|(state, _)| state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner().0)
+                }
+            };
+        }
+    }
+
+    /// Takes what was read so far; anything read later is thrown away.
+    fn finish(self) -> (Vec<u8>, Vec<u8>) {
+        let mut collected = lock(&self.shared.0);
+        collected.keep = false;
+        (
+            std::mem::take(&mut collected.stdout),
+            std::mem::take(&mut collected.stderr),
+        )
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}

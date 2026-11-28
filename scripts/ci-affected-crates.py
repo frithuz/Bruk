@@ -38,10 +38,12 @@ DOMAIN_CRATES = frozenset(
     }
 )
 
-# Domain crates that also contain #[cfg(target_os = "macos")] code paths/tests
-# and should additionally be checked/tested on macOS when affected.
+# Domain crates that also contain #[cfg(target_os = "macos")] code paths/tests,
+# or depend on how the macOS kernel behaves (factory-types' child-process
+# helper), and should additionally be checked/tested on macOS when affected.
 MACOS_SENSITIVE_DOMAIN_CRATES = frozenset(
     {
+        "factory-types",
         "factory-secrets",
         "factory-chat",
     }
