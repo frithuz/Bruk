@@ -249,8 +249,14 @@ A few capabilities change what Bruk does:
   changing files. When it's off, Bruk checks the workspace after a read-only step and reverts what
   changed.
 - `supports_cancel`: when it's off, Stop ends the agent's process instead of asking it to stop.
+- `refusal_cancels_turn`: set it when refusing a permission request ends the whole turn with
+  `StopReason::Cancelled`, because the agent offers no other way to refuse (Codex). Bruk then tells
+  a turn its policy ended from one the user stopped, and prompts again so the agent carries on
+  without what was refused.
 - `supports_cost_reporting` and `supports_context_window`: whether `UsageReport`s carry a cost
-  and the context window's size, which decide what the budget and context displays show.
+  and the context window's size, which decide what the budget and context displays show. Set
+  `UsageReport::cost_is_estimate` when the cost is worked out from list prices rather than billed
+  (Claude's totals for subscription logins, or a price table), so Bruk shows it as an estimate.
 - `supports_mcp_stdio`, `supports_mcp_http`, `supports_mcp_sse`: Bruk only passes the agent MCP
   servers it can start.
 - `side_effects.git_exclude_paths`: files the agent writes into the workspace, which Bruk adds to a
@@ -289,6 +295,11 @@ method, plus what the user typed for an API key (`SignInRequest::secret_input`, 
 whose `Debug` output hides it). Send what people need to see while it runs through the
 `AuthEventSink`: a URL to open, a device code, or a status line. Give up when the `CancelToken`
 fires or `timeout_secs` passes.
+
+Bruk shows every sign-in URL so people can open it again or copy it, and opens it in the default
+browser unless the agent already has. Send `AuthEvent::open_url` when the agent only prints the
+URL (Antigravity), and `AuthEvent::already_opened_url` when its login opens the browser itself
+(Claude and Codex), so people don't get a second tab.
 
 Set `shared_machine_wide` on `AuthStatus::SignedIn` when the login lives in the user's keychain or
 home folder and is shared with their own copy of the agent.
@@ -365,6 +376,27 @@ command, the files and diffs, and the options the agent offers) and pass Bruk's
 user, and never chooses an "always" option on its own. A module never answers a permission
 request itself.
 
+Bruk decides from the request's fields, never from `raw_input`, whose shape is each agent's own,
+so fill in the ones that apply:
+
+- `network_host` when the agent asks to reach a host. Claude's sandbox asks per host, as an
+  `other` tool call with the host in its input.
+- `escapes_sandbox` when approving runs the command outside the agent's sandbox altogether rather
+  than inside it with more access. A Codex `workspace-write` escalation runs completely
+  unsandboxed once approved.
+
+```rust
+// Claude's sandbox asking to reach a host.
+let request = PermissionRequest::new(&call_id, &title, ToolKind::Other)
+    .with_raw_input(raw_input.clone())
+    .with_network_host(host);
+```
+
+Bruk refuses every `ToolKind::SwitchMode` request, in every mode, full access included
+(`ToolKind::always_refused`): the step's or chat's mode decides what the agent may do, so the
+agent can't switch itself into another one. Claude's "Approve Plan" is one, since it offers
+`bypassPermissions`. Report them as `SwitchMode` all the same, so Bruk can tell.
+
 `cancel` and `steer` are called from another thread while `prompt` runs; `cancel` asks the agent
 to stop the turn, and `prompt` then returns `StopReason::Cancelled`. `close` ends the session and
 everything it started.
@@ -410,9 +442,9 @@ against the manifest). The fakes behind `host.context()`:
 | `host.log()`, `host.notifications()` | Remember what was logged, posted and cleared. |
 
 For sessions, pass a `RecordingSessionCallbacks`: it keeps every event (`message_text()` joins the
-reply) and answers permission requests with `allowing_once()`, the default refusal, or a policy of
-your own (`with_policy`). `RecordingAuthEvents` and `RecordingProgress` do the same for sign-in
-and installs.
+reply) and answers permission requests with `allowing_once()` (as Bruk does in full access, which
+still refuses a `SwitchMode`), the default refusal, or a policy of your own (`with_policy`).
+`RecordingAuthEvents` and `RecordingProgress` do the same for sign-in and installs.
 
 ## Compatibility
 
@@ -431,8 +463,8 @@ and installs.
   warning, error and log line a module sends, keeping separate streaming redactors for messages
   and thoughts.
 - **Permission policy.** Bruk answers every permission request from the session's `SandboxMode`,
-  and checks and reverts a read-only step's workspace for agents that don't enforce read-only
-  themselves.
+  refuses every mode switch, and checks and reverts a read-only step's workspace for agents that
+  don't enforce read-only themselves.
 - **Process containment.** Every process a module starts runs in its own process group without
   Bruk's own credentials, and is stopped on Stop, at its deadline, and when Bruk quits.
 - **Capabilities.** Every host service call is checked against the manifest.

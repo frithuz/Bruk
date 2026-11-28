@@ -29,9 +29,17 @@ impl RecordingSessionCallbacks {
     }
 
     /// Allows every permission request once ([`PermissionOptionKind::AllowOnce`]), as Bruk does
-    /// for a full-access session.
+    /// for a full-access session. Like every Bruk policy, it still refuses the kinds that
+    /// [`ToolKind::always_refused`](crate::agent::ToolKind::always_refused) names (a
+    /// [`ToolKind::SwitchMode`](crate::agent::ToolKind::SwitchMode)).
     pub fn allowing_once() -> Self {
-        Self::with_policy(|request| request.choose(&[PermissionOptionKind::AllowOnce]))
+        Self::with_policy(|request| {
+            if request.kind.always_refused() {
+                request.choose(&[PermissionOptionKind::RejectOnce])
+            } else {
+                request.choose(&[PermissionOptionKind::AllowOnce])
+            }
+        })
     }
 
     /// Answers permission requests with `policy`.

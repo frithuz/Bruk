@@ -57,8 +57,14 @@ pub struct AgentCapabilities {
     pub supports_cancel: bool,
     /// [`AgentSession::steer`](super::AgentSession::steer) works during a turn.
     pub supports_steering: bool,
+    /// Refusing a permission request ends the whole turn with
+    /// [`StopReason::Cancelled`](super::StopReason::Cancelled), because the agent offers no way
+    /// to refuse but cancelling (Codex). The host then tells a turn its policy ended from one the
+    /// user stopped, and prompts again so the agent carries on without what was refused.
+    pub refusal_cancels_turn: bool,
     /// [`UsageReport::cost_micros`](super::UsageReport::cost_micros) is filled in, so budgets
-    /// can be shown in money.
+    /// can be shown in money. Costs worked out from list prices are marked with
+    /// [`UsageReport::cost_is_estimate`](super::UsageReport::cost_is_estimate).
     pub supports_cost_reporting: bool,
     /// [`UsageReport`](super::UsageReport)s carry the context window's size and use.
     pub supports_context_window: bool,
@@ -96,6 +102,7 @@ setters!(AgentCapabilities {
     with_session_load(supports_session_load): exact bool;
     with_cancel(supports_cancel): exact bool;
     with_steering(supports_steering): exact bool;
+    with_refusal_cancels_turn(refusal_cancels_turn): exact bool;
     with_cost_reporting(supports_cost_reporting): exact bool;
     with_context_window(supports_context_window): exact bool;
     with_mcp_stdio(supports_mcp_stdio): exact bool;
@@ -193,3 +200,27 @@ setters!(AgentDescriptor {
     with_side_effects(side_effects): exact WorkspaceSideEffects;
     with_caveat(caveats): push Notice;
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusals_leave_the_turn_running_unless_the_agent_says_otherwise() {
+        let unset: AgentCapabilities = serde_json::from_value(serde_json::json!({
+            "supports_cancel": true,
+        }))
+        .unwrap();
+        assert!(!unset.refusal_cancels_turn);
+
+        let codex = AgentCapabilities::new()
+            .with_cancel(true)
+            .with_refusal_cancels_turn(true);
+        let json = serde_json::to_value(&codex).unwrap();
+        assert_eq!(json["refusal_cancels_turn"], true);
+        assert_eq!(
+            serde_json::from_value::<AgentCapabilities>(json).unwrap(),
+            codex
+        );
+    }
+}

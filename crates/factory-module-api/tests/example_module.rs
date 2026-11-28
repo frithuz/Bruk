@@ -38,6 +38,7 @@ use serde_json::json;
 const REGISTRY_URL: &str = "https://registry.example.com/echo.json";
 const BINARY_URL: &str = "https://registry.example.com/echo-agent-1.2.0";
 const BINARY_SHA: &str = "1f2e3d";
+const LOGIN_URL: &str = "https://echo.example.com/login";
 
 fn provider_id() -> AgentProviderId {
     AgentProviderId::from_static("echo")
@@ -148,6 +149,7 @@ impl AgentProvider for EchoAgent {
 
     fn status(&self, ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
         let api_key = AuthMethod::new("api_key", "API key", AuthMethodKind::ApiKey);
+        let browser = AuthMethod::new("browser", "Sign in with Echo", AuthMethodKind::BrowserOAuth);
         let install = match probe_version(ctx)? {
             Some(version) => InstallStatus::installed(version),
             None => InstallStatus::NotInstalled {
@@ -167,7 +169,7 @@ impl AgentProvider for EchoAgent {
         let auth = if signed_in {
             AuthStatus::signed_in()
         } else {
-            AuthStatus::signed_out([api_key])
+            AuthStatus::signed_out([api_key, browser])
         };
         Ok(AgentStatus::new(install, auth).with_model(SelectChoice::new("echo-1", "Echo 1")))
     }
@@ -226,14 +228,20 @@ impl AgentProvider for EchoAgent {
         events: &dyn AuthEventSink,
         _cancel: &CancelToken,
     ) -> Result<AuthStatus, ModuleError> {
-        events.emit(AuthEvent::Status {
-            message: "Checking the key…".to_owned(),
-        });
-        let key = request
-            .secret_input
-            .ok_or_else(|| ModuleError::invalid_input("enter an API key"))?;
-        if !key.expose().starts_with("echo-") {
-            return Err(ModuleError::invalid_input("that isn't an Echo key"));
+        if request.method_id == "browser" {
+            // Like Claude's and Codex's logins, Echo's opens the browser itself, so Bruk only
+            // shows the page.
+            events.emit(AuthEvent::already_opened_url(LOGIN_URL));
+        } else {
+            events.emit(AuthEvent::Status {
+                message: "Checking the key…".to_owned(),
+            });
+            let key = request
+                .secret_input
+                .ok_or_else(|| ModuleError::invalid_input("enter an API key"))?;
+            if !key.expose().starts_with("echo-") {
+                return Err(ModuleError::invalid_input("that isn't an Echo key"));
+            }
         }
         let mut settings = ctx.settings().load(SettingsScope::Global)?;
         settings.insert("signed_in".to_owned(), json!(true));
@@ -299,6 +307,37 @@ struct EchoSession {
     cancelled: Arc<Mutex<Option<CancelToken>>>,
 }
 
+impl EchoSession {
+    /// Starts a tool call, asks the host whether it may go ahead, and reports how it ended.
+    fn run_tool(&self, call: ToolCall, request: PermissionRequest) -> ToolCallStatus {
+        let id = call.id.clone();
+        self.callbacks.on_event(AgentEvent::ToolCallStarted(call));
+        let decision = self.callbacks.request_permission(
+            request
+                .with_option(PermissionOption::new(
+                    "once",
+                    "Allow",
+                    PermissionOptionKind::AllowOnce,
+                ))
+                .with_option(PermissionOption::new(
+                    "no",
+                    "Reject",
+                    PermissionOptionKind::RejectOnce,
+                )),
+        );
+        let status = match decision {
+            PermissionDecision::Selected { option_id } if option_id == "once" => {
+                ToolCallStatus::Completed
+            }
+            _ => ToolCallStatus::Failed,
+        };
+        self.callbacks.on_event(AgentEvent::ToolCallUpdated(
+            ToolCallUpdate::new(id).with_status(status),
+        ));
+        status
+    }
+}
+
 impl AgentSession for EchoSession {
     fn session_id(&self) -> &str {
         &self.id
@@ -332,36 +371,39 @@ impl AgentSession for EchoSession {
             };
         }
 
+        // "/escalate" asks for what a sandbox doesn't give: network access to a host, a command
+        // outside the sandbox, and a switch to a mode that skips permission prompts. The module
+        // says which is which in the request's fields, so the host never reads `raw_input`.
+        if text == "/escalate" {
+            self.run_tool(
+                ToolCall::new("net", "Reach registry.example.com", ToolKind::Other),
+                PermissionRequest::new("net", "Reach registry.example.com", ToolKind::Other)
+                    .with_raw_input(json!({ "host": "registry.example.com" }))
+                    .with_network_host("registry.example.com"),
+            );
+            self.run_tool(
+                ToolCall::new("make", "make", ToolKind::Execute),
+                PermissionRequest::new("make", "Run make outside the sandbox", ToolKind::Execute)
+                    .with_command("make")
+                    .with_escapes_sandbox(true),
+            );
+            self.run_tool(
+                ToolCall::new("plan", "Approve the plan", ToolKind::SwitchMode),
+                PermissionRequest::new("plan", "Approve the plan", ToolKind::SwitchMode)
+                    .with_raw_input(json!({ "mode": "bypassPermissions" })),
+            );
+            return Ok(PromptOutcome::new(StopReason::EndTurn));
+        }
+
         send(AgentEvent::thought("The user wants an echo."));
         send(AgentEvent::ThoughtBoundary);
 
-        send(AgentEvent::ToolCallStarted(
+        self.run_tool(
             ToolCall::new("t1", "Write echo.txt", ToolKind::Edit)
                 .with_diff(FileDiff::new("echo.txt", "echo")),
-        ));
-        let decision = self.callbacks.request_permission(
             PermissionRequest::new("t1", "Write echo.txt", ToolKind::Edit)
-                .with_diff(FileDiff::new("echo.txt", "echo"))
-                .with_option(PermissionOption::new(
-                    "once",
-                    "Allow",
-                    PermissionOptionKind::AllowOnce,
-                ))
-                .with_option(PermissionOption::new(
-                    "no",
-                    "Reject",
-                    PermissionOptionKind::RejectOnce,
-                )),
+                .with_diff(FileDiff::new("echo.txt", "echo")),
         );
-        let status = match decision {
-            PermissionDecision::Selected { option_id } if option_id == "once" => {
-                ToolCallStatus::Completed
-            }
-            _ => ToolCallStatus::Failed,
-        };
-        send(AgentEvent::ToolCallUpdated(
-            ToolCallUpdate::new("t1").with_status(status),
-        ));
 
         let (first, second) = text.split_at(text.len() / 2);
         send(AgentEvent::message(first));
@@ -374,7 +416,9 @@ impl AgentSession for EchoSession {
                 20
             } else {
                 10
-            });
+            })
+            // Echo prices tokens from a list rather than reporting what was billed.
+            .with_cost_is_estimate(true);
         send(AgentEvent::Usage(usage.clone()));
         Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(usage))
     }
@@ -645,6 +689,25 @@ fn signing_in_streams_events_and_keeps_the_key_out_of_debug_output() {
     assert_eq!(host.settings().save_count(), 1);
 }
 
+#[test]
+fn browser_sign_in_shows_the_page_the_agent_opened_itself() {
+    let (_dir, host, agent) = loaded();
+    let events = RecordingAuthEvents::new();
+
+    let status = agent
+        .sign_in(
+            &host.context(),
+            SignInRequest::new("browser"),
+            &events,
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+    assert!(status.is_signed_in());
+    // The agent opened the page, so Bruk only shows it rather than opening a second tab.
+    assert_eq!(events.events(), [AuthEvent::already_opened_url(LOGIN_URL)]);
+}
+
 fn open(
     host: &TestHost,
     agent: &dyn AgentProvider,
@@ -682,7 +745,9 @@ fn a_turn_streams_events_and_asks_before_editing() {
         .unwrap();
 
     assert_eq!(outcome.stop_reason, StopReason::EndTurn);
-    assert_eq!(outcome.usage.unwrap().cost_micros, Some(20));
+    let usage = outcome.usage.unwrap();
+    assert_eq!(usage.cost_micros, Some(20));
+    assert!(usage.cost_is_estimate);
     assert_eq!(callbacks.message_text(), "hello there");
     assert_eq!(callbacks.thought_text(), "The user wants an echo.");
     assert_eq!(callbacks.permission_requests()[0].kind, ToolKind::Edit);
@@ -724,6 +789,50 @@ fn a_refused_permission_fails_the_tool_call() {
     assert!(callbacks.events().contains(&AgentEvent::ToolCallUpdated(
         ToolCallUpdate::new("t1").with_status(ToolCallStatus::Failed)
     )));
+}
+
+#[test]
+fn escalations_are_structured_and_mode_switches_are_refused_even_with_full_access() {
+    let (_dir, host, agent) = loaded();
+    let callbacks = Arc::new(RecordingSessionCallbacks::allowing_once());
+    let session = open(
+        &host,
+        agent.as_ref(),
+        callbacks.clone(),
+        SandboxMode::FullAccess,
+    );
+
+    session
+        .prompt(PromptRequest::text("/escalate"), &CancelToken::new())
+        .unwrap();
+
+    let requests = callbacks.permission_requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[0].network_host.as_deref(),
+        Some("registry.example.com")
+    );
+    assert!(!requests[0].escapes_sandbox);
+    assert_eq!(requests[1].network_host, None);
+    assert!(requests[1].escapes_sandbox);
+    assert_eq!(requests[2].kind, ToolKind::SwitchMode);
+    assert!(requests[2].kind.always_refused());
+
+    // Full access allows the network request and the unsandboxed command once, but never lets
+    // the agent switch itself into another mode.
+    let events = callbacks.events();
+    for (id, status) in [
+        ("net", ToolCallStatus::Completed),
+        ("make", ToolCallStatus::Completed),
+        ("plan", ToolCallStatus::Failed),
+    ] {
+        assert!(
+            events.contains(&AgentEvent::ToolCallUpdated(
+                ToolCallUpdate::new(id).with_status(status)
+            )),
+            "{id} should be {status:?}"
+        );
+    }
 }
 
 #[test]

@@ -20,6 +20,9 @@ pub enum ToolKind {
     Execute,
     Think,
     Fetch,
+    /// The agent asks to switch to another of its modes, such as Claude's "Approve Plan", which
+    /// offers `bypassPermissions`. The host refuses these in every session (see
+    /// [`ToolKind::always_refused`]).
     SwitchMode,
     #[default]
     Other,
@@ -30,6 +33,14 @@ impl ToolKind {
     /// [`SandboxMode::ReadOnly`](super::SandboxMode::ReadOnly) session refuses.
     pub fn changes_things(self) -> bool {
         matches!(self, Self::Edit | Self::Delete | Self::Move | Self::Execute)
+    }
+
+    /// Whether the host's permission policy refuses a request of this kind in every
+    /// [`SandboxMode`](super::SandboxMode), full access included: a
+    /// [`ToolKind::SwitchMode`]. The step's or chat's mode decides what the agent may do, so the
+    /// agent can't switch itself into another one (out of a plan into `bypassPermissions`, say).
+    pub fn always_refused(self) -> bool {
+        matches!(self, Self::SwitchMode)
     }
 }
 
@@ -256,6 +267,10 @@ pub struct UsageReport {
     /// [`AgentCapabilities::supports_cost_reporting`](super::AgentCapabilities::supports_cost_reporting)
     /// is set.
     pub cost_micros: Option<u64>,
+    /// [`cost_micros`](Self::cost_micros) was worked out from list prices rather than billed:
+    /// Claude reports list-price totals for subscription logins, and Codex and Antigravity costs
+    /// come from a price table. The host shows such costs as estimates.
+    pub cost_is_estimate: bool,
     /// The model the tokens were used with.
     pub model: Option<String>,
 }
@@ -287,6 +302,7 @@ setters!(UsageReport {
     with_context_used_tokens(context_used_tokens): some_exact u64;
     with_context_window_tokens(context_window_tokens): some_exact u64;
     with_cost_micros(cost_micros): some_exact u64;
+    with_cost_is_estimate(cost_is_estimate): exact bool;
     with_model(model): some String;
 });
 
@@ -384,6 +400,12 @@ pub trait AgentSessionCallbacks: Send + Sync {
     /// never chooses [`PermissionOptionKind::AllowAlways`](super::PermissionOptionKind::AllowAlways)
     /// or [`PermissionOptionKind::RejectAlways`](super::PermissionOptionKind::RejectAlways) on
     /// its own.
+    ///
+    /// The host decides from the request's structured fields, never from its
+    /// [`raw_input`](PermissionRequest::raw_input), so fill in
+    /// [`network_host`](PermissionRequest::network_host) and
+    /// [`escapes_sandbox`](PermissionRequest::escapes_sandbox) when they apply. It refuses every
+    /// [`ToolKind::SwitchMode`] request ([`ToolKind::always_refused`]).
     fn request_permission(&self, request: PermissionRequest) -> PermissionDecision;
 }
 
@@ -424,6 +446,49 @@ mod tests {
         assert_eq!(json[3]["scope"], "turn");
         let back: Vec<AgentEvent> = serde_json::from_value(json).unwrap();
         assert_eq!(back, events);
+    }
+
+    #[test]
+    fn costs_are_billed_unless_marked_as_estimates() {
+        let billed: UsageReport = serde_json::from_value(serde_json::json!({
+            "scope": "turn",
+            "input_tokens": 10,
+            "cost_micros": 1_250,
+        }))
+        .unwrap();
+        assert_eq!(billed.cost_micros, Some(1_250));
+        assert!(!billed.cost_is_estimate);
+
+        let estimate = UsageReport::new(UsageScope::SessionTotal)
+            .with_cost_micros(3_000)
+            .with_cost_is_estimate(true);
+        let json = serde_json::to_value(&estimate).unwrap();
+        assert_eq!(json["cost_is_estimate"], true);
+        assert_eq!(
+            serde_json::from_value::<UsageReport>(json).unwrap(),
+            estimate
+        );
+    }
+
+    #[test]
+    fn only_mode_switches_are_always_refused() {
+        let kinds = [
+            ToolKind::Read,
+            ToolKind::Edit,
+            ToolKind::Delete,
+            ToolKind::Move,
+            ToolKind::Search,
+            ToolKind::Execute,
+            ToolKind::Think,
+            ToolKind::Fetch,
+            ToolKind::SwitchMode,
+            ToolKind::Other,
+        ];
+        let refused: Vec<_> = kinds
+            .into_iter()
+            .filter(|kind| kind.always_refused())
+            .collect();
+        assert_eq!(refused, [ToolKind::SwitchMode]);
     }
 
     #[test]

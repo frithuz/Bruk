@@ -138,8 +138,16 @@ setters!(SignInRequest {
 #[serde(tag = "event", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AuthEvent {
-    /// Open this URL in the browser.
-    OpenUrl { url: String },
+    /// A page to sign in at. The host shows the URL so people can open it again or copy it, and
+    /// opens it in the default browser unless `already_opened` is set.
+    OpenUrl {
+        url: String,
+        /// The agent opened the page in the default browser itself (Claude's and Codex's logins
+        /// do), so the host only shows the URL rather than opening a second tab. Leave it unset
+        /// when the agent just prints the URL for someone else to open (Antigravity).
+        #[serde(default)]
+        already_opened: bool,
+    },
     /// Show this code and where to enter it.
     DeviceCode {
         code: String,
@@ -147,6 +155,24 @@ pub enum AuthEvent {
     },
     /// Progress, for people (`"Waiting for the browser…"`).
     Status { message: String },
+}
+
+impl AuthEvent {
+    /// [`AuthEvent::OpenUrl`] for a page the host should open.
+    pub fn open_url(url: impl Into<String>) -> Self {
+        Self::OpenUrl {
+            url: url.into(),
+            already_opened: false,
+        }
+    }
+
+    /// [`AuthEvent::OpenUrl`] for a page the agent has already opened, which the host only shows.
+    pub fn already_opened_url(url: impl Into<String>) -> Self {
+        Self::OpenUrl {
+            url: url.into(),
+            already_opened: true,
+        }
+    }
 }
 
 /// Receives [`AuthEvent`]s as sign-in goes. Closures `Fn(AuthEvent)` are sinks too.
@@ -160,5 +186,41 @@ where
 {
     fn emit(&self, event: AuthEvent) {
         self(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_url_says_whether_the_agent_opened_the_browser() {
+        assert_eq!(
+            serde_json::to_value(AuthEvent::open_url("https://example.com/login")).unwrap(),
+            serde_json::json!({
+                "event": "open_url",
+                "url": "https://example.com/login",
+                "already_opened": false,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(AuthEvent::already_opened_url("https://example.com/login"))
+                .unwrap(),
+            serde_json::json!({
+                "event": "open_url",
+                "url": "https://example.com/login",
+                "already_opened": true,
+            })
+        );
+    }
+
+    #[test]
+    fn open_url_without_already_opened_is_for_the_host_to_open() {
+        let event: AuthEvent = serde_json::from_value(serde_json::json!({
+            "event": "open_url",
+            "url": "https://example.com/login",
+        }))
+        .unwrap();
+        assert_eq!(event, AuthEvent::open_url("https://example.com/login"));
     }
 }
