@@ -1,0 +1,130 @@
+//! Bruk's Claude agent module (`bruk.claude`, agent `claude`).
+//!
+//! It runs the ACP Registry's `claude-acp` entry: the standalone `claude-agent-acp` adapter, which
+//! ships its own `claude` beside it, so people don't need Claude Code installed. Everything it
+//! does goes through `factory-module-api` and the shared ACP client in `factory-acp`, as a module
+//! from outside Bruk would. What the adapter does by default, and why each setting below is
+//! needed, is in the spike notes ("Claude ACP adapter: observed behaviour and workarounds",
+//! BRUK-57).
+//!
+//! - **Isolation.** The adapter runs with `CLAUDE_CONFIG_DIR` set to a fixed, canonical folder in
+//!   the module's data folder (its keychain item is named from that path), `CLAUDE_CODE_TMPDIR` in
+//!   the module's scratch area, `CLAUDE_AGENT_ACP_PROTOCOL=v1` and a shorter `MCP_TIMEOUT`, with
+//!   `HOME` kept and `CLAUDE_CODE_EXECUTABLE` removed. Every `session/new`, `session/load` and
+//!   `session/resume` passes `settingSources: []` and `strictMcpConfig: true`, so neither the
+//!   user's `~/.claude` nor the repository's settings, hooks, `CLAUDE.md` or `.mcp.json` load, and
+//!   turns auto memory off. Bruk reads the repository's `CLAUDE.md` itself when a session
+//!   includes it ([`factory_acp::instructions`]).
+//! - **Permissions.** `<config>/settings.json` turns off `auto` and `bypassPermissions`, and each
+//!   session runs in the mode [`factory_acp::sandbox::claude`] maps its sandbox mode to, with the
+//!   command sandbox on where it works.
+//! - **Sign-in** runs the terminal command the adapter lists (`--cli auth login --claudeai` or
+//!   `--console`), which opens the browser itself; the login is Bruk's own, apart from the
+//!   user's Claude Code. Signing out sends ACP `logout`.
+//! - **Cost.** Claude reports the session's running cost; each turn gets the change, marked as an
+//!   estimate unless the login is an Anthropic Console one, and the total is kept per session so
+//!   a reopened session's first turn is counted too.
+
+mod adapter;
+mod agent;
+mod costs;
+mod home;
+mod login;
+mod session;
+mod settings;
+#[cfg(test)]
+mod tests;
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use factory_acp::registry::{REGISTRY_HOST, RegistryRefresher};
+use factory_module_api::{
+    AgentProviderId, Capability, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest,
+    agent::AgentProvider,
+};
+
+pub use agent::ClaudeAgent;
+
+/// The module's id, which names its folder, settings and log category.
+pub const MODULE_ID: &str = "bruk.claude";
+
+/// The agent's id, matching Bruk's own `claude` provider.
+pub const PROVIDER_ID: &str = "claude";
+
+/// The adapter's entry in the ACP Registry.
+pub const REGISTRY_ID: &str = "claude-acp";
+
+/// Where the registry and the adapter's archive come from: the registry itself, and the GitHub
+/// release the archive is downloaded from (and redirects to).
+pub const NETWORK_HOSTS: &[&str] = &[
+    REGISTRY_HOST,
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// The Claude module.
+pub struct ClaudeModule {
+    agent: Arc<ClaudeAgent>,
+    refresher: Mutex<Option<RegistryRefresher>>,
+}
+
+impl ClaudeModule {
+    pub fn new() -> Self {
+        Self {
+            agent: Arc::new(ClaudeAgent::new()),
+            refresher: Mutex::new(None),
+        }
+    }
+}
+
+impl Default for ClaudeModule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Module for ClaudeModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(
+            ModuleId::from_static(MODULE_ID),
+            "Claude",
+            env!("CARGO_PKG_VERSION"),
+        )
+        .with_description("Anthropic's Claude, over the Agent Client Protocol.")
+        .with_capability(Capability::process())
+        .with_capability(Capability::Storage)
+        .with_capability(Capability::network(NETWORK_HOSTS.iter().copied()))
+        .with_agent_provider(AgentProviderId::from_static(PROVIDER_ID))
+    }
+
+    /// Fetches the registry now, then every hour, so the agent's status shows updates.
+    fn init(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+        let refresher = RegistryRefresher::start(self.agent.registry().clone(), ctx.clone());
+        let previous = self
+            .refresher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(refresher);
+        if let Some(previous) = previous {
+            previous.stop();
+        }
+        Ok(())
+    }
+
+    fn shutdown(&self) -> Result<(), ModuleError> {
+        let refresher = self
+            .refresher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(refresher) = refresher {
+            refresher.stop();
+        }
+        Ok(())
+    }
+
+    fn agent_providers(&self) -> Vec<Arc<dyn AgentProvider>> {
+        vec![self.agent.clone()]
+    }
+}

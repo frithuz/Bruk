@@ -8,7 +8,8 @@ its own crate, and compiled into the app. Modules from outside Bruk will use the
 This guide covers version 0.1 of the module API. It has one contribution point, **agent
 providers** (`agent.provider`): an agent Bruk can install, sign in to, configure and run sessions
 with. The examples come from the agent modules. For a complete module with tests, see
-[`crates/factory-module-api/tests/example_module.rs`](../crates/factory-module-api/tests/example_module.rs).
+[`crates/factory-module-api/tests/example_module.rs`](../crates/factory-module-api/tests/example_module.rs),
+and for a real agent, the Claude module in [`crates/factory-module-claude`](../crates/factory-module-claude).
 
 Run `cargo doc -p factory-module-api --open` for the reference documentation of every type.
 
@@ -612,10 +613,15 @@ impl AcpAdapter for Claude {
         "Claude"
     }
 
-    // On every session/new, session/load and session/resume.
+    // On every session/new, session/load and session/resume: none of the user's or the repo's
+    // settings, hooks or MCP servers, and no auto memory.
     fn session_meta(&self, open: &SessionOpen<'_>) -> Map<String, Value> {
         let mut meta = json!({
-            "claudeCode": { "options": { "settingSources": [], "strictMcpConfig": true } }
+            "claudeCode": { "options": {
+                "settingSources": [],
+                "strictMcpConfig": true,
+                "settings": { "autoMemoryEnabled": false },
+            } }
         });
         merge_json(&mut meta, Value::Object(self.sandbox.session_meta(open.request)));
         meta.as_object().cloned().unwrap_or_default()

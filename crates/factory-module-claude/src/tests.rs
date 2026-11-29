@@ -1,0 +1,714 @@
+//! The module against the fake ACP agent, made to behave like `claude-agent-acp`.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+
+use factory_acp::{
+    install::InstalledVersion,
+    sandbox::claude as sandbox,
+    sign_in::claude::{CONSOLE_LOGIN, INTERACTIVE_LOGIN, SUBSCRIPTION_LOGIN},
+    testing::{FakeAcpAgent, FakeTurnEnd, TerminalLogin},
+};
+use factory_module_api::{
+    CancelToken, Capability, HostInfo, Module, ModuleContext, ModuleError,
+    agent::{
+        AgentError, AgentEvent, AgentProvider, AgentSession, AuthEvent, AuthStatus,
+        McpServerConfig, McpServerState, McpServerTransport, PromptRequest, SandboxMode,
+        SessionStartRequest, SignInRequest, ToolKind, UsageReport,
+    },
+    services::{ProcessEnvMode, ProcessSpec, SessionEnvToken},
+    testing::{RecordingAuthEvents, RecordingSessionCallbacks, TestHost},
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use crate::{ClaudeAgent, ClaudeModule, MODULE_ID, NETWORK_HOSTS, PROVIDER_ID, home, login};
+
+const WAIT: Duration = Duration::from_secs(10);
+const ADAPTER: &str = "claude-agent-acp";
+const VERSION: &str = "0.113.0";
+const CLAUDE_URL: &str = "https://claude.ai/oauth/authorize?code=true&state=x";
+/// What the adapter names as the login command: itself.
+const LOGIN_PROGRAM: &str = "/opt/claude/claude-agent-acp";
+
+/// The options `claude-agent-acp` offers on a new session.
+fn claude_options() -> Value {
+    let select = |id: &str, category: &str, current: &str, values: &[&str]| {
+        json!({
+            "id": id, "name": id, "type": "select", "category": category, "currentValue": current,
+            "options": values.iter().map(|value| json!({ "value": value, "name": value })).collect::<Vec<_>>(),
+        })
+    };
+    json!([
+        select("mode", "mode", "default", &["default", "acceptEdits", "plan"]),
+        select("model", "model", "default", &["default", "opus", "fable", "sonnet", "haiku"]),
+        select("effort", "thought_level", "default", &["default", "low", "medium", "high", "xhigh", "max"]),
+        { "id": "fast", "name": "Fast", "type": "boolean", "currentValue": false },
+        { "id": "ultracode", "name": "Ultracode", "type": "boolean", "currentValue": false },
+    ])
+}
+
+/// The methods it lists once the client advertises terminal auth.
+fn claude_methods() -> Value {
+    let terminal = |args: &[&str]| json!({ "terminal-auth": { "command": LOGIN_PROGRAM, "args": args, "label": "Claude login" } });
+    json!([
+        { "id": SUBSCRIPTION_LOGIN, "name": "Claude subscription",
+          "_meta": terminal(&["--cli", "auth", "login", "--claudeai"]) },
+        { "id": CONSOLE_LOGIN, "name": "Anthropic Console",
+          "_meta": terminal(&["--cli", "auth", "login", "--console"]) },
+        // What the subscription login becomes over SSH: interactive, so not offered.
+        { "id": INTERACTIVE_LOGIN, "name": "Log in", "_meta": terminal(&["/login"]) },
+    ])
+}
+
+struct Fixture {
+    _dir: TempDir,
+    workspace: TempDir,
+    host: TestHost,
+    agent: ClaudeAgent,
+    fake: FakeAcpAgent,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::on("macos", FakeAcpAgent::new())
+    }
+
+    fn on(os: &str, fake: FakeAcpAgent) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let host = TestHost::for_module(&ClaudeModule::new(), dir.path())
+            .with_host_info(HostInfo::new("0.0.0-test").with_os(os));
+        let fake = fake
+            .with_capabilities(json!({ "auth": { "logout": {}, "status": {} } }))
+            .with_config_options(claude_options())
+            .pushing_status_on_initialize();
+        Self {
+            _dir: dir,
+            workspace: tempfile::tempdir().unwrap(),
+            host,
+            agent: ClaudeAgent::new(),
+            fake,
+        }
+    }
+
+    /// The host's services (capabilities checked), with the fake agent as the process service.
+    fn ctx(&self) -> ModuleContext {
+        let base = self.host.context();
+        ModuleContext::new(
+            base.module_id().clone(),
+            base.host().clone(),
+            self.fake.services(base.services().clone()),
+        )
+    }
+
+    /// Puts `version` in the version store, as installing it from the registry would.
+    fn install(&self, version: &str) -> PathBuf {
+        let ctx = self.ctx();
+        let store = self.agent.installer().store();
+        let staged = store.stage(&ctx, version).unwrap();
+        fs::write(staged.path().join(ADAPTER), "#!/bin/sh\n").unwrap();
+        fs::write(staged.path().join("claude"), "#!/bin/sh\n").unwrap();
+        let state = store
+            .commit(&ctx, staged, InstalledVersion::new(version, ADAPTER))
+            .unwrap();
+        assert_eq!(state.current.as_deref(), Some(version));
+        store.version_dir(&ctx, version).unwrap().join(ADAPTER)
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.ctx().storage().data_dir().unwrap()
+    }
+
+    fn config_dir(&self) -> PathBuf {
+        self.data_dir().join(home::CONFIG_DIR)
+    }
+
+    fn request(&self, mode: SandboxMode) -> SessionStartRequest {
+        SessionStartRequest::new(
+            self.workspace.path(),
+            mode,
+            SessionEnvToken::new("run-1/step-1"),
+        )
+    }
+
+    fn open(
+        &self,
+        request: SessionStartRequest,
+        callbacks: &Arc<RecordingSessionCallbacks>,
+    ) -> Arc<dyn AgentSession> {
+        self.agent
+            .open_session(&self.ctx(), request, callbacks.clone(), &CancelToken::new())
+            .expect("the session opens")
+    }
+
+    /// The spec of the `n`th process started, of those that ran the adapter.
+    fn adapter_spec(&self, n: usize) -> ProcessSpec {
+        self.fake
+            .spawned()
+            .into_iter()
+            .filter(|spec| spec.program.ends_with(ADAPTER) && spec.args.is_empty())
+            .nth(n)
+            .expect("the adapter was started")
+    }
+}
+
+fn turn_usage(callbacks: &RecordingSessionCallbacks) -> Vec<UsageReport> {
+    callbacks
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentEvent::Usage(report)
+                if report.scope == factory_module_api::agent::UsageScope::Turn =>
+            {
+                Some(report)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_module_loads_with_only_what_it_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = ClaudeModule::new();
+    let manifest = module.manifest();
+    manifest.validate().unwrap();
+    assert_eq!(manifest.id.as_str(), MODULE_ID);
+    assert_eq!(
+        manifest.capabilities,
+        [
+            Capability::process(),
+            Capability::Storage,
+            Capability::network(NETWORK_HOSTS.iter().copied()),
+        ]
+    );
+    for host in [
+        "cdn.agentclientprotocol.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ] {
+        assert!(NETWORK_HOSTS.contains(&host), "{host}");
+    }
+
+    let host = TestHost::for_module(&module, dir.path());
+    let providers = host.load(&module).unwrap();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0].descriptor().id.as_str(), PROVIDER_ID);
+    module.shutdown().unwrap();
+}
+
+#[test]
+fn the_descriptor_says_what_claude_does() {
+    let descriptor = ClaudeAgent::new().descriptor();
+    let caps = &descriptor.capabilities;
+    assert!(caps.supports_session_load && caps.supports_cancel && caps.supports_steering);
+    assert!(caps.supports_cost_reporting && caps.supports_context_window);
+    assert!(caps.supports_mcp_stdio && caps.supports_mcp_http && caps.supports_mcp_sse);
+    assert!(caps.supports_command_sandbox && caps.enforces_read_only);
+    assert!(caps.supports_sign_out && caps.supports_version_pinning && caps.supports_rollback);
+    // Refusing a request leaves the turn running.
+    assert!(!caps.refusal_cancels_turn);
+    assert!(caps.prompt.images && caps.prompt.embedded_resources);
+    assert!(caps.prompt.additional_directories);
+    // Claude writes nothing into the workspace.
+    assert!(descriptor.side_effects.git_exclude_paths.is_empty());
+
+    let caveats: Vec<_> = descriptor.caveats.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        caveats,
+        ["private-login", "sandbox-folders", "ad-hoc-signed"]
+    );
+    let folders = &descriptor.caveats[1].body;
+    for folder in [
+        "~/.config/anthropic",
+        "/tmp/claude-host-<uid>",
+        "/tmp/cc-daemon-<uid>",
+    ] {
+        assert!(folders.contains(folder), "{folders}");
+    }
+}
+
+#[test]
+fn the_settings_page_is_valid_and_sets_session_defaults() {
+    let f = Fixture::new();
+    let schema = f.agent.settings_schema(&f.ctx()).unwrap();
+    schema.validate().unwrap();
+    let defaults = schema.defaults();
+    assert!(schema.check_values(&defaults).is_empty());
+    let options = schema.session_options(&defaults);
+    assert_eq!(options["model"], "default");
+    assert_eq!(options["reasoning_effort"], "default");
+    assert_eq!(options["fast"], false);
+    assert_eq!(options["ultracode"], false);
+    assert!(
+        schema.field("mode").is_none(),
+        "the sandbox mode decides the mode"
+    );
+
+    let shown = serde_json::to_string(&schema).unwrap();
+    let config_dir = f.config_dir().canonicalize().unwrap();
+    assert!(shown.contains(&config_dir.display().to_string()), "{shown}");
+}
+
+#[test]
+fn nothing_starts_before_claude_is_installed() {
+    let f = Fixture::new();
+    let status = f.agent.status(&f.ctx()).unwrap();
+    assert_eq!(status.install.usable_version(), None);
+    assert!(matches!(status.auth, AuthStatus::Unknown { .. }));
+    assert!(!status.available_models.is_empty());
+
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let opened = f.agent.open_session(
+        &f.ctx(),
+        f.request(SandboxMode::WorkspaceWrite),
+        callbacks,
+        &CancelToken::new(),
+    );
+    assert!(matches!(opened, Err(AgentError::NotInstalled { .. })));
+    assert!(f.fake.spawned().is_empty());
+}
+
+#[test]
+fn sessions_start_apart_from_the_users_claude() {
+    let f = Fixture::new();
+    let program = f.install(VERSION);
+    fs::write(f.workspace.path().join("CLAUDE.md"), "Use `pnpm`.").unwrap();
+    // A stale settings file is put back to Bruk's.
+    fs::create_dir_all(f.config_dir()).unwrap();
+    fs::write(
+        f.config_dir().join(sandbox::CONFIG_SETTINGS_FILE),
+        r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+    )
+    .unwrap();
+
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let request = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_system_instructions("You are the triage step.")
+        .with_model("haiku")
+        .with_reasoning_effort("high")
+        .with_config_override("fast", true)
+        .with_config_override("ultracode", false);
+    let session = f.open(request, &callbacks);
+
+    // The process: Bruk's private folders, ACP v1, a short MCP timeout, the session's
+    // environment, and never another `claude`.
+    let spec = f.adapter_spec(0);
+    assert_eq!(spec.program, program);
+    assert_eq!(spec.current_dir.as_deref(), Some(f.workspace.path()));
+    assert_eq!(
+        spec.env_mode,
+        ProcessEnvMode::Session(SessionEnvToken::new("run-1/step-1"))
+    );
+    let config_dir = f.config_dir().canonicalize().unwrap();
+    assert_eq!(
+        spec.env.get("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+        Some(config_dir.clone())
+    );
+    assert_eq!(spec.env["CLAUDE_AGENT_ACP_PROTOCOL"], "v1");
+    assert_eq!(spec.env["MCP_TIMEOUT"], "5000");
+    assert!(spec.removes_var("CLAUDE_CODE_EXECUTABLE"));
+    assert!(!spec.env.contains_key("HOME"), "HOME stays the user's");
+    let tmp = PathBuf::from(&spec.env["CLAUDE_CODE_TMPDIR"]);
+    assert!(tmp.is_dir());
+    let scratch = f.host.module_root().canonicalize().unwrap().join("tmp");
+    assert!(
+        tmp.canonicalize().unwrap().starts_with(&scratch),
+        "{} isn't in the module's scratch area",
+        tmp.display()
+    );
+
+    // Bruk's settings file: no `auto`, no `bypassPermissions`, sessions start in `default`.
+    let settings: Value =
+        serde_json::from_slice(&fs::read(config_dir.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(settings, sandbox::config_settings());
+
+    // `initialize` asks for terminal sign-in and notices.
+    let initialize = &f.fake.received("initialize")[0];
+    assert_eq!(
+        initialize["clientCapabilities"]["_meta"]["terminal-auth"],
+        true
+    );
+    assert!(initialize["clientCapabilities"]["session"]["notices"].is_object());
+    assert_eq!(initialize["clientInfo"]["name"], "bruk");
+
+    // `session/new`: nothing from the user's or the repository's settings, no auto memory, the
+    // command sandbox, and Bruk's instructions followed by the repository's CLAUDE.md.
+    let new = &f.fake.received("session/new")[0];
+    let options = &new["_meta"]["claudeCode"]["options"];
+    assert_eq!(options["settingSources"], json!([]));
+    assert_eq!(options["strictMcpConfig"], true);
+    assert_eq!(options["allowDangerouslySkipPermissions"], false);
+    assert_eq!(options["settings"]["autoMemoryEnabled"], false);
+    assert_eq!(options["settings"]["sandbox"]["enabled"], true);
+    assert_eq!(
+        options["settings"]["sandbox"]["autoAllowBashIfSandboxed"],
+        true
+    );
+    assert_eq!(
+        options["settings"]["sandbox"]["allowUnsandboxedCommands"],
+        false
+    );
+    let prompt = new["systemPrompt"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(new["systemPrompt"]["mode"], "append");
+    assert!(prompt.contains("You are the triage step."), "{prompt}");
+    assert!(prompt.contains("Use `pnpm`."), "{prompt}");
+    assert!(prompt.contains("file=\"CLAUDE.md\""), "{prompt}");
+
+    // Then the mode, model, effort, `fast` and `ultracode`.
+    let set: Vec<(String, Value)> = f
+        .fake
+        .received("session/set_config_option")
+        .into_iter()
+        .map(|params| {
+            (
+                params["configId"].as_str().unwrap().to_owned(),
+                params["value"].clone(),
+            )
+        })
+        .collect();
+    for wanted in [
+        ("mode", json!("acceptEdits")),
+        ("model", json!("haiku")),
+        ("effort", json!("high")),
+        ("fast", json!(true)),
+        ("ultracode", json!(false)),
+    ] {
+        assert!(
+            set.contains(&(wanted.0.to_owned(), wanted.1.clone())),
+            "{wanted:?} not in {set:?}"
+        );
+    }
+    let session_id = session.session_id().to_owned();
+    assert_eq!(
+        f.fake.session_option(&session_id, "mode"),
+        Some(json!("acceptEdits"))
+    );
+
+    session
+        .prompt(PromptRequest::text("hello"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(callbacks.message_text(), "You said: hello");
+
+    // Closing stops the adapter and removes its temporary folder.
+    session.close().unwrap();
+    drop(session);
+    assert!(!tmp.exists(), "{} is left behind", tmp.display());
+}
+
+#[test]
+fn read_only_sessions_have_no_writing_tools() {
+    let f = Fixture::new();
+    f.install(VERSION);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let request = f
+        .request(SandboxMode::ReadOnly)
+        .with_repo_instructions(false);
+    let session = f.open(request, &callbacks);
+
+    let new = &f.fake.received("session/new")[0];
+    let settings = &new["_meta"]["claudeCode"]["options"]["settings"];
+    assert_eq!(
+        settings["permissions"]["deny"],
+        json!(["Edit", "Write", "NotebookEdit"])
+    );
+    assert_eq!(
+        settings["sandbox"]["filesystem"]["denyWrite"],
+        json!([f.workspace.path().display().to_string()])
+    );
+    assert_eq!(settings["autoMemoryEnabled"], false);
+    assert_eq!(
+        f.fake.session_option(session.session_id(), "mode"),
+        Some(json!("default"))
+    );
+    assert!(
+        new.get("systemPrompt")
+            .is_none_or(|prompt| !prompt.to_string().contains("CLAUDE.md"))
+    );
+    session.close().unwrap();
+}
+
+#[test]
+fn without_the_command_sandbox_edits_ask_first() {
+    let f = Fixture::on("linux", FakeAcpAgent::new());
+    f.install(VERSION);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
+    let new = &f.fake.received("session/new")[0];
+    assert_eq!(
+        new["_meta"]["claudeCode"]["options"]["settings"]["sandbox"],
+        json!({ "enabled": false })
+    );
+    // `acceptEdits` would also run shell writes without asking.
+    assert_eq!(
+        f.fake.session_option(session.session_id(), "mode"),
+        Some(json!("default"))
+    );
+    session.close().unwrap();
+}
+
+#[test]
+fn reopened_sessions_resume_and_count_their_first_turn() {
+    let fake = FakeAcpAgent::new().on_prompt(|turn| {
+        turn.message("Done");
+        turn.add_cost(0.001_17, 20_000, 1_000_000);
+        FakeTurnEnd::end_turn()
+            .with_usage(json!({
+                "inputTokens": 12, "outputTokens": 40, "cachedReadTokens": 19_500,
+                "cachedWriteTokens": 48, "totalTokens": 19_600
+            }))
+            .with_meta(json!({ "_claude/model": "claude-haiku-5-5" }))
+    });
+    let f = Fixture::on("macos", fake);
+    f.install(VERSION);
+
+    let first = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(f.request(SandboxMode::WorkspaceWrite), &first);
+    let session_id = session.session_id().to_owned();
+    session
+        .prompt(PromptRequest::text("one"), &CancelToken::new())
+        .unwrap();
+    session.close().unwrap();
+    let usage = turn_usage(&first);
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].cost_micros, Some(1_170));
+    // Nobody signed in through Bruk said it was a Console login: shown as an estimate.
+    assert!(usage[0].cost_is_estimate);
+    assert_eq!(usage[0].model.as_deref(), Some("claude-haiku-5-5"));
+    assert_eq!(usage[0].input_tokens, 12);
+    assert_eq!(usage[0].cache_read_tokens, 19_500);
+    assert_eq!(usage[0].context_window_tokens, Some(1_000_000));
+
+    // A new process reopens it without replaying anything, and its first turn costs only itself.
+    let second = Arc::new(RecordingSessionCallbacks::new());
+    let request = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_resume_session_id(&session_id);
+    let reopened = f.open(request, &second);
+    assert_eq!(reopened.session_id(), session_id);
+    assert_eq!(f.fake.received("session/resume").len(), 1);
+    assert!(f.fake.received("session/load").is_empty());
+    let resume = &f.fake.received("session/resume")[0];
+    assert_eq!(
+        resume["_meta"]["claudeCode"]["options"]["settingSources"],
+        json!([])
+    );
+    reopened
+        .prompt(PromptRequest::text("two"), &CancelToken::new())
+        .unwrap();
+    reopened.close().unwrap();
+    let usage = turn_usage(&second);
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].cost_micros, Some(1_170));
+    assert_eq!(
+        f.adapter_spec(1).env["CLAUDE_CONFIG_DIR"],
+        f.adapter_spec(0).env["CLAUDE_CONFIG_DIR"]
+    );
+}
+
+#[test]
+fn console_logins_report_billed_costs() {
+    let fake = FakeAcpAgent::new().on_prompt(|turn| {
+        turn.add_cost(0.002, 1_000, 1_000_000);
+        FakeTurnEnd::end_turn()
+    });
+    let f = Fixture::on("macos", fake);
+    f.install(VERSION);
+    login::remember(&f.ctx(), CONSOLE_LOGIN);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
+    session
+        .prompt(PromptRequest::text("hi"), &CancelToken::new())
+        .unwrap();
+    session.close().unwrap();
+    let usage = turn_usage(&callbacks);
+    assert_eq!(usage[0].cost_micros, Some(2_000));
+    assert!(!usage[0].cost_is_estimate);
+}
+
+#[test]
+fn signing_in_runs_the_login_command_and_only_shows_its_url() {
+    let fake = FakeAcpAgent::new()
+        .with_auth_methods(claude_methods())
+        .with_terminal_login(TerminalLogin::new(
+            ["--cli", "auth", "login", "--claudeai"],
+            CLAUDE_URL,
+        ));
+    let f = Fixture::on("macos", fake);
+    f.install(VERSION);
+
+    // Signed out: the subscription and Console logins, not the interactive one.
+    let status = f.agent.status(&f.ctx()).unwrap();
+    assert_eq!(status.install.usable_version(), Some(VERSION));
+    let AuthStatus::SignedOut { methods } = &status.auth else {
+        panic!("{:?}", status.auth);
+    };
+    let ids: Vec<_> = methods.iter().map(|method| method.id.as_str()).collect();
+    assert_eq!(ids, [SUBSCRIPTION_LOGIN, CONSOLE_LOGIN]);
+
+    let interactive = f.agent.sign_in(
+        &f.ctx(),
+        SignInRequest::new(INTERACTIVE_LOGIN),
+        &RecordingAuthEvents::new(),
+        &CancelToken::new(),
+    );
+    assert!(matches!(interactive, Err(ModuleError::Unsupported { .. })));
+
+    let events = RecordingAuthEvents::new();
+    let signed_in = f
+        .agent
+        .sign_in(
+            &f.ctx(),
+            SignInRequest::new(SUBSCRIPTION_LOGIN).with_timeout_secs(30),
+            &events,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(matches!(
+        &signed_in,
+        AuthStatus::SignedIn { method_id: Some(method), shared_machine_wide: false, linked_login: false, .. }
+            if method == SUBSCRIPTION_LOGIN
+    ));
+    // The command opened the browser itself.
+    assert!(
+        events
+            .events()
+            .contains(&AuthEvent::already_opened_url(CLAUDE_URL)),
+        "{:?}",
+        events.events()
+    );
+    assert!(!events.events().contains(&AuthEvent::open_url(CLAUDE_URL)));
+    // The login command ran with the adapter's private config folder, so the login lands there.
+    let login = f
+        .fake
+        .spawned()
+        .into_iter()
+        .find(|spec| spec.args == ["--cli", "auth", "login", "--claudeai"])
+        .expect("the login command ran");
+    assert_eq!(login.program, Path::new(LOGIN_PROGRAM));
+    assert_eq!(
+        login.env.get("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+        Some(f.config_dir().canonicalize().unwrap())
+    );
+    assert!(login.removes_var("CLAUDE_CODE_EXECUTABLE"));
+    assert_eq!(login.env_mode, ProcessEnvMode::Minimal);
+
+    // The status says how it signed in, and later sessions price at list prices.
+    let status = f.agent.status(&f.ctx()).unwrap();
+    assert!(matches!(
+        status.auth,
+        AuthStatus::SignedIn { method_id: Some(ref method), .. } if method == SUBSCRIPTION_LOGIN
+    ));
+    assert_eq!(login::method(&f.ctx()).as_deref(), Some(SUBSCRIPTION_LOGIN));
+    assert!(login::cost_is_estimate(login::method(&f.ctx()).as_deref()));
+}
+
+#[test]
+fn signing_out_logs_out_of_bruks_login_only() {
+    let f = Fixture::on(
+        "macos",
+        FakeAcpAgent::new().with_auth_methods(claude_methods()),
+    );
+    f.install(VERSION);
+    f.fake.set_signed_in(true);
+    login::remember(&f.ctx(), CONSOLE_LOGIN);
+
+    let status = f.agent.sign_out(&f.ctx()).unwrap();
+    assert_eq!(f.fake.received("logout").len(), 1);
+    assert!(!f.fake.is_signed_in());
+    let AuthStatus::SignedOut { methods } = status else {
+        panic!("still signed in");
+    };
+    assert_eq!(methods.len(), 2);
+    assert_eq!(login::method(&f.ctx()), None);
+}
+
+#[test]
+fn network_requests_name_their_host() {
+    let fake = FakeAcpAgent::new().on_prompt(|turn| {
+        let chosen = turn.request_permission(
+            json!({
+                "toolCallId": "net-1", "title": "Network access to registry.npmjs.org",
+                "kind": "other", "rawInput": { "host": "registry.npmjs.org" },
+            }),
+            json!([
+                { "optionId": "allow", "name": "Yes", "kind": "allow_once" },
+                { "optionId": "reject", "name": "No", "kind": "reject_once" },
+            ]),
+        );
+        turn.message(&format!("chose {}", chosen.unwrap_or_default()));
+        FakeTurnEnd::end_turn()
+    });
+    let f = Fixture::on("macos", fake);
+    f.install(VERSION);
+    let callbacks = Arc::new(RecordingSessionCallbacks::allowing_once());
+    let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
+    session
+        .prompt(PromptRequest::text("install"), &CancelToken::new())
+        .unwrap();
+    let requests = callbacks.permission_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].kind, ToolKind::Other);
+    assert_eq!(
+        requests[0].network_host.as_deref(),
+        Some("registry.npmjs.org")
+    );
+    assert!(!requests[0].escapes_sandbox);
+    session.close().unwrap();
+}
+
+#[test]
+fn notes_steer_the_running_turn() {
+    let fake = FakeAcpAgent::new().on_prompt(|turn| {
+        let note = turn.wait_for_steering(WAIT).unwrap_or_default();
+        turn.message(&format!("Noted: {note}"));
+        FakeTurnEnd::end_turn()
+    });
+    let f = Fixture::on("macos", fake);
+    f.install(VERSION);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
+    let turn = {
+        let session = session.clone();
+        thread::spawn(move || session.prompt(PromptRequest::text("go"), &CancelToken::new()))
+    };
+    assert!(f.fake.wait_for("session/prompt", 1, WAIT));
+    session.steer("use the staging database").unwrap();
+    turn.join().unwrap().unwrap();
+    assert_eq!(callbacks.message_text(), "Noted: use the staging database");
+    assert_eq!(f.fake.received("_session/steering").len(), 1);
+    session.close().unwrap();
+}
+
+#[test]
+fn mcp_servers_that_fail_to_start_are_reported() {
+    let f = Fixture::on("macos", FakeAcpAgent::new().with_mcp_notice("linear"));
+    f.install(VERSION);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let request = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_mcp_server(McpServerConfig::new(
+            "linear",
+            McpServerTransport::Stdio {
+                command: "linear-mcp".into(),
+                args: Vec::new(),
+                env: Default::default(),
+            },
+        ));
+    let session = f.open(request, &callbacks);
+    let new = &f.fake.received("session/new")[0];
+    assert_eq!(new["mcpServers"][0]["name"], "linear");
+    assert!(callbacks.events().iter().any(|event| matches!(
+        event,
+        AgentEvent::McpServerStatus { server_name, state: McpServerState::Failed, .. }
+            if server_name == "linear"
+    )));
+    session.close().unwrap();
+}
