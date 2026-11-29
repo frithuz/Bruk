@@ -21,15 +21,20 @@
 pub enum Flag {
     /// Remote machines: the Machines view, its Preferences tab, and every entry point to them.
     Machines,
+    /// Agents that run as modules through the module host (`factory-modules`): the host itself,
+    /// and each agent's "Use the new agent module" switch. Without it, every agent runs through
+    /// its old CLI driver.
+    AgentModules,
 }
 
 impl Flag {
-    pub const ALL: &'static [Flag] = &[Self::Machines];
+    pub const ALL: &'static [Flag] = &[Self::Machines, Self::AgentModules];
 
     /// The Cargo feature that turns this flag on.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Machines => "machines",
+            Self::AgentModules => "agent_modules",
         }
     }
 
@@ -37,6 +42,7 @@ impl Flag {
     pub const fn compiled_in(self) -> bool {
         match self {
             Self::Machines => cfg!(feature = "machines"),
+            Self::AgentModules => cfg!(feature = "agent_modules"),
         }
     }
 
@@ -56,6 +62,11 @@ impl Flag {
 /// Whether the Machines functionality is reachable in this build.
 pub fn machines() -> bool {
     Flag::Machines.enabled()
+}
+
+/// Whether agents can run as modules in this build (the module host and the per-agent switch).
+pub fn agent_modules() -> bool {
+    Flag::AgentModules.enabled()
 }
 
 /// Process-wide flag overrides, so UI tests can cover flagged functionality in default builds.

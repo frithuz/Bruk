@@ -1,0 +1,69 @@
+//! The module host: loads Bruk's built-in modules, gives them host services, and stands between
+//! their agents and the rest of Bruk.
+//!
+//! Bruk's agents are modules built against `factory-module-api`, each in its own crate, compiled
+//! into the app ([`builtin_modules`]). This crate is the other side of that API:
+//!
+//! - **Loading.** [`ModuleHost::start`] checks each module's manifest and API version, runs
+//!   [`Module::init`](factory_module_api::Module::init), and checks the agents it returns
+//!   against its manifest; [`ModuleHost::shutdown`] closes sessions and shuts modules down.
+//! - **Host services**, each behind a check of the capabilities the module's manifest asks for
+//!   (built-in modules included):
+//!   - processes through the shared child-process helper, in their own process group and
+//!     session, with an environment built from scratch: [`MINIMAL_ENV_VARS`] for installs and
+//!     probes, or a session's variables and secrets for the agent, never Bruk's own credentials,
+//!     and always the user's real `HOME`;
+//!   - `<Bruk home>/modules/<module id>/{data,cache,tmp}`, as canonical paths;
+//!   - HTTPS with the operating system's certificate checks, each redirect's host checked, and
+//!     downloads verified (size, SHA-256 or SRI) before they're moved into place;
+//!   - settings in `bruk.db` (`module_settings`), per module and scope;
+//!   - session environments behind opaque tokens;
+//!   - logging under `bruk::module::<module id>`, and notifications, with secrets removed.
+//! - **Sessions.** [`ModuleHost::open_session`] prepares the workspace, redacts every event
+//!   (flushing streamed text only at its boundaries), answers permission requests from the
+//!   session's sandbox mode, prompts again after a refusal ends a turn, and checks read-only turns
+//!   of agents that don't enforce read-only themselves.
+//! - **Everything else an agent does** (status, settings pages, installs, sign-in) goes through
+//!   the host too, to the module that provides it.
+//!
+//! All of it sits behind the `agent_modules` build flag ([`ModuleHost::enabled`]): release
+//! builds start no host, and even with the flag on each agent keeps its old CLI driver until its
+//! "Use the new agent module" switch is turned on.
+//!
+//! [`MINIMAL_ENV_VARS`]: factory_module_api::services::MINIMAL_ENV_VARS
+
+mod builtin;
+mod environment;
+mod error;
+mod gate;
+mod host;
+mod http;
+mod log;
+mod notification;
+pub mod policy;
+mod process;
+mod redaction;
+mod session;
+mod settings;
+mod storage;
+#[cfg(test)]
+mod tests;
+mod workspace;
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+pub use builtin::builtin_modules;
+pub use environment::SessionEnvironment;
+pub use error::HostError;
+pub use host::{AgentInfo, ModuleFailure, ModuleHost, ModuleHostConfig};
+pub use notification::{NotificationSink, SetupItem};
+pub use process::{INTERNAL_ENV_PREFIXES, INTERNAL_ENV_VARS};
+pub use session::{
+    HostSession, MAX_REFUSAL_RECOVERIES, Refusal, SessionEventSink, SessionRequest, TurnOutcome,
+};
+pub use settings::{MemorySettings, SettingsBackend, SqliteSettings};
+pub use workspace::ReadOnlyCheck;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}

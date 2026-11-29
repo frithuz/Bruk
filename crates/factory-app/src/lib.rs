@@ -190,6 +190,8 @@ fn app_surface() -> impl IntoElement {
         ui::menubar::install_menubar_and_attention_surfaces();
     }
     nsh_core::element::desktop::on_app_quit(|| async {
+        // Agent modules close their sessions first, so they can end their agents cleanly.
+        factory_store::shutdown_module_host();
         // Children started through the shared helper don't outlive Bruk.
         factory_types::terminate_all_children(factory_types::child_process::DEFAULT_GRACE);
         updater::finish_staged_update_on_quit(nsh_core::restart::remember_program);

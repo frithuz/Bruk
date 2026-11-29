@@ -11,7 +11,7 @@
 //! # Include verbose debug/trace diagnostics
 //! log stream --info --debug --predicate 'subsystem == "dev.frithuz.bruk"'
 //!
-//! # Filter by category (boot, app, storage, projects, providers, chat, workflow, mcp, secrets, github, work_queue, inbox, machines, preferences, runtime)
+//! # Filter by category (boot, app, storage, projects, providers, chat, workflow, mcp, secrets, github, work_queue, inbox, machines, preferences, modules, runtime)
 //! log stream --predicate 'subsystem == "dev.frithuz.bruk" && category IN {"workflow", "chat", "secrets"}'
 //!
 //! # Inspect recent logs after a crash or bug
@@ -61,6 +61,8 @@ pub enum Category {
     Inbox,
     Machines,
     Preferences,
+    /// The module host and what modules log (targets `bruk::module::<module id>`).
+    Modules,
     Runtime,
 }
 
@@ -82,6 +84,7 @@ impl Category {
             Self::Inbox => "inbox",
             Self::Machines => "machines",
             Self::Preferences => "preferences",
+            Self::Modules => "modules",
             Self::Runtime => "runtime",
         }
     }
@@ -117,6 +120,8 @@ struct CategoryHandles {
     #[cfg(target_os = "macos")]
     preferences: macos::OsLogHandle,
     #[cfg(target_os = "macos")]
+    modules: macos::OsLogHandle,
+    #[cfg(target_os = "macos")]
     runtime: macos::OsLogHandle,
 }
 
@@ -139,6 +144,7 @@ impl CategoryHandles {
                 inbox: macos::OsLogHandle::create(SUBSYSTEM, Category::Inbox.as_str()),
                 machines: macos::OsLogHandle::create(SUBSYSTEM, Category::Machines.as_str()),
                 preferences: macos::OsLogHandle::create(SUBSYSTEM, Category::Preferences.as_str()),
+                modules: macos::OsLogHandle::create(SUBSYSTEM, Category::Modules.as_str()),
                 runtime: macos::OsLogHandle::create(SUBSYSTEM, Category::Runtime.as_str()),
             }
         }
@@ -165,6 +171,7 @@ impl CategoryHandles {
             Category::Inbox => &self.inbox,
             Category::Machines => &self.machines,
             Category::Preferences => &self.preferences,
+            Category::Modules => &self.modules,
             Category::Runtime => &self.runtime,
         }
     }
@@ -392,6 +399,7 @@ pub(crate) fn classify_target(target: &str) -> (Category, bool) {
             "inbox" => Category::Inbox,
             "machines" => Category::Machines,
             "preferences" => Category::Preferences,
+            "module" | "modules" => Category::Modules,
             _ => Category::App,
         };
         return (cat, true);
@@ -430,6 +438,7 @@ pub(crate) fn classify_target(target: &str) -> (Category, bool) {
                 _ => Category::GitHub,
             },
             "factory_machines" => Category::Machines,
+            "factory_modules" => Category::Modules,
             "factory_config" => match module {
                 "mcp" => Category::Mcp,
                 "inbox" => Category::Inbox,
@@ -469,6 +478,7 @@ fn split_factory_target(target: &str) -> Option<(&str, &str)> {
             | "factory_storage"
             | "factory_chat"
             | "factory_runner"
+            | "factory_modules"
             | "factory_logging"
             | "factory_updater"
             | "factory_fonts"
@@ -706,6 +716,14 @@ mod tests {
             (Category::Workflow, true)
         );
         assert_eq!(classify_target("factory_app::store"), (Category::App, true));
+        assert_eq!(
+            classify_target("bruk::module::bruk.codex"),
+            (Category::Modules, true)
+        );
+        assert_eq!(
+            classify_target("factory_modules::host"),
+            (Category::Modules, true)
+        );
         assert_eq!(
             classify_target("nsh_platform_macos::window"),
             (Category::Runtime, false)

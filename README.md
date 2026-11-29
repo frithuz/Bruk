@@ -10,6 +10,7 @@ This repository is a Cargo workspace. Its main crates:
 
 - **`crates/factory-module-api`** — The module API: what a Bruk module implements (version 0.1: agent providers), the host services Bruk offers it, and a test host for module crates. It depends on no other Bruk crate. See [Writing a Bruk module](docs/writing-a-module.md).
 - **`crates/factory-acp`** — Shared support for the agent modules that speak the Agent Client Protocol: the live [ACP Registry](https://agentclientprotocol.com) (cached for offline use and refreshed in the background), and installing agents from it, verified against the registry's SHA-256, with the previous version kept for rollback, pinning, and pruning. Like a module, it depends only on `factory-module-api`.
+- **`crates/factory-modules`** — The module host: loads Bruk's built-in modules, checks their manifests and capabilities, gives them the host services (processes through the shared child-process helper, `<Bruk home>/modules/<id>/` folders, verified HTTPS downloads, settings in `bruk.db`, session environments, logging and notifications), and stands between their agents and the rest of Bruk: it redacts every event, answers permission requests from the step's or chat's sandbox mode, and checks read-only steps. Behind the `agent_modules` build flag. CI (`scripts/check-module-boundaries.py`) keeps `factory-module-api` free of `factory-*` dependencies, and module crates (`factory-module-*`) on `factory-module-api` and `factory-acp` alone.
 - **`crates/factory-core`** — Pure Rust domain model, the Bruk folder (`BrukHome`), SQLite project persistence (`ProjectDatabase`), and workflow execution engine (`Project`, `Workflow`, `WorkflowStep`, `WorkflowRun`, `StepExecutor`, and `FactoryState`), independent of UI/AppKit so workflows can be tested or reused from a CLI or daemon.
 - **`crates/factory-app`** — Native Shell (`nsh-core`, `nsh-base`, `nsh-platform-macos`) macOS AppKit desktop application providing first-launch setup, a Project Registration view (clone into the Bruk folder or link an existing clone), project & workflow sidebar, task launcher, run list, and step/log inspector.
 - **`nsh.json`** — Native Shell manifest pointing at `crates/factory-app` and its `App` root component.
@@ -24,6 +25,7 @@ Everything Bruk stores lives in one folder, `~/Bruk` by default:
 ├── projects/<name>/  Repositories Bruk cloned for you
 ├── runs/<run-id>/    Per-run step bundles and isolated git worktrees
 ├── chats/<chat-id>/  Per-chat agent instructions, Codex's isolated home, attachments, and the chat's worktree
+├── modules/<id>/     Each module's data, cache and scratch folders (installed agents, their private homes)
 └── cache/modules/    Git definition packs fetched for .agents/bruk/bruk.yaml
 ```
 
@@ -231,7 +233,7 @@ task package:universal # Build a universal (arm64 + x86_64) macOS .app bundle
 
 ### Build flags
 
-Work that is not ready to ship sits behind build flags declared in `crates/factory-flags` (currently `machines`, plus `unreleased` for all of them). Flags are Cargo features and are off by default, so `task package` and release builds hide the flagged areas. `task run` turns `unreleased` on; override it with `BRUK_FEATURES`:
+Work that is not ready to ship sits behind build flags declared in `crates/factory-flags` (currently `machines` and `agent_modules`, plus `unreleased` for all of them). Flags are Cargo features and are off by default, so `task package` and release builds hide the flagged areas. `task run` turns `unreleased` on; override it with `BRUK_FEATURES`:
 
 ```sh
 BRUK_FEATURES= task run                               # exactly what a release ships

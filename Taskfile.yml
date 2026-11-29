@@ -92,6 +92,7 @@ tasks:
         -p factory-flags
         -p factory-module-api
         -p factory-acp
+        -p factory-modules
         -p factory-machines
         -p factory-github
         -p factory-secrets
@@ -128,6 +129,11 @@ tasks:
     cmds:
       - cargo clippy --workspace --all-targets -- -D warnings
 
+  lint:modules:
+    desc: Check that module crates depend only on factory-module-api and shared module libraries
+    cmds:
+      - python3 scripts/check-module-boundaries.py
+
   lint:commits:
     desc: Validate Version-Bump and Changelog trailers on commits (default HEAD; pass a rev-range via `--`)
     cmds:
@@ -156,6 +162,7 @@ tasks:
     cmds:
       - task: fmt:check
       - task: lint
+      - task: lint:modules
       - task: lint:commits
       - task: test
       - task: build

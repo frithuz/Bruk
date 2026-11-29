@@ -1,0 +1,190 @@
+//! Logging for modules: secrets are removed from every line, which then goes to Bruk's log under
+//! `bruk::module::<module id>` (the `modules` category in macOS Unified Logging).
+
+use std::sync::{
+    Arc, Mutex, RwLock,
+    atomic::{AtomicU64, Ordering},
+};
+
+use factory_module_api::{
+    ModuleId,
+    services::{LogLevel, LogService},
+};
+use factory_secrets::SecretRedactor;
+
+use crate::lock;
+
+/// The redactors of every live session, plus one the app sets for its own secrets. Anything a
+/// module logs or posts passes through all of them.
+#[derive(Default)]
+pub(crate) struct ActiveRedactors {
+    next: AtomicU64,
+    sessions: Mutex<Vec<(u64, Arc<SecretRedactor>)>>,
+    app: RwLock<Option<Arc<SecretRedactor>>>,
+}
+
+impl ActiveRedactors {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub(crate) fn set_app(&self, redactor: Option<Arc<SecretRedactor>>) {
+        *self
+            .app
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = redactor;
+    }
+
+    /// Adds a session's redactor until the lease is dropped.
+    pub(crate) fn register(self: &Arc<Self>, redactor: Arc<SecretRedactor>) -> RedactorLease {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        lock(&self.sessions).push((id, redactor));
+        RedactorLease {
+            redactors: Arc::clone(self),
+            id,
+        }
+    }
+
+    /// Redacts every string in `value`'s JSON form; `value` as it was if it doesn't survive the
+    /// round trip.
+    pub(crate) fn redact_value<T>(&self, value: T) -> T
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        fn walk(redactors: &ActiveRedactors, json: &mut serde_json::Value) {
+            match json {
+                serde_json::Value::String(text) => *text = redactors.redact(text),
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        walk(redactors, item);
+                    }
+                }
+                serde_json::Value::Object(map) => {
+                    for (key, item) in map.iter_mut() {
+                        if key != "kind" && key != "type" && key != "state" {
+                            walk(redactors, item);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Ok(mut json) = serde_json::to_value(&value) else {
+            return value;
+        };
+        walk(self, &mut json);
+        serde_json::from_value(json).unwrap_or(value)
+    }
+
+    pub(crate) fn redact(&self, text: &str) -> String {
+        let mut out = match &*self
+            .app
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            Some(app) => app.redact(text),
+            None => text.to_owned(),
+        };
+        for (_, redactor) in lock(&self.sessions).iter() {
+            out = redactor.redact(&out);
+        }
+        out
+    }
+}
+
+/// Keeps a session's redactor active. Dropping it removes the redactor.
+pub(crate) struct RedactorLease {
+    redactors: Arc<ActiveRedactors>,
+    id: u64,
+}
+
+impl Drop for RedactorLease {
+    fn drop(&mut self) {
+        lock(&self.redactors.sessions).retain(|(id, _)| *id != self.id);
+    }
+}
+
+/// [`LogService`] for one module.
+pub(crate) struct HostLogService {
+    target: String,
+    redactors: Arc<ActiveRedactors>,
+}
+
+impl HostLogService {
+    pub(crate) fn new(module_id: &ModuleId, redactors: Arc<ActiveRedactors>) -> Self {
+        Self {
+            target: log_target(module_id),
+            redactors,
+        }
+    }
+}
+
+/// `bruk::module::<module id>`.
+pub(crate) fn log_target(module_id: &ModuleId) -> String {
+    format!("bruk::module::{module_id}")
+}
+
+impl LogService for HostLogService {
+    fn log(&self, level: LogLevel, target: &str, message: &str) {
+        let level = match level {
+            LogLevel::Error => log::Level::Error,
+            LogLevel::Warn => log::Level::Warn,
+            LogLevel::Info => log::Level::Info,
+            LogLevel::Debug => log::Level::Debug,
+            LogLevel::Trace => log::Level::Trace,
+        };
+        if !log::log_enabled!(target: &self.target, level) {
+            return;
+        }
+        let message = self.redactors.redact(message);
+        let part: String = target
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+            .take(64)
+            .collect();
+        if part.is_empty() {
+            log::log!(target: &self.target, level, "{message}");
+        } else {
+            log::log!(target: &self.target, level, "[{part}] {message}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redactors_cover_live_sessions_and_the_app() {
+        let redactors = ActiveRedactors::new();
+        let session = Arc::new(SecretRedactor::from_raw_pairs([(
+            "LINEAR_API_KEY".to_owned(),
+            "lin_api_0123456789".to_owned(),
+        )]));
+        let lease = redactors.register(session);
+        redactors.set_app(Some(Arc::new(SecretRedactor::from_raw_pairs([(
+            "internal".to_owned(),
+            "ghp_internal_0123456789".to_owned(),
+        )]))));
+
+        let line = redactors.redact("key lin_api_0123456789 and ghp_internal_0123456789");
+        assert!(!line.contains("lin_api_0123456789"), "{line}");
+        assert!(!line.contains("ghp_internal_0123456789"), "{line}");
+
+        drop(lease);
+        assert!(
+            redactors
+                .redact("lin_api_0123456789")
+                .contains("lin_api_0123456789"),
+            "an ended session's redactor stays active"
+        );
+    }
+
+    #[test]
+    fn targets_name_the_module() {
+        assert_eq!(
+            log_target(&ModuleId::from_static("bruk.codex")),
+            "bruk::module::bruk.codex"
+        );
+    }
+}

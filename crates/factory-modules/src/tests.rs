@@ -1,0 +1,977 @@
+//! The host end to end, with a fake agent module.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use factory_config::mcp::{McpServerDef, McpTransport, ResolvedMcpServer, ResolvedMcpSet};
+use factory_module_api::{
+    API_VERSION, AgentProviderId, ApiVersion, CancelToken, Capability, Module, ModuleContext,
+    ModuleError, ModuleId, ModuleManifest,
+    agent::{
+        AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
+        AgentSessionCallbacks, AgentStatus, AuthStatus, InstallStatus, McpServerTransport,
+        PermissionDecision, PermissionOption, PermissionOptionKind, PermissionRequest,
+        PromptOutcome, PromptRequest, SandboxMode, SessionStartRequest, StopReason, ToolKind,
+        UsageReport, UsageScope, WorkspaceSideEffects,
+    },
+    services::{PipedProcess, ProcessEnvMode, ProcessSpec, SettingsScope},
+    settings::{Field, FieldKind, SettingsMap, SettingsSchema, SettingsSection},
+};
+use factory_types::{McpOrigin, ProjectMcpFile};
+use serde_json::json;
+
+use crate::{
+    HostError, HostSession, MAX_REFUSAL_RECOVERIES, ModuleHost, ModuleHostConfig,
+    SessionEnvironment, SessionRequest, lock,
+};
+
+const SECRET: &str = "lin_api_SECRET0123456789";
+
+/// What a fake turn can do.
+struct Turn<'a> {
+    callbacks: &'a dyn AgentSessionCallbacks,
+    cancel: &'a CancelToken,
+    /// 1 for the session's first prompt.
+    number: u32,
+    working_dir: &'a Path,
+}
+
+type Script = dyn Fn(&Turn<'_>) -> Result<PromptOutcome, AgentError> + Send + Sync;
+
+struct FakeAgent {
+    descriptor: AgentDescriptor,
+    script: Arc<Script>,
+    schema: SettingsSchema,
+    /// Start a `sleep` with the session's environment when a session opens.
+    spawn_on_open: bool,
+    starts: Mutex<Vec<SessionStartRequest>>,
+    prompts: Arc<Mutex<Vec<PromptRequest>>>,
+    children: Mutex<Vec<Box<dyn PipedProcess>>>,
+    status_calls: AtomicU32,
+}
+
+impl FakeAgent {
+    fn new(id: &'static str, capabilities: AgentCapabilities, script: Arc<Script>) -> Self {
+        Self {
+            descriptor: AgentDescriptor::new(AgentProviderId::from_static(id), "Fake", "Fk")
+                .with_capabilities(capabilities),
+            script,
+            schema: SettingsSchema::new().with_section(
+                SettingsSection::new("defaults", "Defaults")
+                    .with_item(
+                        Field::new("model", "Model", FieldKind::text())
+                            .with_default("fake-small")
+                            .with_session_option_key("model"),
+                    )
+                    .with_item(
+                        Field::new("speed", "Speed", FieldKind::text())
+                            .with_session_option_key("speed"),
+                    ),
+            ),
+            spawn_on_open: false,
+            starts: Mutex::new(Vec::new()),
+            prompts: Arc::default(),
+            children: Mutex::new(Vec::new()),
+            status_calls: AtomicU32::new(0),
+        }
+    }
+}
+
+impl AgentProvider for FakeAgent {
+    fn descriptor(&self) -> AgentDescriptor {
+        self.descriptor.clone()
+    }
+
+    fn settings_schema(&self, _ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
+        Ok(self.schema.clone())
+    }
+
+    fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
+        let call = self.status_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == 1 {
+            thread::sleep(Duration::from_millis(300));
+        }
+        Ok(AgentStatus::new(
+            InstallStatus::installed(format!("1.{call}")),
+            AuthStatus::signed_in(),
+        ))
+    }
+
+    fn open_session(
+        &self,
+        ctx: &ModuleContext,
+        request: SessionStartRequest,
+        callbacks: Arc<dyn AgentSessionCallbacks>,
+        cancel: &CancelToken,
+    ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        if self.spawn_on_open {
+            let mut spec = ProcessSpec::new("/bin/sleep");
+            spec.args = vec!["30".into()];
+            spec.env_mode = ProcessEnvMode::Session(request.env_token.clone());
+            let child = ctx.process().spawn_piped(spec, cancel)?;
+            lock(&self.children).push(child);
+        }
+        let working_dir = request.working_dir.clone();
+        lock(&self.starts).push(request);
+        Ok(Arc::new(FakeSession {
+            callbacks,
+            script: Arc::clone(&self.script),
+            prompts: Arc::clone(&self.prompts),
+            number: AtomicU32::new(0),
+            working_dir,
+            closed: AtomicBool::new(false),
+        }))
+    }
+}
+
+struct FakeSession {
+    callbacks: Arc<dyn AgentSessionCallbacks>,
+    script: Arc<Script>,
+    prompts: Arc<Mutex<Vec<PromptRequest>>>,
+    number: AtomicU32,
+    working_dir: PathBuf,
+    closed: AtomicBool,
+}
+
+impl AgentSession for FakeSession {
+    fn session_id(&self) -> &str {
+        "fake-session"
+    }
+
+    fn prompt(
+        &self,
+        request: PromptRequest,
+        cancel: &CancelToken,
+    ) -> Result<PromptOutcome, AgentError> {
+        let number = self.number.fetch_add(1, Ordering::SeqCst) + 1;
+        lock(&self.prompts).push(request.clone());
+        (self.script)(&Turn {
+            callbacks: self.callbacks.as_ref(),
+            cancel,
+            number,
+            working_dir: &self.working_dir,
+        })
+    }
+
+    fn cancel(&self) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    fn close(&self) -> Result<(), AgentError> {
+        self.closed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+struct FakeModule {
+    manifest: ModuleManifest,
+    agents: Vec<Arc<FakeAgent>>,
+    fail_init: bool,
+    panic_in_init: bool,
+    inits: AtomicU32,
+    shutdowns: Arc<AtomicU32>,
+}
+
+impl FakeModule {
+    fn new(id: &'static str, agent: FakeAgent) -> Self {
+        let manifest = ModuleManifest::new(ModuleId::from_static(id), "Fake", "1.0.0")
+            .with_capability(Capability::process())
+            .with_capability(Capability::Storage)
+            .with_capability(Capability::Settings)
+            .with_agent_provider(agent.descriptor.id.clone());
+        Self {
+            manifest,
+            agents: vec![Arc::new(agent)],
+            fail_init: false,
+            panic_in_init: false,
+            inits: AtomicU32::new(0),
+            shutdowns: Arc::default(),
+        }
+    }
+}
+
+impl Module for FakeModule {
+    fn manifest(&self) -> ModuleManifest {
+        self.manifest.clone()
+    }
+
+    fn init(&self, _ctx: &ModuleContext) -> Result<(), ModuleError> {
+        self.inits.fetch_add(1, Ordering::SeqCst);
+        assert!(!self.panic_in_init, "init blew up");
+        if self.fail_init {
+            Err(ModuleError::other("no luck"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn shutdown(&self) -> Result<(), ModuleError> {
+        self.shutdowns.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn agent_providers(&self) -> Vec<Arc<dyn AgentProvider>> {
+        self.agents
+            .iter()
+            .map(|agent| Arc::clone(agent) as Arc<dyn AgentProvider>)
+            .collect()
+    }
+}
+
+fn end_turn(_: &Turn<'_>) -> Result<PromptOutcome, AgentError> {
+    Ok(PromptOutcome::new(StopReason::EndTurn))
+}
+
+struct Fixture {
+    home: tempfile::TempDir,
+    host: ModuleHost,
+    agent: Arc<FakeAgent>,
+    shutdowns: Arc<AtomicU32>,
+}
+
+fn host_with(agent: FakeAgent) -> Fixture {
+    let home = tempfile::tempdir().unwrap();
+    let module = FakeModule::new("bruk.fake", agent);
+    let agent = Arc::clone(&module.agents[0]);
+    let shutdowns = Arc::clone(&module.shutdowns);
+    let host = ModuleHost::start(
+        ModuleHostConfig::new(home.path().join("modules")),
+        vec![Arc::new(module)],
+    );
+    assert!(host.failures().is_empty(), "{:?}", host.failures());
+    Fixture {
+        home,
+        host,
+        agent,
+        shutdowns,
+    }
+}
+
+fn collecting() -> (
+    Arc<Mutex<Vec<AgentEvent>>>,
+    Arc<dyn crate::SessionEventSink>,
+) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink_events = Arc::clone(&events);
+    let sink = Arc::new(move |event: AgentEvent| lock(&sink_events).push(event));
+    (events, sink)
+}
+
+fn open(f: &Fixture, request: SessionRequest) -> (HostSession, Arc<Mutex<Vec<AgentEvent>>>) {
+    let (events, sink) = collecting();
+    let session = f
+        .host
+        .open_session(request, sink, &CancelToken::new())
+        .unwrap();
+    (session, events)
+}
+
+fn request(f: &Fixture, mode: SandboxMode) -> SessionRequest {
+    SessionRequest::new(AgentProviderId::from_static("fake"), f.home.path(), mode)
+}
+
+fn permission(kind: ToolKind) -> PermissionRequest {
+    PermissionRequest::new("call-1", format!("touch {SECRET}"), kind)
+        .with_option(PermissionOption::new(
+            "once",
+            "Allow",
+            PermissionOptionKind::AllowOnce,
+        ))
+        .with_option(PermissionOption::new(
+            "always",
+            "Always",
+            PermissionOptionKind::AllowAlways,
+        ))
+        .with_option(PermissionOption::new(
+            "reject",
+            "Reject",
+            PermissionOptionKind::RejectOnce,
+        ))
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+fn init_repo(dir: &Path) {
+    git(dir, &["init", "--quiet", "--initial-branch=main"]);
+    git(dir, &["config", "user.email", "test@example.com"]);
+    git(dir, &["config", "user.name", "Test"]);
+    git(dir, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "--quiet", "-m", "init"]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loading
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn loads_modules_and_lists_their_agents() {
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new(),
+        Arc::new(end_turn),
+    ));
+    assert_eq!(f.host.modules()[0].id, "bruk.fake");
+    assert!(f.host.provides("fake"));
+    let info = f.host.agent("fake").unwrap();
+    assert_eq!(info.module_id, "bruk.fake");
+    assert!(f.host.agent("codex").is_none());
+    assert!(matches!(
+        f.host.status("codex"),
+        Err(HostError::UnknownAgent(_))
+    ));
+}
+
+#[test]
+fn modules_that_dont_fit_are_left_out_and_the_rest_load() {
+    let home = tempfile::tempdir().unwrap();
+    let newer = FakeModule::new(
+        "bruk.newer",
+        FakeAgent::new("a", AgentCapabilities::new(), Arc::new(end_turn)),
+    );
+    let newer = FakeModule {
+        manifest: newer
+            .manifest
+            .clone()
+            .with_api_version(ApiVersion::new(API_VERSION.major, API_VERSION.minor + 1)),
+        ..newer
+    };
+    let mut failing = FakeModule::new(
+        "bruk.failing",
+        FakeAgent::new("b", AgentCapabilities::new(), Arc::new(end_turn)),
+    );
+    failing.fail_init = true;
+    let failing_shutdowns = Arc::clone(&failing.shutdowns);
+    let mut panicking = FakeModule::new(
+        "bruk.panicking",
+        FakeAgent::new("c", AgentCapabilities::new(), Arc::new(end_turn)),
+    );
+    panicking.panic_in_init = true;
+    let undeclared = FakeModule::new(
+        "bruk.undeclared",
+        FakeAgent::new("d", AgentCapabilities::new(), Arc::new(end_turn)),
+    );
+    let undeclared = FakeModule {
+        manifest: ModuleManifest::new(ModuleId::from_static("bruk.undeclared"), "U", "1"),
+        ..undeclared
+    };
+    let undeclared_shutdowns = Arc::clone(&undeclared.shutdowns);
+    let good = FakeModule::new(
+        "bruk.good",
+        FakeAgent::new("e", AgentCapabilities::new(), Arc::new(end_turn)),
+    );
+    let twin = FakeModule::new(
+        "bruk.twin",
+        FakeAgent::new("e", AgentCapabilities::new(), Arc::new(end_turn)),
+    );
+    let same_id = FakeModule::new(
+        "bruk.good",
+        FakeAgent::new("f", AgentCapabilities::new(), Arc::new(end_turn)),
+    );
+
+    let host = ModuleHost::start(
+        ModuleHostConfig::new(home.path().join("modules")),
+        vec![
+            Arc::new(newer),
+            Arc::new(failing),
+            Arc::new(panicking),
+            Arc::new(undeclared),
+            Arc::new(good),
+            Arc::new(twin),
+            Arc::new(same_id),
+        ],
+    );
+    let failed: Vec<&str> = host
+        .failures()
+        .iter()
+        .map(|failure| failure.module_id.as_ref().unwrap().as_str())
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            "bruk.newer",
+            "bruk.failing",
+            "bruk.panicking",
+            "bruk.undeclared",
+            "bruk.twin",
+            "bruk.good"
+        ]
+    );
+    assert_eq!(host.agents().len(), 1);
+    assert!(host.provides("e"));
+    assert_eq!(
+        failing_shutdowns.load(Ordering::SeqCst),
+        0,
+        "a module whose init failed was shut down"
+    );
+    assert_eq!(
+        undeclared_shutdowns.load(Ordering::SeqCst),
+        1,
+        "a module that was initialised and then refused wasn't shut down"
+    );
+}
+
+#[test]
+fn capabilities_are_enforced_for_built_in_modules_too() {
+    struct Probe {
+        ctx: Mutex<Option<ModuleContext>>,
+    }
+    impl Module for Probe {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::new(ModuleId::from_static("bruk.probe"), "Probe", "1")
+                .with_capability(Capability::Storage)
+        }
+        fn init(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+            *lock(&self.ctx) = Some(ctx.clone());
+            Ok(())
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let probe = Arc::new(Probe {
+        ctx: Mutex::new(None),
+    });
+    let _host = ModuleHost::start(
+        ModuleHostConfig::new(home.path().join("modules")),
+        vec![Arc::clone(&probe) as Arc<dyn Module>],
+    );
+    let ctx = lock(&probe.ctx).clone().unwrap();
+
+    let data = ctx.storage().data_dir().unwrap();
+    assert_eq!(
+        data,
+        home.path()
+            .canonicalize()
+            .unwrap()
+            .join("modules/bruk.probe/data")
+    );
+    assert!(
+        ctx.process()
+            .run(ProcessSpec::new("/bin/true"), &CancelToken::new())
+            .is_err()
+    );
+    assert!(ctx.settings().load(SettingsScope::Global).is_err());
+    assert!(
+        ctx.http()
+            .get(
+                factory_module_api::services::HttpRequest::get("https://example.com"),
+                &CancelToken::new()
+            )
+            .is_err()
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn sessions_get_redacted_events_and_expanded_mcp_servers() {
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.callbacks
+            .on_event(AgentEvent::message("Your key is lin_api_SEC"));
+        turn.callbacks.on_event(AgentEvent::Usage(
+            UsageReport::new(UsageScope::Turn).with_output_tokens(3),
+        ));
+        turn.callbacks
+            .on_event(AgentEvent::message("RET0123456789, keep it."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new().with_mcp_stdio(true),
+        script,
+    ));
+    let mcp = ResolvedMcpSet {
+        servers: vec![
+            ResolvedMcpServer {
+                def: McpServerDef {
+                    name: "linear".into(),
+                    transport: McpTransport::Stdio {
+                        command: "linear-mcp".into(),
+                        args: vec![],
+                        env: [("LINEAR_API_KEY".to_owned(), "${LINEAR_API_KEY}".to_owned())]
+                            .into_iter()
+                            .collect(),
+                    },
+                    disabled: false,
+                },
+                origin: McpOrigin::Project(ProjectMcpFile::AgentsMcpConfig),
+                required: false,
+            },
+            ResolvedMcpServer {
+                def: McpServerDef {
+                    name: "remote".into(),
+                    transport: McpTransport::Http {
+                        url: "https://mcp.example".into(),
+                        headers: Default::default(),
+                        sse: false,
+                    },
+                    disabled: false,
+                },
+                origin: McpOrigin::Project(ProjectMcpFile::AgentsMcpConfig),
+                required: false,
+            },
+        ],
+        ..ResolvedMcpSet::default()
+    };
+    let (session, events) = open(
+        &f,
+        request(&f, SandboxMode::WorkspaceWrite)
+            .with_environment(SessionEnvironment::new().with_secret("LINEAR_API_KEY", SECRET))
+            .with_mcp_servers(mcp),
+    );
+
+    let start = lock(&f.agent.starts)[0].clone();
+    assert_eq!(
+        start.mcp_servers.len(),
+        1,
+        "the HTTP server should be dropped"
+    );
+    match &start.mcp_servers[0].transport {
+        McpServerTransport::Stdio { env, .. } => assert_eq!(env["LINEAR_API_KEY"], SECRET),
+        other => panic!("{other:?}"),
+    }
+    assert!(lock(&events).iter().any(|event| matches!(
+        event,
+        AgentEvent::Warning { message } if message.contains("remote")
+    )));
+
+    let outcome = session
+        .prompt(PromptRequest::text("hi"), &CancelToken::new())
+        .unwrap();
+    assert!(
+        !outcome.message_text.contains("SECRET"),
+        "{}",
+        outcome.message_text
+    );
+    assert!(outcome.message_text.contains("[secret:LINEAR_API_KEY]"));
+    let shown: String = lock(&events)
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::MessageChunk { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, outcome.message_text);
+    assert_eq!(lock(&events).last(), Some(&AgentEvent::MessageBoundary));
+}
+
+#[test]
+fn settings_fill_what_the_request_leaves_unset() {
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new(),
+        Arc::new(end_turn),
+    ));
+    let values = |pairs: &[(&str, serde_json::Value)]| -> SettingsMap {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect()
+    };
+    f.host
+        .save_settings(
+            "fake",
+            SettingsScope::Global,
+            &values(&[("model", json!("fake-large")), ("speed", json!("fast"))]),
+        )
+        .unwrap();
+    f.host
+        .save_settings(
+            "fake",
+            SettingsScope::Project(4),
+            &values(&[("speed", json!("slow"))]),
+        )
+        .unwrap();
+
+    let (_s1, _) = open(&f, request(&f, SandboxMode::WorkspaceWrite));
+    let (_s2, _) = open(
+        &f,
+        request(&f, SandboxMode::WorkspaceWrite).with_project_id(4),
+    );
+    let (_s3, _) = open(
+        &f,
+        request(&f, SandboxMode::WorkspaceWrite)
+            .with_model("chosen")
+            .with_config_override("speed", "step"),
+    );
+    let starts = lock(&f.agent.starts).clone();
+    assert_eq!(starts[0].model.as_deref(), Some("fake-large"));
+    assert_eq!(starts[0].config_overrides["speed"], "fast");
+    assert_eq!(starts[1].config_overrides["speed"], "slow");
+    assert_eq!(starts[2].model.as_deref(), Some("chosen"));
+    assert_eq!(starts[2].config_overrides["speed"], "step");
+}
+
+#[test]
+fn saving_settings_checks_values_and_keeps_other_keys() {
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new(),
+        Arc::new(end_turn),
+    ));
+    f.host
+        .shared
+        .settings
+        .save(
+            &ModuleId::from_static("bruk.fake"),
+            SettingsScope::Global,
+            &[("installed".to_owned(), json!("1.2"))]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+    f.host
+        .save_settings(
+            "fake",
+            SettingsScope::Global,
+            &[
+                ("model".to_owned(), json!("m")),
+                ("unknown".to_owned(), json!(1)),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
+    let stored = f.host.settings("fake", SettingsScope::Global).unwrap();
+    assert_eq!(stored["model"], "m");
+    assert_eq!(stored["installed"], "1.2");
+    assert!(!stored.contains_key("unknown"));
+
+    assert!(matches!(
+        f.host.save_settings(
+            "fake",
+            SettingsScope::Global,
+            &[("model".to_owned(), json!(5))].into_iter().collect()
+        ),
+        Err(HostError::InvalidSettings(_))
+    ));
+}
+
+#[test]
+fn permission_requests_follow_the_sessions_mode() {
+    let decisions = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&decisions);
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        for kind in [ToolKind::Read, ToolKind::Edit, ToolKind::Execute] {
+            lock(&seen).push(turn.callbacks.request_permission(permission(kind)));
+        }
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new().with_enforced_read_only(true),
+        script,
+    ));
+    let (session, events) = open(
+        &f,
+        request(&f, SandboxMode::ReadOnly)
+            .with_environment(SessionEnvironment::new().with_secret("LINEAR_API_KEY", SECRET)),
+    );
+    let outcome = session
+        .prompt(PromptRequest::text("go"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(
+        *lock(&decisions),
+        [
+            PermissionDecision::selected("once"),
+            PermissionDecision::selected("reject"),
+            PermissionDecision::selected("reject"),
+        ]
+    );
+    assert_eq!(outcome.refusals.len(), 2);
+    assert!(
+        !outcome.refusals[0].title.contains(SECRET),
+        "refusal titles aren't redacted"
+    );
+    let warnings = lock(&events)
+        .iter()
+        .filter(|event| matches!(event, AgentEvent::Warning { .. }))
+        .count();
+    assert_eq!(warnings, 2);
+    assert!(
+        outcome.failure().is_none(),
+        "refusals alone don't fail a turn"
+    );
+}
+
+#[test]
+fn a_refusal_that_ends_the_turn_is_followed_by_a_recovery_prompt() {
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        if turn.number <= 2 {
+            let decision = turn
+                .callbacks
+                .request_permission(permission(ToolKind::Execute));
+            assert_eq!(decision, PermissionDecision::selected("reject"));
+            Ok(PromptOutcome::new(StopReason::Cancelled))
+        } else {
+            turn.callbacks
+                .on_event(AgentEvent::message("Done without it."));
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        }
+    });
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new()
+            .with_refusal_cancels_turn(true)
+            .with_enforced_read_only(true),
+        script,
+    ));
+    let (session, _) = open(&f, request(&f, SandboxMode::ReadOnly));
+    let outcome = session
+        .prompt(PromptRequest::text("run the tests"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    assert_eq!(outcome.recovery_prompts, 2);
+    assert_eq!(outcome.refusals.len(), 2);
+    assert!(outcome.message_text.contains("Done without it."));
+    let prompts = lock(&f.agent.prompts).clone();
+    assert_eq!(prompts.len(), 3);
+    let follow_up = format!("{:?}", prompts[1].content);
+    assert!(follow_up.contains("Bruk refused"), "{follow_up}");
+    assert!(follow_up.contains("read-only"), "{follow_up}");
+}
+
+#[test]
+fn the_host_gives_up_after_too_many_refusals() {
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.callbacks
+            .request_permission(permission(ToolKind::Edit));
+        Ok(PromptOutcome::new(StopReason::Cancelled))
+    });
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new()
+            .with_refusal_cancels_turn(true)
+            .with_enforced_read_only(true),
+        script,
+    ));
+    let (session, _) = open(&f, request(&f, SandboxMode::ReadOnly));
+    let outcome = session
+        .prompt(PromptRequest::text("x"), &CancelToken::new())
+        .unwrap();
+    assert!(outcome.gave_up_after_refusals);
+    assert_eq!(outcome.recovery_prompts, MAX_REFUSAL_RECOVERIES);
+    assert_eq!(
+        lock(&f.agent.prompts).len() as u32,
+        MAX_REFUSAL_RECOVERIES + 1
+    );
+    assert!(outcome.failure().is_some());
+}
+
+#[test]
+fn a_user_stop_is_not_mistaken_for_a_refusal() {
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.callbacks
+            .request_permission(permission(ToolKind::Edit));
+        turn.cancel.cancel();
+        Ok(PromptOutcome::new(StopReason::Cancelled))
+    });
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new()
+            .with_refusal_cancels_turn(true)
+            .with_enforced_read_only(true),
+        script,
+    ));
+    let (session, _) = open(&f, request(&f, SandboxMode::ReadOnly));
+    let outcome = session
+        .prompt(PromptRequest::text("x"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(outcome.recovery_prompts, 0);
+    assert_eq!(lock(&f.agent.prompts).len(), 1);
+}
+
+#[test]
+fn read_only_turns_of_agents_that_dont_enforce_it_are_checked_and_reverted() {
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        std::fs::write(turn.working_dir.join("README.md"), "vandalised\n").unwrap();
+        std::fs::write(turn.working_dir.join("new.txt"), "x").unwrap();
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let f = host_with(FakeAgent::new("fake", AgentCapabilities::new(), script));
+    let repo = f.home.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+    let (session, _) = open(
+        &f,
+        SessionRequest::new(
+            AgentProviderId::from_static("fake"),
+            &repo,
+            SandboxMode::ReadOnly,
+        ),
+    );
+    let outcome = session
+        .prompt(PromptRequest::text("look around"), &CancelToken::new())
+        .unwrap();
+    let check = outcome.read_only_check.clone().unwrap();
+    assert_eq!(check.changed, ["README.md", "new.txt"]);
+    assert_eq!(check.reverted, check.changed);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("README.md")).unwrap(),
+        "hello\n"
+    );
+    assert!(!repo.join("new.txt").exists());
+    let failure = outcome.failure().unwrap();
+    assert!(failure.contains("read-only"), "{failure}");
+
+    // Outside a repository there is nothing to check against, so the session doesn't start.
+    let plain = f.home.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    let (_, sink) = collecting();
+    assert!(matches!(
+        f.host.open_session(
+            SessionRequest::new(
+                AgentProviderId::from_static("fake"),
+                &plain,
+                SandboxMode::ReadOnly
+            ),
+            sink,
+            &CancelToken::new()
+        ),
+        Err(HostError::Workspace(_))
+    ));
+}
+
+#[test]
+fn agents_that_leave_files_warn_before_the_users_checkout_and_are_excluded_in_worktrees() {
+    let mut agent = FakeAgent::new("fake", AgentCapabilities::new(), Arc::new(end_turn));
+    agent.descriptor = agent.descriptor.clone().with_side_effects(
+        WorkspaceSideEffects::new()
+            .with_git_exclude_path("skills/system/run-workflow/SKILL.md")
+            .with_user_checkout_warning("Fake writes skill files into the workspace."),
+    );
+    let f = host_with(agent);
+    let repo = f.home.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+    let ask = || {
+        SessionRequest::new(
+            AgentProviderId::from_static("fake"),
+            &repo,
+            SandboxMode::WorkspaceWrite,
+        )
+    };
+
+    let (_, sink) = collecting();
+    match f.host.open_session(ask(), sink, &CancelToken::new()) {
+        Err(HostError::CheckoutWarning { warning }) => assert!(warning.contains("skill files")),
+        other => panic!("expected a checkout warning, got {:?}", other.err()),
+    }
+    let (_confirmed, _) = open(&f, ask().with_user_checkout_confirmed(true));
+    let (_isolated, _) = open(&f, ask().with_isolated_worktree(true));
+    let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+    assert!(
+        exclude.contains("/skills/system/run-workflow/SKILL.md"),
+        "{exclude}"
+    );
+}
+
+#[test]
+fn sessions_pass_the_environment_by_token_and_closing_stops_their_processes() {
+    let mut agent = FakeAgent::new("fake", AgentCapabilities::new(), Arc::new(end_turn));
+    agent.spawn_on_open = true;
+    let f = host_with(agent);
+    let (session, _) = open(
+        &f,
+        request(&f, SandboxMode::WorkspaceWrite)
+            .with_environment(SessionEnvironment::new().with_secret("LINEAR_API_KEY", SECRET)),
+    );
+    let token = lock(&f.agent.starts)[0].env_token.clone();
+    assert!(!token.as_str().contains(SECRET));
+    assert!(
+        f.host
+            .shared
+            .sessions
+            .resolve(&ModuleId::from_static("bruk.fake"), &token)
+            .is_some()
+    );
+
+    session.close();
+    let child = lock(&f.agent.children).pop().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "closing the session left its process running"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        f.host
+            .shared
+            .sessions
+            .resolve(&ModuleId::from_static("bruk.fake"), &token)
+            .is_none()
+    );
+    assert!(matches!(
+        session.prompt(PromptRequest::text("x"), &CancelToken::new()),
+        Err(HostError::SessionClosed)
+    ));
+}
+
+#[test]
+fn shutting_down_closes_sessions_and_modules() {
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new(),
+        Arc::new(end_turn),
+    ));
+    let (session, _) = open(&f, request(&f, SandboxMode::WorkspaceWrite));
+    f.host.shutdown();
+    f.host.shutdown();
+    assert!(session.is_closed());
+    assert_eq!(f.shutdowns.load(Ordering::SeqCst), 1);
+    let (_, sink) = collecting();
+    assert!(matches!(
+        f.host.open_session(
+            request(&f, SandboxMode::WorkspaceWrite),
+            sink,
+            &CancelToken::new()
+        ),
+        Err(HostError::ShutDown)
+    ));
+}
+
+#[test]
+fn status_answers_superseded_by_newer_requests_are_dropped() {
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new(),
+        Arc::new(end_turn),
+    ));
+    let (tx, rx) = mpsc::channel();
+    let first = tx.clone();
+    let slow = f
+        .host
+        .refresh_status("fake", move |status| first.send(status).unwrap())
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    let fast = f
+        .host
+        .refresh_status("fake", move |status| tx.send(status).unwrap())
+        .unwrap();
+    assert!(fast > slow);
+    let answer = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!(answer.install.usable_version(), Some("1.2"));
+    assert!(
+        rx.recv_timeout(Duration::from_millis(600)).is_err(),
+        "the older answer arrived too"
+    );
+}

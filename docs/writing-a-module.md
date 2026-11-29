@@ -510,14 +510,53 @@ still refuses a `SwitchMode`), the default refusal, or a policy of your own (`wi
 
 ## What Bruk does for every module
 
+The module host (`crates/factory-modules`) does this for built-in modules and will do the same for
+modules from outside Bruk:
+
 - **Redaction.** Bruk removes secret values from every event, tool input and output, diff,
   warning, error and log line a module sends, keeping separate streaming redactors for messages
-  and thoughts.
+  and thoughts. A stream is flushed only at its own boundary (`MessageBoundary`,
+  `ThoughtBoundary`) and when the turn ends; usage, tool calls, plans and other metadata never
+  flush it, so a secret split across chunks never shows. Bruk stores the redacted reply, not the
+  chunks joined together.
 - **Permission policy.** Bruk answers every permission request from the session's `SandboxMode`,
-  refuses every mode switch, and checks and reverts a read-only step's workspace for agents that
-  don't enforce read-only themselves.
-- **Process containment.** Every process a module starts runs in its own process group without
-  Bruk's own credentials, and is stopped on Stop, at its deadline, and when Bruk quits.
+  and only ever with an "allow once" or "reject once" option:
+
+  | Mode | Allowed | Refused |
+  |---|---|---|
+  | Read-only | reads, searches, fetches, other tools | edits, deletes, moves, commands, `network_host` requests, `escapes_sandbox` requests |
+  | Workspace write | the above, edits inside the working directory, sandboxed commands | edits elsewhere (or that name no file), `network_host` and `escapes_sandbox` requests |
+  | Full access | everything | — |
+
+  Every mode refuses `ToolKind::SwitchMode`. Each refusal shows in the transcript as a `Warning`
+  event. For agents with `refusal_cancels_turn`, a turn that a refusal ended (rather than
+  Stop) is followed by a prompt telling the agent to carry on without it, up to three times before
+  the step fails. For agents that don't enforce read-only, the host notes the repository's state
+  when a read-only session opens, checks it after every turn, puts back what changed (keeping any
+  uncommitted work that was there before), and fails the step.
+- **Workspaces.** Paths in `WorkspaceSideEffects::git_exclude_paths` are added to an isolated
+  worktree's `.git/info/exclude` before the agent starts. An agent with a
+  `user_checkout_warning` doesn't start in someone's own checkout until they have seen it.
+- **Sessions.** The host fills in the MCP servers' `${VAR}`s from the session's environment and
+  leaves out servers the agent can't start (with a warning). Model, effort and other options a step
+  or chat doesn't set come from the agent's settings page, project values over global ones. Stop
+  calls `AgentSession::cancel`, and if the turn hasn't ended after a grace period, the host stops
+  every process the module started with the session's environment; closing a session stops them
+  too.
+- **Process containment.** Every process a module starts runs in its own process group and
+  session, and is stopped on Stop, at its deadline, and when Bruk quits. Its environment is built
+  from scratch: `MINIMAL_ENV_VARS` and the module's own variables, plus, for
+  `ProcessEnvMode::Session`, the project's variables, its "Agent and steps" secrets and
+  `SSH_AUTH_SOCK`. Nothing else is inherited, Bruk's own credentials (`GH_TOKEN`, `OP_*`, secrets
+  the project excludes) are always removed, and `HOME` is always the user's real home folder,
+  because agents find their Keychain items through it.
+- **Storage and network.** Folders are canonical paths (agents compare them literally). Every
+  redirect's host is checked against the manifest, credentials don't follow a redirect to another
+  host, and downloads land only after their size and checksum match.
 - **Capabilities.** Every host service call is checked against the manifest.
 
 None of this can be turned off from a module, so a module can't skip it.
+
+Bruk's built-in modules are listed in `factory_modules::builtin_modules`. Everything module-based
+sits behind the `agent_modules` build flag, and each agent keeps its old CLI driver until its
+"Use the new agent module" switch (Preferences › Providers) is turned on.

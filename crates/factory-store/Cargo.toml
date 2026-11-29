@@ -15,6 +15,7 @@ factory-fonts.workspace = true
 factory-github.workspace = true
 factory-logging.workspace = true
 factory-machines.workspace = true
+factory-modules.workspace = true
 factory-providers.workspace = true
 factory-runner.workspace = true
 factory-secrets.workspace = true

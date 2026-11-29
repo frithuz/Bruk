@@ -1,0 +1,228 @@
+//! Each module's own folders: `<Bruk home>/modules/<module id>/{data,cache,tmp}`.
+
+use std::{
+    fs, io,
+    path::{Component, Path, PathBuf},
+};
+
+use factory_module_api::{
+    ModuleId,
+    services::{StorageError, StorageService},
+};
+
+/// [`StorageService`] for one module. Paths it hands out are canonical (symlinks resolved), since
+/// agents compare them literally: Claude names its Keychain item after a hash of its config
+/// folder, and Codex only trusts a project by its canonical path.
+pub(crate) struct HostStorageService {
+    root: PathBuf,
+}
+
+impl HostStorageService {
+    pub(crate) fn new(modules_dir: &Path, module_id: &ModuleId) -> Self {
+        Self {
+            root: modules_dir.join(module_id.as_str()),
+        }
+    }
+
+    fn folder(&self, name: &str) -> Result<PathBuf, StorageError> {
+        let dir = self.root.join(name);
+        fs::create_dir_all(&dir)?;
+        Ok(dir.canonicalize()?)
+    }
+
+    /// `destination` as a canonical path, if it is inside the module's data or cache folder.
+    /// The file itself doesn't have to exist yet; folders that don't exist are allowed too, but
+    /// `..` isn't.
+    pub(crate) fn resolve_writable(&self, destination: &Path) -> Result<PathBuf, StorageError> {
+        let roots = [self.folder("data")?, self.folder("cache")?];
+        let resolved = resolve_within(&roots, destination)?;
+        Ok(resolved)
+    }
+}
+
+fn invalid(path: &Path, reason: &str) -> StorageError {
+    StorageError::InvalidPath {
+        path: path.display().to_string(),
+        reason: reason.to_owned(),
+    }
+}
+
+/// `path` with symlinks resolved as far as it exists, if that lands inside one of `roots`
+/// (which must be canonical).
+pub(crate) fn resolve_within(roots: &[PathBuf], path: &Path) -> Result<PathBuf, StorageError> {
+    if !path.is_absolute() {
+        return Err(invalid(path, "the path has to be absolute"));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(invalid(path, "the path can't contain `..`"));
+    }
+    // Canonicalize the longest part that exists, then add the rest back.
+    let mut existing = path.to_path_buf();
+    let mut rest = Vec::new();
+    let canonical = loop {
+        match existing.canonicalize() {
+            Ok(canonical) => break canonical,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name().map(ToOwned::to_owned) else {
+                    return Err(invalid(path, "no part of the path exists"));
+                };
+                rest.push(name);
+                if !existing.pop() {
+                    return Err(invalid(path, "no part of the path exists"));
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    let resolved = rest
+        .into_iter()
+        .rev()
+        .fold(canonical, |path, name| path.join(name));
+    if roots
+        .iter()
+        .any(|root| resolved.starts_with(root) && resolved != *root)
+    {
+        Ok(resolved)
+    } else {
+        Err(invalid(
+            path,
+            "the path is outside the module's data and cache folders",
+        ))
+    }
+}
+
+impl StorageService for HostStorageService {
+    fn data_dir(&self) -> Result<PathBuf, StorageError> {
+        self.folder("data")
+    }
+
+    fn cache_dir(&self) -> Result<PathBuf, StorageError> {
+        self.folder("cache")
+    }
+
+    fn create_temp_dir(&self, prefix: &str) -> Result<PathBuf, StorageError> {
+        if prefix.contains(['/', '\\', '\0']) || prefix.contains("..") || prefix.starts_with('.') {
+            return Err(StorageError::InvalidPath {
+                path: prefix.to_owned(),
+                reason: "a temporary folder's prefix can't contain path separators or `..`, or start with `.`".to_owned(),
+            });
+        }
+        let temp = self.folder("tmp")?;
+        loop {
+            let suffix = uuid::Uuid::new_v4().simple().to_string();
+            let dir = temp.join(format!("{prefix}{}", &suffix[..12]));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(dir),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn storage(home: &Path) -> HostStorageService {
+        HostStorageService::new(&home.join("modules"), &ModuleId::from_static("bruk.codex"))
+    }
+
+    #[test]
+    fn folders_live_under_the_module_and_are_canonical() {
+        let home = tempfile::tempdir().unwrap();
+        let storage = storage(home.path());
+        let data = storage.data_dir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        assert_eq!(data, root.join("modules/bruk.codex/data"));
+        assert_eq!(
+            storage.cache_dir().unwrap(),
+            root.join("modules/bruk.codex/cache")
+        );
+        assert!(data.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_are_canonical_through_symlinks() {
+        let home = tempfile::tempdir().unwrap();
+        let real = home.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = home.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let storage = storage(&link);
+        assert_eq!(
+            storage.data_dir().unwrap(),
+            real.canonicalize().unwrap().join("modules/bruk.codex/data")
+        );
+    }
+
+    #[test]
+    fn temp_folders_are_new_and_prefixes_are_checked() {
+        let home = tempfile::tempdir().unwrap();
+        let storage = storage(home.path());
+        let a = storage.create_temp_dir("probe-").unwrap();
+        let b = storage.create_temp_dir("probe-").unwrap();
+        assert_ne!(a, b);
+        assert!(
+            a.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("probe-")
+        );
+        assert!(
+            a.starts_with(
+                home.path()
+                    .canonicalize()
+                    .unwrap()
+                    .join("modules/bruk.codex/tmp")
+            )
+        );
+        for bad in ["../x", "a/b", ".hidden"] {
+            assert!(matches!(
+                storage.create_temp_dir(bad),
+                Err(StorageError::InvalidPath { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn writable_paths_must_stay_in_data_or_cache() {
+        let home = tempfile::tempdir().unwrap();
+        let storage = storage(home.path());
+        let data = storage.data_dir().unwrap();
+
+        let inside = storage
+            .resolve_writable(&data.join("versions/1.0/agent.tar.gz"))
+            .unwrap();
+        assert_eq!(inside, data.join("versions/1.0/agent.tar.gz"));
+
+        for outside in [
+            data.join("../../bruk.other/data/x"),
+            home.path().join("elsewhere"),
+            data.clone(),
+            PathBuf::from("relative/path"),
+        ] {
+            assert!(
+                storage.resolve_writable(&outside).is_err(),
+                "{} was accepted",
+                outside.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_out_of_the_folder_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let storage = storage(home.path());
+        let data = storage.data_dir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), data.join("escape")).unwrap();
+        assert!(storage.resolve_writable(&data.join("escape/file")).is_err());
+    }
+}

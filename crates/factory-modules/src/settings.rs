@@ -1,0 +1,332 @@
+//! Module settings, stored in Bruk's database (`module_settings` in `bruk.db`), one row per
+//! module and scope.
+
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use factory_module_api::{
+    ModuleId,
+    services::{SettingsScope, SettingsStore, StorageError},
+    settings::SettingsMap,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::lock;
+
+/// Where module settings live. [`SqliteSettings`] in the app; [`MemorySettings`] in tests and
+/// when there's no database.
+pub trait SettingsBackend: Send + Sync {
+    fn load(&self, module: &ModuleId, scope: SettingsScope) -> Result<SettingsMap, StorageError>;
+
+    fn save(
+        &self,
+        module: &ModuleId,
+        scope: SettingsScope,
+        values: &SettingsMap,
+    ) -> Result<(), StorageError>;
+}
+
+/// `(scope, project id)` as stored. Global settings have no project.
+fn scope_key(scope: SettingsScope) -> Result<(&'static str, Option<i64>), StorageError> {
+    match scope {
+        SettingsScope::Global => Ok(("global", None)),
+        SettingsScope::Project(id) => {
+            let id = i64::try_from(id).map_err(|_| StorageError::InvalidPath {
+                path: id.to_string(),
+                reason: "that isn't a project id".to_owned(),
+            })?;
+            Ok(("project", Some(id)))
+        }
+        other => Err(StorageError::Io {
+            message: format!("this Bruk can't store settings for {other:?}"),
+        }),
+    }
+}
+
+fn db_error(err: rusqlite::Error) -> StorageError {
+    StorageError::Io {
+        message: format!("the settings database: {err}"),
+    }
+}
+
+/// Settings in Bruk's SQLite database, on a connection of their own.
+///
+/// The table's project rows reference `projects`, so deleting a project through Bruk's own
+/// connection (which enforces foreign keys) deletes its module settings too.
+pub struct SqliteSettings {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteSettings {
+    /// Opens `bruk.db` at `path`, creating the table if it is missing.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let conn = Connection::open(path).map_err(db_error)?;
+        Self::with_connection(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        Self::with_connection(Connection::open_in_memory().map_err(db_error)?)
+    }
+
+    fn with_connection(conn: Connection) -> Result<Self, StorageError> {
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(db_error)?;
+        // This connection only touches `module_settings`. It doesn't check that a project row
+        // exists (an in-memory or brand-new database has no `projects` table); Bruk's own
+        // connection enforces foreign keys, so deleting a project there still cascades here.
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE IF NOT EXISTS module_settings (
+                 module_id  TEXT NOT NULL,
+                 scope      TEXT NOT NULL,
+                 project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+                 value_json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS module_settings_key
+                 ON module_settings (module_id, scope, IFNULL(project_id, 0));",
+        )
+        .map_err(db_error)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+}
+
+impl SettingsBackend for SqliteSettings {
+    fn load(&self, module: &ModuleId, scope: SettingsScope) -> Result<SettingsMap, StorageError> {
+        let (scope, project) = scope_key(scope)?;
+        let raw: Option<String> = lock(&self.conn)
+            .query_row(
+                "SELECT value_json FROM module_settings
+                 WHERE module_id = ?1 AND scope = ?2 AND IFNULL(project_id, 0) = IFNULL(?3, 0)",
+                params![module.as_str(), scope, project],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        match raw {
+            None => Ok(SettingsMap::new()),
+            Some(raw) => serde_json::from_str(&raw).map_err(|err| StorageError::Corrupt {
+                message: format!("the stored settings of `{module}` can't be read: {err}"),
+            }),
+        }
+    }
+
+    fn save(
+        &self,
+        module: &ModuleId,
+        scope: SettingsScope,
+        values: &SettingsMap,
+    ) -> Result<(), StorageError> {
+        let (scope, project) = scope_key(scope)?;
+        let json = serde_json::to_string(values).map_err(|err| StorageError::Io {
+            message: err.to_string(),
+        })?;
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction().map_err(db_error)?;
+        tx.execute(
+            "DELETE FROM module_settings
+             WHERE module_id = ?1 AND scope = ?2 AND IFNULL(project_id, 0) = IFNULL(?3, 0)",
+            params![module.as_str(), scope, project],
+        )
+        .map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO module_settings (module_id, scope, project_id, value_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![module.as_str(), scope, project, json],
+        )
+        .map_err(db_error)?;
+        tx.commit().map_err(db_error)
+    }
+}
+
+/// Settings kept in memory, lost when the app quits.
+#[derive(Default)]
+pub struct MemorySettings {
+    values: Mutex<BTreeMap<(ModuleId, SettingsScope), SettingsMap>>,
+}
+
+impl MemorySettings {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl SettingsBackend for MemorySettings {
+    fn load(&self, module: &ModuleId, scope: SettingsScope) -> Result<SettingsMap, StorageError> {
+        Ok(lock(&self.values)
+            .get(&(module.clone(), scope))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn save(
+        &self,
+        module: &ModuleId,
+        scope: SettingsScope,
+        values: &SettingsMap,
+    ) -> Result<(), StorageError> {
+        lock(&self.values).insert((module.clone(), scope), values.clone());
+        Ok(())
+    }
+}
+
+/// [`SettingsStore`] for one module.
+pub(crate) struct ModuleSettings {
+    module_id: ModuleId,
+    backend: Arc<dyn SettingsBackend>,
+}
+
+impl ModuleSettings {
+    pub(crate) fn new(module_id: ModuleId, backend: Arc<dyn SettingsBackend>) -> Self {
+        Self { module_id, backend }
+    }
+}
+
+impl SettingsStore for ModuleSettings {
+    fn load(&self, scope: SettingsScope) -> Result<SettingsMap, StorageError> {
+        self.backend.load(&self.module_id, scope)
+    }
+
+    fn save(&self, scope: SettingsScope, values: &SettingsMap) -> Result<(), StorageError> {
+        self.backend.save(&self.module_id, scope, values)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn values(pairs: &[(&str, serde_json::Value)]) -> SettingsMap {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn settings_are_kept_per_module_and_scope() {
+        let store = SqliteSettings::open_in_memory().unwrap();
+        let codex = ModuleId::from_static("bruk.codex");
+        let claude = ModuleId::from_static("bruk.claude");
+
+        assert!(
+            store
+                .load(&codex, SettingsScope::Global)
+                .unwrap()
+                .is_empty()
+        );
+        store
+            .save(
+                &codex,
+                SettingsScope::Global,
+                &values(&[("model", json!("gpt"))]),
+            )
+            .unwrap();
+        store
+            .save(
+                &codex,
+                SettingsScope::Project(7),
+                &values(&[("model", json!("mini"))]),
+            )
+            .unwrap();
+        store
+            .save(
+                &claude,
+                SettingsScope::Global,
+                &values(&[("fast", json!(true))]),
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.load(&codex, SettingsScope::Global).unwrap()["model"],
+            "gpt"
+        );
+        assert_eq!(
+            store.load(&codex, SettingsScope::Project(7)).unwrap()["model"],
+            "mini"
+        );
+        assert!(
+            store
+                .load(&codex, SettingsScope::Project(8))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.load(&claude, SettingsScope::Global).unwrap()["fast"],
+            true
+        );
+
+        store
+            .save(
+                &codex,
+                SettingsScope::Global,
+                &values(&[("effort", json!("high"))]),
+            )
+            .unwrap();
+        let replaced = store.load(&codex, SettingsScope::Global).unwrap();
+        assert_eq!(replaced.len(), 1, "save replaces everything for the scope");
+        assert_eq!(replaced["effort"], "high");
+    }
+
+    #[test]
+    fn deleting_a_project_deletes_its_module_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bruk.db");
+        let app = Connection::open(&path).unwrap();
+        app.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE projects (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+             INSERT INTO projects (id, name) VALUES (3, 'demo');",
+        )
+        .unwrap();
+
+        let store = SqliteSettings::open(&path).unwrap();
+        let codex = ModuleId::from_static("bruk.codex");
+        store
+            .save(
+                &codex,
+                SettingsScope::Project(3),
+                &values(&[("a", json!(1))]),
+            )
+            .unwrap();
+        store
+            .save(&codex, SettingsScope::Global, &values(&[("b", json!(2))]))
+            .unwrap();
+
+        app.execute("DELETE FROM projects WHERE id = 3", [])
+            .unwrap();
+        assert!(
+            store
+                .load(&codex, SettingsScope::Project(3))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.load(&codex, SettingsScope::Global).unwrap()["b"], 2);
+    }
+
+    #[test]
+    fn reopening_keeps_the_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bruk.db");
+        let codex = ModuleId::from_static("bruk.codex");
+        SqliteSettings::open(&path)
+            .unwrap()
+            .save(&codex, SettingsScope::Global, &values(&[("x", json!("y"))]))
+            .unwrap();
+        assert_eq!(
+            SqliteSettings::open(&path)
+                .unwrap()
+                .load(&codex, SettingsScope::Global)
+                .unwrap()["x"],
+            "y"
+        );
+    }
+}

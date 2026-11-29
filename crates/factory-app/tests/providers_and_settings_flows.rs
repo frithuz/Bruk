@@ -4,10 +4,29 @@ mod common;
 
 use std::ffi::OsString;
 
+use factory_flags::Flag;
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
 use common::*;
+
+#[test]
+fn agents_have_no_agent_module_switch_without_the_build_flag() {
+    // Flags are fixed per build, so there is nothing to hide when the feature is compiled in.
+    if Flag::AgentModules.compiled_in() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_db(temp.path().join("factory.db"));
+    app.press_key("mod+,").unwrap();
+    app.wait_for("Defaults for this provider").unwrap();
+    assert!(!app.screen().shows("Use the new agent module"));
+    assert!(
+        !app.screen()
+            .matches("id:prefs-claude-agent-module")
+            .unwrap()
+    );
+}
 
 #[cfg(unix)]
 #[test]

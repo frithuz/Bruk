@@ -6,6 +6,7 @@
 //! ├── bruk.db           SQLite: projects, preferences, project settings, secrets, run history
 //! ├── projects/<name>/  Repositories Bruk cloned for you
 //! ├── runs/<run-id>/    Per-run step bundles and isolated git worktrees
+//! ├── modules/<id>/     Each module's own data, cache and scratch folders
 //! └── cache/modules/    Git definition packs fetched for `.agents/bruk/bruk.yaml`
 //! ```
 //!
@@ -45,6 +46,9 @@ pub const HOME_RUNS_DIR: &str = "runs";
 pub const HOME_CHATS_DIR: &str = "chats";
 /// Directory holding fetched git definition packs (`modules:` in `bruk.yaml`).
 pub const HOME_MODULE_CACHE_DIR: &str = "cache/modules";
+/// Directory holding one folder per module (`modules/<module id>/{data,cache,tmp}`), which the
+/// module host hands out through its storage service.
+pub const HOME_MODULES_DIR: &str = "modules";
 
 const LOCATOR_APP_DIR: &str = "Bruk";
 const LOCATOR_FILE: &str = "location";
@@ -146,6 +150,12 @@ impl BrukHome {
 
     pub fn module_cache_dir(&self) -> PathBuf {
         self.root.join(HOME_MODULE_CACHE_DIR)
+    }
+
+    /// Where modules keep their files: `<root>/modules`, one folder per module id. Created by
+    /// the module host on first use.
+    pub fn modules_dir(&self) -> PathBuf {
+        self.root.join(HOME_MODULES_DIR)
     }
 
     /// Where Bruk clones a project named `project_name`.

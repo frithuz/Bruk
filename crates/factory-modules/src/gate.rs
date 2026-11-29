@@ -1,0 +1,180 @@
+//! Capability checks in front of every host service: a module only gets what its manifest asks
+//! for, built-in modules included.
+
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+
+use factory_module_api::{
+    CancelToken, Capability, CapabilityRequest, ModuleError, ModuleId, ProgressSink,
+    secret::SecretEnv,
+    services::{
+        DownloadOutcome, DownloadRequest, EnvironmentService, HttpError, HttpRequest, HttpResponse,
+        HttpService, Notification, NotificationService, PipedProcess, ProcessError, ProcessOutput,
+        ProcessService, ProcessSpec, SessionEnvToken, SettingsScope, SettingsStore, StorageError,
+        StorageService,
+    },
+    settings::SettingsMap,
+};
+
+use crate::http::https_host;
+
+pub(crate) struct Gate {
+    module_id: ModuleId,
+    grants: Arc<[Capability]>,
+}
+
+impl Gate {
+    pub(crate) fn new(module_id: ModuleId, grants: Arc<[Capability]>) -> Arc<Self> {
+        Arc::new(Self { module_id, grants })
+    }
+
+    fn check(&self, request: CapabilityRequest<'_>) -> Result<(), String> {
+        if Capability::granted(&self.grants, request) {
+            return Ok(());
+        }
+        log::warn!(
+            target: "bruk::modules",
+            "module={} denied={}",
+            self.module_id,
+            request.describe()
+        );
+        Err(format!(
+            "module `{}` can't do this without {}",
+            self.module_id,
+            request.describe()
+        ))
+    }
+}
+
+pub(crate) struct Gated<T> {
+    inner: Arc<T>,
+    gate: Arc<Gate>,
+}
+
+impl<T> Gated<T> {
+    pub(crate) fn new(inner: Arc<T>, gate: Arc<Gate>) -> Self {
+        Self { inner, gate }
+    }
+}
+
+impl<T: ProcessService> ProcessService for Gated<T> {
+    fn run(&self, spec: ProcessSpec, cancel: &CancelToken) -> Result<ProcessOutput, ProcessError> {
+        self.gate
+            .check(CapabilityRequest::Process)
+            .map_err(|reason| ProcessError::Denied { reason })?;
+        self.inner.run(spec, cancel)
+    }
+
+    fn spawn_piped(
+        &self,
+        spec: ProcessSpec,
+        cancel: &CancelToken,
+    ) -> Result<Box<dyn PipedProcess>, ProcessError> {
+        self.gate
+            .check(CapabilityRequest::Process)
+            .map_err(|reason| ProcessError::Denied { reason })?;
+        self.inner.spawn_piped(spec, cancel)
+    }
+
+    fn login_shell_path(&self) -> Result<Vec<PathBuf>, ProcessError> {
+        self.gate
+            .check(CapabilityRequest::LoginShellPath)
+            .map_err(|reason| ProcessError::Denied { reason })?;
+        self.inner.login_shell_path()
+    }
+}
+
+impl<T: StorageService> StorageService for Gated<T> {
+    fn data_dir(&self) -> Result<PathBuf, StorageError> {
+        self.gate
+            .check(CapabilityRequest::Storage)
+            .map_err(|reason| StorageError::Denied { reason })?;
+        self.inner.data_dir()
+    }
+
+    fn cache_dir(&self) -> Result<PathBuf, StorageError> {
+        self.gate
+            .check(CapabilityRequest::Storage)
+            .map_err(|reason| StorageError::Denied { reason })?;
+        self.inner.cache_dir()
+    }
+
+    fn create_temp_dir(&self, prefix: &str) -> Result<PathBuf, StorageError> {
+        self.gate
+            .check(CapabilityRequest::Storage)
+            .map_err(|reason| StorageError::Denied { reason })?;
+        self.inner.create_temp_dir(prefix)
+    }
+}
+
+impl<T: HttpService> HttpService for Gated<T> {
+    fn get(&self, request: HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, HttpError> {
+        let host = https_host(&request.url)?;
+        self.gate
+            .check(CapabilityRequest::Network { host: &host })
+            .map_err(|reason| HttpError::Denied { reason })?;
+        self.inner.get(request, cancel)
+    }
+
+    fn download_file(
+        &self,
+        request: DownloadRequest,
+        progress: &dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> Result<DownloadOutcome, HttpError> {
+        let host = https_host(&request.url)?;
+        self.gate
+            .check(CapabilityRequest::Network { host: &host })
+            .and_then(|()| self.gate.check(CapabilityRequest::Storage))
+            .map_err(|reason| HttpError::Denied { reason })?;
+        self.inner.download_file(request, progress, cancel)
+    }
+}
+
+impl<T: SettingsStore> SettingsStore for Gated<T> {
+    fn load(&self, scope: SettingsScope) -> Result<SettingsMap, StorageError> {
+        self.gate
+            .check(CapabilityRequest::Settings)
+            .map_err(|reason| StorageError::Denied { reason })?;
+        self.inner.load(scope)
+    }
+
+    fn save(&self, scope: SettingsScope, values: &SettingsMap) -> Result<(), StorageError> {
+        self.gate
+            .check(CapabilityRequest::Settings)
+            .map_err(|reason| StorageError::Denied { reason })?;
+        self.inner.save(scope, values)
+    }
+}
+
+impl<T: EnvironmentService> EnvironmentService for Gated<T> {
+    /// Plain variables aren't secrets: every module that holds a session's token may read them.
+    fn project_plain_vars(
+        &self,
+        token: &SessionEnvToken,
+    ) -> Result<BTreeMap<String, String>, ModuleError> {
+        self.inner.project_plain_vars(token)
+    }
+
+    fn agent_env(&self, token: &SessionEnvToken) -> Result<SecretEnv, ModuleError> {
+        self.gate
+            .check(CapabilityRequest::AgentEnvironment)
+            .map_err(ModuleError::denied)?;
+        self.inner.agent_env(token)
+    }
+}
+
+impl<T: NotificationService> NotificationService for Gated<T> {
+    fn notify(&self, notification: Notification) -> Result<(), ModuleError> {
+        self.gate
+            .check(CapabilityRequest::Notifications)
+            .map_err(ModuleError::denied)?;
+        self.inner.notify(notification)
+    }
+
+    fn clear(&self, dedupe_key: &str) -> Result<(), ModuleError> {
+        self.gate
+            .check(CapabilityRequest::Notifications)
+            .map_err(ModuleError::denied)?;
+        self.inner.clear(dedupe_key)
+    }
+}
