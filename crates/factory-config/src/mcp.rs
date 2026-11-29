@@ -317,7 +317,12 @@ pub fn parse_mcp_json(raw: &str) -> Result<(Vec<McpServerDef>, Vec<InvalidMcpEnt
     };
     let mut parsed = Vec::new();
     let mut invalid = Vec::new();
-    for (name, entry) in servers {
+    // In name order, whatever order the file lists them in. serde_json's map keeps the file's
+    // order only when a dependency turns on its `preserve_order` feature (the ACP SDK does), so
+    // relying on its order would make builds disagree.
+    let mut entries: Vec<(&String, &Value)> = servers.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, entry) in entries {
         match parse_server_entry(name, entry) {
             Ok(server) => parsed.push(server),
             Err(reason) => invalid.push(InvalidMcpEntry {
@@ -1454,6 +1459,18 @@ mod tests {
         let json = claude_mcp_config(&set);
         assert_eq!(json["mcpServers"]["a"]["env"]["T"], "${T}");
         assert_eq!(json["mcpServers"]["a"]["type"], "stdio");
+    }
+
+    #[test]
+    fn servers_come_in_name_order_whatever_the_files_order() {
+        let (servers, invalid) = parse_mcp_json(
+            r#"{"mcpServers":{"zeta":{"command":"z"},"Bad Name":{"command":"b"},"alpha":{"url":"https://a/mcp"},"mid":{"command":"m"},"Also Bad":{"command":"c"}}}"#,
+        )
+        .unwrap();
+        let names: Vec<&str> = servers.iter().map(|server| server.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "mid", "zeta"]);
+        let invalid: Vec<&str> = invalid.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(invalid, ["Also Bad", "Bad Name"]);
     }
 
     #[test]

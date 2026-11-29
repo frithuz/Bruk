@@ -4757,10 +4757,15 @@ echo '{{"event":"result","result":{{"conversation_id":"agy-conv-3","status":"SUC
             assert!(line.contains("--sandbox"), "{line}");
             assert!(line.contains("--disable-slash-commands"), "{line}");
             assert!(line.contains("UPDATE=true"), "{line}");
-            assert!(
-                line.ends_with(
-                    r#"STDIN={"event":"user","message":{"content":"-- hello agy","role":"user"}}"#
-                ),
+            // Compared as JSON: the order of its keys depends on serde_json's features, which
+            // the ACP SDK changes in workspace builds.
+            let (_, stdin) = line.split_once(" STDIN=").expect(line);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(stdin).unwrap(),
+                serde_json::json!({
+                    "event": "user",
+                    "message": { "role": "user", "content": "-- hello agy" },
+                }),
                 "{line}"
             );
         }
