@@ -1,0 +1,172 @@
+//! The ACP client the agent modules share: a connection to an agent speaking the Agent Client
+//! Protocol (v1) over its stdin and stdout, and the module API's
+//! [`AgentSession`](factory_module_api::agent::AgentSession) on top of it.
+//!
+//! It is built on the official SDK (`agent-client-protocol`) without its `process` feature: the
+//! agent is started through the host's [`ProcessService`](factory_module_api::services::ProcessService),
+//! so process groups, deadlines and Stop apply to it, and its pipes are handed to the SDK. Each
+//! connection runs on a worker thread with a small executor; every call here blocks its own
+//! thread instead, so the agent modules stay synchronous like the module API.
+//!
+//! # Using it
+//!
+//! 1. Describe the agent's quirks in an [`AcpAdapter`] (or use [`StandardAdapter`]).
+//! 2. [`AcpConnection::spawn`] starts the agent and sends `initialize`, advertising what
+//!    [`ClientOptions`] asks for: `_meta["terminal-auth"]` and `session.notices` (Claude),
+//!    `elicitation.url` (Codex's device-code login and Claude's MCP OAuth). The client is always
+//!    called `bruk`.
+//! 3. Sign in with [`AcpConnection::auth_status`], [`AcpConnection::authenticate`] (URL
+//!    elicitations become [`AuthEvent`](factory_module_api::agent::AuthEvent)s, Cancel sends
+//!    `$/cancel_request`), [`run_terminal_auth`] for a method's terminal command, and
+//!    [`AcpConnection::logout`].
+//! 4. [`AcpConnection::open_session`] opens a session with `session/new`, `session/resume`
+//!    (preferred when reopening without replaying history) or `session/load` (its replay
+//!    dropped unless asked for), passing the system prompt, the MCP servers, extra folders and
+//!    the adapter's `_meta`, then sets the mode, model, effort and other options with
+//!    `session/set_config_option` every time.
+//!
+//! The session reports `session/update`s as [`AgentEvent`](factory_module_api::agent::AgentEvent)s
+//! with explicit message and thought boundaries, forwards `session/request_permission` to the host
+//! (persistent options become `AllowAlways`, so the host never picks them), combines each turn's
+//! tokens with the context window and the change in the running cost, steers turns with
+//! `_session/steering`, and turns the agent's errors into structured
+//! [`AgentError`](factory_module_api::agent::AgentError)s.
+
+mod adapter;
+mod auth;
+mod connection;
+mod content;
+mod error;
+mod events;
+mod permission;
+mod session;
+mod transport;
+mod usage;
+
+use std::{
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+pub use adapter::{
+    AcpAdapter, ConfigSetting, ConfigValue, EFFORT_OPTION_IDS, ErrorContext, EventFilter,
+    InputTokens, OpenKind, PERSISTENT_OPTION_IDS, SessionOpen, StandardAdapter,
+    default_config_settings, default_elicitation_auth_events, find_device_code, merge_json,
+};
+pub use auth::{
+    AcpAccount, AcpAuthMethod, AcpAuthState, AcpAuthStatus, TerminalAuthCommand, UrlOpening,
+    find_urls, run_terminal_auth,
+};
+pub use connection::{AcpConnection, AgentInfo};
+pub use content::file_uri;
+pub use error::{RpcError, classify};
+use factory_module_api::HostInfo;
+use serde_json::{Map, Value};
+pub use session::{AcpSession, SessionOptions};
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the client tells the agent about itself in `initialize`, and how long it waits.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ClientOptions {
+    /// `clientInfo.name`: always `bruk` for Bruk's modules. Codex sends it to OpenAI as the
+    /// `originator` and in the User-Agent.
+    pub client_name: String,
+    pub client_title: Option<String>,
+    pub client_version: String,
+    /// Advertise `_meta["terminal-auth"]`, so the agent lists terminal sign-in commands (Claude
+    /// lists no auth methods otherwise).
+    pub terminal_auth: bool,
+    /// Advertise `session.notices`, so the agent reports things like a failing MCP server as
+    /// notices (Claude).
+    pub session_notices: bool,
+    /// Advertise `elicitation.url`, so the agent can ask for a page to be opened (Codex's
+    /// device-code login, Claude's MCP OAuth).
+    pub elicitation_url: bool,
+    /// More of `clientCapabilities._meta`.
+    pub capabilities_meta: Map<String, Value>,
+    /// `_meta` on `initialize` itself.
+    pub initialize_meta: Map<String, Value>,
+    /// How long `initialize`, opening a session and other setup requests may take.
+    pub request_timeout: Duration,
+    /// How long to wait for the agent's answer after asking it to cancel something.
+    pub cancel_grace: Duration,
+    /// How long the agent gets to exit by itself once its stdin is closed, before its process
+    /// group is stopped.
+    pub shutdown_grace: Duration,
+}
+
+impl ClientOptions {
+    /// Options for Bruk version `client_version`, advertising nothing optional.
+    pub fn new(client_version: impl Into<String>) -> Self {
+        Self {
+            client_name: "bruk".to_owned(),
+            client_title: Some("Bruk".to_owned()),
+            client_version: client_version.into(),
+            terminal_auth: false,
+            session_notices: false,
+            elicitation_url: false,
+            capabilities_meta: Map::new(),
+            initialize_meta: Map::new(),
+            request_timeout: Duration::from_secs(60),
+            cancel_grace: Duration::from_secs(10),
+            shutdown_grace: Duration::from_secs(2),
+        }
+    }
+
+    /// Options for the host the module runs in.
+    pub fn for_host(host: &HostInfo) -> Self {
+        Self::new(host.app_version.clone())
+    }
+
+    #[must_use]
+    pub fn with_terminal_auth(mut self, enabled: bool) -> Self {
+        self.terminal_auth = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_session_notices(mut self, enabled: bool) -> Self {
+        self.session_notices = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_elicitation_url(mut self, enabled: bool) -> Self {
+        self.elicitation_url = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_capability_meta(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.capabilities_meta.insert(key.into(), value.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_initialize_meta(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.initialize_meta.insert(key.into(), value.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn with_cancel_grace(mut self, grace: Duration) -> Self {
+        self.cancel_grace = grace;
+        self
+    }
+
+    #[must_use]
+    pub fn with_shutdown_grace(mut self, grace: Duration) -> Self {
+        self.shutdown_grace = grace;
+        self
+    }
+}

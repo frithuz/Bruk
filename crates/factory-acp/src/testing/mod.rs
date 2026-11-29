@@ -1,0 +1,28 @@
+//! A fake ACP agent for headless tests of the client and of the agent modules built on it.
+//!
+//! [`FakeAcpAgent`] is a [`ProcessService`](factory_module_api::services::ProcessService): every
+//! process the client spawns through it is a fake agent speaking ACP v1 over in-memory pipes, on
+//! threads of its own. Agents spawned from one `FakeAcpAgent` share their state, like one agent
+//! installed on a machine: who is signed in, and the sessions it has kept, so a session can be
+//! loaded or resumed "in a new process".
+//!
+//! It answers `initialize`, `authenticate` (at once, until cancelled with `$/cancel_request`, or
+//! through a URL elicitation), `auth/status`, `logout`, `session/new`, `session/load` (which
+//! replays the conversation), `session/resume`, `session/set_config_option`,
+//! `session/set_mode`, `session/prompt`, `session/cancel`, `_session/steering` and
+//! `session/close`, and pushes `auth/status_update`s. Each turn runs a closure the test chooses,
+//! with a [`FakeTurn`] to stream updates, ask for permission, wait for Stop or for steering, and
+//! end the turn with usage. A terminal sign-in command can be faked too ([`TerminalLogin`]).
+//!
+//! ```ignore
+//! let agent = FakeAcpAgent::new().on_prompt(|turn| {
+//!     turn.message(&format!("You said: {}", turn.prompt_text()));
+//!     FakeTurnEnd::end_turn()
+//! });
+//! let ctx = agent.context();
+//! let connection = AcpConnection::spawn(&ctx, ProcessSpec::new("fake-agent"), options, adapter, &cancel)?;
+//! ```
+
+mod agent;
+
+pub use agent::{AuthBehavior, FakeAcpAgent, FakeTurn, FakeTurnEnd, TerminalLogin};

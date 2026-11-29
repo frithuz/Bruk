@@ -4,17 +4,22 @@
 //! the machine only through the host services in the [`ModuleContext`] it is handed, so the
 //! capabilities in the calling module's manifest apply to everything it does.
 //!
+//! - [`client`]: the ACP client: a connection to an agent over its stdin and stdout, signing in,
+//!   and the module API's `AgentSession` on top, with hooks for each agent's quirks.
 //! - [`registry`]: the live ACP Registry, with the last copy kept for offline use and refreshed
 //!   at launch and periodically.
 //! - [`install`]: installing an agent the registry distributes as a binary archive, verified
 //!   against the registry's SHA-256, side by side with the previous version for rolling back,
 //!   with pinning, and starting whichever version is current.
+//! - [`testing`]: a fake ACP agent, for headless tests of the client and the agent modules.
 //! - [`archive`]: unpacking zip and gzip-compressed tar archives without letting anything land
 //!   outside the destination folder.
 //!
 //! [`ModuleContext`]: factory_module_api::ModuleContext
 
 pub mod archive;
+pub mod client;
 mod fsutil;
 pub mod install;
 pub mod registry;
+pub mod testing;
