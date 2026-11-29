@@ -7,7 +7,7 @@ use factory_storage::{
     ProviderUsage, TokenBucket, format_axis_tokens, format_currency, format_tenths_hours,
     format_tokens, format_wait_minutes,
 };
-use factory_types::ProjectColor;
+use factory_types::{ProjectColor, format_cost_cents};
 use nsh_base::button;
 use nsh_core::prelude::*;
 
@@ -939,7 +939,10 @@ fn project_activity_row(row: &ProjectActivityRow, is_last: bool) -> impl IntoEle
         .child(table_num_cell(row.runs.to_string(), 56.0))
         .child(table_num_cell(row.chats.to_string(), 56.0))
         .child(table_num_cell(succeeded_text, 92.0))
-        .child(table_num_cell(format_currency(row.est_cost_cents), 76.0));
+        .child(table_num_cell(
+            format_cost_cents(row.est_cost_cents, row.cost_is_estimate),
+            76.0,
+        ));
 
     if !is_last {
         container = container
@@ -1046,13 +1049,13 @@ fn high_token_run_item(run: &HighTokenRun) -> impl IntoElement {
                     text(if run.is_chat {
                         format!(
                             "{} · {}",
-                            format_currency(run.est_cost_cents),
+                            format_cost_cents(run.est_cost_cents, run.cost_is_estimate),
                             run.outcome_note
                         )
                     } else {
                         format!(
                             "{} · {} min · {}",
-                            format_currency(run.est_cost_cents),
+                            format_cost_cents(run.est_cost_cents, run.cost_is_estimate),
                             run.duration_minutes,
                             run.outcome_note
                         )

@@ -3,6 +3,7 @@
 //! redaction and permission policy on the way.
 
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -32,6 +33,7 @@ use crate::{
     lock,
     log::RedactorLease,
     policy::{self, PolicyContext},
+    pricing,
     process::ProcessTracker,
     redaction::EventRedactor,
     workspace::{self, ReadOnlyCheck, WorkspaceSnapshot},
@@ -236,7 +238,8 @@ pub struct TurnOutcome {
     pub stop_reason: StopReason,
     /// What the turn used, follow-up prompts after a refusal included: the agent's own report
     /// at the end of each prompt, or else the last [`UsageScope::Turn`] report it sent during
-    /// it, added up.
+    /// it, added up. A prompt the agent reported tokens but no cost for is priced from Bruk's
+    /// price list ([`pricing`]) as an estimate; one on a model with no price keeps no cost.
     pub usage: Option<UsageReport>,
     /// The agent's reply in this turn, redacted: what Bruk stores, rather than the chunks joined
     /// together. Text the agent sent outside the turn, like a reopened session's replayed
@@ -313,6 +316,10 @@ struct CallbackState {
     refusals: Vec<Refusal>,
     /// The latest [`UsageScope::Turn`] report of the prompt that is running.
     turn_usage: Option<UsageReport>,
+    /// The model the session was opened with, for pricing usage reports that don't name theirs.
+    model: Option<String>,
+    /// Models this session has used that Bruk has no price for, each logged once.
+    unpriced: BTreeSet<String>,
 }
 
 /// What the module's session reports to: redacts events before they reach the sink, and answers
@@ -321,6 +328,9 @@ pub(crate) struct HostCallbacks {
     sink: Arc<dyn SessionEventSink>,
     policy: PolicyContext,
     label: String,
+    /// The agent reports costs itself ([`supports_cost_reporting`](factory_module_api::agent::AgentCapabilities::supports_cost_reporting)),
+    /// so a turn without one isn't for want of a price.
+    reports_cost: bool,
     state: Mutex<CallbackState>,
 }
 
@@ -333,12 +343,61 @@ impl HostCallbacks {
 
     fn emit(&self, event: AgentEvent) {
         let mut state = lock(&self.state);
-        if let AgentEvent::Usage(report) = &event
-            && report.scope == UsageScope::Turn
-        {
-            state.turn_usage = Some(report.clone());
-        }
+        let event = match event {
+            AgentEvent::Usage(report) => {
+                let report = self.price_locked(&mut state, report);
+                if report.scope == UsageScope::Turn {
+                    state.turn_usage = Some(report.clone());
+                }
+                AgentEvent::Usage(report)
+            }
+            event => event,
+        };
         self.emit_locked(&mut state, event);
+    }
+
+    /// Fills in the cost of usage the agent reported tokens but no cost for, from Bruk's price
+    /// list for its model (or the session's), and marks it an estimate. A cost the agent
+    /// reported is kept as it is, estimate or not.
+    fn price(&self, usage: UsageReport) -> UsageReport {
+        let mut state = lock(&self.state);
+        self.price_locked(&mut state, usage)
+    }
+
+    fn price_locked(&self, state: &mut CallbackState, mut usage: UsageReport) -> UsageReport {
+        if usage.cost_micros.is_some() || usage.total_tokens() == 0 {
+            return usage;
+        }
+        if usage.model.is_none() {
+            usage.model = state.model.clone();
+        }
+        let estimate = usage
+            .model
+            .as_deref()
+            .and_then(|model| pricing::estimate_cost_micros(model, &usage));
+        if let Some(cost) = estimate {
+            usage.cost_micros = Some(cost);
+            usage.cost_is_estimate = true;
+            return usage;
+        }
+        let model = usage.model.as_deref().unwrap_or("unknown");
+        if state.unpriced.insert(model.to_owned()) {
+            let tokens = usage.total_tokens();
+            if self.reports_cost {
+                log::info!(
+                    target: "bruk::modules",
+                    "{} usage.cost_unknown model={model} tokens={tokens}",
+                    self.label
+                );
+            } else {
+                log::warn!(
+                    target: "bruk::modules",
+                    "{} usage.unpriced model={model} tokens={tokens} reason=no_price_entry",
+                    self.label
+                );
+            }
+        }
+        usage
     }
 
     /// Starts a turn: closes off whatever arrived since the last one, so the turn's reply text
@@ -576,7 +635,12 @@ impl HostSession {
                 }
             };
             outcome.stop_reason = turn.stop_reason;
-            if let Some(usage) = turn.usage.or(reported_usage) {
+            // The reports sent during the prompt were priced as they came.
+            let usage = turn
+                .usage
+                .map(|usage| inner.callbacks.price(usage))
+                .or(reported_usage);
+            if let Some(usage) = usage {
                 outcome.usage = Some(match outcome.usage.take() {
                     Some(so_far) => add_usage(so_far, &usage),
                     None => usage,
@@ -777,10 +841,13 @@ impl ModuleHost {
             sink,
             policy: PolicyContext::new(request.sandbox_mode, &request.working_dir),
             label: label.clone(),
+            reports_cost: capabilities.supports_cost_reporting,
             state: Mutex::new(CallbackState {
                 redactor: EventRedactor::new(redactor),
                 refusals: Vec::new(),
                 turn_usage: None,
+                model: None,
+                unpriced: BTreeSet::new(),
             }),
         });
 
@@ -820,6 +887,7 @@ impl ModuleHost {
         start.replay_history = request.replay_history;
         start.timeout_secs = request.timeout_secs;
         self.apply_settings_defaults(&agent, request.project_id, &mut start);
+        lock(&callbacks.state).model = start.model.clone();
 
         let opened = guard("starting a session", || {
             agent.provider.open_session(

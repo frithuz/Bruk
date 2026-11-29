@@ -1,5 +1,6 @@
 //! Live workflow run domain model, step transcripts, diffs, coverage, and mocked fixtures.
 
+use factory_types::format_cost_cents;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -220,9 +221,13 @@ pub struct BudgetGuardState {
     pub limit_cents: u64,
     pub pause_when_reached: bool,
     /// Some of `spent_cents` was worked out from list prices rather than billed: an agent
-    /// module marked its usage `cost_is_estimate`, as Claude's does on a subscription.
+    /// module marked its usage `cost_is_estimate`, as Claude's does on a subscription, or Bruk
+    /// estimated it from its price list for an agent that reports only tokens.
     #[serde(default)]
     pub cost_is_estimate: bool,
+    /// How much of `spent_cents` was worked out from list prices.
+    #[serde(default)]
+    pub estimated_cents: u64,
 }
 
 impl BudgetGuardState {
@@ -233,8 +238,15 @@ impl BudgetGuardState {
         (self.spent_cents as f32 / self.limit_cents as f32).clamp(0.0, 1.0)
     }
 
+    /// `$0.84`, or `~$0.84` when some of it is an estimate.
     pub fn formatted_spent(&self) -> String {
-        format_cents(self.spent_cents)
+        format_cost_cents(self.spent_cents, self.cost_is_estimate)
+    }
+
+    /// What the guard says about its total when some of it is an estimate.
+    pub fn estimate_note(&self) -> Option<&'static str> {
+        self.cost_is_estimate
+            .then_some("~ Includes costs worked out from list prices rather than billed.")
     }
 
     pub fn formatted_limit(&self) -> String {
@@ -305,6 +317,7 @@ impl WorkflowRunViewData {
                 limit_cents: 500,
                 pause_when_reached: true,
                 cost_is_estimate: false,
+                estimated_cents: 0,
             },
         }
     }
@@ -844,6 +857,7 @@ impl WorkflowRunViewData {
                 limit_cents: 500,
                 pause_when_reached: true,
                 cost_is_estimate: false,
+                estimated_cents: 0,
             },
         }
     }
@@ -1138,11 +1152,37 @@ mod tests {
         assert_eq!(run.steps[4].title, "Open pull request");
         assert_eq!(run.budget_guard.formatted_spent(), "$0.84");
         assert_eq!(run.budget_guard.formatted_limit(), "$5.00");
+        assert_eq!(run.budget_guard.estimate_note(), None);
         assert!(run.budget_guard.pause_when_reached);
         assert_eq!(
             run.footer_summary(),
             "Codex running in worktree run-42 on release/2.8 · attempt 2 of 5"
         );
+    }
+
+    #[test]
+    fn estimated_costs_are_marked_and_kept_apart_from_billed_ones() {
+        let guard = BudgetGuardState {
+            spent_cents: 120,
+            limit_cents: 500,
+            pause_when_reached: true,
+            cost_is_estimate: true,
+            estimated_cents: 70,
+        };
+        assert_eq!(guard.formatted_spent(), "~$1.20");
+        assert_eq!(guard.formatted_limit(), "$5.00");
+        assert!(guard.estimate_note().unwrap().contains("list prices"));
+
+        // Runs saved before estimates were kept read as billed.
+        let saved: BudgetGuardState = serde_json::from_value(serde_json::json!({
+            "spent_cents": 84, "limit_cents": 500, "pause_when_reached": true
+        }))
+        .unwrap();
+        assert_eq!(
+            (saved.estimated_cents, saved.formatted_spent()),
+            (0, "$0.84".to_owned())
+        );
+        assert_eq!(saved.estimate_note(), None);
     }
 
     #[test]

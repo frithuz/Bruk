@@ -433,6 +433,64 @@ fn modules(host: &Arc<ModuleHost>) -> AgentModules {
 }
 
 #[test]
+fn steps_reported_only_in_tokens_are_priced_and_unknown_models_are_called_out() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        let prompts = lock(&turn.rec.prompts).len();
+        let usage = UsageReport::new(UsageScope::Turn).with_input_tokens(1_000_000);
+        // Tokens only, as Codex reports them: priced at $0.10 a million, then not at all.
+        let usage = if prompts == 1 {
+            usage.with_model("gpt-6-luna")
+        } else {
+            usage.with_model("gpt-99-mystery")
+        };
+        Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(usage))
+    });
+    let (host, _) = fake_host(temp.path(), caps(), script);
+    let req = module_request(
+        &repo,
+        vec![
+            agent_step("one", None, "First", &[]),
+            agent_step("two", None, "Second", &[]),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |_, _| {});
+
+    let (status, error, total_cents, estimate) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert_eq!((total_cents, estimate), (10, true));
+    let estimated = events.iter().find_map(|event| match event {
+        RunnerEvent::RunFinished {
+            estimated_cost_cents,
+            ..
+        } => Some(*estimated_cost_cents),
+        _ => None,
+    });
+    assert_eq!(estimated, Some(10));
+    assert_eq!(
+        step_finished(&events, 0),
+        (RunStepStatus::Done, 1_000_000, 10, true)
+    );
+    assert!(notices(&events, 0).is_empty(), "{:?}", notices(&events, 0));
+
+    assert_eq!(
+        step_finished(&events, 1),
+        (RunStepStatus::Done, 1_000_000, 0, false)
+    );
+    let notes = notices(&events, 1);
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("no price for gpt-99-mystery")),
+        "{notes:?}"
+    );
+}
+
+#[test]
 fn an_agent_step_runs_through_its_module_with_the_steps_context_and_policy() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");

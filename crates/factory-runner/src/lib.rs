@@ -391,6 +391,8 @@ pub enum RunnerEvent {
         total_cost_cents: u64,
         /// Some of `total_cost_cents` was worked out from list prices rather than billed.
         cost_is_estimate: bool,
+        /// How much of `total_cost_cents` was worked out from list prices.
+        estimated_cost_cents: u64,
         summary: String,
         error: Option<String>,
     },
@@ -498,6 +500,7 @@ pub fn execute_workflow_blocking(
         total_tokens: 0,
         total_cost_cents: 0,
         cost_is_estimate: false,
+        estimated_cost_cents: 0,
         secrets_cache: RunSecretsCache::new(),
         redactor: SecretRedactor::empty(),
         internal_secrets_for_redaction: Vec::new(),
@@ -518,6 +521,7 @@ pub fn execute_workflow_blocking(
     let total_tokens = state.total_tokens;
     let total_cost_cents = state.total_cost_cents;
     let cost_is_estimate = state.cost_is_estimate;
+    let estimated_cost_cents = state.estimated_cost_cents;
 
     let total_duration_ms = started_at.elapsed().as_millis() as u64;
     let (status, summary, error) = match result {
@@ -573,6 +577,7 @@ pub fn execute_workflow_blocking(
         total_tokens,
         total_cost_cents,
         cost_is_estimate,
+        estimated_cost_cents,
         summary: summary.clone(),
         error: error.clone(),
     });
@@ -603,6 +608,8 @@ struct ExecutionCursor<'a> {
     total_cost_cents: u64,
     /// Some of `total_cost_cents` was worked out from list prices rather than billed.
     cost_is_estimate: bool,
+    /// How much of `total_cost_cents` was worked out from list prices.
+    estimated_cost_cents: u64,
     /// Per-run secret cache; cleared and zeroized on ApprovalGate suspension.
     secrets_cache: RunSecretsCache,
     /// Structured redactor built from all resolved secrets used in this run.
@@ -2931,6 +2938,7 @@ pub fn apply_runner_event_to_view_data(
                 limit_cents: budget_limit_cents,
                 pause_when_reached: true,
                 cost_is_estimate: false,
+                estimated_cents: 0,
             };
             view.steps = steps
                 .iter()
@@ -3047,9 +3055,12 @@ pub fn apply_runner_event_to_view_data(
                     });
                 }
             }
-            view.budget_guard.spent_cents =
-                view.budget_guard.spent_cents.saturating_add(*cost_cents);
-            view.budget_guard.cost_is_estimate |= *cost_is_estimate;
+            let guard = &mut view.budget_guard;
+            guard.spent_cents = guard.spent_cents.saturating_add(*cost_cents);
+            guard.cost_is_estimate |= *cost_is_estimate;
+            if *cost_is_estimate {
+                guard.estimated_cents = guard.estimated_cents.saturating_add(*cost_cents);
+            }
         }
         // The transcript entry sent alongside it carries the problem into the view.
         RunnerEvent::McpProblem { .. }
@@ -3073,6 +3084,7 @@ pub fn apply_runner_event_to_view_data(
             total_duration_ms,
             total_cost_cents,
             cost_is_estimate,
+            estimated_cost_cents,
             summary,
             ..
         } => {
@@ -3080,6 +3092,7 @@ pub fn apply_runner_event_to_view_data(
             view.total_elapsed = format_duration_ms(*total_duration_ms);
             view.budget_guard.spent_cents = *total_cost_cents;
             view.budget_guard.cost_is_estimate = *cost_is_estimate;
+            view.budget_guard.estimated_cents = *estimated_cost_cents;
             view.subtitle = summary.clone();
         }
     }

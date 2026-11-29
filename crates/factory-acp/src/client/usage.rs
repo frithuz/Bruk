@@ -1,7 +1,8 @@
-//! A turn's usage: the tokens from the `session/prompt` answer, the context window from
-//! `usage_update`, and the turn's cost as the change in the running total `usage_update` reports
-//! (Claude's cost is the session's total so far, and carries on across `session/load` and
-//! `session/resume`).
+//! A turn's usage: the tokens from the `session/prompt` answer, each counted once, the context
+//! window from `usage_update`, and the turn's cost as the change in the running total
+//! `usage_update` reports (Claude's cost is the session's total so far, and carries on across
+//! `session/load` and `session/resume`). Agents that report no cost (Codex, Antigravity) get
+//! none here: the host estimates it from its price list.
 
 use factory_module_api::agent::{UsageReport, UsageScope};
 use serde_json::Value;
@@ -52,28 +53,76 @@ impl TurnTokens {
         (tokens != Self::default()).then_some(tokens)
     }
 
-    /// Input tokens without the cached ones.
-    pub(crate) fn uncached_input(&self, accounting: InputTokens) -> u64 {
+    /// The input and output tokens as the module API counts them, so that no token is counted
+    /// (or priced) twice: input without the cached tokens, and output without the reasoning ones.
+    ///
+    /// Agents differ on both. Codex leaves the cached tokens out of its input and Gemini counts
+    /// them in; Gemini leaves reasoning out of its output, and OpenAI's own counts put it in. The
+    /// adapter can say how its input is counted. Otherwise, and for reasoning always, the total
+    /// decides: the parts are read so that they add up to it with each token counted once, and
+    /// taken as they are when no reading does.
+    pub(crate) fn counted(&self, accounting: InputTokens) -> CountedTokens {
         let cached = self.cached_read.saturating_add(self.cached_write);
-        let includes = match accounting {
-            InputTokens::IncludesCached => true,
-            InputTokens::ExcludesCached => false,
-            _ => {
-                // Counted once in the total: when it only adds up without the cached tokens on
-                // top, they are part of the input already.
-                let without = self
-                    .input
-                    .saturating_add(self.output)
-                    .saturating_add(self.thought);
-                cached > 0 && self.total > 0 && self.total == without && self.input >= cached
-            }
+        let inputs: &[bool] = match accounting {
+            InputTokens::IncludesCached => &[true],
+            InputTokens::ExcludesCached => &[false],
+            _ => &[false, true],
         };
-        if includes {
-            self.input.saturating_sub(cached)
-        } else {
-            self.input
+        // Which part holds another: the first reading that adds up wins, so when the counts
+        // can't tell (as many cached as reasoning tokens) the input decides first, as Gemini
+        // counts it.
+        let readings = [false, true].into_iter().flat_map(|reasoning_in_output| {
+            inputs
+                .iter()
+                .map(move |&cached_in_input| (cached_in_input, reasoning_in_output))
+        });
+        let (cached_in_input, reasoning_in_output) = readings
+            .into_iter()
+            .find(|&(cached_in_input, reasoning_in_output)| {
+                self.adds_up(cached, cached_in_input, reasoning_in_output)
+            })
+            .unwrap_or((inputs[0], false));
+        CountedTokens {
+            input: if cached_in_input {
+                self.input.saturating_sub(cached)
+            } else {
+                self.input
+            },
+            output: if reasoning_in_output {
+                self.output.saturating_sub(self.thought)
+            } else {
+                self.output
+            },
         }
     }
+
+    /// Whether the parts add up to the total when the cached tokens are part of the input and
+    /// the reasoning tokens part of the output as said.
+    fn adds_up(&self, cached: u64, cached_in_input: bool, reasoning_in_output: bool) -> bool {
+        if self.total == 0
+            || (cached_in_input && self.input < cached)
+            || (reasoning_in_output && self.output < self.thought)
+        {
+            return false;
+        }
+        let mut sum = self.input.saturating_add(self.output);
+        if !cached_in_input {
+            sum = sum.saturating_add(cached);
+        }
+        if !reasoning_in_output {
+            sum = sum.saturating_add(self.thought);
+        }
+        sum == self.total
+    }
+}
+
+/// A turn's input and output tokens with nothing counted twice ([`TurnTokens::counted`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CountedTokens {
+    /// Input that was neither read from nor written to the cache.
+    pub(crate) input: u64,
+    /// Output without the reasoning tokens.
+    pub(crate) output: u64,
 }
 
 /// A session's usage so far.
@@ -173,9 +222,10 @@ impl UsageTracker {
             return None;
         }
         let tokens = tokens.unwrap_or_default();
+        let counted = tokens.counted(self.accounting);
         let mut report = UsageReport::new(UsageScope::Turn)
-            .with_input_tokens(tokens.uncached_input(self.accounting))
-            .with_output_tokens(tokens.output)
+            .with_input_tokens(counted.input)
+            .with_output_tokens(counted.output)
             .with_cache_read_tokens(tokens.cached_read)
             .with_cache_write_tokens(tokens.cached_write)
             .with_reasoning_tokens(tokens.thought);
@@ -202,23 +252,90 @@ mod tests {
 
     use super::*;
 
+    fn counted(usage: Value, accounting: InputTokens) -> (u64, u64) {
+        let counted = TurnTokens::from_json(&usage).unwrap().counted(accounting);
+        (counted.input, counted.output)
+    }
+
     #[test]
     fn input_tokens_leave_out_the_cached_ones() {
         // Codex: input already excludes the cached part, and the total adds both.
-        let codex = TurnTokens::from_json(&json!({
+        let codex = json!({
             "totalTokens": 1100, "inputTokens": 600, "cachedReadTokens": 400, "outputTokens": 100
-        }))
-        .unwrap();
-        assert_eq!(codex.uncached_input(InputTokens::Detect), 600);
+        });
+        assert_eq!(counted(codex.clone(), InputTokens::Detect), (600, 100));
         // Gemini-style: input includes the cached part, and the total counts it once.
-        let gemini = TurnTokens::from_json(&json!({
+        let gemini = json!({
             "totalTokens": 1100, "inputTokens": 1000, "cachedReadTokens": 400, "outputTokens": 100
-        }))
-        .unwrap();
-        assert_eq!(gemini.uncached_input(InputTokens::Detect), 600);
-        assert_eq!(gemini.uncached_input(InputTokens::ExcludesCached), 1000);
-        assert_eq!(codex.uncached_input(InputTokens::IncludesCached), 200);
+        });
+        assert_eq!(counted(gemini.clone(), InputTokens::Detect), (600, 100));
+        assert_eq!(counted(gemini, InputTokens::ExcludesCached), (1000, 100));
+        assert_eq!(counted(codex, InputTokens::IncludesCached), (200, 100));
+        // Claude: input, output and both cache counts side by side.
+        let claude = json!({
+            "totalTokens": 19_600, "inputTokens": 6, "outputTokens": 94,
+            "cachedReadTokens": 18_000, "cachedWriteTokens": 1_500
+        });
+        assert_eq!(counted(claude, InputTokens::Detect), (6, 94));
         assert_eq!(TurnTokens::from_json(&json!({})), None);
+    }
+
+    #[test]
+    fn output_tokens_leave_out_the_reasoning_ones() {
+        // OpenAI-style: reasoning is part of the output, and the total counts it once.
+        let inside = json!({
+            "totalTokens": 1300, "inputTokens": 600, "cachedReadTokens": 400,
+            "outputTokens": 300, "thoughtTokens": 200
+        });
+        assert_eq!(counted(inside.clone(), InputTokens::Detect), (600, 100));
+        assert_eq!(counted(inside, InputTokens::ExcludesCached), (600, 100));
+        // Gemini: thoughts beside the output, cached tokens inside the input.
+        let beside = json!({
+            "totalTokens": 1150, "inputTokens": 1000, "cachedReadTokens": 400,
+            "outputTokens": 100, "thoughtTokens": 50
+        });
+        assert_eq!(counted(beside, InputTokens::Detect), (600, 100));
+        // A total that fits no reading leaves the counts as they are.
+        let odd = json!({
+            "totalTokens": 7, "inputTokens": 600, "cachedReadTokens": 400,
+            "outputTokens": 300, "thoughtTokens": 200
+        });
+        assert_eq!(counted(odd.clone(), InputTokens::Detect), (600, 300));
+        assert_eq!(counted(odd, InputTokens::IncludesCached), (200, 300));
+        // As many cached as reasoning tokens: either reading adds up, and the input decides.
+        let even = json!({
+            "totalTokens": 1500, "inputTokens": 1000, "cachedReadTokens": 200,
+            "outputTokens": 300, "thoughtTokens": 200
+        });
+        assert_eq!(counted(even.clone(), InputTokens::Detect), (800, 300));
+        assert_eq!(counted(even, InputTokens::ExcludesCached), (1000, 100));
+    }
+
+    #[test]
+    fn the_turns_report_counts_each_token_once() {
+        let mut usage = UsageTracker::new(OpenKind::New, InputTokens::Detect, false, None);
+        usage.begin_turn();
+        let turn = usage
+            .finish_turn(
+                Some(&json!({
+                    "totalTokens": 1300, "inputTokens": 600, "cachedReadTokens": 300,
+                    "cachedWriteTokens": 100, "outputTokens": 300, "thoughtTokens": 200
+                })),
+                Some("gpt-6-luna".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                turn.input_tokens,
+                turn.cache_read_tokens,
+                turn.cache_write_tokens,
+                turn.output_tokens,
+                turn.reasoning_tokens
+            ),
+            (600, 300, 100, 100, 200)
+        );
+        assert_eq!(turn.total_tokens(), 1300);
+        assert_eq!(turn.cost_micros, None);
     }
 
     #[test]

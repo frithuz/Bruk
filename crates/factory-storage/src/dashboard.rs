@@ -72,6 +72,9 @@ pub struct ProjectActivityRow {
     pub succeeded: u32,
     pub failed: u32,
     pub est_cost_cents: u64,
+    /// Some of `est_cost_cents` was worked out from list prices rather than billed.
+    #[serde(default)]
+    pub cost_is_estimate: bool,
     /// Chats with recorded usage (their tokens and cost are in the project's totals).
     #[serde(default)]
     pub chats: u32,
@@ -96,6 +99,9 @@ pub struct HighTokenRun {
     pub subtitle: String,
     pub tokens: u64,
     pub est_cost_cents: u64,
+    /// `est_cost_cents` was worked out from list prices rather than billed.
+    #[serde(default)]
+    pub cost_is_estimate: bool,
     pub duration_minutes: u32,
     pub outcome_note: String,
     /// A chat rather than a workflow run (`duration_minutes` is unknown).
@@ -355,15 +361,21 @@ impl DashboardDataset {
             chats: u32,
             tokens: u64,
             cost_cents: u64,
+            cost_is_estimate: bool,
         }
 
         let mut total_cost_cents = 0u64;
+        // The part of `total_cost_cents` worked out from list prices: the rest was billed.
+        let mut estimated_cost_cents = 0u64;
         let mut total_duration_ms = 0u64;
         let mut by_provider: BTreeMap<String, u64> = BTreeMap::new();
         let mut by_project: BTreeMap<String, ProjectTally> = BTreeMap::new();
 
         for run in runs {
+            let guard = &run.view.budget_guard;
             total_cost_cents = total_cost_cents.saturating_add(run.total_cost_cents);
+            estimated_cost_cents = estimated_cost_cents
+                .saturating_add(guard.estimated_cents.min(run.total_cost_cents));
             total_duration_ms = total_duration_ms.saturating_add(run.duration_ms);
             let prov_key = if run.provider.trim().is_empty() {
                 "Claude".to_owned()
@@ -384,10 +396,14 @@ impl DashboardDataset {
             proj.runs += 1;
             proj.tokens = proj.tokens.saturating_add(run.total_tokens);
             proj.cost_cents = proj.cost_cents.saturating_add(run.total_cost_cents);
+            proj.cost_is_estimate |= guard.cost_is_estimate;
         }
         for chat in chats {
             let cost_cents = factory_types::micros_to_cents(chat.cost_micros);
             total_cost_cents = total_cost_cents.saturating_add(cost_cents);
+            estimated_cost_cents = estimated_cost_cents.saturating_add(
+                factory_types::micros_to_cents(chat.estimated_cost_micros).min(cost_cents),
+            );
             *by_provider
                 .entry(chat.provider.label().to_owned())
                 .or_insert(0) += chat.tokens;
@@ -395,6 +411,7 @@ impl DashboardDataset {
             proj.chats += 1;
             proj.tokens = proj.tokens.saturating_add(chat.tokens);
             proj.cost_cents = proj.cost_cents.saturating_add(cost_cents);
+            proj.cost_is_estimate |= chat.cost_is_estimate;
         }
 
         let project_rows: Vec<ProjectActivityRow> = by_project
@@ -409,6 +426,7 @@ impl DashboardDataset {
                 succeeded: tally.succeeded,
                 failed: tally.failed,
                 est_cost_cents: tally.cost_cents,
+                cost_is_estimate: tally.cost_is_estimate,
                 chats: tally.chats,
             })
             .collect();
@@ -430,6 +448,7 @@ impl DashboardDataset {
                 subtitle: run.provider.clone(),
                 tokens: run.total_tokens,
                 est_cost_cents: run.total_cost_cents,
+                cost_is_estimate: run.view.budget_guard.cost_is_estimate,
                 duration_minutes: ((run.duration_ms as f64 / 60_000.0).ceil() as u32).max(1),
                 outcome_note: run.summary.clone(),
                 is_chat: false,
@@ -446,6 +465,7 @@ impl DashboardDataset {
                     subtitle: format!("Chat · {}", chat.provider.label()),
                     tokens: chat.tokens,
                     est_cost_cents: factory_types::micros_to_cents(chat.cost_micros),
+                    cost_is_estimate: chat.cost_is_estimate,
                     duration_minutes: 0,
                     outcome_note: if chat.deleted {
                         format!("{replies} · deleted")
@@ -507,7 +527,7 @@ impl DashboardDataset {
             issues_delta_prev: 0,
             prs_delta_prev: 0,
             tokens_delta_pct: 0,
-            billed_cost_cents: total_cost_cents,
+            billed_cost_cents: total_cost_cents.saturating_sub(estimated_cost_cents),
             working_time_tenths_hours: working_tenths,
             chart_max_tokens: chart_max,
             buckets: vec![("Recent".to_owned(), bucket_entries)],
@@ -702,6 +722,7 @@ impl DashboardDataset {
                         succeeded: 0,
                         failed: 0,
                         est_cost_cents: 0,
+                        cost_is_estimate: false,
                         chats: 0,
                     });
                 }
@@ -1045,6 +1066,7 @@ impl DashboardDataset {
                     succeeded: 28,
                     failed: 3,
                     est_cost_cents: 3910,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
                 ProjectActivityRow {
@@ -1057,6 +1079,7 @@ impl DashboardDataset {
                     succeeded: 11,
                     failed: 1,
                     est_cost_cents: 1240,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
                 ProjectActivityRow {
@@ -1069,6 +1092,7 @@ impl DashboardDataset {
                     succeeded: 7,
                     failed: 2,
                     est_cost_cents: 1170,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
             ],
@@ -1080,6 +1104,7 @@ impl DashboardDataset {
                     subtitle: "Upgrade react-native-reanimated".to_owned(),
                     tokens: 1_380_000,
                     est_cost_cents: 465,
+                    cost_is_estimate: false,
                     duration_minutes: 52,
                     outcome_note: "5 loop attempts".to_owned(),
                     is_chat: false,
@@ -1091,6 +1116,7 @@ impl DashboardDataset {
                     subtitle: "Issue #301 · Header casing".to_owned(),
                     tokens: 1_050_000,
                     est_cost_cents: 340,
+                    cost_is_estimate: false,
                     duration_minutes: 41,
                     outcome_note: "Failed after 5 attempts".to_owned(),
                     is_chat: false,
@@ -1102,6 +1128,7 @@ impl DashboardDataset {
                     subtitle: "Pricing pages refresh".to_owned(),
                     tokens: 860_000,
                     est_cost_cents: 210,
+                    cost_is_estimate: false,
                     duration_minutes: 24,
                     outcome_note: "Read 140 pages for context".to_owned(),
                     is_chat: false,
@@ -1231,6 +1258,7 @@ impl DashboardDataset {
                     succeeded: 24,
                     failed: 2,
                     est_cost_cents: 3320,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
                 ProjectActivityRow {
@@ -1243,6 +1271,7 @@ impl DashboardDataset {
                     succeeded: 9,
                     failed: 1,
                     est_cost_cents: 1080,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
                 ProjectActivityRow {
@@ -1255,6 +1284,7 @@ impl DashboardDataset {
                     succeeded: 7,
                     failed: 1,
                     est_cost_cents: 1090,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
             ],
@@ -1266,6 +1296,7 @@ impl DashboardDataset {
                     subtitle: "Migrate rate-limit buckets to v2".to_owned(),
                     tokens: 1_180_000,
                     est_cost_cents: 385,
+                    cost_is_estimate: false,
                     duration_minutes: 46,
                     outcome_note: "Succeeded on 3rd attempt".to_owned(),
                     is_chat: false,
@@ -1277,6 +1308,7 @@ impl DashboardDataset {
                     subtitle: "Typed deep-link routes".to_owned(),
                     tokens: 920_000,
                     est_cost_cents: 295,
+                    cost_is_estimate: false,
                     duration_minutes: 38,
                     outcome_note: "Succeeded · 1 review round".to_owned(),
                     is_chat: false,
@@ -1288,6 +1320,7 @@ impl DashboardDataset {
                     subtitle: "Weekly release notes pipeline".to_owned(),
                     tokens: 740_000,
                     est_cost_cents: 185,
+                    cost_is_estimate: false,
                     duration_minutes: 21,
                     outcome_note: "Succeeded on 1st attempt".to_owned(),
                     is_chat: false,
@@ -1414,6 +1447,7 @@ impl DashboardDataset {
                     succeeded: 20,
                     failed: 2,
                     est_cost_cents: 2980,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
                 ProjectActivityRow {
@@ -1426,6 +1460,7 @@ impl DashboardDataset {
                     succeeded: 8,
                     failed: 1,
                     est_cost_cents: 980,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
                 ProjectActivityRow {
@@ -1438,6 +1473,7 @@ impl DashboardDataset {
                     succeeded: 6,
                     failed: 1,
                     est_cost_cents: 940,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
             ],
@@ -1448,6 +1484,7 @@ impl DashboardDataset {
                 subtitle: "Propagate traceparent across gRPC proxies".to_owned(),
                 tokens: 1_040_000,
                 est_cost_cents: 325,
+                cost_is_estimate: false,
                 duration_minutes: 39,
                 outcome_note: "Succeeded on 2nd attempt".to_owned(),
                 is_chat: false,
@@ -1564,6 +1601,7 @@ impl DashboardDataset {
                     succeeded: 19,
                     failed: 2,
                     est_cost_cents: 2740,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
                 ProjectActivityRow {
@@ -1576,6 +1614,7 @@ impl DashboardDataset {
                     succeeded: 7,
                     failed: 1,
                     est_cost_cents: 840,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
                 ProjectActivityRow {
@@ -1588,6 +1627,7 @@ impl DashboardDataset {
                     succeeded: 6,
                     failed: 1,
                     est_cost_cents: 890,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
             ],
@@ -1599,6 +1639,7 @@ impl DashboardDataset {
                     subtitle: "Issue #329 · Forwarded header canonicalization".to_owned(),
                     tokens: 940_000,
                     est_cost_cents: 305,
+                    cost_is_estimate: false,
                     duration_minutes: 36,
                     outcome_note: "Waiting in Inbox for review".to_owned(),
                     is_chat: false,
@@ -1610,6 +1651,7 @@ impl DashboardDataset {
                     subtitle: "React Native 0.78 worklet cleanup".to_owned(),
                     tokens: 810_000,
                     est_cost_cents: 260,
+                    cost_is_estimate: false,
                     duration_minutes: 29,
                     outcome_note: "Waiting in Inbox for answer".to_owned(),
                     is_chat: false,
@@ -1703,6 +1745,7 @@ impl DashboardDataset {
                     succeeded: 91,
                     failed: 9,
                     est_cost_cents: 12950,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
                 ProjectActivityRow {
@@ -1715,6 +1758,7 @@ impl DashboardDataset {
                     succeeded: 35,
                     failed: 4,
                     est_cost_cents: 4140,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
                 ProjectActivityRow {
@@ -1727,6 +1771,7 @@ impl DashboardDataset {
                     succeeded: 26,
                     failed: 5,
                     est_cost_cents: 4090,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
             ],
@@ -1738,6 +1783,7 @@ impl DashboardDataset {
                     subtitle: "Upgrade react-native-reanimated".to_owned(),
                     tokens: 1_380_000,
                     est_cost_cents: 465,
+                    cost_is_estimate: false,
                     duration_minutes: 52,
                     outcome_note: "5 loop attempts".to_owned(),
                     is_chat: false,
@@ -1749,6 +1795,7 @@ impl DashboardDataset {
                     subtitle: "Migrate rate-limit buckets to v2".to_owned(),
                     tokens: 1_180_000,
                     est_cost_cents: 385,
+                    cost_is_estimate: false,
                     duration_minutes: 46,
                     outcome_note: "Succeeded on 3rd attempt".to_owned(),
                     is_chat: false,
@@ -1760,6 +1807,7 @@ impl DashboardDataset {
                     subtitle: "Issue #301 · Header casing".to_owned(),
                     tokens: 1_050_000,
                     est_cost_cents: 340,
+                    cost_is_estimate: false,
                     duration_minutes: 41,
                     outcome_note: "Failed after 5 attempts".to_owned(),
                     is_chat: false,
@@ -1867,6 +1915,7 @@ impl DashboardDataset {
                     succeeded: 74,
                     failed: 8,
                     est_cost_cents: 10820,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
                 ProjectActivityRow {
@@ -1879,6 +1928,7 @@ impl DashboardDataset {
                     succeeded: 31,
                     failed: 3,
                     est_cost_cents: 3650,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
                 ProjectActivityRow {
@@ -1891,6 +1941,7 @@ impl DashboardDataset {
                     succeeded: 22,
                     failed: 4,
                     est_cost_cents: 3410,
+                    cost_is_estimate: false,
                     chats: 0,
                 },
             ],
@@ -1901,6 +1952,7 @@ impl DashboardDataset {
                 subtitle: "Support OAuth 2.1 PKCE token exchange".to_owned(),
                 tokens: 1_240_000,
                 est_cost_cents: 410,
+                cost_is_estimate: false,
                 duration_minutes: 49,
                 outcome_note: "Succeeded on 2nd attempt".to_owned(),
                 is_chat: false,
@@ -2029,6 +2081,86 @@ mod tests {
     use super::*;
 
     #[test]
+    fn estimated_costs_are_marked_and_left_out_of_what_was_billed() {
+        use factory_types::ProviderKind;
+        use factory_workflows::workflow_run::{RunExecutionState, WorkflowRunViewData};
+
+        use crate::storage::{PersistedChatUsage, PersistedWorkflowRun};
+        // A run with a billed Claude step (10 cents) and an estimated Codex step (30 cents).
+        let mut view = WorkflowRunViewData::empty("", "");
+        view.budget_guard.spent_cents = 40;
+        view.budget_guard.cost_is_estimate = true;
+        view.budget_guard.estimated_cents = 30;
+        let run = |id: &str, project: &str, view: WorkflowRunViewData| PersistedWorkflowRun {
+            id: id.to_owned(),
+            project_id: 1,
+            project_name: project.to_owned(),
+            workflow_id: "fix".to_owned(),
+            workflow_name: "Fix issue".to_owned(),
+            run_number: 1,
+            status: RunExecutionState::Succeeded,
+            provider: "Claude".to_owned(),
+            issue_number: None,
+            branch_name: String::new(),
+            total_tokens: 10_000,
+            total_cost_cents: 40,
+            duration_ms: 120_000,
+            summary: "Done".to_owned(),
+            view,
+            started_at: 1,
+            finished_at: Some(2),
+        };
+        // A chat on a Claude subscription: all of it at list prices.
+        let chat = PersistedChatUsage {
+            chat_id: "a".to_owned(),
+            project_name: "web".to_owned(),
+            title: "Chat a".to_owned(),
+            provider: ProviderKind::Claude,
+            tokens: 25_000,
+            cost_micros: 120_000,
+            turns: 2,
+            last_recorded_at: 3,
+            deleted: false,
+            cost_is_estimate: true,
+            estimated_cost_micros: 120_000,
+        };
+        let runs = [
+            run("estimated", "api", view),
+            run("billed", "api", WorkflowRunViewData::empty("", "")),
+        ];
+        let dataset = DashboardDataset::from_usage(&runs, &[chat]);
+        let snap = dataset.snapshot(&DashboardQuery::default(), &[], &[]);
+
+        assert_eq!(snap.est_cost_cents, 92);
+        assert_eq!(snap.billed_cost_cents, 92 - 30 - 12);
+        let rows: Vec<(&str, u64, bool)> = snap
+            .project_rows
+            .iter()
+            .map(|r| {
+                (
+                    r.project_name.as_str(),
+                    r.est_cost_cents,
+                    r.cost_is_estimate,
+                )
+            })
+            .collect();
+        assert_eq!(rows, vec![("api", 80, true), ("web", 12, true)]);
+        let heaviest: Vec<(&str, bool)> = snap
+            .highest_token_runs
+            .iter()
+            .map(|r| (r.title.as_str(), r.cost_is_estimate))
+            .collect();
+        assert_eq!(
+            heaviest,
+            vec![
+                ("Chat a", true),
+                ("Fix issue #1", true),
+                ("Fix issue #1", false)
+            ]
+        );
+    }
+
+    #[test]
     fn chat_usage_counts_toward_every_dashboard_total() {
         use factory_types::ProviderKind;
         use factory_workflows::workflow_run::{RunExecutionState, WorkflowRunViewData};
@@ -2065,6 +2197,7 @@ mod tests {
                 last_recorded_at: 3,
                 deleted,
                 cost_is_estimate: false,
+                estimated_cost_micros: 0,
             };
         let chats = vec![
             chat("a", "api", ProviderKind::Claude, 25_000, 120_000, false),

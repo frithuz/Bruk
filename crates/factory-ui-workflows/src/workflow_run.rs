@@ -1653,7 +1653,7 @@ fn budget_guard_card(run: &WorkflowRunViewData) -> impl IntoElement {
     let fill_fraction = guard.ratio().clamp(0.04, 1.0);
     let checked = guard.pause_when_reached;
 
-    view()
+    let mut card = view()
         .p(px(12.0))
         .rounded(px(9.0))
         .border_1()
@@ -1704,48 +1704,56 @@ fn budget_guard_card(run: &WorkflowRunViewData) -> impl IntoElement {
                         .rounded_full()
                         .bg(palette::nav_active_bg()),
                 ),
-        )
-        .child(
-            button()
-                .test_id("wf-run-budget-pause")
-                .accessibility_label("Pause the run if the budget is reached")
-                .on_press(store::toggle_workflow_run_budget_pause)
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .active(|s| s.opacity(0.8))
-                .child(
-                    view()
-                        .w(px(15.0))
-                        .h(px(15.0))
-                        .flex_shrink_0()
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(if checked {
-                            palette::nav_active_bg()
-                        } else {
-                            palette::border_color()
-                        })
-                        .bg(if checked {
-                            palette::nav_active_bg()
-                        } else {
-                            palette::control_bg()
-                        })
-                        .items_center()
-                        .justify_center()
-                        .child(if checked {
-                            icons::check(palette::nav_active_fg()).into_element()
-                        } else {
-                            view().into_element()
-                        }),
-                )
-                .child(
-                    text("Pause the run if the budget is reached")
-                        .flex_1()
-                        .text_size(px(11.5))
-                        .text_color(palette::text_secondary()),
-                ),
-        )
+        );
+    if let Some(note) = guard.estimate_note() {
+        card = card.child(
+            text(note)
+                .test_id("wf-run-budget-estimate")
+                .text_size(px(11.0))
+                .text_color(palette::text_muted()),
+        );
+    }
+    card.child(
+        button()
+            .test_id("wf-run-budget-pause")
+            .accessibility_label("Pause the run if the budget is reached")
+            .on_press(store::toggle_workflow_run_budget_pause)
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .active(|s| s.opacity(0.8))
+            .child(
+                view()
+                    .w(px(15.0))
+                    .h(px(15.0))
+                    .flex_shrink_0()
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(if checked {
+                        palette::nav_active_bg()
+                    } else {
+                        palette::border_color()
+                    })
+                    .bg(if checked {
+                        palette::nav_active_bg()
+                    } else {
+                        palette::control_bg()
+                    })
+                    .items_center()
+                    .justify_center()
+                    .child(if checked {
+                        icons::check(palette::nav_active_fg()).into_element()
+                    } else {
+                        view().into_element()
+                    }),
+            )
+            .child(
+                text("Pause the run if the budget is reached")
+                    .flex_1()
+                    .text_size(px(11.5))
+                    .text_color(palette::text_secondary()),
+            ),
+    )
 }
 
 fn next_callout_card(title: &str, body: &str) -> impl IntoElement {

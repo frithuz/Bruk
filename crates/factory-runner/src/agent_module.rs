@@ -664,6 +664,13 @@ pub(crate) fn execute_module_step(
     cursor.total_tokens = cursor.total_tokens.saturating_add(tokens_used);
     cursor.total_cost_cents = cursor.total_cost_cents.saturating_add(cost_cents);
     cursor.cost_is_estimate |= cost_is_estimate;
+    if cost_is_estimate {
+        cursor.estimated_cost_cents = cursor.estimated_cost_cents.saturating_add(cost_cents);
+    }
+    if tokens_used > 0 && cost_micros.is_none() {
+        let model = usage.as_ref().and_then(|usage| usage.model.as_deref());
+        transcript.notice(cursor, uncounted_cost_notice(label, model));
+    }
 
     let mcp_blocking = std::mem::take(&mut transcript.mcp_blocking);
     if mcp_blocking.is_empty() && !stopped {
@@ -746,6 +753,19 @@ pub(crate) fn execute_module_step(
         stderr,
         output,
     })
+}
+
+/// Says why a step that used tokens adds nothing to the run's cost: the agent reported none,
+/// and Bruk has no price for the model to estimate it from.
+fn uncounted_cost_notice(agent: &str, model: Option<&str>) -> String {
+    match model {
+        Some(model) => format!(
+            "{agent} reported no cost for this step and Bruk has no price for {model}, so the run's cost leaves it out."
+        ),
+        None => format!(
+            "{agent} reported no cost for this step or which model it used, so the run's cost leaves it out."
+        ),
+    }
 }
 
 fn send_stopped(cursor: &ExecutionCursor<'_>, step_index: usize, started: Instant) {
