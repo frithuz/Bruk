@@ -7,16 +7,22 @@
 //! is showing.
 //!
 //! Every call into the host blocks, so each runs on a worker thread and its answer is applied on
-//! the UI thread. Installs and sign-ins are followed while they run: their progress, the page to
-//! sign in at and the device code are read every quarter second. Pages are kept in a signal of
-//! their own, so following an install doesn't draw the rest of the app again.
+//! the UI thread. Status checks (BRUK-37) go through the host's `refresh_status`, whose sequence
+//! numbers drop an answer that a newer check overtook. They replace the CLI's probes for an agent
+//! on its module: at launch, when the page opens, on Check Again, and after installs, sign-ins and
+//! settings changes. What each check finds is kept in Preferences for the agent's row, and the
+//! models it lists fill the agent's pickers. Installs and sign-ins are followed while they run:
+//! their progress, the page to sign in at and the device code are read every quarter second.
+//! Pages are kept in a signal of their own, so following an install doesn't draw the rest of the
+//! app again.
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, mpsc},
     time::Duration,
 };
 
+use factory_config::AgentModuleCheck;
 use factory_module_api::{
     CancelToken, Module, ModuleError, ProgressReport, ProgressSink,
     agent::{
@@ -25,14 +31,14 @@ use factory_module_api::{
     },
     secret::SecretString,
     services::SettingsScope,
-    settings::{FieldProblem, SettingActionOutcome, SettingsMap, SettingsSchema},
+    settings::{FieldProblem, SelectChoice, SettingActionOutcome, SettingsMap, SettingsSchema},
 };
 use factory_modules::{BrowserOpener, HostError, ModuleHost, SignInProgress};
-use factory_types::ProviderKind;
+use factory_types::{ClaudeModelOption, ProviderKind};
 use nsh_core::prelude::*;
 use serde_json::Value;
 
-use crate::{module_host, spawn_blocking_task};
+use crate::{module_host, spawn_blocking_task, state};
 
 /// How often a running install or sign-in is read again.
 const FOLLOW_EVERY: Duration = Duration::from_millis(250);
@@ -63,7 +69,8 @@ pub struct AgentModulePage {
     pub signing_out: bool,
     pub error: Option<String>,
     pub feedback: Option<String>,
-    status_generation: u64,
+    /// A check the user asked for hasn't answered yet, so the answer that lands says what it found.
+    explicit_check: bool,
     host_waited: Duration,
 }
 
@@ -261,35 +268,222 @@ pub fn load_agent_module_page(provider: ProviderKind) {
     );
 }
 
-/// Asks the module again whether the agent is installed and signed in.
+/// Asks the module again whether the agent is installed and signed in, as Bruk does by itself:
+/// when the page opens, and after an install, sign-in or settings change.
 pub fn refresh_agent_module_status(provider: ProviderKind) {
-    let Ok(host) = host_for(provider) else {
-        return;
+    check_status(provider, false);
+}
+
+/// Checks whether the agent is installed and signed in because the user asked (Check Again, or
+/// Test): the page says what the check found, and the result is saved.
+pub fn check_agent_module_status(provider: ProviderKind) {
+    check_status(provider, true);
+}
+
+/// Checks a module-backed agent at launch, in place of probing its CLI, once the module host has
+/// started.
+pub(crate) fn check_agent_module_on_launch(provider: ProviderKind) {
+    check_when_host_starts(provider, Duration::ZERO);
+}
+
+fn check_when_host_starts(provider: ProviderKind, waited: Duration) {
+    match host_for(provider) {
+        Err(Unavailable::Starting(_)) if waited < HOST_START_WAIT => {
+            Owner::detached().run(|| {
+                set_timeout(HOST_START_POLL, move || {
+                    check_when_host_starts(provider, waited + HOST_START_POLL)
+                });
+            });
+        }
+        Err(Unavailable::Starting(_)) => {}
+        _ => refresh_agent_module_status(provider),
+    }
+}
+
+fn check_status(provider: ProviderKind, explicit: bool) {
+    let host = match host_for(provider) {
+        Ok(host) => host,
+        Err(Unavailable::Missing(reason)) => {
+            record_check(
+                provider,
+                AgentModuleCheck::CheckFailed { message: reason },
+                None,
+                explicit,
+            );
+            if explicit {
+                load_agent_module_page(provider);
+            }
+            return;
+        }
+        // The page waits for the host and says so.
+        Err(Unavailable::Starting(_)) => {
+            if explicit {
+                load_agent_module_page(provider);
+            }
+            return;
+        }
     };
-    let mut generation = 0;
     update_page(provider, |page| {
-        page.status_generation += 1;
-        generation = page.status_generation;
         page.checking_status = true;
+        if explicit {
+            page.explicit_check = true;
+            page.error = None;
+            page.feedback = None;
+        }
     });
     let slug = provider.slug();
     in_background(
-        move || host.status(slug),
-        move |status| {
-            update_page(provider, |page| {
-                if page.status_generation != generation {
-                    return;
-                }
-                page.checking_status = false;
-                match status {
-                    Ok(status) => page.status = Some(status),
-                    Err(err) => {
-                        page.error = Some(format!("Bruk couldn't check the agent's status: {err}"))
-                    }
-                }
-            });
+        move || {
+            let (answer, answered) = mpsc::channel();
+            match host.refresh_status(slug, move |status| drop(answer.send(status))) {
+                // No answer means a newer check overtook this one; the newer one's is shown.
+                Ok(_) => answered.recv().ok(),
+                Err(err) => Some(Err(err)),
+            }
+        },
+        move |answer| {
+            if let Some(status) = answer {
+                apply_status(provider, status);
+            }
         },
     );
+}
+
+/// Shows a check's answer on the page, saying what it found when the user asked for it, and keeps
+/// it for the agent's row.
+fn apply_status(provider: ProviderKind, status: Result<AgentStatus, HostError>) {
+    let mut explicit = false;
+    update_page(provider, |page| {
+        page.checking_status = false;
+        explicit = std::mem::take(&mut page.explicit_check);
+        let name = page.name(provider);
+        match &status {
+            Ok(status) => {
+                if explicit {
+                    match check_feedback(&name, status) {
+                        Ok(feedback) => page.feedback = Some(feedback),
+                        Err(error) => page.error = Some(error),
+                    }
+                }
+                page.status = Some(status.clone());
+            }
+            Err(err) => page.error = Some(format!("Bruk couldn't check the agent's status: {err}")),
+        }
+    });
+    let models = status
+        .as_ref()
+        .ok()
+        .map(|status| model_options(&status.available_models));
+    record_check(provider, module_check(&status), models, explicit);
+}
+
+/// What a check the user asked for says it found: feedback when the agent can run, an error when
+/// it can't.
+fn check_feedback(name: &str, status: &AgentStatus) -> Result<String, String> {
+    let Some(version) = status.install.usable_version() else {
+        return Err(match &status.install {
+            InstallStatus::Installing { .. } => format!("{name} is still installing."),
+            InstallStatus::Error { message, .. } => message.clone(),
+            _ => format!("{name} isn\u{2019}t installed."),
+        });
+    };
+    Ok(match &status.auth {
+        AuthStatus::SignedIn {
+            account_label: Some(account),
+            ..
+        } => format!("Verified {name} {version}, signed in as {account}."),
+        AuthStatus::SignedIn { .. } => format!("Verified {name} {version}, signed in."),
+        AuthStatus::SignedOut { .. } => {
+            format!("Found {name} {version}, but it isn\u{2019}t signed in.")
+        }
+        AuthStatus::Unknown { reason, .. } => format!("Found {name} {version}. {reason}"),
+        _ => format!("Found {name} {version}."),
+    })
+}
+
+/// What a check found, as Preferences keeps it.
+fn module_check(status: &Result<AgentStatus, HostError>) -> AgentModuleCheck {
+    let status = match status {
+        Ok(status) => status,
+        Err(err) => {
+            return AgentModuleCheck::CheckFailed {
+                message: err.to_string(),
+            };
+        }
+    };
+    let Some(version) = status.install.usable_version().map(str::to_owned) else {
+        return match &status.install {
+            InstallStatus::Installing { .. } => AgentModuleCheck::Installing,
+            InstallStatus::Error { message, .. } => AgentModuleCheck::InstallFailed {
+                message: message.clone(),
+            },
+            _ => AgentModuleCheck::NotInstalled,
+        };
+    };
+    match &status.auth {
+        AuthStatus::SignedIn {
+            account_label,
+            plan,
+            ..
+        } => AgentModuleCheck::Ready {
+            version,
+            account: account_label.clone(),
+            plan: plan.clone(),
+        },
+        AuthStatus::SignedOut { .. } => AgentModuleCheck::SignedOut { version },
+        _ => AgentModuleCheck::SignInUnknown { version },
+    }
+}
+
+/// The models a module listed, as the model pickers take them.
+fn model_options(models: &[SelectChoice]) -> Vec<ClaudeModelOption> {
+    models
+        .iter()
+        .map(|model| ClaudeModelOption {
+            value: model.value.clone(),
+            resolved_model: model.value.clone(),
+            display_name: model.label.clone(),
+            description: model.description.clone().unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// Keeps what a check found in Preferences, for the agent's row and the next launch, and puts the
+/// models the module listed in the agent's pickers. It is saved when it changed, and after every
+/// check the user asked for.
+fn record_check(
+    provider: ProviderKind,
+    check: AgentModuleCheck,
+    models: Option<Vec<ClaudeModelOption>>,
+    explicit: bool,
+) {
+    let slug = provider.slug();
+    let differs = state().with_untracked(|s| {
+        let prefs = &s.preferences;
+        prefs.uses_agent_module(provider)
+            && (prefs.agent_modules.last_check(slug) != Some(&check)
+                || models.as_ref().is_some_and(|models| {
+                    prefs
+                        .cli_account_for(provider)
+                        .is_some_and(|account| &account.available_models != models)
+                }))
+    });
+    if !differs && !explicit {
+        return;
+    }
+    state().update(|s| {
+        // The switch was turned off while the module was asked: the CLI's probe has the row back.
+        if !s.preferences.uses_agent_module(provider) {
+            return;
+        }
+        let changed = s.preferences.agent_modules.record_check(slug, check);
+        if let Some(models) = models {
+            s.preferences.set_agent_module_models(provider, models);
+        }
+        if changed || explicit {
+            s.persist_preferences();
+        }
+    });
 }
 
 fn reload_schema(provider: ProviderKind) {
@@ -377,11 +571,16 @@ pub fn set_agent_module_setting(provider: ProviderKind, field_id: &str, value: O
             })
         },
         move |saved| {
+            let ok = saved.is_ok();
             update_page(provider, |page| match saved {
                 Ok(()) => {}
                 Err(HostError::InvalidSettings(problems)) => page.problems = problems,
                 Err(err) => page.error = Some(format!("Bruk couldn't save the settings: {err}")),
             });
+            // A setting can change whether the agent can run (a pinned version, a gateway).
+            if ok {
+                refresh_agent_module_status(provider);
+            }
         },
     );
 }
@@ -614,7 +813,10 @@ pub fn pin_agent_module_version(provider: ProviderKind, version: Option<String>)
     let slug = provider.slug();
     in_background(
         move || host.pin_version(slug, version),
-        move |result| apply_install_change(provider, result),
+        move |result| {
+            apply_install_change(provider, result);
+            refresh_agent_module_status(provider);
+        },
     );
 }
 
@@ -863,6 +1065,7 @@ pub fn sign_out_agent_module(provider: ProviderKind) {
                     Err(err) => page.error = Some(format!("Couldn't sign out: {err}")),
                 }
             });
+            refresh_agent_module_status(provider);
         },
     );
 }

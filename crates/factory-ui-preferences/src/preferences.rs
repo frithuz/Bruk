@@ -309,7 +309,7 @@ fn providers_left_rail(
                     prefs.claude.id.clone(),
                     ProviderKind::Claude.badge(),
                     prefs.claude.display_name.clone(),
-                    prefs.claude.list_subtitle(),
+                    prefs.agent_list_subtitle(&prefs.claude),
                     selected_id == prefs.claude.id && !is_adding_account,
                     active_editor,
                     add_menu_open,
@@ -322,7 +322,7 @@ fn providers_left_rail(
                     codex.id.clone(),
                     ProviderKind::Codex.badge(),
                     codex.display_name.clone(),
-                    codex.list_subtitle(),
+                    prefs.agent_list_subtitle(codex),
                     selected_id == codex.id && !is_adding_account,
                     active_editor,
                     add_menu_open,
@@ -344,7 +344,7 @@ fn providers_left_rail(
                     antigravity.id.clone(),
                     ProviderKind::Antigravity.badge(),
                     antigravity.display_name.clone(),
-                    antigravity.list_subtitle(),
+                    prefs.agent_list_subtitle(antigravity),
                     selected_id == antigravity.id && !is_adding_account,
                     active_editor,
                     add_menu_open,
@@ -1373,24 +1373,44 @@ fn module_detail_header(provider: ProviderKind) -> impl IntoElement {
                     view()
                         .flex_row()
                         .items_center()
-                        .gap(px(5.0))
-                        .test_id(&format!("prefs-{}-module-readiness", provider.slug()))
-                        .child(when(
-                            move || ready,
-                            || icons::check(palette::success_text()),
-                        ))
+                        .gap(px(10.0))
+                        .child(module_readiness(provider, state, ready))
                         .child(
-                            text(state)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if ready {
-                                    palette::success_text()
+                            secondary_button(
+                                if page.checking_status {
+                                    "Checking\u{2026}"
                                 } else {
-                                    palette::text_muted()
-                                }),
+                                    "Check Again"
+                                },
+                                move || store::check_agent_module_status(provider),
+                            )
+                            .test_id(&format!("prefs-{}-module-check", provider.slug())),
                         ),
                 )
         }))
+}
+
+/// Whether a module-backed agent is ready, beside its name.
+fn module_readiness(provider: ProviderKind, state: String, ready: bool) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .test_id(&format!("prefs-{}-module-readiness", provider.slug()))
+        .child(when(
+            move || ready,
+            || icons::check(palette::success_text()),
+        ))
+        .child(
+            text(state)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if ready {
+                    palette::success_text()
+                } else {
+                    palette::text_muted()
+                }),
+        )
 }
 
 fn cli_usage_card(

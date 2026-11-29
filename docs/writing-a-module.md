@@ -271,8 +271,10 @@ A few capabilities change what Bruk does:
 
 `status` reports an `AgentStatus`: whether the agent is installed (`InstallStatus`), whether it is
 signed in (`AuthStatus`), the models it offers, and any warnings. Bruk calls it whenever it needs
-to know, off the UI thread, and ignores answers that come back after a newer call, so it can run
-probes.
+to know (at launch, when the agent's page opens, on Check Again, and after an install, sign-in or
+settings change), off the UI thread, and ignores answers that come back after a newer call, so it
+can run probes. The models fill the agent's model pickers, and what the call found is saved for
+the agent's row in Preferences › Providers.
 
 When the agent isn't installed and the module can install it, return
 `InstallStatus::NotInstalled` with a `DownloadPreview`: what will be downloaded, from where, how
