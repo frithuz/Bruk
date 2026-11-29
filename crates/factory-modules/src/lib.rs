@@ -50,6 +50,7 @@ mod process;
 mod redaction;
 #[cfg(test)]
 mod redaction_tests;
+mod routing;
 #[cfg(test)]
 mod sandbox_tests;
 mod session;
@@ -70,6 +71,7 @@ pub use error::HostError;
 pub use host::{AgentInfo, ModuleFailure, ModuleHost, ModuleHostConfig};
 pub use notification::{NotificationSink, SetupItem};
 pub use process::{INTERNAL_ENV_PREFIXES, INTERNAL_ENV_VARS};
+pub use routing::{AgentModules, sandbox_mode};
 pub use session::{
     HostSession, MAX_REFUSAL_RECOVERIES, Refusal, SessionEventSink, SessionRequest, TurnOutcome,
 };

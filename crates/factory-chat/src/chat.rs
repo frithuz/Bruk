@@ -13,6 +13,12 @@
 //! A chat works either in the project checkout or in its own git worktree (a new branch from
 //! `HEAD`, created before the first turn and kept for the chat's life). After each turn Bruk
 //! reads how the agent's context window is filled ([`query_chat_context`]).
+//!
+//! An agent whose "Use the new agent module" switch is on ([`ChatTurnRequest::agent_modules`])
+//! runs its turns through its agent module instead (`chat_module`): one session per turn
+//! through the module host, reopening the chat's own session after the first, with messages sent
+//! during a reply steering it ([`ChatTurnControl::push_message`]) and the context window taken
+//! from the agent's usage reports.
 
 use std::{
     collections::BTreeMap,
@@ -33,28 +39,31 @@ use serde_json::Value;
 use thiserror::Error;
 
 use factory_config::mcp::{
-    ANTIGRAVITY_LOG_FILE, McpFailureTracker, McpOrigin, McpProblem, ResolvedMcpSet,
-    antigravity_log_failures, claude_init_failures, codex_stderr_failure, load_project_mcp,
+    ANTIGRAVITY_LOG_FILE, McpFailureTracker, McpOrigin, McpProblem, ProjectMcpState,
+    ResolvedMcpSet, antigravity_log_failures, claude_init_failures, codex_stderr_failure,
+    load_project_mcp,
 };
+use factory_module_api::CancelToken;
+use factory_modules::AgentModules;
 use factory_providers::{claude_settings::ClaudeSpawnSettings, codex_settings::CodexSpawnSettings};
 use factory_secrets::{
-    CancellationToken, ChatSecretsCache, SecretProblem, SecretRedactor, SecretResolver,
-    StreamingRedactor,
+    CancellationToken, ChatSecretsCache, ResolvedSecrets, SecretProblem, SecretRedactor,
+    SecretResolver, StreamingRedactor,
 };
 use factory_types::{ProjectId, ProjectSandboxMode, ProviderKind, terminate_process_tree};
 use factory_workflows::{
     definitions::{AgentTaskStepDef, BrukCatalog},
     step_context::{
-        ISOLATED_CODEX_HOME_DIR, StepContextError, StepMcpScope, StepSecretsDelivery,
-        TemplateContext, apply_antigravity_secrets_delivery, apply_claude_secrets_delivery,
-        apply_codex_secrets_delivery, build_isolated_antigravity_spawn_plan,
-        build_isolated_claude_spawn_plan, build_isolated_codex_spawn_plan, compile_step_context,
-        materialize_step_context,
+        ISOLATED_CODEX_HOME_DIR, StepContextBundle, StepContextError, StepMcpScope,
+        StepSecretsDelivery, TemplateContext, apply_antigravity_secrets_delivery,
+        apply_claude_secrets_delivery, apply_codex_secrets_delivery,
+        build_isolated_antigravity_spawn_plan, build_isolated_claude_spawn_plan,
+        build_isolated_codex_spawn_plan, compile_step_context, materialize_step_context,
     },
 };
 
 use crate::chat_attachment::{
-    ChatAttachment, ChatAttachmentUpload, claude_inline_images, claude_user_message_line,
+    ChatAttachment, ChatAttachmentUpload, claude_user_message_line, inline_images,
     prompt_with_attachments, stage_chat_attachments,
 };
 
@@ -68,12 +77,18 @@ const TOOL_DETAIL_MAX_CHARS: usize = 200;
 /// The most of a tool call's full input or output a transcript keeps (characters). Longer
 /// text keeps its start and its end, with a note saying how much was left out between them.
 const TOOL_FULL_MAX_CHARS: usize = 256 * 1024;
-const ERROR_MAX_CHARS: usize = 600;
+pub(crate) const ERROR_MAX_CHARS: usize = 600;
 const BRANCH_SLUG_MAX_CHARS: usize = 40;
 const CONTEXT_GROUP_MAX_ITEMS: usize = 50;
 /// The id Bruk gives its `get_context_usage` control request to Claude Code.
 const CONTEXT_REQUEST_ID: &str = "bruk_context_usage";
 const CONTEXT_QUERY_TIMEOUT: Duration = Duration::from_secs(45);
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Where a chat session's latest turn stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -300,11 +315,23 @@ impl UsageCount {
 pub struct ChatUsageDelta {
     pub tokens: u64,
     pub cost_micros: u64,
+    /// `cost_micros` was worked out from list prices rather than billed (an agent module said so,
+    /// as Claude's does on a subscription).
+    pub cost_is_estimate: bool,
 }
 
 impl ChatUsageDelta {
     pub fn is_zero(self) -> bool {
         self.tokens == 0 && self.cost_micros == 0
+    }
+
+    /// Both together: tokens and costs added up, an estimate if either cost is one.
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            tokens: self.tokens.saturating_add(other.tokens),
+            cost_micros: self.cost_micros.saturating_add(other.cost_micros),
+            cost_is_estimate: self.cost_is_estimate || other.cost_is_estimate,
+        }
     }
 }
 
@@ -393,6 +420,40 @@ impl ChatContextUsage {
             autocompact_at: None,
             has_breakdown: false,
             live: true,
+            captured_at: now,
+        }
+    }
+
+    /// A reading an agent module reported with its usage: how many tokens the window holds and
+    /// its size, without a breakdown.
+    pub fn from_window(
+        used_tokens: u64,
+        window_tokens: u64,
+        model: Option<String>,
+        now: i64,
+    ) -> Self {
+        Self {
+            model,
+            used_tokens,
+            window_tokens,
+            categories: vec![
+                ChatContextCategory {
+                    id: "messages".to_owned(),
+                    name: "Messages".to_owned(),
+                    tokens: used_tokens,
+                    kind: ChatContextKind::Used,
+                },
+                ChatContextCategory {
+                    id: "free".to_owned(),
+                    name: "Free space".to_owned(),
+                    tokens: window_tokens.saturating_sub(used_tokens),
+                    kind: ChatContextKind::Free,
+                },
+            ],
+            groups: Vec::new(),
+            autocompact_at: None,
+            has_breakdown: false,
+            live: false,
             captured_at: now,
         }
     }
@@ -492,6 +553,10 @@ pub struct ChatSession {
     /// The provider CLI's own session (Claude session id, Codex thread id) each turn resumes.
     #[serde(default)]
     pub provider_session_id: Option<String>,
+    /// `provider_session_id` is a session of the agent's module rather than of its CLI. Each
+    /// keeps its sessions apart, so a turn only reopens one its own path started.
+    #[serde(default)]
+    pub provider_session_via_module: bool,
     #[serde(default)]
     pub entries: Vec<ChatEntry>,
     #[serde(default)]
@@ -502,6 +567,9 @@ pub struct ChatSession {
     /// What the chat's turns cost, in millionths of a dollar.
     #[serde(default)]
     pub total_cost_micros: u64,
+    /// Some of `total_cost_micros` was worked out from list prices rather than billed.
+    #[serde(default)]
+    pub cost_is_estimate: bool,
     #[serde(default)]
     pub provider_totals: ChatProviderTotals,
     #[serde(default)]
@@ -570,10 +638,12 @@ impl ChatSession {
             reasoning_effort: None,
             sandbox,
             provider_session_id: None,
+            provider_session_via_module: false,
             entries: Vec::new(),
             status: ChatSessionStatus::Idle,
             total_tokens: 0,
             total_cost_micros: 0,
+            cost_is_estimate: false,
             provider_totals: ChatProviderTotals::default(),
             workspace: ChatWorkspace::Checkout,
             worktree: None,
@@ -717,7 +787,10 @@ impl ChatSession {
         let mut delta = ChatUsageDelta::default();
         match event {
             ChatEvent::TurnStarted => self.status = ChatSessionStatus::Running,
-            ChatEvent::ProviderSessionStarted { session_id } => {
+            ChatEvent::ProviderSessionStarted {
+                session_id,
+                via_module,
+            } => {
                 let session_id = session_id.trim();
                 if !session_id.is_empty() {
                     if self.provider_session_id.as_deref() != Some(session_id) {
@@ -725,7 +798,29 @@ impl ChatSession {
                         self.provider_totals = ChatProviderTotals::default();
                     }
                     self.provider_session_id = Some(session_id.to_owned());
+                    self.provider_session_via_module = *via_module;
                 }
+            }
+            ChatEvent::Steered { text } => {
+                if text.trim().is_empty() {
+                    return delta;
+                }
+                self.finish_streaming();
+                self.entries.push(ChatEntry::User {
+                    text: text.trim().to_owned(),
+                    sent_at: now,
+                    attachments: Vec::new(),
+                });
+            }
+            ChatEvent::Notice { text } => {
+                if text.trim().is_empty() {
+                    return delta;
+                }
+                self.finish_streaming();
+                self.entries.push(ChatEntry::Notice {
+                    text: text.trim().to_owned(),
+                    tone: ChatNoticeTone::Info,
+                });
             }
             ChatEvent::WorktreeReady { path, branch } => {
                 self.worktree = Some(ChatWorktree {
@@ -887,13 +982,17 @@ impl ChatSession {
             ChatEvent::Usage {
                 tokens,
                 cost_micros,
+                cost_is_estimate,
             } => {
+                let cost_micros = cost_micros.turn_share(&mut self.provider_totals.cost_micros);
                 delta = ChatUsageDelta {
                     tokens: tokens.turn_share(&mut self.provider_totals.tokens),
-                    cost_micros: cost_micros.turn_share(&mut self.provider_totals.cost_micros),
+                    cost_micros,
+                    cost_is_estimate: *cost_is_estimate && cost_micros > 0,
                 };
                 self.total_tokens = self.total_tokens.saturating_add(delta.tokens);
                 self.total_cost_micros = self.total_cost_micros.saturating_add(delta.cost_micros);
+                self.cost_is_estimate |= delta.cost_is_estimate;
             }
             ChatEvent::TurnFinished { status, error } => {
                 self.finish_streaming();
@@ -1010,6 +1109,18 @@ pub enum ChatEvent {
     /// The provider named its session; later turns resume it.
     ProviderSessionStarted {
         session_id: String,
+        /// The session is the agent module's, not its CLI's.
+        via_module: bool,
+    },
+    /// A message the user sent while the reply was running reached the agent, which carries on
+    /// with it (agent modules that can be steered).
+    Steered {
+        text: String,
+    },
+    /// Something Bruk tells the user about the turn that doesn't end it (a permission it refused,
+    /// a reopened conversation it couldn't keep).
+    Notice {
+        text: String,
     },
     /// More text of the reply being written.
     AssistantDelta {
@@ -1041,6 +1152,8 @@ pub enum ChatEvent {
     Usage {
         tokens: UsageCount,
         cost_micros: UsageCount,
+        /// The cost was worked out from list prices rather than billed.
+        cost_is_estimate: bool,
     },
     /// The chat's worktree exists (it was just created, maybe on another branch name).
     WorktreeReady {
@@ -1873,7 +1986,7 @@ fn format_tool_output(value: &Value) -> String {
 /// What the agent passed a tool, one `name: value` line per argument. Multi-line text (a
 /// script, a file's new contents, an edit) goes under its name as it is, so it reads the way
 /// the tool gets it.
-fn format_tool_input(input: &Value) -> String {
+pub(crate) fn format_tool_input(input: &Value) -> String {
     let Value::Object(fields) = input else {
         return format_tool_output(input);
     };
@@ -1926,6 +2039,8 @@ pub struct ChatTurnRequest {
     pub sandbox: ProjectSandboxMode,
     /// The provider session to resume; `None` starts the conversation.
     pub resume_session_id: Option<String>,
+    /// `resume_session_id` is a session of the agent's module rather than of its CLI.
+    pub resume_via_module: bool,
     pub prompt: String,
     /// Files sent with `prompt`, copied into the chat's folder before the provider starts.
     pub attachments: Vec<ChatAttachmentUpload>,
@@ -1952,6 +2067,47 @@ pub struct ChatTurnRequest {
     pub source_codex_home: Option<PathBuf>,
     pub antigravity_binary: Option<PathBuf>,
     pub antigravity_default_model: Option<String>,
+    /// The agents whose chat turns go through their agent module rather than their CLI, and the
+    /// module host that runs them.
+    pub agent_modules: AgentModules,
+}
+
+impl ChatTurnRequest {
+    /// Whether the turn goes through the agent's module rather than its CLI.
+    pub fn uses_agent_module(&self) -> bool {
+        self.agent_modules.uses_module(self.provider)
+    }
+
+    /// The provider session the turn can reopen: the chat's, when the path it takes (module or
+    /// CLI) is the one that started it, since neither can reopen the other's sessions.
+    pub fn resumable_session_id(&self) -> Option<&str> {
+        self.resume_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .filter(|_| self.resume_via_module == self.uses_agent_module())
+    }
+
+    /// Why the chat's session can't be reopened by this turn's path, when it can't.
+    pub(crate) fn session_left_behind(&self) -> Option<String> {
+        let has_session = self
+            .resume_session_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
+        if !has_session || self.resumable_session_id().is_some() {
+            return None;
+        }
+        let label = self.provider.label();
+        Some(if self.resume_via_module {
+            format!(
+                "This message starts a new {label} conversation: the earlier one ran through {label}'s agent module, which the {label} CLI can't reopen."
+            )
+        } else {
+            format!(
+                "This message starts a new {label} conversation: the earlier one ran through the {label} CLI, which {label}'s agent module can't reopen."
+            )
+        })
+    }
 }
 
 /// What a turn needs to create the chat's worktree.
@@ -1975,6 +2131,12 @@ struct ChatTurnShared {
     stopped: AtomicBool,
     child_pid: AtomicU32,
     cancel: CancellationToken,
+    /// Cancelled on Stop: stops an agent module session that is still starting.
+    agent_cancel: CancelToken,
+    /// The turn runs through an agent module, which takes messages while it works.
+    takes_messages: AtomicBool,
+    /// Messages sent while the turn runs that the agent hasn't been given yet.
+    messages: Mutex<Vec<String>>,
 }
 
 impl ChatTurnControl {
@@ -1987,10 +2149,56 @@ impl ChatTurnControl {
         &self.shared.cancel
     }
 
+    /// The token that stops an agent module session while it starts. A running module turn is
+    /// stopped by its turn thread, which sees [`Self::is_stopped`].
+    pub(crate) fn agent_cancel(&self) -> &CancelToken {
+        &self.shared.agent_cancel
+    }
+
+    /// Whether the turn takes messages while it runs: it goes through an agent module.
+    pub fn takes_messages(&self) -> bool {
+        self.shared.takes_messages.load(Ordering::SeqCst)
+    }
+
+    fn set_takes_messages(&self, takes: bool) {
+        self.shared.takes_messages.store(takes, Ordering::SeqCst);
+    }
+
+    /// Queues a message the user sent while the turn runs. An agent that can be steered gets it
+    /// in the running turn ([`ChatEvent::Steered`]); otherwise it stays queued for the turn after
+    /// this one ([`Self::take_messages`]). False, and nothing queued, when the turn doesn't take
+    /// messages (it runs the agent's CLI) or the message is empty.
+    pub fn push_message(&self, text: &str) -> bool {
+        let text = text.trim();
+        if text.is_empty() || !self.takes_messages() {
+            return false;
+        }
+        lock(&self.shared.messages).push(text.to_owned());
+        true
+    }
+
+    /// Takes the queued messages to give to the running turn.
+    pub(crate) fn drain_messages(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.shared.messages))
+    }
+
+    /// Puts messages the running turn couldn't take back at the front of the queue.
+    pub(crate) fn requeue_messages(&self, messages: Vec<String>) {
+        let mut queue = lock(&self.shared.messages);
+        let later = std::mem::replace(&mut *queue, messages);
+        queue.extend(later);
+    }
+
+    /// The messages the turn never gave the agent, once it has ended: they make the next turn.
+    pub fn take_messages(&self) -> Vec<String> {
+        self.drain_messages()
+    }
+
     /// Stops the turn, ending the provider process and any in-flight secret manager calls.
     pub fn stop(&self) {
         self.shared.stopped.store(true, Ordering::SeqCst);
         self.shared.cancel.cancel();
+        self.shared.agent_cancel.cancel();
         let pid = self.shared.child_pid.swap(0, Ordering::SeqCst);
         if pid > 0 {
             terminate_process_tree(pid);
@@ -1999,6 +2207,11 @@ impl ChatTurnControl {
 
     pub fn is_stopped(&self) -> bool {
         self.shared.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Whether `other` controls the same turn (a clone of this control).
+    pub fn is_same_turn(&self, other: &ChatTurnControl) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
     }
 
     fn set_child_pid(&self, pid: u32) {
@@ -2036,6 +2249,159 @@ struct BuiltChatCommand {
     redactor: Arc<SecretRedactor>,
 }
 
+/// The turn's environment as resolved: the project's variables and "Agent and steps" secrets,
+/// every problem resolving them, and the secrets of the CLI's spawn settings.
+pub(crate) struct ChatSecrets {
+    pub(crate) resolved: Option<ResolvedSecrets>,
+    pub(crate) problems: Vec<SecretProblem>,
+    /// Claude's and Codex's spawn-settings variables, resolved (CLI turns only).
+    provider_spawn_env: BTreeMap<String, String>,
+    internal: Vec<SecretString>,
+}
+
+/// Adds `problem` unless one like it is there already.
+pub(crate) fn push_secret_problem(problems: &mut Vec<SecretProblem>, problem: SecretProblem) {
+    if !problems
+        .iter()
+        .any(|p| p.dedupe_key() == problem.dedupe_key())
+    {
+        problems.push(problem);
+    }
+}
+
+/// Resolves the agent's environment (plain project variables and "Agent and steps" secrets,
+/// which the MCP servers' `${VAR}`s are filled from too) when a resolver is supplied, and with
+/// `spawn_settings` the secrets of Claude's or Codex's spawn settings as well.
+pub(crate) fn resolve_chat_secrets(
+    request: &ChatTurnRequest,
+    cancel: &CancellationToken,
+    spawn_settings: bool,
+) -> ChatSecrets {
+    let mut secrets = ChatSecrets {
+        resolved: None,
+        problems: Vec::new(),
+        provider_spawn_env: BTreeMap::new(),
+        internal: Vec::new(),
+    };
+    let Some(resolver) = request.secret_resolver.as_ref() else {
+        return secrets;
+    };
+    let res = if let Some(cache_arc) = request.secrets_cache.as_ref() {
+        let mut guard = cache_arc.lock().expect("chat secrets cache lock poisoned");
+        resolver.resolve_for_execution(request.project_id, &mut *guard, cancel)
+    } else {
+        let mut ephemeral = ChatSecretsCache::new();
+        resolver.resolve_for_execution(request.project_id, &mut ephemeral, cancel)
+    };
+    for failure in res.failures.values() {
+        push_secret_problem(
+            &mut secrets.problems,
+            failure.to_problem(Some(request.project_id)),
+        );
+    }
+
+    let bindings = match request.provider {
+        ProviderKind::Claude if spawn_settings => Some(&request.claude_settings.secret_env_vars),
+        ProviderKind::Codex if spawn_settings => Some(&request.codex_settings.secret_env_vars),
+        _ => None,
+    };
+    for (env_name, secret_id) in bindings.into_iter().flatten() {
+        match resolver.resolve_internal(secret_id, cancel) {
+            Ok(secret) => {
+                secrets
+                    .provider_spawn_env
+                    .insert(env_name.clone(), secret.expose_secret().to_owned());
+                secrets.internal.push(secret);
+            }
+            Err(failure) => push_secret_problem(
+                &mut secrets.problems,
+                failure.to_problem(Some(request.project_id)),
+            ),
+        }
+    }
+    secrets.resolved = Some(res);
+    secrets
+}
+
+/// The chat's agent, its instructions and the MCP servers this turn gets, as a step's context,
+/// with the access and effort the user picked for the chat over the agent's own. Adds the
+/// secret problems the MCP servers ran into to `problems`.
+pub(crate) fn compile_chat_context(
+    request: &ChatTurnRequest,
+    project_mcp: &ProjectMcpState,
+    resolved: Option<&ResolvedSecrets>,
+    problems: &mut Vec<SecretProblem>,
+) -> Result<StepContextBundle, ChatTurnError> {
+    let step = AgentTaskStepDef {
+        id: "chat".to_owned(),
+        name: "Chat".to_owned(),
+        agent: request.agent.clone().filter(|a| !a.trim().is_empty()),
+        provider: Some(request.provider),
+        model: request.model.clone().filter(|m| !m.trim().is_empty()),
+        skills: Vec::new(),
+        prompt: String::new(),
+        inputs: BTreeMap::new(),
+        outputs: Vec::new(),
+        mcp: Vec::new(),
+    };
+    let mut bundle = compile_step_context(
+        &request.catalog,
+        &step,
+        &TemplateContext::default(),
+        request.provider,
+        request.sandbox,
+        request.project_model_override.as_deref(),
+        StepMcpScope {
+            project: project_mcp,
+            env: &request.project_env,
+            resolved_secrets: resolved,
+            project_id: Some(request.project_id),
+            module_providers: request.agent_modules.providers(),
+        },
+    )?;
+    for problem in &bundle.secret_problems {
+        push_secret_problem(problems, problem.clone());
+    }
+    bundle.provider = request.provider;
+    bundle.sandbox = request.sandbox;
+    if let Some(effort) = request
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        bundle.reasoning_effort = Some(effort.to_owned());
+    }
+    Ok(bundle)
+}
+
+/// Reports the secret and MCP problems found before the agent starts, and says why the turn
+/// can't run when one of them blocks it.
+pub(crate) fn report_preflight(
+    tx: &mpsc::Sender<ChatEvent>,
+    secret_problems: &[SecretProblem],
+    mcp: &ResolvedMcpSet,
+) -> Option<String> {
+    let mut secret_blocking: Vec<String> = Vec::new();
+    for problem in secret_problems {
+        if problem.blocking {
+            secret_blocking.push(problem.title());
+        }
+        let _ = tx.send(ChatEvent::SecretProblem(problem.clone()));
+    }
+    if !secret_blocking.is_empty() {
+        return Some(format!(
+            "This turn cannot run due to a secret failure: {}",
+            secret_blocking.join("; ")
+        ));
+    }
+    for problem in &mcp.problems {
+        let _ = tx.send(ChatEvent::McpProblem(problem.clone()));
+    }
+    mcp.blocking_summary()
+        .map(|summary| format!("This agent can't run without its MCP servers: {summary}"))
+}
+
 /// The command for one chat turn, what to write to its stdin, the MCP servers it gets,
 /// any blocking secret problems, and the turn's redactor.
 fn build_chat_command(
@@ -2057,128 +2423,33 @@ fn build_chat_command(
         .first()
         .and_then(|a| a.path.parent())
         .map(|dir| dir.to_string_lossy().into_owned());
-    let step = AgentTaskStepDef {
-        id: "chat".to_owned(),
-        name: "Chat".to_owned(),
-        agent: request.agent.clone().filter(|a| !a.trim().is_empty()),
-        provider: Some(request.provider),
-        model: request.model.clone().filter(|m| !m.trim().is_empty()),
-        skills: Vec::new(),
-        prompt: String::new(),
-        inputs: BTreeMap::new(),
-        outputs: Vec::new(),
-        mcp: Vec::new(),
-    };
 
     // The project's MCP file, read from the chat's working directory (its worktree, once the
     // turn has made it) every turn, so the branch's servers apply.
     let project_mcp = load_project_mcp(&request.working_dir);
-
-    // Resolve the agent's environment (plain project variables and "Agent and steps" secrets,
-    // which the MCP servers' `${VAR}`s are filled from too) off the UI thread when a
-    // SecretResolver is supplied.
-    let mut secret_problems: Vec<SecretProblem> = Vec::new();
-    let mut internal_secrets: Vec<SecretString> = Vec::new();
-    let mut provider_spawn_env: BTreeMap<String, String> = BTreeMap::new();
-    let resolved_secrets_opt = if let Some(resolver) = request.secret_resolver.as_ref() {
-        let res = if let Some(cache_arc) = request.secrets_cache.as_ref() {
-            let mut guard = cache_arc.lock().expect("chat secrets cache lock poisoned");
-            resolver.resolve_for_execution(request.project_id, &mut *guard, cancel)
-        } else {
-            let mut ephemeral = ChatSecretsCache::new();
-            resolver.resolve_for_execution(request.project_id, &mut ephemeral, cancel)
-        };
-        for failure in res.failures.values() {
-            let problem = failure.to_problem(Some(request.project_id));
-            if !secret_problems
-                .iter()
-                .any(|p| p.dedupe_key() == problem.dedupe_key())
-            {
-                secret_problems.push(problem);
-            }
-        }
-
-        // Resolve Claude/Codex spawn-settings secret env vars.
-        let bindings = match request.provider {
-            ProviderKind::Claude => Some(&request.claude_settings.secret_env_vars),
-            ProviderKind::Codex => Some(&request.codex_settings.secret_env_vars),
-            _ => None,
-        };
-        if let Some(map) = bindings {
-            for (env_name, secret_id) in map {
-                match resolver.resolve_internal(secret_id, cancel) {
-                    Ok(secret) => {
-                        provider_spawn_env
-                            .insert(env_name.clone(), secret.expose_secret().to_owned());
-                        internal_secrets.push(secret);
-                    }
-                    Err(failure) => {
-                        let problem = failure.to_problem(Some(request.project_id));
-                        if !secret_problems
-                            .iter()
-                            .any(|p| p.dedupe_key() == problem.dedupe_key())
-                        {
-                            secret_problems.push(problem);
-                        }
-                    }
-                }
-            }
-        }
-
-        Some(res)
-    } else {
-        None
-    };
-
+    let ChatSecrets {
+        resolved: resolved_secrets_opt,
+        mut problems,
+        provider_spawn_env,
+        internal: internal_secrets,
+    } = resolve_chat_secrets(request, cancel, true);
     let redactor = Arc::new(match resolved_secrets_opt.as_ref() {
         Some(res) => res.build_redactor_with_internals(internal_secrets.iter()),
         None => SecretRedactor::empty(),
     });
-
-    let mut bundle = compile_step_context(
-        &request.catalog,
-        &step,
-        &TemplateContext::default(),
-        request.provider,
-        request.sandbox,
-        request.project_model_override.as_deref(),
-        StepMcpScope {
-            project: &project_mcp,
-            env: &request.project_env,
-            resolved_secrets: resolved_secrets_opt.as_ref(),
-            project_id: Some(request.project_id),
-            module_providers: &[],
-        },
+    let bundle = compile_chat_context(
+        request,
+        &project_mcp,
+        resolved_secrets_opt.as_ref(),
+        &mut problems,
     )?;
-    for problem in &bundle.secret_problems {
-        if !secret_problems
-            .iter()
-            .any(|p| p.dedupe_key() == problem.dedupe_key())
-        {
-            secret_problems.push(problem.clone());
-        }
-    }
-    // The access and effort the user picked for this chat win over the agent's defaults.
-    bundle.provider = request.provider;
-    bundle.sandbox = request.sandbox;
-    if let Some(effort) = request
-        .reasoning_effort
-        .as_deref()
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-    {
-        bundle.reasoning_effort = Some(effort.to_owned());
-    }
+    let secret_problems = problems;
     let materialized = materialize_step_context(
         bundle,
         &request.runtime_dir,
         request.source_codex_home.as_deref(),
     )?;
-    let resume = request
-        .resume_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty());
+    let resume = request.resumable_session_id();
 
     match request.provider {
         ProviderKind::Claude => {
@@ -2210,7 +2481,7 @@ fn build_chat_command(
                     }
                     // Images go in as image blocks of a stream-json message; plain text
                     // messages stay plain text.
-                    let images = claude_inline_images(&attachments);
+                    let images = inline_images(&attachments);
                     if !images.is_empty() {
                         stdin_text = claude_user_message_line(&stdin_text, &images)
                             .map_err(ChatTurnError::Attachment)?;
@@ -2341,6 +2612,7 @@ fn build_chat_command(
 /// Runs one chat turn on a background thread, returning its control and its events.
 pub fn spawn_chat_turn(request: ChatTurnRequest) -> (ChatTurnControl, mpsc::Receiver<ChatEvent>) {
     let control = ChatTurnControl::new();
+    control.set_takes_messages(request.uses_agent_module());
     let control_for_thread = control.clone();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -2358,9 +2630,10 @@ pub fn execute_chat_turn_blocking(
 ) -> ChatSessionStatus {
     let started = Instant::now();
     log::info!(
-        "chat.turn.start provider={} resume={} prompt_chars={} attachments={} worktree={}",
+        "chat.turn.start provider={} via_module={} resume={} prompt_chars={} attachments={} worktree={}",
         request.provider.label(),
-        request.resume_session_id.is_some(),
+        request.uses_agent_module(),
+        request.resumable_session_id().is_some(),
         request.prompt.chars().count(),
         request.attachments.len(),
         request.worktree.is_some(),
@@ -2420,6 +2693,9 @@ fn run_chat_turn(
             }
         }
     }
+    if request.uses_agent_module() {
+        return crate::chat_module::run_module_turn(request, control, tx);
+    }
 
     let built = build_chat_command(
         request,
@@ -2433,35 +2709,10 @@ fn run_chat_turn(
         secret_problems,
         redactor,
     } = built;
-    let mut secret_blocking: Vec<String> = Vec::new();
-    for problem in &secret_problems {
-        if problem.blocking {
-            secret_blocking.push(problem.title());
-        }
-        let _ = tx.send(ChatEvent::SecretProblem(problem.clone()));
-    }
-    if !secret_blocking.is_empty() {
+    if let Some(reason) = report_preflight(tx, &secret_problems, &mcp) {
         return Ok((
             ChatSessionStatus::Failed,
-            Some(truncate_chars(
-                &format!(
-                    "This turn cannot run due to a secret failure: {}",
-                    secret_blocking.join("; ")
-                ),
-                ERROR_MAX_CHARS,
-            )),
-        ));
-    }
-    for problem in &mcp.problems {
-        let _ = tx.send(ChatEvent::McpProblem(problem.clone()));
-    }
-    if let Some(summary) = mcp.blocking_summary() {
-        return Ok((
-            ChatSessionStatus::Failed,
-            Some(truncate_chars(
-                &format!("This agent can't run without its MCP servers: {summary}"),
-                ERROR_MAX_CHARS,
-            )),
+            Some(truncate_chars(&reason, ERROR_MAX_CHARS)),
         ));
     }
     let mut mcp_tracker = McpFailureTracker::default();
@@ -2472,8 +2723,12 @@ fn run_chat_turn(
     let provider_label = request.provider.label();
     // Codex writes usage to its rollout after each model request. Start tracking before
     // spawning so a resumed turn skips the existing history without missing new counts.
-    let mut codex_live = (request.provider == ProviderKind::Codex)
-        .then(|| CodexLiveUsage::new(&request.runtime_dir, request.resume_session_id.clone()));
+    let mut codex_live = (request.provider == ProviderKind::Codex).then(|| {
+        CodexLiveUsage::new(
+            &request.runtime_dir,
+            request.resumable_session_id().map(str::to_owned),
+        )
+    });
     let mut child = match cmd.spawn() {
         Ok(child) => {
             log::debug!(
@@ -2491,6 +2746,9 @@ fn run_chat_turn(
         }
     };
     control.set_child_pid(child.id());
+    if let Some(text) = request.session_left_behind() {
+        let _ = tx.send(ChatEvent::Notice { text });
+    }
 
     if let Some(mut stdin) = child.stdin.take() {
         std::thread::spawn(move || {
@@ -2591,7 +2849,10 @@ fn run_chat_turn(
                         if let Some(live) = &mut codex_live {
                             live.set_thread(&session_id);
                         }
-                        ChatEvent::ProviderSessionStarted { session_id }
+                        ChatEvent::ProviderSessionStarted {
+                            session_id,
+                            via_module: false,
+                        }
                     }
                     ChatStreamItem::ContextTokens(used_tokens) => {
                         ChatEvent::ContextTokens { used_tokens }
@@ -2669,6 +2930,7 @@ fn run_chat_turn(
                             let _ = tx.send(ChatEvent::Usage {
                                 tokens,
                                 cost_micros,
+                                cost_is_estimate: false,
                             });
                         }
                         let text = text
@@ -2863,17 +3125,20 @@ impl CodexLiveUsage {
 /// Reads how the chat's context window is filled now. Claude Code answers a
 /// `get_context_usage` request about a throwaway fork of the session (nothing is saved and no
 /// model is called); Codex's own record of the thread holds its latest token count. Needs the
-/// provider session (`resume_session_id`) of at least one finished turn.
+/// provider session (`resume_session_id`) of at least one finished turn. Chats whose turns go
+/// through an agent module don't need it: their usage reports carry the window.
 pub fn query_chat_context(request: &ChatTurnRequest, now: i64) -> Result<ChatContextUsage, String> {
+    if request.uses_agent_module() {
+        // An agent module reports the window with its usage, as each turn goes.
+        return Err(format!(
+            "{} reports how full the window is as it replies.",
+            request.provider.label()
+        ));
+    }
     let started = Instant::now();
-    let session_id = request
-        .resume_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| {
-            "Send a message first: the context window fills as the chat goes.".to_owned()
-        })?;
+    let session_id = request.resumable_session_id().ok_or_else(|| {
+        "Send a message first: the context window fills as the chat goes.".to_owned()
+    })?;
     let result = match request.provider {
         ProviderKind::Claude => query_claude_context(request, now),
         ProviderKind::Codex => read_codex_context(&request.runtime_dir, session_id, now),
@@ -3126,7 +3391,7 @@ fn push_context_group(
 }
 
 /// Reports a server the agent failed to start: as a problem, and as the server's last error.
-fn report_mcp_failure(
+pub(crate) fn report_mcp_failure(
     tx: &mpsc::Sender<ChatEvent>,
     redactor: &SecretRedactor,
     problem: McpProblem,
@@ -3478,7 +3743,7 @@ fn last_lines(text: &str, count: usize) -> Option<String> {
     Some(lines[start..].join("\n"))
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     if trimmed.chars().count() <= max_chars {
         trimmed.to_owned()
@@ -3747,6 +4012,7 @@ mod tests {
         chat.apply_event(
             &ChatEvent::ProviderSessionStarted {
                 session_id: "sess-1".to_owned(),
+                via_module: false,
             },
             102,
         );
@@ -3805,6 +4071,7 @@ mod tests {
             &ChatEvent::Usage {
                 tokens: UsageCount::Turn(500),
                 cost_micros: UsageCount::Turn(30_000),
+                cost_is_estimate: false,
             },
             107,
         );
@@ -3813,6 +4080,7 @@ mod tests {
             ChatUsageDelta {
                 tokens: 500,
                 cost_micros: 30_000,
+                cost_is_estimate: false,
             }
         );
         chat.apply_event(
@@ -3928,10 +4196,12 @@ mod tests {
         let usage = |tokens: u64, cost_micros: u64| ChatEvent::Usage {
             tokens: UsageCount::SessionTotal(tokens),
             cost_micros: UsageCount::SessionTotal(cost_micros),
+            cost_is_estimate: false,
         };
         chat.apply_event(
             &ChatEvent::ProviderSessionStarted {
                 session_id: "thread-1".to_owned(),
+                via_module: false,
             },
             1,
         );
@@ -3943,12 +4213,14 @@ mod tests {
             ChatUsageDelta {
                 tokens: 1_500,
                 cost_micros: 2_000,
+                cost_is_estimate: false,
             }
         );
         // Resuming the same session keeps counting from its totals.
         chat.apply_event(
             &ChatEvent::ProviderSessionStarted {
                 session_id: "thread-1".to_owned(),
+                via_module: false,
             },
             4,
         );
@@ -3957,6 +4229,7 @@ mod tests {
         chat.apply_event(
             &ChatEvent::ProviderSessionStarted {
                 session_id: "thread-2".to_owned(),
+                via_module: false,
             },
             6,
         );
@@ -4288,6 +4561,7 @@ mod tests {
             reasoning_effort: None,
             sandbox: ProjectSandboxMode::ReadOnly,
             resume_session_id: None,
+            resume_via_module: false,
             prompt: "Explain {{ inputs.x }} -- please".to_owned(),
             attachments: Vec::new(),
             working_dir: repo.clone(),
@@ -4308,6 +4582,7 @@ mod tests {
             antigravity_binary: (provider == ProviderKind::Antigravity)
                 .then(|| binary.to_path_buf()),
             antigravity_default_model: None,
+            agent_modules: AgentModules::none(),
         }
     }
 

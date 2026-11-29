@@ -65,7 +65,7 @@ mod agent_module;
 #[cfg(test)]
 mod agent_module_tests;
 
-pub use agent_module::AgentModules;
+pub use factory_modules::AgentModules;
 
 /// Errors produced by workflow runner setup or execution.
 #[derive(Debug, Error)]

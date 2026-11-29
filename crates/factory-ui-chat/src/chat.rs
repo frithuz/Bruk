@@ -2793,10 +2793,12 @@ fn working_indicator(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement {
 fn chat_composer(draft: Signal<String>) -> impl IntoElement {
     let meta = computed(store::active_chat_meta);
     let running = computed(move || meta.get().is_some_and(|m| m.status.is_running()));
+    // A reply through an agent module takes messages while it runs.
+    let takes_messages = computed(move || meta.get().is_some_and(|m| m.takes_messages));
     let pending = computed(store::chat_pending_attachments);
     let has_pending = move || pending.with(|p| !p.is_empty());
     let submit = move || {
-        if running.get_untracked() {
+        if running.get_untracked() && !takes_messages.get_untracked() {
             return;
         }
         if store::send_chat_message(&draft.get_untracked()) {
@@ -2850,6 +2852,9 @@ fn chat_composer(draft: Signal<String>) -> impl IntoElement {
                                     }
                                 })
                                 .placeholder(move || match meta.get() {
+                                    Some(meta) if meta.takes_messages => {
+                                        format!("Tell {} more while it works…", meta.agent_label)
+                                    }
                                     Some(meta) => format!("Message {}…", meta.agent_label),
                                     None => {
                                         let project = store::selected_project()

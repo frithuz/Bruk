@@ -1009,6 +1009,8 @@ dependencies = [
  "base64 0.22.1",
  "factory-config",
  "factory-github",
+ "factory-module-api",
+ "factory-modules",
  "factory-providers",
  "factory-secrets",
  "factory-types",

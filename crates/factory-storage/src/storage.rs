@@ -361,10 +361,39 @@ impl ProjectDatabase {
                  provider     TEXT NOT NULL,
                  tokens       INTEGER NOT NULL DEFAULT 0,
                  cost_micros  INTEGER NOT NULL DEFAULT 0,
+                 cost_is_estimate INTEGER NOT NULL DEFAULT 0,
                  recorded_at  INTEGER NOT NULL DEFAULT (unixepoch())
              );
              CREATE INDEX IF NOT EXISTS chat_usage_by_chat ON chat_usage(chat_id);",
         )?;
+        self.add_column_if_missing(
+            "chat_usage",
+            "cost_is_estimate",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Ok(())
+    }
+
+    /// Adds `column` to `table` in databases created before it existed.
+    fn add_column_if_missing(
+        &self,
+        table: &str,
+        column: &str,
+        definition: &str,
+    ) -> Result<(), StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?;
+        let exists = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .any(|name| name == column);
+        if !exists {
+            self.conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+            ))?;
+            log::info!("db.migrated table={table} added_column={column}");
+        }
         Ok(())
     }
 
@@ -914,8 +943,8 @@ impl ProjectDatabase {
         self.conn.execute(
             "INSERT INTO chat_usage (
                  chat_id, project_id, project_name, chat_title, provider, tokens, cost_micros,
-                 recorded_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 cost_is_estimate, recorded_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 session.id,
                 session.project_id as i64,
@@ -924,6 +953,7 @@ impl ProjectDatabase {
                 provider,
                 usage.tokens as i64,
                 usage.cost_micros as i64,
+                usage.cost_is_estimate,
                 recorded_at,
             ],
         )?;
@@ -936,11 +966,13 @@ impl ProjectDatabase {
         let mut stmt = self.conn.prepare(
             "SELECT t.chat_id, l.project_name, l.chat_title, l.provider, t.tokens, t.cost_micros,
                     t.turns, t.last_recorded_at,
-                    EXISTS (SELECT 1 FROM chat_sessions s WHERE s.id = t.chat_id)
+                    EXISTS (SELECT 1 FROM chat_sessions s WHERE s.id = t.chat_id),
+                    t.cost_is_estimate
              FROM (
                  SELECT chat_id, MAX(id) AS last_id, SUM(tokens) AS tokens,
                         SUM(cost_micros) AS cost_micros, COUNT(*) AS turns,
-                        MAX(recorded_at) AS last_recorded_at
+                        MAX(recorded_at) AS last_recorded_at,
+                        MAX(cost_is_estimate) AS cost_is_estimate
                  FROM chat_usage
                  GROUP BY chat_id
              ) t
@@ -959,6 +991,7 @@ impl ProjectDatabase {
                 turns: row.get::<_, i64>(6)?.max(0) as u32,
                 last_recorded_at: row.get(7)?,
                 deleted: !row.get::<_, bool>(8)?,
+                cost_is_estimate: row.get::<_, bool>(9)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1781,6 +1814,8 @@ pub struct PersistedChatUsage {
     pub last_recorded_at: i64,
     /// The chat itself was deleted; its usage still counts.
     pub deleted: bool,
+    /// Some of `cost_micros` was worked out from list prices rather than billed.
+    pub cost_is_estimate: bool,
 }
 
 fn map_workflow_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedWorkflowRun> {
@@ -1882,9 +1917,17 @@ mod tests {
         let turn = |tokens, cost_micros| ChatUsageDelta {
             tokens,
             cost_micros,
+            cost_is_estimate: false,
         };
         reopened
-            .record_chat_usage(&older, turn(1_000, 20_000), 31)
+            .record_chat_usage(
+                &older,
+                ChatUsageDelta {
+                    cost_is_estimate: true,
+                    ..turn(1_000, 20_000)
+                },
+                31,
+            )
             .unwrap();
         reopened
             .record_chat_usage(&older, turn(500, 5_000), 32)
@@ -1908,6 +1951,7 @@ mod tests {
                     turns: 1,
                     last_recorded_at: 33,
                     deleted: true,
+                    cost_is_estimate: false,
                 },
                 PersistedChatUsage {
                     chat_id: "chat-1".to_owned(),
@@ -1919,6 +1963,7 @@ mod tests {
                     turns: 2,
                     last_recorded_at: 32,
                     deleted: false,
+                    cost_is_estimate: true,
                 },
             ]
         );
@@ -1926,6 +1971,41 @@ mod tests {
         assert!(reopened.delete_project(project.id).unwrap());
         assert!(reopened.list_chat_sessions().unwrap().is_empty());
         assert!(reopened.list_chat_usage().unwrap().is_empty());
+    }
+
+    #[test]
+    fn chat_usage_recorded_before_estimates_were_kept_reads_as_billed() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("bruk.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE chat_usage (
+                     id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                     chat_id      TEXT NOT NULL,
+                     project_id   INTEGER NOT NULL,
+                     project_name TEXT NOT NULL,
+                     chat_title   TEXT NOT NULL DEFAULT '',
+                     provider     TEXT NOT NULL,
+                     tokens       INTEGER NOT NULL DEFAULT 0,
+                     cost_micros  INTEGER NOT NULL DEFAULT 0,
+                     recorded_at  INTEGER NOT NULL DEFAULT (unixepoch())
+                 );
+                 INSERT INTO chat_usage (chat_id, project_id, project_name, chat_title, provider,
+                                         tokens, cost_micros, recorded_at)
+                 VALUES ('chat-1', 1, 'api', 'Old chat', '\"claude\"', 10, 500, 5);",
+            )
+            .unwrap();
+        }
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        let usage = db.list_chat_usage().unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!((usage[0].tokens, usage[0].cost_micros), (10, 500));
+        assert!(!usage[0].cost_is_estimate);
+        // Opening again finds the column there.
+        drop(db);
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        assert_eq!(db.list_chat_usage().unwrap(), usage);
     }
 
     #[test]

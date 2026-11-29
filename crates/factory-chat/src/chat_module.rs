@@ -1,0 +1,746 @@
+//! Chat turns through agent modules.
+//!
+//! When an agent's "Use the new agent module" switch is on, its chat turns don't start its CLI:
+//! each turn opens a session through the module host ([`ModuleHost::open_session`]), a new one
+//! for the chat's first turn and the chat's own session reopened after that (without replaying
+//! it, so the agent prefers `session/resume` where it has it), sends the message, and closes the
+//! session once the reply ends, so the agent runs for one turn at a time as its CLI did. The host
+//! redacts every event with the turn's redactor, answers permission requests from the chat's
+//! access mode, and prompts again after a refusal ends the turn; this turns what comes back into
+//! the chat's events: its transcript, tokens and cost, and how full the context window is.
+//!
+//! [`ModuleHost::open_session`]: factory_modules::ModuleHost::open_session
+
+use std::{
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+
+use factory_config::mcp::{McpFailureTracker, McpRuntimeFailure, ResolvedMcpSet, load_project_mcp};
+use factory_module_api::{
+    AgentProviderId, CancelToken,
+    agent::{
+        AgentError, AgentEvent, FileDiff, McpServerState, PromptContent, PromptRequest, StopReason,
+        ToolCallStatus, ToolKind, UsageReport, UsageScope,
+    },
+};
+use factory_modules::{
+    HostError, HostSession, SessionEnvironment, SessionEventSink, SessionRequest, TurnOutcome,
+    sandbox_mode,
+};
+use factory_secrets::{ResolvedSecrets, SecretRedactor};
+use factory_types::{SSH_AUTH_SOCK_ENV, current_unix_seconds};
+use serde_json::Value;
+
+use crate::{
+    chat::{
+        ChatContextUsage, ChatEvent, ChatSessionStatus, ChatTokenBreakdown, ChatTurnControl,
+        ChatTurnError, ChatTurnRequest, ERROR_MAX_CHARS, TokenScope, UsageCount,
+        compile_chat_context, format_tool_input, report_mcp_failure, report_preflight,
+        resolve_chat_secrets, truncate_chars,
+    },
+    chat_attachment::{
+        CHAT_ATTACHMENTS_DIR, ChatAttachment, inline_images, prompt_with_attachments,
+    },
+};
+
+/// How long Stop waits for the agent to end its turn before the host stops its processes.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How much longer the turn waits for a stopped turn to come back before it gives up on it.
+const STOP_GIVE_UP: Duration = Duration::from_secs(5);
+/// How often the turn checks for Stop and new messages while the agent works.
+const POLL: Duration = Duration::from_millis(50);
+
+type TurnResult = Result<(ChatSessionStatus, Option<String>), ChatTurnError>;
+
+fn failed(reason: &str) -> (ChatSessionStatus, Option<String>) {
+    (
+        ChatSessionStatus::Failed,
+        Some(truncate_chars(reason, ERROR_MAX_CHARS)),
+    )
+}
+
+/// What the turn thread hears while the agent works.
+enum Signal {
+    Event(AgentEvent),
+    Done(Result<TurnOutcome, HostError>),
+}
+
+/// The turn's environment for the host: the resolved project variables and "Agent and steps"
+/// secrets (and what they say to keep out), the plain project variables, and the SSH agent
+/// socket from Preferences.
+fn session_environment(
+    request: &ChatTurnRequest,
+    resolved: Option<&ResolvedSecrets>,
+) -> SessionEnvironment {
+    let mut env = resolved
+        .map(SessionEnvironment::from_resolved)
+        .unwrap_or_default();
+    for (name, value) in &request.project_env {
+        if name == SSH_AUTH_SOCK_ENV {
+            env = env.with_ssh_auth_sock(value.clone());
+            continue;
+        }
+        let known = env.plain_vars().contains_key(name)
+            || env.secret_names().any(|secret| secret == name)
+            || env.stripped().contains(name);
+        if !known {
+            env = env.with_plain_var(name.clone(), value.clone());
+        }
+    }
+    env
+}
+
+/// The user's message as the agent gets it: the text with every attachment listed by path,
+/// then the images inline when the agent takes images.
+fn prompt_request(request: &ChatTurnRequest, takes_images: bool) -> PromptRequest {
+    let attachments: Vec<ChatAttachment> = request
+        .attachments
+        .iter()
+        .map(|upload| upload.attachment.clone())
+        .collect();
+    let mut prompt =
+        PromptRequest::text(prompt_with_attachments(request.prompt.trim(), &attachments));
+    if takes_images {
+        for image in inline_images(&attachments) {
+            prompt = prompt.with_content(PromptContent::image(&image.path, &image.mime_type));
+        }
+    }
+    prompt
+}
+
+fn tool_verb(kind: ToolKind) -> &'static str {
+    match kind {
+        ToolKind::Read => "Read",
+        ToolKind::Edit => "Edit",
+        ToolKind::Delete => "Delete",
+        ToolKind::Move => "Move",
+        ToolKind::Search => "Search",
+        ToolKind::Execute => "Run",
+        ToolKind::Think => "Think",
+        ToolKind::Fetch => "Fetch",
+        ToolKind::SwitchMode => "Switch mode",
+        _ => "Tool",
+    }
+}
+
+/// Lines added and removed between two versions of a file, around their common start and end.
+fn changed_lines(old: Option<&str>, new: &str) -> (usize, usize) {
+    let old: Vec<&str> = old.map(|text| text.lines().collect()).unwrap_or_default();
+    let new: Vec<&str> = new.lines().collect();
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    (new.len() - prefix - suffix, old.len() - prefix - suffix)
+}
+
+/// One line per changed file: "Edited src/lib.rs (+3 −1)", "Created notes.md (+12)".
+fn diff_summary(diffs: &[FileDiff]) -> String {
+    diffs
+        .iter()
+        .map(|diff| {
+            let (added, removed) = changed_lines(diff.old_text.as_deref(), &diff.new_text);
+            let path = diff.path.display();
+            if diff.old_text.is_none() {
+                format!("Created {path} (+{added})")
+            } else {
+                format!("Edited {path} (+{added} \u{2212}{removed})")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A tool call the transcript shows as running.
+struct RunningTool {
+    id: String,
+    status: ToolCallStatus,
+    output: Option<String>,
+    diffs: Vec<FileDiff>,
+}
+
+/// Turns a session's events, already redacted by the host, into the chat's events.
+struct TurnTranscript<'a> {
+    tx: &'a mpsc::Sender<ChatEvent>,
+    redactor: &'a SecretRedactor,
+    mcp: &'a ResolvedMcpSet,
+    /// The chat's model, for context readings that don't name theirs.
+    model: Option<String>,
+    /// The reply block shown so far.
+    message: String,
+    /// The reasoning block so far, shown once complete.
+    thought: String,
+    tools: Vec<RunningTool>,
+    mcp_failures: McpFailureTracker,
+    /// Servers the chat needs that the agent couldn't start.
+    mcp_blocking: Vec<String>,
+}
+
+impl<'a> TurnTranscript<'a> {
+    fn new(
+        tx: &'a mpsc::Sender<ChatEvent>,
+        redactor: &'a SecretRedactor,
+        mcp: &'a ResolvedMcpSet,
+        model: Option<String>,
+    ) -> Self {
+        Self {
+            tx,
+            redactor,
+            mcp,
+            model,
+            message: String::new(),
+            thought: String::new(),
+            tools: Vec::new(),
+            mcp_failures: McpFailureTracker::default(),
+            mcp_blocking: Vec::new(),
+        }
+    }
+
+    fn send(&self, event: ChatEvent) {
+        let _ = self.tx.send(event);
+    }
+
+    /// Ends the reply block shown so far, before something else goes into the transcript, so
+    /// the block keeps its own text.
+    fn close_message(&mut self) {
+        let text = std::mem::take(&mut self.message);
+        if !text.trim().is_empty() {
+            self.send(ChatEvent::AssistantMessage { text });
+        }
+    }
+
+    fn close_thought(&mut self) {
+        let text = std::mem::take(&mut self.thought);
+        if !text.trim().is_empty() {
+            self.send(ChatEvent::Reasoning { text });
+        }
+    }
+
+    /// Ends both blocks, for an entry of its own (a tool call, a notice, the user's message).
+    fn close_blocks(&mut self) {
+        self.close_thought();
+        self.close_message();
+    }
+
+    fn on_event(&mut self, event: AgentEvent) {
+        match event {
+            AgentEvent::MessageChunk { text } => {
+                if !text.is_empty() {
+                    self.message.push_str(&text);
+                    self.send(ChatEvent::AssistantDelta { text });
+                }
+            }
+            AgentEvent::MessageBoundary => self.close_message(),
+            AgentEvent::ThoughtChunk { text } => self.thought.push_str(&text),
+            AgentEvent::ThoughtBoundary => self.close_thought(),
+            AgentEvent::ToolCallStarted(call) => {
+                self.close_blocks();
+                let input = call
+                    .raw_input
+                    .as_ref()
+                    .filter(|input| !input.is_null())
+                    .map(format_tool_input)
+                    .unwrap_or_default();
+                self.send(ChatEvent::ToolStarted {
+                    tool_id: Some(call.id.clone()),
+                    verb: tool_verb(call.kind).to_owned(),
+                    target: call.title,
+                    input,
+                });
+                self.tools.retain(|tool| tool.id != call.id);
+                self.tools.push(RunningTool {
+                    id: call.id,
+                    status: call.status,
+                    output: None,
+                    diffs: call.diffs,
+                });
+                self.finish_if_done(self.tools.len() - 1);
+            }
+            AgentEvent::ToolCallUpdated(update) => {
+                let Some(index) = self.tools.iter().position(|tool| tool.id == update.id) else {
+                    return;
+                };
+                let tool = &mut self.tools[index];
+                if let Some(status) = update.status {
+                    tool.status = status;
+                }
+                if let Some(output) = update.output_text {
+                    tool.output = Some(output);
+                } else if tool.output.is_none()
+                    && let Some(raw) = update.raw_output.as_ref().filter(|raw| !raw.is_null())
+                {
+                    tool.output = Some(match raw {
+                        Value::String(text) => text.clone(),
+                        other => format_tool_input(other),
+                    });
+                }
+                tool.diffs.extend(update.diffs);
+                self.finish_if_done(index);
+            }
+            AgentEvent::McpServerStatus {
+                server_name,
+                state: McpServerState::Failed,
+                message,
+            } => self.mcp_failure(server_name, message),
+            AgentEvent::Warning { message } => {
+                self.close_blocks();
+                self.send(ChatEvent::Notice { text: message });
+            }
+            AgentEvent::Usage(report) => {
+                self.context(&report);
+                if report.scope == UsageScope::Turn && report.total_tokens() > 0 {
+                    self.send(ChatEvent::TokenUse {
+                        tokens: breakdown(&report),
+                        scope: TokenScope::Turn,
+                    });
+                }
+            }
+            // Plans, mode and option changes don't go into the transcript.
+            _ => {}
+        }
+    }
+
+    fn finish_if_done(&mut self, index: usize) {
+        if !matches!(
+            self.tools[index].status,
+            ToolCallStatus::Completed | ToolCallStatus::Failed
+        ) {
+            return;
+        }
+        let tool = self.tools.remove(index);
+        let changes = diff_summary(&tool.diffs);
+        let output = match tool.output.as_deref().map(str::trim_end) {
+            Some(output) if !output.is_empty() && !changes.is_empty() => {
+                format!("{changes}\n\n{output}")
+            }
+            Some(output) if !output.is_empty() => output.to_owned(),
+            _ => changes.clone(),
+        };
+        let detail = if changes.is_empty() {
+            output.clone()
+        } else {
+            changes
+        };
+        self.send(ChatEvent::ToolFinished {
+            tool_id: Some(tool.id),
+            success: tool.status == ToolCallStatus::Completed,
+            detail,
+            output,
+        });
+    }
+
+    /// The context window as a usage report gives it, when it does.
+    fn context(&self, report: &UsageReport) {
+        let (Some(used), Some(window)) = (
+            report.context_used_tokens,
+            report.context_window_tokens.filter(|&window| window > 0),
+        ) else {
+            return;
+        };
+        let model = report.model.clone().or_else(|| self.model.clone());
+        self.send(ChatEvent::ContextUsage(ChatContextUsage::from_window(
+            used,
+            window,
+            model,
+            current_unix_seconds(),
+        )));
+    }
+
+    /// Records what the whole turn used: its tokens by kind, its tokens and cost, and the
+    /// context window as it left it.
+    fn turn_usage(&self, usage: &UsageReport) {
+        self.context(usage);
+        let tokens = usage.total_tokens();
+        let cost_micros = usage.cost_micros.unwrap_or(0);
+        if tokens > 0 {
+            self.send(ChatEvent::TokenUse {
+                tokens: breakdown(usage),
+                scope: TokenScope::Turn,
+            });
+        }
+        if tokens > 0 || cost_micros > 0 {
+            self.send(ChatEvent::Usage {
+                tokens: UsageCount::Turn(tokens),
+                cost_micros: UsageCount::Turn(cost_micros),
+                cost_is_estimate: usage.cost_is_estimate && cost_micros > 0,
+            });
+        }
+    }
+
+    /// Records a server the agent failed to start: a problem for the chat (and the server's
+    /// last error), the first time it's reported.
+    fn mcp_failure(&mut self, server: String, message: Option<String>) {
+        let reason = message
+            .map(|message| message.trim().to_owned())
+            .filter(|message| !message.is_empty())
+            .map_or_else(
+                || "failed to start or connect".to_owned(),
+                |message| format!("failed to start: {message}"),
+            );
+        let failure = McpRuntimeFailure { server, reason };
+        if let Some(problem) = self.mcp_failures.record(self.mcp, &failure) {
+            if problem.blocking {
+                self.mcp_blocking.push(problem.title());
+            }
+            self.close_blocks();
+            report_mcp_failure(self.tx, self.redactor, problem);
+        }
+    }
+}
+
+/// A usage report's tokens by kind; reasoning counts as output.
+fn breakdown(usage: &UsageReport) -> ChatTokenBreakdown {
+    ChatTokenBreakdown {
+        input: usage.input_tokens,
+        output: usage.output_tokens.saturating_add(usage.reasoning_tokens),
+        cache_read: usage.cache_read_tokens,
+        cache_write: usage.cache_write_tokens,
+    }
+}
+
+/// Gives the running turn the messages the user sent meanwhile, one at a time. Says whether
+/// steering still works; on the first failure, that message and the rest go back to the queue,
+/// for the turn after this one.
+fn steer_running_turn(
+    control: &ChatTurnControl,
+    session: &HostSession,
+    transcript: &mut TurnTranscript<'_>,
+) -> bool {
+    let mut messages = control.drain_messages().into_iter();
+    while let Some(message) = messages.next() {
+        match session.steer(&message) {
+            Ok(()) => {
+                log::info!("chat.turn.steered chars={}", message.chars().count());
+                transcript.close_blocks();
+                transcript.send(ChatEvent::Steered {
+                    text: transcript.redactor.redact(&message),
+                });
+            }
+            Err(err) => {
+                log::info!("chat.turn.message_queued reason={err}");
+                let mut rest = vec![message];
+                rest.extend(messages);
+                control.requeue_messages(rest);
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Runs one chat turn through the agent's module: opens the chat's session, sends the message
+/// (and the host's follow-ups after a refusal), takes the user's messages into the running turn
+/// when the agent can be steered, and closes the session when the reply ends.
+pub(crate) fn run_module_turn(
+    request: &ChatTurnRequest,
+    control: &ChatTurnControl,
+    tx: &mpsc::Sender<ChatEvent>,
+) -> TurnResult {
+    let provider = request.provider;
+    let label = provider.label();
+    let host = match request.agent_modules.host_for(provider) {
+        Ok(host) => Arc::clone(host),
+        Err(reason) => return Ok(failed(&reason)),
+    };
+    let (Ok(provider_id), Some(agent)) = (
+        AgentProviderId::new(provider.slug()),
+        host.agent(provider.slug()),
+    ) else {
+        return Ok(failed(&format!("No agent module for {label} is loaded.")));
+    };
+    let capabilities = agent.descriptor.capabilities;
+
+    // The project's MCP file, read from the chat's working directory every turn, so the
+    // branch's servers apply; the host fills in their `${VAR}`s from the session's environment.
+    let project_mcp = load_project_mcp(&request.working_dir);
+    let secrets = resolve_chat_secrets(request, control.cancellation_token(), false);
+    let resolved = secrets.resolved;
+    let mut problems = secrets.problems;
+    let bundle = compile_chat_context(request, &project_mcp, resolved.as_ref(), &mut problems)?;
+    if let Some(reason) = report_preflight(tx, &problems, &bundle.mcp) {
+        return Ok(failed(&reason));
+    }
+    if control.is_stopped() {
+        return Ok((ChatSessionStatus::Stopped, None));
+    }
+    let redactor = Arc::new(match resolved.as_ref() {
+        Some(resolved) => resolved.build_redactor_with_internals(std::iter::empty()),
+        None => SecretRedactor::empty(),
+    });
+
+    let mut resume = request.resumable_session_id();
+    if resume.is_some() && !capabilities.supports_session_load {
+        let _ = tx.send(ChatEvent::Notice {
+            text: format!("{label} can't reopen a conversation, so this message starts a new one."),
+        });
+        resume = None;
+    }
+    let mut session_request = SessionRequest::new(
+        provider_id,
+        &request.working_dir,
+        sandbox_mode(request.sandbox),
+    )
+    .with_isolated_worktree(request.worktree.is_some())
+    .with_repo_instructions(bundle.include_repo_instructions)
+    .with_mcp_servers(bundle.mcp.clone())
+    .with_environment(session_environment(request, resolved.as_ref()))
+    .with_redactor(Arc::clone(&redactor))
+    .with_project_id(request.project_id)
+    .with_replay_history(false);
+    if !bundle.system_instructions.trim().is_empty() {
+        session_request =
+            session_request.with_system_instructions(bundle.system_instructions.clone());
+    }
+    if let Some(model) = bundle.model.clone() {
+        session_request = session_request.with_model(model);
+    }
+    if let Some(effort) = bundle.reasoning_effort.clone() {
+        session_request = session_request.with_reasoning_effort(effort);
+    }
+    if let Some(id) = resume {
+        session_request = session_request.with_resume_session_id(id);
+    }
+    // Attachments live in the chat's folder, outside the working directory; earlier turns'
+    // stay readable too.
+    let attachments_dir = request.runtime_dir.join(CHAT_ATTACHMENTS_DIR);
+    if capabilities.prompt.additional_directories && attachments_dir.is_dir() {
+        session_request = session_request.with_additional_dir(attachments_dir);
+    }
+
+    let mut transcript = TurnTranscript::new(tx, &redactor, &bundle.mcp, bundle.model.clone());
+    let (signals, rx) = mpsc::channel::<Signal>();
+    let events = signals.clone();
+    let sink: Arc<dyn SessionEventSink> = Arc::new(move |event: AgentEvent| {
+        let _ = events.send(Signal::Event(event));
+    });
+    log::info!(
+        "chat.turn.agent_module provider={} module={} sandbox={:?} resume={} mcp={} attachments={}",
+        provider.slug(),
+        agent.module_id,
+        request.sandbox,
+        resume.is_some(),
+        bundle.mcp.servers.len(),
+        request.attachments.len(),
+    );
+    let opened = host.open_session(session_request, sink, control.agent_cancel());
+    while let Ok(Signal::Event(event)) = rx.try_recv() {
+        transcript.on_event(event);
+    }
+    let session = match opened {
+        Ok(session) => Arc::new(session),
+        Err(err) => {
+            transcript.close_blocks();
+            if control.is_stopped() {
+                return Ok((ChatSessionStatus::Stopped, None));
+            }
+            if let HostError::Agent(AgentError::McpServerFailed {
+                server_name,
+                message,
+                ..
+            }) = &err
+            {
+                transcript.mcp_failure(server_name.clone(), Some(message.clone()));
+            }
+            return Ok(failed(
+                &redactor.redact(&format!("Couldn't start {label}: {err}")),
+            ));
+        }
+    };
+    if let Some(text) = request.session_left_behind() {
+        let _ = tx.send(ChatEvent::Notice { text });
+    }
+    let _ = tx.send(ChatEvent::ProviderSessionStarted {
+        session_id: session.session_id().to_owned(),
+        via_module: true,
+    });
+
+    // The turn's own token, cancelled by this thread on Stop right after the session is told to
+    // stop, so module code reacting to it never runs on the thread that pressed Stop.
+    let turn_cancel = CancelToken::new();
+    let worker_session = Arc::clone(&session);
+    let worker_cancel = turn_cancel.clone();
+    let prompt = prompt_request(request, capabilities.prompt.images);
+    let spawned = std::thread::Builder::new()
+        .name("bruk-chat-turn".to_owned())
+        .spawn(move || {
+            // The turn waits for `Done`, so it has to come even if the module panics.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                worker_session.prompt(prompt, &worker_cancel)
+            }))
+            .unwrap_or_else(|_| {
+                Err(HostError::Agent(AgentError::other(
+                    "the agent's turn ended unexpectedly",
+                )))
+            });
+            let _ = signals.send(Signal::Done(result));
+        });
+    if let Err(err) = spawned {
+        session.close();
+        return Ok(failed(&format!("Couldn't run the turn: {err}")));
+    }
+
+    let mut steering_open = session.agent().capabilities.supports_steering;
+    let mut stop_sent: Option<Instant> = None;
+    let mut cancelled_for_mcp = false;
+    let result = loop {
+        match rx.recv_timeout(POLL) {
+            Ok(Signal::Event(event)) => transcript.on_event(event),
+            Ok(Signal::Done(result)) => break Some(result),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+        }
+        if control.is_stopped() {
+            match stop_sent {
+                None => {
+                    session.stop(STOP_GRACE);
+                    turn_cancel.cancel();
+                    stop_sent = Some(Instant::now());
+                }
+                Some(at) if at.elapsed() > STOP_GRACE + STOP_GIVE_UP => break None,
+                Some(_) => {}
+            }
+            continue;
+        }
+        if !transcript.mcp_blocking.is_empty() && !cancelled_for_mcp {
+            // A server the chat needs didn't start: end the turn rather than work without it.
+            cancelled_for_mcp = true;
+            if let Err(err) = session.cancel() {
+                log::warn!("chat.turn.agent_cancel_failed error={err}");
+            }
+        }
+        if steering_open {
+            steering_open = steer_running_turn(control, &session, &mut transcript);
+        }
+    };
+    while let Ok(Signal::Event(event)) = rx.try_recv() {
+        transcript.on_event(event);
+    }
+    let stopped = control.is_stopped();
+    transcript.close_blocks();
+    session.close();
+
+    let (usage, failure) = match result {
+        Some(Ok(outcome)) => {
+            match outcome.stop_reason {
+                StopReason::MaxTokens => transcript.send(ChatEvent::Notice {
+                    text: format!("{label} stopped because it reached its output limit."),
+                }),
+                StopReason::MaxTurnRequests => transcript.send(ChatEvent::Notice {
+                    text: format!(
+                        "{label} stopped because it reached its limit of requests in a turn."
+                    ),
+                }),
+                _ => {}
+            }
+            let failure = outcome.failure().or_else(|| match outcome.stop_reason {
+                StopReason::Refusal => Some(format!("{label} refused to carry on.")),
+                StopReason::Cancelled if !stopped && transcript.mcp_blocking.is_empty() => {
+                    Some(format!("{label} stopped before finishing its reply."))
+                }
+                _ => None,
+            });
+            (outcome.usage, failure)
+        }
+        Some(Err(err)) => {
+            if let HostError::Agent(AgentError::McpServerFailed {
+                server_name,
+                message,
+                ..
+            }) = &err
+            {
+                transcript.mcp_failure(server_name.clone(), Some(message.clone()));
+            }
+            let failure = match err {
+                _ if stopped => None,
+                HostError::Agent(AgentError::Cancelled) if !transcript.mcp_blocking.is_empty() => {
+                    None
+                }
+                err => Some(format!("{label} failed: {err}")),
+            };
+            (None, failure)
+        }
+        None if stopped => (None, None),
+        None => (
+            None,
+            Some(format!(
+                "{label}'s session ended without finishing the reply."
+            )),
+        ),
+    };
+    if let Some(usage) = &usage {
+        transcript.turn_usage(usage);
+    }
+    log::info!(
+        "chat.turn.agent_module_finished provider={} stopped={stopped} failed={} tokens={} cost_micros={} estimate={}",
+        provider.slug(),
+        failure.is_some() || !transcript.mcp_blocking.is_empty(),
+        usage.as_ref().map_or(0, UsageReport::total_tokens),
+        usage
+            .as_ref()
+            .and_then(|usage| usage.cost_micros)
+            .unwrap_or(0),
+        usage.as_ref().is_some_and(|usage| usage.cost_is_estimate),
+    );
+
+    if stopped {
+        return Ok((ChatSessionStatus::Stopped, None));
+    }
+    if !transcript.mcp_blocking.is_empty() {
+        return Ok(failed(&redactor.redact(&format!(
+            "This agent lost MCP servers it needs: {}",
+            transcript.mcp_blocking.join("; ")
+        ))));
+    }
+    let servers = transcript.mcp_failures.healthy(&bundle.mcp);
+    if !servers.is_empty() {
+        let _ = tx.send(ChatEvent::McpServersReady(servers));
+    }
+    Ok(match failure {
+        Some(reason) => failed(&redactor.redact(&reason)),
+        None => (ChatSessionStatus::Idle, None),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diffs_read_as_created_and_edited_files() {
+        let diffs = [
+            FileDiff::new("notes.md", "a\nb\n"),
+            FileDiff::new("src/lib.rs", "a\nB\nc\n").with_old_text("a\nb\nc\n"),
+        ];
+        assert_eq!(
+            diff_summary(&diffs),
+            "Created notes.md (+2)\nEdited src/lib.rs (+1 \u{2212}1)"
+        );
+        assert_eq!(changed_lines(Some("a\nb\n"), "a\nb\nc\nd\n"), (2, 0));
+        assert_eq!(changed_lines(Some("same\n"), "same\n"), (0, 0));
+    }
+
+    #[test]
+    fn reasoning_tokens_count_as_output() {
+        let usage = UsageReport::new(UsageScope::Turn)
+            .with_input_tokens(10)
+            .with_output_tokens(5)
+            .with_reasoning_tokens(3)
+            .with_cache_read_tokens(100)
+            .with_cache_write_tokens(7);
+        let tokens = breakdown(&usage);
+        assert_eq!(
+            tokens,
+            ChatTokenBreakdown {
+                input: 10,
+                output: 8,
+                cache_read: 100,
+                cache_write: 7,
+            }
+        );
+        assert_eq!(tokens.total(), usage.total_tokens());
+    }
+}

@@ -1,0 +1,857 @@
+//! Chat turns through an agent module, end to end with a fake module in a real module host.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+use factory_module_api::{
+    AgentProviderId, CancelToken, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest,
+    agent::{
+        AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
+        AgentSessionCallbacks, AgentStatus, AuthStatus, InstallStatus, McpServerState,
+        PermissionDecision, PermissionOption, PermissionOptionKind, PermissionRequest,
+        PromptCapabilities, PromptContent, PromptOutcome, PromptRequest, SandboxMode,
+        SessionStartRequest, StopReason, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind,
+        UsageReport, UsageScope,
+    },
+};
+use factory_modules::{AgentModules, ModuleHost, ModuleHostConfig};
+use factory_providers::{claude_settings::ClaudeSpawnSettings, codex_settings::CodexSpawnSettings};
+use factory_types::{ProjectSandboxMode, ProviderKind};
+use factory_workflows::definitions::BrukCatalog;
+
+use crate::{
+    ChatAttachment, ChatAttachmentUpload, ChatEntry, ChatEvent, ChatNoticeTone, ChatSession,
+    ChatSessionStatus, ChatTokenBreakdown, ChatToolStatus, ChatTurnControl, ChatTurnRequest,
+    execute_chat_turn_blocking, query_chat_context, spawn_chat_turn,
+};
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Everything the fake agent was asked to do.
+#[derive(Default)]
+struct Recorded {
+    starts: Mutex<Vec<SessionStartRequest>>,
+    prompts: Mutex<Vec<PromptRequest>>,
+    steered: Mutex<Vec<String>>,
+    steered_cv: Condvar,
+    decisions: Mutex<Vec<PermissionDecision>>,
+    sessions: AtomicU32,
+    cancels: AtomicU32,
+    closes: AtomicU32,
+    /// Lets a waiting turn finish.
+    release: AtomicBool,
+}
+
+impl Recorded {
+    fn start(&self) -> SessionStartRequest {
+        let starts = lock(&self.starts);
+        assert_eq!(starts.len(), 1, "one session per turn");
+        starts[0].clone()
+    }
+
+    fn prompt_text(&self) -> String {
+        lock(&self.prompts)
+            .iter()
+            .flat_map(|prompt| &prompt.content)
+            .filter_map(|part| match part {
+                PromptContent::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// What a fake turn can do.
+struct Turn<'a> {
+    callbacks: &'a dyn AgentSessionCallbacks,
+    /// The prompt's token (Bruk's Stop).
+    cancel: &'a CancelToken,
+    /// Cancelled by `AgentSession::cancel`.
+    session_cancel: &'a CancelToken,
+    rec: &'a Recorded,
+}
+
+impl Turn<'_> {
+    fn send(&self, event: AgentEvent) {
+        self.callbacks.on_event(event);
+    }
+
+    fn wait_for_stop(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if self.cancel.is_cancelled() || self.session_cancel.is_cancelled() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    fn wait_for_release(&self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while !self.rec.release.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for_steering(&self, limit: Duration) -> Vec<String> {
+        let steered = lock(&self.rec.steered);
+        let (steered, _) = self
+            .rec
+            .steered_cv
+            .wait_timeout_while(steered, limit, |steered| steered.is_empty())
+            .unwrap();
+        steered.clone()
+    }
+}
+
+type Script = dyn Fn(&Turn<'_>) -> Result<PromptOutcome, AgentError> + Send + Sync;
+
+struct FakeClaude {
+    capabilities: AgentCapabilities,
+    script: Arc<Script>,
+    rec: Arc<Recorded>,
+}
+
+impl AgentProvider for FakeClaude {
+    fn descriptor(&self) -> AgentDescriptor {
+        AgentDescriptor::new(AgentProviderId::from_static("claude"), "Claude", "Cl")
+            .with_capabilities(self.capabilities.clone())
+    }
+
+    fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
+        Ok(AgentStatus::new(
+            InstallStatus::installed("1.0.0"),
+            AuthStatus::signed_in(),
+        ))
+    }
+
+    fn open_session(
+        &self,
+        _ctx: &ModuleContext,
+        request: SessionStartRequest,
+        callbacks: Arc<dyn AgentSessionCallbacks>,
+        _cancel: &CancelToken,
+    ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        let n = self.rec.sessions.fetch_add(1, Ordering::SeqCst) + 1;
+        let id = request
+            .resume_session_id
+            .clone()
+            .unwrap_or_else(|| format!("fake-{n}"));
+        lock(&self.rec.starts).push(request);
+        Ok(Arc::new(FakeSession {
+            id,
+            callbacks,
+            script: Arc::clone(&self.script),
+            rec: Arc::clone(&self.rec),
+            cancelled: CancelToken::new(),
+        }))
+    }
+}
+
+struct FakeSession {
+    id: String,
+    callbacks: Arc<dyn AgentSessionCallbacks>,
+    script: Arc<Script>,
+    rec: Arc<Recorded>,
+    cancelled: CancelToken,
+}
+
+impl AgentSession for FakeSession {
+    fn session_id(&self) -> &str {
+        &self.id
+    }
+
+    fn prompt(
+        &self,
+        request: PromptRequest,
+        cancel: &CancelToken,
+    ) -> Result<PromptOutcome, AgentError> {
+        lock(&self.rec.prompts).push(request);
+        (self.script)(&Turn {
+            callbacks: self.callbacks.as_ref(),
+            cancel,
+            session_cancel: &self.cancelled,
+            rec: &self.rec,
+        })
+    }
+
+    fn steer(&self, note: &str) -> Result<(), AgentError> {
+        lock(&self.rec.steered).push(note.to_owned());
+        self.rec.steered_cv.notify_all();
+        Ok(())
+    }
+
+    fn cancel(&self) -> Result<(), AgentError> {
+        self.rec.cancels.fetch_add(1, Ordering::SeqCst);
+        self.cancelled.cancel();
+        Ok(())
+    }
+
+    fn close(&self) -> Result<(), AgentError> {
+        self.rec.closes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+struct FakeModule {
+    agent: Arc<FakeClaude>,
+}
+
+impl Module for FakeModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(
+            ModuleId::from_static("bruk.fake-claude"),
+            "Fake Claude",
+            "1.0.0",
+        )
+        .with_agent_provider(AgentProviderId::from_static("claude"))
+    }
+
+    fn agent_providers(&self) -> Vec<Arc<dyn AgentProvider>> {
+        vec![Arc::clone(&self.agent) as Arc<dyn AgentProvider>]
+    }
+}
+
+fn caps() -> AgentCapabilities {
+    AgentCapabilities::new()
+        .with_session_load(true)
+        .with_cancel(true)
+        .with_enforced_read_only(true)
+        .with_mcp_stdio(true)
+        .with_context_window(true)
+        .with_cost_reporting(true)
+}
+
+/// A module host with the fake Claude module, and what the fake was asked.
+fn fake_host(
+    dir: &Path,
+    capabilities: AgentCapabilities,
+    script: Arc<Script>,
+) -> (Arc<ModuleHost>, Arc<Recorded>) {
+    let rec = Arc::new(Recorded::default());
+    let module = FakeModule {
+        agent: Arc::new(FakeClaude {
+            capabilities,
+            script,
+            rec: Arc::clone(&rec),
+        }),
+    };
+    let host = ModuleHost::start(
+        ModuleHostConfig::new(dir.join("modules")),
+        vec![Arc::new(module)],
+    );
+    assert!(host.failures().is_empty(), "{:?}", host.failures());
+    (Arc::new(host), rec)
+}
+
+/// A chat turn in `<temp>/repo` with no agent CLIs, so only a module can run it.
+fn request(temp: &Path, agent_modules: AgentModules) -> ChatTurnRequest {
+    let repo = temp.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    ChatTurnRequest {
+        session_id: "chat-1".to_owned(),
+        project_id: 7,
+        provider: ProviderKind::Claude,
+        agent: None,
+        model: None,
+        reasoning_effort: None,
+        sandbox: ProjectSandboxMode::WorkspaceWrite,
+        resume_session_id: None,
+        resume_via_module: false,
+        prompt: "Explain the README".to_owned(),
+        attachments: Vec::new(),
+        working_dir: repo,
+        worktree: None,
+        runtime_dir: temp.join("chats").join("chat-1"),
+        catalog: BrukCatalog::builtin_only(),
+        project_model_override: None,
+        project_env: BTreeMap::new(),
+        secret_resolver: None,
+        secrets_cache: None,
+        claude_binary: None,
+        claude_default_model: None,
+        claude_settings: ClaudeSpawnSettings::default(),
+        codex_binary: None,
+        codex_default_model: None,
+        codex_settings: CodexSpawnSettings::default(),
+        source_codex_home: None,
+        antigravity_binary: None,
+        antigravity_default_model: None,
+        agent_modules,
+    }
+}
+
+fn modules(host: &Arc<ModuleHost>) -> AgentModules {
+    AgentModules::new(Some(Arc::clone(host)), [ProviderKind::Claude])
+}
+
+fn session() -> ChatSession {
+    ChatSession::new(
+        "chat-1",
+        7,
+        "repo",
+        ProviderKind::Claude,
+        None,
+        None,
+        ProjectSandboxMode::WorkspaceWrite,
+        100,
+    )
+}
+
+/// Runs one turn on this thread and returns how it ended and its events.
+fn run(request: &ChatTurnRequest) -> (ChatSessionStatus, Vec<ChatEvent>) {
+    let (tx, rx) = mpsc::channel();
+    let status = execute_chat_turn_blocking(request, &ChatTurnControl::new(), &tx);
+    drop(tx);
+    (status, rx.into_iter().collect())
+}
+
+/// Runs a turn on its own thread, calling `on_event` with each event as it arrives, and
+/// returns the control (for the messages it was left with) and the events.
+fn run_spawned(
+    request: ChatTurnRequest,
+    mut on_event: impl FnMut(&ChatTurnControl, &ChatEvent),
+) -> (ChatTurnControl, Vec<ChatEvent>) {
+    let (control, rx) = spawn_chat_turn(request);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut events = Vec::new();
+    loop {
+        let event = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(event) => event,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                control.stop();
+                panic!("the turn didn't finish within 60s: {events:#?}");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        on_event(&control, &event);
+        let done = matches!(event, ChatEvent::TurnFinished { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    (control, events)
+}
+
+fn finished(events: &[ChatEvent]) -> (ChatSessionStatus, Option<String>) {
+    events
+        .iter()
+        .find_map(|event| match event {
+            ChatEvent::TurnFinished { status, error } => Some((*status, error.clone())),
+            _ => None,
+        })
+        .expect("the turn finished")
+}
+
+fn notices(events: &[ChatEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ChatEvent::Notice { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn apply(chat: &mut ChatSession, events: &[ChatEvent]) {
+    for event in events {
+        chat.apply_event(event, 200);
+    }
+}
+
+#[test]
+fn a_chat_turn_runs_through_its_module_with_the_chats_context_and_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::thought("Reading it first."));
+        turn.send(AgentEvent::ThoughtBoundary);
+        turn.send(AgentEvent::message("Let me "));
+        turn.send(AgentEvent::message("look."));
+        turn.send(AgentEvent::MessageBoundary);
+        turn.send(AgentEvent::ToolCallStarted(
+            ToolCall::new("t1", "README.md", ToolKind::Read)
+                .with_raw_input(serde_json::json!({ "file_path": "README.md" })),
+        ));
+        turn.send(AgentEvent::ToolCallUpdated(
+            ToolCallUpdate::new("t1")
+                .with_status(ToolCallStatus::Completed)
+                .with_output_text("hello\n"),
+        ));
+        let decision = turn.callbacks.request_permission(
+            PermissionRequest::new("t2", "Delete /etc/hosts", ToolKind::Delete)
+                .with_option(PermissionOption::new(
+                    "once",
+                    "Allow",
+                    PermissionOptionKind::AllowOnce,
+                ))
+                .with_option(PermissionOption::new(
+                    "reject",
+                    "Reject",
+                    PermissionOptionKind::RejectOnce,
+                )),
+        );
+        lock(&turn.rec.decisions).push(decision);
+        // Claude's usage_update: how full the window is.
+        turn.send(AgentEvent::Usage(
+            UsageReport::new(UsageScope::SessionTotal)
+                .with_context_used_tokens(1_500)
+                .with_context_window_tokens(200_000),
+        ));
+        turn.send(AgentEvent::message("It says hello."));
+        Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(
+            UsageReport::new(UsageScope::Turn)
+                .with_input_tokens(100)
+                .with_output_tokens(20)
+                .with_reasoning_tokens(5)
+                .with_cache_read_tokens(1_000)
+                .with_cost_micros(12_345)
+                .with_cost_is_estimate(true),
+        ))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = request(temp.path(), modules(&host));
+    req.agent = Some("reviewer".to_owned());
+    req.model = Some("claude-opus".to_owned());
+    req.reasoning_effort = Some("high".to_owned());
+    req.sandbox = ProjectSandboxMode::WorkspaceWrite;
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+
+    // One new session in the chat's working directory, with its agent, mode and instructions.
+    let start = rec.start();
+    assert_eq!(
+        start.working_dir.canonicalize().unwrap(),
+        req.working_dir.canonicalize().unwrap()
+    );
+    assert_eq!(start.sandbox_mode, SandboxMode::WorkspaceWrite);
+    assert!(!start.is_isolated_worktree);
+    assert!(start.include_repo_instructions);
+    assert_eq!(start.resume_session_id, None);
+    assert!(!start.replay_history);
+    assert_eq!(start.model.as_deref(), Some("claude-opus"));
+    assert_eq!(start.reasoning_effort.as_deref(), Some("high"));
+    let instructions = start.system_instructions.as_deref().unwrap();
+    assert!(instructions.contains("code review"), "{instructions}");
+    assert_eq!(rec.prompt_text(), "Explain the README");
+    assert_eq!(
+        rec.closes.load(Ordering::SeqCst),
+        1,
+        "the session stays open"
+    );
+
+    // The host answered the delete from the chat's access mode, and said so.
+    assert_eq!(
+        *lock(&rec.decisions),
+        [PermissionDecision::selected("reject")]
+    );
+    assert!(
+        notices(&events)
+            .iter()
+            .any(|note| note.contains("Bruk refused") && note.contains("/etc/hosts")),
+        "{events:#?}"
+    );
+
+    let mut chat = session();
+    chat.push_user_message("Explain the README", 150);
+    apply(&mut chat, &events);
+    assert_eq!(chat.provider_session_id.as_deref(), Some("fake-1"));
+    assert!(chat.provider_session_via_module);
+    assert_eq!(chat.status, ChatSessionStatus::Idle);
+    let kinds: Vec<&str> = chat
+        .entries
+        .iter()
+        .map(|entry| match entry {
+            ChatEntry::User { .. } => "user",
+            ChatEntry::Reasoning { .. } => "reasoning",
+            ChatEntry::Assistant { .. } => "assistant",
+            ChatEntry::Tool { .. } => "tool",
+            ChatEntry::Notice { .. } => "notice",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "user",
+            "reasoning",
+            "assistant",
+            "tool",
+            "notice",
+            "assistant"
+        ]
+    );
+    assert_eq!(
+        chat.entries[2],
+        ChatEntry::Assistant {
+            text: "Let me look.".to_owned(),
+            streaming: false,
+        }
+    );
+    let ChatEntry::Tool {
+        verb,
+        target,
+        status,
+        input,
+        output,
+        ..
+    } = &chat.entries[3]
+    else {
+        panic!("{:?}", chat.entries[3]);
+    };
+    assert_eq!((verb.as_str(), target.as_str()), ("Read", "README.md"));
+    assert_eq!(*status, ChatToolStatus::Succeeded);
+    assert_eq!(input, "file_path: README.md");
+    assert_eq!(output, "hello");
+    assert_eq!(
+        chat.entries[5],
+        ChatEntry::Assistant {
+            text: "It says hello.".to_owned(),
+            streaming: false,
+        }
+    );
+
+    // Tokens, cost and whether it's an estimate come from the turn's usage, the context window
+    // from the agent's report.
+    assert_eq!(chat.total_tokens, 1_125);
+    assert_eq!(chat.total_cost_micros, 12_345);
+    assert!(chat.cost_is_estimate);
+    assert_eq!(
+        chat.token_breakdown,
+        ChatTokenBreakdown {
+            input: 100,
+            output: 25,
+            cache_read: 1_000,
+            cache_write: 0,
+        }
+    );
+    let context = chat.context.as_ref().unwrap();
+    assert_eq!(
+        (context.used_tokens, context.window_tokens),
+        (1_500, 200_000)
+    );
+    assert_eq!(context.model.as_deref(), Some("claude-opus"));
+    assert!(!context.has_breakdown);
+
+    // Reading the window again needs no CLI: the usage reports carry it.
+    let mut later = req.clone();
+    later.resume_session_id = Some("fake-1".to_owned());
+    later.resume_via_module = true;
+    assert!(query_chat_context(&later, 1).is_err());
+}
+
+#[test]
+fn later_turns_reopen_the_chats_own_session_without_replaying_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Again."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = request(temp.path(), modules(&host));
+    req.resume_session_id = Some("fake-1".to_owned());
+    req.resume_via_module = true;
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    let start = rec.start();
+    assert_eq!(start.resume_session_id.as_deref(), Some("fake-1"));
+    assert!(!start.replay_history);
+    assert!(notices(&events).is_empty(), "{events:#?}");
+    assert!(events.contains(&ChatEvent::ProviderSessionStarted {
+        session_id: "fake-1".to_owned(),
+        via_module: true,
+    }));
+}
+
+#[test]
+fn a_session_the_cli_started_isnt_reopened_by_the_module() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Fresh start."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = request(temp.path(), modules(&host));
+    req.resume_session_id = Some("claude-code-session".to_owned());
+    req.resume_via_module = false;
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    assert_eq!(rec.start().resume_session_id, None);
+    let notes = notices(&events);
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("new Claude conversation") && note.contains("CLI")),
+        "{notes:?}"
+    );
+
+    let mut chat = session();
+    chat.provider_session_id = Some("claude-code-session".to_owned());
+    apply(&mut chat, &events);
+    assert_eq!(chat.provider_session_id.as_deref(), Some("fake-1"));
+    assert!(chat.provider_session_via_module);
+
+    // And the CLI doesn't try to reopen the module's session once the switch is off.
+    let mut cli = request(temp.path(), AgentModules::none());
+    cli.resume_session_id = Some("fake-1".to_owned());
+    cli.resume_via_module = true;
+    assert_eq!(cli.resumable_session_id(), None);
+    cli.resume_via_module = false;
+    assert_eq!(cli.resumable_session_id(), Some("fake-1"));
+}
+
+#[test]
+fn attachments_go_in_the_prompt_and_their_folder_is_readable() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("I see them."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let capabilities = caps().with_prompt(
+        PromptCapabilities::new()
+            .with_images(true)
+            .with_additional_directories(true),
+    );
+    let (host, rec) = fake_host(temp.path(), capabilities, script);
+    let mut req = request(temp.path(), modules(&host));
+    let sources = temp.path().join("downloads");
+    fs::create_dir_all(&sources).unwrap();
+    let attach = |name: &str, mime: &str, bytes: &[u8]| {
+        let source = sources.join(name);
+        fs::write(&source, bytes).unwrap();
+        ChatAttachmentUpload {
+            source,
+            attachment: ChatAttachment {
+                name: name.to_owned(),
+                path: req.runtime_dir.join("attachments").join(name),
+                mime_type: mime.to_owned(),
+                size_bytes: bytes.len() as u64,
+            },
+        }
+    };
+    let image = attach("shot.png", "image/png", b"\x89PNG fake");
+    let log = attach("build.log", "text/plain", b"error: nope\n");
+    req.attachments = vec![image.clone(), log.clone()];
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+
+    let start = rec.start();
+    assert_eq!(start.additional_dirs, [req.runtime_dir.join("attachments")]);
+    let text = rec.prompt_text();
+    assert!(text.starts_with("Explain the README"), "{text}");
+    for upload in [&image, &log] {
+        assert!(upload.attachment.path.is_file(), "staged");
+        assert!(
+            text.contains(&upload.attachment.path.display().to_string()),
+            "{text}"
+        );
+    }
+    let images: Vec<PathBuf> = lock(&rec.prompts)
+        .iter()
+        .flat_map(|prompt| &prompt.content)
+        .filter_map(|part| match part {
+            PromptContent::Image { path, mime_type } if mime_type == "image/png" => {
+                Some(path.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images, std::slice::from_ref(&image.attachment.path));
+}
+
+#[test]
+fn messages_sent_while_it_works_reach_an_agent_that_can_be_steered() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Working on it."));
+        turn.send(AgentEvent::MessageBoundary);
+        let steered = turn.wait_for_steering(Duration::from_secs(20));
+        turn.send(AgentEvent::message(format!("Also: {}", steered.join(", "))));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps().with_steering(true), script);
+    let req = request(temp.path(), modules(&host));
+    let mut pushed = false;
+    let (control, events) = run_spawned(req, |control, event| {
+        if !pushed && matches!(event, ChatEvent::ProviderSessionStarted { .. }) {
+            assert!(control.takes_messages());
+            assert!(control.push_message("  check the tests too "));
+            assert!(!control.push_message("   "));
+            pushed = true;
+        }
+    });
+    assert_eq!(finished(&events), (ChatSessionStatus::Idle, None));
+    assert_eq!(*lock(&rec.steered), ["check the tests too"]);
+    assert!(control.take_messages().is_empty());
+    assert_eq!(lock(&rec.prompts).len(), 1, "steered, not prompted again");
+
+    let mut chat = session();
+    chat.push_user_message("Explain the README", 150);
+    apply(&mut chat, &events);
+    let texts: Vec<(&str, &str)> = chat
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            ChatEntry::User { text, .. } => Some(("user", text.as_str())),
+            ChatEntry::Assistant { text, .. } => Some(("assistant", text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            ("user", "Explain the README"),
+            ("assistant", "Working on it."),
+            ("user", "check the tests too"),
+            ("assistant", "Also: check the tests too"),
+        ]
+    );
+    assert_eq!(chat.message_count(), 2);
+}
+
+#[test]
+fn messages_an_agent_cant_take_mid_turn_wait_for_the_next_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Busy."));
+        turn.wait_for_release(Duration::from_secs(20));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let req = request(temp.path(), modules(&host));
+    let release = Arc::clone(&rec);
+    let (control, events) = run_spawned(req, |control, event| {
+        if matches!(event, ChatEvent::ProviderSessionStarted { .. }) {
+            assert!(control.push_message("and then the docs"));
+            release.release.store(true, Ordering::SeqCst);
+        }
+    });
+    assert_eq!(finished(&events), (ChatSessionStatus::Idle, None));
+    assert!(lock(&rec.steered).is_empty());
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::Steered { .. }))
+    );
+    assert_eq!(control.take_messages(), ["and then the docs"]);
+
+    // A turn of the agent's CLI takes none.
+    let cli = ChatTurnControl::new();
+    assert!(!cli.takes_messages());
+    assert!(!cli.push_message("hello"));
+}
+
+#[test]
+fn stop_cancels_the_turn_and_closes_the_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Thinking hard"));
+        if turn.wait_for_stop(Duration::from_secs(20)) {
+            Ok(PromptOutcome::new(StopReason::Cancelled))
+        } else {
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        }
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let req = request(temp.path(), modules(&host));
+    let started = Instant::now();
+    let (_, events) = run_spawned(req, |control, event| {
+        if matches!(event, ChatEvent::AssistantDelta { .. }) {
+            control.stop();
+        }
+    });
+    assert_eq!(finished(&events), (ChatSessionStatus::Stopped, None));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(rec.cancels.load(Ordering::SeqCst) >= 1);
+    assert_eq!(rec.closes.load(Ordering::SeqCst), 1);
+
+    let mut chat = session();
+    apply(&mut chat, &events);
+    assert_eq!(
+        chat.entries.last(),
+        Some(&ChatEntry::Notice {
+            text: "Stopped.".to_owned(),
+            tone: ChatNoticeTone::Info,
+        })
+    );
+}
+
+#[test]
+fn a_chat_whose_module_isnt_loaded_fails_naming_the_agent() {
+    let temp = tempfile::tempdir().unwrap();
+    let req = request(temp.path(), AgentModules::new(None, [ProviderKind::Claude]));
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Failed);
+    let (_, error) = finished(&events);
+    let error = error.unwrap();
+    assert!(error.contains("Claude"), "{error}");
+    assert!(error.contains("module host isn't running"), "{error}");
+}
+
+#[test]
+fn a_server_the_agent_fails_to_start_is_reported_and_the_reply_goes_on() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::McpServerStatus {
+            server_name: "docs".to_owned(),
+            state: McpServerState::Failed,
+            message: Some("exited with 1".to_owned()),
+        });
+        turn.send(AgentEvent::message("Without docs, then."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let req = request(temp.path(), modules(&host));
+    fs::create_dir_all(req.working_dir.join(".agents")).unwrap();
+    fs::write(
+        req.working_dir.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"docs":{"command":"sh"},"ok":{"command":"sh"}}}"#,
+    )
+    .unwrap();
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    let names: Vec<String> = rec
+        .start()
+        .mcp_servers
+        .iter()
+        .map(|server| server.name.clone())
+        .collect();
+    assert_eq!(names, ["docs", "ok"]);
+    let failed: Vec<&ChatEvent> = events
+        .iter()
+        .filter(|event| matches!(event, ChatEvent::McpServerFailed { .. }))
+        .collect();
+    assert_eq!(
+        failed,
+        [&ChatEvent::McpServerFailed {
+            server: "docs".to_owned(),
+            reason: "failed to start: exited with 1".to_owned(),
+        }]
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::McpProblem(_)))
+    );
+    let ready = events.iter().find_map(|event| match event {
+        ChatEvent::McpServersReady(servers) => Some(servers.clone()),
+        _ => None,
+    });
+    let ready: Vec<String> = ready.unwrap().into_iter().map(|(name, _)| name).collect();
+    assert_eq!(ready, ["ok"]);
+}

@@ -2064,6 +2064,7 @@ mod tests {
                 turns: 2,
                 last_recorded_at: 3,
                 deleted,
+                cost_is_estimate: false,
             };
         let chats = vec![
             chat("a", "api", ProviderKind::Claude, 25_000, 120_000, false),
