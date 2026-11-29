@@ -99,7 +99,6 @@ pub fn preferences_secrets_tab() -> impl IntoElement {
     let draft_name = signal(String::new());
     let draft_value = signal(String::new());
     let draft_manager = signal("keychain".to_owned());
-    let draft_exposure = signal(Exposure::McpOnly);
     let draft_all_projects = signal(true);
 
     let replacing_id: Signal<Option<String>> = signal(None);
@@ -154,7 +153,6 @@ pub fn preferences_secrets_tab() -> impl IntoElement {
                         draft_name,
                         draft_value,
                         draft_manager,
-                        draft_exposure,
                         draft_all_projects,
                         replacing_id,
                         draft_replace_value,
@@ -341,20 +339,18 @@ fn app_env_secrets_card(
     draft_name: Signal<String>,
     draft_value: Signal<String>,
     draft_manager: Signal<String>,
-    draft_exposure: Signal<Exposure>,
     draft_all_projects: Signal<bool>,
     replacing_id: Signal<Option<String>>,
     draft_replace_value: Signal<String>,
 ) -> View {
     let mut card = grouped_card_with_action(
         "App Environment Secrets",
-        "Shared across projects according to their sharing scope. Defaults to MCP servers only.",
+        "Environment variables for the agent and workflow shell steps of the projects they're shared with. MCP servers' ${VAR}s are filled from them too.",
         secondary_button("prefs-secrets-add-app-btn", "Add Secret", move || {
             store::clear_secrets_messages();
             draft_name.set(String::new());
             draft_value.set(String::new());
             draft_manager.set("keychain".to_owned());
-            draft_exposure.set(Exposure::McpOnly);
             draft_all_projects.set(true);
             add_open.update(|open| *open = !*open);
         }),
@@ -383,23 +379,21 @@ fn app_env_secrets_card(
         let is_keychain = selected_mgr == "keychain";
         let current_val = draft_value.get();
         let ws_warning = is_keychain && has_surrounding_whitespace(&current_val);
-        let exposure = draft_exposure.get();
         let all_projects = draft_all_projects.get();
 
         let save = move || {
             let name = draft_name.get_untracked();
             let val = draft_value.get_untracked();
             let mgr = draft_manager.get_untracked();
-            let exp = draft_exposure.get_untracked();
             let sharing = if draft_all_projects.get_untracked() {
                 Sharing::AllProjects
             } else {
                 Sharing::NoProjects
             };
             let ok = if mgr == "keychain" {
-                store::create_app_keychain_secret(&name, &val, sharing, exp)
+                store::create_app_keychain_secret(&name, &val, sharing)
             } else {
-                store::create_app_manager_secret(&name, &mgr, &val, sharing, exp)
+                store::create_app_manager_secret(&name, &mgr, &val, sharing)
             };
             if ok {
                 draft_name.set(String::new());
@@ -560,27 +554,9 @@ fn app_env_secrets_card(
                     .justify_between()
                     .gap(px(10.0))
                     .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                text("Exposure:")
-                                    .text_size(px(11.5))
-                                    .text_color(palette::text_muted()),
-                            )
-                            .child(pill_toggle(
-                                "prefs-secrets-exp-mcp",
-                                "MCP servers only",
-                                exposure == Exposure::McpOnly,
-                                move || draft_exposure.set(Exposure::McpOnly),
-                            ))
-                            .child(pill_toggle(
-                                "prefs-secrets-exp-agent",
-                                "Agent and steps",
-                                exposure == Exposure::AgentAndSteps,
-                                move || draft_exposure.set(Exposure::AgentAndSteps),
-                            )),
+                        text("The agent and workflow shell steps get it, and can read it.")
+                            .text_size(px(11.5))
+                            .text_color(palette::text_muted()),
                     )
                     .child(
                         view()
@@ -641,7 +617,7 @@ fn app_secret_row(
     let id = rec.id.clone();
     let id_replace = id.clone();
     let id_delete = id.clone();
-    let id_exp = id.clone();
+    let id_switch = id.clone();
     let id_share = id.clone();
     let is_replacing = replacing_id.get().as_deref() == Some(id.as_str());
     let (sharing, exposure) = match &rec.kind {
@@ -649,10 +625,9 @@ fn app_secret_row(
             scope: factory_types::EnvScope::App { shared_with },
             exposure,
         } => (shared_with.clone(), *exposure),
-        _ => (Sharing::AllProjects, Exposure::McpOnly),
+        _ => (Sharing::AllProjects, Exposure::default()),
     };
-    let broad_warning =
-        matches!(sharing, Sharing::AllProjects) && exposure == Exposure::AgentAndSteps;
+    let broad_warning = matches!(sharing, Sharing::AllProjects) && exposure.is_delivered();
     let value_label = match &rec.source {
         SecretSource::Keychain => {
             if rec.state == SecretState::NeedsValue {
@@ -663,7 +638,6 @@ fn app_secret_row(
         }
         SecretSource::Manager { reference, .. } => reference.clone(),
     };
-    let mcp_refs = store::mcp_servers_referencing_var(&rec.name);
 
     let mut left = view()
         .flex_1()
@@ -721,46 +695,31 @@ fn app_secret_row(
                 )),
         );
 
-    if !mcp_refs.is_empty() {
-        left = left.child(
-            text(format!(
-                "Referenced by MCP: {} (shell/script usage cannot be auto-detected)",
-                mcp_refs.join(", ")
-            ))
-            .text_size(px(10.5))
-            .text_color(palette::text_muted()),
-        );
+    if !exposure.is_delivered() {
+        left = left.child(not_delivered_note());
     }
 
-    let next_exposure = match exposure {
-        Exposure::McpOnly => Exposure::AgentAndSteps,
-        Exposure::AgentAndSteps => Exposure::McpOnly,
-    };
     let next_sharing = match sharing {
         Sharing::AllProjects => Sharing::NoProjects,
         _ => Sharing::AllProjects,
     };
 
-    let mut actions = view()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .child(small_action_button(
-            &format!("prefs-secret-exp-{}", rec.name),
-            match exposure {
-                Exposure::McpOnly => "MCP Only",
-                Exposure::AgentAndSteps => "Agent + Steps",
-            },
-            move || store::update_secret_exposure(&id_exp, next_exposure),
-        ))
-        .child(small_action_button(
-            &format!("prefs-secret-share-{}", rec.name),
-            match sharing {
-                Sharing::AllProjects => "All Projects",
-                _ => "No Projects",
-            },
-            move || store::update_app_secret_sharing(&id_share, next_sharing.clone()),
+    let mut actions = view().flex_row().items_center().gap(px(6.0));
+    if !exposure.is_delivered() {
+        actions = actions.child(small_action_button(
+            &format!("prefs-secret-deliver-{}", rec.name),
+            "Switch to Agent and Steps",
+            move || store::switch_secret_to_agent_and_steps(&id_switch),
         ));
+    }
+    actions = actions.child(small_action_button(
+        &format!("prefs-secret-share-{}", rec.name),
+        match sharing {
+            Sharing::AllProjects => "All Projects",
+            _ => "No Projects",
+        },
+        move || store::update_app_secret_sharing(&id_share, next_sharing.clone()),
+    ));
 
     if matches!(rec.source, SecretSource::Keychain) {
         actions = actions.child(small_action_button(
@@ -846,6 +805,25 @@ fn app_secret_row(
     }
 
     row
+}
+
+/// Says why a secret saved as "MCP servers only" no longer reaches anything, and what to do.
+pub fn not_delivered_note() -> View {
+    view()
+        .px(px(6.0))
+        .py(px(3.0))
+        .rounded(px(4.0))
+        .bg(palette::pill_warning_bg())
+        .child(
+            text(
+                "Saved as \"MCP servers only\", which Bruk no longer delivers, so nothing gets this \
+                 secret. If an MCP server needs it, sign that server in through the agent instead, \
+                 or switch the secret to \"Agent and steps\", which also makes it visible to the \
+                 agent.",
+            )
+            .text_size(px(10.5))
+            .text_color(palette::pill_warning_text()),
+        )
 }
 
 fn internal_credentials_card(

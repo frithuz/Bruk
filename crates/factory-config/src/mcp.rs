@@ -24,8 +24,8 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use factory_module_api::agent::{McpServerConfig, McpServerTransport};
-use factory_secrets::{ResolvedSecrets, ValueOrigin};
-use factory_types::{Exposure, ProjectId, SecretProblem};
+use factory_secrets::ResolvedSecrets;
+use factory_types::{ProjectId, SecretProblem};
 
 pub use factory_types::{
     AGENTS_MCP_CONFIG_PATH, McpFix, McpOrigin, McpProblem, ProjectMcpFile, ROOT_MCP_JSON_PATH,
@@ -585,12 +585,14 @@ pub fn resolve_mcp_servers(project: &ProjectMcpState, allowlist: &[String]) -> R
     set
 }
 
-/// Checks the servers' `${VAR}`s against [`ResolvedSecrets`] before the agent starts:
+/// Checks the servers' `${VAR}`s against [`ResolvedSecrets`] (the agent's environment) before
+/// the agent starts:
 /// - An existing secret record that failed to read (`resolved.failures`) always blocks (never
 ///   masked by `${VAR:-default}`), and is returned as a dedicated [`SecretProblem`].
-/// - A variable that isn't set and has no default drops its server with a problem.
-/// - Excluded or unshared secrets (`resolved.strip_from_child_env`) never fall through to the
-///   host environment.
+/// - A variable that isn't set and has no default drops its server with a problem, which says
+///   so when the variable is a secret saved as "MCP servers only" (no longer delivered).
+/// - Excluded, unshared or undelivered secrets (`resolved.strip_from_child_env`) never fall
+///   through to the host environment.
 pub fn preflight_mcp_servers_with_secrets(
     set: &mut ResolvedMcpSet,
     resolved: &ResolvedSecrets,
@@ -646,13 +648,19 @@ pub fn preflight_mcp_servers_with_secrets(
 
             if !has_default && !present {
                 let blocking = set.is_required(&server.def.name);
-                reasons.push((
-                    format!(
+                let not_delivered = resolved
+                    .not_delivered
+                    .iter()
+                    .find(|k| k.eq_ignore_ascii_case(&var));
+                let reason = match not_delivered {
+                    Some(name) => format!(
+                        "needs {name}, a secret saved as \"MCP servers only\", which Bruk no longer gives to MCP servers. Sign the server in through the agent instead, or switch {name} to \"Agent and steps\" in Environment & Secrets (the agent can see it then)."
+                    ),
+                    None => format!(
                         "needs {var}, which isn't set. Add it in Project Settings › Environment & Secrets."
                     ),
-                    McpFix::SetEnvVar(var.clone()),
-                    blocking,
-                ));
+                };
+                reasons.push((reason, McpFix::SetEnvVar(var.clone()), blocking));
             }
         }
         if !reasons.is_empty() {
@@ -829,20 +837,19 @@ fn string_object(map: &BTreeMap<String, String>) -> Value {
 
 /// How the servers reach Codex: `-c mcp_servers.<name>={…}` overrides, plus variables Bruk
 /// sets in Codex's environment so it can forward them to servers (`env_vars`) without the
-/// values appearing in arguments or files.
+/// values appearing in arguments or files. Those values come from the agent's environment, so
+/// the agent can see them anyway.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CodexMcpDelivery {
     /// `key=value` strings, each passed after `-c`.
     pub config_overrides: Vec<String>,
     /// Variables to set in Codex's own environment.
     pub env: BTreeMap<String, String>,
-    /// Keys in [`Self::env`] whose expanded value came from an `McpOnly` secret (not plain vars),
-    /// so `shell_environment_policy.exclude` strips only those from Codex's agent shell.
-    pub mcp_only_mapped_keys: BTreeSet<String>,
 }
 
-/// Translates the set for Codex with secret-exposure tracking and collision detection against
-/// existing plain / `AgentAndSteps` environment variables.
+/// Translates the set for Codex, filling `${VAR}`s from the agent's environment (`resolved`)
+/// and refusing a server whose env key collides with an existing plain / `AgentAndSteps`
+/// variable of another value.
 pub fn codex_mcp_delivery_with_secrets(
     set: &mut ResolvedMcpSet,
     resolved: &ResolvedSecrets,
@@ -870,26 +877,14 @@ pub fn codex_mcp_delivery_with_secrets(
         }
         std::env::var(key).ok()
     };
-    let is_mcp_only_var = |var: &str| -> bool {
-        resolved
-            .values
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(var))
-            .is_some_and(|(_, rv)| {
-                rv.exposure == Exposure::McpOnly && matches!(rv.origin, ValueOrigin::Secret { .. })
-            })
-    };
-
     let mut delivery = CodexMcpDelivery::default();
     let mut unsupported: Vec<(String, McpOrigin, String)> = Vec::new();
     for server in &set.servers {
         match codex_server_table_checked(
             &server.def,
             &lookup,
-            &is_mcp_only_var,
             existing_agent_env,
             &mut delivery.env,
-            &mut delivery.mcp_only_mapped_keys,
         ) {
             Ok(table) => delivery
                 .config_overrides
@@ -918,17 +913,9 @@ pub fn codex_mcp_delivery(
 ) -> CodexMcpDelivery {
     let mut delivery = CodexMcpDelivery::default();
     let empty_agent_env = BTreeMap::new();
-    let no_mcp_only = |_: &str| false;
     let mut unsupported: Vec<(String, McpOrigin, String)> = Vec::new();
     for server in &set.servers {
-        match codex_server_table_checked(
-            &server.def,
-            lookup,
-            &no_mcp_only,
-            &empty_agent_env,
-            &mut delivery.env,
-            &mut delivery.mcp_only_mapped_keys,
-        ) {
+        match codex_server_table_checked(&server.def, lookup, &empty_agent_env, &mut delivery.env) {
             Ok(table) => delivery
                 .config_overrides
                 .push(format!("mcp_servers.{}={table}", server.def.name)),
@@ -950,10 +937,8 @@ pub fn codex_mcp_delivery(
 fn codex_server_table_checked(
     def: &McpServerDef,
     lookup: &dyn Fn(&str) -> Option<String>,
-    is_mcp_only_var: &dyn Fn(&str) -> bool,
     existing_agent_env: &BTreeMap<String, String>,
     process_env: &mut BTreeMap<String, String>,
-    mcp_only_mapped_keys: &mut BTreeSet<String>,
 ) -> Result<String, String> {
     let mut fields: Vec<String> = Vec::new();
     match &def.transport {
@@ -977,7 +962,7 @@ fn codex_server_table_checked(
             ));
             let mut literal = Vec::new();
             let mut forwarded = Vec::new();
-            let mut staged_env: Vec<(String, String, bool)> = Vec::new();
+            let mut staged_env: Vec<(String, String)> = Vec::new();
             for (key, value) in env {
                 let refs = env_references(value);
                 if refs.is_empty() {
@@ -1001,16 +986,10 @@ fn codex_server_table_checked(
                         "another server sets {key} to a different value; Codex shares one environment between servers"
                     ));
                 }
-                let uses_mcp_only = refs.iter().any(|r| is_mcp_only_var(r));
-                staged_env.push((key.clone(), expanded, uses_mcp_only));
+                staged_env.push((key.clone(), expanded));
                 forwarded.push(toml_string(key));
             }
-            for (key, expanded, uses_mcp_only) in staged_env {
-                process_env.insert(key.clone(), expanded);
-                if uses_mcp_only {
-                    mcp_only_mapped_keys.insert(key);
-                }
-            }
+            process_env.extend(staged_env);
             if !literal.is_empty() {
                 fields.push(format!("env={{{}}}", literal.join(",")));
             }

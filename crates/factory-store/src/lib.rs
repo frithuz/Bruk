@@ -65,7 +65,8 @@ use factory_secrets::{
 use factory_storage::{
     DashboardDataset, DashboardGranularity, DashboardQuery, DashboardSnapshot,
     PersistedWorkflowRun, ProjectDatabase, StorageError, delete_legacy_database_files,
-    find_legacy_database_files, migrate_plaintext_secrets,
+    find_legacy_database_files, mcp_only_secrets_notice_body, migrate_plaintext_secrets,
+    take_mcp_only_secrets_for_notice,
 };
 use factory_types::{
     AppearanceMode, AppearanceSettings, ExitField, ExitOperator, IssueSourceAuthMode,
@@ -727,6 +728,42 @@ impl AppState {
                 }
                 Err(err) => {
                     secrets_error = Some(format!("Database path check failed: {err}"));
+                }
+            }
+
+            // Secrets saved as "MCP servers only" are no longer delivered: say so, once.
+            match take_mcp_only_secrets_for_notice(&guard) {
+                Ok(secrets) if !secrets.is_empty() => {
+                    log::info!(
+                        target: "bruk::secrets",
+                        "secrets.mcp_only_notice count={}",
+                        secrets.len()
+                    );
+                    let project_name = |id: ProjectId| {
+                        persisted_projects
+                            .iter()
+                            .find(|p| p.id == id)
+                            .map(|p| p.name.clone())
+                    };
+                    startup_secret_problems.push((
+                        "App".to_owned(),
+                        SecretProblem {
+                            project_id: None,
+                            secret_id: None,
+                            secret_name: None,
+                            manager_id: None,
+                            reason: mcp_only_secrets_notice_body(&secrets, project_name),
+                            fix: SecretFix::OpenSecretsSettings,
+                            blocking: false,
+                        },
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    log::warn!(
+                        target: "bruk::secrets",
+                        "secrets.mcp_only_notice_failed err={err}"
+                    );
                 }
             }
 
@@ -10638,7 +10675,7 @@ pub fn toggle_project_auto_reload_workflows() {
 
 pub fn add_project_env_var(key: &str, value: &str, is_secret: bool) -> bool {
     if is_secret {
-        return create_project_keychain_secret(key, value, Exposure::McpOnly);
+        return create_project_keychain_secret(key, value);
     }
     let mut added = false;
     state().update(|s| {
@@ -12501,6 +12538,10 @@ pub enum NeededMcpVarStatus {
         source_label: String,
         needs_value: bool,
     },
+    /// A project or app secret saved as "MCP servers only", which Bruk no longer delivers.
+    NotDeliveredSecret {
+        secret_id: SecretId,
+    },
     PlainVar,
     ExcludedAppSecret,
     Missing,
@@ -12594,24 +12635,6 @@ pub fn projects_using_github_pat(secret_id: &str) -> Vec<String> {
             .filter(|ps| ps.github_pat_id.as_deref() == Some(secret_id))
             .map(|ps| ps.project_name.clone())
             .collect()
-    })
-}
-
-/// Projects' MCP servers (in their checkouts' MCP files) referencing a secret's env var name.
-pub fn mcp_servers_referencing_var(var_name: &str) -> Vec<String> {
-    state().with(|s| {
-        let mut names = BTreeSet::new();
-        for project in s.factory.projects() {
-            if let Some(config) = factory_config::mcp::load_project_mcp(&project.root_path).config()
-            {
-                for server in &config.servers {
-                    if server.env_references().iter().any(|r| r == var_name) {
-                        names.insert(format!("{} ({})", server.name, project.name));
-                    }
-                }
-            }
-        }
-        names.into_iter().collect()
     })
 }
 
@@ -12727,9 +12750,15 @@ pub fn active_project_needed_mcp_vars() -> Vec<NeededMcpVarView> {
                             } if id == pid
                         ) && r.name.eq_ignore_ascii_case(&name)
                     }) {
-                    NeededMcpVarStatus::ProjectSecret {
-                        source_label: rec.source.badge_label().to_owned(),
-                        needs_value: rec.state == SecretState::NeedsValue,
+                    if rec.is_not_delivered() {
+                        NeededMcpVarStatus::NotDeliveredSecret {
+                            secret_id: rec.id.clone(),
+                        }
+                    } else {
+                        NeededMcpVarStatus::ProjectSecret {
+                            source_label: rec.source.badge_label().to_owned(),
+                            needs_value: rec.state == SecretState::NeedsValue,
+                        }
                     }
                 } else if let Some(pid) = pid
                     && let Some(rec) = s.secrets.iter().find(|r| {
@@ -12744,6 +12773,10 @@ pub fn active_project_needed_mcp_vars() -> Vec<NeededMcpVarView> {
                 {
                     if excluded_ids.contains(&rec.id) {
                         NeededMcpVarStatus::ExcludedAppSecret
+                    } else if rec.is_not_delivered() {
+                        NeededMcpVarStatus::NotDeliveredSecret {
+                            secret_id: rec.id.clone(),
+                        }
                     } else {
                         NeededMcpVarStatus::AppSecret {
                             source_label: rec.source.badge_label().to_owned(),
@@ -12802,12 +12835,8 @@ pub fn var_resolves_to_inherited_app_secret(var_name: &str) -> bool {
     })
 }
 
-pub fn create_app_keychain_secret(
-    name: &str,
-    raw_value: &str,
-    sharing: Sharing,
-    exposure: Exposure,
-) -> bool {
+/// Saves an app secret ("Agent and steps") in the Keychain.
+pub fn create_app_keychain_secret(name: &str, raw_value: &str, sharing: Sharing) -> bool {
     let mut ok = false;
     state().update(|s| {
         if s.demo_mode {
@@ -12821,7 +12850,7 @@ pub fn create_app_keychain_secret(
                 scope: EnvScope::App {
                     shared_with: sharing,
                 },
-                exposure,
+                exposure: Exposure::AgentAndSteps,
             },
             current_unix_seconds(),
         );
@@ -12871,12 +12900,12 @@ pub fn create_app_keychain_secret(
     ok
 }
 
+/// Saves an app secret ("Agent and steps") that reads its value from a secret manager.
 pub fn create_app_manager_secret(
     name: &str,
     manager_id: &str,
     reference: &str,
     sharing: Sharing,
-    exposure: Exposure,
 ) -> bool {
     let mut ok = false;
     state().update(|s| {
@@ -12890,7 +12919,7 @@ pub fn create_app_manager_secret(
                 scope: EnvScope::App {
                     shared_with: sharing,
                 },
-                exposure,
+                exposure: Exposure::AgentAndSteps,
             },
             manager_id.trim(),
             reference.trim(),
@@ -12930,7 +12959,8 @@ pub fn create_app_manager_secret(
     ok
 }
 
-pub fn create_project_keychain_secret(name: &str, raw_value: &str, exposure: Exposure) -> bool {
+/// Saves a secret ("Agent and steps") of the selected project in the Keychain.
+pub fn create_project_keychain_secret(name: &str, raw_value: &str) -> bool {
     let mut ok = false;
     state().update(|s| {
         if s.demo_mode {
@@ -12947,7 +12977,7 @@ pub fn create_project_keychain_secret(name: &str, raw_value: &str, exposure: Exp
             name.trim(),
             SecretKind::Env {
                 scope: EnvScope::Project(pid),
-                exposure,
+                exposure: Exposure::AgentAndSteps,
             },
             current_unix_seconds(),
         );
@@ -12997,12 +13027,9 @@ pub fn create_project_keychain_secret(name: &str, raw_value: &str, exposure: Exp
     ok
 }
 
-pub fn create_project_manager_secret(
-    name: &str,
-    manager_id: &str,
-    reference: &str,
-    exposure: Exposure,
-) -> bool {
+/// Saves a secret ("Agent and steps") of the selected project that reads its value from a
+/// secret manager.
+pub fn create_project_manager_secret(name: &str, manager_id: &str, reference: &str) -> bool {
     let mut ok = false;
     state().update(|s| {
         if s.demo_mode {
@@ -13019,7 +13046,7 @@ pub fn create_project_manager_secret(
             name.trim(),
             SecretKind::Env {
                 scope: EnvScope::Project(pid),
-                exposure,
+                exposure: Exposure::AgentAndSteps,
             },
             manager_id.trim(),
             reference.trim(),
@@ -13154,7 +13181,9 @@ pub fn replace_secret_value(id: &str, new_value: &str) -> bool {
     ok
 }
 
-pub fn update_secret_exposure(id: &str, exposure: Exposure) {
+/// Switches a secret saved as "MCP servers only" (no longer delivered) to "Agent and steps", so
+/// the agent and workflow shell steps get it, and MCP servers' `${VAR}`s with it.
+pub fn switch_secret_to_agent_and_steps(id: &str) {
     state().update(|s| {
         if s.demo_mode {
             return;
@@ -13162,14 +13191,12 @@ pub fn update_secret_exposure(id: &str, exposure: Exposure) {
         let Some(mut record) = s.secrets.iter().find(|r| r.id == id).cloned() else {
             return;
         };
-        if let SecretKind::Env {
-            exposure: ref mut exp,
-            ..
-        } = record.kind
-        {
-            *exp = exposure;
-        } else {
-            return;
+        match record.kind {
+            SecretKind::Env {
+                exposure: ref mut exp,
+                ..
+            } if *exp != Exposure::AgentAndSteps => *exp = Exposure::AgentAndSteps,
+            _ => return,
         }
         let proj_name = record
             .project_id()
@@ -13183,11 +13210,17 @@ pub fn update_secret_exposure(id: &str, exposure: Exposure) {
         if let Some(res) = outcome {
             match res {
                 Ok(saved) => {
+                    log::info!(
+                        target: "bruk::secrets",
+                        "secrets.switched_to_agent_and_steps id={} name={:?}",
+                        saved.id,
+                        saved.name
+                    );
                     s.secrets_error = None;
                     s.secrets_feedback = Some(format!(
-                        "Updated exposure for '{}' to {}.",
+                        "'{}' is now {}: the agent and workflow shell steps get it.",
                         saved.name,
-                        exposure.label()
+                        Exposure::AgentAndSteps.label()
                     ));
                     s.project_settings_error = None;
                     s.project_settings_feedback = s.secrets_feedback.clone();

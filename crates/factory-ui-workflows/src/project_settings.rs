@@ -1887,7 +1887,6 @@ fn environment_tab() -> impl IntoElement {
     let draft_key = signal(String::new());
     let draft_value = signal(String::new());
     let draft_secret = signal(false);
-    let draft_exposure = signal(factory_types::Exposure::McpOnly);
     let draft_manager = signal("keychain".to_owned());
     let replacing_secret_id: Signal<Option<String>> = signal(None);
     let draft_replace_value = signal(String::new());
@@ -2008,23 +2007,12 @@ fn environment_tab() -> impl IntoElement {
 
                     for sec in &project_secrets {
                         let sec_id = sec.id.clone();
-                        let sec_id_exp = sec_id.clone();
+                        let sec_id_switch = sec_id.clone();
                         let sec_id_rep = sec_id.clone();
                         let sec_id_del = sec_id.clone();
                         let is_replacing =
                             replacing_secret_id.get().as_deref() == Some(sec_id.as_str());
-                        let exposure = match sec.kind {
-                            factory_types::SecretKind::Env { exposure, .. } => exposure,
-                            _ => factory_types::Exposure::McpOnly,
-                        };
-                        let next_exposure = match exposure {
-                            factory_types::Exposure::McpOnly => {
-                                factory_types::Exposure::AgentAndSteps
-                            }
-                            factory_types::Exposure::AgentAndSteps => {
-                                factory_types::Exposure::McpOnly
-                            }
-                        };
+                        let exposure = sec.env_exposure().unwrap_or_default();
                         let value_text = match &sec.source {
                             factory_types::SecretSource::Keychain => {
                                 if sec.state == factory_types::SecretState::NeedsValue {
@@ -2106,35 +2094,39 @@ fn environment_tab() -> impl IntoElement {
                                         .flex_row()
                                         .items_center()
                                         .gap(px(6.0))
-                                        .child(
-                                            button()
-                                                .test_id(&format!("ps-secret-exp-{}", sec.name))
-                                                .on_press(move || {
-                                                    store::update_secret_exposure(
-                                                        &sec_id_exp,
-                                                        next_exposure,
-                                                    )
-                                                })
-                                                .px(px(7.5))
-                                                .py(px(3.0))
-                                                .rounded(px(5.0))
-                                                .border_1()
-                                                .border_color(palette::border_color())
-                                                .bg(palette::control_bg())
-                                                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                                                .child(
-                                                    text(match exposure {
-                                                        factory_types::Exposure::McpOnly => {
-                                                            "MCP Only"
-                                                        }
-                                                        factory_types::Exposure::AgentAndSteps => {
-                                                            "Agent + Steps"
-                                                        }
-                                                    })
-                                                    .text_size(px(11.0))
-                                                    .text_color(palette::text_primary()),
-                                                ),
-                                        )
+                                        .child(when(
+                                            move || !exposure.is_delivered(),
+                                            {
+                                                let name_for_id = sec.name.clone();
+                                                let switch_id = sec_id_switch.clone();
+                                                move || {
+                                                    let switch_id = switch_id.clone();
+                                                    button()
+                                                        .test_id(&format!(
+                                                            "ps-secret-deliver-{name_for_id}"
+                                                        ))
+                                                        .on_press(move || {
+                                                            store::switch_secret_to_agent_and_steps(
+                                                                &switch_id,
+                                                            )
+                                                        })
+                                                        .px(px(7.5))
+                                                        .py(px(3.0))
+                                                        .rounded(px(5.0))
+                                                        .border_1()
+                                                        .border_color(palette::border_color())
+                                                        .bg(palette::control_bg())
+                                                        .hover(|s| {
+                                                            s.bg(palette::subtle_surface_bg())
+                                                        })
+                                                        .child(
+                                                            text("Switch to Agent and Steps")
+                                                                .text_size(px(11.0))
+                                                                .text_color(palette::text_primary()),
+                                                        )
+                                                }
+                                            },
+                                        ))
                                         .child(when(
                                             {
                                                 let is_kc = matches!(
@@ -2193,6 +2185,9 @@ fn environment_tab() -> impl IntoElement {
                                 ),
                         );
 
+                        if !exposure.is_delivered() {
+                            sec_row = sec_row.child(factory_ui_common::secrets::not_delivered_note());
+                        }
                         if is_replacing {
                             let save_id = sec_id.clone();
                             sec_row = sec_row.child(
@@ -2249,7 +2244,7 @@ fn environment_tab() -> impl IntoElement {
                     .gap(px(18.0))
                     .child(section_heading(
                         "Environment & Secrets",
-                        "Plain variables and project secrets. Secret values stay in your OS Keychain or secret manager and default to MCP servers only.",
+                        "Plain variables and project secrets for the agent and workflow shell steps, which can read them. MCP servers' ${VAR}s are filled from them too. Secret values stay in your OS Keychain or secret manager.",
                     ))
                     .child(vars_card)
                     .child(
@@ -2259,7 +2254,6 @@ fn environment_tab() -> impl IntoElement {
                                 draft_key.set(String::new());
                                 draft_value.set(String::new());
                                 draft_secret.set(false);
-                                draft_exposure.set(factory_types::Exposure::McpOnly);
                                 draft_manager.set("keychain".to_owned());
                                 add_var_open.set(!show_add);
                             }),
@@ -2270,7 +2264,6 @@ fn environment_tab() -> impl IntoElement {
                     let is_secret = draft_secret.get();
                     let selected_mgr = draft_manager.get();
                     let is_keychain = selected_mgr == "keychain";
-                    let exposure = draft_exposure.get();
                     let current_val = draft_value.get();
                     let ws_warning =
                         is_secret && is_keychain && factory_secrets::has_surrounding_whitespace(&current_val);
@@ -2280,12 +2273,11 @@ fn environment_tab() -> impl IntoElement {
                         let value = draft_value.get_untracked();
                         let secret = draft_secret.get_untracked();
                         let mgr = draft_manager.get_untracked();
-                        let exp = draft_exposure.get_untracked();
                         let ok = if secret {
                             if mgr == "keychain" {
-                                store::create_project_keychain_secret(&key, &value, exp)
+                                store::create_project_keychain_secret(&key, &value)
                             } else {
-                                store::create_project_manager_secret(&key, &mgr, &value, exp)
+                                store::create_project_manager_secret(&key, &mgr, &value)
                             }
                         } else {
                             store::add_project_env_var(&key, &value, false)
@@ -2402,28 +2394,9 @@ fn environment_tab() -> impl IntoElement {
                             .justify_between()
                             .gap(px(8.0))
                             .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        text("Exposure:")
-                                            .text_size(px(11.5))
-                                            .text_color(palette::text_muted()),
-                                    )
-                                    .child(segment_button(
-                                        "MCP servers only",
-                                        exposure == factory_types::Exposure::McpOnly,
-                                        move || draft_exposure.set(factory_types::Exposure::McpOnly),
-                                    ))
-                                    .child(segment_button(
-                                        "Agent and steps",
-                                        exposure == factory_types::Exposure::AgentAndSteps,
-                                        move || {
-                                            draft_exposure
-                                                .set(factory_types::Exposure::AgentAndSteps)
-                                        },
-                                    )),
+                                text("The agent and workflow shell steps get it, and can read it.")
+                                    .text_size(px(11.5))
+                                    .text_color(palette::text_muted()),
                             );
                         if !managers.is_empty() {
                             let mut src_row = view()
@@ -2587,6 +2560,7 @@ fn environment_tab() -> impl IntoElement {
                     for item in needed_mcp {
                         let var_name = item.name.clone();
                         let servers_list = item.servers.join(", ");
+                        let mut switch_id = None;
                         let (status_text, status_color, can_add) = match item.status {
                             store::NeededMcpVarStatus::ProjectSecret {
                                 source_label,
@@ -2620,6 +2594,15 @@ fn environment_tab() -> impl IntoElement {
                                 },
                                 false,
                             ),
+                            store::NeededMcpVarStatus::NotDeliveredSecret { secret_id } => {
+                                switch_id = Some(secret_id);
+                                (
+                                    "Secret saved as \"MCP servers only\" · Not delivered"
+                                        .to_owned(),
+                                    palette::pill_warning_text(),
+                                    false,
+                                )
+                            }
                             store::NeededMcpVarStatus::PlainVar => (
                                 "Plain project variable".to_owned(),
                                 palette::text_secondary(),
@@ -2667,12 +2650,18 @@ fn environment_tab() -> impl IntoElement {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(status_color),
                             );
+                        if let Some(id) = switch_id {
+                            row = row.child(secondary_button(
+                                "ps-mcp-needed-deliver",
+                                "Switch to Agent and Steps",
+                                move || store::switch_secret_to_agent_and_steps(&id),
+                            ));
+                        }
                         if can_add {
                             row = row.child(secondary_button("ps-mcp-needed-add", "Add", move || {
                                 draft_key.set(var_name.clone());
                                 draft_value.set(String::new());
                                 draft_secret.set(true);
-                                draft_exposure.set(factory_types::Exposure::McpOnly);
                                 add_var_open.set(true);
                             }));
                         }

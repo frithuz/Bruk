@@ -30,8 +30,8 @@ use factory_providers::{
         ClaudeSpawnOptions, ClaudeSpawnPlan, ClaudeSpawnSettings, build_claude_spawn_plan,
     },
     codex_settings::{
-        CODEX_DISABLE_UPDATE_CHECK_ARG, CodexSettingValue, CodexSettingsError, CodexSpawnOptions,
-        CodexSpawnPlan, CodexSpawnSettings, build_codex_spawn_plan,
+        CODEX_DISABLE_UPDATE_CHECK_ARG, CodexSettingsError, CodexSpawnOptions, CodexSpawnPlan,
+        CodexSpawnSettings, build_codex_spawn_plan,
     },
 };
 use factory_secrets::{ResolvedSecrets, SecretProblem, is_ambient_credential_var_name};
@@ -162,15 +162,14 @@ pub struct StepContextBundle {
 /// Secrets delivery policy applied on top of a provider spawn plan (§7 Delivery Matrix).
 #[derive(Debug, Clone, Default)]
 pub struct StepSecretsDelivery {
-    /// Plain + `AgentAndSteps` + (for Claude/Codex) referenced `McpOnly` env values.
+    /// Plain + `AgentAndSteps` env values: the agent's environment, which its MCP servers'
+    /// `${VAR}`s are filled from too.
     pub env: BTreeMap<String, String>,
     /// Resolved `Internal { purpose: ProviderSpawnEnv }` values for Claude / Codex spawn settings.
     pub provider_spawn_env: BTreeMap<String, String>,
-    /// Variable names explicitly stripped via `env_remove` (excluded, unshared, unreferenced `McpOnly`,
-    /// `Internal` names, `GH_TOKEN`, `OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_*`).
+    /// Variable names explicitly stripped via `env_remove` (excluded, unshared, saved as "MCP
+    /// servers only", `Internal` names, `GH_TOKEN`, `OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_*`).
     pub env_remove: BTreeSet<String>,
-    /// Names of `McpOnly` secrets injected for MCP servers (denied in Claude sandbox / Codex shell).
-    pub mcp_only_names: BTreeSet<String>,
     /// Names of `AgentAndSteps` secrets allowed in agent shell (drives Codex `ignore_default_excludes`).
     pub agent_and_steps_names: BTreeSet<String>,
 }
@@ -179,23 +178,11 @@ impl StepSecretsDelivery {
     pub fn from_resolved(
         resolved: &ResolvedSecrets,
         provider_spawn_env: BTreeMap<String, String>,
-        include_mcp_only_in_env: bool,
     ) -> Self {
-        let env = if include_mcp_only_in_env {
-            resolved.full_agent_env()
-        } else {
-            resolved.agent_and_steps_env()
-        };
-        let mcp_only_names = resolved.mcp_only_secret_names();
-        let mut env_remove = resolved.strip_from_child_env.clone();
-        if !include_mcp_only_in_env {
-            env_remove.extend(mcp_only_names.iter().cloned());
-        }
         Self {
-            env,
+            env: resolved.agent_and_steps_env(),
             provider_spawn_env,
-            env_remove,
-            mcp_only_names,
+            env_remove: resolved.strip_from_child_env.clone(),
             agent_and_steps_names: resolved.agent_and_steps_secret_names(),
         }
     }
@@ -1027,10 +1014,9 @@ pub fn build_isolated_antigravity_spawn_plan(
 }
 
 /// Applies least-privilege secrets delivery and isolation onto a [`ClaudeSpawnPlan`] (§7):
-/// - Strips excluded, unshared, unreferenced `McpOnly`, `Internal`, `GH_TOKEN`, and `OP_*` vars.
+/// - Strips excluded, unshared, undelivered, `Internal`, `GH_TOKEN`, and `OP_*` vars.
 /// - Injects resolved `ProviderSpawnEnv` secrets (marking them masked for previews).
-/// - Deep-merges `McpOnly` names into `--settings` JSON `sandbox.credentials.envVars` as
-///   `{ "name": "<VAR>", "mode": "deny" }` objects.
+/// - Injects the agent's environment (plain + `AgentAndSteps`).
 pub fn apply_claude_secrets_delivery(plan: &mut ClaudeSpawnPlan, delivery: &StepSecretsDelivery) {
     plan.env_remove.extend(delivery.env_remove.iter().cloned());
     for (k, v) in &delivery.provider_spawn_env {
@@ -1046,66 +1032,13 @@ pub fn apply_claude_secrets_delivery(plan: &mut ClaudeSpawnPlan, delivery: &Step
             plan.env_remove.remove(k);
         }
     }
-
-    if !delivery.mcp_only_names.is_empty() {
-        let mut root = match plan.settings_json.take() {
-            Some(serde_json::Value::Object(map)) => map,
-            _ => serde_json::Map::new(),
-        };
-        let sandbox = root
-            .entry("sandbox".to_owned())
-            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-        if !sandbox.is_object() {
-            *sandbox = serde_json::Value::Object(serde_json::Map::new());
-        }
-        let sandbox_obj = sandbox.as_object_mut().expect("sandbox object");
-        let creds = sandbox_obj
-            .entry("credentials".to_owned())
-            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-        if !creds.is_object() {
-            *creds = serde_json::Value::Object(serde_json::Map::new());
-        }
-        let creds_obj = creds.as_object_mut().expect("credentials object");
-        let env_vars_val = creds_obj
-            .entry("envVars".to_owned())
-            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-        if !env_vars_val.is_array() {
-            *env_vars_val = serde_json::Value::Array(Vec::new());
-        }
-        let arr = env_vars_val.as_array_mut().expect("envVars array");
-
-        // Normalize any legacy bare-string entries to `{ "name": ..., "mode": "deny" }` objects.
-        for item in arr.iter_mut() {
-            if let Some(name) = item.as_str().map(str::to_owned) {
-                *item = serde_json::json!({ "name": name, "mode": "deny" });
-            }
-        }
-        for name in &delivery.mcp_only_names {
-            let already = arr.iter().any(|item| {
-                item.get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|existing| existing == name)
-            });
-            if !already {
-                arr.push(serde_json::json!({ "name": name, "mode": "deny" }));
-            }
-        }
-
-        let merged_val = serde_json::Value::Object(root);
-        if let Ok(serialized) = serde_json::to_string(&merged_val) {
-            set_or_push_flag(&mut plan.args, "--settings", &serialized);
-        }
-        plan.settings_json = Some(merged_val);
-    }
 }
 
 /// Applies least-privilege secrets delivery and isolation onto a [`CodexSpawnPlan`] (§7):
-/// - Strips excluded, unshared, unreferenced `McpOnly`, `Internal`, `GH_TOKEN`, and `OP_*` vars.
-/// - Injects resolved `ProviderSpawnEnv` secrets.
+/// - Strips excluded, unshared, undelivered, `Internal`, `GH_TOKEN`, and `OP_*` vars.
+/// - Injects resolved `ProviderSpawnEnv` secrets and the agent's environment.
 /// - When `AgentAndSteps` secrets exist, sets `-c shell_environment_policy.ignore_default_excludes=true`
 ///   and `env_remove`s every ambient host env var containing `KEY`/`SECRET`/`TOKEN` unless explicitly allowed.
-/// - Unions `shell_environment_policy.exclude` with user excludes + `McpOnly` names + Codex stdio
-///   mapped keys sourced from `McpOnly` secrets (not mapped plain vars).
 pub fn apply_codex_secrets_delivery(
     plan: &mut CodexSpawnPlan,
     delivery: &StepSecretsDelivery,
@@ -1144,10 +1077,6 @@ pub fn apply_codex_secrets_delivery(
                 .agent_and_steps_names
                 .iter()
                 .any(|k| k.eq_ignore_ascii_case(&host_key))
-                || delivery
-                    .mcp_only_names
-                    .iter()
-                    .any(|k| k.eq_ignore_ascii_case(&host_key))
                 || codex_mcp
                     .env
                     .keys()
@@ -1160,51 +1089,18 @@ pub fn apply_codex_secrets_delivery(
             }
         }
     }
-
-    // Union `shell_environment_policy.exclude` with user excludes + McpOnly names + McpOnly-sourced mapped keys.
-    let mut excludes: BTreeSet<String> = BTreeSet::new();
-    if let Some(CodexSettingValue::StringList(user_excludes)) =
-        base_settings.get("shell_environment_policy.exclude")
-    {
-        for item in user_excludes {
-            let trimmed = item.trim();
-            if !trimmed.is_empty() {
-                excludes.insert(trimmed.to_owned());
-            }
-        }
-    }
-    excludes.extend(delivery.mcp_only_names.iter().cloned());
-    excludes.extend(codex_mcp.mcp_only_mapped_keys.iter().cloned());
-
-    if !excludes.is_empty() {
-        remove_codex_config_prefix(plan, "shell_environment_policy.exclude");
-        let array_toml = format!(
-            "[{}]",
-            excludes
-                .iter()
-                .map(|k| toml_quote(k))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        push_codex_config(plan, "shell_environment_policy.exclude", &array_toml);
-    }
 }
 
 /// Applies least-privilege secrets delivery and isolation onto an [`AntigravitySpawnPlan`] (§7):
-/// - NEVER injects `McpOnly` secrets into `agy`.
-/// - Explicitly strips all `McpOnly`, excluded, unshared, `Internal`, `GH_TOKEN`, and `OP_*` vars.
+/// - Strips excluded, unshared, undelivered, `Internal`, `GH_TOKEN`, and `OP_*` vars.
+/// - Injects the agent's environment (plain + `AgentAndSteps`).
 pub fn apply_antigravity_secrets_delivery(
     plan: &mut AntigravitySpawnPlan,
     delivery: &StepSecretsDelivery,
 ) {
     plan.env_remove.extend(delivery.env_remove.iter().cloned());
-    plan.env_remove
-        .extend(delivery.mcp_only_names.iter().cloned());
-    for k in &delivery.mcp_only_names {
-        plan.env.remove(k);
-    }
     for (k, v) in &delivery.env {
-        if k != ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV && !delivery.mcp_only_names.contains(k) {
+        if k != ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV {
             plan.env.insert(k.clone(), v.clone());
             plan.env_remove.remove(k);
         }
@@ -1819,7 +1715,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_secrets_delivery_emits_deny_objects_and_strips_env_remove() {
+    fn claude_secrets_delivery_injects_agent_env_and_strips_env_remove() {
         let settings = ClaudeSpawnSettings {
             extra_settings_json:
                 r#"{"sandbox":{"credentials":{"envVars":[{"name":"PRE_EXISTING","mode":"deny"}]}}}"#
@@ -1838,10 +1734,7 @@ mod tests {
             env: [("AGENT_ONLY".to_owned(), "agent_secret_val_1234".to_owned())]
                 .into_iter()
                 .collect(),
-            env_remove: ["EXCLUDED_VAR".to_owned(), "MCP_ONLY".to_owned()]
-                .into_iter()
-                .collect(),
-            mcp_only_names: ["MCP_ONLY".to_owned(), "INTERNAL_SECRET".to_owned()]
+            env_remove: ["EXCLUDED_VAR".to_owned(), "NOT_DELIVERED".to_owned()]
                 .into_iter()
                 .collect(),
             agent_and_steps_names: ["AGENT_ONLY".to_owned()].into_iter().collect(),
@@ -1864,31 +1757,22 @@ mod tests {
             Some("sk-ant-spawn-9999")
         );
         assert!(plan.env_remove.contains("EXCLUDED_VAR"));
-        assert!(plan.env_remove.contains("MCP_ONLY"));
+        assert!(plan.env_remove.contains("NOT_DELIVERED"));
         // Preview must mask provider_spawn_env secrets
         let preview = plan.preview_command_line();
         assert!(!preview.contains("sk-ant-spawn-9999"));
         assert!(preview.contains("[secret:ANTHROPIC_API_KEY]"));
 
-        // Verify --settings JSON merged sandbox.credentials.envVars as {name, mode: "deny"} objects.
+        // Bruk adds nothing to the sandbox's credential rules: they stay as the user wrote them.
         let parsed = plan.settings_json.as_ref().unwrap();
-        let arr = parsed["sandbox"]["credentials"]["envVars"]
-            .as_array()
-            .unwrap();
-        let names: BTreeSet<&str> = arr
-            .iter()
-            .map(|v| {
-                assert_eq!(v["mode"], "deny");
-                v["name"].as_str().unwrap()
-            })
-            .collect();
-        assert!(names.contains("PRE_EXISTING"));
-        assert!(names.contains("MCP_ONLY"));
-        assert!(names.contains("INTERNAL_SECRET"));
+        assert_eq!(
+            parsed["sandbox"]["credentials"]["envVars"],
+            serde_json::json!([{ "name": "PRE_EXISTING", "mode": "deny" }])
+        );
     }
 
     #[test]
-    fn codex_secrets_delivery_sets_ignore_default_excludes_and_merges_exclusions() {
+    fn codex_secrets_delivery_sets_ignore_default_excludes_and_strips_env_remove() {
         let settings = CodexSpawnSettings::default();
         let mut plan = factory_providers::build_codex_spawn_plan(
             "/usr/bin/codex",
@@ -1905,10 +1789,9 @@ mod tests {
             )]
             .into_iter()
             .collect(),
-            env_remove: ["AMBIENT_TOKEN".to_owned(), "MCP_SECRET".to_owned()]
+            env_remove: ["AMBIENT_TOKEN".to_owned(), "NOT_DELIVERED".to_owned()]
                 .into_iter()
                 .collect(),
-            mcp_only_names: ["MCP_SECRET".to_owned()].into_iter().collect(),
             agent_and_steps_names: ["CUSTOM_API_KEY".to_owned()].into_iter().collect(),
             provider_spawn_env: [(
                 "OPENAI_API_KEY".to_owned(),
@@ -1926,14 +1809,16 @@ mod tests {
             Some("sk_custom_1234567890")
         );
         assert!(plan.env_remove.contains("AMBIENT_TOKEN"));
-        assert!(plan.env_remove.contains("MCP_SECRET"));
+        assert!(plan.env_remove.contains("NOT_DELIVERED"));
         assert!(plan.config_overrides.iter().any(|(k, v)| {
             k == "shell_environment_policy.ignore_default_excludes" && v == "true"
         }));
+        // Nothing is hidden from Codex's shell that its environment holds.
         assert!(
-            plan.config_overrides
+            !plan
+                .config_overrides
                 .iter()
-                .any(|(k, v)| k == "shell_environment_policy.exclude" && v.contains("MCP_SECRET"))
+                .any(|(k, _)| k == "shell_environment_policy.exclude")
         );
         let preview = plan.preview_command_line();
         assert!(!preview.contains("sk-openai-spawn-9999"));

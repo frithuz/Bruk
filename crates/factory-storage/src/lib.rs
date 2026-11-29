@@ -12,7 +12,8 @@ pub use dashboard::{
     format_currency, format_tenths_hours, format_tokens, format_wait_minutes,
 };
 pub use secrets_migration::{
-    LEGACY_DATABASE_SIDE_EXTENSIONS, MigrationReport, PathChangeResolution,
-    delete_legacy_database_files, find_legacy_database_files, migrate_plaintext_secrets,
+    LEGACY_DATABASE_SIDE_EXTENSIONS, MCP_ONLY_SECRETS_NOTICE_V1_KEY, MigrationReport,
+    PathChangeResolution, delete_legacy_database_files, find_legacy_database_files,
+    mcp_only_secrets_notice_body, migrate_plaintext_secrets, take_mcp_only_secrets_for_notice,
 };
 pub use storage::{PersistedChatUsage, PersistedWorkflowRun, ProjectDatabase, StorageError};
