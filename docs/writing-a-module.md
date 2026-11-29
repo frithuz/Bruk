@@ -795,7 +795,9 @@ modules from outside Bruk:
   and thoughts. A stream is flushed only at its own boundary (`MessageBoundary`,
   `ThoughtBoundary`) and when the turn ends; usage, tool calls, plans and other metadata never
   flush it, so a secret split across chunks never shows. Bruk stores the redacted reply, not the
-  chunks joined together.
+  chunks joined together. Text sent outside a turn, like a reopened session's replayed history,
+  is closed off once the session has opened and before each turn, so it shows right away and is
+  never stored as part of a turn's reply.
 - **Permission policy.** Bruk answers every permission request from the session's `SandboxMode`,
   and only ever with an "allow once" or "reject once" option:
 
