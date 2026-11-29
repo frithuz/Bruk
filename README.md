@@ -139,8 +139,7 @@ Workflow steps and chats get MCP servers from one place: the repository's MCP fi
 format is the usual `mcpServers` object; remote servers can give their address as `url`,
 `serverUrl` or `httpUrl`. Bruk keeps no servers of its own and there's nothing to approve:
 every server in the file loads, except those marked `"disabled": true`. Put secrets in as
-`${VAR}` and set the variable in Project Settings › Environment; values never land in a file
-or an argument.
+`${VAR}`; values never land in a file or an argument.
 
 ```json
 {
@@ -158,6 +157,14 @@ Bruk reads the file from the working directory of each step and chat turn as it 
 run's or chat's worktree, or the project's checkout. A branch's MCP changes apply on that
 branch. Edits in your checkout reach a worktree run only once they're committed, and an
 agent's edit to the file in its worktree applies from the next step or turn.
+
+**Secrets.** Bruk fills `${VAR}` from the agent's environment: the project's variables and its
+"Agent and steps" secrets (Project Settings › Environment & Secrets, and app secrets shared with
+the project). The agent can read those too; Bruk keeps no secrets that only MCP servers get. A
+server that needs credentials the agent shouldn't see should use the agent's own sign-in for it
+instead. Secrets saved as "MCP servers only" before that option was removed stay stored but
+reach nothing: Bruk lists them once in the Inbox, and each one's secret screen can switch it to
+"Agent and steps".
 
 **Narrowing.** An agent or step can name the servers it needs (`mcp: [linear]`); it then gets
 only those, the agent's and the step's lists together, and each of them has to work.
@@ -183,7 +190,8 @@ Per provider:
 
 - **Claude** gets the servers in an `--mcp-config` file, with `--strict-mcp-config` so nothing
   else loads (an `--mcp-config` in Claude's spawn settings is dropped).
-- **Codex** gets them as `-c mcp_servers.<name>=…`, forwarding secrets through its environment.
+- **Codex** gets them as `-c mcp_servers.<name>=…`, forwarding `${VAR}` values through its
+  environment.
   `mcp_servers` in Codex's spawn settings is dropped, and the ChatGPT account's connectors are
   always off (`features.apps=false`): they're your own and would otherwise load even in Bruk's
   isolated `CODEX_HOME`.

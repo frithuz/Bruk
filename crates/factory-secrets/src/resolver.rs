@@ -33,28 +33,31 @@ pub enum ValueOrigin {
         is_app_scoped: bool,
     },
     PlainProjectVar,
-    HostEnv,
 }
 
-/// One resolved environment value with its exposure level and origin.
+/// One resolved environment value and where it came from.
 #[derive(Debug, Clone)]
 pub struct ResolvedValue {
     pub value: SecretString,
-    pub exposure: Exposure,
     pub origin: ValueOrigin,
 }
 
 /// Result of resolving secrets for an execution (workflow step, shell step, or chat turn).
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedSecrets {
-    /// Successfully resolved values (Env secrets, plain project vars, or undeclared host vars).
+    /// Successfully resolved values: the project's plain variables and its "Agent and steps"
+    /// secrets.
     pub values: BTreeMap<String, ResolvedValue>,
     /// Existing secret records that failed to read (fail-stop; never masked by `${VAR:-default}`).
     pub failures: BTreeMap<String, SecretFailure>,
     /// Variable names that MUST be removed from spawned child environments (`env_remove`):
-    /// excluded app secrets, unshared app secrets, unreferenced `McpOnly` secrets, `Internal`
-    /// secret names, and Bruk tool tokens (`GH_TOKEN`, `OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_*`).
+    /// excluded app secrets, unshared app secrets, secrets saved as "MCP servers only" (no longer
+    /// delivered), `Internal` secret names, and Bruk tool tokens (`GH_TOKEN`,
+    /// `OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_*`).
     pub strip_from_child_env: BTreeSet<String>,
+    /// Names of the project's secrets saved as "MCP servers only", which Bruk no longer delivers
+    /// (they're also in [`Self::strip_from_child_env`]).
+    pub not_delivered: BTreeSet<String>,
     /// Keychain records whose SQLite state was `Ready` but `store.get()` returned `None`,
     /// signalling they should be transitioned to `NeedsValue`.
     pub needs_value_downgrades: Vec<SecretId>,
@@ -89,34 +92,13 @@ impl ResolvedSecrets {
         SecretRedactor::from_secrets(pairs)
     }
 
-    /// Plain + `AgentAndSteps` env map for shell steps or Antigravity (never includes `McpOnly`).
+    /// The environment the agent and workflow shell steps get: plain project variables and
+    /// "Agent and steps" secrets. MCP servers' `${VAR}`s are filled in from it too.
     pub fn agent_and_steps_env(&self) -> BTreeMap<String, String> {
         use secrecy::ExposeSecret;
         self.values
             .iter()
-            .filter(|(_, rv)| rv.exposure == Exposure::AgentAndSteps)
             .map(|(k, rv)| (k.clone(), rv.value.expose_secret().to_owned()))
-            .collect()
-    }
-
-    /// Plain + `AgentAndSteps` + referenced `McpOnly` env map for Claude / Codex.
-    pub fn full_agent_env(&self) -> BTreeMap<String, String> {
-        use secrecy::ExposeSecret;
-        self.values
-            .iter()
-            .map(|(k, rv)| (k.clone(), rv.value.expose_secret().to_owned()))
-            .collect()
-    }
-
-    /// Names of resolved `McpOnly` secrets (used for Claude `sandbox.credentials.envVars` and
-    /// Codex `shell_environment_policy.exclude`).
-    pub fn mcp_only_secret_names(&self) -> BTreeSet<String> {
-        self.values
-            .iter()
-            .filter(|(_, rv)| {
-                rv.exposure == Exposure::McpOnly && matches!(rv.origin, ValueOrigin::Secret { .. })
-            })
-            .map(|(k, _)| k.clone())
             .collect()
     }
 
@@ -124,10 +106,7 @@ impl ResolvedSecrets {
     pub fn agent_and_steps_secret_names(&self) -> BTreeSet<String> {
         self.values
             .iter()
-            .filter(|(_, rv)| {
-                rv.exposure == Exposure::AgentAndSteps
-                    && matches!(rv.origin, ValueOrigin::Secret { .. })
-            })
+            .filter(|(_, rv)| matches!(rv.origin, ValueOrigin::Secret { .. }))
             .map(|(k, _)| k.clone())
             .collect()
     }
@@ -461,14 +440,13 @@ impl SecretResolver {
         reg
     }
 
-    /// Resolves `referenced_names` + (when `include_agent_and_steps`) all active `AgentAndSteps`
-    /// secrets and plain vars for `project` in one Keychain pass and one single-flight call per
-    /// manager. MUST be called on a background worker thread, never the UI thread.
+    /// Resolves the environment the agent and workflow shell steps get for `project`: its plain
+    /// variables and every "Agent and steps" secret it can see, in one Keychain pass and one
+    /// single-flight call per manager. MUST be called on a background worker thread, never the
+    /// UI thread.
     pub fn resolve_for_execution(
         &self,
         project: ProjectId,
-        referenced_names: &BTreeSet<String>,
-        include_agent_and_steps: bool,
         cache: &mut dyn SecretsCache,
         cancel: &CancellationToken,
     ) -> ResolvedSecrets {
@@ -519,13 +497,9 @@ impl SecretResolver {
         }
         let excluded_app = snap.project_excluded_app_secrets.get(&project);
 
-        // Build case-insensitive referenced set.
-        let referenced_lower: BTreeSet<String> = referenced_names
-            .iter()
-            .map(|n| n.to_ascii_lowercase())
-            .collect();
-
-        // Always populate strip_from_child_env for excluded, unshared, and unreferenced McpOnly secrets.
+        // Strip what the project's processes mustn't see: app secrets it doesn't share (unless a
+        // project secret or variable of the same name takes their place), and secrets saved as
+        // "MCP servers only", which are no longer delivered.
         for rec in &snap.records {
             match &rec.kind {
                 SecretKind::Env {
@@ -535,53 +509,46 @@ impl SecretResolver {
                     let lower = rec.name.to_ascii_lowercase();
                     let shadowed = project_secrets_by_lower.contains_key(&lower)
                         || plain_by_lower.contains_key(&lower);
+                    if shadowed {
+                        continue;
+                    }
                     let shared = shared_with.includes_project(project)
                         && !excluded_app.is_some_and(|ex| ex.contains(&rec.id));
-                    if !shadowed
-                        && (!shared
-                            || (*exposure == Exposure::McpOnly
-                                && !referenced_lower.contains(&lower)))
-                    {
+                    if !shared {
                         out.strip_from_child_env.insert(rec.name.clone());
+                    } else if !exposure.is_delivered() {
+                        out.strip_from_child_env.insert(rec.name.clone());
+                        out.not_delivered.insert(rec.name.clone());
                     }
                 }
                 SecretKind::Env {
                     scope: EnvScope::Project(pid),
                     exposure,
-                } if *pid == project => {
-                    let lower = rec.name.to_ascii_lowercase();
-                    if *exposure == Exposure::McpOnly && !referenced_lower.contains(&lower) {
-                        out.strip_from_child_env.insert(rec.name.clone());
-                    }
+                } if *pid == project && !exposure.is_delivered() => {
+                    out.strip_from_child_env.insert(rec.name.clone());
+                    out.not_delivered.insert(rec.name.clone());
                 }
                 _ => {}
             }
         }
 
-        // Collect all names to resolve:
-        // 1. All plain project vars (when include_agent_and_steps)
-        // 2. All active AgentAndSteps secrets (when include_agent_and_steps)
-        // 3. All referenced_names
-        let mut target_names: BTreeSet<String> = referenced_names.clone();
-        if include_agent_and_steps {
-            if let Some(map) = plain_vars {
-                for k in map.keys() {
-                    target_names.insert(k.clone());
-                }
-            }
-            for rec in snap.visible_env_secrets_for_project(project) {
-                if let SecretKind::Env {
-                    exposure: Exposure::AgentAndSteps,
-                    ..
-                } = rec.kind
-                {
-                    target_names.insert(rec.name.clone());
-                }
+        // The names to resolve: every plain project variable and every "Agent and steps" secret
+        // the project can see.
+        let mut target_names: BTreeSet<String> = BTreeSet::new();
+        if let Some(map) = plain_vars {
+            target_names.extend(map.keys().cloned());
+        }
+        for rec in snap.visible_env_secrets_for_project(project) {
+            if let SecretKind::Env { exposure, .. } = rec.kind
+                && exposure.is_delivered()
+            {
+                target_names.insert(rec.name.clone());
             }
         }
 
-        // Classify each target name according to 4-level precedence (§4).
-        let mut records_to_resolve: Vec<(String, &SecretRecord, Exposure, bool)> = Vec::new();
+        // Classify each target name by precedence: the project's own secrets, then its plain
+        // variables, then app secrets.
+        let mut records_to_resolve: Vec<(String, &SecretRecord, bool)> = Vec::new();
         for name in target_names {
             let lower = name.to_ascii_lowercase();
 
@@ -594,15 +561,10 @@ impl SecretResolver {
                         rec.name
                     );
                 }
-                let exposure = match rec.kind {
-                    SecretKind::Env { exposure, .. } => exposure,
-                    _ => Exposure::McpOnly,
-                };
-                if exposure == Exposure::McpOnly && !referenced_lower.contains(&lower) {
-                    out.strip_from_child_env.insert(rec.name.clone());
-                    continue;
+                // A secret that's no longer delivered was stripped above.
+                if rec.env_exposure().is_some_and(Exposure::is_delivered) {
+                    records_to_resolve.push((rec.name.clone(), *rec, false));
                 }
-                records_to_resolve.push((rec.name.clone(), *rec, exposure, false));
                 continue;
             }
             if let Some((canonical, plain_val)) = plain_by_lower.get(&lower) {
@@ -610,50 +572,23 @@ impl SecretResolver {
                     (*canonical).to_owned(),
                     ResolvedValue {
                         value: SecretString::from((*plain_val).to_owned()),
-                        exposure: Exposure::AgentAndSteps,
                         origin: ValueOrigin::PlainProjectVar,
                     },
                 );
                 continue;
             }
 
-            // Level 2: App Env secrets (with Exclusion barrier blocking Level 3 fallback!).
-            if let Some(rec) = app_secrets_by_lower.get(&lower) {
-                let (shared_with, exposure) = match &rec.kind {
-                    SecretKind::Env {
-                        scope: EnvScope::App { shared_with },
-                        exposure,
-                    } => (shared_with, *exposure),
-                    _ => continue,
-                };
-                let is_excluded = !shared_with.includes_project(project)
-                    || excluded_app.is_some_and(|ex| ex.contains(&rec.id));
-                if is_excluded {
-                    // Exclusion barrier: STOP here, do NOT fall through to Level 3 host env.
-                    out.strip_from_child_env.insert(rec.name.clone());
-                    out.strip_from_child_env.insert(name);
-                    continue;
-                }
-                if exposure == Exposure::McpOnly && !referenced_lower.contains(&lower) {
-                    out.strip_from_child_env.insert(rec.name.clone());
-                    continue;
-                }
-                records_to_resolve.push((rec.name.clone(), *rec, exposure, true));
-                continue;
-            }
-
-            // Level 3: Host process env, ONLY for undeclared names (never if stripped).
-            if !out.strip_from_child_env.contains(&name)
-                && let Ok(host_val) = std::env::var(&name)
+            // Level 2: App Env secrets shared with the project (anything else was stripped above).
+            if let Some(rec) = app_secrets_by_lower.get(&lower)
+                && let SecretKind::Env {
+                    scope: EnvScope::App { shared_with },
+                    exposure,
+                } = &rec.kind
+                && exposure.is_delivered()
+                && shared_with.includes_project(project)
+                && !excluded_app.is_some_and(|ex| ex.contains(&rec.id))
             {
-                out.values.insert(
-                    name,
-                    ResolvedValue {
-                        value: SecretString::from(host_val),
-                        exposure: Exposure::AgentAndSteps,
-                        origin: ValueOrigin::HostEnv,
-                    },
-                );
+                records_to_resolve.push((rec.name.clone(), *rec, true));
             }
         }
 
@@ -679,15 +614,15 @@ impl SecretResolver {
         &self,
         snap: &SecretsMetadataSnapshot,
         current_gen: u64,
-        records: &[(String, &SecretRecord, Exposure, bool)],
+        records: &[(String, &SecretRecord, bool)],
         cache: &mut dyn SecretsCache,
         cancel: &CancellationToken,
         out: &mut ResolvedSecrets,
     ) {
-        type ManagerBatchItem<'a> = (String, &'a SecretRecord, Exposure, bool, String);
+        type ManagerBatchItem<'a> = (String, &'a SecretRecord, bool, String);
         let mut manager_batches: BTreeMap<ManagerId, Vec<ManagerBatchItem<'_>>> = BTreeMap::new();
 
-        for (canonical_name, rec, exposure, is_app) in records {
+        for (canonical_name, rec, is_app) in records {
             if cancel.is_cancelled() {
                 out.failures
                     .insert(canonical_name.clone(), SecretFailure::Cancelled);
@@ -701,7 +636,6 @@ impl SecretResolver {
                     canonical_name.clone(),
                     ResolvedValue {
                         value: cached,
-                        exposure: *exposure,
                         origin: ValueOrigin::Secret {
                             secret_id: rec.id.clone(),
                             is_app_scoped: *is_app,
@@ -733,7 +667,6 @@ impl SecretResolver {
                                 canonical_name.clone(),
                                 ResolvedValue {
                                     value: val,
-                                    exposure: *exposure,
                                     origin: ValueOrigin::Secret {
                                         secret_id: rec.id.clone(),
                                         is_app_scoped: *is_app,
@@ -775,7 +708,6 @@ impl SecretResolver {
                     manager_batches.entry(manager.clone()).or_default().push((
                         canonical_name.clone(),
                         *rec,
-                        *exposure,
                         *is_app,
                         reference.clone(),
                     ));
@@ -794,17 +726,17 @@ impl SecretResolver {
                     manager: manager_id.clone(),
                     binary: snap.settings.manager_display_name(&manager_id),
                 };
-                for (name, _, _, _, _) in items {
+                for (name, _, _, _) in items {
                     out.failures.insert(name, err.clone());
                 }
                 continue;
             };
 
-            let refs: Vec<String> = items.iter().map(|(_, _, _, _, r)| r.clone()).collect();
+            let refs: Vec<String> = items.iter().map(|(_, _, _, r)| r.clone()).collect();
             let batch_res =
                 self.resolve_manager_single_flight(&manager_id, &manager, &refs, cancel);
 
-            for (canonical_name, rec, exposure, is_app, reference) in items {
+            for (canonical_name, rec, is_app, reference) in items {
                 match batch_res.get(&reference) {
                     Some(Ok(val)) => {
                         cache.insert(rec.id.clone(), val.clone(), current_gen);
@@ -813,7 +745,6 @@ impl SecretResolver {
                             canonical_name,
                             ResolvedValue {
                                 value: val.clone(),
-                                exposure,
                                 origin: ValueOrigin::Secret {
                                     secret_id: rec.id.clone(),
                                     is_app_scoped: is_app,
@@ -1053,34 +984,17 @@ mod tests {
     #[test]
     fn precedence_exclusion_barrier_and_fail_stop() {
         let store = Arc::new(MemoryStore::new());
-        store
-            .set(
-                "db1:app-shared",
-                "app",
-                &SecretString::from("app_val_123456".to_owned()),
-            )
-            .unwrap();
-        store
-            .set(
-                "db1:proj-override",
-                "proj",
-                &SecretString::from("proj_val_123456".to_owned()),
-            )
-            .unwrap();
-        store
-            .set(
-                "db1:app-excluded",
-                "excluded",
-                &SecretString::from("excluded_val_1234".to_owned()),
-            )
-            .unwrap();
-        store
-            .set(
-                "db1:mcp-only-unreferenced",
-                "unreferenced",
-                &SecretString::from("unreferenced_1234".to_owned()),
-            )
-            .unwrap();
+        for (account, value) in [
+            ("db1:app-shared", "app_val_123456"),
+            ("db1:proj-override", "proj_val_123456"),
+            ("db1:app-excluded", "excluded_val_1234"),
+            ("db1:proj-mcp-only", "proj_mcp_only_1234"),
+            ("db1:app-mcp-only", "app_mcp_only_1234"),
+        ] {
+            store
+                .set(account, "label", &SecretString::from(value.to_owned()))
+                .unwrap();
+        }
 
         let mut excluded = BTreeSet::new();
         excluded.insert("app-excluded".to_owned());
@@ -1094,14 +1008,14 @@ mod tests {
                     EnvScope::App {
                         shared_with: Sharing::AllProjects,
                     },
-                    Exposure::McpOnly,
+                    Exposure::AgentAndSteps,
                     SecretState::Ready,
                 ),
                 make_env_record(
                     "proj-override",
                     "SHARED_TOK",
                     EnvScope::Project(1),
-                    Exposure::McpOnly,
+                    Exposure::AgentAndSteps,
                     SecretState::Ready,
                 ),
                 make_env_record(
@@ -1114,17 +1028,26 @@ mod tests {
                     SecretState::Ready,
                 ),
                 make_env_record(
-                    "mcp-only-unreferenced",
-                    "UNREF_MCP",
+                    "proj-mcp-only",
+                    "PROJ_MCP_ONLY",
                     EnvScope::Project(1),
-                    Exposure::McpOnly,
+                    Exposure::RemovedMcpOnly,
+                    SecretState::Ready,
+                ),
+                make_env_record(
+                    "app-mcp-only",
+                    "APP_MCP_ONLY",
+                    EnvScope::App {
+                        shared_with: Sharing::AllProjects,
+                    },
+                    Exposure::RemovedMcpOnly,
                     SecretState::Ready,
                 ),
                 make_env_record(
                     "broken-rec",
                     "BROKEN_TOK",
                     EnvScope::Project(1),
-                    Exposure::McpOnly,
+                    Exposure::AgentAndSteps,
                     SecretState::NeedsValue,
                 ),
                 SecretRecord {
@@ -1153,22 +1076,11 @@ mod tests {
 
         let resolver = SecretResolver::new(store, snap);
         let mut cache = RunSecretsCache::new();
-        let referenced = BTreeSet::from([
-            "SHARED_TOK".to_owned(),
-            "EXCLUDED_TOK".to_owned(),
-            "BROKEN_TOK".to_owned(),
-            "INTERNAL_SECRET".to_owned(),
-        ]);
 
         // Project 1: project secret shadows app secret; excluded is stripped; broken fails-stop;
-        // internal is never resolved via Env lookup and is stripped; unreferenced McpOnly is stripped.
-        let res1 = resolver.resolve_for_execution(
-            1,
-            &referenced,
-            true,
-            &mut cache,
-            &CancellationToken::new(),
-        );
+        // internal is never resolved via Env lookup and is stripped; "MCP servers only" secrets
+        // (project and app) are stripped and never resolved.
+        let res1 = resolver.resolve_for_execution(1, &mut cache, &CancellationToken::new());
         assert_eq!(
             res1.values["SHARED_TOK"].value.expose_secret(),
             "proj_val_123456"
@@ -1176,22 +1088,29 @@ mod tests {
         assert_eq!(res1.values["PLAIN_VAR"].value.expose_secret(), "hello");
         assert!(!res1.values.contains_key("EXCLUDED_TOK"));
         assert!(res1.strip_from_child_env.contains("EXCLUDED_TOK"));
-        assert!(res1.strip_from_child_env.contains("UNREF_MCP"));
         assert!(res1.strip_from_child_env.contains("INTERNAL_SECRET"));
         assert!(!res1.values.contains_key("INTERNAL_SECRET"));
+        for name in ["PROJ_MCP_ONLY", "APP_MCP_ONLY"] {
+            assert!(!res1.values.contains_key(name), "{name}");
+            assert!(res1.strip_from_child_env.contains(name), "{name}");
+        }
+        assert_eq!(
+            res1.not_delivered,
+            BTreeSet::from(["APP_MCP_ONLY".to_owned(), "PROJ_MCP_ONLY".to_owned()])
+        );
+        assert!(!res1.agent_and_steps_env().contains_key("PROJ_MCP_ONLY"));
         assert!(matches!(
             res1.failures.get("BROKEN_TOK"),
             Some(SecretFailure::NeedsValue { .. })
         ));
-
-        // Project 2: receives App SHARED_TOK and App EXCLUDED_TOK (not excluded on project 2).
-        let res2 = resolver.resolve_for_execution(
-            2,
-            &referenced,
-            true,
-            &mut cache,
-            &CancellationToken::new(),
+        assert_eq!(
+            res1.agent_and_steps_secret_names(),
+            BTreeSet::from(["SHARED_TOK".to_owned()])
         );
+
+        // Project 2: receives App SHARED_TOK and App EXCLUDED_TOK (not excluded on project 2),
+        // but still not the app secret saved as "MCP servers only".
+        let res2 = resolver.resolve_for_execution(2, &mut cache, &CancellationToken::new());
         assert_eq!(
             res2.values["SHARED_TOK"].value.expose_secret(),
             "app_val_123456"
@@ -1200,6 +1119,13 @@ mod tests {
             res2.values["EXCLUDED_TOK"].value.expose_secret(),
             "excluded_val_1234"
         );
+        assert!(!res2.values.contains_key("APP_MCP_ONLY"));
+        assert!(res2.strip_from_child_env.contains("APP_MCP_ONLY"));
+        assert_eq!(
+            res2.not_delivered,
+            BTreeSet::from(["APP_MCP_ONLY".to_owned()])
+        );
+        assert!(!res2.strip_from_child_env.contains("PROJ_MCP_ONLY"));
     }
 
     #[test]
@@ -1227,13 +1153,7 @@ mod tests {
         let mut run_cache = RunSecretsCache::new();
         let mut chat_cache = ChatSecretsCache::new();
 
-        let res = resolver.resolve_for_execution(
-            1,
-            &BTreeSet::new(),
-            true,
-            &mut run_cache,
-            &CancellationToken::new(),
-        );
+        let res = resolver.resolve_for_execution(1, &mut run_cache, &CancellationToken::new());
         assert_eq!(
             res.values["API_KEY"].value.expose_secret(),
             "v1_secret_value"
@@ -1250,13 +1170,8 @@ mod tests {
             .unwrap();
 
         // Run cache returns cached v1 until cleared on ApprovalGate
-        let res_cached = resolver.resolve_for_execution(
-            1,
-            &BTreeSet::new(),
-            true,
-            &mut run_cache,
-            &CancellationToken::new(),
-        );
+        let res_cached =
+            resolver.resolve_for_execution(1, &mut run_cache, &CancellationToken::new());
         assert_eq!(
             res_cached.values["API_KEY"].value.expose_secret(),
             "v1_secret_value"
@@ -1264,26 +1179,15 @@ mod tests {
 
         run_cache.clear_and_zeroize();
         assert!(run_cache.is_empty());
-        let res_fresh = resolver.resolve_for_execution(
-            1,
-            &BTreeSet::new(),
-            true,
-            &mut run_cache,
-            &CancellationToken::new(),
-        );
+        let res_fresh =
+            resolver.resolve_for_execution(1, &mut run_cache, &CancellationToken::new());
         assert_eq!(
             res_fresh.values["API_KEY"].value.expose_secret(),
             "v2_rotated_value"
         );
 
         // Chat cache invalidates immediately on generation bump
-        let _ = resolver.resolve_for_execution(
-            1,
-            &BTreeSet::new(),
-            true,
-            &mut chat_cache,
-            &CancellationToken::new(),
-        );
+        let _ = resolver.resolve_for_execution(1, &mut chat_cache, &CancellationToken::new());
         store
             .set(
                 "db1:s1",
@@ -1292,13 +1196,8 @@ mod tests {
             )
             .unwrap();
         resolver.bump_generation();
-        let res_chat = resolver.resolve_for_execution(
-            1,
-            &BTreeSet::new(),
-            true,
-            &mut chat_cache,
-            &CancellationToken::new(),
-        );
+        let res_chat =
+            resolver.resolve_for_execution(1, &mut chat_cache, &CancellationToken::new());
         assert_eq!(
             res_chat.values["API_KEY"].value.expose_secret(),
             "v3_chat_rotated"
@@ -1374,12 +1273,12 @@ mod tests {
         let r2 = Arc::clone(&resolver);
         let h1 = std::thread::spawn(move || {
             let mut c = NoopSecretsCache;
-            r1.resolve_for_execution(1, &BTreeSet::new(), true, &mut c, &CancellationToken::new())
+            r1.resolve_for_execution(1, &mut c, &CancellationToken::new())
         });
         std::thread::sleep(Duration::from_millis(15));
         let h2 = std::thread::spawn(move || {
             let mut c = NoopSecretsCache;
-            r2.resolve_for_execution(1, &BTreeSet::new(), true, &mut c, &CancellationToken::new())
+            r2.resolve_for_execution(1, &mut c, &CancellationToken::new())
         });
 
         let out1 = h1.join().unwrap();

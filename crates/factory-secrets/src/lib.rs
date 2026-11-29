@@ -175,6 +175,19 @@ impl SecretRecord {
         )
     }
 
+    /// Who gets this secret, when it's an Env secret.
+    pub fn env_exposure(&self) -> Option<Exposure> {
+        match self.kind {
+            SecretKind::Env { exposure, .. } => Some(exposure),
+            SecretKind::Internal { .. } => None,
+        }
+    }
+
+    /// Whether this is an Env secret saved as "MCP servers only", which Bruk no longer delivers.
+    pub fn is_not_delivered(&self) -> bool {
+        self.env_exposure() == Some(Exposure::RemovedMcpOnly)
+    }
+
     /// Whether this is a sealed Internal credential.
     pub fn is_internal(&self) -> bool {
         matches!(self.kind, SecretKind::Internal { .. })

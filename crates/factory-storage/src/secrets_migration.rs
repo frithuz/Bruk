@@ -11,6 +11,9 @@
 //! 7. `DROP TABLE project_secrets`, `PRAGMA wal_checkpoint(TRUNCATE)`, `VACUUM`, `secrets_migration_v1`
 //! 8. Legacy `factory.db` + `-wal`/`-shm` scanner & user-confirmed deletion helper
 //! 9. Rotation notice metadata ([`MigrationReport`])
+//!
+//! It also gives, once, the notice about secrets saved as "MCP servers only", which Bruk no
+//! longer delivers ([`take_mcp_only_secrets_for_notice`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -40,6 +43,9 @@ use factory_secrets::{
 
 /// `app_settings` marker written once Step 7 completes.
 pub const SECRETS_MIGRATION_V1_KEY: &str = "secrets_migration_v1";
+
+/// `app_settings` marker written once the notice about "MCP servers only" secrets was given.
+pub const MCP_ONLY_SECRETS_NOTICE_V1_KEY: &str = "mcp_only_secrets_notice_v1";
 
 /// Sidecar suffixes scanned alongside legacy `factory.db`.
 pub const LEGACY_DATABASE_SIDE_EXTENSIONS: &[&str] = &["", "-wal", "-shm"];
@@ -101,6 +107,51 @@ impl MigrationReport {
         }
         lines.join("\n\n")
     }
+}
+
+/// The `Env` secrets saved as "MCP servers only" the first time it's asked, and none after that.
+///
+/// Bruk no longer handles secrets for MCP servers, so these stay stored but reach no agent, step
+/// or server. The caller tells the user about them once ([`mcp_only_secrets_notice_body`]);
+/// this records that the notice was given, whether there were any or not.
+pub fn take_mcp_only_secrets_for_notice(
+    db: &ProjectDatabase,
+) -> Result<Vec<SecretRecord>, StorageError> {
+    if db
+        .get_app_setting_raw(MCP_ONLY_SECRETS_NOTICE_V1_KEY)?
+        .is_some()
+    {
+        return Ok(Vec::new());
+    }
+    let secrets: Vec<SecretRecord> = db
+        .list_secrets()?
+        .into_iter()
+        .filter(SecretRecord::is_not_delivered)
+        .collect();
+    db.set_app_setting_raw(
+        MCP_ONLY_SECRETS_NOTICE_V1_KEY,
+        &current_unix_seconds().to_string(),
+    )?;
+    Ok(secrets)
+}
+
+/// The one-time notice about `secrets` (saved as "MCP servers only"). `project_name` names the
+/// project of a project secret.
+pub fn mcp_only_secrets_notice_body(
+    secrets: &[SecretRecord],
+    project_name: impl Fn(ProjectId) -> Option<String>,
+) -> String {
+    let names: Vec<String> = secrets
+        .iter()
+        .map(|rec| match rec.project_id().and_then(&project_name) {
+            Some(project) => format!("{} (project {project})", rec.name),
+            None => rec.name.clone(),
+        })
+        .collect();
+    format!(
+        "Bruk no longer gives secrets to MCP servers, so these secrets saved as \"MCP servers only\" are still stored but no longer reach anything: {}. An MCP server that needs one should use the agent's own sign-in for that server instead. Or switch the secret to \"Agent and steps\" (in Secrets settings, or the project's Environment & Secrets): that fills the server's ${{VAR}} again, but also makes the secret visible to the agent.",
+        names.join(", ")
+    )
 }
 
 /// Runs the idempotent, crash-safe plaintext-to-Keychain migration on `db`.
@@ -837,6 +888,59 @@ mod tests {
     }
 
     #[test]
+    fn mcp_only_secrets_are_listed_for_the_notice_once() {
+        let temp = TempDir::new().unwrap();
+        let db = ProjectDatabase::open(temp.path().join("bruk.db")).unwrap();
+        let store = MemoryStore::new();
+        let project = db.register_project("web", "/tmp/web", "main", "").unwrap();
+
+        for (name, scope, exposure) in [
+            (
+                "APP_MCP",
+                EnvScope::App {
+                    shared_with: Sharing::AllProjects,
+                },
+                Exposure::RemovedMcpOnly,
+            ),
+            (
+                "PROJECT_MCP",
+                EnvScope::Project(project.id),
+                Exposure::RemovedMcpOnly,
+            ),
+            (
+                "DELIVERED",
+                EnvScope::Project(project.id),
+                Exposure::AgentAndSteps,
+            ),
+        ] {
+            let rec = SecretRecord::new_keychain(name, SecretKind::Env { scope, exposure }, 100);
+            db.create_keychain_secret(
+                &store,
+                rec,
+                &SecretString::from("secret_value_123456".to_owned()),
+                None,
+            )
+            .unwrap();
+        }
+
+        let listed = take_mcp_only_secrets_for_notice(&db).unwrap();
+        let mut names: Vec<&str> = listed.iter().map(|r| r.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["APP_MCP", "PROJECT_MCP"]);
+
+        let body = mcp_only_secrets_notice_body(&listed, |id| {
+            (id == project.id).then(|| "web".to_owned())
+        });
+        assert!(body.contains("APP_MCP"));
+        assert!(body.contains("PROJECT_MCP (project web)"));
+        assert!(!body.contains("DELIVERED"));
+        assert!(body.contains("Agent and steps"));
+
+        // The notice is given once.
+        assert!(take_mcp_only_secrets_for_notice(&db).unwrap().is_empty());
+    }
+
+    #[test]
     fn failed_keychain_replace_preserves_working_ready_secret() {
         let temp = TempDir::new().unwrap();
         let db = ProjectDatabase::open(temp.path().join("bruk.db")).unwrap();
@@ -848,7 +952,7 @@ mod tests {
                 scope: EnvScope::App {
                     shared_with: Sharing::AllProjects,
                 },
-                exposure: Exposure::McpOnly,
+                exposure: Exposure::AgentAndSteps,
             },
             100,
         );
@@ -890,7 +994,7 @@ mod tests {
             "P1_SECRET",
             SecretKind::Env {
                 scope: EnvScope::Project(p1.id),
-                exposure: Exposure::McpOnly,
+                exposure: Exposure::AgentAndSteps,
             },
             100,
         );
@@ -912,7 +1016,7 @@ mod tests {
                 scope: EnvScope::App {
                     shared_with: Sharing::Projects(shared_set),
                 },
-                exposure: Exposure::McpOnly,
+                exposure: Exposure::AgentAndSteps,
             },
             100,
         );

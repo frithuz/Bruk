@@ -23,9 +23,8 @@ use thiserror::Error;
 use factory_config::{
     inbox::ReviewFileStat,
     mcp::{
-        ANTIGRAVITY_LOG_FILE, McpFailureTracker, McpOrigin, McpProblem, ProjectMcpState,
-        antigravity_log_failures, claude_init_failures, codex_stderr_failure, load_project_mcp,
-        resolve_mcp_servers,
+        ANTIGRAVITY_LOG_FILE, McpFailureTracker, McpOrigin, McpProblem, antigravity_log_failures,
+        claude_init_failures, codex_stderr_failure, load_project_mcp,
     },
 };
 use factory_github::github_intake::{
@@ -627,16 +626,17 @@ fn preflight_workflow_secrets(cursor: &mut ExecutionCursor<'_>) -> Result<(), Ru
     let req = collect_workflow_secret_requirements(
         &cursor.request.workflow,
         &cursor.request.catalog,
-        &load_project_mcp(cursor.working_dir),
         cursor.request.github_auth_mode,
     );
-    let resolved = resolver.resolve_for_execution(
-        cursor.request.project_id,
-        &req.mcp_referenced_vars,
-        req.needs_agent_and_steps,
-        &mut cursor.secrets_cache,
-        cursor.control.cancellation_token(),
-    );
+    let resolved = if req.needs_agent_and_steps {
+        resolver.resolve_for_execution(
+            cursor.request.project_id,
+            &mut cursor.secrets_cache,
+            cursor.control.cancellation_token(),
+        )
+    } else {
+        ResolvedSecrets::default()
+    };
 
     if !resolved.failures.is_empty() {
         let mut msgs = Vec::new();
@@ -819,38 +819,11 @@ fn execute_agent_step(
     // branch's servers apply (including edits an earlier step made to the file).
     let project_mcp = load_project_mcp(cursor.working_dir);
 
-    // Collect MCP `${VAR}` names referenced by this step so `SecretResolver` injects ONLY
-    // this step's referenced `McpOnly` secrets plus active `AgentAndSteps` secrets.
+    // The agent's environment: plain project variables and "Agent and steps" secrets. The
+    // step's MCP servers get their `${VAR}`s from it too.
     let resolved_secrets_opt = if let Some(resolver) = cursor.request.secret_resolver.as_ref() {
-        let resolved_agent = effective_step
-            .agent
-            .as_deref()
-            .and_then(|a| cursor.request.catalog.resolve_agent(a).ok());
-        let mut allowlist: Vec<String> = resolved_agent
-            .as_ref()
-            .map(|a| a.mcp.clone())
-            .unwrap_or_default();
-        for name in effective_step
-            .mcp
-            .iter()
-            .map(|n| n.trim())
-            .filter(|n| !n.is_empty())
-        {
-            if !allowlist.iter().any(|existing| existing == name) {
-                allowlist.push(name.to_owned());
-            }
-        }
-        let preview_mcp = resolve_mcp_servers(&project_mcp, &allowlist);
-        let mut referenced_vars = BTreeSet::new();
-        for srv in &preview_mcp.servers {
-            for var in srv.def.env_references() {
-                referenced_vars.insert(var);
-            }
-        }
         let res = resolver.resolve_for_execution(
             cursor.request.project_id,
-            &referenced_vars,
-            true,
             &mut cursor.secrets_cache,
             cursor.control.cancellation_token(),
         );
@@ -1019,8 +992,7 @@ fn execute_agent_step(
                 &cursor.request.project_env,
             )?;
             if let Some(resolved) = resolved_secrets_opt.as_ref() {
-                let delivery =
-                    StepSecretsDelivery::from_resolved(resolved, provider_spawn_env, true);
+                let delivery = StepSecretsDelivery::from_resolved(resolved, provider_spawn_env);
                 apply_claude_secrets_delivery(&mut plan, &delivery);
             }
             plan.to_command()
@@ -1040,8 +1012,7 @@ fn execute_agent_step(
                 &cursor.request.project_env,
             )?;
             if let Some(resolved) = resolved_secrets_opt.as_ref() {
-                let delivery =
-                    StepSecretsDelivery::from_resolved(resolved, provider_spawn_env, true);
+                let delivery = StepSecretsDelivery::from_resolved(resolved, provider_spawn_env);
                 apply_codex_secrets_delivery(
                     &mut plan,
                     &delivery,
@@ -1063,8 +1034,7 @@ fn execute_agent_step(
                 &cursor.request.project_env,
             );
             if let Some(resolved) = resolved_secrets_opt.as_ref() {
-                // Antigravity NEVER receives McpOnly secrets (§7).
-                let delivery = StepSecretsDelivery::from_resolved(resolved, BTreeMap::new(), false);
+                let delivery = StepSecretsDelivery::from_resolved(resolved, BTreeMap::new());
                 apply_antigravity_secrets_delivery(&mut plan, &delivery);
             }
             // `--print=<prompt>` keeps a prompt that starts with `-` from reading as a flag.
@@ -1416,13 +1386,11 @@ fn execute_shell_step(
     });
 
     // Shell steps receive plain project vars + `AgentAndSteps` secrets ONLY, and explicitly strip
-    // all `McpOnly`, excluded, unshared, `Internal`, `GH_TOKEN`, and `OP_*` vars (§7).
+    // excluded, unshared, undelivered, `Internal`, `GH_TOKEN`, and `OP_*` vars (§7).
     let (shell_env, shell_env_remove) =
         if let Some(resolver) = cursor.request.secret_resolver.as_ref() {
             let resolved = resolver.resolve_for_execution(
                 cursor.request.project_id,
-                &BTreeSet::new(),
-                true,
                 &mut cursor.secrets_cache,
                 cursor.control.cancellation_token(),
             );
@@ -1448,9 +1416,10 @@ fn execute_shell_step(
                 )));
             }
             cursor.refresh_redactor(Some(&resolved));
-            let mut strip = resolved.strip_from_child_env.clone();
-            strip.extend(resolved.mcp_only_secret_names());
-            (resolved.agent_and_steps_env(), strip)
+            (
+                resolved.agent_and_steps_env(),
+                resolved.strip_from_child_env.clone(),
+            )
         } else {
             (cursor.request.project_env.clone(), BTreeSet::new())
         };
@@ -2401,8 +2370,6 @@ pub fn collect_git_diffs(working_dir: &Path) -> Vec<DiffFileChange> {
 /// Everything a workflow run needs from the secret resolver before step 1 begins.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkflowSecretRequirements {
-    /// Every `${VAR}` referenced by enabled MCP servers across all agent steps.
-    pub mcp_referenced_vars: std::collections::BTreeSet<String>,
     /// True if the workflow contains any agent or shell step (so active `AgentAndSteps` secrets apply).
     pub needs_agent_and_steps: bool,
     /// True if any step interacts with GitHub (`CommentOnIssue`, `SetIssueStatus`, `OpenPullRequest`).
@@ -2414,7 +2381,6 @@ pub struct WorkflowSecretRequirements {
 pub fn collect_workflow_secret_requirements(
     workflow: &WorkflowDef,
     catalog: &BrukCatalog,
-    project_mcp: &ProjectMcpState,
     github_auth_mode: IssueSourceAuthMode,
 ) -> WorkflowSecretRequirements {
     let mut req = WorkflowSecretRequirements::default();
@@ -2422,7 +2388,6 @@ pub fn collect_workflow_secret_requirements(
     walk_workflow_secret_nodes(
         &workflow.nodes,
         catalog,
-        project_mcp,
         github_auth_mode,
         &mut visited_composites,
         &mut req,
@@ -2433,36 +2398,13 @@ pub fn collect_workflow_secret_requirements(
 fn walk_workflow_secret_nodes(
     nodes: &[WorkflowNodeDef],
     catalog: &BrukCatalog,
-    project_mcp: &ProjectMcpState,
     github_auth_mode: IssueSourceAuthMode,
     visited_composites: &mut std::collections::BTreeSet<String>,
     req: &mut WorkflowSecretRequirements,
 ) {
     for node in nodes {
         match node {
-            WorkflowNodeDef::AgentTask(step) => {
-                req.needs_agent_and_steps = true;
-                let resolved_agent = step
-                    .agent
-                    .as_deref()
-                    .and_then(|a| catalog.resolve_agent(a).ok());
-                let mut allowlist: Vec<String> = resolved_agent
-                    .as_ref()
-                    .map(|a| a.mcp.clone())
-                    .unwrap_or_default();
-                for name in step.mcp.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
-                    if !allowlist.iter().any(|existing| existing == name) {
-                        allowlist.push(name.to_owned());
-                    }
-                }
-                let set = resolve_mcp_servers(project_mcp, &allowlist);
-                for server in &set.servers {
-                    for var in server.def.env_references() {
-                        req.mcp_referenced_vars.insert(var);
-                    }
-                }
-            }
-            WorkflowNodeDef::ShellCommand(_) => {
+            WorkflowNodeDef::AgentTask(_) | WorkflowNodeDef::ShellCommand(_) => {
                 req.needs_agent_and_steps = true;
             }
             WorkflowNodeDef::CommentOnIssue(_)
@@ -2479,7 +2421,6 @@ fn walk_workflow_secret_nodes(
                         walk_workflow_secret_nodes(
                             &comp.nodes,
                             catalog,
-                            project_mcp,
                             github_auth_mode,
                             visited_composites,
                             req,
@@ -2492,7 +2433,6 @@ fn walk_workflow_secret_nodes(
                 walk_workflow_secret_nodes(
                     &lp.steps,
                     catalog,
-                    project_mcp,
                     github_auth_mode,
                     visited_composites,
                     req,
@@ -2501,7 +2441,6 @@ fn walk_workflow_secret_nodes(
                     walk_workflow_secret_nodes(
                         std::slice::from_ref(fallback),
                         catalog,
-                        project_mcp,
                         github_auth_mode,
                         visited_composites,
                         req,

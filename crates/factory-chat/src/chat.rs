@@ -15,7 +15,7 @@
 //! reads how the agent's context window is filled ([`query_chat_context`]).
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -35,7 +35,6 @@ use thiserror::Error;
 use factory_config::mcp::{
     ANTIGRAVITY_LOG_FILE, McpFailureTracker, McpOrigin, McpProblem, ResolvedMcpSet,
     antigravity_log_failures, claude_init_failures, codex_stderr_failure, load_project_mcp,
-    resolve_mcp_servers,
 };
 use factory_providers::{claude_settings::ClaudeSpawnSettings, codex_settings::CodexSpawnSettings};
 use factory_secrets::{
@@ -2069,44 +2068,19 @@ fn build_chat_command(
     // turn has made it) every turn, so the branch's servers apply.
     let project_mcp = load_project_mcp(&request.working_dir);
 
-    // Resolve secrets off the UI thread when a SecretResolver is supplied.
+    // Resolve the agent's environment (plain project variables and "Agent and steps" secrets,
+    // which the MCP servers' `${VAR}`s are filled from too) off the UI thread when a
+    // SecretResolver is supplied.
     let mut secret_problems: Vec<SecretProblem> = Vec::new();
     let mut internal_secrets: Vec<SecretString> = Vec::new();
     let mut provider_spawn_env: BTreeMap<String, String> = BTreeMap::new();
     let resolved_secrets_opt = if let Some(resolver) = request.secret_resolver.as_ref() {
-        let resolved_agent = step
-            .agent
-            .as_deref()
-            .and_then(|a| request.catalog.resolve_agent(a).ok());
-        let allowlist: Vec<String> = resolved_agent
-            .as_ref()
-            .map(|a| a.mcp.clone())
-            .unwrap_or_default();
-        let preview_mcp = resolve_mcp_servers(&project_mcp, &allowlist);
-        let mut referenced_vars = BTreeSet::new();
-        for srv in &preview_mcp.servers {
-            for var in srv.def.env_references() {
-                referenced_vars.insert(var);
-            }
-        }
         let res = if let Some(cache_arc) = request.secrets_cache.as_ref() {
             let mut guard = cache_arc.lock().expect("chat secrets cache lock poisoned");
-            resolver.resolve_for_execution(
-                request.project_id,
-                &referenced_vars,
-                true,
-                &mut *guard,
-                cancel,
-            )
+            resolver.resolve_for_execution(request.project_id, &mut *guard, cancel)
         } else {
             let mut ephemeral = ChatSecretsCache::new();
-            resolver.resolve_for_execution(
-                request.project_id,
-                &referenced_vars,
-                true,
-                &mut ephemeral,
-                cancel,
-            )
+            resolver.resolve_for_execution(request.project_id, &mut ephemeral, cancel)
         };
         for failure in res.failures.values() {
             let problem = failure.to_problem(Some(request.project_id));
@@ -2215,8 +2189,7 @@ fn build_chat_command(
                 &request.project_env,
             )?;
             if let Some(resolved) = resolved_secrets_opt.as_ref() {
-                let delivery =
-                    StepSecretsDelivery::from_resolved(resolved, provider_spawn_env, true);
+                let delivery = StepSecretsDelivery::from_resolved(resolved, provider_spawn_env);
                 apply_claude_secrets_delivery(&mut plan, &delivery);
             }
             let mut stdin_text = prompt;
@@ -2277,8 +2250,7 @@ fn build_chat_command(
                 &request.project_env,
             )?;
             if let Some(resolved) = resolved_secrets_opt.as_ref() {
-                let delivery =
-                    StepSecretsDelivery::from_resolved(resolved, provider_spawn_env, true);
+                let delivery = StepSecretsDelivery::from_resolved(resolved, provider_spawn_env);
                 apply_codex_secrets_delivery(
                     &mut plan,
                     &delivery,
@@ -2326,8 +2298,7 @@ fn build_chat_command(
                 &request.project_env,
             );
             if let Some(resolved) = resolved_secrets_opt.as_ref() {
-                // Antigravity NEVER receives McpOnly secrets (§7).
-                let delivery = StepSecretsDelivery::from_resolved(resolved, BTreeMap::new(), false);
+                let delivery = StepSecretsDelivery::from_resolved(resolved, BTreeMap::new());
                 apply_antigravity_secrets_delivery(&mut plan, &delivery);
             }
             if let Some(dir) = attachments_dir.as_deref() {

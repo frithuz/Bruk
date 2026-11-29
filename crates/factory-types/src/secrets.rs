@@ -24,7 +24,8 @@ pub const ROOT_MCP_JSON_PATH: &str = ".mcp.json";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SecretKind {
-    /// Answers `${NAME}` for MCP servers, provider spawn settings, and (when `AgentAndSteps`) shells.
+    /// An environment variable for the agent and workflow shell steps, which also answers
+    /// `${NAME}` in the project's MCP servers (filled in from the agent's environment).
     Env { scope: EnvScope, exposure: Exposure },
     /// Sealed Bruk credential. Reached only by [`SecretId`]; never participates in `${NAME}` lookup
     /// and never placed in an agent's or workflow shell step's environment.
@@ -71,23 +72,32 @@ impl Sharing {
     }
 }
 
-/// Least-privilege exposure level for an `Env` secret.
+/// Who gets an `Env` secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Exposure {
-    /// Injected only when an MCP server the step loads references the name (default for new Env secrets).
+    /// The agent's environment (and so its MCP servers' `${VAR}`s) and workflow shell steps.
+    /// Every new `Env` secret gets it.
     #[default]
-    McpOnly,
-    /// Also injected into the agent's shell and workflow shell steps.
     AgentAndSteps,
+    /// Saved as "MCP servers only" before Bruk stopped handling secrets for MCP servers. Such a
+    /// secret stays stored but reaches no agent, step or server until it's switched to
+    /// [`Self::AgentAndSteps`]; it's kept so those secrets still load.
+    #[serde(rename = "mcp_only")]
+    RemovedMcpOnly,
 }
 
 impl Exposure {
     pub fn label(self) -> &'static str {
         match self {
-            Self::McpOnly => "MCP servers only",
             Self::AgentAndSteps => "Agent and steps",
+            Self::RemovedMcpOnly => "Not delivered (was MCP servers only)",
         }
+    }
+
+    /// Whether the secret reaches the agent and workflow shell steps.
+    pub fn is_delivered(self) -> bool {
+        self == Self::AgentAndSteps
     }
 }
 
@@ -525,6 +535,19 @@ pub fn env_references(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_only_secrets_still_load_but_are_not_delivered() {
+        let saved: Exposure = serde_json::from_str(r#""mcp_only""#).unwrap();
+        assert_eq!(saved, Exposure::RemovedMcpOnly);
+        assert!(!saved.is_delivered());
+        assert_eq!(serde_json::to_string(&saved).unwrap(), r#""mcp_only""#);
+
+        let agent: Exposure = serde_json::from_str(r#""agent_and_steps""#).unwrap();
+        assert_eq!(agent, Exposure::AgentAndSteps);
+        assert!(agent.is_delivered());
+        assert_eq!(Exposure::default(), Exposure::AgentAndSteps);
+    }
 
     #[test]
     fn mcp_problems_saved_with_removed_fixes_and_origins_still_load() {
