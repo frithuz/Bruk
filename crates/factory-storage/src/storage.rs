@@ -967,12 +967,14 @@ impl ProjectDatabase {
             "SELECT t.chat_id, l.project_name, l.chat_title, l.provider, t.tokens, t.cost_micros,
                     t.turns, t.last_recorded_at,
                     EXISTS (SELECT 1 FROM chat_sessions s WHERE s.id = t.chat_id),
-                    t.cost_is_estimate
+                    t.cost_is_estimate, t.estimated_cost_micros
              FROM (
                  SELECT chat_id, MAX(id) AS last_id, SUM(tokens) AS tokens,
                         SUM(cost_micros) AS cost_micros, COUNT(*) AS turns,
                         MAX(recorded_at) AS last_recorded_at,
-                        MAX(cost_is_estimate) AS cost_is_estimate
+                        MAX(cost_is_estimate) AS cost_is_estimate,
+                        SUM(CASE WHEN cost_is_estimate THEN cost_micros ELSE 0 END)
+                            AS estimated_cost_micros
                  FROM chat_usage
                  GROUP BY chat_id
              ) t
@@ -992,6 +994,7 @@ impl ProjectDatabase {
                 last_recorded_at: row.get(7)?,
                 deleted: !row.get::<_, bool>(8)?,
                 cost_is_estimate: row.get::<_, bool>(9)?,
+                estimated_cost_micros: row.get::<_, i64>(10)?.max(0) as u64,
             })
         })?;
         let mut out = Vec::new();
@@ -1816,6 +1819,8 @@ pub struct PersistedChatUsage {
     pub deleted: bool,
     /// Some of `cost_micros` was worked out from list prices rather than billed.
     pub cost_is_estimate: bool,
+    /// How much of `cost_micros` was worked out from list prices.
+    pub estimated_cost_micros: u64,
 }
 
 fn map_workflow_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedWorkflowRun> {
@@ -1952,6 +1957,7 @@ mod tests {
                     last_recorded_at: 33,
                     deleted: true,
                     cost_is_estimate: false,
+                    estimated_cost_micros: 0,
                 },
                 PersistedChatUsage {
                     chat_id: "chat-1".to_owned(),
@@ -1964,6 +1970,7 @@ mod tests {
                     last_recorded_at: 32,
                     deleted: false,
                     cost_is_estimate: true,
+                    estimated_cost_micros: 20_000,
                 },
             ]
         );

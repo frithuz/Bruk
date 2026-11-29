@@ -2786,7 +2786,7 @@ fn agents_and_limits_tab() -> impl IntoElement {
                             .child(card_divider())
                             .child(setting_row(
                                 "Per-run budget limit",
-                                "Budget Guard threshold for an individual workflow run.",
+                                "Budget Guard threshold for one workflow run. It counts the cost each agent reports, or an estimate from list prices (shown with ~) for agents that report only tokens. Models Bruk has no price for aren't counted.",
                                 stepper_control(
                                     settings.formatted_per_run_budget(),
                                     "Decrease per-run budget",

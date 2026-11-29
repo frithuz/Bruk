@@ -261,7 +261,12 @@ A few capabilities change what Bruk does:
 - `supports_cost_reporting` and `supports_context_window`: whether `UsageReport`s carry a cost
   and the context window's size, which decide what the budget and context displays show. Set
   `UsageReport::cost_is_estimate` when the cost is worked out from list prices rather than billed
-  (Claude's totals for subscription logins, or a price table), so Bruk shows it as an estimate.
+  (Claude's totals for subscription logins), so Bruk shows it as an estimate. When the agent
+  reports no cost, leave `cost_micros` as `None` (never a zero) and name the `model`: the host
+  works the cost out from Bruk's price list (`factory_modules::pricing`) and marks it an
+  estimate, or leaves it unknown for a model the list doesn't have. Count each token once, so
+  they can be priced: `input_tokens` without the cached tokens, and `output_tokens` without the
+  reasoning ones.
 - `supports_mcp_stdio`, `supports_mcp_http`, `supports_mcp_sse`: Bruk only passes the agent MCP
   servers it can start.
 - `side_effects.git_exclude_paths`: files the agent writes into the workspace, which Bruk adds to a
@@ -703,9 +708,11 @@ What the client does:
   connection's thread while the host decides. Claude's `allow-with-updates` and Codex's
   `allow_for_session` and `accept_execpolicy_amendment` are reported as `AllowAlways`, so Bruk never
   picks them. Stop answers the ones still waiting as cancelled.
-- **Usage**: each turn's `UsageReport` has the prompt answer's tokens (input without the cached
-  ones), the context window from `usage_update`, and the change in the running cost, which carries on
-  across reopens; `cost_is_estimate` marks list-price costs. Pass the total the module kept
+- **Usage**: each turn's `UsageReport` has the prompt answer's tokens, each counted once (input
+  without the cached ones, output without the reasoning ones, read off the total when the adapter's
+  `input_tokens` doesn't say), the context window from `usage_update`, the model, and the change
+  in the running cost, which carries on across reopens; `cost_is_estimate` marks list-price costs.
+  An agent that reports no cost (Codex, Antigravity) gets none, and the host prices its tokens. Pass the total the module kept
   (`AcpSession::cost_total_micros`) as `SessionOptions::cost_baseline_micros` when reopening a
   session whose agent doesn't report it while reopening.
 - **Steering** sends `_session/steering` with the adapter's `steering_meta`; **cancel** sends
@@ -908,7 +915,8 @@ agent definition, and only the MCP servers the step's `mcp:` lists allow. It can
 on Stop, sends steering notes with `AgentSession::steer` when `supports_steering` is set (and
 into the next step's prompt otherwise), shows `Warning` events, finished tool calls and their
 diffs in the step's transcript, and counts the turn's `UsageReport`, follow-up prompts after a
-refusal included, as the step's tokens and cost, keeping `cost_is_estimate`. Report a server
+refusal included, as the step's tokens and cost, keeping `cost_is_estimate` (a cost the host
+estimated from its price list is one too). Report a server
 that fails to start with `McpServerStatus` (or `AgentError::McpServerFailed`): a server the
 step names stops the step.
 

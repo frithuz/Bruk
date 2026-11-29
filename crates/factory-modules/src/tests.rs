@@ -807,6 +807,175 @@ fn a_turns_usage_adds_up_its_recovery_prompts() {
 }
 
 #[test]
+fn turns_reported_only_in_tokens_are_priced_from_the_price_list_as_estimates() {
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.callbacks.on_event(AgentEvent::Usage(
+            UsageReport::new(UsageScope::Turn)
+                .with_input_tokens(1_000_000)
+                .with_model("gpt-6-luna"),
+        ));
+        // Codex: 600 new input tokens, 400 from the cache, 100 out and 50 reasoning, no cost.
+        Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(
+            UsageReport::new(UsageScope::Turn)
+                .with_input_tokens(600)
+                .with_cache_read_tokens(400)
+                .with_output_tokens(100)
+                .with_reasoning_tokens(50)
+                .with_model("gpt-6.2-sol"),
+        ))
+    });
+    let f = host_with(FakeAgent::new("fake", AgentCapabilities::new(), script));
+    let (session, events) = open(&f, request(&f, SandboxMode::WorkspaceWrite));
+    let outcome = session
+        .prompt(PromptRequest::text("fix it"), &CancelToken::new())
+        .unwrap();
+    let usage = outcome.usage.unwrap();
+    assert_eq!(usage.cost_micros, Some(1_200 + 40 + 1_000 + 500));
+    assert!(usage.cost_is_estimate);
+    assert_eq!(usage.input_tokens, 600, "the tokens are left as reported");
+
+    // What the agent reports during the turn is priced on its way to the step too.
+    let live = lock(&events)
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::Usage(report) => Some(report.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(live.cost_micros, Some(100_000));
+    assert!(live.cost_is_estimate);
+}
+
+#[test]
+fn costs_the_agent_reports_are_kept_as_they_are() {
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        let usage = UsageReport::new(UsageScope::Turn).with_input_tokens(1_000_000);
+        Ok(
+            PromptOutcome::new(StopReason::EndTurn).with_usage(match turn.number {
+                // Claude on a subscription: list prices, already an estimate.
+                1 => usage
+                    .with_model("claude-haiku-5-5")
+                    .with_cost_micros(1_170)
+                    .with_cost_is_estimate(true),
+                // Billed, on a model Bruk has a price for: the bill wins.
+                _ => usage.with_model("gpt-6.2-sol").with_cost_micros(2_000),
+            }),
+        )
+    });
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new().with_cost_reporting(true),
+        script,
+    ));
+    let (session, _) = open(&f, request(&f, SandboxMode::WorkspaceWrite));
+    let turn = |text: &str| {
+        session
+            .prompt(PromptRequest::text(text), &CancelToken::new())
+            .unwrap()
+            .usage
+            .unwrap()
+    };
+    let subscription = turn("one");
+    assert_eq!(subscription.cost_micros, Some(1_170));
+    assert!(subscription.cost_is_estimate);
+    let billed = turn("two");
+    assert_eq!(billed.cost_micros, Some(2_000));
+    assert!(!billed.cost_is_estimate);
+}
+
+#[test]
+fn usage_without_a_known_price_keeps_no_cost() {
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        let usage = UsageReport::new(UsageScope::Turn);
+        Ok(
+            PromptOutcome::new(StopReason::EndTurn).with_usage(match turn.number {
+                // No model named: the session's is used.
+                1 => usage.with_input_tokens(1_000_000),
+                2 => usage.with_input_tokens(1_000).with_model("gpt-99-mystery"),
+                // Nothing used, nothing to price.
+                _ => usage.with_context_used_tokens(10),
+            }),
+        )
+    });
+    let f = host_with(FakeAgent::new("fake", AgentCapabilities::new(), script));
+    let (session, _) = open(
+        &f,
+        request(&f, SandboxMode::WorkspaceWrite).with_model("gpt-6-luna"),
+    );
+    let turn = |text: &str| {
+        session
+            .prompt(PromptRequest::text(text), &CancelToken::new())
+            .unwrap()
+            .usage
+            .unwrap()
+    };
+    let by_session_model = turn("one");
+    assert_eq!(by_session_model.cost_micros, Some(100_000));
+    assert!(by_session_model.cost_is_estimate);
+    assert_eq!(by_session_model.model.as_deref(), Some("gpt-6-luna"));
+
+    let unknown = turn("two");
+    assert_eq!(unknown.cost_micros, None, "never a made-up zero");
+    assert!(!unknown.cost_is_estimate);
+    assert_eq!(unknown.model.as_deref(), Some("gpt-99-mystery"));
+
+    let empty = turn("three");
+    assert_eq!(empty.cost_micros, None);
+    assert!(!empty.cost_is_estimate);
+}
+
+#[test]
+fn a_codex_turn_through_acp_is_priced_with_each_token_counted_once() {
+    use factory_acp::testing::FakeTurnEnd;
+
+    use crate::sandbox_tests::{Agent, fixture_with};
+
+    let modes: Vec<serde_json::Value> = ["read-only", "workspace-write", "agent"]
+        .iter()
+        .map(|mode| json!({ "value": mode, "name": mode }))
+        .collect();
+    let f = fixture_with(Agent::Codex, |fake| {
+        fake.with_config_options(json!([
+            {
+                "id": "mode", "name": "Mode", "category": "mode", "type": "select",
+                "currentValue": "agent", "options": modes,
+            },
+            {
+                "id": "model", "name": "Model", "category": "model", "type": "select",
+                "currentValue": "gpt-6.2-sol",
+                "options": [{ "value": "gpt-6.2-sol", "name": "GPT-6.2-Sol" }],
+            },
+        ]))
+        .on_prompt(|_| {
+            // Input without the cached tokens, reasoning inside the output, and no cost.
+            FakeTurnEnd::end_turn().with_usage(json!({
+                "totalTokens": 1300, "inputTokens": 600, "cachedReadTokens": 400,
+                "outputTokens": 300, "thoughtTokens": 200,
+            }))
+        })
+    });
+    let (session, _) = f.open(f.request(SandboxMode::WorkspaceWrite));
+    let usage = session
+        .prompt(PromptRequest::text("fix it"), &CancelToken::new())
+        .unwrap()
+        .usage
+        .unwrap();
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.cache_read_tokens,
+            usage.output_tokens,
+            usage.reasoning_tokens
+        ),
+        (600, 400, 100, 200)
+    );
+    assert_eq!(usage.model.as_deref(), Some("gpt-6.2-sol"));
+    // $2, $0.10 and $10 (output and reasoning alike) per million tokens.
+    assert_eq!(usage.cost_micros, Some(1_200 + 40 + 1_000 + 2_000));
+    assert!(usage.cost_is_estimate);
+}
+
+#[test]
 fn the_host_gives_up_after_too_many_refusals() {
     let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
         turn.callbacks

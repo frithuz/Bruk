@@ -21,8 +21,9 @@
 //!   - logging under `bruk::module::<module id>`, and notifications, with secrets removed.
 //! - **Sessions.** [`ModuleHost::open_session`] prepares the workspace, redacts every event
 //!   (flushing streamed text only at its boundaries), answers permission requests from the
-//!   session's sandbox mode, prompts again after a refusal ends a turn, and checks read-only turns
-//!   of agents that don't enforce read-only themselves.
+//!   session's sandbox mode, prompts again after a refusal ends a turn, checks read-only turns
+//!   of agents that don't enforce read-only themselves, and estimates the cost of turns the agent
+//!   reports only tokens for from Bruk's price list ([`pricing`]).
 //! - **Signing in.** [`ModuleHost::sign_in`] runs each sign-in on a thread of its own, with a
 //!   timeout and a Cancel ([`ModuleHost::cancel_sign_in`]), and gives up on a module that doesn't
 //!   stop, so an abandoned browser or device-code login never keeps an agent signing in until
@@ -46,6 +47,7 @@ mod http;
 mod log;
 mod notification;
 pub mod policy;
+pub mod pricing;
 mod process;
 mod redaction;
 #[cfg(test)]

@@ -64,7 +64,8 @@ pub struct AgentCapabilities {
     pub refusal_cancels_turn: bool,
     /// [`UsageReport::cost_micros`](super::UsageReport::cost_micros) is filled in, so budgets
     /// can be shown in money. Costs worked out from list prices are marked with
-    /// [`UsageReport::cost_is_estimate`](super::UsageReport::cost_is_estimate).
+    /// [`UsageReport::cost_is_estimate`](super::UsageReport::cost_is_estimate). Without it, the
+    /// host estimates each turn's cost from its own price list when it knows the model's prices.
     pub supports_cost_reporting: bool,
     /// [`UsageReport`](super::UsageReport)s carry the context window's size and use.
     pub supports_context_window: bool,

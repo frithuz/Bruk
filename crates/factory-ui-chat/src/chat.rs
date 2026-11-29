@@ -13,9 +13,10 @@ use factory_chat::{
     ChatAttachment, ChatContextKind, ChatContextUsage, ChatEntry, ChatGitStatus, ChatNoticeTone,
     ChatSessionSummary, ChatToolStatus, ChatWorkspace, format_bytes,
 };
-use factory_storage::{format_currency, format_tokens};
+use factory_storage::format_tokens;
 use factory_types::{
     DiffFileChange, DiffLineKind, ProjectSandboxMode, ProviderKind, current_unix_seconds,
+    format_cost_cents,
 };
 use nsh_base::{
     SelectItem, SelectValue, TextViewPart, TextViewParts, button, input, select, text_view,
@@ -2181,7 +2182,8 @@ fn context_group(group: &factory_chat::ChatContextGroup) -> impl IntoElement {
         .child(list)
 }
 
-/// "Implementer · Claude · 3 messages · 12.4K tokens · $0.08".
+/// "Implementer · Claude · 3 messages · 12.4K tokens · $0.08", with `~$0.08` for a cost worked
+/// out from list prices.
 fn chat_meta_line(meta: &ActiveChatMeta) -> String {
     let mut parts = Vec::new();
     if meta.agent_label != meta.provider.label() {
@@ -2202,7 +2204,10 @@ fn chat_meta_line(meta: &ActiveChatMeta) -> String {
         parts.push(format!("{} tokens", format_tokens(meta.total_tokens)));
     }
     if meta.total_cost_cents > 0 {
-        parts.push(format_currency(meta.total_cost_cents));
+        parts.push(format_cost_cents(
+            meta.total_cost_cents,
+            meta.cost_is_estimate,
+        ));
     }
     parts.join(" · ")
 }

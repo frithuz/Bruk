@@ -3455,6 +3455,8 @@ pub struct ActiveChatMeta {
     pub message_count: usize,
     pub total_tokens: u64,
     pub total_cost_cents: u64,
+    /// Some of `total_cost_cents` was worked out from list prices rather than billed.
+    pub cost_is_estimate: bool,
     pub workspace: ChatWorkspace,
     pub worktree: Option<ChatWorktree>,
     /// Tokens in the context window and its size, after the latest turn.
@@ -4120,6 +4122,7 @@ pub fn active_chat_meta() -> Option<ActiveChatMeta> {
             message_count: chat.message_count(),
             total_tokens: chat.total_tokens,
             total_cost_cents: chat.total_cost_cents(),
+            cost_is_estimate: chat.cost_is_estimate,
             workspace: chat.workspace,
             worktree: chat.worktree.clone(),
             context: chat

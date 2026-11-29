@@ -86,6 +86,17 @@ pub fn format_dollars_cents(cents: u64) -> String {
     format!("${}.{:02}", cents / 100, cents % 100)
 }
 
+/// Formats a cost in cents as `$0.84`, or `~$0.84` when it was worked out from list prices
+/// rather than billed (a subscription's usage at API rates, or Bruk's own price list).
+pub fn format_cost_cents(cents: u64, is_estimate: bool) -> String {
+    let amount = format_dollars_cents(cents);
+    if is_estimate {
+        format!("~{amount}")
+    } else {
+        amount
+    }
+}
+
 /// Formats cents as `$200` when whole dollars, or `$25.50` otherwise.
 pub fn format_whole_or_cents(cents: u64) -> String {
     if cents.is_multiple_of(100) {
