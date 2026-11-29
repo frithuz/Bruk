@@ -1218,6 +1218,9 @@ fn cli_account_detail_pane(
                     },
                 )),
         )
+        .child(when(factory_flags::agent_modules, move || {
+            agent_module_card(provider)
+        }))
         .child(when(
             move || is_claude,
             move || claude_spawn_settings_card(claude_spawn_ui),
@@ -4526,6 +4529,22 @@ fn setting_row(
                 ),
         )
         .child(control)
+}
+
+/// The agent's "Use the new agent module" switch, in builds with the `agent_modules` flag.
+fn agent_module_card(provider: ProviderKind) -> impl IntoElement {
+    let label = provider.label();
+    grouped_card("Agent module")
+        .test_id(&format!("prefs-{}-agent-module", provider.slug()))
+        .child(card_divider())
+        .child(toggle_row(
+            "Use the new agent module",
+            format!(
+                "Run {label} through its agent module over the Agent Client Protocol instead of the {label} CLI. Off until the module has been tested side by side with the CLI."
+            ),
+            store::agent_module_switch(provider),
+            move || store::toggle_agent_module_switch(provider),
+        ))
 }
 
 fn toggle_row(

@@ -5,6 +5,7 @@ members = [
     "crates/factory-flags",
     "crates/factory-module-api",
     "crates/factory-acp",
+    "crates/factory-modules",
     "crates/factory-machines",
     "crates/factory-github",
     "crates/factory-secrets",
@@ -46,6 +47,7 @@ factory-github = { path = "crates/factory-github" }
 factory-logging = { path = "crates/factory-logging" }
 factory-machines = { path = "crates/factory-machines" }
 factory-module-api = { path = "crates/factory-module-api" }
+factory-modules = { path = "crates/factory-modules" }
 factory-providers = { path = "crates/factory-providers" }
 factory-runner = { path = "crates/factory-runner" }
 factory-secrets = { path = "crates/factory-secrets" }

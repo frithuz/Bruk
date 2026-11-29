@@ -1805,6 +1805,7 @@ pub fn init_default() {
     }
     sweep_secret_tombstones_async();
     probe_providers_async();
+    start_module_host();
     maybe_check_for_updates_on_launch();
     init_span.finish("");
 }
@@ -1846,6 +1847,71 @@ fn install_state(loaded: AppState) {
     apply_appearance_settings(&appearance);
     sweep_secret_tombstones_async();
     probe_providers_async();
+    start_module_host();
+}
+
+/// The module host for the active Bruk folder, once it has started.
+static MODULE_HOST: Mutex<Option<Arc<factory_modules::ModuleHost>>> = Mutex::new(None);
+
+/// Starts the module host for the active Bruk folder, in builds with the `agent_modules` flag,
+/// loading Bruk's built-in modules on a worker thread. A host already running for another folder
+/// is shut down once the new one is up.
+fn start_module_host() {
+    if !factory_modules::ModuleHost::enabled() {
+        return;
+    }
+    let Some(home) = state().with_untracked(|s| s.home.clone()) else {
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("bruk-module-host".to_owned())
+        .spawn(move || {
+            let config = match factory_modules::ModuleHostConfig::for_home(&home) {
+                Ok(config) => config,
+                Err(err) => {
+                    log::warn!(target: "bruk::modules", "host.start_failed error={err}");
+                    return;
+                }
+            };
+            let host = Arc::new(factory_modules::ModuleHost::start_builtin(config));
+            log::info!(
+                target: "bruk::modules",
+                "host.started modules={} agents={} failed={}",
+                host.modules().len(),
+                host.agents().len(),
+                host.failures().len()
+            );
+            let previous = MODULE_HOST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(host);
+            if let Some(previous) = previous {
+                previous.shutdown();
+            }
+        });
+    if let Err(err) = spawned {
+        log::warn!(target: "bruk::modules", "host.start_failed error={err}");
+    }
+}
+
+/// The module host, in builds with the `agent_modules` flag once it has started. The runner,
+/// chats and agent settings pages reach agent modules through it.
+pub fn module_host() -> Option<Arc<factory_modules::ModuleHost>> {
+    MODULE_HOST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Closes every agent module session and shuts the modules down, for when Bruk quits.
+pub fn shutdown_module_host() {
+    let host = MODULE_HOST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(host) = host {
+        host.shutdown();
+    }
 }
 
 /// Retries outstanding secret deletion tombstones on a background thread so Keychain I/O
@@ -8389,6 +8455,39 @@ pub fn update_claude_cli_path(raw_path: &str) -> bool {
 /// Clears any custom Claude CLI binary path override and reverts to default `PATH` discovery.
 pub fn reset_claude_cli_path() {
     let _ = update_claude_cli_path("");
+}
+
+/// Whether `provider`'s "Use the new agent module" switch is on (whatever the build flag says).
+pub fn agent_module_switch(provider: ProviderKind) -> bool {
+    state().with(|s| s.preferences.agent_modules.is_on(provider.slug()))
+}
+
+/// Flips `provider`'s "Use the new agent module" switch and saves it. Only reachable in builds
+/// with the `agent_modules` flag.
+pub fn toggle_agent_module_switch(provider: ProviderKind) {
+    if !factory_flags::agent_modules() {
+        return;
+    }
+    state().update(|s| {
+        let on = !s.preferences.agent_modules.is_on(provider.slug());
+        s.preferences.agent_modules.set(provider.slug(), on);
+        s.preferences_error = None;
+        s.preferences_feedback = Some(if on {
+            format!("{} will run through its agent module.", provider.label())
+        } else {
+            format!(
+                "{} will run through the {} CLI.",
+                provider.label(),
+                provider.label()
+            )
+        });
+        log::info!(
+            target: "bruk::preferences",
+            "agent_module.switch provider={} on={on}",
+            provider.slug()
+        );
+        s.persist_preferences();
+    });
 }
 
 /// Toggles visibility of a Claude model family (e.g. `"Fable"`) in the model selection view.

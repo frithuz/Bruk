@@ -1,0 +1,866 @@
+//! Agent sessions through the host: the runner's steps and the chat's turns open them with
+//! [`ModuleHost::open_session`], and every event and permission request passes through Bruk's
+//! redaction and permission policy on the way.
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+use factory_config::mcp::{ResolvedMcpSet, acp_session_servers};
+use factory_module_api::{
+    AgentProviderId, CancelToken,
+    agent::{
+        AgentDescriptor, AgentError, AgentEvent, AgentSession, AgentSessionCallbacks,
+        McpServerConfig, PermissionDecision, PermissionRequest, PromptRequest, SandboxMode,
+        SessionConfigOption, SessionStartRequest, StopReason, ToolKind, UsageReport,
+    },
+    services::{SessionEnvToken, SettingsScope},
+    settings::SettingsMap,
+};
+use factory_secrets::SecretRedactor;
+
+use crate::{
+    HostError, ModuleHost, SessionEnvironment,
+    environment::SessionEnvLease,
+    host::{LoadedAgent, guard},
+    lock,
+    log::RedactorLease,
+    policy::{self, PolicyContext},
+    process::ProcessTracker,
+    redaction::EventRedactor,
+    workspace::{self, ReadOnlyCheck, WorkspaceSnapshot},
+};
+
+/// How many times in a row the host prompts an agent again after a refusal ended its turn
+/// ([`AgentCapabilities::refusal_cancels_turn`](factory_module_api::agent::AgentCapabilities::refusal_cancels_turn))
+/// before it gives up and the step fails.
+pub const MAX_REFUSAL_RECOVERIES: u32 = 3;
+
+/// Receives a session's events, already redacted, in the order the agent sent them. Closures
+/// `Fn(AgentEvent)` are sinks too.
+///
+/// Events are delivered while the session's redaction state is held, so keep `on_event` short
+/// and don't call back into the [`HostSession`] from it; hand the event to another thread for
+/// anything more.
+pub trait SessionEventSink: Send + Sync {
+    fn on_event(&self, event: AgentEvent);
+}
+
+impl<F> SessionEventSink for F
+where
+    F: Fn(AgentEvent) + Send + Sync,
+{
+    fn on_event(&self, event: AgentEvent) {
+        self(event);
+    }
+}
+
+/// A session Bruk wants: which agent, where, in what mode, and with what environment.
+///
+/// The host turns it into the module's
+/// [`SessionStartRequest`]: it fills in the MCP servers' `${VAR}`s from the environment, drops
+/// servers the agent can't start, gives the module a token for the environment instead of the
+/// values, and fills model, effort and other options the request leaves unset from the agent's
+/// settings page (project settings over global ones).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SessionRequest {
+    pub provider: AgentProviderId,
+    pub working_dir: PathBuf,
+    pub additional_dirs: Vec<PathBuf>,
+    /// `working_dir` is a worktree Bruk made for this run or chat.
+    pub is_isolated_worktree: bool,
+    pub sandbox_mode: SandboxMode,
+    pub system_instructions: Option<String>,
+    pub include_repo_instructions: bool,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub config_overrides: SettingsMap,
+    /// The step's or chat's servers, from [`resolve_mcp_servers`](factory_config::mcp::resolve_mcp_servers).
+    pub mcp_servers: ResolvedMcpSet,
+    pub environment: SessionEnvironment,
+    /// The run's redactor. Without one, the host builds one from the environment's secrets.
+    pub redactor: Option<Arc<SecretRedactor>>,
+    /// The project, for its settings.
+    pub project_id: Option<u64>,
+    pub resume_session_id: Option<String>,
+    pub replay_history: bool,
+    pub timeout_secs: Option<u64>,
+    /// People saw the agent's warning about running in their own checkout and went ahead.
+    pub user_checkout_confirmed: bool,
+}
+
+impl SessionRequest {
+    pub fn new(
+        provider: AgentProviderId,
+        working_dir: impl Into<PathBuf>,
+        sandbox_mode: SandboxMode,
+    ) -> Self {
+        Self {
+            provider,
+            working_dir: working_dir.into(),
+            additional_dirs: Vec::new(),
+            is_isolated_worktree: false,
+            sandbox_mode,
+            system_instructions: None,
+            include_repo_instructions: true,
+            model: None,
+            reasoning_effort: None,
+            config_overrides: SettingsMap::new(),
+            mcp_servers: ResolvedMcpSet::default(),
+            environment: SessionEnvironment::new(),
+            redactor: None,
+            project_id: None,
+            resume_session_id: None,
+            replay_history: false,
+            timeout_secs: None,
+            user_checkout_confirmed: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_environment(mut self, environment: SessionEnvironment) -> Self {
+        self.environment = environment;
+        self
+    }
+
+    #[must_use]
+    pub fn with_mcp_servers(mut self, servers: ResolvedMcpSet) -> Self {
+        self.mcp_servers = servers;
+        self
+    }
+
+    #[must_use]
+    pub fn with_isolated_worktree(mut self, isolated: bool) -> Self {
+        self.is_isolated_worktree = isolated;
+        self
+    }
+
+    #[must_use]
+    pub fn with_additional_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.additional_dirs.push(dir.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_system_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.system_instructions = Some(instructions.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_repo_instructions(mut self, include: bool) -> Self {
+        self.include_repo_instructions = include;
+        self
+    }
+
+    #[must_use]
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, effort: impl Into<String>) -> Self {
+        self.reasoning_effort = Some(effort.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_config_override(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<serde_json::Value>,
+    ) -> Self {
+        self.config_overrides.insert(key.into(), value.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_redactor(mut self, redactor: Arc<SecretRedactor>) -> Self {
+        self.redactor = Some(redactor);
+        self
+    }
+
+    #[must_use]
+    pub fn with_project_id(mut self, project_id: u64) -> Self {
+        self.project_id = Some(project_id);
+        self
+    }
+
+    #[must_use]
+    pub fn with_resume_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.resume_session_id = Some(session_id.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_replay_history(mut self, replay: bool) -> Self {
+        self.replay_history = replay;
+        self
+    }
+
+    #[must_use]
+    pub fn with_timeout_secs(mut self, secs: u64) -> Self {
+        self.timeout_secs = Some(secs);
+        self
+    }
+
+    #[must_use]
+    pub fn with_user_checkout_confirmed(mut self, confirmed: bool) -> Self {
+        self.user_checkout_confirmed = confirmed;
+        self
+    }
+}
+
+/// A permission request the host refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub tool_call_id: String,
+    /// Redacted.
+    pub title: String,
+    pub kind: ToolKind,
+    pub reason: String,
+}
+
+/// How a prompt went.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct TurnOutcome {
+    pub stop_reason: StopReason,
+    pub usage: Option<UsageReport>,
+    /// The agent's reply, redacted: what Bruk stores, rather than the chunks joined together.
+    pub message_text: String,
+    /// Every permission request the host refused during the prompt.
+    pub refusals: Vec<Refusal>,
+    /// Follow-up prompts the host sent because a refusal ended the agent's turn.
+    pub recovery_prompts: u32,
+    /// The agent kept asking for what the step doesn't allow, past [`MAX_REFUSAL_RECOVERIES`].
+    pub gave_up_after_refusals: bool,
+    /// For a read-only session with an agent that doesn't enforce read-only itself: what the
+    /// host found changed after the turn, and put back.
+    pub read_only_check: Option<ReadOnlyCheck>,
+}
+
+impl TurnOutcome {
+    fn new(stop_reason: StopReason) -> Self {
+        Self {
+            stop_reason,
+            usage: None,
+            message_text: String::new(),
+            refusals: Vec::new(),
+            recovery_prompts: 0,
+            gave_up_after_refusals: false,
+            read_only_check: None,
+        }
+    }
+
+    /// Why the step or chat turn failed, when the host decided it did: the agent kept asking for
+    /// what the step doesn't allow, or changed files in a read-only step.
+    pub fn failure(&self) -> Option<String> {
+        if self.gave_up_after_refusals {
+            return Some(format!(
+                "The agent kept asking for things this step doesn't allow ({} refused).",
+                self.refusals.len()
+            ));
+        }
+        let check = self.read_only_check.as_ref()?;
+        if check.is_clean() {
+            return None;
+        }
+        if let Some(err) = &check.error {
+            return Some(format!(
+                "Bruk couldn't check the workspace after a read-only step: {err}"
+            ));
+        }
+        let mut reason = String::from("The agent changed the workspace in a read-only step");
+        if !check.changed.is_empty() {
+            reason.push_str(&format!(" ({})", check.changed.join(", ")));
+        }
+        if check.not_reverted.is_empty() && !check.head_moved {
+            reason.push_str("; Bruk put the files back.");
+        } else {
+            let left: Vec<&str> = check
+                .not_reverted
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect();
+            if !left.is_empty() {
+                reason.push_str(&format!("; Bruk couldn't put back {}", left.join(", ")));
+            }
+            if check.head_moved {
+                reason.push_str("; it also made commits, which Bruk left in place");
+            }
+            reason.push('.');
+        }
+        Some(reason)
+    }
+}
+
+struct CallbackState {
+    redactor: EventRedactor,
+    refusals: Vec<Refusal>,
+}
+
+/// What the module's session reports to: redacts events before they reach the sink, and answers
+/// permission requests from the session's mode.
+pub(crate) struct HostCallbacks {
+    sink: Arc<dyn SessionEventSink>,
+    policy: PolicyContext,
+    label: String,
+    state: Mutex<CallbackState>,
+}
+
+impl HostCallbacks {
+    fn emit_locked(&self, state: &mut CallbackState, event: AgentEvent) {
+        for event in state.redactor.event(event) {
+            self.sink.on_event(event);
+        }
+    }
+
+    fn emit(&self, event: AgentEvent) {
+        let mut state = lock(&self.state);
+        self.emit_locked(&mut state, event);
+    }
+
+    fn begin_turn(&self) {
+        lock(&self.state).refusals.clear();
+    }
+
+    /// Flushes the streams and returns the turn's reply text and refusals.
+    fn finish_turn(&self) -> (String, Vec<Refusal>) {
+        let mut state = lock(&self.state);
+        let (events, text) = state.redactor.finish_turn();
+        for event in events {
+            self.sink.on_event(event);
+        }
+        (text, std::mem::take(&mut state.refusals))
+    }
+
+    fn redact_error(&self, err: AgentError) -> AgentError {
+        lock(&self.state).redactor.error(err)
+    }
+}
+
+impl AgentSessionCallbacks for HostCallbacks {
+    fn on_event(&self, event: AgentEvent) {
+        self.emit(event);
+    }
+
+    fn request_permission(&self, request: PermissionRequest) -> PermissionDecision {
+        let (decision, reason) = policy::decide(&request, &self.policy);
+        if let Some(reason) = reason {
+            let mut state = lock(&self.state);
+            let title = state.redactor.text(&request.title);
+            log::info!(
+                target: "bruk::modules",
+                "{} permission=refused kind={:?} mode={:?} reason={reason}",
+                self.label,
+                request.kind,
+                self.policy.sandbox_mode()
+            );
+            self.emit_locked(
+                &mut state,
+                AgentEvent::warning(format!("Bruk refused \u{201c}{title}\u{201d}: {reason}.")),
+            );
+            state.refusals.push(Refusal {
+                tool_call_id: request.tool_call_id.clone(),
+                title,
+                kind: request.kind,
+                reason,
+            });
+        }
+        decision
+    }
+}
+
+/// The prompt that tells an agent its last request was refused, so it carries on without it.
+fn recovery_prompt(refusals: &[Refusal], mode: SandboxMode) -> String {
+    let refused: Vec<String> = refusals
+        .iter()
+        .map(|refusal| format!("\u{201c}{}\u{201d} ({})", refusal.title, refusal.reason))
+        .collect();
+    format!(
+        "Bruk refused {}. This is a {} step, so that isn't allowed here. Carry on with the task without it, or finish and say what you couldn't do.",
+        refused.join("; "),
+        mode.label().to_ascii_lowercase()
+    )
+}
+
+pub(crate) struct SessionInner {
+    session: Arc<dyn AgentSession>,
+    agent: LoadedAgent,
+    callbacks: Arc<HostCallbacks>,
+    processes: Arc<ProcessTracker>,
+    token: SessionEnvToken,
+    sandbox_mode: SandboxMode,
+    baseline: Option<WorkspaceSnapshot>,
+    stop_requested: AtomicBool,
+    in_turn: AtomicBool,
+    closed: AtomicBool,
+    leases: Mutex<Option<(SessionEnvLease, RedactorLease)>>,
+}
+
+impl SessionInner {
+    pub(crate) fn close(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Err(err) = guard("closing a session", || self.session.close())
+            .map_err(AgentError::from)
+            .and_then(|result| result)
+        {
+            log::warn!(
+                target: "bruk::modules",
+                "{} session.close_failed error={}",
+                self.callbacks.label,
+                self.callbacks.redact_error(err)
+            );
+        }
+        let stopped = self.processes.stop_session(&self.token);
+        log::debug!(
+            target: "bruk::modules",
+            "{} session.closed processes={stopped}",
+            self.callbacks.label
+        );
+        drop(lock(&self.leases).take());
+    }
+}
+
+impl Drop for SessionInner {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+struct TurnGuard<'a>(&'a AtomicBool);
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// An open session with an agent, through the host. Closing it (or dropping it) closes the
+/// module's session and stops every process it started with the session's environment.
+///
+/// Every method takes `&self`; [`HostSession::cancel`], [`HostSession::stop`] and
+/// [`HostSession::steer`] can be called from another thread while [`HostSession::prompt`] runs.
+pub struct HostSession {
+    inner: Arc<SessionInner>,
+}
+
+impl HostSession {
+    /// The agent's own id for the session, for resuming it later.
+    pub fn session_id(&self) -> &str {
+        self.inner.session.session_id()
+    }
+
+    pub fn agent(&self) -> &AgentDescriptor {
+        &self.inner.agent.descriptor
+    }
+
+    pub fn config_options(&self) -> Vec<SessionConfigOption> {
+        guard("listing session options", || {
+            self.inner.session.config_options()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Runs one turn and blocks until it ends.
+    ///
+    /// When a refusal ends an agent's whole turn
+    /// ([`refusal_cancels_turn`](factory_module_api::agent::AgentCapabilities::refusal_cancels_turn)),
+    /// and neither `cancel` nor [`HostSession::cancel`] stopped it, the host tells the agent
+    /// what was refused and prompts it to carry on, up to [`MAX_REFUSAL_RECOVERIES`] times. After
+    /// a read-only turn with an agent that doesn't enforce read-only, it checks the workspace and
+    /// puts back what changed. [`TurnOutcome::failure`] says when either should fail the step.
+    pub fn prompt(
+        &self,
+        request: PromptRequest,
+        cancel: &CancelToken,
+    ) -> Result<TurnOutcome, HostError> {
+        let inner = &self.inner;
+        if inner.closed.load(Ordering::SeqCst) {
+            return Err(HostError::SessionClosed);
+        }
+        inner.stop_requested.store(false, Ordering::SeqCst);
+        inner.in_turn.store(true, Ordering::SeqCst);
+        let _turn = TurnGuard(&inner.in_turn);
+        let refusal_cancels_turn = inner.agent.descriptor.capabilities.refusal_cancels_turn;
+
+        let mut request = request;
+        let mut outcome = TurnOutcome::new(StopReason::EndTurn);
+        loop {
+            inner.callbacks.begin_turn();
+            let result = guard("running a prompt", || inner.session.prompt(request, cancel))
+                .map_err(AgentError::from)
+                .and_then(|result| result);
+            let (text, refusals) = inner.callbacks.finish_turn();
+            outcome.message_text.push_str(&text);
+            outcome.refusals.extend(refusals.iter().cloned());
+            let result = result.map_err(|err| HostError::Agent(inner.callbacks.redact_error(err)));
+            let turn = match result {
+                Ok(turn) => turn,
+                Err(err) => {
+                    self.check_read_only(&mut outcome);
+                    return Err(err);
+                }
+            };
+            outcome.stop_reason = turn.stop_reason;
+            if turn.usage.is_some() {
+                outcome.usage = turn.usage;
+            }
+            let stopped_by_user =
+                cancel.is_cancelled() || inner.stop_requested.load(Ordering::SeqCst);
+            let refusal_ended_turn = refusal_cancels_turn
+                && turn.stop_reason == StopReason::Cancelled
+                && !stopped_by_user
+                && !refusals.is_empty();
+            if !refusal_ended_turn {
+                break;
+            }
+            if outcome.recovery_prompts >= MAX_REFUSAL_RECOVERIES {
+                outcome.gave_up_after_refusals = true;
+                break;
+            }
+            outcome.recovery_prompts += 1;
+            log::info!(
+                target: "bruk::modules",
+                "{} turn.recovering attempt={}",
+                inner.callbacks.label,
+                outcome.recovery_prompts
+            );
+            request = PromptRequest::text(recovery_prompt(&refusals, inner.sandbox_mode));
+        }
+        self.check_read_only(&mut outcome);
+        Ok(outcome)
+    }
+
+    fn check_read_only(&self, outcome: &mut TurnOutcome) {
+        let Some(baseline) = &self.inner.baseline else {
+            return;
+        };
+        let ignored = &self.inner.agent.descriptor.side_effects.git_exclude_paths;
+        match workspace::check_and_revert(baseline, ignored) {
+            Ok(check) => {
+                if !check.is_clean() {
+                    log::warn!(
+                        target: "bruk::modules",
+                        "{} read_only.violated changed={} not_reverted={} head_moved={}",
+                        self.inner.callbacks.label,
+                        check.changed.len(),
+                        check.not_reverted.len(),
+                        check.head_moved
+                    );
+                }
+                outcome.read_only_check = Some(check);
+            }
+            Err(err) => {
+                log::warn!(
+                    target: "bruk::modules",
+                    "{} read_only.check_failed error={err}",
+                    self.inner.callbacks.label
+                );
+                outcome.read_only_check = Some(ReadOnlyCheck {
+                    error: Some(err),
+                    ..ReadOnlyCheck::default()
+                });
+            }
+        }
+    }
+
+    /// Adds a note to the running turn. Fails with [`AgentError::Unsupported`] when the agent
+    /// can't be steered mid-turn; queue the note for the next prompt instead.
+    pub fn steer(&self, note: &str) -> Result<(), HostError> {
+        let inner = &self.inner;
+        if !inner.agent.descriptor.capabilities.supports_steering {
+            return Err(HostError::Agent(AgentError::Unsupported {
+                operation: "steering".to_owned(),
+            }));
+        }
+        guard("steering", || inner.session.steer(note))
+            .map_err(AgentError::from)
+            .and_then(|result| result)
+            .map_err(|err| HostError::Agent(inner.callbacks.redact_error(err)))
+    }
+
+    /// Asks the agent to stop the running turn (Stop). An agent that can't cancel a turn has its
+    /// processes stopped instead.
+    pub fn cancel(&self) -> Result<(), HostError> {
+        let inner = &self.inner;
+        inner.stop_requested.store(true, Ordering::SeqCst);
+        if !inner.agent.descriptor.capabilities.supports_cancel {
+            inner.processes.terminate_session(&inner.token);
+            return Ok(());
+        }
+        guard("cancelling a turn", || inner.session.cancel())
+            .map_err(AgentError::from)
+            .and_then(|result| result)
+            .map_err(|err| HostError::Agent(inner.callbacks.redact_error(err)))
+    }
+
+    /// Stop, and if the turn is still running after `grace`, stops the agent's processes.
+    pub fn stop(&self, grace: Duration) {
+        if let Err(err) = self.cancel() {
+            log::warn!(
+                target: "bruk::modules",
+                "{} session.cancel_failed error={err}",
+                self.inner.callbacks.label
+            );
+        }
+        let weak = Arc::downgrade(&self.inner);
+        let spawned = thread::Builder::new()
+            .name("bruk-agent-stop".to_owned())
+            .spawn(move || {
+                thread::sleep(grace);
+                if let Some(inner) = weak.upgrade()
+                    && inner.in_turn.load(Ordering::SeqCst)
+                {
+                    log::warn!(
+                        target: "bruk::modules",
+                        "{} session.force_stop after_ms={}",
+                        inner.callbacks.label,
+                        grace.as_millis()
+                    );
+                    inner.processes.terminate_session(&inner.token);
+                }
+            });
+        if spawned.is_err() {
+            self.inner.processes.terminate_session(&self.inner.token);
+        }
+    }
+
+    /// Ends the session and stops whatever it started.
+    pub fn close(&self) {
+        self.inner.close();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::SeqCst)
+    }
+}
+
+impl ModuleHost {
+    /// Opens a session with `request.provider`, sending its events to `sink` once redacted.
+    ///
+    /// Before the agent starts, the host:
+    ///
+    /// - refuses to run an agent that leaves files in the workspace in the user's own checkout
+    ///   until people have seen its warning ([`HostError::CheckoutWarning`]);
+    /// - adds those files to an isolated worktree's `.git/info/exclude`;
+    /// - for a read-only session with an agent that doesn't enforce read-only, notes the
+    ///   workspace's state so it can be checked after each turn;
+    /// - fills in the MCP servers' `${VAR}`s from the session's environment and leaves out
+    ///   servers the agent can't start, with a warning.
+    ///
+    /// `cancel` covers starting up; each prompt gets its own token.
+    pub fn open_session(
+        &self,
+        request: SessionRequest,
+        sink: Arc<dyn SessionEventSink>,
+        cancel: &CancelToken,
+    ) -> Result<HostSession, HostError> {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(HostError::ShutDown);
+        }
+        let agent = self.loaded(request.provider.as_str())?.clone();
+        let descriptor = &agent.descriptor;
+        let capabilities = &descriptor.capabilities;
+        let label = format!("module={} agent={}", agent.module_id, descriptor.id);
+
+        if !request.is_isolated_worktree
+            && let Some(warning) = &descriptor.side_effects.user_checkout_warning
+            && !request.user_checkout_confirmed
+        {
+            return Err(HostError::CheckoutWarning {
+                warning: warning.clone(),
+            });
+        }
+        if request.is_isolated_worktree {
+            workspace::add_git_excludes(
+                &request.working_dir,
+                &descriptor.side_effects.git_exclude_paths,
+            )
+            .map_err(HostError::Workspace)?;
+        }
+        let baseline = if request.sandbox_mode == SandboxMode::ReadOnly
+            && !capabilities.enforces_read_only
+        {
+            Some(workspace::snapshot(&request.working_dir).map_err(|err| {
+                HostError::Workspace(format!(
+                    "{} doesn't keep a read-only step from changing files, and Bruk can't check the workspace for it: {err}",
+                    descriptor.name
+                ))
+            })?)
+        } else {
+            None
+        };
+
+        let redactor = request
+            .redactor
+            .clone()
+            .unwrap_or_else(|| Arc::new(request.environment.redactor()));
+        let redactor_lease = self.shared.redactors.register(Arc::clone(&redactor));
+        let callbacks = Arc::new(HostCallbacks {
+            sink,
+            policy: PolicyContext::new(request.sandbox_mode, &request.working_dir),
+            label: label.clone(),
+            state: Mutex::new(CallbackState {
+                redactor: EventRedactor::new(redactor),
+                refusals: Vec::new(),
+            }),
+        });
+
+        let mut servers: Vec<McpServerConfig> = Vec::new();
+        for server in acp_session_servers(&request.mcp_servers, &request.environment.agent_env()) {
+            if capabilities.supports_mcp(&server.transport) {
+                servers.push(server);
+            } else {
+                callbacks.emit(AgentEvent::warning(format!(
+                    "{} can't start {} MCP servers, so this session starts without `{}`.",
+                    descriptor.name,
+                    server.transport.kind_name(),
+                    server.name
+                )));
+            }
+        }
+
+        let env_lease = self
+            .shared
+            .sessions
+            .register(&agent.module_id, request.environment.clone());
+        let token = env_lease.token().clone();
+        let mut start = SessionStartRequest::new(
+            request.working_dir.clone(),
+            request.sandbox_mode,
+            token.clone(),
+        );
+        start.additional_dirs = request.additional_dirs.clone();
+        start.is_isolated_worktree = request.is_isolated_worktree;
+        start.system_instructions = request.system_instructions.clone();
+        start.include_repo_instructions = request.include_repo_instructions;
+        start.model = request.model.clone();
+        start.reasoning_effort = request.reasoning_effort.clone();
+        start.config_overrides = request.config_overrides.clone();
+        start.mcp_servers = servers;
+        start.resume_session_id = request.resume_session_id.clone();
+        start.replay_history = request.replay_history;
+        start.timeout_secs = request.timeout_secs;
+        self.apply_settings_defaults(&agent, request.project_id, &mut start);
+
+        let opened = guard("starting a session", || {
+            agent.provider.open_session(
+                &agent.ctx,
+                start,
+                Arc::clone(&callbacks) as Arc<dyn AgentSessionCallbacks>,
+                cancel,
+            )
+        })
+        .map_err(AgentError::from)
+        .and_then(|result| result);
+        let session = match opened {
+            Ok(session) => session,
+            Err(err) => {
+                self.shared.processes.stop_session(&token);
+                return Err(HostError::Agent(callbacks.redact_error(err)));
+            }
+        };
+        log::info!(
+            target: "bruk::modules",
+            "{label} session.opened mode={:?} isolated={} mcp={}",
+            request.sandbox_mode,
+            request.is_isolated_worktree,
+            request.mcp_servers.servers.len()
+        );
+
+        let inner = Arc::new(SessionInner {
+            session,
+            agent,
+            callbacks,
+            processes: Arc::clone(&self.shared.processes),
+            token,
+            sandbox_mode: request.sandbox_mode,
+            baseline,
+            stop_requested: AtomicBool::new(false),
+            in_turn: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            leases: Mutex::new(Some((env_lease, redactor_lease))),
+        });
+        let mut sessions = lock(&self.sessions);
+        sessions.retain(|session| session.strong_count() > 0);
+        sessions.push(Arc::downgrade(&inner));
+        Ok(HostSession { inner })
+    }
+
+    /// Fills what `start` leaves unset from the agent's settings page: fields with a session
+    /// option key, project values over global ones over the fields' defaults.
+    fn apply_settings_defaults(
+        &self,
+        agent: &LoadedAgent,
+        project_id: Option<u64>,
+        start: &mut SessionStartRequest,
+    ) {
+        let schema = match guard("describing its settings", || {
+            agent.provider.settings_schema(&agent.ctx)
+        })
+        .and_then(|result| result)
+        {
+            Ok(schema) if !schema.is_empty() => schema,
+            Ok(_) => return,
+            Err(err) => {
+                log::warn!(
+                    target: "bruk::modules",
+                    "agent={} settings.schema_failed error={err}",
+                    agent.descriptor.id
+                );
+                return;
+            }
+        };
+        let load = |scope| {
+            self.shared
+                .settings
+                .load(&agent.module_id, scope)
+                .unwrap_or_else(|err: factory_module_api::services::StorageError| {
+                    log::warn!(
+                        target: "bruk::modules",
+                        "agent={} settings.load_failed error={err}",
+                        agent.descriptor.id
+                    );
+                    SettingsMap::new()
+                })
+        };
+        let mut values = load(SettingsScope::Global);
+        if let Some(project) = project_id {
+            values.extend(
+                load(SettingsScope::Project(project))
+                    .into_iter()
+                    .filter(|(_, value)| !value.is_null()),
+            );
+        }
+        for (key, value) in schema.session_options(&values) {
+            let text = value.as_str().filter(|text| !text.trim().is_empty());
+            match key.as_str() {
+                "model" => {
+                    if start.model.is_none() {
+                        start.model = text.map(str::to_owned);
+                    }
+                }
+                "reasoning_effort" => {
+                    if start.reasoning_effort.is_none() {
+                        start.reasoning_effort = text.map(str::to_owned);
+                    }
+                }
+                _ => {
+                    start.config_overrides.entry(key).or_insert(value);
+                }
+            }
+        }
+    }
+}

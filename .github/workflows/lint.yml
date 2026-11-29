@@ -125,6 +125,11 @@ jobs:
           fi
           bash scripts/lint-commit-trailers.sh "$rev_range"
 
+      - name: Check module crate boundaries
+        id: module-boundaries
+        background: true
+        run: python3 scripts/check-module-boundaries.py
+
       - name: Audit workflows with zizmor
         id: zizmor
         background: true

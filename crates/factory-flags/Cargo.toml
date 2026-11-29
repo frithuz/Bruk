@@ -11,7 +11,9 @@ doctest = false
 # One Cargo feature per build flag. Flags are off unless a build asks for them, so a plain
 # `cargo build` (and therefore every packaged release) ships without unreleased work.
 machines = []
+# Bruk's agents as modules (`factory-modules`), beside the old CLI drivers.
+agent_modules = []
 # Every flag that gates work not ready to ship; development builds turn this on.
-unreleased = ["machines"]
+unreleased = ["machines", "agent_modules"]
 # Lets a test binary force flags at run time. Only ever enabled from dev-dependencies.
 test-override = []

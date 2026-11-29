@@ -1,6 +1,6 @@
 //! Application preferences, provider account configuration, and validation logic.
 
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -406,6 +406,34 @@ impl ModulesSettings {
     }
 }
 
+/// Each agent's "Use the new agent module" switch: whether it runs through its agent module (the
+/// module host in `factory-modules`) rather than its old CLI driver.
+///
+/// Only builds with the `agent_modules` flag read it, and every switch is off until it is turned
+/// on, so an agent keeps its CLI driver until its module has been tested side by side with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentModuleSettings {
+    /// Agents whose switch is on, by id (`"claude"`, `"codex"`, `"antigravity"`).
+    pub use_module: BTreeSet<String>,
+}
+
+impl AgentModuleSettings {
+    /// Whether `agent`'s switch is on.
+    pub fn is_on(&self, agent: &str) -> bool {
+        self.use_module.contains(agent)
+    }
+
+    /// Turns `agent`'s switch on or off.
+    pub fn set(&mut self, agent: &str, on: bool) {
+        if on {
+            self.use_module.insert(agent.to_owned());
+        } else {
+            self.use_module.remove(agent);
+        }
+    }
+}
+
 /// Advanced storage, logging, and diagnostic settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdvancedSettings {
@@ -535,6 +563,9 @@ pub struct AppPreferences {
     #[serde(alias = "extensions")]
     pub modules: ModulesSettings,
     pub advanced: AdvancedSettings,
+    /// Which agents run through their agent module (see [`AppPreferences::uses_agent_module`]).
+    #[serde(default)]
+    pub agent_modules: AgentModuleSettings,
 }
 
 impl Default for AppPreferences {
@@ -579,6 +610,7 @@ impl AppPreferences {
             machines: MachinesSettings::default(),
             modules: ModulesSettings::empty(),
             advanced: AdvancedSettings::default(),
+            agent_modules: AgentModuleSettings::default(),
         }
     }
 
@@ -781,6 +813,7 @@ impl AppPreferences {
             machines: MachinesSettings::default(),
             modules: ModulesSettings::sample(),
             advanced: AdvancedSettings::default(),
+            agent_modules: AgentModuleSettings::default(),
         }
     }
 
@@ -818,6 +851,13 @@ impl AppPreferences {
         }
         self.schema_version = PREFERENCES_SCHEMA_VERSION;
         true
+    }
+
+    /// Whether `provider` runs through its agent module instead of its CLI driver: the build has the
+    /// `agent_modules` flag, and the agent's "Use the new agent module" switch is on. Callers also
+    /// need the module host to provide the agent; otherwise the CLI driver stays in use.
+    pub fn uses_agent_module(&self, provider: ProviderKind) -> bool {
+        factory_flags::agent_modules() && self.agent_modules.is_on(provider.slug())
     }
 
     /// Looks up a registered CLI account by id (`"claude"`, `"codex"` or `"antigravity"`).
@@ -1422,6 +1462,29 @@ fn toggle_account_model_family(account: &mut CliAccount, family: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_module_switches_are_off_by_default_and_follow_the_build_flag() {
+        let mut json = serde_json::to_value(AppPreferences::sample()).unwrap();
+        json.as_object_mut().unwrap().remove("agent_modules");
+        let mut prefs: AppPreferences = serde_json::from_value(json).unwrap();
+        assert!(prefs.agent_modules.use_module.is_empty());
+        assert!(!prefs.uses_agent_module(ProviderKind::Codex));
+
+        prefs.agent_modules.set("codex", true);
+        assert!(prefs.agent_modules.is_on("codex"));
+        assert_eq!(
+            prefs.uses_agent_module(ProviderKind::Codex),
+            factory_flags::agent_modules()
+        );
+        assert!(!prefs.uses_agent_module(ProviderKind::Claude));
+
+        let saved: AppPreferences =
+            serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
+        assert!(saved.agent_modules.is_on("codex"));
+        prefs.agent_modules.set("codex", false);
+        assert!(!prefs.agent_modules.is_on("codex"));
+    }
 
     #[test]
     fn preferences_saved_before_the_modules_rename_still_load() {
