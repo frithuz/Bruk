@@ -10,9 +10,11 @@ doctest = false
 
 [dependencies]
 factory-config.workspace = true
+factory-module-api.workspace = true
 factory-secrets.workspace = true
 factory-store.workspace = true
 factory-types.workspace = true
 factory-ui-kit.workspace = true
 nsh-base.workspace = true
 nsh-core.workspace = true
+serde_json.workspace = true

@@ -24,9 +24,10 @@ use factory_module_api::{ModuleContext, ModuleError, services::ProcessSpec};
 /// The config folder, inside the module's data folder.
 pub(crate) const CONFIG_DIR: &str = "config";
 
-/// How long Claude waits for an MCP server to connect, in milliseconds. Its own default is 30 s,
-/// which a server that starts but never answers holds the first prompt for.
-pub(crate) const MCP_TIMEOUT_MS: &str = "5000";
+/// How long Claude waits for an MCP server to connect, in milliseconds, unless its settings page
+/// says otherwise. Its own default is 30 s, which a server that starts but never answers holds
+/// the first prompt for.
+pub(crate) const DEFAULT_MCP_TIMEOUT_MS: u64 = 5000;
 
 /// Variables the adapter is started with, whatever the session's environment has.
 pub(crate) const CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
@@ -81,13 +82,18 @@ impl ClaudeHome {
     }
 
     /// `spec` with the variables the adapter needs and without those it must not have.
-    /// `tmp_dir` becomes `CLAUDE_CODE_TMPDIR`.
-    pub(crate) fn apply(&self, spec: ProcessSpec, tmp_dir: &Path) -> ProcessSpec {
+    /// `tmp_dir` becomes `CLAUDE_CODE_TMPDIR`, and `mcp_timeout_ms` `MCP_TIMEOUT`.
+    pub(crate) fn apply(
+        &self,
+        spec: ProcessSpec,
+        tmp_dir: &Path,
+        mcp_timeout_ms: u64,
+    ) -> ProcessSpec {
         let spec = spec
             .with_env(CONFIG_DIR_ENV, self.config_dir.display().to_string())
             .with_env(TMPDIR_ENV, tmp_dir.display().to_string())
             .with_env(PROTOCOL_ENV, "v1")
-            .with_env(MCP_TIMEOUT_ENV, MCP_TIMEOUT_MS);
+            .with_env(MCP_TIMEOUT_ENV, mcp_timeout_ms.to_string());
         REMOVED_ENV
             .iter()
             .fold(spec, |spec, name| spec.with_env_remove(*name))

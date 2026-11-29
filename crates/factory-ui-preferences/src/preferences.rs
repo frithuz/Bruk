@@ -23,6 +23,7 @@ use factory_store::{self as store, GeneralFlag};
 use factory_ui_kit::{icons, palette};
 
 use crate::{
+    agent_module_page::{AgentModulePageUi, agent_module_page, readiness},
     claude_spawn_settings::{ClaudeSpawnUiState, claude_spawn_settings_card},
     codex_spawn_settings::{CodexSpawnUiState, codex_spawn_settings_card},
 };
@@ -237,6 +238,7 @@ fn providers_tab() -> impl IntoElement {
     let draft_model = signal(String::new());
     let claude_spawn_ui = ClaudeSpawnUiState::new();
     let codex_spawn_ui = CodexSpawnUiState::new();
+    let module_ui = AgentModulePageUi::new();
 
     scroll().flex_1().bg(palette::canvas_bg()).child(
         view()
@@ -261,6 +263,7 @@ fn providers_tab() -> impl IntoElement {
                         draft_model,
                         claude_spawn_ui,
                         codex_spawn_ui,
+                        module_ui,
                     )),
             )
             .child(
@@ -587,6 +590,7 @@ fn providers_detail_column(
     draft_model: Signal<String>,
     claude_spawn_ui: ClaudeSpawnUiState,
     codex_spawn_ui: CodexSpawnUiState,
+    module_ui: AgentModulePageUi,
 ) -> impl IntoElement {
     view()
         .flex_1()
@@ -624,8 +628,8 @@ fn providers_detail_column(
                     draft_model,
                     claude_spawn_ui,
                     codex_spawn_ui,
+                    module_ui,
                 )
-                .into_element()
             } else {
                 cli_account_detail_pane(
                     prefs.claude,
@@ -635,8 +639,8 @@ fn providers_detail_column(
                     draft_model,
                     claude_spawn_ui,
                     codex_spawn_ui,
+                    module_ui,
                 )
-                .into_element()
             }
         }))
 }
@@ -763,6 +767,7 @@ fn add_cli_account_card(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cli_account_detail_pane(
     account: CliAccount,
     active_editor: Signal<Option<ProviderEditor>>,
@@ -771,8 +776,14 @@ fn cli_account_detail_pane(
     draft_model: Signal<String>,
     claude_spawn_ui: ClaudeSpawnUiState,
     codex_spawn_ui: CodexSpawnUiState,
-) -> impl IntoElement {
+    module_ui: AgentModulePageUi,
+) -> AnyElement {
     let provider = account.provider;
+    // An agent whose switch is on gets the page its module describes; the CLI's page stays for
+    // agents still on their CLI.
+    if factory_flags::agent_modules() && store::agent_module_switch(provider) {
+        return module_detail_pane(&account, module_ui);
+    }
     let is_claude = provider == ProviderKind::Claude;
     let is_codex = provider == ProviderKind::Codex;
     // Codex and Antigravity are registered on request, so they can be removed again.
@@ -1292,6 +1303,94 @@ fn cli_account_detail_pane(
             },
         ))
         .child(preferences_feedback_caption())
+        .into_element()
+}
+
+/// The page of an agent that runs through its agent module: the switch, then what the module
+/// reports (see [`crate::agent_module_page`]).
+fn module_detail_pane(account: &CliAccount, module_ui: AgentModulePageUi) -> AnyElement {
+    let provider = account.provider;
+    let projects_display = if account.used_by_projects.is_empty() {
+        "None".to_owned()
+    } else {
+        account.used_by_projects.join(" · ")
+    };
+    view()
+        .gap(px(14.0))
+        .child(module_detail_header(provider))
+        .child(agent_module_card(provider))
+        .child(agent_module_page(provider, module_ui))
+        .child(
+            grouped_card("Used by")
+                .child(card_divider())
+                .child(static_row("Projects", projects_display, false)),
+        )
+        .child(preferences_error_banner())
+        .child(preferences_feedback_caption())
+        .into_element()
+}
+
+fn module_detail_header(provider: ProviderKind) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(detail_badge(provider.badge()))
+        .child(dynamic(move || {
+            let page = store::agent_module_page(provider);
+            let (state, ready) = readiness(&page);
+            let description = page
+                .descriptor
+                .as_ref()
+                .map(|descriptor| descriptor.description.clone())
+                .filter(|description| !description.is_empty())
+                .unwrap_or_else(|| "Runs through its agent module.".to_owned());
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(1.5))
+                        .child(
+                            text(page.name(provider))
+                                .text_size(px(15.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::text_primary()),
+                        )
+                        .child(
+                            text(description)
+                                .text_size(px(12.0))
+                                .text_color(palette::text_muted()),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .test_id(&format!("prefs-{}-module-readiness", provider.slug()))
+                        .child(when(
+                            move || ready,
+                            || icons::check(palette::success_text()),
+                        ))
+                        .child(
+                            text(state)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if ready {
+                                    palette::success_text()
+                                } else {
+                                    palette::text_muted()
+                                }),
+                        ),
+                )
+        }))
 }
 
 fn cli_usage_card(

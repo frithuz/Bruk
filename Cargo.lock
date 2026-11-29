@@ -984,6 +984,7 @@ dependencies = [
  "factory-fonts",
  "factory-github",
  "factory-logging",
+ "factory-module-api",
  "factory-storage",
  "factory-store",
  "factory-types",
@@ -1249,6 +1250,7 @@ dependencies = [
  "factory-github",
  "factory-logging",
  "factory-machines",
+ "factory-module-api",
  "factory-modules",
  "factory-providers",
  "factory-runner",
@@ -1260,6 +1262,7 @@ dependencies = [
  "log",
  "nsh-core",
  "secrecy",
+ "serde_json",
  "tempfile",
  "zeroize",
 ]
@@ -1295,12 +1298,14 @@ name = "factory-ui-common"
 version = "0.0.0"
 dependencies = [
  "factory-config",
+ "factory-module-api",
  "factory-secrets",
  "factory-store",
  "factory-types",
  "factory-ui-kit",
  "nsh-base",
  "nsh-core",
+ "serde_json",
 ]
 
 [[package]]
@@ -1335,6 +1340,7 @@ dependencies = [
  "factory-config",
  "factory-flags",
  "factory-machines",
+ "factory-module-api",
  "factory-providers",
  "factory-store",
  "factory-types",

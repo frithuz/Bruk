@@ -1,5 +1,16 @@
 //! Reactive per-surface application state backed by `factory-core` and SQLite.
 
+mod agent_pages;
+
+pub use agent_pages::{
+    AgentModulePage, InstallActivity, SignInActivity, agent_module_page,
+    cancel_agent_module_install, cancel_agent_module_sign_in, ensure_agent_module_page,
+    install_agent_module, is_openable_sign_in_url, load_agent_module_page,
+    open_agent_module_sign_in_url, pin_agent_module_version, refresh_agent_module_status,
+    replace_builtin_modules, rollback_agent_module_version, run_agent_module_action,
+    set_agent_module_setting, sign_in_agent_module, sign_out_agent_module,
+};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -1877,7 +1888,11 @@ fn start_module_host() {
                     return;
                 }
             };
-            let host = Arc::new(factory_modules::ModuleHost::start_builtin(config));
+            let host = Arc::new(factory_modules::ModuleHost::start(
+                config,
+                agent_pages::modules_to_load(),
+            ));
+            host.set_browser_opener(Some(agent_pages::browser_opener()));
             log::info!(
                 target: "bruk::modules",
                 "host.started modules={} agents={} failed={}",
@@ -7862,6 +7877,8 @@ pub fn close_preferences() {
         s.preferences_error = None;
         s.preferences_feedback = None;
     });
+    // Agent module pages are read again when Preferences opens next.
+    agent_pages::forget_agent_module_pages(None);
 }
 
 pub fn preferences_tab() -> PreferencesTab {
@@ -8634,9 +8651,11 @@ pub fn toggle_agent_module_switch(provider: ProviderKind) {
     if !factory_flags::agent_modules() {
         return;
     }
+    let mut turned_on = false;
     state().update(|s| {
         let on = !s.preferences.agent_modules.is_on(provider.slug());
         s.preferences.agent_modules.set(provider.slug(), on);
+        turned_on = on;
         s.preferences_error = None;
         s.preferences_feedback = Some(if on {
             format!("{} will run through its agent module.", provider.label())
@@ -8654,6 +8673,10 @@ pub fn toggle_agent_module_switch(provider: ProviderKind) {
         );
         s.persist_preferences();
     });
+    // The module's page is read afresh each time the switch is turned on.
+    if turned_on {
+        agent_pages::forget_agent_module_pages(Some(provider));
+    }
 }
 
 /// Toggles visibility of a Claude model family (e.g. `"Fable"`) in the model selection view.

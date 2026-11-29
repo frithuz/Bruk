@@ -1,20 +1,410 @@
 //! Headless Native Shell UI tests for everything behind the `agent_modules` build flag.
 //!
 //! Build flags are process-wide, so every test in this binary turns the flag on first and tests
-//! that need it off live in the other test binaries.
+//! that need it off live in the other test binaries. The module host is process-wide too, so the
+//! tests here run one at a time, each with a fake Claude module in place of the real one (which
+//! would reach the ACP Registry).
 
 mod common;
 
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    thread,
+    time::{Duration, Instant},
+};
 
 use factory_flags::Flag;
+use factory_module_api::{
+    AgentProviderId, CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId,
+    ModuleManifest, ProgressReport, ProgressSink,
+    agent::{
+        AgentCapabilities, AgentDescriptor, AgentError, AgentProvider, AgentSession,
+        AgentSessionCallbacks, AgentStatus, AuthEvent, AuthEventSink, AuthMethod, AuthMethodKind,
+        AuthStatus, DownloadPreview, InstallRequest, InstallStatus, SessionStartRequest,
+        SignInRequest,
+    },
+    services::SettingsScope,
+    settings::{
+        Field, FieldCondition, FieldKind, InfoRow, Notice, NoticeTone, SelectChoice, SettingAction,
+        SettingActionOutcome, SettingsMap, SettingsSchema, SettingsSection,
+    },
+};
 use nsh_testing::Headless;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
 use common::*;
 
 const SWITCH: &str = "role:button[Use the new agent module]";
+const LOGIN_URL: &str = "https://fake.example.com/login";
+const DEVICE_URL: &str = "https://fake.example.com/device";
+const WAIT: Duration = Duration::from_secs(10);
+
+/// One test at a time: the module host and the modules it loads are the process's.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// ---- A fake Claude module --------------------------------------------------------------------
+
+#[derive(Default)]
+struct FakeState {
+    ctx: Option<ModuleContext>,
+    installed: Option<String>,
+    available_update: Option<String>,
+    pinned: Option<String>,
+    rollback: Option<String>,
+    account: Option<String>,
+    linked_login: bool,
+    finish_install: bool,
+    finish_sign_in: bool,
+    redetected: u32,
+}
+
+#[derive(Clone, Default)]
+struct Fake(Arc<Mutex<FakeState>>);
+
+impl Fake {
+    fn installed(version: &str) -> Self {
+        let fake = Self::default();
+        fake.state().installed = Some(version.to_owned());
+        fake
+    }
+
+    fn state(&self) -> MutexGuard<'_, FakeState> {
+        lock(&self.0)
+    }
+
+    /// What the host saved for the module's page.
+    fn saved(&self) -> SettingsMap {
+        let ctx = self.state().ctx.clone().expect("the module has started");
+        ctx.settings().load(SettingsScope::Global).unwrap()
+    }
+
+    fn install_status(&self) -> InstallStatus {
+        let state = self.state();
+        match &state.installed {
+            Some(version) => {
+                let mut status = InstallStatus::installed(version.clone());
+                if let InstallStatus::Installed {
+                    available_update,
+                    pinned_version,
+                    rollback_version,
+                    ..
+                } = &mut status
+                {
+                    *available_update = state.available_update.clone();
+                    *pinned_version = state.pinned.clone();
+                    *rollback_version = state.rollback.clone();
+                }
+                status
+            }
+            None => InstallStatus::NotInstalled {
+                download_preview: Some(
+                    DownloadPreview::new(
+                        "claude-agent-acp",
+                        "1.2.0",
+                        "https://github.com/example/claude-agent-acp/releases/1.2.0.tar.gz",
+                    )
+                    .with_estimated_size_bytes(202 * 1024 * 1024)
+                    .with_license_name("Apache-2.0")
+                    .with_license_url("https://example.com/license"),
+                ),
+            },
+        }
+    }
+}
+
+fn methods() -> Vec<AuthMethod> {
+    vec![
+        AuthMethod::new(
+            "browser",
+            "Claude subscription",
+            AuthMethodKind::BrowserOAuth,
+        ),
+        AuthMethod::new("device", "Another device", AuthMethodKind::DeviceCode),
+        AuthMethod::new("key", "API key", AuthMethodKind::ApiKey),
+    ]
+}
+
+struct FakeModule(Fake);
+
+impl Module for FakeModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static("test.claude"), "Fake Claude", "1.0.0")
+            .with_capability(Capability::Storage)
+            .with_capability(Capability::Settings)
+            .with_agent_provider(AgentProviderId::from_static("claude"))
+    }
+
+    fn init(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+        self.0.state().ctx = Some(ctx.clone());
+        Ok(())
+    }
+
+    fn agent_providers(&self) -> Vec<Arc<dyn AgentProvider>> {
+        vec![Arc::new(FakeAgent(self.0.clone()))]
+    }
+}
+
+struct FakeAgent(Fake);
+
+impl FakeAgent {
+    /// Waits until the test lets the sign-in finish, or Cancel is pressed.
+    fn wait_for_sign_in(&self, cancel: &CancelToken) -> Result<(), ModuleError> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.0.state().finish_sign_in {
+            if cancel.is_cancelled() || Instant::now() > deadline {
+                return Err(ModuleError::Cancelled);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    fn signed_in_as(&self, account: &str) -> AuthStatus {
+        self.0.state().account = Some(account.to_owned());
+        self.auth()
+    }
+
+    fn auth(&self) -> AuthStatus {
+        let state = self.0.state();
+        match &state.account {
+            Some(account) => AuthStatus::SignedIn {
+                method_id: None,
+                account_label: Some(account.clone()),
+                plan: Some("Max".to_owned()),
+                shared_machine_wide: false,
+                linked_login: state.linked_login,
+            },
+            None => AuthStatus::signed_out(methods()),
+        }
+    }
+}
+
+impl AgentProvider for FakeAgent {
+    fn descriptor(&self) -> AgentDescriptor {
+        AgentDescriptor::new(AgentProviderId::from_static("claude"), "Claude", "Cl")
+            .with_description("A fake Claude for UI tests.")
+            .with_capabilities(
+                AgentCapabilities::new()
+                    .with_sign_out(true)
+                    .with_version_pinning(true)
+                    .with_rollback(true),
+            )
+            .with_caveat(Notice::new(
+                "private-login",
+                NoticeTone::Info,
+                "Signs in apart from Claude Code",
+                "Your Claude Code login doesn't carry over.",
+            ))
+    }
+
+    fn settings_schema(&self, _ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
+        let detected = format!("v22.{}.0", self.0.state().redetected);
+        Ok(SettingsSchema::new()
+            .with_section(
+                SettingsSection::new("defaults", "Defaults")
+                    .with_description("Used unless a step or chat chooses otherwise.")
+                    .with_item(
+                        Field::new(
+                            "model",
+                            "Model",
+                            FieldKind::Choice {
+                                options: vec![
+                                    SelectChoice::new("opus", "Opus")
+                                        .with_description("$5 / $25 per Mtok"),
+                                    SelectChoice::new("sonnet", "Sonnet"),
+                                    SelectChoice::new("haiku", "Haiku").with_group("Older models"),
+                                ],
+                                allow_custom: true,
+                            },
+                        )
+                        .with_default("opus")
+                        .with_session_option_key("model"),
+                    )
+                    .with_item(
+                        Field::new("fast", "Fast mode", FieldKind::Bool)
+                            .with_default(false)
+                            .with_session_option_key("fast"),
+                    )
+                    .with_item(
+                        Field::new("advanced", "Use a gateway", FieldKind::Bool)
+                            .with_default(false),
+                    )
+                    .with_item(
+                        Field::new("gateway", "Gateway URL", FieldKind::text())
+                            .with_visible_when(FieldCondition::equals("advanced", true)),
+                    )
+                    .with_item(
+                        Field::new(
+                            "mcp_timeout_ms",
+                            "Start timeout (ms)",
+                            FieldKind::integer(Some(1000), Some(300_000)),
+                        )
+                        .with_default(5000),
+                    )
+                    .with_item(Field::new(
+                        "env_excludes",
+                        "Hidden variables",
+                        FieldKind::StringList,
+                    )),
+            )
+            .with_section(
+                SettingsSection::new("node", "Node.js")
+                    .with_item(InfoRow::new("node", "Detected", detected).with_monospace(true))
+                    .with_item(SettingAction::new("redetect", "Re-detect"))
+                    .with_item(Notice::new(
+                        "tmp",
+                        NoticeTone::Warning,
+                        "/tmp stays writable",
+                        "Commands in the sandbox can write to /tmp.",
+                    )),
+            ))
+    }
+
+    fn invoke_setting_action(
+        &self,
+        _ctx: &ModuleContext,
+        action_id: &str,
+        _values: &SettingsMap,
+    ) -> Result<SettingActionOutcome, ModuleError> {
+        match action_id {
+            "redetect" => {
+                self.0.state().redetected += 1;
+                Ok(SettingActionOutcome::RefreshSchema)
+            }
+            other => Err(ModuleError::unsupported(format!("the action {other}"))),
+        }
+    }
+
+    fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
+        Ok(
+            AgentStatus::new(self.0.install_status(), self.auth()).with_warning(Notice::new(
+                "quota",
+                NoticeTone::Warning,
+                "A warning from the module",
+                "Shown at the top of the page.",
+            )),
+        )
+    }
+
+    fn install_or_update(
+        &self,
+        _ctx: &ModuleContext,
+        request: InstallRequest,
+        progress: &dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> Result<InstallStatus, ModuleError> {
+        if matches!(request, InstallRequest::CheckForUpdate) {
+            self.0.state().available_update = Some("1.3.0".to_owned());
+            return Ok(self.0.install_status());
+        }
+        progress.report(ProgressReport::bytes(
+            "Downloading claude-agent-acp",
+            50 * 1024 * 1024,
+            Some(100 * 1024 * 1024),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.0.state().finish_install {
+            if cancel.is_cancelled() || Instant::now() > deadline {
+                return Err(ModuleError::Cancelled);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        {
+            let mut state = self.0.state();
+            state.finish_install = false;
+            let target = state
+                .available_update
+                .take()
+                .unwrap_or_else(|| "1.2.0".to_owned());
+            state.rollback = state.installed.replace(target);
+        }
+        Ok(self.0.install_status())
+    }
+
+    fn pin_version(
+        &self,
+        _ctx: &ModuleContext,
+        version: Option<String>,
+    ) -> Result<InstallStatus, ModuleError> {
+        self.0.state().pinned = version;
+        Ok(self.0.install_status())
+    }
+
+    fn rollback_version(&self, _ctx: &ModuleContext) -> Result<InstallStatus, ModuleError> {
+        {
+            let mut state = self.0.state();
+            let previous = state.rollback.take();
+            state.pinned = previous.clone();
+            state.installed = previous;
+        }
+        Ok(self.0.install_status())
+    }
+
+    fn sign_in(
+        &self,
+        _ctx: &ModuleContext,
+        request: SignInRequest,
+        events: &dyn AuthEventSink,
+        cancel: &CancelToken,
+    ) -> Result<AuthStatus, ModuleError> {
+        match request.method_id.as_str() {
+            "browser" => {
+                events.emit(AuthEvent::open_url(LOGIN_URL));
+                events.emit(AuthEvent::Status {
+                    message: "Waiting for the browser\u{2026}".to_owned(),
+                });
+                self.wait_for_sign_in(cancel)?;
+                Ok(self.signed_in_as("me@example.com"))
+            }
+            "device" => {
+                events.emit(AuthEvent::DeviceCode {
+                    code: "WXYZ-1234".to_owned(),
+                    verification_url: DEVICE_URL.to_owned(),
+                });
+                self.wait_for_sign_in(cancel)?;
+                Ok(self.signed_in_as("device@example.com"))
+            }
+            "key" => match request.secret_input {
+                Some(key) if key.expose() == "sk-test-123" => Ok(self.signed_in_as("API key user")),
+                _ => Err(ModuleError::invalid_input("that key didn't work")),
+            },
+            other => Err(ModuleError::unsupported(format!("signing in with {other}"))),
+        }
+    }
+
+    fn sign_out(&self, _ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
+        self.0.state().account = None;
+        Ok(self.auth())
+    }
+
+    fn open_session(
+        &self,
+        _ctx: &ModuleContext,
+        _request: SessionStartRequest,
+        _callbacks: Arc<dyn AgentSessionCallbacks>,
+        _cancel: &CancelToken,
+    ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        Err(AgentError::Unsupported {
+            operation: "sessions in UI tests".to_owned(),
+        })
+    }
+}
+
+// ---- Helpers -------------------------------------------------------------------------------
+
+/// Turns the flag on and puts `fake` in place of Bruk's modules, for one test at a time.
+fn with_fake(fake: &Fake) -> MutexGuard<'static, ()> {
+    let serial = lock(&SERIAL);
+    factory_flags::testing::enable(Flag::AgentModules);
+    factory_store::replace_builtin_modules(vec![Arc::new(FakeModule(fake.clone()))]);
+    serial
+}
 
 /// Presses the switch once launch probes have settled, pressing again only if the press was
 /// dropped (see `select_provider`), and waits for `feedback`.
@@ -33,9 +423,49 @@ fn flip_switch(app: &mut Headless, feedback: &str) {
     app.wait_for(feedback).unwrap();
 }
 
+/// Opens Claude's page with its module switch on.
+fn open_module_page(db_path: std::path::PathBuf) -> Headless {
+    let mut app = start_with_db(db_path);
+    app.press_key("mod+,").unwrap();
+    flip_switch(&mut app, "Claude will run through its agent module.");
+    app.wait_for_within("id:prefs-claude-module-install", WAIT)
+        .unwrap();
+    app
+}
+
+/// Presses `selector` until `then` shows: a redraw landing mid-press drops the press.
+fn press_until(app: &mut Headless, selector: &str, then: &str) {
+    for _ in 0..5 {
+        app.wait_for_within(selector, WAIT).unwrap();
+        app.press(selector).unwrap();
+        if app.wait_for_within(then, Duration::from_secs(1)).is_ok() {
+            return;
+        }
+    }
+    app.wait_for_within(then, WAIT).unwrap();
+}
+
+fn wait_for_saved(app: &mut Headless, fake: &Fake, field: &str, expected: Value) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if fake.saved().get(field) == Some(&expected) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{field} was never saved as {expected}: {:?}",
+            fake.saved()
+        );
+        app.idle(Duration::from_millis(50)).unwrap();
+    }
+}
+
+// ---- Tests ---------------------------------------------------------------------------------
+
 #[test]
 fn each_agent_has_a_use_the_new_agent_module_switch_that_persists() {
-    factory_flags::testing::enable(Flag::AgentModules);
+    let fake = Fake::installed("1.2.0");
+    let _serial = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
 
@@ -49,4 +479,273 @@ fn each_agent_has_a_use_the_new_agent_module_switch_that_persists() {
     let mut app = start_with_db(db_path);
     app.press_key("mod+,").unwrap();
     flip_switch(&mut app, "Claude will run through the Claude CLI.");
+    // Back on the CLI, the CLI's own page returns.
+    app.wait_for_within("CLI Account", WAIT).unwrap();
+}
+
+#[test]
+fn a_module_backed_agent_gets_its_page_from_its_module() {
+    let fake = Fake::installed("1.2.0");
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let mut app = open_module_page(temp.path().join("factory.db"));
+
+    // What the module reports, drawn by Bruk, in place of the CLI's page.
+    app.wait_for_within("A fake Claude for UI tests.", WAIT)
+        .unwrap();
+    app.wait_for_within("Not signed in", WAIT).unwrap();
+    for shown in [
+        "1.2.0",
+        "A warning from the module",
+        "Defaults",
+        "Used unless a step or chat chooses otherwise.",
+        "Opus",
+        "Fast mode",
+        "Node.js",
+        "v22.0.0",
+        "/tmp stays writable",
+        "Good to know",
+        "Signs in apart from Claude Code",
+    ] {
+        assert!(app.shows(shown), "the page doesn't show {shown:?}");
+    }
+    assert!(!app.shows("CLI Account"), "the CLI's page is gone");
+    assert!(!app.shows("Gateway URL"), "hidden until the gateway is on");
+
+    // A choice, grouped and with what each option costs.
+    press_until(
+        &mut app,
+        "id:prefs-claude-setting-model",
+        "id:prefs-claude-setting-model-option-haiku",
+    );
+    assert!(app.shows("Older models"));
+    assert!(app.shows("$5 / $25 per Mtok"));
+    app.press("id:prefs-claude-setting-model-option-haiku")
+        .unwrap();
+    wait_for_saved(&mut app, &fake, "model", json!("haiku"));
+    app.wait_for_gone("id:prefs-claude-setting-model-option-opus", WAIT)
+        .unwrap();
+
+    // A model the list doesn't have can be typed in.
+    press_until(
+        &mut app,
+        "id:prefs-claude-setting-model",
+        "id:prefs-claude-setting-model-custom",
+    );
+    app.type_text("id:prefs-claude-setting-model-custom", "claude-test-9")
+        .unwrap();
+    app.press("id:prefs-claude-setting-model-custom-use")
+        .unwrap();
+    wait_for_saved(&mut app, &fake, "model", json!("claude-test-9"));
+
+    // Switches save at once, and fields shown only when another is set appear.
+    press_until(
+        &mut app,
+        "role:button[Use a gateway]",
+        "id:prefs-claude-setting-gateway",
+    );
+    wait_for_saved(&mut app, &fake, "advanced", json!(true));
+    app.press("role:button[Fast mode]").unwrap();
+    wait_for_saved(&mut app, &fake, "fast", json!(true));
+
+    // Typed values are checked against the field before they're saved.
+    app.clear("id:prefs-claude-setting-mcp_timeout_ms").unwrap();
+    app.type_text("id:prefs-claude-setting-mcp_timeout_ms", "50")
+        .unwrap();
+    app.press("id:prefs-claude-setting-mcp_timeout_ms-save")
+        .unwrap();
+    app.wait_for_within("Start timeout (ms) has to be at least 1000", WAIT)
+        .unwrap();
+    assert_eq!(fake.saved().get("mcp_timeout_ms"), None);
+    app.clear("id:prefs-claude-setting-mcp_timeout_ms").unwrap();
+    app.type_text("id:prefs-claude-setting-mcp_timeout_ms", "8000")
+        .unwrap();
+    app.submit("id:prefs-claude-setting-mcp_timeout_ms")
+        .unwrap();
+    wait_for_saved(&mut app, &fake, "mcp_timeout_ms", json!(8000));
+
+    // A list, one per line.
+    app.type_text(
+        "id:prefs-claude-setting-env_excludes",
+        "AWS_SECRET\nGITHUB_TOKEN\n",
+    )
+    .unwrap();
+    app.press("id:prefs-claude-setting-env_excludes-save")
+        .unwrap();
+    wait_for_saved(
+        &mut app,
+        &fake,
+        "env_excludes",
+        json!(["AWS_SECRET", "GITHUB_TOKEN"]),
+    );
+
+    // An action button runs in the module, which asks for its page again.
+    app.press("id:prefs-claude-setting-action-redetect")
+        .unwrap();
+    app.wait_for_within("v22.1.0", WAIT).unwrap();
+}
+
+#[test]
+fn signing_in_through_a_module_shows_the_page_the_code_and_cancel() {
+    let fake = Fake::installed("1.2.0");
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let mut app = open_module_page(temp.path().join("factory.db"));
+    app.wait_for_within("Not signed in", WAIT).unwrap();
+
+    // A browser login the agent didn't open itself: Bruk opens it once and shows it.
+    press_until(
+        &mut app,
+        "id:prefs-claude-module-sign-in-browser",
+        "id:prefs-claude-module-sign-in-url",
+    );
+    assert!(app.shows(LOGIN_URL));
+    app.wait_for_within("Waiting for the browser\u{2026}", WAIT)
+        .unwrap();
+    app.wait_until("the login page opened", WAIT, |screen| {
+        screen.opened_urls().iter().any(|url| url == LOGIN_URL)
+    })
+    .unwrap();
+    app.press("id:prefs-claude-module-sign-in-copy").unwrap();
+    assert_eq!(app.screen().clipboard(), Some(LOGIN_URL));
+    app.press("id:prefs-claude-module-sign-in-cancel").unwrap();
+    app.wait_for_within("Sign-in cancelled.", WAIT).unwrap();
+    assert!(fake.state().account.is_none());
+
+    // A device code, which the test then lets finish.
+    press_until(
+        &mut app,
+        "id:prefs-claude-module-sign-in-device",
+        "id:prefs-claude-module-device-code",
+    );
+    assert!(app.shows("WXYZ-1234"));
+    assert!(app.shows(&format!("Enter this code at {DEVICE_URL}:")));
+    app.press("id:prefs-claude-module-device-code-copy")
+        .unwrap();
+    assert_eq!(app.screen().clipboard(), Some("WXYZ-1234"));
+    // The login is the user's own, linked into Bruk's folder (Codex's ~/.codex/auth.json).
+    fake.state().linked_login = true;
+    fake.state().finish_sign_in = true;
+    app.wait_for_within("Signed in to Claude as device@example.com.", WAIT)
+        .unwrap();
+    app.wait_for_within("Max", WAIT).unwrap();
+    app.wait_for_within("Ready", WAIT).unwrap();
+    // Let the status read after signing in land before pressing anything.
+    app.idle(Duration::from_millis(500)).unwrap();
+
+    // Signing out says what it does to a linked login, and asks first.
+    assert!(
+        app.shows("Bruk uses your own Claude login, linked into its folder rather than copied.")
+    );
+    press_until(
+        &mut app,
+        "id:prefs-claude-module-sign-out",
+        "id:prefs-claude-module-sign-out-confirm",
+    );
+    assert!(app.shows(
+        "Signing out only unlinks your Claude login from Bruk. You stay signed in to Claude itself."
+    ));
+    app.press("id:prefs-claude-module-sign-out-confirm")
+        .unwrap();
+    app.wait_for_within("Signed out of Claude.", WAIT).unwrap();
+    fake.state().linked_login = false;
+
+    // An API key goes to the module with the sign-in.
+    app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
+        .unwrap();
+    app.type_text("id:prefs-claude-module-api-key-key", "sk-wrong")
+        .unwrap();
+    app.press("id:prefs-claude-module-sign-in-key").unwrap();
+    app.wait_for_within("Couldn't sign in: that key didn't work", WAIT)
+        .unwrap();
+    app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
+        .unwrap();
+    app.press("id:prefs-claude-module-sign-in-key").unwrap();
+    app.wait_for_within("Signed in to Claude as API key user.", WAIT)
+        .unwrap();
+}
+
+#[test]
+fn installing_through_a_module_asks_first_and_shows_progress() {
+    let fake = Fake::default();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let mut app = open_module_page(temp.path().join("factory.db"));
+
+    // Before anything is downloaded: what, from where, how big, and its license.
+    app.wait_for_within("id:prefs-claude-module-download-preview", WAIT)
+        .unwrap();
+    for shown in [
+        "Not installed",
+        "https://github.com/example/claude-agent-acp/releases/1.2.0.tar.gz",
+        "About 202 MB",
+        "Apache-2.0",
+        "Install Claude to sign in.",
+    ] {
+        assert!(app.shows(shown), "the page doesn't show {shown:?}");
+    }
+
+    // Installing shows its progress, and can be cancelled.
+    press_until(
+        &mut app,
+        "id:prefs-claude-module-install-button",
+        "id:prefs-claude-module-install-progress",
+    );
+    app.wait_for_within("50 MB of 100 MB (50%)", WAIT).unwrap();
+    app.press("id:prefs-claude-module-install-cancel").unwrap();
+    app.wait_for_within("Stopped installing Claude.", WAIT)
+        .unwrap();
+    assert!(fake.state().installed.is_none());
+
+    press_until(
+        &mut app,
+        "id:prefs-claude-module-install-button",
+        "id:prefs-claude-module-install-progress",
+    );
+    fake.state().finish_install = true;
+    app.wait_for_within("Claude 1.2.0 is installed.", WAIT)
+        .unwrap();
+    // An install reads the status again afterwards; let it land before pressing anything.
+    app.idle(Duration::from_millis(500)).unwrap();
+
+    // Updates: checked, offered, kept back while pinned, and rolled back.
+    press_until(
+        &mut app,
+        "id:prefs-claude-module-check-updates",
+        "Claude 1.3.0 is available.",
+    );
+    app.wait_for_within("id:prefs-claude-module-update", WAIT)
+        .unwrap();
+    app.idle(Duration::from_millis(500)).unwrap();
+    press_until(
+        &mut app,
+        "id:prefs-claude-module-pin",
+        "1.2.0 (kept at this version)",
+    );
+    assert!(!app.shows("Update to 1.3.0"));
+    press_until(
+        &mut app,
+        "id:prefs-claude-module-unpin",
+        "id:prefs-claude-module-update",
+    );
+    press_until(
+        &mut app,
+        "id:prefs-claude-module-update",
+        "id:prefs-claude-module-install-progress",
+    );
+    fake.state().finish_install = true;
+    app.wait_for_within("Claude 1.3.0 is installed.", WAIT)
+        .unwrap();
+    app.idle(Duration::from_millis(500)).unwrap();
+
+    press_until(
+        &mut app,
+        "id:prefs-claude-module-rollback",
+        "id:prefs-claude-module-rollback-confirm",
+    );
+    assert!(app.shows("Go back to Claude 1.2.0? Bruk keeps Claude there until you let it update."));
+    app.press("id:prefs-claude-module-rollback-confirm")
+        .unwrap();
+    app.wait_for_within("1.2.0 (kept at this version)", WAIT)
+        .unwrap();
 }

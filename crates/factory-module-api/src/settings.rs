@@ -457,8 +457,13 @@ fn check_range<T: PartialOrd + fmt::Display>(
 pub struct SelectChoice {
     pub value: String,
     pub label: String,
+    /// Shown beside the label: what the option does, or what it costs (`"$5 / $25 per Mtok"`).
     #[serde(default)]
     pub description: Option<String>,
+    /// The heading the option is listed under. Options with the same group are listed together,
+    /// groups in the order their first option comes; options without one come first.
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 impl SelectChoice {
@@ -467,12 +472,14 @@ impl SelectChoice {
             value: value.into(),
             label: label.into(),
             description: None,
+            group: None,
         }
     }
 }
 
 setters!(SelectChoice {
     with_description(description): some String;
+    with_group(group): some String;
 });
 
 /// When an item is shown, decided from the current setting values (defaults filled in).
@@ -958,6 +965,20 @@ mod tests {
             ]
             .into_iter()
             .collect::<SettingsMap>()
+        );
+    }
+
+    #[test]
+    fn choices_from_before_groups_have_none() {
+        let choice: SelectChoice =
+            serde_json::from_value(json!({ "value": "opus", "label": "Opus" })).unwrap();
+        assert_eq!(choice, SelectChoice::new("opus", "Opus"));
+        let grouped = SelectChoice::new("gpt-5.3-codex", "Codex").with_group("Older models");
+        let json = serde_json::to_value(&grouped).unwrap();
+        assert_eq!(json["group"], "Older models");
+        assert_eq!(
+            serde_json::from_value::<SelectChoice>(json).unwrap(),
+            grouped
         );
     }
 
