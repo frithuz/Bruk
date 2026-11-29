@@ -312,8 +312,17 @@ pub enum RunnerEvent {
         step_title: String,
         problem: SecretProblem,
     },
+    /// An agent failed to start an MCP server it was given (also sent as an `McpProblem`),
+    /// for the server's last error in the project's MCP view.
+    McpServerFailed {
+        step_title: String,
+        provider: ProviderKind,
+        server: String,
+        reason: String,
+    },
     /// MCP servers that started for a step, so earlier notifications about them can clear.
     McpServersReady {
+        provider: ProviderKind,
         servers: Vec<(String, McpOrigin)>,
     },
     StepFinished {
@@ -1104,7 +1113,7 @@ fn execute_agent_step(
                         if problem.blocking {
                             mcp_blocking.push(problem.title());
                         }
-                        report_mcp_problem(cursor, step_index, &step.name, problem);
+                        report_mcp_failure(cursor, step_index, &step.name, provider, problem);
                     }
                 }
                 if !mcp_blocking.is_empty() {
@@ -1219,13 +1228,15 @@ fn execute_agent_step(
             if problem.blocking {
                 mcp_blocking.push(problem.title());
             }
-            report_mcp_problem(cursor, step_index, &step.name, problem);
+            report_mcp_failure(cursor, step_index, &step.name, provider, problem);
         }
     }
     if mcp_blocking.is_empty() && !cursor.control.is_stopped() {
         let servers = mcp_tracker.healthy(&materialized.bundle.mcp);
         if !servers.is_empty() {
-            let _ = cursor.tx.send(RunnerEvent::McpServersReady { servers });
+            let _ = cursor
+                .tx
+                .send(RunnerEvent::McpServersReady { provider, servers });
         }
     }
     if !mcp_blocking.is_empty() && !cursor.control.is_stopped() {
@@ -1352,6 +1363,25 @@ fn report_mcp_problem(
         step_title: step_title.to_owned(),
         problem,
     });
+}
+
+/// Reports a server the agent failed to start: as a problem, and as the server's last error.
+fn report_mcp_failure(
+    cursor: &ExecutionCursor<'_>,
+    step_index: usize,
+    step_title: &str,
+    provider: ProviderKind,
+    problem: McpProblem,
+) {
+    if let Some(server) = problem.server.clone() {
+        let _ = cursor.tx.send(RunnerEvent::McpServerFailed {
+            step_title: step_title.to_owned(),
+            provider,
+            server,
+            reason: cursor.redactor.redact(&problem.reason),
+        });
+    }
+    report_mcp_problem(cursor, step_index, step_title, problem);
 }
 
 fn execute_shell_step(
@@ -2920,6 +2950,7 @@ pub fn apply_runner_event_to_view_data(
         // The transcript entry sent alongside it carries the problem into the view.
         RunnerEvent::McpProblem { .. }
         | RunnerEvent::SecretProblem { .. }
+        | RunnerEvent::McpServerFailed { .. }
         | RunnerEvent::McpServersReady { .. } => {}
         RunnerEvent::DiffUpdated { diffs } => {
             view.diffs = diffs.clone();
@@ -3441,13 +3472,32 @@ echo '{{"type":"result","total_cost_usd":0.01,"usage":{{"input_tokens":1,"output
         let ready = events
             .iter()
             .find_map(|e| match e {
-                RunnerEvent::McpServersReady { servers } => Some(servers.clone()),
+                RunnerEvent::McpServersReady { provider, servers } => {
+                    Some((*provider, servers.clone()))
+                }
                 _ => None,
             })
             .unwrap();
+        assert_eq!(ready.0, ProviderKind::Claude);
         assert_eq!(
-            ready.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            ready.1.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
             ["other"]
+        );
+        let failed: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                RunnerEvent::McpServerFailed {
+                    provider,
+                    server,
+                    reason,
+                    ..
+                } => Some((*provider, server.as_str(), reason.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            failed,
+            [(ProviderKind::Claude, "proj", "failed to start or connect")]
         );
         assert!(events.iter().any(|e| matches!(
             e,

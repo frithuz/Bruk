@@ -743,7 +743,7 @@ impl ChatSession {
                     problem: problem.clone(),
                 });
             }
-            ChatEvent::McpServersReady(_) => return delta,
+            ChatEvent::McpServerFailed { .. } | ChatEvent::McpServersReady(_) => return delta,
             ChatEvent::ContextUsage(usage) => {
                 // Not activity: the chat keeps its place in the list.
                 self.context = Some(usage.clone());
@@ -1062,6 +1062,12 @@ pub enum ChatEvent {
     McpProblem(McpProblem),
     /// A secret or secret manager failed to resolve for this turn.
     SecretProblem(SecretProblem),
+    /// The agent failed to start an MCP server it was given (also sent as an `McpProblem`),
+    /// for the server's last error in the project's MCP view.
+    McpServerFailed {
+        server: String,
+        reason: String,
+    },
     /// MCP servers that started for this turn, so earlier notifications about them can clear.
     McpServersReady(Vec<(String, McpOrigin)>),
     /// The turn ended: `Idle` when it succeeded.
@@ -2549,7 +2555,7 @@ fn run_chat_turn(
                         if problem.blocking {
                             mcp_blocking.push(problem.title());
                         }
-                        let _ = tx.send(ChatEvent::McpProblem(problem));
+                        report_mcp_failure(tx, &redactor, problem);
                     }
                 }
                 if !mcp_blocking.is_empty() {
@@ -2723,7 +2729,7 @@ fn run_chat_turn(
             if problem.blocking {
                 mcp_blocking.push(problem.title());
             }
-            let _ = tx.send(ChatEvent::McpProblem(problem));
+            report_mcp_failure(tx, &redactor, problem);
         }
     }
 
@@ -3116,6 +3122,21 @@ fn push_context_group(
         items,
         total_items,
     });
+}
+
+/// Reports a server the agent failed to start: as a problem, and as the server's last error.
+fn report_mcp_failure(
+    tx: &mpsc::Sender<ChatEvent>,
+    redactor: &SecretRedactor,
+    problem: McpProblem,
+) {
+    if let Some(server) = problem.server.clone() {
+        let _ = tx.send(ChatEvent::McpServerFailed {
+            server,
+            reason: redactor.redact(&problem.reason),
+        });
+    }
+    let _ = tx.send(ChatEvent::McpProblem(problem));
 }
 
 /// `path` with the home folder written as `~`.
@@ -4297,6 +4318,54 @@ mod tests {
             session.apply_event(&event, 0);
         }
         status
+    }
+
+    #[test]
+    fn a_server_the_agent_fails_to_start_is_reported_as_its_last_error() {
+        let temp = TempDir::new().unwrap();
+        let claude = write_script(
+            temp.path(),
+            "claude",
+            r#"#!/bin/sh
+cat > /dev/null
+echo '{"type":"system","subtype":"init","session_id":"s","mcp_servers":[{"name":"docs","status":"failed"},{"name":"ok","status":"connected"}]}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done","total_cost_usd":0,"usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+        );
+        let req = request(&temp, ProviderKind::Claude, &claude);
+        fs::create_dir_all(req.working_dir.join(".agents")).unwrap();
+        fs::write(
+            req.working_dir.join(".agents/mcp_config.json"),
+            r#"{"mcpServers":{"docs":{"command":"sh"},"ok":{"command":"sh"}}}"#,
+        )
+        .unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        execute_chat_turn_blocking(&req, &ChatTurnControl::new(), &tx);
+        drop(tx);
+        let events: Vec<ChatEvent> = rx.into_iter().collect();
+        let failed: Vec<&ChatEvent> = events
+            .iter()
+            .filter(|e| matches!(e, ChatEvent::McpServerFailed { .. }))
+            .collect();
+        assert_eq!(
+            failed,
+            [&ChatEvent::McpServerFailed {
+                server: "docs".to_owned(),
+                reason: "failed to start or connect".to_owned(),
+            }]
+        );
+        let ready = events
+            .iter()
+            .find_map(|e| match e {
+                ChatEvent::McpServersReady(servers) => Some(servers.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            ready.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            ["ok"]
+        );
     }
 
     #[test]

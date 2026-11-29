@@ -319,6 +319,75 @@ fn creates_new_local_repository_in_bruk_folder_and_custom_location() {
 
 #[cfg(unix)]
 #[test]
+fn a_server_the_agent_fails_to_start_in_a_chat_shows_on_the_mcp_view() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("mcp-chat");
+    std::fs::create_dir_all(repo_dir.join(".agents")).unwrap();
+    std::fs::write(
+        repo_dir.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"docs":{"command":"docs-server"},"ok":{"command":"ok-server"}}}"#,
+    )
+    .unwrap();
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    write_fake_claude(
+        &bin_dir,
+        "claude",
+        r#"#!/bin/sh
+case " $* " in
+  *" --fork-session "*)
+    cat > /dev/null
+    ;;
+  *" --include-partial-messages "*)
+    cat > /dev/null
+    echo '{"type":"system","subtype":"init","session_id":"sess-1","mcp_servers":[{"name":"docs","status":"failed"},{"name":"ok","status":"connected"}]}'
+    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Done without docs"}]}}'
+    echo '{"type":"result","subtype":"success","is_error":false,"result":"done","total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1}}'
+    ;;
+  *)
+    echo '{"loggedIn":true,"authMethod":"claude.ai","email":"chat@example.com"}'
+    ;;
+esac
+"#,
+    );
+
+    let mut app = start_with_db_and_claude_path(db_path, bin_dir.as_os_str().to_os_string());
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "mcp-chat").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'mcp-chat'").unwrap();
+
+    app.press("id:sidebar-chats-1").unwrap();
+    app.wait_for("Chat with an agent in mcp-chat").unwrap();
+    app.type_text("id:chat-composer-input", "Look something up")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    app.wait_for("Done without docs").unwrap();
+
+    // The MCP view shows the server's last error, and nothing for the one that started.
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("id:ps-tab-mcp-servers").unwrap();
+    app.press("id:ps-tab-mcp-servers").unwrap();
+    app.wait_for("id:ps-mcp-server-error").unwrap();
+    assert_eq!(app.screen().count("id:ps-mcp-server-error").unwrap(), 1);
+    assert!(app.screen().shows("Claude couldn't start it · just now"));
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.starts_with("Failed to start or connect (Chat '")),
+        "{:?}",
+        app.screen().texts()
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn chat_sessions_stream_replies_resume_the_agent_session_and_persist() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");

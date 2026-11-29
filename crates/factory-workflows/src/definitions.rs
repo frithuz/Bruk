@@ -1066,7 +1066,7 @@ impl BrukCatalog {
         }
 
         catalog.project_mcp = factory_config::mcp::load_project_mcp(&project_root);
-        if let ProjectMcpState::Invalid { file, message } = &catalog.project_mcp {
+        if let ProjectMcpState::Invalid { file, message, .. } = &catalog.project_mcp {
             catalog.load_diagnostics.push(CatalogDiagnostic {
                 severity: DiagnosticSeverity::Error,
                 subject: file.relative_path().to_owned(),
