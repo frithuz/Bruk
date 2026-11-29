@@ -8,11 +8,13 @@
 mod common;
 
 use std::{
+    path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
 };
 
+use factory_config::AgentModuleCheck;
 use factory_flags::Flag;
 use factory_module_api::{
     AgentProviderId, CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId,
@@ -29,6 +31,7 @@ use factory_module_api::{
         SettingActionOutcome, SettingsMap, SettingsSchema, SettingsSection,
     },
 };
+use factory_storage::ProjectDatabase;
 use nsh_testing::Headless;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -37,6 +40,7 @@ use tempfile::TempDir;
 use common::*;
 
 const SWITCH: &str = "role:button[Use the new agent module]";
+const CHECK: &str = "id:prefs-claude-module-check";
 const LOGIN_URL: &str = "https://fake.example.com/login";
 const DEVICE_URL: &str = "https://fake.example.com/device";
 const WAIT: Duration = Duration::from_secs(10);
@@ -62,6 +66,13 @@ struct FakeState {
     finish_install: bool,
     finish_sign_in: bool,
     redetected: u32,
+    /// How often the host asked for the status.
+    status_calls: u32,
+    /// The next status call answers with what it found only once `release_status` is set.
+    hold_next_status: bool,
+    /// A held status call is waiting.
+    holding: bool,
+    release_status: bool,
 }
 
 #[derive(Clone, Default)]
@@ -282,14 +293,27 @@ impl AgentProvider for FakeAgent {
     }
 
     fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
-        Ok(
+        let status =
             AgentStatus::new(self.0.install_status(), self.auth()).with_warning(Notice::new(
                 "quota",
                 NoticeTone::Warning,
                 "A warning from the module",
                 "Shown at the top of the page.",
-            )),
-        )
+            ));
+        let hold = {
+            let mut state = self.0.state();
+            state.status_calls += 1;
+            std::mem::take(&mut state.hold_next_status)
+        };
+        if hold {
+            self.0.state().holding = true;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !self.0.state().release_status && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            self.0.state().holding = false;
+        }
+        Ok(status)
     }
 
     fn install_or_update(
@@ -443,6 +467,33 @@ fn press_until(app: &mut Headless, selector: &str, then: &str) {
         }
     }
     app.wait_for_within(then, WAIT).unwrap();
+}
+
+/// Waits until `done` holds, letting the app run meanwhile.
+fn wait_until(app: &mut Headless, what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "{what} never happened");
+        app.idle(Duration::from_millis(50)).unwrap();
+    }
+}
+
+/// What Preferences has saved about the last check of Claude's module.
+fn saved_check(db_path: &Path) -> Option<AgentModuleCheck> {
+    let db = ProjectDatabase::open(db_path).ok()?;
+    db.load_preferences()
+        .ok()??
+        .agent_modules
+        .last_check("claude")
+        .cloned()
+}
+
+fn ready_as(account: &str) -> AgentModuleCheck {
+    AgentModuleCheck::Ready {
+        version: "1.2.0".to_owned(),
+        account: Some(account.to_owned()),
+        plan: Some("Max".to_owned()),
+    }
 }
 
 fn wait_for_saved(app: &mut Headless, fake: &Fake, field: &str, expected: Value) {
@@ -748,4 +799,132 @@ fn installing_through_a_module_asks_first_and_shows_progress() {
         .unwrap();
     app.wait_for_within("1.2.0 (kept at this version)", WAIT)
         .unwrap();
+}
+
+#[test]
+fn checking_again_says_what_the_module_found_and_saves_it() {
+    let fake = Fake::installed("1.2.0");
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let mut app = open_module_page(db_path.clone());
+    app.wait_for_within("Not signed in", WAIT).unwrap();
+    app.idle(Duration::from_millis(500)).unwrap();
+
+    press_until(
+        &mut app,
+        CHECK,
+        "Found Claude 1.2.0, but it isn\u{2019}t signed in.",
+    );
+
+    // Signed in outside Bruk: checking again finds it, the agent's row says so, and it's saved.
+    fake.state().account = Some("me@example.com".to_owned());
+    press_until(
+        &mut app,
+        CHECK,
+        "Verified Claude 1.2.0, signed in as me@example.com.",
+    );
+    app.wait_for_within("Ready", WAIT).unwrap();
+    app.wait_for_within("me@example.com · Max", WAIT).unwrap();
+    wait_until(&mut app, "saving the check", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+
+    // Changing a setting asks the module again.
+    let before = fake.state().status_calls;
+    app.press("role:button[Fast mode]").unwrap();
+    wait_for_saved(&mut app, &fake, "fast", json!(true));
+    wait_until(&mut app, "checking after the setting changed", || {
+        fake.state().status_calls > before
+    });
+}
+
+#[test]
+fn an_older_status_answer_doesnt_replace_a_newer_one() {
+    let fake = Fake::installed("1.2.0");
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let mut app = open_module_page(temp.path().join("factory.db"));
+    app.wait_for_within("Not signed in", WAIT).unwrap();
+    app.idle(Duration::from_millis(500)).unwrap();
+
+    // A check that finds the agent signed out answers slowly...
+    fake.state().hold_next_status = true;
+    press_until(&mut app, CHECK, "Checking\u{2026}");
+    wait_until(&mut app, "the slow check starting", || fake.state().holding);
+
+    // ...and is overtaken by one that finds it signed in.
+    fake.state().account = Some("me@example.com".to_owned());
+    press_until(
+        &mut app,
+        CHECK,
+        "Verified Claude 1.2.0, signed in as me@example.com.",
+    );
+    app.wait_for_within("Ready", WAIT).unwrap();
+
+    // The slow answer lands last and is dropped.
+    fake.state().release_status = true;
+    wait_until(&mut app, "the slow check answering", || {
+        !fake.state().holding
+    });
+    app.idle(Duration::from_millis(500)).unwrap();
+    assert!(app.shows("Ready"));
+    assert!(app.shows("Verified Claude 1.2.0, signed in as me@example.com."));
+    assert!(!app.shows("Found Claude 1.2.0, but it isn\u{2019}t signed in."));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_agent_on_its_module_is_checked_through_it_at_launch_instead_of_its_cli() {
+    let fake = Fake::installed("1.2.0");
+    fake.state().account = Some("me@example.com".to_owned());
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    // A Claude CLI that notes each time it runs.
+    let runs = temp.path().join("claude-runs");
+    write_fake_claude(
+        &bin_dir,
+        "claude",
+        &format!(
+            r#"#!/bin/sh
+echo run >> '{}'
+echo '{{"loggedIn":false,"authMethod":"none","configDirectory":"/tmp/.claude"}}'
+exit 1
+"#,
+            runs.display()
+        ),
+    );
+    let path_env = bin_dir.as_os_str().to_os_string();
+
+    // The switch is off at the first launch, so the CLI is probed then.
+    {
+        let mut app = start_with_db_and_claude_path(db_path.clone(), path_env.clone());
+        wait_until(&mut app, "probing the CLI at launch", || runs.exists());
+        app.press_key("mod+,").unwrap();
+        flip_switch(&mut app, "Claude will run through its agent module.");
+        app.wait_for_within("Ready", WAIT).unwrap();
+        wait_until(&mut app, "saving the check", || {
+            saved_check(&db_path) == Some(ready_as("me@example.com"))
+        });
+    }
+    std::fs::remove_file(&runs).unwrap();
+
+    // Signed in as someone else since: the next launch asks the module, not the CLI.
+    fake.state().account = Some("other@example.com".to_owned());
+    let mut app = start_with_db_and_claude_path(db_path.clone(), path_env);
+    wait_until(&mut app, "checking the module at launch", || {
+        saved_check(&db_path) == Some(ready_as("other@example.com"))
+    });
+    assert!(!runs.exists(), "the CLI was probed at launch");
+    app.press_key("mod+,").unwrap();
+    app.wait_for_within("other@example.com · Max", WAIT)
+        .unwrap();
+    assert!(!runs.exists(), "the CLI was probed for its page");
+
+    // Back on the CLI, the CLI is probed again.
+    flip_switch(&mut app, "Claude will run through the Claude CLI.");
+    wait_until(&mut app, "probing the CLI again", || runs.exists());
 }

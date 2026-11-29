@@ -1,6 +1,9 @@
 //! Application preferences, provider account configuration, and validation logic.
 
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -416,6 +419,9 @@ impl ModulesSettings {
 pub struct AgentModuleSettings {
     /// Agents whose switch is on, by id (`"claude"`, `"codex"`, `"antigravity"`).
     pub use_module: BTreeSet<String>,
+    /// What the last check of each agent's module found, by id, so the agent's row can say
+    /// whether it's ready before its module has been asked again.
+    pub last_checks: BTreeMap<String, AgentModuleCheck>,
 }
 
 impl AgentModuleSettings {
@@ -430,6 +436,79 @@ impl AgentModuleSettings {
             self.use_module.insert(agent.to_owned());
         } else {
             self.use_module.remove(agent);
+        }
+    }
+
+    /// What the last check of `agent`'s module found, if it has been checked.
+    pub fn last_check(&self, agent: &str) -> Option<&AgentModuleCheck> {
+        self.last_checks.get(agent)
+    }
+
+    /// Keeps what a check of `agent`'s module found. Returns whether it differs from the last one.
+    pub fn record_check(&mut self, agent: &str, check: AgentModuleCheck) -> bool {
+        if self.last_checks.get(agent) == Some(&check) {
+            return false;
+        }
+        self.last_checks.insert(agent.to_owned(), check);
+        true
+    }
+}
+
+/// What a check of an agent's module found: whether the agent is installed and signed in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AgentModuleCheck {
+    NotInstalled,
+    Installing,
+    /// Installing failed and no version is left that runs.
+    InstallFailed {
+        message: String,
+    },
+    SignedOut {
+        version: String,
+    },
+    /// Installed, but the module couldn't tell whether the agent is signed in.
+    SignInUnknown {
+        version: String,
+    },
+    Ready {
+        version: String,
+        #[serde(default)]
+        account: Option<String>,
+        #[serde(default)]
+        plan: Option<String>,
+    },
+    /// The module couldn't be asked, or its answer was an error.
+    CheckFailed {
+        message: String,
+    },
+}
+
+impl AgentModuleCheck {
+    /// Installed and signed in.
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    /// The agent's subtitle in the account list, like [`CliAccount::list_subtitle`].
+    pub fn list_subtitle(&self) -> String {
+        match self {
+            Self::NotInstalled => "Not installed".to_owned(),
+            Self::Installing => "Installing\u{2026}".to_owned(),
+            Self::InstallFailed { .. } => "Install failed".to_owned(),
+            Self::SignedOut { .. } => "Not signed in".to_owned(),
+            Self::SignInUnknown { .. } => "Sign-in unknown".to_owned(),
+            Self::CheckFailed { .. } => "Couldn\u{2019}t check".to_owned(),
+            Self::Ready { account, plan, .. } => {
+                let account = account.as_deref().map(str::trim).unwrap_or_default();
+                let plan = plan.as_deref().map(str::trim).unwrap_or_default();
+                match (account, plan) {
+                    ("", "") => "Signed in".to_owned(),
+                    (account, "") => account.to_owned(),
+                    ("", plan) => plan.to_owned(),
+                    (account, plan) => format!("{account} · {plan}"),
+                }
+            }
         }
     }
 }
@@ -858,6 +937,37 @@ impl AppPreferences {
     /// need the module host to provide the agent; otherwise the CLI driver stays in use.
     pub fn uses_agent_module(&self, provider: ProviderKind) -> bool {
         factory_flags::agent_modules() && self.agent_modules.is_on(provider.slug())
+    }
+
+    /// `account`'s subtitle in the account lists: what its module's last check found when the
+    /// agent runs through its module, and what its CLI's last probe found otherwise.
+    pub fn agent_list_subtitle(&self, account: &CliAccount) -> String {
+        if !self.uses_agent_module(account.provider) {
+            return account.list_subtitle();
+        }
+        self.agent_modules
+            .last_check(account.provider.slug())
+            .map_or_else(
+                || "Not checked yet".to_owned(),
+                AgentModuleCheck::list_subtitle,
+            )
+    }
+
+    /// Puts the models an agent's module reported in its pickers, in place of the ones its CLI
+    /// listed. Like the CLI's, they aren't saved.
+    pub fn set_agent_module_models(
+        &mut self,
+        provider: ProviderKind,
+        models: Vec<ClaudeModelOption>,
+    ) {
+        let account = match provider {
+            ProviderKind::Claude => Some(&mut self.claude),
+            ProviderKind::Codex => self.codex.as_mut(),
+            ProviderKind::Antigravity => self.antigravity.as_mut(),
+        };
+        if let Some(account) = account {
+            account.available_models = models;
+        }
     }
 
     /// Looks up a registered CLI account by id (`"claude"`, `"codex"` or `"antigravity"`).
@@ -1484,6 +1594,94 @@ mod tests {
         assert!(saved.agent_modules.is_on("codex"));
         prefs.agent_modules.set("codex", false);
         assert!(!prefs.agent_modules.is_on("codex"));
+    }
+
+    #[test]
+    fn agent_module_checks_are_kept_and_say_whether_they_changed() {
+        // Preferences saved before checks were kept have none.
+        let mut json = serde_json::to_value(AppPreferences::sample()).unwrap();
+        json["agent_modules"]
+            .as_object_mut()
+            .unwrap()
+            .remove("last_checks");
+        let mut prefs: AppPreferences = serde_json::from_value(json).unwrap();
+        assert!(prefs.agent_modules.last_check("claude").is_none());
+
+        let ready = AgentModuleCheck::Ready {
+            version: "1.2.0".to_owned(),
+            account: Some("me@example.com".to_owned()),
+            plan: Some("Max".to_owned()),
+        };
+        assert!(prefs.agent_modules.record_check("claude", ready.clone()));
+        assert!(!prefs.agent_modules.record_check("claude", ready.clone()));
+        assert!(ready.is_ready());
+
+        let saved: AppPreferences =
+            serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
+        assert_eq!(saved.agent_modules.last_check("claude"), Some(&ready));
+
+        assert!(prefs.agent_modules.record_check(
+            "claude",
+            AgentModuleCheck::SignedOut {
+                version: "1.2.0".to_owned()
+            }
+        ));
+        assert!(!prefs.agent_modules.last_check("claude").unwrap().is_ready());
+    }
+
+    #[test]
+    fn agent_module_checks_have_list_subtitles() {
+        let ready = |account: Option<&str>, plan: Option<&str>| AgentModuleCheck::Ready {
+            version: "1.2.0".to_owned(),
+            account: account.map(str::to_owned),
+            plan: plan.map(str::to_owned),
+        };
+        assert_eq!(
+            ready(Some("me@example.com"), Some("Max")).list_subtitle(),
+            "me@example.com · Max"
+        );
+        assert_eq!(
+            ready(Some("me@example.com"), None).list_subtitle(),
+            "me@example.com"
+        );
+        assert_eq!(ready(None, Some("Max")).list_subtitle(), "Max");
+        assert_eq!(ready(None, Some("  ")).list_subtitle(), "Signed in");
+        assert_eq!(
+            AgentModuleCheck::NotInstalled.list_subtitle(),
+            "Not installed"
+        );
+        assert_eq!(
+            AgentModuleCheck::SignedOut {
+                version: "1.2.0".to_owned()
+            }
+            .list_subtitle(),
+            "Not signed in"
+        );
+        assert_eq!(
+            AgentModuleCheck::CheckFailed {
+                message: "the module panicked".to_owned()
+            }
+            .list_subtitle(),
+            "Couldn\u{2019}t check"
+        );
+    }
+
+    #[test]
+    fn module_backed_agents_take_their_list_subtitle_from_their_module() {
+        let mut prefs = AppPreferences::sample();
+        let cli_subtitle = prefs.claude.list_subtitle();
+        assert_eq!(prefs.agent_list_subtitle(&prefs.claude), cli_subtitle);
+
+        prefs.agent_modules.set("claude", true);
+        prefs
+            .agent_modules
+            .record_check("claude", AgentModuleCheck::NotInstalled);
+        let expected = if factory_flags::agent_modules() {
+            "Not installed".to_owned()
+        } else {
+            cli_subtitle
+        };
+        assert_eq!(prefs.agent_list_subtitle(&prefs.claude), expected);
     }
 
     #[test]

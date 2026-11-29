@@ -4,11 +4,11 @@ mod agent_pages;
 
 pub use agent_pages::{
     AgentModulePage, InstallActivity, SignInActivity, agent_module_page,
-    cancel_agent_module_install, cancel_agent_module_sign_in, ensure_agent_module_page,
-    install_agent_module, is_openable_sign_in_url, load_agent_module_page,
-    open_agent_module_sign_in_url, pin_agent_module_version, refresh_agent_module_status,
-    replace_builtin_modules, rollback_agent_module_version, run_agent_module_action,
-    set_agent_module_setting, sign_in_agent_module, sign_out_agent_module,
+    cancel_agent_module_install, cancel_agent_module_sign_in, check_agent_module_status,
+    ensure_agent_module_page, install_agent_module, is_openable_sign_in_url,
+    load_agent_module_page, open_agent_module_sign_in_url, pin_agent_module_version,
+    refresh_agent_module_status, replace_builtin_modules, rollback_agent_module_version,
+    run_agent_module_action, set_agent_module_setting, sign_in_agent_module, sign_out_agent_module,
 };
 
 use std::{
@@ -1965,13 +1965,37 @@ fn sweep_secret_tombstones_async() {
     });
 }
 
-/// Probes all configured provider CLIs in parallel on background threads and chains into each
-/// authenticated provider's live usage/model refresh without blocking GUI startup.
+/// Checks every configured provider in parallel on background threads without blocking GUI
+/// startup: through its agent module when it runs through one, and otherwise by probing its CLI
+/// and chaining into the authenticated CLI's live usage/model refresh.
 fn probe_providers_async() {
     let from_boot = factory_logging::boot_log::is_booting();
-    probe_claude_async(from_boot);
-    probe_codex_async(from_boot);
-    probe_antigravity_async(from_boot);
+    for provider in ProviderKind::CLI_PROVIDERS.iter().copied() {
+        probe_provider_async(provider, from_boot);
+    }
+}
+
+/// Checks whether `provider` is installed and signed in, on a background thread. An agent that
+/// runs through its agent module is asked through the module host (BRUK-37), and its CLI isn't
+/// probed.
+fn probe_provider_async(provider: ProviderKind, from_boot: bool) {
+    let (uses_module, set_up) = state().with_untracked(|s| {
+        (
+            s.preferences.uses_agent_module(provider),
+            !s.demo_mode && s.preferences.cli_account_for(provider).is_some(),
+        )
+    });
+    if uses_module {
+        if set_up {
+            agent_pages::check_agent_module_on_launch(provider);
+        }
+        return;
+    }
+    match provider {
+        ProviderKind::Claude => probe_claude_async(from_boot),
+        ProviderKind::Codex => probe_codex_async(from_boot),
+        ProviderKind::Antigravity => probe_antigravity_async(from_boot),
+    }
 }
 
 fn probe_claude_async(from_boot: bool) {
@@ -7926,6 +7950,23 @@ pub fn clear_preferences_messages() {
 }
 
 pub fn test_selected_provider() {
+    // An agent on its module is checked through it, off the UI thread (BRUK-37).
+    let on_module = state().with_untracked(|s| {
+        ProviderKind::CLI_PROVIDERS
+            .iter()
+            .copied()
+            .find(|provider| {
+                s.preferences
+                    .cli_account_for(*provider)
+                    .is_some_and(|account| account.id == s.selected_provider_id)
+            })
+            .filter(|provider| !s.demo_mode && s.preferences.uses_agent_module(*provider))
+    });
+    if let Some(provider) = on_module {
+        clear_preferences_messages();
+        check_agent_module_status(provider);
+        return;
+    }
     let mut should_refresh_claude = false;
     let mut should_refresh_codex = false;
     let mut should_refresh_antigravity = false;
@@ -8086,12 +8127,18 @@ pub fn update_selected_provider_model(model: &str) -> bool {
 pub fn add_codex_account(cli_binary: &str, default_model: &str) -> bool {
     let mut added = false;
     let mut should_refresh_details = false;
+    let mut check_module = false;
     state().update(
         |s| match s.preferences.add_codex_account(cli_binary, default_model) {
             Ok(id) => {
                 s.selected_provider_id = id;
-                if !s.demo_mode
-                    && let Some(CodexCliProbe::Authenticated { .. }) = s.refresh_codex_status(false)
+                // An agent on its module is checked through it, off the UI thread (BRUK-37).
+                if s.demo_mode {
+                    // Demo accounts aren't probed.
+                } else if s.preferences.uses_agent_module(ProviderKind::Codex) {
+                    check_module = true;
+                } else if let Some(CodexCliProbe::Authenticated { .. }) =
+                    s.refresh_codex_status(false)
                 {
                     should_refresh_details = true;
                 }
@@ -8107,6 +8154,9 @@ pub fn add_codex_account(cli_binary: &str, default_model: &str) -> bool {
     );
     if should_refresh_details {
         refresh_codex_details_async();
+    }
+    if check_module {
+        refresh_agent_module_status(ProviderKind::Codex);
     }
     added
 }
@@ -8131,6 +8181,7 @@ pub fn remove_codex_account() {
 pub fn add_antigravity_account(cli_binary: &str, default_model: &str) -> bool {
     let mut added = false;
     let mut should_refresh_usage = false;
+    let mut check_module = false;
     state().update(|s| {
         match s
             .preferences
@@ -8138,9 +8189,13 @@ pub fn add_antigravity_account(cli_binary: &str, default_model: &str) -> bool {
         {
             Ok(id) => {
                 s.selected_provider_id = id;
-                if !s.demo_mode
-                    && let Some(AntigravityCliProbe::Authenticated { .. }) =
-                        s.refresh_antigravity_status(false)
+                // An agent on its module is checked through it, off the UI thread (BRUK-37).
+                if s.demo_mode {
+                    // Demo accounts aren't probed.
+                } else if s.preferences.uses_agent_module(ProviderKind::Antigravity) {
+                    check_module = true;
+                } else if let Some(AntigravityCliProbe::Authenticated { .. }) =
+                    s.refresh_antigravity_status(false)
                 {
                     should_refresh_usage = true;
                 }
@@ -8156,6 +8211,9 @@ pub fn add_antigravity_account(cli_binary: &str, default_model: &str) -> bool {
     });
     if should_refresh_usage {
         refresh_antigravity_usage_async();
+    }
+    if check_module {
+        refresh_agent_module_status(ProviderKind::Antigravity);
     }
     added
 }
@@ -8673,9 +8731,12 @@ pub fn toggle_agent_module_switch(provider: ProviderKind) {
         );
         s.persist_preferences();
     });
-    // The module's page is read afresh each time the switch is turned on.
+    // The module's page is read afresh (with its status) each time the switch is turned on. Turned
+    // off, the CLI is probed again: it wasn't while the agent ran through its module.
     if turned_on {
         agent_pages::forget_agent_module_pages(Some(provider));
+    } else {
+        probe_provider_async(provider, false);
     }
 }
 

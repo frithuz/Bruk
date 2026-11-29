@@ -1776,14 +1776,17 @@ fn providers_tab() -> impl IntoElement {
                                 "Claude CLI",
                                 format!(
                                     "{} · Inherited from Preferences",
-                                    prefs.claude.list_subtitle()
+                                    prefs.agent_list_subtitle(&prefs.claude)
                                 ),
                                 false,
                             ));
                         if let Some(codex) = &prefs.codex {
                             accounts_card = accounts_card.child(card_divider()).child(static_row(
                                 "Codex CLI",
-                                format!("{} · Inherited from Preferences", codex.list_subtitle()),
+                                format!(
+                                    "{} · Inherited from Preferences",
+                                    prefs.agent_list_subtitle(codex)
+                                ),
                                 false,
                             ));
                         }
@@ -1792,7 +1795,7 @@ fn providers_tab() -> impl IntoElement {
                                 "Antigravity CLI",
                                 format!(
                                     "{} · Inherited from Preferences",
-                                    antigravity.list_subtitle()
+                                    prefs.agent_list_subtitle(antigravity)
                                 ),
                                 false,
                             ));
