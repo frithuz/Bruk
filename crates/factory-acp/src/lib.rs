@@ -14,6 +14,9 @@
 //!   current.
 //! - [`toolchain`]: Node.js and pnpm for the npm agents: the user's own when they're suitable,
 //!   or private copies downloaded from nodejs.org and the npm registry.
+//! - [`sandbox`]: how Claude, Codex and Antigravity carry out Bruk's sandbox modes: the agent's
+//!   mode for each, its settings, and what their permission requests need added for the host's
+//!   policy.
 //! - [`testing`]: a fake ACP agent, for headless tests of the client and the agent modules.
 //! - [`archive`]: unpacking zip and gzip-compressed tar archives without letting anything land
 //!   outside the destination folder.
@@ -25,5 +28,6 @@ pub mod client;
 mod fsutil;
 pub mod install;
 pub mod registry;
+pub mod sandbox;
 pub mod testing;
 pub mod toolchain;

@@ -8,7 +8,12 @@
 //! | Full access | everything | — |
 //!
 //! Every mode refuses [`ToolKind::SwitchMode`]: the step's mode decides what the agent may do,
-//! so the agent can't switch itself into another one. The policy reads only a request's
+//! so the agent can't switch itself into another one.
+//!
+//! The policy is the same for every agent. Each agent module runs its agent in the mode that
+//! asks about what the policy decides, and fills in [`PermissionRequest::network_host`] and
+//! [`PermissionRequest::escapes_sandbox`] from the agent's own input; `factory_acp::sandbox` has
+//! that mapping for Claude, Codex and Antigravity. The policy reads only a request's
 //! structured fields, never its `raw_input`, and never chooses an option that lasts beyond the
 //! request: it allows with [`PermissionOptionKind::AllowOnce`] and refuses with
 //! [`PermissionOptionKind::RejectOnce`] (or no answer, when the agent offers no such option).

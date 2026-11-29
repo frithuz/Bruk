@@ -961,6 +961,66 @@ fn settings_the_agent_refuses_become_warnings() {
 }
 
 #[test]
+fn an_agent_that_leaves_its_mode_is_put_back_before_the_next_turn() {
+    let agent = FakeAcpAgent::new().on_prompt(|turn| {
+        if turn.prompt_text() == "wander off" {
+            turn.switch_mode("auto");
+        }
+        turn.message("done");
+        FakeTurnEnd::end_turn()
+    });
+    let connection = connect(&agent);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = open(
+        &connection,
+        &request(SandboxMode::WorkspaceWrite),
+        &callbacks,
+    );
+    let id = session.session_id().to_owned();
+    let mode_sets = || {
+        config_sets(&agent)
+            .into_iter()
+            .filter(|(option, _)| option == "mode")
+            .count()
+    };
+    assert_eq!(mode_sets(), 1);
+
+    session
+        .prompt(PromptRequest::text("wander off"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(session.current_mode().as_deref(), Some("auto"));
+    let warnings: Vec<String> = callbacks
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentEvent::Warning { message } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(&warnings[..], [warning] if warning.contains("`auto`") && warning.contains("`workspace-write`")),
+        "{warnings:?}"
+    );
+
+    // The step's mode wins: the next turn starts back in it.
+    session
+        .prompt(PromptRequest::text("carry on"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(mode_sets(), 2);
+    assert_eq!(
+        agent.session_option(&id, "mode"),
+        Some(json!("workspace-write"))
+    );
+    assert_eq!(session.current_mode().as_deref(), Some("workspace-write"));
+
+    // A turn that finds the agent in its mode leaves it alone.
+    session
+        .prompt(PromptRequest::text("and again"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(mode_sets(), 2);
+}
+
+#[test]
 fn agents_with_legacy_modes_get_set_mode() {
     let agent = FakeAcpAgent::new()
         .with_config_options(json!([]))

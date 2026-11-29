@@ -297,7 +297,7 @@ fn permission(kind: ToolKind) -> PermissionRequest {
         ))
 }
 
-fn git(dir: &Path, args: &[&str]) {
+pub(crate) fn git(dir: &Path, args: &[&str]) {
     let status = std::process::Command::new("git")
         .args(args)
         .current_dir(dir)
@@ -306,7 +306,7 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?}");
 }
 
-fn init_repo(dir: &Path) {
+pub(crate) fn init_repo(dir: &Path) {
     git(dir, &["init", "--quiet", "--initial-branch=main"]);
     git(dir, &["config", "user.email", "test@example.com"]);
     git(dir, &["config", "user.name", "Test"]);

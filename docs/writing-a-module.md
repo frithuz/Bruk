@@ -560,9 +560,14 @@ start again without that server. An MCP server that fails without stopping the s
 `open_session`:
 
 ```rust
-use factory_acp::client::{AcpAdapter, AcpConnection, ClientOptions, SessionOpen, SessionOptions};
+use factory_acp::{
+    client::{AcpAdapter, AcpConnection, ClientOptions, SessionOpen, SessionOptions, merge_json},
+    sandbox::claude::ClaudeSandbox,
+};
 
-struct Claude;
+struct Claude {
+    sandbox: ClaudeSandbox,
+}
 
 impl AcpAdapter for Claude {
     fn label(&self) -> &str {
@@ -570,23 +575,23 @@ impl AcpAdapter for Claude {
     }
 
     // On every session/new, session/load and session/resume.
-    fn session_meta(&self, _open: &SessionOpen<'_>) -> Map<String, Value> {
-        json!({ "claudeCode": { "options": { "settingSources": [], "strictMcpConfig": true } } })
-            .as_object()
-            .cloned()
-            .unwrap_or_default()
+    fn session_meta(&self, open: &SessionOpen<'_>) -> Map<String, Value> {
+        let mut meta = json!({
+            "claudeCode": { "options": { "settingSources": [], "strictMcpConfig": true } }
+        });
+        merge_json(&mut meta, Value::Object(self.sandbox.session_meta(open.request)));
+        meta.as_object().cloned().unwrap_or_default()
     }
 
-    // Set after every open, and the session fails if the agent refuses it.
+    // Set after every open (the session fails if the agent refuses it), and again before any turn
+    // that finds the agent in another mode.
     fn session_mode(&self, request: &SessionStartRequest) -> Option<String> {
-        Some("default".to_owned())
+        Some(self.sandbox.session_mode(request.sandbox_mode).to_owned())
     }
 
-    fn refine_permission(&self, raw: &Value, request: PermissionRequest) -> PermissionRequest {
-        match raw["toolCall"]["rawInput"]["host"].as_str() {
-            Some(host) => request.with_network_host(host),
-            None => request,
-        }
+    // network_host for the sandbox's per-host requests, escapes_sandbox for unsandboxed commands.
+    fn refine_permission(&self, _raw: &Value, request: PermissionRequest) -> PermissionRequest {
+        self.sandbox.refine_permission(request)
     }
 }
 
@@ -600,7 +605,8 @@ fn open_session(
     let options = ClientOptions::for_host(ctx.host())
         .with_terminal_auth(true)
         .with_session_notices(true);
-    let connection = AcpConnection::spawn(ctx, self.agent_spec(ctx, &request)?, options, Arc::new(Claude), cancel)?;
+    let adapter = Arc::new(Claude { sandbox: ClaudeSandbox::new(true) });
+    let connection = AcpConnection::spawn(ctx, self.agent_spec(ctx, &request)?, options, adapter, cancel)?;
     Ok(connection.open_session(&request, callbacks, SessionOptions::new(), cancel)?)
 }
 ```
@@ -618,7 +624,9 @@ What the client does:
   Bruk's instructions (ACP's `systemPrompt` append by default; Antigravity overrides
   `apply_system_prompt`) and the adapter's `_meta`, then sets the mode, the model, the effort and
   the other options with `session/set_config_option` (`config_settings`), because Codex puts them
-  back to the defaults on every reopen.
+  back to the defaults on every reopen. A setting for the mode option never replaces the adapter's
+  mode, and a turn that finds the agent in another mode (one it switched itself into, with a
+  warning) puts it back first, so the step's mode always wins.
 - **Events** follow the redaction rules above: a boundary when the other stream starts, when a new
   message starts, when a tool call starts, and when the turn ends. A notice naming one of the
   session's MCP servers becomes its `McpServerStatus`; anything an agent reports its own way goes
@@ -638,6 +646,32 @@ What the client does:
   wording is `QuotaExceeded`, an error naming one of the session's MCP servers while opening is
   `McpServerFailed` with `blocks_session`, and an agent that exits is `ProcessFailed` with its exit code.
   `classify_error` runs first for anything an agent words its own way.
+
+#### Sandbox modes
+
+Bruk's permission policy is the same for every agent, but agents differ in what they ask about
+before acting. `factory_acp::sandbox` maps each `SandboxMode` onto the agent's own modes so the
+policy sees what it has to decide, and the agent's own sandbox stops the rest:
+
+| Bruk mode | Claude (`sandbox::claude`) | Codex (`sandbox::codex`) | Antigravity (`sandbox::antigravity`) |
+|---|---|---|---|
+| Read-only | `default`, with `Edit`, `Write` and `NotebookEdit` denied and the command sandbox keeping the workspace read-only | `read-only` | `default`; Bruk reverts whatever changes anyway |
+| Workspace write | `acceptEdits` with the command sandbox on, `default` without it | `workspace-write` | `default`, so every edit asks and Bruk keeps them inside the working directory |
+| Full access | `default` with the command sandbox off; Bruk allows each request once | `agent-full-access` | `yolo` |
+
+- **Claude.** Write `sandbox::claude::config_settings()` to `<CLAUDE_CONFIG_DIR>/settings.json`:
+  only that file turns off `auto` (a classifier approves actions) and `bypassPermissions`, and
+  makes sessions start in `default`. `ClaudeSandbox::session_meta` adds the session's command
+  sandbox, denied tools and `allowDangerouslySkipPermissions: false` to `_meta.claudeCode.options`.
+  Pass `ClaudeSandbox::new(false)` when the command sandbox doesn't work on the machine: commands
+  then count as escaping it, and Bruk refuses them outside full access. `plan` is never used.
+- **Codex.** Start the adapter with `sandbox::codex::INITIAL_MODE_ENV` (`INITIAL_AGENT_MODE=read-only`)
+  so no session ever starts in `agent`, where a reviewer model approves writes outside the
+  workspace. `codex::refine_permission` marks every `execute` request `escapes_sandbox`: Codex
+  only asks to run a command outside its sandbox, with none at all once approved. Declare
+  `refusal_cancels_turn`, since refusing ends the whole turn.
+- **Antigravity.** It has no read-only mode or command sandbox, and not every write asks, so leave
+  `enforces_read_only` off and let Bruk check read-only steps.
 
 ## Testing
 
@@ -681,7 +715,8 @@ still refuses a `SwitchMode`), the default refusal, or a policy of your own (`wi
 
 For an agent that speaks ACP, `factory_acp::testing::FakeAcpAgent` is a process service whose every
 process is a fake agent speaking ACP v1 over in-memory pipes. Each turn runs a closure the test
-writes, which streams updates, asks for permission, waits for Stop or steering and ends with usage;
+writes, which streams updates, asks for permission, switches modes by itself, waits for Stop or
+steering and ends with usage;
 sign-in can succeed at once, wait for `$/cancel_request`, go through a URL elicitation, or run a fake
 terminal command. Agents from one `FakeAcpAgent` share who is signed in and the sessions they kept,
 so a session can be loaded or resumed in a new process:

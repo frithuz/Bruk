@@ -23,7 +23,8 @@
 //!    (preferred when reopening without replaying history) or `session/load` (its replay
 //!    dropped unless asked for), passing the system prompt, the MCP servers, extra folders and
 //!    the adapter's `_meta`, then sets the mode, model, effort and other options with
-//!    `session/set_config_option` every time.
+//!    `session/set_config_option` every time. A turn that finds the agent in another mode than
+//!    the adapter's (one it switched itself into) puts it back first.
 //!
 //! The session reports `session/update`s as [`AgentEvent`](factory_module_api::agent::AgentEvent)s
 //! with explicit message and thought boundaries, forwards `session/request_permission` to the host

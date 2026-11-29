@@ -46,6 +46,7 @@ factory-fonts = { path = "crates/factory-fonts" }
 factory-github = { path = "crates/factory-github" }
 factory-logging = { path = "crates/factory-logging" }
 factory-machines = { path = "crates/factory-machines" }
+factory-acp = { path = "crates/factory-acp" }
 factory-module-api = { path = "crates/factory-module-api" }
 factory-modules = { path = "crates/factory-modules" }
 factory-providers = { path = "crates/factory-providers" }

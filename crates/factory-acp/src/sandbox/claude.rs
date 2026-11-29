@@ -1,0 +1,312 @@
+//! Claude (`claude-agent-acp`).
+//!
+//! - New sessions start in `auto`, where a classifier approves actions, and `bypassPermissions`
+//!   is offered. Only a settings file in Claude's config folder turns them off
+//!   ([`config_settings`]); per-session settings don't. Every session also passes
+//!   `allowDangerouslySkipPermissions: false`.
+//! - `acceptEdits` also runs simple shell commands that write files without asking, so it is only
+//!   used with the command sandbox on, which keeps those writes in the workspace.
+//! - `plan` isn't a read-only mode: it writes plans into the config folder, ends with an "Approve
+//!   Plan" request that offers `bypassPermissions` (a [`ToolKind::SwitchMode`], which the host
+//!   refuses), and runs part of the turn on another model. Read-only sessions use `default` with the
+//!   file-writing tools removed instead.
+//! - The command sandbox asks before a command first reaches a host (`SandboxNetworkAccess`, an
+//!   `other` tool call with the host in its input), which becomes
+//!   [`PermissionRequest::network_host`].
+
+use factory_module_api::agent::{PermissionRequest, SandboxMode, SessionStartRequest, ToolKind};
+use serde_json::{Map, Value, json};
+
+/// `default` ("Manual"): edits and commands ask first.
+pub const MODE_DEFAULT: &str = "default";
+/// `acceptEdits`: edits, and shell commands that only write files, don't ask.
+pub const MODE_ACCEPT_EDITS: &str = "acceptEdits";
+
+/// The tools a read-only session doesn't have at all.
+pub const READ_ONLY_DENIED_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
+
+/// The file in Claude's config folder (`CLAUDE_CONFIG_DIR`) that [`config_settings`] goes in.
+pub const CONFIG_SETTINGS_FILE: &str = "settings.json";
+
+/// What Bruk writes to `<CLAUDE_CONFIG_DIR>/settings.json`: `auto` and `bypassPermissions`
+/// turned off, and new sessions starting in `default`. The adapter builds its list of modes from
+/// this file whatever a session's `settingSources` say, and per-session settings don't change
+/// that list.
+pub fn config_settings() -> Value {
+    json!({
+        "disableAutoMode": "disable",
+        "permissions": {
+            "disableBypassPermissionsMode": "disable",
+            "defaultMode": MODE_DEFAULT,
+        },
+    })
+}
+
+/// How Claude carries out a session's [`SandboxMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClaudeSandbox {
+    command_sandbox: bool,
+}
+
+impl ClaudeSandbox {
+    /// `command_sandbox`: Claude's command sandbox works on this machine. Without it,
+    /// workspace-write sessions run in `default`, and every command counts as escaping the sandbox,
+    /// so the host refuses commands until Bruk can ask people about them (BRUK-89).
+    pub const fn new(command_sandbox: bool) -> Self {
+        Self { command_sandbox }
+    }
+
+    pub const fn command_sandbox(&self) -> bool {
+        self.command_sandbox
+    }
+
+    /// The Claude mode for `mode`.
+    pub fn session_mode(&self, mode: SandboxMode) -> &'static str {
+        match mode {
+            SandboxMode::WorkspaceWrite if self.command_sandbox => MODE_ACCEPT_EDITS,
+            SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite | SandboxMode::FullAccess => {
+                MODE_DEFAULT
+            }
+        }
+    }
+
+    /// The permission part of a session's `_meta.claudeCode.options`:
+    /// `allowDangerouslySkipPermissions: false`, and in `settings` (passed as `--settings`, which
+    /// is where Claude honours `allowUnsandboxedCommands`) the command sandbox and, for read-only
+    /// sessions, the denied tools:
+    ///
+    /// - read-only: the sandbox on with every folder of the session write-protected, and commands
+    ///   still asking first;
+    /// - workspace write: the sandbox on, with sandboxed commands not asking;
+    /// - full access, or without a working sandbox: the sandbox off.
+    ///
+    /// Merge it into the module's own options with [`merge_json`](crate::client::merge_json), or
+    /// use [`ClaudeSandbox::session_meta`].
+    pub fn session_options(&self, request: &SessionStartRequest) -> Value {
+        let mut settings = json!({ "sandbox": self.sandbox_settings(request) });
+        if request.sandbox_mode == SandboxMode::ReadOnly {
+            settings["permissions"] = json!({ "deny": READ_ONLY_DENIED_TOOLS });
+        }
+        json!({
+            "allowDangerouslySkipPermissions": false,
+            "settings": settings,
+        })
+    }
+
+    /// [`ClaudeSandbox::session_options`] as `_meta` for
+    /// [`AcpAdapter::session_meta`](crate::client::AcpAdapter::session_meta):
+    /// `{"claudeCode": {"options": ...}}`.
+    pub fn session_meta(&self, request: &SessionStartRequest) -> Map<String, Value> {
+        let mut meta = Map::new();
+        meta.insert(
+            "claudeCode".to_owned(),
+            json!({ "options": self.session_options(request) }),
+        );
+        meta
+    }
+
+    fn sandbox_settings(&self, request: &SessionStartRequest) -> Value {
+        if !self.command_sandbox || request.sandbox_mode == SandboxMode::FullAccess {
+            return json!({ "enabled": false });
+        }
+        let mut sandbox = json!({
+            "enabled": true,
+            // A command the model sends with `dangerouslyDisableSandbox` still runs sandboxed.
+            "allowUnsandboxedCommands": false,
+            // A command fails rather than run unsandboxed when the sandbox can't start.
+            "failIfUnavailable": true,
+            "autoAllowBashIfSandboxed": request.sandbox_mode == SandboxMode::WorkspaceWrite,
+        });
+        if request.sandbox_mode == SandboxMode::ReadOnly {
+            let protected: Vec<String> = std::iter::once(&request.working_dir)
+                .chain(&request.additional_dirs)
+                .map(|dir| dir.display().to_string())
+                .collect();
+            sandbox["filesystem"] = json!({ "denyWrite": protected });
+        }
+        sandbox
+    }
+
+    /// Adds what only Claude's input says to a permission request, for
+    /// [`AcpAdapter::refine_permission`](crate::client::AcpAdapter::refine_permission):
+    ///
+    /// - [`network_host`](PermissionRequest::network_host) for the sandbox asking to reach a host
+    ///   (`SandboxNetworkAccess`: an `other` request with `host` in its input);
+    /// - [`escapes_sandbox`](PermissionRequest::escapes_sandbox) for a command that would run
+    ///   outside the sandbox: one sent with `dangerouslyDisableSandbox`, or any command when the
+    ///   sandbox doesn't work on this machine. (In full access the sandbox is off and the host
+    ///   allows everything, so it makes no difference there.)
+    pub fn refine_permission(&self, request: PermissionRequest) -> PermissionRequest {
+        let input = request.raw_input.as_ref();
+        let host = input
+            .filter(|_| request.kind == ToolKind::Other)
+            .and_then(|input| input.get("host"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .map(str::to_owned);
+        let escapes = request.kind == ToolKind::Execute
+            && (!self.command_sandbox
+                || input.is_some_and(|input| input["dangerouslyDisableSandbox"] == true));
+        let request = match host {
+            Some(host) => request.with_network_host(host),
+            None => request,
+        };
+        if escapes {
+            request.with_escapes_sandbox(true)
+        } else {
+            request
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use factory_module_api::services::SessionEnvToken;
+
+    use super::*;
+
+    fn request(mode: SandboxMode) -> SessionStartRequest {
+        SessionStartRequest::new("/w/repo", mode, SessionEnvToken::new("t"))
+            .with_additional_dir("/w/attachments")
+    }
+
+    #[test]
+    fn modes_never_approve_by_themselves() {
+        let sandboxed = ClaudeSandbox::new(true);
+        assert_eq!(sandboxed.session_mode(SandboxMode::ReadOnly), "default");
+        assert_eq!(
+            sandboxed.session_mode(SandboxMode::WorkspaceWrite),
+            "acceptEdits"
+        );
+        assert_eq!(sandboxed.session_mode(SandboxMode::FullAccess), "default");
+        // `acceptEdits` runs shell writes without asking, so not without the sandbox.
+        let unsandboxed = ClaudeSandbox::new(false);
+        for mode in [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::FullAccess,
+        ] {
+            assert_eq!(unsandboxed.session_mode(mode), "default");
+        }
+    }
+
+    #[test]
+    fn the_config_file_turns_off_auto_and_bypass() {
+        assert_eq!(
+            config_settings(),
+            json!({
+                "disableAutoMode": "disable",
+                "permissions": {
+                    "disableBypassPermissionsMode": "disable",
+                    "defaultMode": "default",
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn read_only_sessions_lose_the_writing_tools_and_write_protect_the_workspace() {
+        let options = ClaudeSandbox::new(true).session_options(&request(SandboxMode::ReadOnly));
+        assert_eq!(
+            options,
+            json!({
+                "allowDangerouslySkipPermissions": false,
+                "settings": {
+                    "permissions": { "deny": ["Edit", "Write", "NotebookEdit"] },
+                    "sandbox": {
+                        "enabled": true,
+                        "allowUnsandboxedCommands": false,
+                        "failIfUnavailable": true,
+                        "autoAllowBashIfSandboxed": false,
+                        "filesystem": { "denyWrite": ["/w/repo", "/w/attachments"] },
+                    },
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn workspace_write_sessions_run_sandboxed_commands_without_asking() {
+        let options =
+            ClaudeSandbox::new(true).session_options(&request(SandboxMode::WorkspaceWrite));
+        assert_eq!(
+            options,
+            json!({
+                "allowDangerouslySkipPermissions": false,
+                "settings": {
+                    "sandbox": {
+                        "enabled": true,
+                        "allowUnsandboxedCommands": false,
+                        "failIfUnavailable": true,
+                        "autoAllowBashIfSandboxed": true,
+                    },
+                },
+            })
+        );
+        let meta = ClaudeSandbox::new(true).session_meta(&request(SandboxMode::WorkspaceWrite));
+        assert_eq!(meta["claudeCode"]["options"], options);
+    }
+
+    #[test]
+    fn full_access_and_machines_without_the_sandbox_turn_it_off() {
+        let full = ClaudeSandbox::new(true).session_options(&request(SandboxMode::FullAccess));
+        assert_eq!(full["settings"], json!({ "sandbox": { "enabled": false } }));
+        assert_eq!(full["allowDangerouslySkipPermissions"], false);
+
+        let unsandboxed = ClaudeSandbox::new(false);
+        let write = unsandboxed.session_options(&request(SandboxMode::WorkspaceWrite));
+        assert_eq!(
+            write["settings"],
+            json!({ "sandbox": { "enabled": false } })
+        );
+        let read = unsandboxed.session_options(&request(SandboxMode::ReadOnly));
+        assert_eq!(read["settings"]["sandbox"], json!({ "enabled": false }));
+        assert_eq!(
+            read["settings"]["permissions"]["deny"],
+            json!(["Edit", "Write", "NotebookEdit"])
+        );
+    }
+
+    #[test]
+    fn network_requests_name_their_host() {
+        let sandbox = ClaudeSandbox::new(true);
+        let network = PermissionRequest::new("t1", "Network access", ToolKind::Other)
+            .with_raw_input(json!({ "host": "registry.npmjs.org" }));
+        let refined = sandbox.refine_permission(network);
+        assert_eq!(refined.network_host.as_deref(), Some("registry.npmjs.org"));
+        assert!(!refined.escapes_sandbox);
+
+        // Only the sandbox's own requests: a command or an edit with a `host` argument isn't one.
+        let command = PermissionRequest::new("t2", "ssh", ToolKind::Execute)
+            .with_raw_input(json!({ "command": "ssh example.com", "host": "example.com" }));
+        assert_eq!(sandbox.refine_permission(command).network_host, None);
+        let empty = PermissionRequest::new("t3", "Network access", ToolKind::Other)
+            .with_raw_input(json!({ "host": " " }));
+        assert_eq!(sandbox.refine_permission(empty).network_host, None);
+    }
+
+    #[test]
+    fn commands_that_would_leave_the_sandbox_say_so() {
+        let sandbox = ClaudeSandbox::new(true);
+        let sandboxed = PermissionRequest::new("t1", "cargo test", ToolKind::Execute)
+            .with_raw_input(json!({ "command": "cargo test" }));
+        assert!(!sandbox.refine_permission(sandboxed.clone()).escapes_sandbox);
+        let unsandboxed = PermissionRequest::new("t2", "cargo test", ToolKind::Execute)
+            .with_raw_input(json!({ "command": "cargo test", "dangerouslyDisableSandbox": true }));
+        assert!(sandbox.refine_permission(unsandboxed).escapes_sandbox);
+
+        // Without a working sandbox, every command runs outside one.
+        assert!(
+            ClaudeSandbox::new(false)
+                .refine_permission(sandboxed)
+                .escapes_sandbox
+        );
+        let edit = PermissionRequest::new("t3", "Edit", ToolKind::Edit);
+        assert!(
+            !ClaudeSandbox::new(false)
+                .refine_permission(edit)
+                .escapes_sandbox
+        );
+    }
+}
