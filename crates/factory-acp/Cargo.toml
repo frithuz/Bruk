@@ -15,6 +15,7 @@ doctest = false
 # through the host's process service, so process groups, deadlines and Stop apply to them.
 agent-client-protocol.workspace = true
 base64.workspace = true
+chrono.workspace = true
 factory-module-api.workspace = true
 flate2.workspace = true
 futures.workspace = true

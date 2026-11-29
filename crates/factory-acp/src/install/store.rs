@@ -13,6 +13,7 @@ use std::{
 use factory_module_api::{ModuleContext, ModuleError};
 use serde::{Deserialize, Serialize};
 
+use super::NodeCheck;
 use crate::fsutil::{io_error, lock, remove_path, unix_now, write_atomically};
 
 /// The folder in the module's data folder that holds one folder per version.
@@ -47,6 +48,13 @@ pub struct InstalledVersion {
     pub platform: Option<String>,
     #[serde(default)]
     pub installed_at_unix: u64,
+    /// Packages that came with it, by name, and the version of each (`"@openai/codex"` →
+    /// `"0.172.0"`), for the settings page.
+    #[serde(default)]
+    pub components: BTreeMap<String, String>,
+    /// For an agent that runs on Node.js, the Node.js its install was checked against.
+    #[serde(default)]
+    pub node: Option<NodeCheck>,
 }
 
 impl InstalledVersion {
@@ -60,6 +68,8 @@ impl InstalledVersion {
             checksum: None,
             platform: None,
             installed_at_unix: 0,
+            components: BTreeMap::new(),
+            node: None,
         }
     }
 
@@ -94,6 +104,22 @@ impl InstalledVersion {
     #[must_use]
     pub fn with_platform(mut self, platform: impl Into<String>) -> Self {
         self.platform = Some(platform.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_component(
+        mut self,
+        package: impl Into<String>,
+        version: impl Into<String>,
+    ) -> Self {
+        self.components.insert(package.into(), version.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_node(mut self, node: NodeCheck) -> Self {
+        self.node = Some(node);
         self
     }
 }
@@ -149,9 +175,10 @@ impl InstallState {
     }
 }
 
-/// Keeps an agent's versions side by side in the module's data folder: the current one, the one
-/// before it for rolling back, and a pinned one. Older versions are pruned, except those a
-/// running session holds a [`VersionLease`] on.
+/// Keeps an agent's versions side by side in the module's data folder (or a folder inside it,
+/// with [`VersionStore::in_folder`]): the current one, the one before it for rolling back, and a
+/// pinned one. Older versions are pruned, except those a running session holds a
+/// [`VersionLease`] on.
 ///
 /// A new version is unpacked into a [`StagingDir`] and moved into place by
 /// [`VersionStore::commit`], so a version's folder is always complete. The store is meant to
@@ -159,6 +186,8 @@ impl InstallState {
 /// atomically.
 #[derive(Debug, Default)]
 pub struct VersionStore {
+    /// Relative to the data folder; `None` for the data folder itself.
+    folder: Option<PathBuf>,
     lock: Mutex<()>,
     leases: Arc<Mutex<BTreeMap<String, usize>>>,
     staging: Arc<Mutex<BTreeSet<PathBuf>>>,
@@ -166,24 +195,45 @@ pub struct VersionStore {
 }
 
 impl VersionStore {
+    /// A store in the module's data folder: `<data>/install-state.json` and `<data>/versions/`.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// `<data>/versions`.
-    pub fn versions_dir(ctx: &ModuleContext) -> Result<PathBuf, ModuleError> {
-        Ok(ctx.storage().data_dir()?.join(VERSIONS_DIR))
+    /// A store in `folder`, a relative path inside the module's data folder
+    /// (`"runtimes/node"` for `<data>/runtimes/node/install-state.json` and
+    /// `<data>/runtimes/node/versions/`), for keeping something other than the agent.
+    pub fn in_folder(folder: impl Into<PathBuf>) -> Self {
+        Self {
+            folder: Some(folder.into()),
+            ..Self::default()
+        }
     }
 
-    /// `<data>/versions/<version>`, once `version` is known to be usable as a folder name.
-    pub fn version_dir(ctx: &ModuleContext, version: &str) -> Result<PathBuf, ModuleError> {
+    /// The folder holding the state file and the versions: the data folder, or the folder
+    /// inside it.
+    pub fn root(&self, ctx: &ModuleContext) -> Result<PathBuf, ModuleError> {
+        let data = ctx.storage().data_dir()?;
+        Ok(match &self.folder {
+            Some(folder) => data.join(folder),
+            None => data,
+        })
+    }
+
+    /// `<root>/versions`.
+    pub fn versions_dir(&self, ctx: &ModuleContext) -> Result<PathBuf, ModuleError> {
+        Ok(self.root(ctx)?.join(VERSIONS_DIR))
+    }
+
+    /// `<root>/versions/<version>`, once `version` is known to be usable as a folder name.
+    pub fn version_dir(&self, ctx: &ModuleContext, version: &str) -> Result<PathBuf, ModuleError> {
         check_version(version)?;
-        Ok(Self::versions_dir(ctx)?.join(version))
+        Ok(self.versions_dir(ctx)?.join(version))
     }
 
     /// What is installed. Versions whose folder has gone are left out.
     pub fn load(&self, ctx: &ModuleContext) -> Result<InstallState, ModuleError> {
-        let data = ctx.storage().data_dir()?;
+        let data = self.root(ctx)?;
         let mut state = match fs::read(data.join(STATE_FILE)) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {
                 ctx.log().warn(
@@ -217,7 +267,7 @@ impl VersionStore {
     /// A new, empty folder beside the versions to unpack `version` into.
     pub fn stage(&self, ctx: &ModuleContext, version: &str) -> Result<StagingDir, ModuleError> {
         check_version(version)?;
-        let versions = Self::versions_dir(ctx)?;
+        let versions = self.versions_dir(ctx)?;
         fs::create_dir_all(&versions).map_err(io_error)?;
         let path = loop {
             let number = self.next_staging.fetch_add(1, Ordering::Relaxed);
@@ -246,7 +296,7 @@ impl VersionStore {
     ) -> Result<InstallState, ModuleError> {
         let _guard = lock(&self.lock);
         let version = installed.version.clone();
-        let target = Self::version_dir(ctx, &version)?;
+        let target = self.version_dir(ctx, &version)?;
         if self.is_leased(&version) {
             return Err(ModuleError::other(format!(
                 "version {version} is in use, so it can't be replaced"
@@ -332,7 +382,7 @@ impl VersionStore {
         let Some(installed) = state.current_version().cloned() else {
             return Ok(None);
         };
-        let dir = Self::version_dir(ctx, &installed.version)?;
+        let dir = self.version_dir(ctx, &installed.version)?;
         let lease = self.lease(&installed.version);
         Ok(Some((installed, dir, lease)))
     }
@@ -372,7 +422,9 @@ impl VersionStore {
     }
 
     fn save(&self, ctx: &ModuleContext, state: &InstallState) -> Result<(), ModuleError> {
-        let path = ctx.storage().data_dir()?.join(STATE_FILE);
+        let root = self.root(ctx)?;
+        fs::create_dir_all(&root).map_err(io_error)?;
+        let path = root.join(STATE_FILE);
         let bytes = serde_json::to_vec_pretty(state)
             .map_err(|err| ModuleError::other(format!("couldn't record the install: {err}")))?;
         write_atomically(&path, &bytes).map_err(io_error)
@@ -383,7 +435,7 @@ impl VersionStore {
         ctx: &ModuleContext,
         state: &mut InstallState,
     ) -> Result<Vec<String>, ModuleError> {
-        let versions = Self::versions_dir(ctx)?;
+        let versions = self.versions_dir(ctx)?;
         let entries = match fs::read_dir(&versions) {
             Ok(entries) => entries,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),

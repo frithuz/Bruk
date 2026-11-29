@@ -961,6 +961,7 @@ version = "0.0.0"
 dependencies = [
  "agent-client-protocol",
  "base64 0.22.1",
+ "chrono",
  "factory-module-api",
  "flate2",
  "futures",

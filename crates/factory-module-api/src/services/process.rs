@@ -53,6 +53,11 @@ pub struct ProcessSpec {
     /// ASCII case (`npm_config_` also removes `NPM_CONFIG_REGISTRY`), as npm and pnpm read both.
     #[serde(default)]
     pub env_remove_prefixes: Vec<String>,
+    /// Kept even when one of [`ProcessSpec::env_remove_prefixes`] matches, ignoring ASCII case
+    /// (`PNPM_CONFIG_HOME` while every other `pnpm_config_` variable goes).
+    /// [`ProcessSpec::env_remove`] still removes them.
+    #[serde(default)]
+    pub env_keep: Vec<String>,
     /// The process group is stopped after this long.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
@@ -71,6 +76,7 @@ impl ProcessSpec {
             env: BTreeMap::new(),
             env_remove: Vec::new(),
             env_remove_prefixes: Vec::new(),
+            env_keep: Vec::new(),
             timeout_secs: None,
             stdin_bytes: None,
         }
@@ -83,13 +89,17 @@ impl ProcessSpec {
         self
     }
 
-    /// Whether [`ProcessSpec::env_remove`] or [`ProcessSpec::env_remove_prefixes`] remove `name`.
+    /// Whether [`ProcessSpec::env_remove`] or [`ProcessSpec::env_remove_prefixes`] remove `name`
+    /// (the prefixes sparing [`ProcessSpec::env_keep`]).
     pub fn removes_var(&self, name: &str) -> bool {
         self.env_remove.iter().any(|removed| removed == name)
-            || self.env_remove_prefixes.iter().any(|prefix| {
+            || (self.env_remove_prefixes.iter().any(|prefix| {
                 name.len() >= prefix.len()
                     && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-            })
+            }) && !self
+                .env_keep
+                .iter()
+                .any(|kept| kept.eq_ignore_ascii_case(name)))
     }
 
     /// The program's file name, for messages.
@@ -109,6 +119,7 @@ setters!(ProcessSpec {
     with_env_mode(env_mode): exact ProcessEnvMode;
     with_env_remove(env_remove): push String;
     with_env_remove_prefix(env_remove_prefixes): push String;
+    with_env_keep(env_keep): push String;
     with_timeout_secs(timeout_secs): some_exact u64;
     with_stdin_bytes(stdin_bytes): some Vec<u8>;
 });
@@ -265,6 +276,20 @@ mod tests {
         assert!(spec.removes_var("NPM_CONFIG_REGISTRY"));
         assert!(!spec.removes_var("npm_conf"));
         assert!(!spec.removes_var("node_options"));
+    }
+
+    #[test]
+    fn kept_variables_survive_the_prefixes_but_not_an_exact_removal() {
+        let spec = ProcessSpec::new("pnpm")
+            .with_env_remove_prefix("pnpm_config_")
+            .with_env_keep("PNPM_CONFIG_HOME");
+        assert!(!spec.removes_var("PNPM_CONFIG_HOME"));
+        assert!(!spec.removes_var("pnpm_config_home"));
+        assert!(spec.removes_var("PNPM_CONFIG_STORE_DIR"));
+        assert!(
+            spec.with_env_remove("PNPM_CONFIG_HOME")
+                .removes_var("PNPM_CONFIG_HOME")
+        );
     }
 
     #[test]
