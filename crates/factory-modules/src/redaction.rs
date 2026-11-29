@@ -4,8 +4,10 @@
 //! stream goes through its own [`StreamingRedactor`], which holds back the end of the stream until
 //! it knows no secret continues there. A stream is flushed only at its own boundary
 //! ([`AgentEvent::MessageBoundary`], [`AgentEvent::ThoughtBoundary`]) and when the turn ends;
-//! metadata (usage, tool calls, plans, mode changes) never flushes either. Everything else is
-//! redacted field by field.
+//! metadata (usage, tool calls, plans, mode changes) never flushes either. Text that arrives
+//! outside a turn, like a reopened session's replayed history, is closed off when the session has
+//! opened and before each turn, so it never ends up in a turn's reply. Everything else is redacted
+//! field by field.
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -168,6 +170,13 @@ impl EventRedactor {
         (out, std::mem::take(&mut self.turn_text))
     }
 
+    /// Closes the streams that text from outside a turn left open (a reopened session's replayed
+    /// history, say) and returns their held-back ends and boundaries. That text is shown, but it
+    /// isn't part of the next turn's reply.
+    pub(crate) fn close_streams(&mut self) -> Vec<AgentEvent> {
+        self.finish_turn().0
+    }
+
     /// `err` with secrets removed from every message in it.
     pub(crate) fn error(&self, err: AgentError) -> AgentError {
         self.via_json(&err)
@@ -259,6 +268,19 @@ mod tests {
         assert!(events.contains(&AgentEvent::MessageBoundary));
         assert_eq!(text, "done");
         assert!(redactor.finish_turn().0.is_empty());
+    }
+
+    #[test]
+    fn text_from_outside_a_turn_is_shown_but_left_out_of_its_reply() {
+        let mut redactor = redactor();
+        assert!(shown(&redactor.event(AgentEvent::message("an earlier reply"))).is_empty());
+        let closed = redactor.close_streams();
+        assert_eq!(shown(&closed), "an earlier reply");
+        assert_eq!(closed.last(), Some(&AgentEvent::MessageBoundary));
+        assert!(redactor.close_streams().is_empty());
+
+        redactor.event(AgentEvent::message("this turn's reply"));
+        assert_eq!(redactor.finish_turn().1, "this turn's reply");
     }
 
     #[test]

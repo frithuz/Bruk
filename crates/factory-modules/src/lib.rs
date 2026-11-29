@@ -44,6 +44,8 @@ pub mod policy;
 mod process;
 mod redaction;
 #[cfg(test)]
+mod redaction_tests;
+#[cfg(test)]
 mod sandbox_tests;
 mod session;
 mod settings;

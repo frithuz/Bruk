@@ -40,7 +40,7 @@ const MODES: [SandboxMode; 3] = [
 const CLAUDE: ClaudeSandbox = ClaudeSandbox::new(true);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Agent {
+pub(crate) enum Agent {
     Claude,
     Codex,
     Antigravity,
@@ -188,30 +188,36 @@ impl Module for AgentModule {
     }
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     _home: tempfile::TempDir,
     host: ModuleHost,
-    fake: FakeAcpAgent,
+    pub(crate) fake: FakeAcpAgent,
     agent: Agent,
     /// A git repository with a committed `README.md`.
     workspace: PathBuf,
 }
 
-fn fixture<F>(agent: Agent, turn: F) -> Fixture
+pub(crate) fn fixture<F>(agent: Agent, turn: F) -> Fixture
 where
     F: Fn(&mut FakeTurn) -> FakeTurnEnd + Send + Sync + 'static,
 {
+    fixture_with(agent, |fake| fake.on_prompt(turn))
+}
+
+/// A fixture whose fake agent `configure` sets up further, its turns included.
+pub(crate) fn fixture_with(
+    agent: Agent,
+    configure: impl FnOnce(FakeAcpAgent) -> FakeAcpAgent,
+) -> Fixture {
     let (current, modes) = agent.modes();
     let choices: Vec<Value> = modes
         .iter()
         .map(|mode| json!({ "value": mode, "name": mode }))
         .collect();
-    let fake = FakeAcpAgent::new()
-        .with_config_options(json!([{
-            "id": "mode", "name": "Mode", "category": "mode", "type": "select",
-            "currentValue": current, "options": choices,
-        }]))
-        .on_prompt(turn);
+    let fake = configure(FakeAcpAgent::new().with_config_options(json!([{
+        "id": "mode", "name": "Mode", "category": "mode", "type": "select",
+        "currentValue": current, "options": choices,
+    }])));
     let home = tempfile::tempdir().unwrap();
     let workspace = home.path().join("repo");
     std::fs::create_dir(&workspace).unwrap();
@@ -235,7 +241,7 @@ where
 }
 
 impl Fixture {
-    fn request(&self, mode: SandboxMode) -> SessionRequest {
+    pub(crate) fn request(&self, mode: SandboxMode) -> SessionRequest {
         SessionRequest::new(
             AgentProviderId::from_static(self.agent.id()),
             &self.workspace,
@@ -244,7 +250,10 @@ impl Fixture {
         .with_isolated_worktree(true)
     }
 
-    fn open(&self, request: SessionRequest) -> (HostSession, Arc<Mutex<Vec<AgentEvent>>>) {
+    pub(crate) fn open(
+        &self,
+        request: SessionRequest,
+    ) -> (HostSession, Arc<Mutex<Vec<AgentEvent>>>) {
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink_events = Arc::clone(&events);
         let session = self

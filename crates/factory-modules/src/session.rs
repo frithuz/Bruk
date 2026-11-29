@@ -235,7 +235,9 @@ pub struct Refusal {
 pub struct TurnOutcome {
     pub stop_reason: StopReason,
     pub usage: Option<UsageReport>,
-    /// The agent's reply, redacted: what Bruk stores, rather than the chunks joined together.
+    /// The agent's reply in this turn, redacted: what Bruk stores, rather than the chunks joined
+    /// together. Text the agent sent outside the turn, like a reopened session's replayed
+    /// history, isn't part of it.
     pub message_text: String,
     /// Every permission request the host refused during the prompt.
     pub refusals: Vec<Refusal>,
@@ -329,8 +331,25 @@ impl HostCallbacks {
         self.emit_locked(&mut state, event);
     }
 
+    /// Starts a turn: closes off whatever arrived since the last one, so the turn's reply text
+    /// is only its own.
     fn begin_turn(&self) {
-        lock(&self.state).refusals.clear();
+        let mut state = lock(&self.state);
+        state.refusals.clear();
+        self.close_streams_locked(&mut state);
+    }
+
+    /// Closes the streams that text from outside a turn left open: shows their held-back ends
+    /// with their boundaries, and leaves that text out of the next turn's reply.
+    fn close_streams(&self) {
+        let mut state = lock(&self.state);
+        self.close_streams_locked(&mut state);
+    }
+
+    fn close_streams_locked(&self, state: &mut CallbackState) {
+        for event in state.redactor.close_streams() {
+            self.sink.on_event(event);
+        }
     }
 
     /// Flushes the streams and returns the turn's reply text and refusals.
@@ -772,6 +791,8 @@ impl ModuleHost {
                 return Err(HostError::Agent(callbacks.redact_error(err)));
             }
         };
+        // A replayed history is complete once the session is open: show all of it now.
+        callbacks.close_streams();
         log::info!(
             target: "bruk::modules",
             "{label} session.opened mode={:?} isolated={} mcp={}",
