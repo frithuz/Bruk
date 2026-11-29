@@ -1,0 +1,1127 @@
+//! Settings pages drawn from a module's declarative [`SettingsSchema`].
+//!
+//! Modules never depend on Bruk's UI: they describe a page as sections of typed fields, read-only
+//! rows, callouts and buttons, and Bruk draws it with its own controls. The same renderer serves
+//! agent settings pages (Preferences › Providers) and, later, the other places modules contribute
+//! settings to (Preferences › Modules panes, issue backends, step types).
+//!
+//! The form only draws and reports: [`SettingsForm::on_change`] gets a field's new value (or
+//! `None` to go back to its default) and [`SettingsForm::on_action`] an action button's id; the
+//! caller saves and runs them. Text people are still typing lives in [`SettingsFormState`],
+//! which the caller creates once, outside anything drawn again, so it survives redraws.
+//!
+//! Test ids start with the form's prefix: `<prefix>-<field>` is a field's control (its switch,
+//! pop-up button or text box), `<prefix>-<field>-save` saves typed text,
+//! `<prefix>-<field>-option-<value>` is a choice, `<prefix>-action-<id>` a button,
+//! `<prefix>-notice-<id>` a callout, `<prefix>-info-<id>` a read-only row and
+//! `<prefix>-section-<id>` a section.
+
+use std::{collections::BTreeMap, rc::Rc};
+
+use factory_module_api::settings::{
+    Field, FieldKind, FieldProblem, InfoRow, Notice, NoticeTone, SelectChoice, SettingAction,
+    SettingsItem, SettingsMap, SettingsSchema, SettingsSection,
+};
+use factory_ui_kit::{icons, palette};
+use nsh_base::{button, input};
+use nsh_core::{file_dialog::OpenDialog, prelude::*};
+use serde_json::Value;
+
+/// What a settings form keeps between redraws: text being typed, which pop-up is open, and which
+/// destructive button is waiting for confirmation. Create it once, outside anything drawn again.
+#[derive(Clone, Copy)]
+pub struct SettingsFormState {
+    drafts: Signal<BTreeMap<String, String>>,
+    errors: Signal<BTreeMap<String, String>>,
+    open_choice: Signal<Option<String>>,
+    confirming: Signal<Option<String>>,
+}
+
+impl SettingsFormState {
+    pub fn new() -> Self {
+        Self {
+            drafts: signal(BTreeMap::new()),
+            errors: signal(BTreeMap::new()),
+            open_choice: signal(None),
+            confirming: signal(None),
+        }
+    }
+}
+
+impl Default for SettingsFormState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+type OnChange = Rc<dyn Fn(&str, Option<Value>)>;
+type OnAction = Rc<dyn Fn(&str)>;
+
+/// A settings page drawn from a schema.
+pub struct SettingsForm {
+    prefix: String,
+    schema: SettingsSchema,
+    values: SettingsMap,
+    problems: Vec<FieldProblem>,
+    action_running: Option<String>,
+    disabled: bool,
+    state: SettingsFormState,
+    on_change: OnChange,
+    on_action: OnAction,
+}
+
+impl SettingsForm {
+    /// A form for `schema` showing the saved `values` (defaults are filled in for drawing).
+    pub fn new(
+        prefix: impl Into<String>,
+        schema: SettingsSchema,
+        values: SettingsMap,
+        state: SettingsFormState,
+    ) -> Self {
+        Self {
+            prefix: prefix.into(),
+            schema,
+            values,
+            problems: Vec::new(),
+            action_running: None,
+            disabled: false,
+            state,
+            on_change: Rc::new(|_, _| {}),
+            on_action: Rc::new(|_| {}),
+        }
+    }
+
+    /// Values that weren't saved, shown under their fields.
+    pub fn problems(mut self, problems: Vec<FieldProblem>) -> Self {
+        self.problems = problems;
+        self
+    }
+
+    /// The action button whose call hasn't finished.
+    pub fn action_running(mut self, action: Option<String>) -> Self {
+        self.action_running = action;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Called with a field's id and its new value, or `None` to clear it back to its default.
+    pub fn on_change(mut self, f: impl Fn(&str, Option<Value>) + 'static) -> Self {
+        self.on_change = Rc::new(f);
+        self
+    }
+
+    /// Called with an action button's id once it is pressed (and confirmed, when destructive).
+    pub fn on_action(mut self, f: impl Fn(&str) + 'static) -> Self {
+        self.on_action = Rc::new(f);
+        self
+    }
+
+    /// The page: one card per section that has something to show.
+    pub fn render(self) -> AnyElement {
+        let form = Rc::new(self);
+        let resolved = form.schema.resolve(&form.values);
+        let mut page = view().gap(px(14.0));
+        for section in &form.schema.sections {
+            let visible: Vec<&SettingsItem> = section
+                .items
+                .iter()
+                .filter(|item| SettingsSchema::is_visible(item, &resolved))
+                .collect();
+            if visible.is_empty() {
+                continue;
+            }
+            page = page.child(form.section(section, &visible, &resolved));
+        }
+        page.into_element()
+    }
+
+    fn id(&self, rest: &str) -> String {
+        format!("{}-{rest}", self.prefix)
+    }
+
+    fn key(&self, field: &str) -> String {
+        format!("{}/{field}", self.prefix)
+    }
+
+    fn section(
+        self: &Rc<Self>,
+        section: &SettingsSection,
+        items: &[&SettingsItem],
+        resolved: &SettingsMap,
+    ) -> View {
+        let mut card = card(&section.title).test_id(&self.id(&format!("section-{}", section.id)));
+        if let Some(description) = &section.description {
+            card = card.child(
+                view().px(px(16.0)).pb(px(10.0)).mt(px(-4.0)).child(
+                    text(description.clone())
+                        .text_size(px(11.5))
+                        .text_color(palette::text_muted()),
+                ),
+            );
+        }
+        for item in items {
+            card = card.child(card_divider()).child(match item {
+                SettingsItem::Field(field) => self.field(field, resolved.get(&field.id)),
+                SettingsItem::InfoRow(row) => self.info_row(row),
+                SettingsItem::Notice(notice) => view()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .child(notice_banner(
+                        notice,
+                        &self.id(&format!("notice-{}", notice.id)),
+                    ))
+                    .into_element(),
+                SettingsItem::Action(action) => self.action(action),
+                _ => view().into_element(),
+            });
+        }
+        card
+    }
+
+    fn info_row(&self, row: &InfoRow) -> AnyElement {
+        let mut value = text(row.value.clone())
+            .text_size(px(12.5))
+            .text_color(match row.tone {
+                Some(NoticeTone::Warning) => palette::warning_text(),
+                Some(NoticeTone::Error) => palette::destructive_text(),
+                _ => palette::text_primary(),
+            });
+        if row.monospace {
+            value = value.app_class("font-mono");
+        }
+        view()
+            .test_id(&self.id(&format!("info-{}", row.id)))
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .px(px(16.0))
+            .py(px(11.0))
+            .child(row_label(&row.label))
+            .child(view().flex_1().min_w(px(0.0)).child(value))
+            .into_element()
+    }
+
+    fn action(self: &Rc<Self>, action: &SettingAction) -> AnyElement {
+        let id = action.id.clone();
+        let busy = self.action_running.as_deref() == Some(action.id.as_str());
+        let any_busy = self.action_running.is_some();
+        let confirming = self.state.confirming;
+        let key = self.key(&format!("action:{id}"));
+        let label = if busy {
+            format!("{}\u{2026}", action.label)
+        } else {
+            action.label.clone()
+        };
+        let on_action = self.on_action.clone();
+        let destructive = action.destructive;
+        let press_key = key.clone();
+        let press_id = id.clone();
+        let press = move || {
+            if destructive {
+                confirming.set(Some(press_key.clone()));
+            } else {
+                on_action(&press_id);
+            }
+        };
+        let mut left = view().flex_1().min_w(px(0.0)).gap(px(2.0));
+        if let Some(description) = &action.description {
+            left = left.child(
+                text(description.clone())
+                    .text_size(px(11.5))
+                    .text_color(palette::text_muted()),
+            );
+        }
+        let confirm_key = key.clone();
+        let confirm_id = id.clone();
+        let on_confirm = self.on_action.clone();
+        let confirm_label = action.label.clone();
+        let confirm_test = self.id(&format!("action-{id}-confirm"));
+        view()
+            .px(px(16.0))
+            .py(px(10.0))
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(left)
+                    .child(
+                        action_button(label, destructive, press)
+                            .test_id(&self.id(&format!("action-{id}")))
+                            .accessibility_label(action.label.clone())
+                            .disabled(self.disabled || any_busy),
+                    ),
+            )
+            .child(when(
+                move || confirming.get().as_deref() == Some(confirm_key.as_str()),
+                move || {
+                    let on_confirm = on_confirm.clone();
+                    let confirm_id = confirm_id.clone();
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            text(format!("{confirm_label}? This can't be undone."))
+                                .text_size(px(12.0))
+                                .text_color(palette::text_secondary()),
+                        )
+                        .child(secondary_button("Cancel".to_owned(), move || {
+                            confirming.set(None)
+                        }))
+                        .child(
+                            action_button(confirm_label.clone(), true, move || {
+                                confirming.set(None);
+                                on_confirm(&confirm_id);
+                            })
+                            .test_id(&confirm_test),
+                        )
+                },
+            ))
+            .into_element()
+    }
+
+    fn problem_for(&self, field: &Field) -> Option<String> {
+        self.problems
+            .iter()
+            .find(|problem| problem.field == field.id)
+            .map(|problem| format!("{} {}", field.label, problem.message))
+    }
+
+    fn field(self: &Rc<Self>, field: &Field, value: Option<&Value>) -> AnyElement {
+        let problem = self.problem_for(field);
+        let control = match &field.kind {
+            FieldKind::Bool => return self.bool_field(field, value, problem),
+            FieldKind::Choice {
+                options,
+                allow_custom,
+            } => return self.choice_field(field, options, *allow_custom, value, problem),
+            FieldKind::Text {
+                multiline: true, ..
+            }
+            | FieldKind::StringList
+            | FieldKind::Json { .. } => return self.multiline_field(field, value, problem),
+            _ => self.inline_text_control(field, value),
+        };
+        field_row(field, control, problem)
+    }
+
+    fn bool_field(
+        &self,
+        field: &Field,
+        value: Option<&Value>,
+        problem: Option<String>,
+    ) -> AnyElement {
+        let on = value.and_then(Value::as_bool).unwrap_or(false);
+        let on_change = self.on_change.clone();
+        let id = field.id.clone();
+        let control = switch(field.label.clone(), on, move || {
+            on_change(&id, Some(Value::Bool(!on)))
+        })
+        .test_id(&self.id(&field.id))
+        .disabled(self.disabled);
+        field_row(field, control, problem)
+    }
+
+    fn choice_field(
+        self: &Rc<Self>,
+        field: &Field,
+        options: &[SelectChoice],
+        allow_custom: bool,
+        value: Option<&Value>,
+        problem: Option<String>,
+    ) -> AnyElement {
+        let current = value.and_then(Value::as_str).unwrap_or_default().to_owned();
+        let shown = options
+            .iter()
+            .find(|option| option.value == current)
+            .map_or_else(
+                || {
+                    if current.is_empty() {
+                        "Choose\u{2026}".to_owned()
+                    } else {
+                        current.clone()
+                    }
+                },
+                |option| option.label.clone(),
+            );
+        let open = self.state.open_choice;
+        let key = self.key(&field.id);
+        let toggle_key = key.clone();
+        let pop_up = button()
+            .test_id(&self.id(&field.id))
+            .accessibility_label(field.label.clone())
+            .disabled(self.disabled)
+            .on_press(move || {
+                if open.get().as_deref() == Some(toggle_key.as_str()) {
+                    open.set(None);
+                } else {
+                    open.set(Some(toggle_key.clone()));
+                }
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::control_bg())
+            .hover(|s| s.bg(palette::subtle_surface_bg()))
+            .active(|s| s.opacity(0.8))
+            .disabled_style(|s| s.opacity(0.5))
+            .child(
+                text(shown)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette::text_primary()),
+            )
+            .child(icons::caret_down(palette::text_muted()));
+
+        let form = self.clone();
+        let field_for_list = field.clone();
+        let options = options.to_vec();
+        let list_key = key.clone();
+        view()
+            .child(field_row(field, pop_up, problem))
+            .child(when(
+                move || open.get().as_deref() == Some(list_key.as_str()),
+                move || form.choice_list(&field_for_list, &options, allow_custom, &current),
+            ))
+            .into_element()
+    }
+
+    fn choice_list(
+        self: &Rc<Self>,
+        field: &Field,
+        options: &[SelectChoice],
+        allow_custom: bool,
+        current: &str,
+    ) -> AnyElement {
+        let open = self.state.open_choice;
+        let mut list = view()
+            .mx(px(16.0))
+            .mb(px(12.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::card_inset_bg())
+            .overflow_hidden();
+        for (group, members) in grouped(options) {
+            if let Some(group) = group {
+                list = list.child(
+                    view().px(px(12.0)).pt(px(8.0)).pb(px(4.0)).child(
+                        text(group)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::text_muted()),
+                    ),
+                );
+            }
+            for option in members {
+                let selected = option.value == current;
+                let on_change = self.on_change.clone();
+                let id = field.id.clone();
+                let value = option.value.clone();
+                let mut row = button()
+                    .test_id(&self.id(&format!("{}-option-{}", field.id, option.value)))
+                    .accessibility_label(option.label.clone())
+                    .on_press(move || {
+                        open.set(None);
+                        on_change(&id, Some(Value::String(value.clone())));
+                    })
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .hover(|s| s.bg(palette::subtle_surface_bg()))
+                    .active(|s| s.opacity(0.8))
+                    .child(view().w(px(14.0)).child(when(
+                        move || selected,
+                        || icons::check(palette::nav_active_bg()),
+                    )))
+                    .child(
+                        text(option.label.clone())
+                            .text_size(px(12.5))
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(palette::text_primary()),
+                    );
+                if let Some(description) = &option.description {
+                    row = row.child(view().flex_1()).child(
+                        text(description.clone())
+                            .text_size(px(11.5))
+                            .text_color(palette::text_muted()),
+                    );
+                }
+                list = list.child(row);
+            }
+        }
+        if allow_custom {
+            let key = self.key(&format!("{}#custom", field.id));
+            let drafts = self.state.drafts;
+            let errors = self.state.errors;
+            let is_custom = !current.is_empty() && !options.iter().any(|o| o.value == current);
+            let initial = if is_custom {
+                current.to_owned()
+            } else {
+                String::new()
+            };
+            let value_key = key.clone();
+            let change_key = key.clone();
+            let use_key = key.clone();
+            let on_change = self.on_change.clone();
+            let id = field.id.clone();
+            let label = field.label.clone();
+            let use_value = Rc::new(move || {
+                let typed = drafts
+                    .with_untracked(|d| d.get(&use_key).cloned())
+                    .unwrap_or_default();
+                let typed = typed.trim().to_owned();
+                if typed.is_empty() {
+                    errors.update(|e| {
+                        e.insert(use_key.clone(), format!("Type a value for {label}."));
+                    });
+                    return;
+                }
+                drafts.update(|d| {
+                    d.remove(&use_key);
+                });
+                errors.update(|e| {
+                    e.remove(&use_key);
+                });
+                open.set(None);
+                on_change(&id, Some(Value::String(typed)));
+            });
+            let submit = use_value.clone();
+            let error_key = key.clone();
+            list = list.child(card_divider()).child(
+                view()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                text_box(self.id(&format!("{}-custom", field.id)))
+                                    .value(move || {
+                                        drafts
+                                            .with(|d| d.get(&value_key).cloned())
+                                            .unwrap_or_else(|| initial.clone())
+                                    })
+                                    .on_change(move |text: &str| {
+                                        drafts.update(|d| {
+                                            d.insert(change_key.clone(), text.to_owned());
+                                        })
+                                    })
+                                    .on_submit(move |_: &str| submit())
+                                    .placeholder("Another value")
+                                    .app_class("font-mono")
+                                    .flex_1(),
+                            )
+                            .child(
+                                secondary_button("Use".to_owned(), move || use_value())
+                                    .test_id(&self.id(&format!("{}-custom-use", field.id))),
+                            ),
+                    )
+                    .child(local_error(errors, error_key)),
+            );
+        }
+        list.into_element()
+    }
+
+    /// A one-line text box beside the label, with Save while what's typed differs from what's
+    /// saved (and Choose… for paths).
+    fn inline_text_control(self: &Rc<Self>, field: &Field, value: Option<&Value>) -> AnyElement {
+        let saved = text_of(&field.kind, value);
+        let key = self.key(&field.id);
+        let drafts = self.state.drafts;
+        let commit = self.committer(field);
+        let submit = commit.clone();
+        let save = commit.clone();
+        let value_key = key.clone();
+        let change_key = key.clone();
+        let dirty_key = key.clone();
+        let shown = saved.clone();
+        let placeholder = match &field.kind {
+            FieldKind::Text { placeholder, .. } => placeholder.clone().unwrap_or_default(),
+            _ => field
+                .default
+                .as_ref()
+                .map(|default| text_of(&field.kind, Some(default)))
+                .unwrap_or_default(),
+        };
+        let mut box_ = text_box(self.id(&field.id))
+            .value(move || {
+                drafts
+                    .with(|d| d.get(&value_key).cloned())
+                    .unwrap_or_else(|| shown.clone())
+            })
+            .on_change(move |text: &str| {
+                drafts.update(|d| {
+                    d.insert(change_key.clone(), text.to_owned());
+                })
+            })
+            .on_submit(move |_: &str| submit())
+            .placeholder(placeholder)
+            .w(px(220.0))
+            .disabled(self.disabled);
+        if matches!(
+            field.kind,
+            FieldKind::Path { .. } | FieldKind::Integer { .. } | FieldKind::Number { .. }
+        ) {
+            box_ = box_.app_class("font-mono");
+        }
+        let mut row = view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(box_)
+            .child(when(
+                move || drafts.with(|d| d.get(&dirty_key).is_some_and(|draft| *draft != saved)),
+                {
+                    let test_id = self.id(&format!("{}-save", field.id));
+                    move || {
+                        let save = save.clone();
+                        secondary_button("Save".to_owned(), move || save()).test_id(&test_id)
+                    }
+                },
+            ));
+        if let FieldKind::Path { pick_directory } = field.kind {
+            let on_change = self.on_change.clone();
+            let id = field.id.clone();
+            let title = field.label.clone();
+            row = row.child(
+                secondary_button("Choose\u{2026}".to_owned(), move || {
+                    let dialog = if pick_directory {
+                        OpenDialog::folders()
+                    } else {
+                        OpenDialog::files()
+                    };
+                    let answer = pick_paths(dialog.title(title.clone()).button_label("Choose"));
+                    let on_change = on_change.clone();
+                    let id = id.clone();
+                    Owner::detached().run(|| {
+                        spawn(async move {
+                            if let Ok(Some(paths)) = answer.await
+                                && let Some(path) = paths.into_iter().next()
+                            {
+                                on_change(&id, Some(Value::String(path.display().to_string())));
+                            }
+                        });
+                    });
+                })
+                .test_id(&self.id(&format!("{}-choose", field.id)))
+                .disabled(self.disabled),
+            );
+        }
+        let errors = self.state.errors;
+        view()
+            .gap(px(4.0))
+            .items_end()
+            .child(row)
+            .child(local_error(errors, key))
+            .into_element()
+    }
+
+    /// A text box under the label, for long text, lists (one per line) and JSON.
+    fn multiline_field(
+        self: &Rc<Self>,
+        field: &Field,
+        value: Option<&Value>,
+        problem: Option<String>,
+    ) -> AnyElement {
+        let saved = text_of(&field.kind, value);
+        let key = self.key(&field.id);
+        let drafts = self.state.drafts;
+        let errors = self.state.errors;
+        let save = self.committer(field);
+        let value_key = key.clone();
+        let change_key = key.clone();
+        let dirty_key = key.clone();
+        let shown = saved.clone();
+        let hint = match field.kind {
+            FieldKind::StringList => Some("One per line."),
+            FieldKind::Json { .. } => Some("JSON."),
+            _ => None,
+        };
+        let test_id = self.id(&format!("{}-save", field.id));
+        let mut box_ = text_box(self.id(&field.id))
+            .multiline(true)
+            .value(move || {
+                drafts
+                    .with(|d| d.get(&value_key).cloned())
+                    .unwrap_or_else(|| shown.clone())
+            })
+            .on_change(move |text: &str| {
+                drafts.update(|d| {
+                    d.insert(change_key.clone(), text.to_owned());
+                })
+            })
+            .min_h(px(64.0))
+            .disabled(self.disabled);
+        if !matches!(field.kind, FieldKind::Text { .. }) {
+            box_ = box_.app_class("font-mono");
+        }
+        let mut head = view().gap(px(2.0)).child(
+            text(field.label.clone())
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::text_primary()),
+        );
+        let description = match (&field.description, hint) {
+            (Some(description), Some(hint)) => Some(format!("{description} {hint}")),
+            (Some(description), None) => Some(description.clone()),
+            (None, hint) => hint.map(str::to_owned),
+        };
+        if let Some(description) = description {
+            head = head.child(
+                text(description)
+                    .text_size(px(11.5))
+                    .text_color(palette::text_muted()),
+            );
+        }
+        view()
+            .px(px(16.0))
+            .py(px(12.0))
+            .gap(px(8.0))
+            .child(head)
+            .child(box_)
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(view().flex_1().child(local_error(errors, key)))
+                    .child(when(
+                        move || {
+                            drafts.with(|d| d.get(&dirty_key).is_some_and(|draft| *draft != saved))
+                        },
+                        move || {
+                            let save = save.clone();
+                            secondary_button("Save".to_owned(), move || save()).test_id(&test_id)
+                        },
+                    )),
+            )
+            .child(problem_text(problem))
+            .into_element()
+    }
+
+    /// Saves what was typed into `field`, once it parses and fits the field.
+    fn committer(&self, field: &Field) -> Rc<dyn Fn()> {
+        let key = self.key(&field.id);
+        let drafts = self.state.drafts;
+        let errors = self.state.errors;
+        let on_change = self.on_change.clone();
+        let field = field.clone();
+        Rc::new(move || {
+            let Some(typed) = drafts.with_untracked(|d| d.get(&key).cloned()) else {
+                return;
+            };
+            match parse_text(&field.kind, &typed) {
+                Ok(value) => {
+                    if let Some(value) = &value
+                        && let Err(message) = field.kind.check(value)
+                    {
+                        let message = format!("{} {message}", field.label);
+                        errors.update(|e| {
+                            e.insert(key.clone(), message);
+                        });
+                        return;
+                    }
+                    drafts.update(|d| {
+                        d.remove(&key);
+                    });
+                    errors.update(|e| {
+                        e.remove(&key);
+                    });
+                    on_change(&field.id, value);
+                }
+                Err(message) => {
+                    let message = format!("{} {message}", field.label);
+                    errors.update(|e| {
+                        e.insert(key.clone(), message);
+                    });
+                }
+            }
+        })
+    }
+}
+
+/// `options` by group, in the order each group first appears, ungrouped options first.
+fn grouped(options: &[SelectChoice]) -> Vec<(Option<String>, Vec<&SelectChoice>)> {
+    let mut groups: Vec<(Option<String>, Vec<&SelectChoice>)> = Vec::new();
+    let ungrouped: Vec<&SelectChoice> = options.iter().filter(|o| o.group.is_none()).collect();
+    if !ungrouped.is_empty() {
+        groups.push((None, ungrouped));
+    }
+    for option in options.iter().filter(|o| o.group.is_some()) {
+        match groups.iter_mut().find(|(group, _)| *group == option.group) {
+            Some((_, members)) => members.push(option),
+            None => groups.push((option.group.clone(), vec![option])),
+        }
+    }
+    groups
+}
+
+/// How a value is shown in a text box.
+fn text_of(kind: &FieldKind, value: Option<&Value>) -> String {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return String::new();
+    };
+    match kind {
+        FieldKind::StringList => value
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .map_or_else(|| item.to_string(), str::to_owned)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default(),
+        FieldKind::Json { .. } => serde_json::to_string_pretty(value).unwrap_or_default(),
+        _ => value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned),
+    }
+}
+
+/// What text typed into a field means: `None` (back to the default) when it's empty, otherwise
+/// the value, or why it isn't one. The message reads after the field's label.
+fn parse_text(kind: &FieldKind, typed: &str) -> Result<Option<Value>, String> {
+    let trimmed = typed.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value = match kind {
+        FieldKind::Integer { .. } => Value::from(
+            trimmed
+                .parse::<i64>()
+                .map_err(|_| "has to be a whole number".to_owned())?,
+        ),
+        FieldKind::Number { .. } => {
+            let number = trimmed
+                .parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .ok_or_else(|| "has to be a number".to_owned())?;
+            Value::Number(number)
+        }
+        FieldKind::StringList => Value::Array(
+            typed
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| Value::String(line.to_owned()))
+                .collect(),
+        ),
+        FieldKind::Json { .. } => {
+            serde_json::from_str(trimmed).map_err(|err| format!("isn't valid JSON ({err})"))?
+        }
+        FieldKind::Text {
+            multiline: true, ..
+        } => Value::String(typed.to_owned()),
+        _ => Value::String(trimmed.to_owned()),
+    };
+    Ok(Some(value))
+}
+
+// --- Building blocks, shared with the pages that hold a form --------------------------------
+
+/// A titled card, like the other Preferences cards.
+pub fn card(title: &str) -> View {
+    view()
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_bg())
+        .overflow_hidden()
+        .child(
+            view().px(px(16.0)).py(px(10.0)).child(
+                text(title.to_owned())
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_secondary()),
+            ),
+        )
+}
+
+pub fn card_divider() -> impl IntoElement {
+    view().h(px(1.0)).w_full().bg(palette::divider_color())
+}
+
+/// The muted label of a read-only row.
+pub fn row_label(label: &str) -> impl IntoElement {
+    view().w(px(148.0)).flex_shrink_0().child(
+        text(label.to_owned())
+            .text_size(px(13.0))
+            .text_color(palette::text_muted()),
+    )
+}
+
+/// A read-only row: a label and a value.
+pub fn value_row(label: &str, value: String, monospace: bool) -> View {
+    let mut shown = text(value)
+        .text_size(px(12.5))
+        .text_color(palette::text_primary());
+    if monospace {
+        shown = shown.app_class("font-mono");
+    }
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(16.0))
+        .py(px(11.0))
+        .child(row_label(label))
+        .child(view().flex_1().min_w(px(0.0)).child(shown))
+}
+
+/// A field's label and description on the left, its control on the right, and what's wrong
+/// with it underneath.
+fn field_row(field: &Field, control: impl IntoElement, problem: Option<String>) -> AnyElement {
+    let mut left = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
+        text(field.label.clone())
+            .text_size(px(13.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette::text_primary()),
+    );
+    if let Some(description) = &field.description {
+        left = left.child(
+            text(description.clone())
+                .text_size(px(11.5))
+                .text_color(palette::text_muted()),
+        );
+    }
+    view()
+        .px(px(16.0))
+        .py(px(12.0))
+        .gap(px(6.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(16.0))
+                .child(left)
+                .child(control),
+        )
+        .child(problem_text(problem))
+        .into_element()
+}
+
+fn problem_text(problem: Option<String>) -> AnyElement {
+    match problem {
+        Some(problem) => text(problem)
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette::destructive_text())
+            .into_element(),
+        None => view().into_element(),
+    }
+}
+
+fn local_error(errors: Signal<BTreeMap<String, String>>, key: String) -> impl IntoElement {
+    let shown_key = key.clone();
+    when(
+        move || errors.with(|e| e.contains_key(&key)),
+        move || {
+            let key = shown_key.clone();
+            text(move || errors.with(|e| e.get(&key).cloned()).unwrap_or_default())
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::destructive_text())
+        },
+    )
+}
+
+fn text_box(test_id: String) -> nsh_core::element::Input {
+    input()
+        .test_id(&test_id)
+        .px(px(9.0))
+        .py(px(6.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_inset_bg())
+        .rounded(px(7.0))
+        .text_color(palette::text_primary())
+}
+
+/// A macOS-style switch, labelled for VoiceOver and UI tests.
+pub fn switch(label: String, on: bool, on_toggle: impl Fn() + 'static) -> nsh_base::ButtonElement {
+    button()
+        .accessibility_label(label)
+        .on_press(on_toggle)
+        .w(px(38.0))
+        .h(px(22.0))
+        .p(px(2.0))
+        .rounded_full()
+        .flex_row()
+        .items_center()
+        .justify_start()
+        .bg(if on {
+            palette::nav_active_bg()
+        } else {
+            palette::switch_off_bg()
+        })
+        .active(|s| s.opacity(0.85))
+        .disabled_style(|s| s.opacity(0.5))
+        .child(
+            view()
+                .w(px(18.0))
+                .h(px(18.0))
+                .rounded_full()
+                .bg(palette::nav_active_fg())
+                .ml(if on { px(16.0) } else { px(0.0) }),
+        )
+}
+
+pub fn secondary_button(label: String, on_press: impl Fn() + 'static) -> nsh_base::ButtonElement {
+    button()
+        .on_press(on_press)
+        .px(px(12.0))
+        .py(px(5.5))
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::control_bg())
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .active(|s| s.opacity(0.8))
+        .disabled_style(|s| s.opacity(0.5))
+        .child(
+            text(label)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::text_primary()),
+        )
+}
+
+pub fn primary_button(label: String, on_press: impl Fn() + 'static) -> nsh_base::ButtonElement {
+    button()
+        .on_press(on_press)
+        .px(px(12.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .bg(palette::nav_active_bg())
+        .active(|s| s.opacity(0.8))
+        .disabled_style(|s| s.opacity(0.5))
+        .child(
+            text(label)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::nav_active_fg()),
+        )
+}
+
+/// A button for a settings action; destructive ones are drawn in red.
+fn action_button(
+    label: String,
+    destructive: bool,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    if !destructive {
+        return secondary_button(label, on_press);
+    }
+    button()
+        .on_press(on_press)
+        .px(px(12.0))
+        .py(px(5.5))
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(palette::destructive_text())
+        .bg(palette::control_bg())
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .active(|s| s.opacity(0.8))
+        .disabled_style(|s| s.opacity(0.5))
+        .child(
+            text(label)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::destructive_text()),
+        )
+}
+
+/// A callout: a module's caveat, warning or error, with its link.
+pub fn notice_banner(notice: &Notice, test_id: &str) -> impl IntoElement {
+    let (accent, icon) = match notice.tone {
+        NoticeTone::Warning => (
+            palette::warning_icon(),
+            icons::alert_circle(palette::warning_icon()).into_element(),
+        ),
+        NoticeTone::Error => (
+            palette::destructive_text(),
+            icons::alert_circle(palette::destructive_text()).into_element(),
+        ),
+        _ => (
+            palette::border_color(),
+            icons::info_circle(palette::text_secondary()).into_element(),
+        ),
+    };
+    let mut body = view().flex_1().min_w(px(0.0)).gap(px(3.0)).child(
+        text(notice.title.clone())
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(palette::text_primary()),
+    );
+    if !notice.body.is_empty() {
+        body = body.child(
+            text(notice.body.clone())
+                .text_size(px(12.0))
+                .text_color(palette::text_secondary()),
+        );
+    }
+    if let Some(link) = &notice.link {
+        let url = link.url.clone();
+        body = body.child(
+            button()
+                .accessibility_label(link.label.clone())
+                .on_press(move || {
+                    if url.starts_with("https://") || url.starts_with("http://") {
+                        drop(nsh_core::element::open_url(url.clone()));
+                    }
+                })
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    text(link.label.clone())
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::link_blue()),
+                )
+                .child(icons::external_link(palette::link_blue())),
+        );
+    }
+    view()
+        .test_id(test_id)
+        .flex_row()
+        .items_start()
+        .gap(px(10.0))
+        .p(px(12.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(accent)
+        .bg(palette::card_inset_bg())
+        .child(icon)
+        .child(body)
+}

@@ -9,7 +9,8 @@
 //!
 //! - **Isolation.** The adapter runs with `CLAUDE_CONFIG_DIR` set to a fixed, canonical folder in
 //!   the module's data folder (its keychain item is named from that path), `CLAUDE_CODE_TMPDIR` in
-//!   the module's scratch area, `CLAUDE_AGENT_ACP_PROTOCOL=v1` and a shorter `MCP_TIMEOUT`, with
+//!   the module's scratch area, `CLAUDE_AGENT_ACP_PROTOCOL=v1` and a shorter `MCP_TIMEOUT` (5 s unless
+//!   its settings page says otherwise), with
 //!   `HOME` kept and `CLAUDE_CODE_EXECUTABLE` removed. Every `session/new`, `session/load` and
 //!   `session/resume` passes `settingSources: []` and `strictMcpConfig: true`, so neither the
 //!   user's `~/.claude` nor the repository's settings, hooks, `CLAUDE.md` or `.mcp.json` load, and
@@ -94,6 +95,7 @@ impl Module for ClaudeModule {
         .with_description("Anthropic's Claude, over the Agent Client Protocol.")
         .with_capability(Capability::process())
         .with_capability(Capability::Storage)
+        .with_capability(Capability::Settings)
         .with_capability(Capability::network(NETWORK_HOSTS.iter().copied()))
         .with_agent_provider(AgentProviderId::from_static(PROVIDER_ID))
     }

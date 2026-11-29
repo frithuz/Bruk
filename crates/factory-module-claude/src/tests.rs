@@ -21,7 +21,7 @@ use factory_module_api::{
         McpServerConfig, McpServerState, McpServerTransport, PromptRequest, SandboxMode,
         SessionStartRequest, SignInRequest, ToolKind, UsageReport,
     },
-    services::{ProcessEnvMode, ProcessSpec, SessionEnvToken},
+    services::{ProcessEnvMode, ProcessSpec, SessionEnvToken, SettingsScope},
     testing::{RecordingAuthEvents, RecordingSessionCallbacks, TestHost},
 };
 use serde_json::{Value, json};
@@ -184,6 +184,8 @@ fn the_module_loads_with_only_what_it_needs() {
         [
             Capability::process(),
             Capability::Storage,
+            // Its settings page holds MCP_TIMEOUT, which the adapter is started with.
+            Capability::Settings,
             Capability::network(NETWORK_HOSTS.iter().copied()),
         ]
     );
@@ -254,6 +256,34 @@ fn the_settings_page_is_valid_and_sets_session_defaults() {
     let shown = serde_json::to_string(&schema).unwrap();
     let config_dir = f.config_dir().canonicalize().unwrap();
     assert!(shown.contains(&config_dir.display().to_string()), "{shown}");
+
+    // MCP_TIMEOUT is on the page, 5 s unless changed, and isn't a session option.
+    let timeout = schema
+        .field("mcp_timeout_ms")
+        .expect("the MCP timeout field");
+    assert_eq!(timeout.default, Some(json!(5000)));
+    assert!(timeout.session_option_key.is_none());
+}
+
+#[test]
+fn the_mcp_timeout_from_the_settings_page_reaches_the_adapter() {
+    let f = Fixture::new();
+    f.install(VERSION);
+    f.host
+        .settings()
+        .set_value(SettingsScope::Global, "mcp_timeout_ms", 12_000);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
+    assert_eq!(f.adapter_spec(0).env["MCP_TIMEOUT"], "12000");
+    session.close().unwrap();
+
+    // A value the page wouldn't take falls back to the default.
+    f.host
+        .settings()
+        .set_value(SettingsScope::Global, "mcp_timeout_ms", 50);
+    let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
+    assert_eq!(f.adapter_spec(1).env["MCP_TIMEOUT"], "5000");
+    session.close().unwrap();
 }
 
 #[test]

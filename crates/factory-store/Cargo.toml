@@ -15,6 +15,7 @@ factory-fonts.workspace = true
 factory-github.workspace = true
 factory-logging.workspace = true
 factory-machines.workspace = true
+factory-module-api.workspace = true
 factory-modules.workspace = true
 factory-providers.workspace = true
 factory-runner.workspace = true
@@ -26,6 +27,7 @@ factory-workflows.workspace = true
 log.workspace = true
 nsh-core.workspace = true
 secrecy.workspace = true
+serde_json.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

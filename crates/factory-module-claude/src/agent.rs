@@ -93,7 +93,11 @@ impl ClaudeAgent {
         let home = ClaudeHome::prepare(ctx)?;
         let scratch = Scratch::create(ctx)?;
         let spec = home
-            .apply(launch.process_spec(), scratch.path())
+            .apply(
+                launch.process_spec(),
+                scratch.path(),
+                settings::mcp_timeout_ms(ctx),
+            )
             .with_current_dir(home.config_dir())
             .with_env_mode(ProcessEnvMode::Minimal);
         // Not a session: no mode to set, nothing to price.
@@ -126,14 +130,19 @@ impl ClaudeAgent {
 
     /// The adapter's process for a session.
     fn session_spec(
+        ctx: &ModuleContext,
         launch: &AgentLaunch,
         home: &ClaudeHome,
         scratch: &Scratch,
         request: &SessionStartRequest,
     ) -> ProcessSpec {
-        home.apply(launch.process_spec(), scratch.path())
-            .with_current_dir(&request.working_dir)
-            .with_env_mode(ProcessEnvMode::Session(request.env_token.clone()))
+        home.apply(
+            launch.process_spec(),
+            scratch.path(),
+            settings::mcp_timeout_ms(ctx),
+        )
+        .with_current_dir(&request.working_dir)
+        .with_env_mode(ProcessEnvMode::Session(request.env_token.clone()))
     }
 }
 
@@ -314,7 +323,7 @@ impl AgentProvider for ClaudeAgent {
         let launch = self.installer.launch(ctx)?;
         let home = ClaudeHome::prepare(ctx)?;
         let scratch = Scratch::create(ctx)?;
-        let spec = Self::session_spec(&launch, &home, &scratch, &request);
+        let spec = Self::session_spec(ctx, &launch, &home, &scratch, &request);
         let estimate = login::cost_is_estimate(login::method(ctx).as_deref());
         let adapter = Arc::new(ClaudeAdapter::new(Self::sandbox(ctx), estimate));
         let connection =
