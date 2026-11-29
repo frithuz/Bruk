@@ -17,6 +17,9 @@
 //! - [`sandbox`]: how Claude, Codex and Antigravity carry out Bruk's sandbox modes: the agent's
 //!   mode for each, its settings, and what their permission requests need added for the host's
 //!   policy.
+//! - [`instructions`]: the repository's own instructions (`CLAUDE.md`, `AGENTS.md`), read safely
+//!   from the working directory and added to the system prompt for agents whose isolation keeps
+//!   them from loading the files themselves.
 //! - [`testing`]: a fake ACP agent, for headless tests of the client and the agent modules.
 //! - [`archive`]: unpacking zip and gzip-compressed tar archives without letting anything land
 //!   outside the destination folder.
@@ -27,6 +30,7 @@ pub mod archive;
 pub mod client;
 mod fsutil;
 pub mod install;
+pub mod instructions;
 pub mod registry;
 pub mod sandbox;
 pub mod testing;

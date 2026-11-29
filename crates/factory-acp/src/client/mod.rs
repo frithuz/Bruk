@@ -21,8 +21,9 @@
 //!    [`AcpConnection::logout`].
 //! 4. [`AcpConnection::open_session`] opens a session with `session/new`, `session/resume`
 //!    (preferred when reopening without replaying history) or `session/load` (its replay
-//!    dropped unless asked for), passing the system prompt, the MCP servers, extra folders and
-//!    the adapter's `_meta`, then sets the mode, model, effort and other options with
+//!    dropped unless asked for), passing the system prompt (with the repository's `CLAUDE.md` or
+//!    `AGENTS.md` when the adapter's `repo_instructions` asks for them), the MCP servers, extra
+//!    folders and the adapter's `_meta`, then sets the mode, model, effort and other options with
 //!    `session/set_config_option` every time. A turn that finds the agent in another mode than
 //!    the adapter's (one it switched itself into) puts it back first.
 //!

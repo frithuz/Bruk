@@ -2,8 +2,9 @@
 //!
 //! Every hook has a default that suits an agent following the protocol to the letter, so an
 //! [`AcpAdapter`] only overrides what its agent does differently: the `_meta` it wants on each
-//! session, where its system prompt goes, which mode a sandbox mode maps to, events it reports in
-//! its own way, permission requests that need more structure, and errors it words differently.
+//! session, where its system prompt goes, how it gets the repository's instructions, which mode a
+//! sandbox mode maps to, events it reports in its own way, permission requests that need more
+//! structure, and errors it words differently.
 
 use factory_module_api::{
     agent::{
@@ -15,6 +16,7 @@ use factory_module_api::{
 use serde_json::{Map, Value};
 
 use super::{AgentInfo, RpcError};
+use crate::instructions::RepoInstructions;
 
 /// Permission option ids that keep approving later actions, whatever kind the agent gives them:
 /// Claude's `allow-with-updates` (allow similar commands in a folder), Codex's `allow_for_session`
@@ -205,9 +207,11 @@ pub trait AcpAdapter: Send + Sync {
         Map::new()
     }
 
-    /// Puts Bruk's instructions into the request's params. The default is ACP's own
-    /// `systemPrompt: {mode: "append", content: [...]}`, which Claude and Codex read; Antigravity
-    /// wants `_meta.antigravity.systemPrompt.append` instead (see [`merge_json`]).
+    /// Puts the session's system prompt into the request's params: Bruk's instructions, and the
+    /// repository's when [`repo_instructions`](Self::repo_instructions) has Bruk read them. The
+    /// default is ACP's own `systemPrompt: {mode: "append", content: [...]}`, which Claude and
+    /// Codex read; Antigravity wants `_meta.antigravity.systemPrompt.append` instead (see
+    /// [`merge_json`]).
     fn apply_system_prompt(&self, text: &str, params: &mut Map<String, Value>) {
         params.insert(
             "systemPrompt".to_owned(),
@@ -216,6 +220,18 @@ pub trait AcpAdapter: Send + Sync {
                 "content": [{ "type": "text", "text": text }],
             }),
         );
+    }
+
+    /// How the agent gets the repository's own instructions (`CLAUDE.md`, `AGENTS.md`) when a
+    /// session includes them ([`SessionStartRequest::include_repo_instructions`]). By default Bruk
+    /// adds none. Claude's and Codex's isolation stops them loading their own, so their adapters
+    /// return [`RepoInstructions::read`] with [`CLAUDE_FILES`](crate::instructions::CLAUDE_FILES)
+    /// or [`CODEX_FILES`](crate::instructions::CODEX_FILES), and on every open the client adds the
+    /// file after Bruk's instructions in what [`apply_system_prompt`](Self::apply_system_prompt)
+    /// gets. Antigravity loads its own ([`RepoInstructions::loaded_by_agent`]). See
+    /// [`crate::instructions`].
+    fn repo_instructions(&self) -> RepoInstructions {
+        RepoInstructions::Unmanaged
     }
 
     /// The mode a session's [`SandboxMode`](factory_module_api::agent::SandboxMode) maps to, set as
