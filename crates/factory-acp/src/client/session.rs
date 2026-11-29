@@ -116,6 +116,8 @@ struct State {
     modes: Option<Modes>,
     usage: UsageTracker,
     turn: Option<Turn>,
+    /// The agent was seen in another mode than the session's since it was last put back.
+    mode_drift_reported: bool,
 }
 
 impl State {
@@ -147,6 +149,21 @@ impl State {
         {
             option.current_value = mode_id.to_owned();
         }
+    }
+
+    /// The agent's current mode, when it has modes.
+    fn current_mode(&self) -> Option<String> {
+        self.modes
+            .as_ref()
+            .map(|modes| modes.current.clone())
+            .or_else(|| {
+                self.options
+                    .iter()
+                    .find(|option| {
+                        option.category.as_deref() == Some("mode") || option.id == "mode"
+                    })
+                    .map(|option| option.current_value.clone())
+            })
     }
 
     fn option_value(&self, id: &str) -> Option<String> {
@@ -224,6 +241,9 @@ pub(crate) struct SessionCore {
     id: OnceLock<String>,
     callbacks: Arc<dyn AgentSessionCallbacks>,
     mcp_servers: Vec<String>,
+    /// The mode the adapter keeps the session in
+    /// ([`session_mode`](super::AcpAdapter::session_mode)).
+    mode: Option<String>,
     state: Mutex<State>,
     permissions: Arc<Mutex<Permissions>>,
 }
@@ -296,7 +316,37 @@ impl SessionCore {
         if let Some(filter) = state.filter.as_mut() {
             events = filter.filter(raw, events);
         }
+        if matches!(
+            update,
+            acp::SessionUpdate::CurrentModeUpdate(_) | acp::SessionUpdate::ConfigOptionUpdate(_)
+        ) {
+            events.extend(self.mode_drift(state));
+        }
         self.emit(events);
+    }
+
+    /// A warning, once, when the agent reports another mode than the session's own after the
+    /// session opened. The mode is put back before the next turn
+    /// ([`AcpSession::restore_mode`]); the host answers every request from the step's mode
+    /// meanwhile.
+    fn mode_drift(&self, state: &mut State) -> Option<AgentEvent> {
+        let mode = self.mode.as_deref()?;
+        if state.phase != Phase::Open {
+            return None;
+        }
+        let current = state.current_mode()?;
+        if current == mode || state.mode_drift_reported {
+            return None;
+        }
+        state.mode_drift_reported = true;
+        let label = &self.shared.label;
+        self.shared.log(
+            LogLevel::Warn,
+            &format!("switched itself from `{mode}` to `{current}` mode"),
+        );
+        Some(AgentEvent::warning(format!(
+            "{label} switched itself to `{current}` mode. Bruk still answers its requests from the step's mode, and puts it back in `{mode}` mode before the next turn."
+        )))
     }
 
     /// A notice: a failing MCP server it names (Claude's "MCP server "x" failed to start") becomes
@@ -531,20 +581,35 @@ impl AcpSession {
 
     /// The agent's current mode, when it has modes.
     pub fn current_mode(&self) -> Option<String> {
-        let state = lock(&self.core.state);
-        state
-            .modes
-            .as_ref()
-            .map(|modes| modes.current.clone())
-            .or_else(|| {
-                state
-                    .options
-                    .iter()
-                    .find(|option| {
-                        option.category.as_deref() == Some("mode") || option.id == "mode"
-                    })
-                    .map(|option| option.current_value.clone())
-            })
+        lock(&self.core.state).current_mode()
+    }
+
+    /// Puts the agent back in the session's mode when it is known to be in another one (a
+    /// mode it switched itself into, say), so the step's mode always wins. An agent whose mode
+    /// isn't known is left alone: it was put in the session's mode when the session opened.
+    fn restore_mode(&self) -> Result<(), AgentError> {
+        let core = &self.core;
+        let Some(mode) = core.mode.as_deref() else {
+            return Ok(());
+        };
+        let current = lock(&core.state).current_mode();
+        match current {
+            Some(current) if current != mode => {
+                core.shared.log(
+                    LogLevel::Info,
+                    &format!("putting the session back in `{mode}` mode from `{current}`"),
+                );
+                put_in_mode(&self.connection, core, mode).map_err(|err| {
+                    AgentError::other(format!(
+                        "{} is in `{current}` mode and couldn't be put back in `{mode}`, so the turn wasn't started: {err}",
+                        self.label()
+                    ))
+                })?;
+                lock(&core.state).mode_drift_reported = false;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Sets one of the session's config options, between or during turns.
@@ -608,6 +673,40 @@ fn set_mode(connection: &AcpConnection, core: &SessionCore, mode: &str) -> Resul
     Ok(())
 }
 
+/// Puts the session in `mode`, with its mode option, or `session/set_mode` for an agent with
+/// modes but no mode option.
+fn put_in_mode(
+    connection: &AcpConnection,
+    core: &SessionCore,
+    mode: &str,
+) -> Result<(), AgentError> {
+    let label = &core.shared.label;
+    let (mode_option, modes) = {
+        let state = lock(&core.state);
+        (
+            state
+                .options
+                .iter()
+                .find(|option| option.category.as_deref() == Some("mode") || option.id == "mode")
+                .map(|option| option.id.clone()),
+            state.modes.as_ref().map(|modes| modes.available.clone()),
+        )
+    };
+    match mode_option {
+        Some(id) => apply_setting(connection, core, &ConfigSetting::required(id, mode)),
+        None if modes
+            .as_ref()
+            .is_some_and(|modes| modes.iter().any(|m| m == mode)) =>
+        {
+            set_mode(connection, core, mode)
+        }
+        None if modes.is_some() => Err(AgentError::other(format!("{label} has no `{mode}` mode"))),
+        None => Err(AgentError::other(format!(
+            "{label} offers no modes, so the session couldn't be put in `{mode}` mode"
+        ))),
+    }
+}
+
 impl AcpConnection {
     /// Opens a session on this connection.
     ///
@@ -622,7 +721,9 @@ impl AcpConnection {
     ///   and its [`config_settings`](super::AcpAdapter::config_settings) with
     ///   `session/set_config_option` (or `session/set_mode` for an agent with modes but no mode
     ///   option), every time: Codex puts them back to the defaults when a session is reopened, and
-    ///   Claude starts in `auto`.
+    ///   Claude starts in `auto`. A setting for the mode option never replaces the adapter's mode,
+    ///   and the mode is set again before any turn that finds the agent in another one, with a
+    ///   warning when the agent reports switching.
     ///
     /// `cancel` covers opening only. Errors while opening name a failing MCP server as
     /// [`AgentError::McpServerFailed`] with `blocks_session` set.
@@ -702,6 +803,7 @@ impl AcpConnection {
             id: OnceLock::new(),
             callbacks,
             mcp_servers,
+            mode: adapter.session_mode(request),
             state: Mutex::new(State {
                 phase: Phase::Opening {
                     drop_history: kind == OpenKind::Load && !request.replay_history,
@@ -718,6 +820,7 @@ impl AcpConnection {
                     options.cost_baseline_micros,
                 ),
                 turn: None,
+                mode_drift_reported: false,
             }),
             permissions: Arc::default(),
         });
@@ -824,33 +927,13 @@ impl AcpConnection {
         let core = &session.core;
         let label = session.label().to_owned();
         let adapter = self.shared.adapter.clone();
-        let (options, modes) = {
-            let state = lock(&core.state);
-            let modes = state.modes.as_ref().map(|modes| modes.available.clone());
-            (state.options.clone(), modes)
-        };
-        let mode_option = options
+        let mode_option = lock(&core.state)
+            .options
             .iter()
             .find(|option| option.category.as_deref() == Some("mode") || option.id == "mode")
             .map(|option| option.id.clone());
-        if let Some(mode) = adapter.session_mode(request) {
-            let result = match &mode_option {
-                Some(id) => apply_setting(
-                    self,
-                    core,
-                    &ConfigSetting::required(id.clone(), mode.clone()),
-                ),
-                None if modes.as_ref().is_some_and(|modes| modes.contains(&mode)) => {
-                    set_mode(self, core, &mode)
-                }
-                None if modes.is_some() => {
-                    Err(AgentError::other(format!("{label} has no `{mode}` mode")))
-                }
-                None => Err(AgentError::other(format!(
-                    "{label} offers no modes, so the session couldn't be put in `{mode}` mode"
-                ))),
-            };
-            result.map_err(|err| {
+        if let Some(mode) = core.mode.as_deref() {
+            put_in_mode(self, core, mode).map_err(|err| {
                 AgentError::other(format!(
                     "{label} couldn't be put in `{mode}` mode, so the session wasn't started: {err}"
                 ))
@@ -904,6 +987,7 @@ impl AgentSession for AcpSession {
         if cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
+        self.restore_mode()?;
         let (blocks, warnings) = content::prompt_blocks(&request, &connection.info)?;
         for warning in warnings {
             core.warn(warning);

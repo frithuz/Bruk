@@ -219,8 +219,10 @@ pub trait AcpAdapter: Send + Sync {
     }
 
     /// The mode a session's [`SandboxMode`](factory_module_api::agent::SandboxMode) maps to, set as
-    /// a required setting after every open (Claude starts sessions in `auto`, Codex in `agent`).
-    /// `None` leaves the agent's mode alone.
+    /// a required setting after every open (Claude starts sessions in `auto`, Codex in `agent`),
+    /// and set again before any turn that finds the agent in another mode, so the step's mode
+    /// always wins. [`crate::sandbox`] has the mapping for Claude, Codex and Antigravity. `None`
+    /// leaves the agent's mode alone.
     fn session_mode(&self, _request: &SessionStartRequest) -> Option<String> {
         None
     }

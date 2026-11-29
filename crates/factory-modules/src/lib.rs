@@ -43,6 +43,8 @@ mod notification;
 pub mod policy;
 mod process;
 mod redaction;
+#[cfg(test)]
+mod sandbox_tests;
 mod session;
 mod settings;
 mod storage;

@@ -1271,6 +1271,22 @@ impl FakeTurn {
         self.update(json!({ "sessionUpdate": "notice", "severity": severity, "title": title }));
     }
 
+    /// Switches the session to another mode by itself, as an agent leaving the mode it was put in
+    /// would: changes its `mode` option (or legacy mode) and sends `current_mode_update`.
+    pub fn switch_mode(&self, mode_id: &str) {
+        if let Some(session) = self.process.world().sessions.get_mut(&self.session_id) {
+            if let Some(option) = session
+                .options
+                .iter_mut()
+                .find(|option| option["id"] == "mode" || option["category"] == "mode")
+            {
+                option["currentValue"] = json!(mode_id);
+            }
+            session.mode = Some(mode_id.to_owned());
+        }
+        self.update(json!({ "sessionUpdate": "current_mode_update", "currentModeId": mode_id }));
+    }
+
     /// Asks for permission and waits for the answer: the chosen option's id, or `None` when the
     /// client cancelled.
     pub fn request_permission(&self, tool_call: Value, options: Value) -> Option<String> {

@@ -27,4 +27,6 @@ ureq.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# The fake ACP agent and each agent's sandbox mapping, for the permission policy's end-to-end tests.
+factory-acp.workspace = true
 tempfile.workspace = true
