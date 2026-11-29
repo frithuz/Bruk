@@ -3494,6 +3494,20 @@ impl AppState {
         Some((working_dir, default_branch, is_worktree))
     }
 
+    /// The agents whose workflow steps go through their agent module ("Use the new agent
+    /// module" is on, in builds with the `agent_modules` flag), and the host that runs them.
+    fn agent_modules(&self) -> factory_runner::AgentModules {
+        let providers: Vec<ProviderKind> = ProviderKind::CLI_PROVIDERS
+            .iter()
+            .copied()
+            .filter(|provider| self.preferences.uses_agent_module(*provider))
+            .collect();
+        if providers.is_empty() {
+            return factory_runner::AgentModules::none();
+        }
+        factory_runner::AgentModules::new(module_host(), providers)
+    }
+
     /// The extra environment every agent process gets: the project's variables, plus the
     /// `SSH_AUTH_SOCK` from Preferences when one is set (a project's own value wins).
     fn agent_env(&self, settings: Option<&ProjectSettings>) -> BTreeMap<String, String> {
@@ -12334,6 +12348,7 @@ fn spawn_real_workflow_run(
                 secret_resolver,
                 runtime_root,
                 budget_limit_cents: settings.per_run_budget_cents,
+                agent_modules: s.agent_modules(),
             },
             started_at,
         ))
@@ -12352,12 +12367,15 @@ fn spawn_real_workflow_run(
         return Err(message);
     };
 
-    // A run started from the work queue without an agent CLI would fail at its first agent step;
-    // report that instead, so the queue can hold the item until one is set up.
+    // A run started from the work queue without an agent CLI (or agent module) would fail at its
+    // first agent step; report that instead, so the queue can hold the item until one is set up.
     if !open_run_view
         && request.claude_binary.is_none()
         && request.codex_binary.is_none()
         && request.antigravity_binary.is_none()
+        && !ProviderKind::CLI_PROVIDERS
+            .iter()
+            .any(|provider| request.agent_modules.is_available(*provider))
         && workflow_requires_agent(&request.workflow, &request.catalog)
     {
         log::warn!(

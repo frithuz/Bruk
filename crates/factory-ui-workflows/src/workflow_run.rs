@@ -723,6 +723,28 @@ fn output_tab_view(
                     Some(run.project_name.clone()),
                 ));
             }
+            StepTranscriptEntry::Notice { message } => {
+                stream_col = stream_col.child(
+                    view()
+                        .test_id("wf-step-notice")
+                        .p(px(10.0))
+                        .rounded(px(9.0))
+                        .border_1()
+                        .border_color(palette::border_color())
+                        .gap(px(3.0))
+                        .child(
+                            text("Note")
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::warning_text()),
+                        )
+                        .child(
+                            text(message.clone())
+                                .text_size(px(12.5))
+                                .text_color(palette::text_primary()),
+                        ),
+                );
+            }
             StepTranscriptEntry::UserSteering { message } => {
                 stream_col = stream_col.child(
                     view()

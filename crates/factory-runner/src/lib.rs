@@ -31,6 +31,7 @@ use factory_github::github_intake::{
     GitHubAuth, add_github_issue_label, comment_on_github_issue, remove_github_issue_label,
     resolve_gh_binary,
 };
+use factory_module_api::CancelToken;
 use factory_providers::{claude_settings::ClaudeSpawnSettings, codex_settings::CodexSpawnSettings};
 use factory_secrets::{
     CancellationToken, ResolvedSecrets, RunSecretsCache, SecretId, SecretProblem, SecretRedactor,
@@ -47,8 +48,8 @@ use factory_workflows::{
         WorkflowNodeDef,
     },
     step_context::{
-        EphemeralCodexAuthGuard, StepMcpScope, StepSecretsDelivery, TemplateContext,
-        apply_antigravity_secrets_delivery, apply_claude_secrets_delivery,
+        EphemeralCodexAuthGuard, StepContextBundle, StepMcpScope, StepSecretsDelivery,
+        TemplateContext, apply_antigravity_secrets_delivery, apply_claude_secrets_delivery,
         apply_codex_secrets_delivery, build_isolated_antigravity_spawn_plan,
         build_isolated_claude_spawn_plan, build_isolated_codex_spawn_plan, compile_step_context,
         default_step_runtime_dir, materialize_step_context,
@@ -59,6 +60,12 @@ use factory_workflows::{
         TerminalBadgeTone, TerminalLine, ToolStatusTone, WorkflowRunViewData,
     },
 };
+
+mod agent_module;
+#[cfg(test)]
+mod agent_module_tests;
+
+pub use agent_module::AgentModules;
 
 /// Errors produced by workflow runner setup or execution.
 #[derive(Debug, Error)]
@@ -83,6 +90,9 @@ pub enum RunnerError {
     Worktree(String),
     #[error("this workflow can't run: its composites use themselves ({0})")]
     CompositeCycle(String),
+    /// An agent step that ran through the agent's module failed.
+    #[error("{0}")]
+    AgentModule(String),
 }
 
 /// Complete configuration passed to [`spawn_workflow_run`] or [`execute_workflow_blocking`].
@@ -129,6 +139,8 @@ pub struct WorkflowRunRequest {
     pub ssh_auth_sock: Option<String>,
     pub runtime_root: Option<PathBuf>,
     pub budget_limit_cents: u64,
+    /// The agents whose steps run through their agent module rather than their CLI.
+    pub agent_modules: AgentModules,
 }
 
 /// Decision supplied by the operator to unblock a suspended approval gate.
@@ -149,6 +161,8 @@ struct ControlShared {
     stopped: AtomicBool,
     active_child_pid: AtomicU32,
     cancel: CancellationToken,
+    /// Cancelled on Stop: stops an agent module session that is still starting.
+    agent_cancel: CancelToken,
     gate: Mutex<GateSlot>,
     gate_cv: Condvar,
     steering_queue: Mutex<Vec<String>>,
@@ -173,6 +187,7 @@ impl RunControlHandle {
                 stopped: AtomicBool::new(false),
                 active_child_pid: AtomicU32::new(0),
                 cancel: CancellationToken::new(),
+                agent_cancel: CancelToken::new(),
                 gate: Mutex::new(GateSlot::default()),
                 gate_cv: Condvar::new(),
                 steering_queue: Mutex::new(Vec::new()),
@@ -185,11 +200,19 @@ impl RunControlHandle {
         &self.shared.cancel
     }
 
+    /// The token that stops an agent module session while it starts. A running turn is stopped
+    /// by its step, which sees [`Self::is_stopped`].
+    fn agent_cancel(&self) -> &CancelToken {
+        &self.shared.agent_cancel
+    }
+
     /// Requests cancellation, terminates the active child process if running, kills any in-flight
-    /// secret manager subprocesses, and unblocks gates.
+    /// secret manager subprocesses, stops an agent module session that is starting (the running
+    /// step cancels its turn), and unblocks gates.
     pub fn stop(&self) {
         self.shared.stopped.store(true, Ordering::SeqCst);
         self.shared.cancel.cancel();
+        self.shared.agent_cancel.cancel();
         let pid = self.shared.active_child_pid.swap(0, Ordering::SeqCst);
         if pid > 0 {
             terminate_process_tree(pid);
@@ -210,7 +233,9 @@ impl RunControlHandle {
         self.shared.gate_cv.notify_all();
     }
 
-    /// Queues a steering note to inject into the next agent step / loop retry.
+    /// Queues a steering note for the agent. An agent module that can be steered mid-turn gets
+    /// it in its running turn; otherwise it goes into the next agent step's prompt (or loop
+    /// retry's).
     pub fn push_steering(&self, note: String) {
         let trimmed = note.trim();
         if !trimmed.is_empty() {
@@ -230,6 +255,18 @@ impl RunControlHandle {
             .lock()
             .expect("steering mutex poisoned");
         std::mem::take(&mut *q)
+    }
+
+    /// Puts notes the running turn couldn't take back at the front of the queue, for the next
+    /// agent step.
+    fn requeue_steering(&self, notes: Vec<String>) {
+        let mut q = self
+            .shared
+            .steering_queue
+            .lock()
+            .expect("steering mutex poisoned");
+        let later = std::mem::replace(&mut *q, notes);
+        q.extend(later);
     }
 
     fn set_active_pid(&self, pid: u32) {
@@ -332,6 +369,8 @@ pub enum RunnerEvent {
         output_preview: String,
         tokens_used: u64,
         cost_cents: u64,
+        /// `cost_cents` was worked out from list prices rather than billed.
+        cost_is_estimate: bool,
     },
     DiffUpdated {
         diffs: Vec<DiffFileChange>,
@@ -350,6 +389,8 @@ pub enum RunnerEvent {
         total_duration_ms: u64,
         total_tokens: u64,
         total_cost_cents: u64,
+        /// Some of `total_cost_cents` was worked out from list prices rather than billed.
+        cost_is_estimate: bool,
         summary: String,
         error: Option<String>,
     },
@@ -456,6 +497,7 @@ pub fn execute_workflow_blocking(
         next_step_index: 0,
         total_tokens: 0,
         total_cost_cents: 0,
+        cost_is_estimate: false,
         secrets_cache: RunSecretsCache::new(),
         redactor: SecretRedactor::empty(),
         internal_secrets_for_redaction: Vec::new(),
@@ -475,6 +517,7 @@ pub fn execute_workflow_blocking(
     let steps_executed = state.next_step_index;
     let total_tokens = state.total_tokens;
     let total_cost_cents = state.total_cost_cents;
+    let cost_is_estimate = state.cost_is_estimate;
 
     let total_duration_ms = started_at.elapsed().as_millis() as u64;
     let (status, summary, error) = match result {
@@ -529,6 +572,7 @@ pub fn execute_workflow_blocking(
         total_duration_ms,
         total_tokens,
         total_cost_cents,
+        cost_is_estimate,
         summary: summary.clone(),
         error: error.clone(),
     });
@@ -557,6 +601,8 @@ struct ExecutionCursor<'a> {
     next_step_index: usize,
     total_tokens: u64,
     total_cost_cents: u64,
+    /// Some of `total_cost_cents` was worked out from list prices rather than billed.
+    cost_is_estimate: bool,
     /// Per-run secret cache; cleared and zeroized on ApprovalGate suspension.
     secrets_cache: RunSecretsCache,
     /// Structured redactor built from all resolved secrets used in this run.
@@ -854,8 +900,23 @@ fn execute_agent_step(
             env: &cursor.request.project_env,
             resolved_secrets: resolved_secrets_opt.as_ref(),
             project_id: Some(cursor.request.project_id),
+            module_providers: cursor.request.agent_modules.providers(),
         },
     )?;
+    if cursor.request.agent_modules.uses_module(bundle.provider) {
+        return agent_module::execute_module_step(
+            cursor,
+            step,
+            ctx,
+            bundle,
+            resolved_secrets_opt.as_ref(),
+            &steering,
+            step_index,
+            started,
+            attempt,
+            max_attempts,
+        );
+    }
     let step_runtime_dir =
         cursor
             .runtime_root
@@ -869,117 +930,18 @@ fn execute_agent_step(
     let _codex_auth_guard = EphemeralCodexAuthGuard::for_context(&materialized);
 
     let provider = materialized.bundle.provider;
-    let actor_badge = match materialized.bundle.agent.as_ref() {
-        Some(agent) => format!("{} · {}", provider.label(), agent.id),
-        None => provider.label().to_owned(),
-    };
-    let agent_info = StepAgentInfo {
-        agent_name: materialized
-            .bundle
-            .agent
-            .as_ref()
-            .map(|a| a.name.clone())
-            .unwrap_or_else(|| provider.label().to_owned()),
-        agent_scope: materialized
-            .bundle
-            .agent
-            .as_ref()
-            .map(|a| a.origin.badge_label()),
-        provider: provider.label().to_owned(),
-        model: materialized
-            .bundle
-            .model
-            .clone()
-            .unwrap_or_else(|| "default".to_owned()),
-        sandbox: materialized.bundle.sandbox.label().to_owned(),
-        config: {
-            let base = if materialized.bundle.included_skill_ids.is_empty() {
-                "Isolated (repo rules allowed)".to_owned()
-            } else {
-                format!(
-                    "Skills: {}",
-                    materialized.bundle.included_skill_ids.join(", ")
-                )
-            };
-            format!("{base} · {}", materialized.bundle.mcp.summary())
-        },
-        approvals: "Isolated".to_owned(),
-    };
-    let git_info = current_git_info(cursor);
-
-    let _ = cursor.tx.send(RunnerEvent::StepStarted {
+    begin_agent_step(
+        cursor,
+        step,
+        &materialized.bundle,
+        step_agent_info(&materialized.bundle),
+        resolved_secrets_opt.as_ref(),
+        &steering,
         step_index,
-        step_id: step.id.clone(),
-        title: step.name.clone(),
-        actor_badge,
+        started,
         attempt,
         max_attempts,
-        agent_info: Box::new(agent_info),
-        git_info: Box::new(git_info),
-    });
-
-    for note in steering {
-        let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
-            step_index,
-            entry: StepTranscriptEntry::UserSteering { message: note },
-        });
-    }
-
-    // Report any dedicated blocking secret problems (e.g. broken AgentAndSteps or MCP secret).
-    let mut secret_blocking: Vec<String> = Vec::new();
-    for problem in &materialized.bundle.secret_problems {
-        if problem.blocking {
-            secret_blocking.push(problem.title());
-        }
-        report_secret_problem(cursor, step_index, &step.name, problem.clone());
-    }
-    if let Some(resolved) = resolved_secrets_opt.as_ref() {
-        for failure in resolved.failures.values() {
-            let problem = failure.to_problem(Some(cursor.request.project_id));
-            if !materialized
-                .bundle
-                .secret_problems
-                .iter()
-                .any(|p| p.dedupe_key() == problem.dedupe_key())
-            {
-                secret_blocking.push(problem.title());
-                report_secret_problem(cursor, step_index, &step.name, problem);
-            }
-        }
-    }
-    if !secret_blocking.is_empty() {
-        let summary = secret_blocking.join("; ");
-        let _ = cursor.tx.send(RunnerEvent::StepFinished {
-            step_index,
-            status: RunStepStatus::Failed,
-            duration_ms: started.elapsed().as_millis() as u64,
-            output_preview: truncate_for_prompt(&summary, 240),
-            tokens_used: 0,
-            cost_cents: 0,
-        });
-        return Err(RunnerError::Secret(format!(
-            "step '{}' cannot run due to secret failure: {summary}",
-            step.name
-        )));
-    }
-
-    for problem in &materialized.bundle.mcp.problems {
-        report_mcp_problem(cursor, step_index, &step.name, problem.clone());
-    }
-    if let Some(summary) = materialized.bundle.mcp.blocking_summary() {
-        let _ = cursor.tx.send(RunnerEvent::StepFinished {
-            step_index,
-            status: RunStepStatus::Failed,
-            duration_ms: started.elapsed().as_millis() as u64,
-            output_preview: truncate_for_prompt(&summary, 240),
-            tokens_used: 0,
-            cost_cents: 0,
-        });
-        return Err(RunnerError::Mcp(format!(
-            "step '{}' can't run without its MCP servers: {summary}",
-            step.name
-        )));
-    }
+    )?;
 
     let provider_spawn_env = resolve_provider_spawn_env(cursor, provider, step_index, &step.name)?;
     cursor.refresh_redactor(resolved_secrets_opt.as_ref());
@@ -1248,6 +1210,7 @@ fn execute_agent_step(
             output_preview: truncate_for_prompt(&summary, 240),
             tokens_used,
             cost_cents,
+            cost_is_estimate: false,
         });
         cursor.total_tokens = cursor.total_tokens.saturating_add(tokens_used);
         cursor.total_cost_cents = cursor.total_cost_cents.saturating_add(cost_cents);
@@ -1293,6 +1256,7 @@ fn execute_agent_step(
         output_preview: truncate_for_prompt(&output, 240),
         tokens_used,
         cost_cents,
+        cost_is_estimate: false,
     });
     log::info!(
         "workflow.step.agent_finished run_id={} step_index={} step={:?} status={step_status:?} exit_code={exit_code} duration_ms={duration_ms} tokens={tokens_used} cost_cents={cost_cents}",
@@ -1323,6 +1287,132 @@ fn execute_agent_step(
         stderr: stderr_text,
         output,
     })
+}
+
+/// What the step inspector shows about an agent step's agent.
+fn step_agent_info(bundle: &StepContextBundle) -> StepAgentInfo {
+    let provider = bundle.provider;
+    StepAgentInfo {
+        agent_name: bundle
+            .agent
+            .as_ref()
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| provider.label().to_owned()),
+        agent_scope: bundle.agent.as_ref().map(|a| a.origin.badge_label()),
+        provider: provider.label().to_owned(),
+        model: bundle.model.clone().unwrap_or_else(|| "default".to_owned()),
+        sandbox: bundle.sandbox.label().to_owned(),
+        config: {
+            let base = if bundle.included_skill_ids.is_empty() {
+                "Isolated (repo rules allowed)".to_owned()
+            } else {
+                format!("Skills: {}", bundle.included_skill_ids.join(", "))
+            };
+            format!("{base} · {}", bundle.mcp.summary())
+        },
+        approvals: "Isolated".to_owned(),
+    }
+}
+
+/// Announces an agent step (and the steering notes its prompt got), and reports the secret and
+/// MCP problems found before its agent starts. Fails the step when one of them blocks it.
+#[allow(clippy::too_many_arguments)]
+fn begin_agent_step(
+    cursor: &ExecutionCursor<'_>,
+    step: &AgentTaskStepDef,
+    bundle: &StepContextBundle,
+    agent_info: StepAgentInfo,
+    resolved: Option<&ResolvedSecrets>,
+    steering: &[String],
+    step_index: usize,
+    started: Instant,
+    attempt: Option<u32>,
+    max_attempts: Option<u32>,
+) -> Result<(), RunnerError> {
+    let provider = bundle.provider;
+    let actor_badge = match bundle.agent.as_ref() {
+        Some(agent) => format!("{} · {}", provider.label(), agent.id),
+        None => provider.label().to_owned(),
+    };
+    let git_info = current_git_info(cursor);
+
+    let _ = cursor.tx.send(RunnerEvent::StepStarted {
+        step_index,
+        step_id: step.id.clone(),
+        title: step.name.clone(),
+        actor_badge,
+        attempt,
+        max_attempts,
+        agent_info: Box::new(agent_info),
+        git_info: Box::new(git_info),
+    });
+
+    for note in steering {
+        let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
+            step_index,
+            entry: StepTranscriptEntry::UserSteering {
+                message: note.clone(),
+            },
+        });
+    }
+
+    // Report any dedicated blocking secret problems (e.g. broken AgentAndSteps or MCP secret).
+    let mut secret_blocking: Vec<String> = Vec::new();
+    for problem in &bundle.secret_problems {
+        if problem.blocking {
+            secret_blocking.push(problem.title());
+        }
+        report_secret_problem(cursor, step_index, &step.name, problem.clone());
+    }
+    if let Some(resolved) = resolved {
+        for failure in resolved.failures.values() {
+            let problem = failure.to_problem(Some(cursor.request.project_id));
+            if !bundle
+                .secret_problems
+                .iter()
+                .any(|p| p.dedupe_key() == problem.dedupe_key())
+            {
+                secret_blocking.push(problem.title());
+                report_secret_problem(cursor, step_index, &step.name, problem);
+            }
+        }
+    }
+    if !secret_blocking.is_empty() {
+        let summary = secret_blocking.join("; ");
+        let _ = cursor.tx.send(RunnerEvent::StepFinished {
+            step_index,
+            status: RunStepStatus::Failed,
+            duration_ms: started.elapsed().as_millis() as u64,
+            output_preview: truncate_for_prompt(&summary, 240),
+            tokens_used: 0,
+            cost_cents: 0,
+            cost_is_estimate: false,
+        });
+        return Err(RunnerError::Secret(format!(
+            "step '{}' cannot run due to secret failure: {summary}",
+            step.name
+        )));
+    }
+
+    for problem in &bundle.mcp.problems {
+        report_mcp_problem(cursor, step_index, &step.name, problem.clone());
+    }
+    if let Some(summary) = bundle.mcp.blocking_summary() {
+        let _ = cursor.tx.send(RunnerEvent::StepFinished {
+            step_index,
+            status: RunStepStatus::Failed,
+            duration_ms: started.elapsed().as_millis() as u64,
+            output_preview: truncate_for_prompt(&summary, 240),
+            tokens_used: 0,
+            cost_cents: 0,
+            cost_is_estimate: false,
+        });
+        return Err(RunnerError::Mcp(format!(
+            "step '{}' can't run without its MCP servers: {summary}",
+            step.name
+        )));
+    }
+    Ok(())
 }
 
 /// Shows a secret problem in the step's transcript and passes it on for notifications.
@@ -1439,6 +1529,7 @@ fn execute_shell_step(
                     output_preview: truncate_for_prompt(&summary, 240),
                     tokens_used: 0,
                     cost_cents: 0,
+                    cost_is_estimate: false,
                 });
                 return Err(RunnerError::Secret(format!(
                     "shell step '{}' cannot run due to secret failure: {summary}",
@@ -1578,6 +1669,7 @@ fn execute_shell_step(
         output_preview: truncate_for_prompt(&combined, 240),
         tokens_used: 0,
         cost_cents: 0,
+        cost_is_estimate: false,
     });
     log::info!(
         "workflow.step.shell_finished run_id={} step_index={} step={:?} status={step_status:?} exit_code={exit_code} duration_ms={duration_ms}",
@@ -1703,6 +1795,7 @@ fn execute_approval_gate(
                 output_preview: msg.clone(),
                 tokens_used: 0,
                 cost_cents: 0,
+                cost_is_estimate: false,
             });
             Ok(StepOutputCapture {
                 exit_code: 0,
@@ -1723,6 +1816,7 @@ fn execute_approval_gate(
                 output_preview: reason.to_owned(),
                 tokens_used: 0,
                 cost_cents: 0,
+                cost_is_estimate: false,
             });
             Err(RunnerError::Process(reason.to_owned()))
         }
@@ -1734,6 +1828,7 @@ fn execute_approval_gate(
                 output_preview: "Stopped at approval gate".to_owned(),
                 tokens_used: 0,
                 cost_cents: 0,
+                cost_is_estimate: false,
             });
             Err(RunnerError::Stopped)
         }
@@ -1953,6 +2048,7 @@ fn execute_comment_on_issue(
                 output_preview: truncate_for_prompt(&msg, 240),
                 tokens_used: 0,
                 cost_cents: 0,
+                cost_is_estimate: false,
             });
             Ok(StepOutputCapture {
                 output: msg,
@@ -1967,6 +2063,7 @@ fn execute_comment_on_issue(
                 output_preview: err.to_string(),
                 tokens_used: 0,
                 cost_cents: 0,
+                cost_is_estimate: false,
             });
             Err(err)
         }
@@ -2032,6 +2129,7 @@ fn execute_set_issue_status(
             output_preview: message.clone(),
             tokens_used: 0,
             cost_cents: 0,
+            cost_is_estimate: false,
         });
         return Err(RunnerError::Process(message));
     }
@@ -2042,6 +2140,7 @@ fn execute_set_issue_status(
         output_preview: summary,
         tokens_used: 0,
         cost_cents: 0,
+        cost_is_estimate: false,
     });
     Ok(StepOutputCapture::default())
 }
@@ -2150,6 +2249,7 @@ fn execute_open_pr(
                 output_preview: url.clone(),
                 tokens_used: 0,
                 cost_cents: 0,
+                cost_is_estimate: false,
             });
             Ok(StepOutputCapture {
                 stdout: url.clone(),
@@ -2165,6 +2265,7 @@ fn execute_open_pr(
                 output_preview: err.to_string(),
                 tokens_used: 0,
                 cost_cents: 0,
+                cost_is_estimate: false,
             });
             Err(err)
         }
@@ -2829,6 +2930,7 @@ pub fn apply_runner_event_to_view_data(
                 spent_cents: 0,
                 limit_cents: budget_limit_cents,
                 pause_when_reached: true,
+                cost_is_estimate: false,
             };
             view.steps = steps
                 .iter()
@@ -2929,6 +3031,7 @@ pub fn apply_runner_event_to_view_data(
             output_preview,
             tokens_used,
             cost_cents,
+            cost_is_estimate,
         } => {
             if let Some(step) = view.steps.get_mut(*step_index) {
                 step.status = *status;
@@ -2946,6 +3049,7 @@ pub fn apply_runner_event_to_view_data(
             }
             view.budget_guard.spent_cents =
                 view.budget_guard.spent_cents.saturating_add(*cost_cents);
+            view.budget_guard.cost_is_estimate |= *cost_is_estimate;
         }
         // The transcript entry sent alongside it carries the problem into the view.
         RunnerEvent::McpProblem { .. }
@@ -2968,12 +3072,14 @@ pub fn apply_runner_event_to_view_data(
             status,
             total_duration_ms,
             total_cost_cents,
+            cost_is_estimate,
             summary,
             ..
         } => {
             view.execution_state = *status;
             view.total_elapsed = format_duration_ms(*total_duration_ms);
             view.budget_guard.spent_cents = *total_cost_cents;
+            view.budget_guard.cost_is_estimate = *cost_is_estimate;
             view.subtitle = summary.clone();
         }
     }
@@ -3283,6 +3389,7 @@ echo '{"type":"result","total_cost_usd":0.05,"usage":{"input_tokens":400,"output
             ssh_auth_sock: None,
             runtime_root: Some(runtime_root.clone()),
             budget_limit_cents: 500,
+            agent_modules: AgentModules::none(),
         };
 
         let (control, rx) = spawn_workflow_run(req);
@@ -3625,6 +3732,7 @@ echo '{{"type":"result","total_cost_usd":0.01,"usage":{{"input_tokens":1,"output
             ssh_auth_sock: None,
             runtime_root: Some(runtime_root),
             budget_limit_cents: 500,
+            agent_modules: AgentModules::none(),
         }
     }
 

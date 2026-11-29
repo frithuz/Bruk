@@ -883,4 +883,13 @@ None of this can be turned off from a module, so a module can't skip it.
 
 Bruk's built-in modules are listed in `factory_modules::builtin_modules`. Everything module-based
 sits behind the `agent_modules` build flag, and each agent keeps its old CLI driver until its
-"Use the new agent module" switch (Preferences › Providers) is turned on.
+"Use the new agent module" switch (Preferences › Providers) is turned on. Then the runner opens one
+session per workflow step: the step's working directory, sandbox mode and instructions (in
+`system_instructions`; the prompt is the step's task), `include_repo_instructions` from the
+agent definition, and only the MCP servers the step's `mcp:` lists allow. It cancels the turn
+on Stop, sends steering notes with `AgentSession::steer` when `supports_steering` is set (and
+into the next step's prompt otherwise), shows `Warning` events, finished tool calls and their
+diffs in the step's transcript, and counts the turn's `UsageReport`, follow-up prompts after a
+refusal included, as the step's tokens and cost, keeping `cost_is_estimate`. Report a server
+that fails to start with `McpServerStatus` (or `AgentError::McpServerFailed`): a server the
+step names stops the step.

@@ -749,6 +749,64 @@ fn a_refusal_that_ends_the_turn_is_followed_by_a_recovery_prompt() {
 }
 
 #[test]
+fn a_turns_usage_adds_up_its_recovery_prompts() {
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        if turn.number == 1 {
+            // Reported only as an event: the last turn report counts.
+            for input in [4, 10] {
+                turn.callbacks.on_event(AgentEvent::Usage(
+                    UsageReport::new(UsageScope::Turn)
+                        .with_input_tokens(input)
+                        .with_output_tokens(2)
+                        .with_cost_micros(1_000),
+                ));
+            }
+            turn.callbacks
+                .request_permission(permission(ToolKind::Execute));
+            Ok(PromptOutcome::new(StopReason::Cancelled))
+        } else {
+            // The agent's own report at the end wins over what it sent during the turn.
+            turn.callbacks.on_event(AgentEvent::Usage(
+                UsageReport::new(UsageScope::Turn).with_input_tokens(999),
+            ));
+            turn.callbacks.on_event(AgentEvent::Usage(
+                UsageReport::new(UsageScope::SessionTotal)
+                    .with_input_tokens(5_000)
+                    .with_cost_micros(9_999_999),
+            ));
+            Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(
+                UsageReport::new(UsageScope::Turn)
+                    .with_input_tokens(5)
+                    .with_output_tokens(1)
+                    .with_cost_micros(500)
+                    .with_cost_is_estimate(true)
+                    .with_context_used_tokens(1_200)
+                    .with_context_window_tokens(200_000),
+            ))
+        }
+    });
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new()
+            .with_refusal_cancels_turn(true)
+            .with_enforced_read_only(true),
+        script,
+    ));
+    let (session, _) = open(&f, request(&f, SandboxMode::ReadOnly));
+    let outcome = session
+        .prompt(PromptRequest::text("run the tests"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(outcome.recovery_prompts, 1);
+    let usage = outcome.usage.unwrap();
+    assert_eq!(usage.input_tokens, 15);
+    assert_eq!(usage.output_tokens, 3);
+    assert_eq!(usage.cost_micros, Some(1_500));
+    assert!(usage.cost_is_estimate);
+    assert_eq!(usage.context_used_tokens, Some(1_200));
+    assert_eq!(usage.context_window_tokens, Some(200_000));
+}
+
+#[test]
 fn the_host_gives_up_after_too_many_refusals() {
     let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
         turn.callbacks
