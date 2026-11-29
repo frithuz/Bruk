@@ -110,8 +110,13 @@ pub trait AgentProvider: Send + Sync {
     }
 
     /// Signs in with one of the methods from [`AuthStatus`], streaming URLs to open and device
-    /// codes to show through `events` as they come. Give up when `cancel` fires or
-    /// [`SignInRequest::timeout_secs`] passes.
+    /// codes to show through `events` as they come. Give up, stopping whatever the sign-in
+    /// started (a login command, a browser login waiting for its callback), when `cancel` fires
+    /// or [`SignInRequest::timeout`] passes.
+    ///
+    /// The host runs it on a thread of its own and fires `cancel` when people press Cancel, when
+    /// the timeout passes and when Bruk quits. A sign-in still running a few seconds after that
+    /// is left behind, so it can't keep the agent's sign-in state busy.
     fn sign_in(
         &self,
         _ctx: &ModuleContext,

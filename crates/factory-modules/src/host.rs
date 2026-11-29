@@ -10,6 +10,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::Duration,
 };
 
 use factory_config::bruk_home::BrukHome;
@@ -36,6 +37,7 @@ use crate::{
     process::{HostProcessService, ProcessTracker},
     session::SessionInner,
     settings::{MemorySettings, ModuleSettings, SettingsBackend, SqliteSettings},
+    sign_in::{self, BrowserOpener, SignInProgress, SignIns},
     storage::HostStorageService,
 };
 
@@ -51,6 +53,7 @@ pub struct ModuleHostConfig {
     app_version: String,
     settings: Arc<dyn SettingsBackend>,
     transport: Option<Arc<dyn HttpTransport>>,
+    sign_in_stop_grace: Duration,
 }
 
 impl ModuleHostConfig {
@@ -62,6 +65,7 @@ impl ModuleHostConfig {
             app_version: factory_types::BRUK_APP_VERSION.to_owned(),
             settings: Arc::new(MemorySettings::new()),
             transport: None,
+            sign_in_stop_grace: sign_in::STOP_GRACE,
         }
     }
 
@@ -89,6 +93,14 @@ impl ModuleHostConfig {
     #[must_use]
     pub(crate) fn with_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
         self.transport = Some(transport);
+        self
+    }
+
+    /// How long a module gets to stop signing in after Cancel or the timeout.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_sign_in_stop_grace(mut self, grace: Duration) -> Self {
+        self.sign_in_stop_grace = grace;
         self
     }
 }
@@ -213,6 +225,7 @@ pub struct ModuleHost {
     failures: Vec<ModuleFailure>,
     pub(crate) agents: BTreeMap<AgentProviderId, LoadedAgent>,
     status: Arc<StatusGenerations>,
+    sign_ins: SignIns,
     pub(crate) sessions: Mutex<Vec<Weak<SessionInner>>>,
     pub(crate) shut_down: AtomicBool,
 }
@@ -255,6 +268,7 @@ impl ModuleHost {
             failures: Vec::new(),
             agents: BTreeMap::new(),
             status: Arc::default(),
+            sign_ins: SignIns::new(config.sign_in_stop_grace),
             sessions: Mutex::new(Vec::new()),
             shut_down: AtomicBool::new(false),
         };
@@ -434,6 +448,7 @@ impl ModuleHost {
         if self.shut_down.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.sign_ins.cancel_all();
         let sessions: Vec<_> = lock(&self.sessions)
             .drain(..)
             .filter_map(|session| session.upgrade())
@@ -606,8 +621,18 @@ impl ModuleHost {
         })
     }
 
-    /// Signs in. A key typed into the sign-in form is redacted from everything the module logs
-    /// or reports while it signs in.
+    /// Signs in, and blocks until the sign-in ends; call it from a worker thread.
+    ///
+    /// One sign-in runs per agent at a time ([`HostError::SignInInProgress`] otherwise). It gives
+    /// up after the request's timeout, or [`SignInRequest::DEFAULT_TIMEOUT_SECS`] without one, and
+    /// stops when `cancel` fires, [`ModuleHost::cancel_sign_in`] is called or Bruk quits: the
+    /// module is told to stop, and if it hasn't a few seconds later the call returns anyway
+    /// (`AgentError::Timeout` or `Cancelled`), so the agent can be signed in to again.
+    ///
+    /// `events` gets what the sign-in shows, with secrets removed (a key typed into the sign-in
+    /// form is redacted from everything the module logs or reports meanwhile). With a
+    /// [`BrowserOpener`] set, a page the agent didn't open itself is opened once and passed on
+    /// as already opened; a URL that isn't `https` (or `http` to this Mac) is never opened.
     pub fn sign_in(
         &self,
         provider: &str,
@@ -624,9 +649,37 @@ impl ModuleHost {
                     key.expose().to_owned(),
                 )])))
         });
-        self.call("signing in", || {
-            agent.provider.sign_in(&agent.ctx, request, events, cancel)
-        })
+        sign_in::run(
+            &self.sign_ins,
+            &self.shared.redactors,
+            agent,
+            request,
+            events,
+            cancel,
+        )
+    }
+
+    /// The agent's sign-in, while one runs: the method, what it has shown, and when it gives up.
+    pub fn sign_in_progress(&self, provider: &str) -> Option<SignInProgress> {
+        self.sign_ins.progress(provider)
+    }
+
+    /// Whether the agent is signing in.
+    pub fn is_signing_in(&self, provider: &str) -> bool {
+        self.sign_ins.progress(provider).is_some()
+    }
+
+    /// Cancels the agent's sign-in (the settings page's Cancel). Says whether one was running.
+    /// [`ModuleHost::sign_in`] returns `AgentError::Cancelled` once the module has stopped, or a
+    /// few seconds later if it doesn't.
+    pub fn cancel_sign_in(&self, provider: &str) -> bool {
+        self.sign_ins.cancel(provider)
+    }
+
+    /// What opens sign-in pages in the default browser (Bruk's UI). Without one, pages are only
+    /// passed on, for the caller to show or open.
+    pub fn set_browser_opener(&self, opener: Option<Arc<dyn BrowserOpener>>) {
+        self.sign_ins.set_opener(opener);
     }
 
     pub fn sign_out(&self, provider: &str) -> Result<AuthStatus, HostError> {

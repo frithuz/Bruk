@@ -15,7 +15,7 @@ use factory_module_api::{
 };
 use serde_json::{Map, Value};
 
-use super::{AgentInfo, RpcError};
+use super::{AgentInfo, RpcError, UrlOpening, url_events};
 use crate::instructions::RepoInstructions;
 
 /// Permission option ids that keep approving later actions, whatever kind the agent gives them:
@@ -307,6 +307,24 @@ pub trait AcpAdapter: Send + Sync {
     /// [`default_elicitation_auth_events`].
     fn elicitation_auth_events(&self, url: &str, message: &str) -> Vec<AuthEvent> {
         default_elicitation_auth_events(url, message)
+    }
+
+    /// What to show for a line the agent prints (on stderr, or on stdout outside the protocol)
+    /// while `authenticate` runs for `method_id`. Each URL is shown once per sign-in, however
+    /// often it's printed.
+    ///
+    /// The default shows every URL in the line for the host to open
+    /// ([`AuthEvent::open_url`]), which suits a login that prints its page and waits
+    /// (Antigravity's Google login). An agent whose login opens the browser itself returns
+    /// [`AuthEvent::already_opened_url`]s instead, so people don't get a second tab, and one
+    /// whose URLs come by elicitation returns nothing; see [`crate::sign_in`].
+    fn sign_in_output_events(
+        &self,
+        _method_id: &str,
+        line: &str,
+        _from_stderr: bool,
+    ) -> Vec<AuthEvent> {
+        url_events(line, UrlOpening::HostOpens)
     }
 
     /// A notification the crate doesn't handle itself.

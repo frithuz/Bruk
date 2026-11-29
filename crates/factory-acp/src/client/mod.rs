@@ -15,10 +15,13 @@
 //!    [`ClientOptions`] asks for: `_meta["terminal-auth"]` and `session.notices` (Claude),
 //!    `elicitation.url` (Codex's device-code login and Claude's MCP OAuth). The client is always
 //!    called `bruk`.
-//! 3. Sign in with [`AcpConnection::auth_status`], [`AcpConnection::authenticate`] (URL
-//!    elicitations become [`AuthEvent`](factory_module_api::agent::AuthEvent)s, Cancel sends
-//!    `$/cancel_request`), [`run_terminal_auth`] for a method's terminal command, and
-//!    [`AcpConnection::logout`].
+//! 3. Sign in with [`AcpConnection::auth_status`] and [`AcpConnection::sign_in`], which runs a
+//!    method's terminal command ([`run_terminal_auth`]) or sends `authenticate`
+//!    ([`AcpConnection::authenticate`]: URL elicitations and printed URLs become
+//!    [`AuthEvent`](factory_module_api::agent::AuthEvent)s, Cancel and the timeout send
+//!    `$/cancel_request`), then reads the status again; sign out with
+//!    [`AcpConnection::logout`]. [`crate::sign_in`] has what differs between Claude, Codex and
+//!    Antigravity.
 //! 4. [`AcpConnection::open_session`] opens a session with `session/new`, `session/resume`
 //!    (preferred when reopening without replaying history) or `session/load` (its replay
 //!    dropped unless asked for), passing the system prompt (with the repository's `CLAUDE.md` or
@@ -56,8 +59,8 @@ pub use adapter::{
     default_config_settings, default_elicitation_auth_events, find_device_code, merge_json,
 };
 pub use auth::{
-    AcpAccount, AcpAuthMethod, AcpAuthState, AcpAuthStatus, TerminalAuthCommand, UrlOpening,
-    find_urls, run_terminal_auth,
+    AcpAccount, AcpAuthMethod, AcpAuthState, AcpAuthStatus, SignInOptions, TerminalAuthCommand,
+    UrlOpening, find_urls, run_terminal_auth, url_events,
 };
 pub use connection::{AcpConnection, AgentInfo};
 pub use content::file_uri;

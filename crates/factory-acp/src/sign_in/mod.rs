@@ -1,0 +1,76 @@
+//! How Claude, Codex and Antigravity sign in over ACP (BRUK-19): which of their methods Bruk
+//! offers and how each is drawn, who opens the browser, what goes with the request, and where the
+//! login ends up, for the status Bruk shows.
+//!
+//! [`AcpConnection::sign_in`](crate::client::AcpConnection::sign_in) runs any of them, with a
+//! timeout and Cancel: a terminal command is stopped, and `authenticate` is cancelled with
+//! `$/cancel_request`. The host gives every sign-in a timeout, a Cancel button and a thread of its
+//! own, so an abandoned browser or device-code login can't keep an agent signing in until Bruk
+//! restarts.
+//!
+//! | | Claude | Codex | Antigravity |
+//! |---|---|---|---|
+//! | Methods offered | Claude subscription, Anthropic Console | your Codex login (linked), ChatGPT device code, ChatGPT in the browser, API key | Google login, Gemini Enterprise, Agent Platform |
+//! | How | runs the method's terminal command, which opens the browser itself and waits for the callback | `authenticate`: the device code comes as a URL elicitation; the browser login is opened by the adapter and waits on port 1455; the key goes in `_meta["api-key"]` | `authenticate`, which prints the Google sign-in URL on stderr for Bruk to open |
+//! | URLs | shown only (already opened) | the device page and code shown; the browser login's URL shown only | opened by Bruk, and shown |
+//! | Cancel | stops the command | `$/cancel_request` (frees port 1455), or declines the elicitation | `$/cancel_request` |
+//! | Where the login lives | a keychain item named from Bruk's private config folder: Bruk's own | Bruk's private `CODEX_HOME`, or the user's `~/.codex/auth.json` linked into it | the login keychain, machine-wide, shared with every app that runs the server |
+//! | Signing out | ACP `logout` | a linked login only loses its link; Bruk's own gets ACP `logout` | ACP `logout` |
+//!
+//! When a new version of an agent changes how it signs in, re-check its module here against the
+//! spike notes ("Claude ACP adapter", "Codex ACP adapter" and "Antigravity ACP server: observed
+//! behaviour and workarounds").
+
+pub mod antigravity;
+pub mod claude;
+pub mod codex;
+
+use factory_module_api::agent::{AuthMethod, AuthMethodKind, AuthStatus};
+
+use crate::client::AgentInfo;
+
+/// The methods `info` lists that `kind` draws, in the order of `order` (methods it doesn't name
+/// go last, in the agent's order).
+pub(crate) fn offered_methods(
+    info: &AgentInfo,
+    order: &[&str],
+    kind: impl Fn(&str) -> Option<AuthMethodKind>,
+) -> Vec<AuthMethod> {
+    let mut methods: Vec<(usize, AuthMethod)> = info
+        .auth_methods
+        .iter()
+        .filter_map(|method| {
+            let kind = kind(&method.id)?;
+            let rank = order
+                .iter()
+                .position(|id| *id == method.id)
+                .unwrap_or(order.len());
+            Some((rank, method.to_auth_method(kind)))
+        })
+        .collect();
+    methods.sort_by_key(|(rank, _)| *rank);
+    methods.into_iter().map(|(_, method)| method).collect()
+}
+
+/// `status` with where its login lives, when it's signed in.
+pub(crate) fn stored(
+    status: AuthStatus,
+    shared_machine_wide: bool,
+    linked_login: bool,
+) -> AuthStatus {
+    match status {
+        AuthStatus::SignedIn {
+            method_id,
+            account_label,
+            plan,
+            ..
+        } => AuthStatus::SignedIn {
+            method_id,
+            account_label,
+            plan,
+            shared_machine_wide,
+            linked_login,
+        },
+        other => other,
+    }
+}

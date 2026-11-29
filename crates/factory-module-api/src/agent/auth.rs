@@ -1,5 +1,7 @@
 //! Signing in to an agent.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::secret::SecretString;
@@ -62,6 +64,11 @@ pub enum AuthStatus {
         /// or home folder), so signing out here signs them out there too.
         #[serde(default)]
         shared_machine_wide: bool,
+        /// The login is the user's own, linked into the agent's private folder rather than
+        /// copied (Codex's `~/.codex/auth.json`). Signing out here only removes the link: the
+        /// user stays signed in to their own copy of the agent.
+        #[serde(default)]
+        linked_login: bool,
     },
     SignedOut {
         #[serde(default)]
@@ -83,6 +90,7 @@ impl AuthStatus {
             account_label: None,
             plan: None,
             shared_machine_wide: false,
+            linked_login: false,
         }
     }
 
@@ -114,17 +122,30 @@ pub struct SignInRequest {
     /// What the user typed, for [`AuthMethodKind::ApiKey`].
     #[serde(default)]
     pub secret_input: Option<SecretString>,
+    /// How long the whole sign-in may take, browser and device code included. The host always
+    /// sets it ([`SignInRequest::DEFAULT_TIMEOUT_SECS`] unless asked for another), so an
+    /// abandoned sign-in ends by itself; [`SignInRequest::timeout`] reads it.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
 
 impl SignInRequest {
+    /// How long a sign-in may take when nobody says otherwise: 15 minutes, as long as an OpenAI
+    /// device code stays valid, and plenty for a browser login.
+    pub const DEFAULT_TIMEOUT_SECS: u64 = 15 * 60;
+
     pub fn new(method_id: impl Into<String>) -> Self {
         Self {
             method_id: method_id.into(),
             secret_input: None,
             timeout_secs: None,
         }
+    }
+
+    /// How long the sign-in may take: [`SignInRequest::timeout_secs`], or
+    /// [`SignInRequest::DEFAULT_TIMEOUT_SECS`] when it isn't set.
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_secs.unwrap_or(Self::DEFAULT_TIMEOUT_SECS))
     }
 }
 
@@ -211,6 +232,40 @@ mod tests {
                 "url": "https://example.com/login",
                 "already_opened": true,
             })
+        );
+    }
+
+    #[test]
+    fn statuses_from_before_linked_logins_read_as_not_linked() {
+        let status: AuthStatus = serde_json::from_value(serde_json::json!({
+            "state": "signed_in",
+            "account_label": "me@example.com",
+            "shared_machine_wide": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            status,
+            AuthStatus::SignedIn {
+                method_id: None,
+                account_label: Some("me@example.com".into()),
+                plan: None,
+                shared_machine_wide: true,
+                linked_login: false,
+            }
+        );
+    }
+
+    #[test]
+    fn sign_ins_without_a_timeout_get_the_default() {
+        assert_eq!(
+            SignInRequest::new("browser").timeout(),
+            Duration::from_secs(SignInRequest::DEFAULT_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            SignInRequest::new("browser")
+                .with_timeout_secs(30)
+                .timeout(),
+            Duration::from_secs(30)
         );
     }
 
