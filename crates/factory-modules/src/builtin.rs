@@ -11,5 +11,5 @@ use factory_module_api::Module;
 /// Built-in modules are trusted: they may ask for network access to any host. Everything else
 /// about them is checked the same way as for any module.
 pub fn builtin_modules() -> Vec<Arc<dyn Module>> {
-    Vec::new()
+    vec![Arc::new(factory_module_claude::ClaudeModule::new())]
 }

@@ -92,6 +92,7 @@ tasks:
         -p factory-flags
         -p factory-module-api
         -p factory-acp
+        -p factory-module-claude
         -p factory-modules
         -p factory-machines
         -p factory-github

@@ -1,0 +1,19 @@
+[package]
+name = "factory-module-claude"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Bruk's Claude agent module: the registry's claude-agent-acp, over the Agent Client Protocol, isolated from the user's own Claude Code."
+
+[lib]
+doctest = false
+
+# A module crate: it depends on factory-module-api and the shared ACP library alone, as a module
+# from outside Bruk would (scripts/check-module-boundaries.py checks this).
+[dependencies]
+factory-acp.workspace = true
+factory-module-api.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
