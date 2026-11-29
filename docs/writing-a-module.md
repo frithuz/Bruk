@@ -562,6 +562,7 @@ start again without that server. An MCP server that fails without stopping the s
 ```rust
 use factory_acp::{
     client::{AcpAdapter, AcpConnection, ClientOptions, SessionOpen, SessionOptions, merge_json},
+    instructions::{self, RepoInstructions},
     sandbox::claude::ClaudeSandbox,
 };
 
@@ -593,6 +594,11 @@ impl AcpAdapter for Claude {
     fn refine_permission(&self, _raw: &Value, request: PermissionRequest) -> PermissionRequest {
         self.sandbox.refine_permission(request)
     }
+
+    // settingSources: [] keeps Claude from loading the repo's CLAUDE.md, so Bruk reads it.
+    fn repo_instructions(&self) -> RepoInstructions {
+        RepoInstructions::read(instructions::CLAUDE_FILES)
+    }
 }
 
 fn open_session(
@@ -621,8 +627,9 @@ What the client does:
 - **Opening** uses `session/new`; reopening uses `session/resume` when no history is wanted and the
   agent offers it, and `session/load` otherwise, dropping what it replays unless
   `replay_history` is set. Every open passes the MCP servers the agent can reach, the extra folders,
-  Bruk's instructions (ACP's `systemPrompt` append by default; Antigravity overrides
-  `apply_system_prompt`) and the adapter's `_meta`, then sets the mode, the model, the effort and
+  Bruk's instructions and the repository's when the adapter has Bruk read them (ACP's
+  `systemPrompt` append by default; Antigravity overrides `apply_system_prompt`) and the adapter's
+  `_meta`, then sets the mode, the model, the effort and
   the other options with `session/set_config_option` (`config_settings`), because Codex puts them
   back to the defaults on every reopen. A setting for the mode option never replaces the adapter's
   mode, and a turn that finds the agent in another mode (one it switched itself into, with a
@@ -672,6 +679,35 @@ policy sees what it has to decide, and the agent's own sandbox stops the rest:
   `refusal_cancels_turn`, since refusing ends the whole turn.
 - **Antigravity.** It has no read-only mode or command sandbox, and not every write asks, so leave
   `enforces_read_only` off and let Bruk check read-only steps.
+
+#### Repository instructions
+
+The isolation that keeps a repository's settings, hooks and MCP servers away from Claude and Codex
+also keeps out its instructions: `settingSources: []` leaves out `CLAUDE.md`, and the `untrusted`
+workspace leaves out `AGENTS.md`. So when a session includes them
+(`SessionStartRequest::include_repo_instructions`, on by default), the client reads the file and
+adds it to the system prompt after Bruk's own instructions, each in its own tagged block
+(`<bruk_instructions>`, then `<repository_instructions file="CLAUDE.md">`). The adapter's
+`repo_instructions` says which files, from `factory_acp::instructions`:
+
+| Agent | `repo_instructions` |
+|---|---|
+| Claude | `RepoInstructions::read(CLAUDE_FILES)`: `CLAUDE.md`, else `.claude/CLAUDE.md` |
+| Codex | `RepoInstructions::read(CODEX_FILES)`: `AGENTS.override.md`, else `AGENTS.md` |
+| Antigravity | `RepoInstructions::loaded_by_agent(ANTIGRAVITY_FILES)`: its server loads `GEMINI.md` and `AGENTS.md` from the workspace itself, and nothing turns that off |
+
+- Only the first of the files that the working directory has is read, and only from the working
+  directory: not its parent folders, the home folder or the agent's config folder. Settings files
+  and hooks are never read.
+- A link is followed only to a file inside the working directory (`CLAUDE.md` linking to
+  `AGENTS.md` is fine). One that leads out of it is left out with a warning, so nothing from
+  outside the workspace reaches the model. Only regular files are read.
+- At most 32 KiB (`DEFAULT_MAX_BYTES`, Codex's own `project_doc_max_bytes`; `with_max_bytes`
+  changes it). A longer file is cut on a character boundary, with a warning in the transcript and
+  a note in the prompt saying where the rest is.
+- The file is read again on every `session/new`, `session/load` and `session/resume`.
+- A session that leaves them out reads nothing, and gets Bruk's instructions alone. Antigravity's
+  sessions get a warning that they have them anyway.
 
 ## Testing
 

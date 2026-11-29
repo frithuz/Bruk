@@ -31,6 +31,7 @@ use super::{
     lock, permission,
     usage::UsageTracker,
 };
+use crate::instructions;
 
 /// How long closing a session waits for `session/close`.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -716,7 +717,10 @@ impl AcpConnection {
     ///   second, without replaying anything), and `session/load` otherwise, dropping what it
     ///   replays unless [`SessionStartRequest::replay_history`] asks for it.
     /// - Every open passes the working directory, the extra folders, the MCP servers the agent can
-    ///   reach, the adapter's `_meta` and Bruk's instructions (where the adapter puts them).
+    ///   reach, the adapter's `_meta` and Bruk's instructions (where the adapter puts them),
+    ///   followed by the repository's `CLAUDE.md` or `AGENTS.md` when the request includes them
+    ///   and the adapter's [`repo_instructions`](super::AcpAdapter::repo_instructions) has Bruk
+    ///   read them (read again on every open, see [`crate::instructions`]).
     /// - Then it sets the adapter's [`session_mode`](super::AcpAdapter::session_mode) (required)
     ///   and its [`config_settings`](super::AcpAdapter::config_settings) with
     ///   `session/set_config_option` (or `session/set_mode` for an agent with modes but no mode
@@ -785,12 +789,11 @@ impl AcpConnection {
         if !meta.is_empty() {
             params.insert("_meta".to_owned(), Value::Object(meta));
         }
-        if let Some(text) = request
-            .system_instructions
-            .as_deref()
-            .filter(|text| !text.trim().is_empty())
-        {
-            adapter.apply_system_prompt(text, &mut params);
+        let (system_prompt, prompt_warnings) =
+            instructions::session_system_prompt(&adapter.repo_instructions(), request, &label);
+        warnings.extend(prompt_warnings);
+        if let Some(text) = system_prompt {
+            adapter.apply_system_prompt(&text, &mut params);
         }
 
         let mcp_servers: Vec<String> = request

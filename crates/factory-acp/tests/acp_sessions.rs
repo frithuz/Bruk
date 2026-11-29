@@ -9,6 +9,7 @@ use std::{
 
 use factory_acp::{
     client::{AcpAdapter, AcpConnection, AcpSession, ClientOptions, EventFilter, SessionOptions},
+    instructions::{self, RepoInstructions},
     testing::{FakeAcpAgent, FakeTurnEnd},
 };
 use factory_module_api::{
@@ -1113,5 +1114,227 @@ fn adapters_can_place_the_system_prompt_and_filter_stderr() {
             .iter()
             .any(|line| line.contains("SyntaxWarning"))
     );
+    session.close().unwrap();
+}
+
+#[test]
+fn sessions_get_the_repository_instructions_after_bruks() {
+    /// Claude: `settingSources: []` keeps the repo's `CLAUDE.md` out, so Bruk reads it.
+    struct ClaudeLike;
+    impl AcpAdapter for ClaudeLike {
+        fn repo_instructions(&self) -> RepoInstructions {
+            RepoInstructions::read(instructions::CLAUDE_FILES)
+        }
+    }
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(
+        repo.path().join("CLAUDE.md"),
+        "Run `task check` before you finish.\n",
+    )
+    .unwrap();
+    let agent = FakeAcpAgent::new();
+    let connection = connect_with(&agent, Arc::new(ClaudeLike));
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let start = SessionStartRequest::new(
+        repo.path(),
+        SandboxMode::WorkspaceWrite,
+        SessionEnvToken::new("run-1/step-1"),
+    )
+    .with_system_instructions("# Agent: Implementer\n\nKeep changes small.");
+    let session = open(&connection, &start, &callbacks);
+
+    let text = |params: &Value| {
+        params["systemPrompt"]["content"][0]["text"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let new = &agent.received("session/new")[0];
+    assert_eq!(new["systemPrompt"]["mode"], "append");
+    assert_eq!(
+        text(new).unwrap(),
+        "<bruk_instructions>\n# Agent: Implementer\n\nKeep changes small.\n</bruk_instructions>\n\n\
+         <repository_instructions file=\"CLAUDE.md\">\n\
+         The repository's own instructions, from `CLAUDE.md` in the working directory. \
+         Where they conflict with the instructions in <bruk_instructions>, follow those.\n\n\
+         Run `task check` before you finish.\n</repository_instructions>"
+    );
+    assert!(
+        callbacks
+            .events()
+            .iter()
+            .all(|event| !matches!(event, AgentEvent::Warning { .. }))
+    );
+    session.close().unwrap();
+
+    // Reopening reads the file again.
+    std::fs::write(repo.path().join("CLAUDE.md"), "Use `pnpm`.").unwrap();
+    let connection = connect_with(&agent, Arc::new(ClaudeLike));
+    let reopened = open(
+        &connection,
+        &start.clone().with_resume_session_id("sess-1"),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    let resume = agent.received("session/resume");
+    assert!(
+        text(&resume[0])
+            .unwrap()
+            .ends_with("Use `pnpm`.\n</repository_instructions>")
+    );
+    reopened.close().unwrap();
+
+    // A step that leaves them out gets Bruk's instructions alone.
+    let connection = connect_with(&agent, Arc::new(ClaudeLike));
+    let without = open(
+        &connection,
+        &start.clone().with_repo_instructions(false),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    let new = &agent.received("session/new")[1];
+    assert_eq!(
+        text(new).as_deref(),
+        Some("# Agent: Implementer\n\nKeep changes small.")
+    );
+    without.close().unwrap();
+}
+
+#[test]
+fn repository_instructions_that_are_cut_or_left_out_are_warned_about() {
+    struct CodexLike;
+    impl AcpAdapter for CodexLike {
+        fn label(&self) -> &str {
+            "Codex"
+        }
+
+        fn repo_instructions(&self) -> RepoInstructions {
+            RepoInstructions::read(instructions::CODEX_FILES).with_max_bytes(16)
+        }
+    }
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(
+        repo.path().join("AGENTS.md"),
+        "0123456789abcdef and the rest",
+    )
+    .unwrap();
+    let agent = FakeAcpAgent::new();
+    let connection = connect_with(&agent, Arc::new(CodexLike));
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let start = SessionStartRequest::new(
+        repo.path(),
+        SandboxMode::ReadOnly,
+        SessionEnvToken::new("run-1/step-1"),
+    );
+    let session = open(&connection, &start, &callbacks);
+    let prompt = agent.received("session/new")[0]["systemPrompt"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(prompt.starts_with("<repository_instructions file=\"AGENTS.md\">"));
+    assert!(prompt.contains("Only the first 16 bytes of the file (29 bytes in all) is below"));
+    assert!(prompt.contains("\n\n0123456789abcdef\n</repository_instructions>"));
+    let warnings: Vec<String> = callbacks
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentEvent::Warning { message } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            "The repository's `AGENTS.md` is 29 bytes, more than the 16 bytes an instruction file may be, so only its first 16 bytes went into the session's instructions."
+        ]
+    );
+    session.close().unwrap();
+
+    // A link out of the working directory: left out, with a warning, and no system prompt.
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("notes.md"), "private").unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("notes.md"),
+            repo.path().join("AGENTS.md"),
+        )
+        .unwrap();
+        let connection = connect_with(&agent, Arc::new(CodexLike));
+        let callbacks = Arc::new(RecordingSessionCallbacks::new());
+        let session = open(
+            &connection,
+            &SessionStartRequest::new(
+                repo.path(),
+                SandboxMode::ReadOnly,
+                SessionEnvToken::new("t"),
+            ),
+            &callbacks,
+        );
+        let new = &agent.received("session/new")[1];
+        assert!(new.get("systemPrompt").is_none());
+        assert!(!new.to_string().contains("private"));
+        assert!(callbacks.events().iter().any(|event| matches!(
+            event,
+            AgentEvent::Warning { message } if message.contains("outside the working directory")
+        )));
+        session.close().unwrap();
+    }
+}
+
+#[test]
+fn agents_that_load_their_own_repository_instructions_get_nothing_added() {
+    /// Antigravity's server loads `GEMINI.md` and `AGENTS.md` itself, whatever the session says.
+    struct AntigravityLike;
+    impl AcpAdapter for AntigravityLike {
+        fn label(&self) -> &str {
+            "Antigravity"
+        }
+
+        fn repo_instructions(&self) -> RepoInstructions {
+            RepoInstructions::loaded_by_agent(instructions::ANTIGRAVITY_FILES)
+        }
+    }
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join("AGENTS.md"), "Repo rules.").unwrap();
+    let agent = FakeAcpAgent::new();
+    let start = SessionStartRequest::new(
+        repo.path(),
+        SandboxMode::ReadOnly,
+        SessionEnvToken::new("run-1/step-1"),
+    )
+    .with_system_instructions("Be brief.");
+
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = open(
+        &connect_with(&agent, Arc::new(AntigravityLike)),
+        &start,
+        &callbacks,
+    );
+    assert_eq!(
+        agent.received("session/new")[0]["systemPrompt"]["content"][0]["text"],
+        "Be brief."
+    );
+    assert!(
+        callbacks
+            .events()
+            .iter()
+            .all(|event| !matches!(event, AgentEvent::Warning { .. }))
+    );
+    session.close().unwrap();
+
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = open(
+        &connect_with(&agent, Arc::new(AntigravityLike)),
+        &start.with_repo_instructions(false),
+        &callbacks,
+    );
+    assert_eq!(
+        agent.received("session/new")[1]["systemPrompt"]["content"][0]["text"],
+        "Be brief."
+    );
+    assert!(callbacks.events().iter().any(|event| matches!(
+        event,
+        AgentEvent::Warning { message }
+            if message.starts_with("Antigravity loads the repository's own instructions (`GEMINI.md` and `AGENTS.md`)")
+    )));
     session.close().unwrap();
 }
