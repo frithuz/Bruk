@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+pub mod npm;
+
 use std::{
     io::{Cursor, Write},
     path::Path,

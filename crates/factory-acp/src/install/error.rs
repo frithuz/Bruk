@@ -2,10 +2,10 @@
 
 use factory_module_api::{
     ModuleError,
-    services::{HttpError, StorageError},
+    services::{HttpError, ProcessError, StorageError},
 };
 
-use crate::{archive::UnpackError, registry::RegistryError};
+use crate::{archive::UnpackError, fsutil::describe_time, registry::RegistryError};
 
 /// Why installing, pinning or rolling back an agent failed. [`InstallError::is_retryable`] says
 /// whether trying again might work.
@@ -50,6 +50,44 @@ pub enum InstallError {
     Unpack { name: String, error: UnpackError },
     #[error("{name}'s download has no `{command}` to run")]
     MissingCommand { name: String, command: String },
+    /// A download that doesn't match the checksum published beside it (nodejs.org's
+    /// `SHASUMS256.txt`, the npm registry's integrity hash).
+    #[error("the download of {name} doesn't match {reference} (expected {expected}, got {actual})")]
+    VerificationFailed {
+        name: String,
+        reference: String,
+        expected: String,
+        actual: String,
+    },
+    /// The release, or a package it brings, came out less than a day ago: Bruk installs only
+    /// what has been published for at least a day.
+    #[error(
+        "{name} {version}, or something it needs, came out less than a day ago. Bruk waits a day before installing a release, so {name} {version} will be available {}",
+        available(.available_after_unix)
+    )]
+    TooNew {
+        name: String,
+        version: String,
+        /// When everything it needs will be a day old, if pnpm said when each was published.
+        available_after_unix: Option<u64>,
+    },
+    /// A package's `engines` don't accept the Node.js it would run on.
+    #[error("{name} {version} doesn't accept Node.js {node_version}: {detail}")]
+    UnsupportedNode {
+        name: String,
+        version: String,
+        node_version: String,
+        detail: String,
+    },
+    #[error("pnpm couldn't install {name}: {message}")]
+    PackageManager {
+        name: String,
+        message: String,
+        retryable: bool,
+    },
+    /// Node.js or pnpm can't be found, downloaded or run.
+    #[error("{message}")]
+    Runtime { message: String, retryable: bool },
     #[error(transparent)]
     Module(ModuleError),
     #[error("cancelled")]
@@ -83,7 +121,12 @@ impl InstallError {
     /// wrong, rather than something about the registry's entry or this Mac.
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Registry(_) | Self::ChecksumMismatch { .. } | Self::Cancelled => true,
+            Self::Registry(_)
+            | Self::ChecksumMismatch { .. }
+            | Self::VerificationFailed { .. }
+            | Self::TooNew { .. }
+            | Self::Cancelled => true,
+            Self::PackageManager { retryable, .. } | Self::Runtime { retryable, .. } => *retryable,
             Self::Download { error, .. } => match error {
                 HttpError::Denied { .. }
                 | HttpError::InvalidUrl { .. }
@@ -106,6 +149,13 @@ impl InstallError {
     }
 }
 
+fn available(after: &Option<u64>) -> String {
+    match after {
+        Some(after) => format!("after {}.", describe_time(*after)),
+        None => "within a day.".to_owned(),
+    }
+}
+
 impl From<RegistryError> for InstallError {
     fn from(err: RegistryError) -> Self {
         match err {
@@ -122,6 +172,12 @@ impl From<ModuleError> for InstallError {
         } else {
             Self::Module(err)
         }
+    }
+}
+
+impl From<ProcessError> for InstallError {
+    fn from(err: ProcessError) -> Self {
+        ModuleError::from(err).into()
     }
 }
 
@@ -186,6 +242,48 @@ mod tests {
             !InstallError::from(ModuleError::from(StorageError::Denied {
                 reason: "no storage".into()
             }))
+            .is_retryable()
+        );
+    }
+
+    #[test]
+    fn releases_too_new_to_install_say_when_they_will_be() {
+        let soon = InstallError::TooNew {
+            name: "Codex".into(),
+            version: "2.13.0".into(),
+            available_after_unix: Some(1_795_688_606),
+        };
+        assert!(soon.is_retryable());
+        let message = soon.to_string();
+        assert!(
+            message
+                .starts_with("Codex 2.13.0, or something it needs, came out less than a day ago."),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&format!(
+                "Codex 2.13.0 will be available after {}.",
+                describe_time(1_795_688_606)
+            )),
+            "{message}"
+        );
+        let unknown = InstallError::TooNew {
+            name: "Codex".into(),
+            version: "2.13.0".into(),
+            available_after_unix: None,
+        };
+        assert!(
+            unknown
+                .to_string()
+                .ends_with("will be available within a day.")
+        );
+        assert!(
+            !InstallError::UnsupportedNode {
+                name: "Codex".into(),
+                version: "2.13.0".into(),
+                node_version: "22.1.0".into(),
+                detail: "it asks for >=24".into(),
+            }
             .is_retryable()
         );
     }

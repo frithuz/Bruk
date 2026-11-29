@@ -2,25 +2,24 @@
 
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
-    io::{self, Read},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, TryLockError},
-    time::Duration,
+    sync::{Arc, Mutex},
 };
 
+use super::{
+    InstallError, InstalledVersion, VersionLease, VersionStore,
+    activity::{Activity, Failure, Tracked},
+    store::check_version,
+};
+use crate::{
+    archive::{self, UnpackLimits},
+    fsutil::{io_error, lock, lock_cancellable, make_runnable, remove_path, sha256_file},
+    registry::{Freshness, Platform, RegistryAgent, RegistryClient, RegistrySnapshot},
+};
 use factory_module_api::{
     CancelToken, ModuleContext, ModuleError, ProgressReport, ProgressSink,
     agent::{AgentError, DownloadPreview, InstallRequest, InstallStatus},
     services::{Checksum, DownloadRequest, ProcessSpec},
-};
-use sha2::{Digest, Sha256};
-
-use super::{InstallError, InstalledVersion, VersionLease, VersionStore, store::check_version};
-use crate::{
-    archive::{self, UnpackLimits},
-    fsutil::{io_error, lock, remove_path},
-    registry::{Freshness, Platform, RegistryAgent, RegistryClient, RegistrySnapshot},
 };
 
 /// The largest archive [`BinaryAgentSpec::new`] allows: 1 GiB. Claude's is about 200 MB.
@@ -76,14 +75,16 @@ impl BinaryAgentSpec {
     }
 }
 
-/// How to start the current version of an agent, from [`BinaryAgentInstaller::launch`].
+/// How to start the current version of an agent, from [`BinaryAgentInstaller::launch`] or
+/// [`NpmAgentInstaller::launch`](super::NpmAgentInstaller::launch).
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct AgentLaunch {
     pub version: String,
-    /// The program, an absolute path inside the version's folder.
+    /// The program: for a binary agent, an absolute path inside the version's folder; for an
+    /// npm agent, the Node.js that runs it.
     pub program: PathBuf,
-    /// The registry's arguments for it.
+    /// The registry's arguments for it, after the entry point's absolute path for an npm agent.
     pub args: Vec<String>,
     /// The registry's variables for it.
     pub env: BTreeMap<String, String>,
@@ -91,6 +92,8 @@ pub struct AgentLaunch {
     pub install_dir: PathBuf,
     /// Keeps the version on disk. Keep it while the agent runs.
     pub lease: VersionLease,
+    /// Keeps Bruk's copy of Node.js on disk while an npm agent runs on it; `None` otherwise.
+    pub runtime_lease: Option<VersionLease>,
 }
 
 impl AgentLaunch {
@@ -102,21 +105,6 @@ impl AgentLaunch {
             |spec, (name, value)| spec.with_env(name, value),
         )
     }
-}
-
-#[derive(Debug, Clone, Default)]
-struct Activity {
-    /// The version being installed, and how far it has got.
-    installing: Option<(String, Option<ProgressReport>)>,
-    /// The last version that failed to install. Cleared when an install succeeds.
-    failure: Option<Failure>,
-}
-
-#[derive(Debug, Clone)]
-struct Failure {
-    version: String,
-    message: String,
-    retryable: bool,
 }
 
 /// Installs, updates, pins and rolls back an agent the ACP Registry distributes as a binary
@@ -293,7 +281,7 @@ impl BinaryAgentInstaller {
             return Ok(self.status(ctx));
         }
 
-        let _installing = self.wait_to_install(cancel)?;
+        let _installing = lock_cancellable(&self.installing, cancel)?;
         let result = self.install(ctx, &request, progress, cancel);
         {
             let mut activity = lock(&self.activity);
@@ -377,20 +365,8 @@ impl BinaryAgentInstaller {
             env: installed.env,
             install_dir,
             lease,
+            runtime_lease: None,
         })
-    }
-
-    fn wait_to_install(&self, cancel: &CancelToken) -> Result<MutexGuard<'_, ()>, ModuleError> {
-        loop {
-            match self.installing.try_lock() {
-                Ok(guard) => return Ok(guard),
-                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
-                Err(TryLockError::WouldBlock) => {}
-            }
-            if cancel.wait_timeout(Duration::from_millis(100)) {
-                return Err(ModuleError::Cancelled);
-            }
-        }
     }
 
     fn install(
@@ -436,6 +412,7 @@ impl BinaryAgentInstaller {
                     version,
                     message: err.to_string(),
                     retryable: err.is_retryable(),
+                    retry_after_unix: None,
                 });
             }
             return Err(err);
@@ -622,26 +599,6 @@ impl BinaryAgentInstaller {
     }
 }
 
-/// Passes progress on, naming the phase, and remembers the latest report for
-/// [`InstallStatus::Installing`].
-struct Tracked<'a> {
-    activity: &'a Mutex<Activity>,
-    inner: &'a dyn ProgressSink,
-    phase: Option<String>,
-}
-
-impl ProgressSink for Tracked<'_> {
-    fn report(&self, mut report: ProgressReport) {
-        if let Some(phase) = &self.phase {
-            report.phase.clone_from(phase);
-        }
-        if let Some((_, progress)) = &mut lock(self.activity).installing {
-            *progress = Some(report.clone());
-        }
-        self.inner.report(report);
-    }
-}
-
 /// A SHA-256 in lowercase hex, if `value` is one.
 fn checked_sha256(value: Option<&str>) -> Option<String> {
     let value = value?.trim();
@@ -649,32 +606,9 @@ fn checked_sha256(value: Option<&str>) -> Option<String> {
         .then(|| value.to_ascii_lowercase())
 }
 
-fn sha256_file(path: &Path, cancel: &CancelToken) -> Result<String, InstallError> {
-    let mut file = File::open(path).map_err(io_error)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0; 1 << 20];
-    loop {
-        if cancel.is_cancelled() {
-            return Err(InstallError::Cancelled);
-        }
-        let read = match file.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(io_error(err).into()),
-        };
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
-}
-
 /// The registry's `cmd` as a path inside the archive (`"./claude-agent-acp"` →
 /// `"claude-agent-acp"`).
-fn command_path(cmd: &str) -> Option<PathBuf> {
+pub(super) fn command_path(cmd: &str) -> Option<PathBuf> {
     let mut path = PathBuf::new();
     for component in Path::new(cmd).components() {
         match component {
@@ -684,32 +618,6 @@ fn command_path(cmd: &str) -> Option<PathBuf> {
         }
     }
     (!path.as_os_str().is_empty()).then_some(path)
-}
-
-/// Whether `command` is a file inside `root` (following links), making it executable.
-fn make_runnable(root: &Path, command: &Path) -> bool {
-    let (Ok(root), Ok(program)) = (fs::canonicalize(root), fs::canonicalize(root.join(command)))
-    else {
-        return false;
-    };
-    if !program.starts_with(&root) || !program.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        let Ok(meta) = fs::metadata(&program) else {
-            return false;
-        };
-        let mode = meta.permissions().mode();
-        if mode & 0o111 != 0o111
-            && fs::set_permissions(&program, fs::Permissions::from_mode(mode | 0o755)).is_err()
-        {
-            return false;
-        }
-    }
-    true
 }
 
 /// `<id>-<version>-<platform>.<extension>`, keeping the archive's extension for people looking

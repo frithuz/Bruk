@@ -9,8 +9,11 @@
 //! - [`registry`]: the live ACP Registry, with the last copy kept for offline use and refreshed
 //!   at launch and periodically.
 //! - [`install`]: installing an agent the registry distributes as a binary archive, verified
-//!   against the registry's SHA-256, side by side with the previous version for rolling back,
-//!   with pinning, and starting whichever version is current.
+//!   against the registry's SHA-256, or as an npm package only, installed with pnpm; side by side
+//!   with the previous version for rolling back, with pinning, and starting whichever version is
+//!   current.
+//! - [`toolchain`]: Node.js and pnpm for the npm agents: the user's own when they're suitable,
+//!   or private copies downloaded from nodejs.org and the npm registry.
 //! - [`testing`]: a fake ACP agent, for headless tests of the client and the agent modules.
 //! - [`archive`]: unpacking zip and gzip-compressed tar archives without letting anything land
 //!   outside the destination folder.
@@ -23,3 +26,4 @@ mod fsutil;
 pub mod install;
 pub mod registry;
 pub mod testing;
+pub mod toolchain;

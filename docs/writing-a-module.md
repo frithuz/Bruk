@@ -70,7 +70,11 @@ impl Module for CodexModule {
             .with_description("OpenAI's Codex, over the Agent Client Protocol.")
             .with_capability(Capability::process_with_login_shell_path())
             .with_capability(Capability::Storage)
-            .with_capability(Capability::network(["cdn.agentclientprotocol.com", "nodejs.org"]))
+            .with_capability(Capability::network([
+                "cdn.agentclientprotocol.com",
+                "nodejs.org",
+                "registry.npmjs.org",
+            ]))
             .with_capability(Capability::Settings)
             .with_capability(Capability::Notifications)
             .with_agent_provider(AgentProviderId::from_static("codex"))
@@ -98,10 +102,10 @@ runs, in tests as well.
 | `Capability::process()` | run processes, and spawn them with pipes | the agent itself, `--version` probes |
 | `Capability::process_with_login_shell_path()` | also read the login shell's `PATH` | finding the user's Node.js when Bruk starts from Finder |
 | `Capability::Storage` | use `data`, `cache` and scratch folders under `<Bruk home>/modules/<id>/` | installed agent versions, a private `CODEX_HOME` or `GEMINI_HOME` |
-| `Capability::network([hosts])` | fetch from and download from those hosts | the ACP Registry, `nodejs.org` |
+| `Capability::network([hosts])` | fetch from and download from those hosts | the ACP Registry, `nodejs.org`, the npm registry |
 | `Capability::Settings` | load and save its own settings | what people chose on the agent's settings page |
 | `Capability::AgentEnvironment` | read a session's variables and secrets | rarely needed; see [Host services](#host-services) |
-| `Capability::Notifications` | post macOS notifications and Inbox › Setup items | "Codex needs Node.js 20 or later" |
+| `Capability::Notifications` | post macOS notifications and Inbox › Setup items | "Codex needs Node.js 22 or later" |
 
 Ask for as little as you can. Modules from outside Bruk will show this list to people before they
 can be turned on.
@@ -191,7 +195,7 @@ module clears it by its `dedupe_key`. Give it an action to take people to the fi
 
 ```rust
 ctx.notifications().notify(
-    Notification::new("node-missing", "Codex needs Node.js", "Install Node.js 20 or later.")
+    Notification::new("node-missing", "Codex needs Node.js", "Install Node.js 22 or later.")
         .with_tone(NoticeTone::Warning)
         .with_inbox_setup(true)
         .with_action(NotificationAction::new(
@@ -338,6 +342,75 @@ The module needs `Capability::Storage` and `Capability::network` with
 `factory_acp::registry::REGISTRY_HOST` and every host the archive comes from or redirects to:
 `github.com`, `objects.githubusercontent.com` and `release-assets.githubusercontent.com` for Claude,
 `dl.google.com` for Antigravity. Set `supports_version_pinning` and `supports_rollback`.
+
+#### Agents from npm
+
+Some agents are only published on npm (Codex's `codex-acp`). `NpmAgentInstaller` installs those
+with pnpm and starts them with Node.js, and gets both from a `Toolchain`:
+
+```rust
+use factory_acp::{
+    install::{NpmAgentInstaller, NpmAgentSpec},
+    toolchain::Toolchain,
+};
+
+let installer = NpmAgentInstaller::new(
+    NpmAgentSpec::new("codex-acp", "Codex")
+        .with_estimated_download_bytes(160 * 1024 * 1024)
+        .with_component("Codex", "@openai/codex"),
+    registry.clone(),
+    Arc::new(Toolchain::new()),
+);
+// status, install_or_update, pin_version and rollback_version forward to it, as above.
+// launch() gives Node.js, with the package's entry point as its first argument:
+let launch = installer.launch(ctx)?;
+// The settings page shows its sections and passes their buttons back:
+let schema = installer
+    .settings_sections(ctx)
+    .into_iter()
+    .fold(schema, SettingsSchema::with_section);
+if let Some(outcome) = installer.invoke_setting_action(ctx, action_id) {
+    return outcome;
+}
+```
+
+- **Node.js** is the user's when it's Node.js 22 or later. It's looked for on the login shell's
+  `PATH` and in the folders Homebrew, MacPorts, nvm, fnm, Volta, mise, asdf and nodenv use. Each
+  candidate is run from Bruk's folder, so a repository's `.nvmrc` or `.node-version` doesn't
+  change which version a shim picks, and asked for the real binary behind it, which Bruk then runs
+  directly. Otherwise Bruk downloads the latest LTS release from nodejs.org, checked against the
+  release's `SHASUMS256.txt`.
+- **pnpm** is the user's when it's pnpm 12's native binary. Corepack's shims (a real path in a
+  `corepack` folder, or `COREPACK_ROOT` set), other scripts, version managers' shims and other
+  major versions are passed over, and the `cmd-shim` script a global install leaves is followed to
+  the binary its last line names (`# cmd-shim-target=<path>`). Otherwise Bruk downloads
+  `@pnpm/exe.<platform>` of the newest pnpm 12 that's at least a day old, checked against the npm
+  registry's integrity hash. pnpm 12 doesn't need Node.js.
+- **Every pnpm** Bruk runs, its own or the user's, gets `PNPM_CONFIG_HOME` in the module's cache
+  folder (so the user's global `config.yaml` and `auth.ini` aren't read), no `pnpm_config_*` or
+  `npm_config_*` variables, and `--ignore-scripts`. The install folder's `pnpm-workspace.yaml`
+  sets `pmOnFail: ignore`, Bruk's own `storeDir`, `minimumReleaseAge: 1440` and the Node.js
+  version as `nodeVersion` with `engineStrict: true`. `~/.npmrc` still applies, so private
+  registries and proxies keep working. `ProcessSpec::with_env_keep` is what keeps
+  `PNPM_CONFIG_HOME` while the `pnpm_config_` prefix goes.
+- **Installing** puts the registry's package, at the registry's version, in
+  `<data>/versions/<version>/` with its `package.json`, `pnpm-workspace.yaml` and pnpm's lockfile.
+  Updates, pinning, rollback and pruning work as for binary agents.
+- **`engines`**: when a package doesn't accept the user's Node.js, the install is tried again with
+  Bruk's copy, and that version runs on Bruk's copy until the next update. The settings page says
+  why.
+- **New releases**: pnpm installs nothing published in the last day, transitive dependencies
+  included. The install then fails with `InstallError::TooNew`, whose message says when the
+  release will be available; `retry_after_unix` says when to try again, and the version already
+  installed keeps running meanwhile.
+- **Settings**: `settings_sections` shows the Node.js and pnpm in use (version and path), **Use
+  mine** or **Use Bruk's copy** for each, **Re-detect**, and the installed adapter's and its
+  components' versions (Codex's `@openai/codex`).
+
+The module needs `Capability::process_with_login_shell_path()`, `Capability::Storage`, and
+`Capability::network` with `REGISTRY_HOST`, `toolchain::NODE_DIST_HOST` (`nodejs.org`) and
+`toolchain::NPM_REGISTRY_HOST` (`registry.npmjs.org`). pnpm downloads the packages itself, from
+the registry `~/.npmrc` names.
 
 ### Signing in
 

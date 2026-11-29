@@ -447,6 +447,19 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_variable_survives_its_prefix() {
+        let session = SessionEnvironment::new()
+            .with_plain_var("PNPM_CONFIG_REGISTRY", "https://mirror.example");
+        let spec = ProcessSpec::new("pnpm")
+            .with_env("PNPM_CONFIG_HOME", "/cache/pnpm/home")
+            .with_env_remove_prefix("pnpm_config_")
+            .with_env_keep("PNPM_CONFIG_HOME");
+        let env = child_environment(&spec, Some(&session), &host);
+        assert_eq!(env["PNPM_CONFIG_HOME"], "/cache/pnpm/home");
+        assert!(!env.contains_key("PNPM_CONFIG_REGISTRY"));
+    }
+
+    #[test]
     fn home_is_always_the_users_real_home() {
         let session = SessionEnvironment::new().with_plain_var("HOME", "/elsewhere");
         let spec = ProcessSpec::new("codex")
