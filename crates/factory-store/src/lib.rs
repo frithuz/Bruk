@@ -320,6 +320,9 @@ struct AppState {
     project_settings_tab: ProjectSettingsTab,
     project_settings_feedback: Option<String>,
     project_settings_error: Option<String>,
+    /// The last error each agent reported for an MCP server it failed to start, by project
+    /// name, for Project Settings › MCP servers. Kept until that agent starts the server.
+    mcp_server_errors: BTreeMap<String, Vec<McpServerError>>,
     chat_sessions: BTreeMap<String, ChatSession>,
     /// The open chat of each project; none means its composer starts a new chat.
     chat_selected: BTreeMap<ProjectId, String>,
@@ -1216,6 +1219,7 @@ impl AppState {
             project_settings_tab: ProjectSettingsTab::IssuesAndIntake,
             project_settings_feedback: None,
             project_settings_error: None,
+            mcp_server_errors: BTreeMap::new(),
             chat_sessions,
             chat_selected: BTreeMap::new(),
             chat_new_provider: None,
@@ -4431,9 +4435,24 @@ fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                                     mcp_notifications.push(n);
                                 }
                             }
+                            ChatEvent::McpServerFailed { server, reason } => {
+                                s.record_mcp_server_error(
+                                    &project_name,
+                                    McpServerError {
+                                        server: server.clone(),
+                                        provider,
+                                        reason: reason.clone(),
+                                        context: format!("Chat '{title}'"),
+                                        at: now,
+                                    },
+                                );
+                            }
                             ChatEvent::McpServersReady(servers) => {
-                                mcp_cleared
-                                    .extend(s.clear_ready_mcp_servers(&project_name, servers));
+                                mcp_cleared.extend(s.clear_ready_mcp_servers(
+                                    &project_name,
+                                    provider,
+                                    servers,
+                                ));
                             }
                             ChatEvent::SecretProblem(problem) => {
                                 if let Some(n) = s.file_secret_problem(
@@ -9918,14 +9937,58 @@ pub fn available_machine_project_names() -> Vec<String> {
 
 // --- MCP servers ------------------------------------------------------------------------
 
-/// What Project Settings › MCP Servers shows for the selected project: its MCP file as the
-/// project's checkout has it.
-pub fn project_mcp_state() -> factory_config::mcp::ProjectMcpState {
+/// The last error an agent reported for an MCP server it failed to start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerError {
+    pub server: String,
+    pub provider: ProviderKind,
+    /// What went wrong, as a fragment that reads after the server's name (`failed to start: …`).
+    pub reason: String,
+    /// Where it happened (`Chat 'Refactor'`, `Step 'Plan' · Fix issue #4`).
+    pub context: String,
+    /// When, in unix seconds.
+    pub at: i64,
+}
+
+/// What Project Settings › MCP servers shows for the selected project.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectMcpView {
+    /// Its MCP file as the project's checkout has it.
+    pub state: factory_config::mcp::ProjectMcpState,
+    /// Where that file is, when there is one.
+    pub path: Option<std::path::PathBuf>,
+    /// The last error each agent reported for its servers, newest first.
+    pub errors: Vec<McpServerError>,
+}
+
+pub fn project_mcp_view() -> ProjectMcpView {
     state().with(|s| {
-        s.project_root_by_name(&s.selected_project_name())
-            .map(|root| factory_config::mcp::load_project_mcp(&root))
-            .unwrap_or_default()
+        let name = s.selected_project_name();
+        let Some(root) = s.project_root_by_name(&name) else {
+            return ProjectMcpView::default();
+        };
+        let state = factory_config::mcp::load_project_mcp(&root);
+        ProjectMcpView {
+            path: state.file().map(|file| root.join(file.relative_path())),
+            state,
+            errors: s.mcp_server_errors_for(&name),
+        }
     })
+}
+
+/// Opens the selected project's MCP file in its default app.
+pub fn open_project_mcp_file() {
+    let Some(path) = project_mcp_view().path else {
+        return;
+    };
+    let answer = nsh_core::element::open_path(path.clone());
+    Owner::detached().run(|| {
+        spawn(async move {
+            if answer.await.is_err() {
+                set_status_message(format!("Couldn't open '{}'.", path.display()));
+            }
+        });
+    });
 }
 
 /// Takes the user to where `fix` gets done (for notifications, banners and the Inbox).
@@ -10096,12 +10159,40 @@ impl AppState {
         ))
     }
 
-    /// Clears Inbox items about servers that have since reached an agent.
+    /// Keeps `error` as its server's last error from that agent.
+    fn record_mcp_server_error(&mut self, project_name: &str, error: McpServerError) {
+        let errors = self
+            .mcp_server_errors
+            .entry(project_name.to_owned())
+            .or_default();
+        errors.retain(|e| e.server != error.server || e.provider != error.provider);
+        errors.push(error);
+    }
+
+    /// The project's last MCP server errors, newest first.
+    fn mcp_server_errors_for(&self, project_name: &str) -> Vec<McpServerError> {
+        let mut errors = self
+            .mcp_server_errors
+            .get(project_name)
+            .cloned()
+            .unwrap_or_default();
+        errors.sort_by_key(|e| std::cmp::Reverse(e.at));
+        errors
+    }
+
+    /// Clears Inbox items about servers that have since reached an agent, and the errors
+    /// `provider` reported for them before.
     fn clear_ready_mcp_servers(
         &mut self,
         project_name: &str,
+        provider: ProviderKind,
         servers: &[(String, factory_config::mcp::McpOrigin)],
     ) -> Vec<String> {
+        if let Some(errors) = self.mcp_server_errors.get_mut(project_name) {
+            errors.retain(|e| {
+                e.provider != provider || !servers.iter().any(|(name, _)| *name == e.server)
+            });
+        }
         let cleared = self.inbox.clear_mcp_problems(project_name, |p| {
             servers.iter().any(|(name, origin)| {
                 p.server.as_deref() == Some(name) && p.origin == Some(*origin)
@@ -12359,10 +12450,26 @@ fn spawn_real_workflow_run(
                         });
                         post_mcp_notifications(notification.into_iter().collect());
                     }
-                    RunnerEvent::McpServersReady { servers } => {
+                    RunnerEvent::McpServerFailed {
+                        step_title,
+                        provider,
+                        server,
+                        reason,
+                    } => {
+                        let error = McpServerError {
+                            server: server.clone(),
+                            provider: *provider,
+                            reason: reason.clone(),
+                            context: format!("Step '{step_title}' · {wf_name} #{run_number}"),
+                            at: current_unix_seconds(),
+                        };
+                        state().update(|s| s.record_mcp_server_error(&proj_name, error));
+                    }
+                    RunnerEvent::McpServersReady { provider, servers } => {
                         let mut cleared = Vec::new();
-                        state()
-                            .update(|s| cleared = s.clear_ready_mcp_servers(&proj_name, servers));
+                        state().update(|s| {
+                            cleared = s.clear_ready_mcp_servers(&proj_name, *provider, servers);
+                        });
                         close_notifications(cleared);
                     }
                     RunnerEvent::SecretProblem {
@@ -13972,6 +14079,75 @@ mod tests {
             origin: Default::default(),
         };
         assert!(!workflow_requires_agent(&workflow, &catalog));
+    }
+
+    #[test]
+    fn an_mcp_servers_last_error_stays_until_that_agent_starts_it() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let mut s = AppState::from_database_result_with_path(
+            ProjectDatabase::open(&db_path),
+            Some(BrukHome::with_database_path(&db_path)),
+            ClaudePathLookup::ExplicitPath(OsString::new()),
+            Arc::new(MemoryStore::new()),
+            Vec::new(),
+        );
+        let error = |provider, reason: &str, at| McpServerError {
+            server: "docs".to_owned(),
+            provider,
+            reason: reason.to_owned(),
+            context: "Chat 'Refactor'".to_owned(),
+            at,
+        };
+        let reasons = |s: &AppState, project: &str| -> Vec<(ProviderKind, String)> {
+            s.mcp_server_errors_for(project)
+                .into_iter()
+                .map(|e| (e.provider, e.reason))
+                .collect()
+        };
+        s.record_mcp_server_error(
+            "web",
+            error(ProviderKind::Claude, "failed to start or connect", 10),
+        );
+        s.record_mcp_server_error(
+            "web",
+            error(ProviderKind::Codex, "failed to start: boom", 20),
+        );
+        s.record_mcp_server_error(
+            "web",
+            error(ProviderKind::Claude, "needs you to sign in to it", 30),
+        );
+        s.record_mcp_server_error("api", error(ProviderKind::Codex, "failed to start: x", 5));
+        // The latest from each agent, newest first.
+        assert_eq!(
+            reasons(&s, "web"),
+            [
+                (
+                    ProviderKind::Claude,
+                    "needs you to sign in to it".to_owned()
+                ),
+                (ProviderKind::Codex, "failed to start: boom".to_owned()),
+            ]
+        );
+
+        // Codex starting it clears only Codex's error, and only in that project.
+        let origin = factory_config::mcp::McpOrigin::Project(
+            factory_config::mcp::ProjectMcpFile::RootMcpJson,
+        );
+        s.clear_ready_mcp_servers("web", ProviderKind::Codex, &[("docs".to_owned(), origin)]);
+        assert_eq!(
+            reasons(&s, "web"),
+            [(
+                ProviderKind::Claude,
+                "needs you to sign in to it".to_owned()
+            )]
+        );
+        assert_eq!(reasons(&s, "api").len(), 1);
+        // Another server starting clears nothing.
+        s.clear_ready_mcp_servers("web", ProviderKind::Claude, &[("other".to_owned(), origin)]);
+        assert_eq!(reasons(&s, "web").len(), 1);
+        s.clear_ready_mcp_servers("web", ProviderKind::Claude, &[("docs".to_owned(), origin)]);
+        assert!(reasons(&s, "web").is_empty());
     }
 
     #[test]

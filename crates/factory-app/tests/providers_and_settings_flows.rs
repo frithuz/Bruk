@@ -1194,7 +1194,7 @@ fn project_mcp_servers_come_from_the_repository_file_without_approval() {
     std::fs::create_dir_all(repo.join(".agents")).unwrap();
     std::fs::write(
         repo.join(".agents/mcp_config.json"),
-        r#"{"mcpServers":{"playwright":{"command":"npx","args":["-y","@playwright/mcp"]},"docs":{"url":"https://docs.example/mcp","headers":{"Authorization":"Bearer ${DOCS_TOKEN}"}}}}"#,
+        r#"{"mcpServers":{"playwright":{"command":"npx","args":["-y","@playwright/mcp"],"env":{"LOG_LEVEL":"debug","GITHUB_TOKEN":"${GITHUB_TOKEN}"}},"docs":{"url":"https://docs.example/mcp","headers":{"Authorization":"Bearer ${DOCS_TOKEN}","X-Api-Key":"sk-written-out"}},"old":{"command":"old-server","disabled":true}}}"#,
     )
     .unwrap();
 
@@ -1212,13 +1212,79 @@ fn project_mcp_servers_come_from_the_repository_file_without_approval() {
     app.wait_for("mcp-service · Issues & intake").unwrap();
     app.press("id:ps-tab-mcp-servers").unwrap();
     app.wait_for("Project servers").unwrap();
-    assert!(app.screen().shows(".agents/mcp_config.json"));
+    // The file's path, and a button that opens it.
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.ends_with("mcp-service/.agents/mcp_config.json")),
+        "{:?}",
+        app.screen().texts()
+    );
+    assert!(app.screen().matches("id:ps-mcp-open-file").unwrap());
+    // Each server as the file defines it.
     assert!(app.screen().shows("npx -y @playwright/mcp"));
     assert!(app.screen().shows("https://docs.example/mcp"));
+    assert!(app.screen().shows("old-server"));
+    assert_eq!(app.screen().count("id:ps-mcp-server-disabled").unwrap(), 1);
+    // Env variables and headers by name; values only where they're written with ${VAR}.
+    assert!(app.screen().shows("GITHUB_TOKEN=${GITHUB_TOKEN}"));
+    assert!(app.screen().shows("LOG_LEVEL=•••"));
+    assert!(app.screen().shows("Authorization: Bearer ${DOCS_TOKEN}"));
+    assert!(app.screen().shows("X-Api-Key: •••"));
+    assert!(
+        !app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("sk-written-out"))
+    );
     assert!(app.screen().shows("Needs DOCS_TOKEN"));
-    // Nothing to approve, and no servers of Bruk's own to add.
+    // Nothing to approve, no servers of Bruk's own to add, and no error to show.
     assert!(!app.screen().matches("id:ps-mcp-approve").unwrap());
     assert!(!app.screen().matches("id:mcp-add-server").unwrap());
+    assert!(!app.screen().matches("id:ps-mcp-file-error").unwrap());
+    assert!(!app.screen().matches("id:ps-mcp-server-error").unwrap());
+}
+
+#[test]
+fn an_mcp_file_that_doesnt_parse_shows_a_banner_naming_its_line() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("broken-mcp");
+    std::fs::create_dir_all(&repo).unwrap();
+    // The comma after "a"'s entry is missing.
+    std::fs::write(
+        repo.join(".mcp.json"),
+        "{\n  \"mcpServers\": {\n    \"a\": {\"command\": \"x\"}\n    \"b\": {\"command\": \"y\"}\n  }\n}\n",
+    )
+    .unwrap();
+
+    let mut app = start_with_db(db_path.clone());
+    app.press("role:button[Register Project]").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "broken-mcp").unwrap();
+    app.type_text("text:Repository path", &repo.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'broken-mcp'").unwrap();
+
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("broken-mcp · Issues & intake").unwrap();
+    app.press("id:ps-tab-mcp-servers").unwrap();
+    app.wait_for("id:ps-mcp-file-error").unwrap();
+    assert!(app.screen().shows(".mcp.json, line 4"));
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.starts_with("The file isn't valid JSON: ")
+                && t.ends_with("until then none of its servers load.")),
+        "{:?}",
+        app.screen().texts()
+    );
+    // The file can still be opened to fix it.
+    assert!(app.screen().matches("id:ps-mcp-open-file").unwrap());
 }
 
 #[test]

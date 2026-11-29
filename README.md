@@ -188,6 +188,13 @@ Inbox gets a **Setup** item with a button to the fix, and macOS shows a notifica
 clears once the server starts. A server an agent or step names stops the work when it fails;
 otherwise the agent carries on without it.
 
+**Project Settings › MCP servers** shows the file as the project's checkout has it, read-only,
+with an **Open** button that opens it in your editor: each server's command and arguments or
+URL, its env variables or headers by name (with values only where they use `${VAR}`, since
+others may be tokens), and whether it's disabled. A file that doesn't parse shows a banner
+naming the line, and a server an agent failed to start shows the last error each agent
+reported, until that agent starts it again.
+
 Per provider:
 
 - **Claude** gets the servers in an `--mcp-config` file, with `--strict-mcp-config` so nothing

@@ -88,6 +88,31 @@ impl McpTransport {
             Self::Http { .. } => "http",
         }
     }
+
+    /// What [`Self::named_values`] lists: `env` for a command, `headers` for a URL.
+    pub fn named_values_label(&self) -> &'static str {
+        match self {
+            Self::Stdio { .. } => "env",
+            Self::Http { .. } => "headers",
+        }
+    }
+
+    /// The environment variables (a command) or headers (a URL), by name, each with its value as
+    /// the file writes it when the value uses `${VAR}`. Other values are `None`: they're written
+    /// out in the file, perhaps a token, so the app shows only their name.
+    pub fn named_values(&self) -> Vec<(&str, Option<&str>)> {
+        let values = match self {
+            Self::Stdio { env, .. } => env,
+            Self::Http { headers, .. } => headers,
+        };
+        values
+            .iter()
+            .map(|(name, value)| {
+                let shown = !env_references(value).is_empty();
+                (name.as_str(), shown.then_some(value.as_str()))
+            })
+            .collect()
+    }
 }
 
 /// One MCP server definition.
@@ -95,7 +120,7 @@ impl McpTransport {
 pub struct McpServerDef {
     pub name: String,
     pub transport: McpTransport,
-    /// Listed but not loaded (`"disabled": true` in the file, or switched off in Bruk).
+    /// Listed but not loaded (`"disabled": true` in the file).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
 }
@@ -221,7 +246,10 @@ pub enum ProjectMcpState {
     /// The file exists but can't be read or isn't valid JSON with an `mcpServers` object.
     Invalid {
         file: ProjectMcpFile,
+        /// What's wrong, as a fragment that reads after the file's name (`isn't valid JSON: …`).
         message: String,
+        /// The line it's on (counting from 1), when Bruk can tell.
+        line: Option<usize>,
     },
 }
 
@@ -274,12 +302,16 @@ pub fn load_project_mcp(dir: &Path) -> ProjectMcpState {
                         invalid,
                     })
                 }
-                Err(message) => {
+                Err(McpFileError { message, line }) => {
                     log::warn!(
-                        "mcp.project_config.invalid path={} err={message}",
+                        "mcp.project_config.invalid path={} line={line:?} err={message}",
                         path.display()
                     );
-                    ProjectMcpState::Invalid { file, message }
+                    ProjectMcpState::Invalid {
+                        file,
+                        message,
+                        line,
+                    }
                 }
             },
             Err(err) => {
@@ -289,7 +321,8 @@ pub fn load_project_mcp(dir: &Path) -> ProjectMcpState {
                 );
                 ProjectMcpState::Invalid {
                     file,
-                    message: err.to_string(),
+                    message: format!("can't be read: {err}"),
+                    line: None,
                 }
             }
         };
@@ -303,17 +336,50 @@ pub fn fingerprint(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Why an MCP file can't be used at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpFileError {
+    /// What's wrong, as a fragment that reads after the file's name (`isn't valid JSON: …`).
+    pub message: String,
+    /// The line it's on (counting from 1), when Bruk can tell.
+    pub line: Option<usize>,
+}
+
+impl std::fmt::Display for McpFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Parses an `{"mcpServers": {…}}` document (the format shared by `.mcp.json`, Claude Code,
 /// Antigravity's `mcp_config.json`, VS Code and Cursor). Remote servers may give their address
 /// as `url`, `serverUrl` (Antigravity) or `httpUrl`. Entries Bruk can't use are returned
 /// separately instead of failing the whole file.
-pub fn parse_mcp_json(raw: &str) -> Result<(Vec<McpServerDef>, Vec<InvalidMcpEntry>), String> {
-    let doc: Value = serde_json::from_str(raw).map_err(|err| format!("isn't valid JSON: {err}"))?;
+pub fn parse_mcp_json(
+    raw: &str,
+) -> Result<(Vec<McpServerDef>, Vec<InvalidMcpEntry>), McpFileError> {
+    let doc: Value = serde_json::from_str(raw).map_err(|err| McpFileError {
+        message: format!("isn't valid JSON: {err}"),
+        line: (err.line() > 0).then_some(err.line()),
+    })?;
     let servers = match doc.get("mcpServers") {
         Some(Value::Object(map)) => map,
-        Some(_) => return Err("'mcpServers' must be an object".to_owned()),
+        Some(_) => {
+            return Err(McpFileError {
+                message: "has an 'mcpServers' that isn't an object".to_owned(),
+                line: line_of(raw, "\"mcpServers\""),
+            });
+        }
         None if doc.is_object() => return Ok((Vec::new(), Vec::new())),
-        None => return Err("must be a JSON object with 'mcpServers'".to_owned()),
+        None => {
+            return Err(McpFileError {
+                message: "isn't a JSON object with 'mcpServers'".to_owned(),
+                line: raw
+                    .lines()
+                    .position(|l| !l.trim().is_empty())
+                    .map(|i| i + 1),
+            });
+        }
     };
     let mut parsed = Vec::new();
     let mut invalid = Vec::new();
@@ -332,6 +398,11 @@ pub fn parse_mcp_json(raw: &str) -> Result<(Vec<McpServerDef>, Vec<InvalidMcpEnt
         }
     }
     Ok((parsed, invalid))
+}
+
+/// The first line (counting from 1) of `raw` that has `needle`.
+fn line_of(raw: &str, needle: &str) -> Option<usize> {
+    raw.lines().position(|l| l.contains(needle)).map(|i| i + 1)
 }
 
 fn parse_server_entry(name: &str, entry: &Value) -> Result<McpServerDef, String> {
@@ -503,7 +574,7 @@ pub fn resolve_mcp_servers(project: &ProjectMcpState, allowlist: &[String]) -> R
     };
     match project {
         ProjectMcpState::Absent => {}
-        ProjectMcpState::Invalid { file, message } => {
+        ProjectMcpState::Invalid { file, message, .. } => {
             set.problems.push(McpProblem {
                 server: None,
                 origin: Some(McpOrigin::Project(*file)),
@@ -1327,6 +1398,73 @@ mod tests {
     }
 
     #[test]
+    fn an_invalid_file_says_which_line_is_wrong() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".agents")).unwrap();
+        let path = dir.path().join(".agents/mcp_config.json");
+        // The comma after "a"'s entry is missing.
+        fs::write(
+            &path,
+            "{\n  \"mcpServers\": {\n    \"a\": {\"command\": \"x\"}\n    \"b\": {\"command\": \"y\"}\n  }\n}\n",
+        )
+        .unwrap();
+        let ProjectMcpState::Invalid {
+            file,
+            message,
+            line,
+        } = load_project_mcp(dir.path())
+        else {
+            panic!("the file should be invalid");
+        };
+        assert_eq!(file, ProjectMcpFile::AgentsMcpConfig);
+        assert_eq!(line, Some(4));
+        assert!(message.starts_with("isn't valid JSON: "), "{message}");
+
+        fs::write(&path, "{\n  \"other\": 1,\n  \"mcpServers\": []\n}\n").unwrap();
+        assert!(matches!(
+            load_project_mcp(dir.path()),
+            ProjectMcpState::Invalid { line: Some(3), ref message, .. }
+                if message == "has an 'mcpServers' that isn't an object"
+        ));
+
+        fs::write(&path, "\n[1, 2]\n").unwrap();
+        assert!(matches!(
+            load_project_mcp(dir.path()),
+            ProjectMcpState::Invalid { line: Some(2), .. }
+        ));
+    }
+
+    #[test]
+    fn env_and_headers_show_only_values_written_with_variables() {
+        let (servers, _) = parse_mcp_json(
+            r#"{"mcpServers":{
+                "cmd":{"command":"x","env":{"TOKEN":"${GITHUB_TOKEN}","LEVEL":"debug","URL":"${HOST:-localhost}/api"}},
+                "web":{"url":"https://e/mcp","headers":{"Authorization":"Bearer ${DOCS_TOKEN}","X-Key":"sk-abc"}}
+            }}"#,
+        )
+        .unwrap();
+        let cmd = servers.iter().find(|s| s.name == "cmd").unwrap();
+        assert_eq!(cmd.transport.named_values_label(), "env");
+        assert_eq!(
+            cmd.transport.named_values(),
+            [
+                ("LEVEL", None),
+                ("TOKEN", Some("${GITHUB_TOKEN}")),
+                ("URL", Some("${HOST:-localhost}/api")),
+            ]
+        );
+        let web = servers.iter().find(|s| s.name == "web").unwrap();
+        assert_eq!(web.transport.named_values_label(), "headers");
+        assert_eq!(
+            web.transport.named_values(),
+            [
+                ("Authorization", Some("Bearer ${DOCS_TOKEN}")),
+                ("X-Key", None),
+            ]
+        );
+    }
+
+    #[test]
     fn parses_antigravity_and_claude_shapes_and_reports_bad_entries() {
         let (servers, invalid) = parse_mcp_json(
             r#"{"mcpServers":{
@@ -1363,6 +1501,7 @@ mod tests {
         let invalid = ProjectMcpState::Invalid {
             file: ProjectMcpFile::RootMcpJson,
             message: "isn't valid JSON".to_owned(),
+            line: Some(1),
         };
         let set = resolve_mcp_servers(&invalid, &[]);
         assert!(set.servers.is_empty());
