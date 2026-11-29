@@ -1022,6 +1022,19 @@ esac
     assert_eq!(git(&["branch", "--list", &open_worktree.branch]), "");
 }
 
+/// Waits until the chat's Changes drawer has finished reading git status (its Refresh button is
+/// disabled while it reads). Each read redraws the drawer when it starts and when it ends, and
+/// a press that lands on a view as it's redrawn is lost.
+#[cfg(unix)]
+fn wait_for_chat_git_status(app: &mut nsh_testing::Headless) {
+    app.wait_until(
+        "the chat's git status to load",
+        std::time::Duration::from_secs(5),
+        |screen| screen.enabled("id:chat-changes-refresh").unwrap_or(false),
+    )
+    .unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn chat_changes_drawer_inspects_diffs_applies_commits_and_opens_pr() {
@@ -1136,6 +1149,7 @@ esac
     app.wait_for("2 files").unwrap();
     app.press("id:chat-changes-btn").unwrap();
     app.wait_for("id:chat-changes-panel").unwrap();
+    wait_for_chat_git_status(&mut app);
     app.wait_for("Uncommitted changes · 2 files").unwrap();
     assert!(app.screen().shows("README.md"));
     assert!(app.screen().shows("hello.rs"));
@@ -1155,6 +1169,7 @@ esac
     app.press("id:chat-changes-apply-btn").unwrap();
     app.wait_for("Applied 2 files to the project checkout.")
         .unwrap();
+    wait_for_chat_git_status(&mut app);
     assert_eq!(
         std::fs::read_to_string(repo_dir.join("README.md")).unwrap(),
         "demo\nupdated by agent\n"
@@ -1168,8 +1183,10 @@ esac
     app.press("id:chat-changes-commit-btn").unwrap();
     app.wait_for("Committed the changes as Add hello module.")
         .unwrap();
-    app.wait_for("1 commit ahead of main").unwrap();
-    assert!(app.screen().shows("Branch diff · 2 files"));
+    app.wait_for("Branch diff · 2 files").unwrap();
+    wait_for_chat_git_status(&mut app);
+    assert!(app.screen().shows("1 commit ahead of main"));
+    assert!(!app.screen().shows("Uncommitted changes"));
 
     // Push branch and open a Pull Request via the inline PR form.
     app.press("id:chat-changes-pr-toggle").unwrap();

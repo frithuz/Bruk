@@ -345,6 +345,9 @@ struct AppState {
     chat_git_status: BTreeMap<String, ChatGitStatus>,
     /// Chats whose git status/diffs are currently being read.
     chat_git_loading: BTreeSet<String>,
+    /// Chats asked for a fresh git status while one was being read: the read in flight may
+    /// predate what changed (an agent's commit, say), so it's read again once it ends.
+    chat_git_refresh_pending: BTreeSet<String>,
     /// Chats currently running a git action (commit, PR, apply).
     chat_git_busy: BTreeSet<String>,
     /// Latest git inspection or action error for a chat.
@@ -1191,6 +1194,7 @@ impl AppState {
             chat_changes_open: false,
             chat_git_status: BTreeMap::new(),
             chat_git_loading: BTreeSet::new(),
+            chat_git_refresh_pending: BTreeSet::new(),
             chat_git_busy: BTreeSet::new(),
             chat_git_errors: BTreeMap::new(),
             chat_git_feedback: BTreeMap::new(),
@@ -3359,6 +3363,30 @@ pub struct ChatEntryRow {
 }
 
 impl AppState {
+    /// What reading a chat's git status needs, or `None` when there's nothing to read (no such
+    /// chat or project, no repository, or a worktree that doesn't exist yet).
+    fn chat_git_read_job(&self, chat_id: &str) -> Option<ChatGitReadJob> {
+        let chat = self.chat_sessions.get(chat_id)?;
+        let project = self.factory.project(chat.project_id)?;
+        if !project.root_path.join(".git").exists() {
+            return None;
+        }
+        let default_branch = self
+            .project_settings
+            .get(&project.name)
+            .map(|ps| ps.default_branch.clone())
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or_else(|| "main".to_owned());
+        let (working_dir, is_worktree) = match (chat.workspace, chat.worktree.as_ref()) {
+            (ChatWorkspace::Worktree, Some(wt)) => (wt.path.clone(), true),
+            _ => (project.root_path.clone(), false),
+        };
+        if is_worktree && !working_dir.is_dir() {
+            return None;
+        }
+        Some((working_dir, default_branch, is_worktree))
+    }
+
     /// The extra environment every agent process gets: the project's variables, plus the
     /// `SSH_AUTH_SOCK` from Preferences when one is set (a project's own value wins).
     fn agent_env(&self, settings: Option<&ProjectSettings>) -> BTreeMap<String, String> {
@@ -4530,48 +4558,53 @@ pub fn active_chat_changes() -> Option<ActiveChatChanges> {
     })
 }
 
-/// Inspects the chat's git status and diffs on a background thread.
+/// A chat's working directory, its base branch, and whether it's a worktree.
+type ChatGitReadJob = (std::path::PathBuf, String, bool);
+
+/// Inspects the chat's git status and diffs on a background thread. Asked again while a read
+/// is running, it reads once more when that one ends, since the running read may have started
+/// before whatever changed.
 fn refresh_chat_git_status(chat_id: String) {
     let mut job = None;
     state().update(|s| {
-        if s.using_sample_projects || s.chat_git_loading.contains(&chat_id) {
+        if s.using_sample_projects {
             return;
         }
-        let Some(chat) = s.chat_sessions.get(&chat_id) else {
-            return;
-        };
-        let Some(project) = s.factory.project(chat.project_id) else {
-            return;
-        };
-        if !project.root_path.join(".git").exists() {
+        if s.chat_git_loading.contains(&chat_id) {
+            s.chat_git_refresh_pending.insert(chat_id.clone());
             return;
         }
-        let default_branch = s
-            .project_settings
-            .get(&project.name)
-            .map(|ps| ps.default_branch.clone())
-            .filter(|b| !b.trim().is_empty())
-            .unwrap_or_else(|| "main".to_owned());
-        let (working_dir, is_worktree) = match (chat.workspace, chat.worktree.as_ref()) {
-            (ChatWorkspace::Worktree, Some(wt)) => (wt.path.clone(), true),
-            _ => (project.root_path.clone(), false),
-        };
-        if is_worktree && !working_dir.is_dir() {
-            return;
+        job = s.chat_git_read_job(&chat_id);
+        if job.is_some() {
+            s.chat_git_loading.insert(chat_id.clone());
         }
-        s.chat_git_loading.insert(chat_id.clone());
-        job = Some((working_dir, default_branch, is_worktree));
     });
-    let Some((working_dir, default_branch, is_worktree)) = job else {
-        return;
-    };
+    if let Some(job) = job {
+        spawn_chat_git_read(chat_id, job);
+    }
+}
+
+/// Reads one chat's git status (`chat_git_loading` already holds it), then once more for each
+/// refresh asked for meanwhile, keeping it loading throughout.
+fn spawn_chat_git_read(chat_id: String, job: ChatGitReadJob) {
     Owner::detached().run(|| {
         spawn(async move {
+            let (working_dir, default_branch, is_worktree) = job;
             let result = spawn_blocking_task(move || {
                 inspect_chat_git_status(&working_dir, Some(&default_branch), is_worktree)
             })
             .await;
+            let mut next = None;
             state().update(|s| {
+                // A newer request came in while this read ran. Its result can mix states from
+                // before and after the change (uncommitted files read before a commit, commits
+                // read after it), so it's dropped for a fresh read.
+                if s.chat_git_refresh_pending.remove(&chat_id) {
+                    next = s.chat_git_read_job(&chat_id);
+                    if next.is_some() {
+                        return;
+                    }
+                }
                 s.chat_git_loading.remove(&chat_id);
                 match result {
                     Ok(status) => {
@@ -4583,6 +4616,9 @@ fn refresh_chat_git_status(chat_id: String) {
                     }
                 }
             });
+            if let Some(job) = next {
+                spawn_chat_git_read(chat_id, job);
+            }
         });
     });
 }
@@ -4967,6 +5003,7 @@ pub fn delete_chat(id: &str) {
         s.chat_context_errors.remove(id);
         s.chat_git_status.remove(id);
         s.chat_git_loading.remove(id);
+        s.chat_git_refresh_pending.remove(id);
         s.chat_git_busy.remove(id);
         s.chat_git_errors.remove(id);
         s.chat_git_feedback.remove(id);
