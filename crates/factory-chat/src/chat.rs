@@ -591,6 +591,11 @@ pub struct ChatSession {
     /// The provider session's running total behind `turn_tokens`, when it reports one.
     #[serde(skip)]
     turn_session_total: Option<ChatTokenBreakdown>,
+    /// Where the running turn's entries start (0 between turns). Tool calls are matched by id
+    /// within their turn only: agents may number them per turn (Antigravity's `<session>:1`,
+    /// Codex's `item_1`).
+    #[serde(skip)]
+    turn_start: usize,
     /// When the chat was archived: put away with its transcript kept, and its worktree
     /// removed once its branch merged. Archived chats don't take new messages.
     #[serde(default)]
@@ -651,6 +656,7 @@ impl ChatSession {
             token_breakdown: ChatTokenBreakdown::default(),
             turn_tokens: ChatTokenBreakdown::default(),
             turn_session_total: None,
+            turn_start: 0,
             archived_at: None,
             created_at: now,
             updated_at: now,
@@ -786,7 +792,10 @@ impl ChatSession {
     pub fn apply_event(&mut self, event: &ChatEvent, now: i64) -> ChatUsageDelta {
         let mut delta = ChatUsageDelta::default();
         match event {
-            ChatEvent::TurnStarted => self.status = ChatSessionStatus::Running,
+            ChatEvent::TurnStarted => {
+                self.status = ChatSessionStatus::Running;
+                self.turn_start = self.entries.len();
+            }
             ChatEvent::ProviderSessionStarted {
                 session_id,
                 via_module,
@@ -904,8 +913,9 @@ impl ChatSession {
                 input,
             } => {
                 self.finish_streaming();
+                let turn = self.turn_start.min(self.entries.len());
                 let known = tool_id.as_ref().and_then(|id| {
-                    self.entries.iter_mut().find(|entry| {
+                    self.entries[turn..].iter_mut().find(|entry| {
                         matches!(entry, ChatEntry::Tool { tool_id: Some(existing), .. } if existing == id)
                     })
                 });
@@ -953,16 +963,20 @@ impl ChatSession {
                 detail,
                 output,
             } => {
-                let found = self.entries.iter_mut().rev().find(|entry| match entry {
-                    ChatEntry::Tool {
-                        tool_id: Some(existing),
-                        ..
-                    } if tool_id.is_some() => Some(existing) == tool_id.as_ref(),
-                    ChatEntry::Tool { status, .. } if tool_id.is_none() => {
-                        *status == ChatToolStatus::Running
-                    }
-                    _ => false,
-                });
+                let turn = self.turn_start.min(self.entries.len());
+                let found = self.entries[turn..]
+                    .iter_mut()
+                    .rev()
+                    .find(|entry| match entry {
+                        ChatEntry::Tool {
+                            tool_id: Some(existing),
+                            ..
+                        } if tool_id.is_some() => Some(existing) == tool_id.as_ref(),
+                        ChatEntry::Tool { status, .. } if tool_id.is_none() => {
+                            *status == ChatToolStatus::Running
+                        }
+                        _ => false,
+                    });
                 if let Some(ChatEntry::Tool {
                     status,
                     detail: entry_detail,
@@ -997,6 +1011,7 @@ impl ChatSession {
             ChatEvent::TurnFinished { status, error } => {
                 self.finish_streaming();
                 self.settle_turn_tokens();
+                self.turn_start = 0;
                 let settled = if *status == ChatSessionStatus::Idle {
                     ChatToolStatus::Succeeded
                 } else {
@@ -4167,6 +4182,72 @@ mod tests {
             chat.title, "Fix the flaky retry test …",
             "the first message names the chat"
         );
+    }
+
+    #[test]
+    fn tool_calls_are_matched_within_their_own_turn() {
+        let mut chat = session();
+        let started = |id: &str, target: &str| ChatEvent::ToolStarted {
+            tool_id: Some(id.to_owned()),
+            verb: "Run".to_owned(),
+            target: target.to_owned(),
+            input: String::new(),
+        };
+        let finished = |id: &str, detail: &str| ChatEvent::ToolFinished {
+            tool_id: Some(id.to_owned()),
+            success: true,
+            detail: detail.to_owned(),
+            output: detail.to_owned(),
+        };
+        let idle = ChatEvent::TurnFinished {
+            status: ChatSessionStatus::Idle,
+            error: None,
+        };
+
+        chat.push_user_message("Build it", 1);
+        chat.apply_event(&ChatEvent::TurnStarted, 1);
+        chat.apply_event(&started("s:1", "make"), 2);
+        chat.apply_event(&finished("s:1", "built"), 3);
+        chat.apply_event(&idle, 4);
+
+        // The next turn numbers its calls from 1 again, as Antigravity's "<session>:1" do. The
+        // store and the turn's thread both report its start.
+        chat.push_user_message("Test it", 5);
+        chat.apply_event(&ChatEvent::TurnStarted, 5);
+        chat.apply_event(&ChatEvent::TurnStarted, 5);
+        chat.apply_event(&started("s:1", "make test"), 6);
+        // A message steered into the running turn is still part of that turn.
+        chat.apply_event(
+            &ChatEvent::Steered {
+                text: "Only the unit tests".to_owned(),
+            },
+            7,
+        );
+        chat.apply_event(&started("s:1", "make test"), 8);
+        chat.apply_event(&finished("s:1", "passed"), 9);
+        chat.apply_event(&idle, 10);
+
+        let tools: Vec<(&str, &str, ChatToolStatus)> = chat
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::Tool {
+                    target,
+                    detail,
+                    status,
+                    ..
+                } => Some((target.as_str(), detail.as_str(), *status)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                ("make", "built", ChatToolStatus::Succeeded),
+                ("make test", "passed", ChatToolStatus::Succeeded),
+            ]
+        );
+        assert_eq!(chat.message_count(), 3);
     }
 
     #[test]

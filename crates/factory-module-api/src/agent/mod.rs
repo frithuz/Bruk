@@ -37,7 +37,7 @@ pub use permission::{
 };
 pub use session::{
     AgentSession, McpServerConfig, McpServerTransport, PromptContent, PromptOutcome, PromptRequest,
-    SandboxMode, SessionConfigOption, SessionStartRequest, StopReason,
+    SandboxMode, SessionConfigOption, SessionStartRequest, StopReason, file_uri,
 };
 
 use crate::{

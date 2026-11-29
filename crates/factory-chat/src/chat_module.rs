@@ -20,8 +20,8 @@ use factory_config::mcp::{McpFailureTracker, McpRuntimeFailure, ResolvedMcpSet, 
 use factory_module_api::{
     AgentProviderId, CancelToken,
     agent::{
-        AgentError, AgentEvent, FileDiff, McpServerState, PromptContent, PromptRequest, StopReason,
-        ToolCallStatus, ToolKind, UsageReport, UsageScope,
+        AgentError, AgentEvent, FileDiff, McpServerState, PromptCapabilities, PromptContent,
+        PromptRequest, StopReason, ToolCallStatus, ToolKind, UsageReport, UsageScope,
     },
 };
 use factory_modules::{
@@ -39,9 +39,7 @@ use crate::{
         compile_chat_context, format_tool_input, report_mcp_failure, report_preflight,
         resolve_chat_secrets, truncate_chars,
     },
-    chat_attachment::{
-        CHAT_ATTACHMENTS_DIR, ChatAttachment, inline_images, prompt_with_attachments,
-    },
+    chat_attachment::{CHAT_ATTACHMENTS_DIR, ChatAttachment, prompt_with_attachments},
 };
 
 /// How long Stop waits for the agent to end its turn before the host stops its processes.
@@ -92,21 +90,38 @@ fn session_environment(
 }
 
 /// The user's message as the agent gets it: the text with every attachment listed by path,
-/// then the images inline when the agent takes images.
-fn prompt_request(request: &ChatTurnRequest, takes_images: bool) -> PromptRequest {
+/// then each attachment as prompt content the agent takes.
+fn prompt_request(request: &ChatTurnRequest, takes: &PromptCapabilities) -> PromptRequest {
     let attachments: Vec<ChatAttachment> = request
         .attachments
         .iter()
         .map(|upload| upload.attachment.clone())
         .collect();
-    let mut prompt =
-        PromptRequest::text(prompt_with_attachments(request.prompt.trim(), &attachments));
-    if takes_images {
-        for image in inline_images(&attachments) {
-            prompt = prompt.with_content(PromptContent::image(&image.path, &image.mime_type));
-        }
+    let prompt = PromptRequest::text(prompt_with_attachments(request.prompt.trim(), &attachments));
+    attachments.iter().fold(prompt, |prompt, attachment| {
+        prompt.with_content(attachment_content(attachment, takes))
+    })
+}
+
+/// One attachment as prompt content: an image inline when the agent takes images, a text
+/// file's contents when it takes embedded resources, and otherwise a link to the file, which
+/// every agent takes.
+fn attachment_content(attachment: &ChatAttachment, takes: &PromptCapabilities) -> PromptContent {
+    let known_type = Some(attachment.mime_type.as_str())
+        .filter(|mime| !mime.is_empty() && *mime != "application/octet-stream")
+        .map(str::to_owned);
+    if takes.images && attachment.is_inline_image() {
+        return PromptContent::image(&attachment.path, &attachment.mime_type);
     }
-    prompt
+    if takes.embedded_resources
+        && let Some(text) = attachment.inline_text()
+    {
+        return PromptContent::embedded_file(&attachment.path, known_type, text);
+    }
+    PromptContent::File {
+        path: attachment.path.clone(),
+        mime_type: known_type,
+    }
 }
 
 fn tool_verb(kind: ToolKind) -> &'static str {
@@ -563,7 +578,7 @@ pub(crate) fn run_module_turn(
     let turn_cancel = CancelToken::new();
     let worker_session = Arc::clone(&session);
     let worker_cancel = turn_cancel.clone();
-    let prompt = prompt_request(request, capabilities.prompt.images);
+    let prompt = prompt_request(request, &capabilities.prompt);
     let spawned = std::thread::Builder::new()
         .name("bruk-chat-turn".to_owned())
         .spawn(move || {

@@ -6,10 +6,13 @@
 //! (Claude: base64 image blocks on a stream-json message; Codex: `--image`); every
 //! attachment is also listed in the message with its path, so the agent can read it with
 //! its own tools (a PDF, a log, an image too large to inline) or copy it into the project.
+//! An agent module also gets each attachment as prompt content: an image inline, a small text
+//! file's contents, or else a link to the file.
 
 use std::{
     collections::BTreeSet,
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -23,6 +26,9 @@ pub const CHAT_ATTACHMENT_MAX_BYTES: u64 = 100 * 1024 * 1024;
 /// The largest image sent to the model inline (Claude's API, the strictest, caps an image at
 /// 5 MB of base64); larger ones are passed by path only.
 pub const INLINE_IMAGE_MAX_BYTES: u64 = 3_750_000;
+/// The largest text file whose contents an agent module gets inline; larger ones are passed
+/// by link and path only.
+pub const INLINE_TEXT_MAX_BYTES: u64 = 64 * 1024;
 
 /// A file attached to a user message, as stored with the transcript.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +48,29 @@ impl ChatAttachment {
     /// An image type the providers can show the model (PNG, JPEG, GIF, WebP).
     pub fn is_image(&self) -> bool {
         is_model_image_type(&self.mime_type)
+    }
+
+    /// An image small enough to send the model inline.
+    pub(crate) fn is_inline_image(&self) -> bool {
+        self.is_image() && self.size_bytes <= INLINE_IMAGE_MAX_BYTES
+    }
+
+    /// The file's contents, when it is small enough to pass inline and reads as text (UTF-8,
+    /// no NUL bytes). Reads the file, so the attachment must be staged.
+    pub(crate) fn inline_text(&self) -> Option<String> {
+        if self.is_image() || self.size_bytes > INLINE_TEXT_MAX_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(&self.path)
+            .ok()?
+            .take(INLINE_TEXT_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > INLINE_TEXT_MAX_BYTES || bytes.contains(&0) {
+            return None;
+        }
+        String::from_utf8(bytes).ok()
     }
 }
 
@@ -175,10 +204,7 @@ pub(crate) fn prompt_with_attachments(prompt: &str, attachments: &[ChatAttachmen
 /// Images the model gets inline as image blocks (Claude's CLI, and agent modules that take
 /// images).
 pub(crate) fn inline_images(attachments: &[ChatAttachment]) -> Vec<&ChatAttachment> {
-    attachments
-        .iter()
-        .filter(|a| a.is_image() && a.size_bytes <= INLINE_IMAGE_MAX_BYTES)
-        .collect()
+    attachments.iter().filter(|a| a.is_inline_image()).collect()
 }
 
 /// One stream-json user message for Claude Code: the text, then each image as a base64
@@ -349,6 +375,41 @@ mod tests {
         assert_eq!(content[0]["text"], "Look");
         assert_eq!(content[1]["source"]["media_type"], "image/png");
         assert_eq!(content[1]["source"]["data"], "AQID");
+    }
+
+    #[test]
+    fn only_small_text_files_are_read_inline() {
+        let temp = TempDir::new().unwrap();
+        let attachment = |name: &str, mime: &str, bytes: &[u8]| {
+            let path = temp.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            ChatAttachment {
+                name: name.to_owned(),
+                path,
+                mime_type: mime.to_owned(),
+                size_bytes: bytes.len() as u64,
+            }
+        };
+        let log = attachment("build.log", "text/plain", b"error: nope\n");
+        assert_eq!(log.inline_text().as_deref(), Some("error: nope\n"));
+        // Source files have no MIME type of their own; their contents say they're text.
+        let code = attachment("main.rs", "application/octet-stream", b"fn main() {}\n");
+        assert_eq!(code.inline_text().as_deref(), Some("fn main() {}\n"));
+
+        let big = vec![b'a'; INLINE_TEXT_MAX_BYTES as usize + 1];
+        for not_text in [
+            attachment("huge.log", "text/plain", &big),
+            attachment("blob.bin", "application/octet-stream", b"a\0b"),
+            attachment("old.txt", "text/plain", b"caf\xe9"),
+            attachment("shot.png", "image/png", b"png"),
+        ] {
+            assert_eq!(not_text.inline_text(), None, "{}", not_text.name);
+        }
+        let missing = ChatAttachment {
+            path: temp.path().join("gone.txt"),
+            ..log
+        };
+        assert_eq!(missing.inline_text(), None);
     }
 
     #[test]
