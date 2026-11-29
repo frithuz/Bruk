@@ -17,6 +17,8 @@
 //! - [`sandbox`]: how Claude, Codex and Antigravity carry out Bruk's sandbox modes: the agent's
 //!   mode for each, its settings, and what their permission requests need added for the host's
 //!   policy.
+//! - [`sign_in`]: how Claude, Codex and Antigravity sign in: the methods offered, who opens the
+//!   browser, Codex's linked login (signing out only unlinks it), and where each login lives.
 //! - [`instructions`]: the repository's own instructions (`CLAUDE.md`, `AGENTS.md`), read safely
 //!   from the working directory and added to the system prompt for agents whose isolation keeps
 //!   them from loading the files themselves.
@@ -33,5 +35,6 @@ pub mod install;
 pub mod instructions;
 pub mod registry;
 pub mod sandbox;
+pub mod sign_in;
 pub mod testing;
 pub mod toolchain;

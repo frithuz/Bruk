@@ -23,8 +23,13 @@
 //!   (flushing streamed text only at its boundaries), answers permission requests from the
 //!   session's sandbox mode, prompts again after a refusal ends a turn, and checks read-only turns
 //!   of agents that don't enforce read-only themselves.
-//! - **Everything else an agent does** (status, settings pages, installs, sign-in) goes through
-//!   the host too, to the module that provides it.
+//! - **Signing in.** [`ModuleHost::sign_in`] runs each sign-in on a thread of its own, with a
+//!   timeout and a Cancel ([`ModuleHost::cancel_sign_in`]), and gives up on a module that doesn't
+//!   stop, so an abandoned browser or device-code login never keeps an agent signing in until
+//!   Bruk restarts. What it shows is redacted, kept for [`ModuleHost::sign_in_progress`], and
+//!   pages the agent didn't open are opened in the browser.
+//! - **Everything else an agent does** (status, settings pages, installs) goes through the host
+//!   too, to the module that provides it.
 //!
 //! All of it sits behind the `agent_modules` build flag ([`ModuleHost::enabled`]): release
 //! builds start no host, and even with the flag on each agent keeps its old CLI driver until its
@@ -49,6 +54,9 @@ mod redaction_tests;
 mod sandbox_tests;
 mod session;
 mod settings;
+mod sign_in;
+#[cfg(test)]
+mod sign_in_tests;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -66,6 +74,7 @@ pub use session::{
     HostSession, MAX_REFUSAL_RECOVERIES, Refusal, SessionEventSink, SessionRequest, TurnOutcome,
 };
 pub use settings::{MemorySettings, SettingsBackend, SqliteSettings};
+pub use sign_in::{BrowserOpener, SignInProgress};
 pub use workspace::ReadOnlyCheck;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

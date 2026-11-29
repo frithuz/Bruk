@@ -1,7 +1,7 @@
 //! One agent process and the ACP connection to it.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{
         Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -237,10 +237,30 @@ struct Routes {
 }
 
 /// Where a sign-in waiting in [`AcpConnection::authenticate`] gets the URL and device-code
-/// requests the agent sends meanwhile.
+/// requests the agent sends meanwhile, and the URLs it prints.
 pub(crate) struct SignInBridge {
+    pub(crate) method_id: String,
     pub(crate) events: mpsc::Sender<AuthEvent>,
     pub(crate) cancel: CancelToken,
+    /// The URLs shown so far, so one the agent prints again (or prints after asking for it in an
+    /// elicitation) is shown once.
+    pub(crate) urls: BTreeSet<String>,
+}
+
+impl SignInBridge {
+    /// Whether `event` shows something new: anything but a URL or device code already shown.
+    pub(crate) fn is_new(&mut self, event: &AuthEvent) -> bool {
+        match event {
+            AuthEvent::OpenUrl { url, .. } => self.urls.insert(url.clone()),
+            AuthEvent::DeviceCode {
+                verification_url, ..
+            } => {
+                self.urls.insert(verification_url.clone());
+                true
+            }
+            _ => true,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -375,16 +395,22 @@ impl Shared {
         let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default();
         let (mode, url, message) = (text("mode"), text("url"), text("message"));
         if mode == "url" && !url.is_empty() {
-            let bridge = lock(&self.auth)
+            let signing_in = lock(&self.auth)
                 .sign_in
                 .as_ref()
-                .map(|bridge| (bridge.events.clone(), bridge.cancel.clone()));
-            if let Some((events, cancel)) = bridge {
-                if cancel.is_cancelled() {
+                .map(|bridge| bridge.cancel.is_cancelled());
+            if let Some(cancelled) = signing_in {
+                if cancelled {
                     return responder.respond(json!({ "action": "decline" }));
                 }
-                for event in self.adapter.elicitation_auth_events(url, message) {
-                    let _ = events.send(event);
+                let events = self.adapter.elicitation_auth_events(url, message);
+                if let Some(bridge) = lock(&self.auth).sign_in.as_mut() {
+                    for event in events {
+                        // Shown even when the agent printed the same URL already: a device code
+                        // comes with it.
+                        bridge.is_new(&event);
+                        let _ = bridge.events.send(event);
+                    }
                 }
                 return responder.respond(json!({ "action": "accept" }));
             }
@@ -485,6 +511,7 @@ impl AcpConnection {
                     StrayLine::Stderr(text) => (text, true),
                     StrayLine::Stdout(text) => (text, false),
                 };
+                shared.on_sign_in_output(text, from_stderr);
                 if let Some(level) = shared.adapter.stray_line_level(text, from_stderr) {
                     let source = if from_stderr { "stderr" } else { "stdout" };
                     shared.log(level, &format!("{source}: {text}"));

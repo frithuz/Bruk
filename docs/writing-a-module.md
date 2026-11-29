@@ -417,16 +417,34 @@ the registry `~/.npmrc` names.
 `AuthStatus::SignedOut` lists the `AuthMethod`s the agent offers. `sign_in` gets the chosen
 method, plus what the user typed for an API key (`SignInRequest::secret_input`, a `SecretString`
 whose `Debug` output hides it). Send what people need to see while it runs through the
-`AuthEventSink`: a URL to open, a device code, or a status line. Give up when the `CancelToken`
-fires or `timeout_secs` passes.
+`AuthEventSink`: a URL to open, a device code, or a status line. When the `CancelToken` fires or
+`SignInRequest::timeout()` passes, give up and stop whatever the sign-in started: kill the login
+command, cancel the request. Return `AgentError`s as `ModuleError::Agent` (`?` converts them), so
+a timeout reads as one.
+
+The host runs every sign-in on a thread of its own, one per agent at a time, and always sets a
+timeout: the one asked for, or `SignInRequest::DEFAULT_TIMEOUT_SECS` (15 minutes, as long as an
+OpenAI device code stays valid). It fires the token when people press Cancel on the settings page,
+when the timeout passes and when Bruk quits. A module that is still signing in a few seconds later
+is left behind, and the call returns `AgentError::Timeout` or `Cancelled` anyway, so an abandoned
+browser or device-code login never keeps the agent signing in until Bruk restarts. Meanwhile
+`ModuleHost::sign_in_progress` has what the sign-in has shown (the page, the code, the last status
+line) and when it gives up, for a settings page opened after it started.
 
 Bruk shows every sign-in URL so people can open it again or copy it, and opens it in the default
-browser unless the agent already has. Send `AuthEvent::open_url` when the agent only prints the
-URL (Antigravity), and `AuthEvent::already_opened_url` when its login opens the browser itself
-(Claude and Codex), so people don't get a second tab.
+browser unless the agent already has: once per sign-in, and only `https` pages or `http` ones on
+this Mac (a login's callback page). Send `AuthEvent::open_url` when the agent only prints the URL
+(Antigravity), and `AuthEvent::already_opened_url` when its login opens the browser itself (Claude
+and Codex), so people don't get a second tab. Everything the sign-in shows, and its error, has the
+typed key and the project's secrets removed.
 
-Set `shared_machine_wide` on `AuthStatus::SignedIn` when the login lives in the user's keychain or
-home folder and is shared with their own copy of the agent.
+Say where the login lives on `AuthStatus::SignedIn`, so the settings page can tell people what
+signing out does:
+
+- `shared_machine_wide`: the login lives in the user's keychain or home folder and is shared with
+  their own copy of the agent (Antigravity), so signing out here signs them out there too.
+- `linked_login`: the login is the user's own, linked into the agent's private folder (Codex's
+  `~/.codex/auth.json`). Signing out here only removes the link and leaves them signed in.
 
 #### Signing in over ACP
 
@@ -438,17 +456,36 @@ home folder and is shared with their own copy of the agent.
 - `auth_status`: `auth/status` when the agent offers it, and otherwise the status it pushes
   (`auth/status_update`, merged with the legacy `_auth/status_update` account kind, plan and email).
   `AcpAuthStatus::to_auth_status` makes the `AuthStatus`.
+- `sign_in`: signs in whichever way the method works, within `SignInOptions::timeout` and until the
+  token fires, then reads the status again (`auth/status`, or the next push). A method with a terminal
+  command runs it; any other goes through `authenticate`.
 - `authenticate`: sends `authenticate` with the method's `_meta` (Codex's API key goes in
   `_meta["api-key"]`). URL elicitations the agent sends meanwhile reach the `AuthEventSink` as a device
-  code or a URL and are accepted; Cancel and the timeout send `$/cancel_request`, which stops Codex's
-  browser login and frees its fixed port.
+  code or a URL and are accepted. So do the URLs the agent prints on stderr (Antigravity's Google
+  login), each once, as the adapter's `sign_in_output_events` has them: by default for Bruk to open.
+  Cancel and the timeout send `$/cancel_request`, which stops Codex's browser login and frees its fixed
+  port.
 - `run_terminal_auth`: runs a method's terminal command with the agent's own spec
-  (`TerminalAuthCommand::spec`), reporting the URLs it prints. Claude's command opens the browser
-  itself, so pass `UrlOpening::AlreadyOpened`.
+  (`TerminalAuthCommand::spec`), reporting the URLs it prints, and stops it on Cancel or the timeout.
+  Claude's command opens the browser itself, so pass `UrlOpening::AlreadyOpened`.
 - `logout`.
 
 Ask for the client capabilities the agent needs in `ClientOptions`: `with_terminal_auth` (Claude lists
 no methods without it) and `with_elicitation_url` (Codex's device code).
+
+`factory_acp::sign_in` has what differs between the three agents, for their modules to call:
+
+| | Claude (`sign_in::claude`) | Codex (`sign_in::codex`) | Antigravity (`sign_in::antigravity`) |
+|---|---|---|---|
+| `methods` offers | the subscription and Console logins that have a terminal command | the user's own login when there's one to link (`USER_LOGIN`), then the device code, the browser and an API key | Google login, Gemini Enterprise and Agent Platform; not the API key |
+| Signing in | `sign_in_options`: the command's URLs are only shown | `prepare_private_sign_in` first, `sign_in_status` while the browser login waits, `sign_in_options` (the key in `_meta`); the adapter's `sign_in_output_events` and `classify_error` (port 1455 taken) come from here | the client's default: the URL on stderr is opened by Bruk |
+| `auth_status` | Bruk's own login | `linked_login` for a linked login | `shared_machine_wide` |
+| Signing out | `logout` | `sign_out`: a linked login only loses its link, never `logout` (it revokes the user's tokens with OpenAI); Bruk's own gets `logout` | `logout` |
+
+Codex links the user's `~/.codex/auth.json` into its private `CODEX_HOME` with `link_user_login`
+before it starts, never copying it. After signing out of the link, it isn't linked again until
+people choose **Use your Codex login** (`use_user_login`). Start a new connection after linking or
+unlinking: Codex reads the login when it starts.
 
 ### Settings
 
@@ -753,8 +790,10 @@ For an agent that speaks ACP, `factory_acp::testing::FakeAcpAgent` is a process 
 process is a fake agent speaking ACP v1 over in-memory pipes. Each turn runs a closure the test
 writes, which streams updates, asks for permission, switches modes by itself, waits for Stop or
 steering and ends with usage;
-sign-in can succeed at once, wait for `$/cancel_request`, go through a URL elicitation, or run a fake
-terminal command. Agents from one `FakeAcpAgent` share who is signed in and the sessions they kept,
+sign-in can succeed at once, wait for `$/cancel_request`, go through a URL elicitation, print its
+URL on stderr (`AuthBehavior::prints_url`, or `prints_url_and_waits` for an abandoned browser),
+fail with an error, or run a fake terminal command (`TerminalLogin::waiting` for one that never
+finishes). Agents from one `FakeAcpAgent` share who is signed in and the sessions they kept,
 so a session can be loaded or resumed in a new process:
 
 ```rust

@@ -31,6 +31,10 @@ pub enum HostError {
     /// The session was closed.
     #[error("the session has ended")]
     SessionClosed,
+    /// The agent is already signing in. Cancel that sign-in
+    /// ([`ModuleHost::cancel_sign_in`](crate::ModuleHost::cancel_sign_in)) or wait for it.
+    #[error("already signing in to `{0}`: finish or cancel that sign-in first")]
+    SignInInProgress(AgentProviderId),
     /// The host has shut down (Bruk is quitting).
     #[error("Bruk's modules have shut down")]
     ShutDown,

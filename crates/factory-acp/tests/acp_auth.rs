@@ -6,9 +6,10 @@ use std::{sync::Arc, thread, time::Duration};
 
 use factory_acp::{
     client::{
-        AcpAuthState, AcpConnection, ClientOptions, SessionOptions, StandardAdapter, UrlOpening,
-        run_terminal_auth,
+        AcpAdapter, AcpAuthState, AcpConnection, ClientOptions, ErrorContext, RpcError,
+        SessionOptions, SignInOptions, StandardAdapter, UrlOpening, run_terminal_auth,
     },
+    sign_in::{antigravity, claude, codex},
     testing::{AuthBehavior, FakeAcpAgent, TerminalLogin},
 };
 use factory_module_api::{
@@ -20,6 +21,10 @@ use factory_module_api::{
 use serde_json::{Map, json};
 
 fn connect(agent: &FakeAcpAgent) -> Arc<AcpConnection> {
+    connect_with(agent, Arc::new(StandardAdapter))
+}
+
+fn connect_with(agent: &FakeAcpAgent, adapter: Arc<dyn AcpAdapter>) -> Arc<AcpConnection> {
     AcpConnection::spawn(
         &agent.context(),
         ProcessSpec::new("/opt/agents/fake-agent").with_env("FAKE_HOME", "/data/fake"),
@@ -28,7 +33,7 @@ fn connect(agent: &FakeAcpAgent) -> Arc<AcpConnection> {
             .with_elicitation_url(true)
             .with_cancel_grace(Duration::from_secs(2))
             .with_shutdown_grace(Duration::from_millis(200)),
-        Arc::new(StandardAdapter),
+        adapter,
         &CancelToken::new(),
     )
     .expect("the fake agent starts")
@@ -74,6 +79,7 @@ fn pushed_statuses_are_merged_with_the_legacy_account_details() {
             account_label: Some("me@example.com".into()),
             plan: Some("max".into()),
             shared_machine_wide: false,
+            linked_login: false,
         }
     );
     assert!(agent.received("auth/status").is_empty());
@@ -312,4 +318,239 @@ fn a_failed_terminal_sign_in_says_how_it_ended() {
         other => panic!("{other:?}"),
     }
     assert!(!agent.is_signed_in());
+}
+
+/// The parts of the Codex module's adapter that sign in.
+struct CodexLike;
+
+impl AcpAdapter for CodexLike {
+    fn label(&self) -> &str {
+        "Codex"
+    }
+
+    fn sign_in_output_events(&self, method_id: &str, line: &str, _stderr: bool) -> Vec<AuthEvent> {
+        codex::sign_in_output_events(method_id, line)
+    }
+
+    fn classify_error(&self, error: &RpcError, context: &ErrorContext<'_>) -> Option<AgentError> {
+        codex::classify_error(error, context)
+    }
+}
+
+const GOOGLE_URL: &str = "https://accounts.google.com/o/oauth2/auth?client_id=agy&state=1";
+
+fn antigravity_like(behavior: AuthBehavior) -> FakeAcpAgent {
+    FakeAcpAgent::new()
+        .with_auth_methods(json!([{ "id": "oauth-personal", "name": "Sign in with Google" }]))
+        .with_auth(antigravity::GOOGLE_LOGIN, behavior)
+}
+
+#[test]
+fn a_url_printed_while_signing_in_is_shown_once_for_the_host_to_open() {
+    let agent = antigravity_like(AuthBehavior::prints_url(GOOGLE_URL));
+    let connection = connect(&agent);
+    let events = RecordingAuthEvents::new();
+    let status = connection
+        .sign_in(
+            antigravity::GOOGLE_LOGIN,
+            SignInOptions::new(Some(Duration::from_secs(10))),
+            &events,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(status.is_signed_in());
+    // Printed twice, shown once.
+    assert_eq!(events.events(), [AuthEvent::open_url(GOOGLE_URL)]);
+    assert!(matches!(
+        antigravity::auth_status(&status, Vec::new()),
+        AuthStatus::SignedIn {
+            shared_machine_wide: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn an_abandoned_browser_login_is_cancelled_with_cancel_request() {
+    let agent = antigravity_like(AuthBehavior::prints_url_and_waits(GOOGLE_URL));
+    let connection = connect(&agent);
+    let cancel = CancelToken::new();
+    let events = Arc::new(RecordingAuthEvents::new());
+    let canceller = {
+        let (cancel, events) = (cancel.clone(), events.clone());
+        thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while events.events().is_empty() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            cancel.cancel();
+        })
+    };
+    let result = connection.sign_in(
+        antigravity::GOOGLE_LOGIN,
+        SignInOptions::new(None),
+        &*events,
+        &cancel,
+    );
+    canceller.join().unwrap();
+    assert_eq!(result.unwrap_err(), AgentError::Cancelled);
+    assert_eq!(events.events(), [AuthEvent::open_url(GOOGLE_URL)]);
+    assert_eq!(agent.cancelled_requests().len(), 1);
+    assert!(!agent.is_signed_in());
+
+    // The connection can sign in again straight away.
+    let again = connection.sign_in(
+        antigravity::GOOGLE_LOGIN,
+        SignInOptions::new(Some(Duration::from_millis(200))),
+        &RecordingAuthEvents::new(),
+        &CancelToken::new(),
+    );
+    assert!(
+        matches!(again, Err(AgentError::Timeout { .. })),
+        "{again:?}"
+    );
+}
+
+#[test]
+fn codex_shows_its_browser_logins_url_as_already_opened() {
+    let agent = FakeAcpAgent::new()
+        .with_auth_methods(json!([{ "id": "chat-gpt", "name": "ChatGPT" }]))
+        .with_auth(
+            codex::BROWSER_LOGIN,
+            AuthBehavior::prints_url("https://auth.openai.com/oauth/authorize?originator=bruk"),
+        );
+    let connection = connect_with(&agent, Arc::new(CodexLike));
+    let events = RecordingAuthEvents::new();
+    connection
+        .sign_in(
+            codex::BROWSER_LOGIN,
+            codex::sign_in_options(&factory_module_api::agent::SignInRequest::new(
+                codex::BROWSER_LOGIN,
+            ))
+            .unwrap(),
+            &events,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        events.events(),
+        [AuthEvent::already_opened_url(
+            "https://auth.openai.com/oauth/authorize?originator=bruk"
+        )]
+    );
+}
+
+#[test]
+fn codex_says_when_its_browser_logins_port_is_taken() {
+    let agent = FakeAcpAgent::new()
+        .with_auth_methods(json!([{ "id": "chat-gpt", "name": "ChatGPT" }]))
+        .with_auth(
+            codex::BROWSER_LOGIN,
+            AuthBehavior::Fails {
+                code: -32603,
+                message: "failed to start login server on 127.0.0.1:1455: Address already in use (os error 48)".into(),
+            },
+        );
+    let connection = connect_with(&agent, Arc::new(CodexLike));
+    let err = connection
+        .sign_in(
+            codex::BROWSER_LOGIN,
+            SignInOptions::new(Some(Duration::from_secs(10))),
+            &RecordingAuthEvents::new(),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("port 1455 is in use"), "{err}");
+}
+
+#[test]
+fn sign_in_runs_a_terminal_method_and_reads_the_status_again() {
+    let agent = claude_like()
+        .with_capabilities(json!({ "auth": { "status": {}, "logout": {} } }))
+        .with_terminal_login(TerminalLogin::new(
+            ["--cli", "auth", "login", "--claudeai"],
+            "https://claude.ai/oauth/authorize?code=true",
+        ));
+    let connection = connect(&agent);
+    let methods = claude::methods(connection.agent_info());
+    assert_eq!(methods.len(), 1);
+    let events = RecordingAuthEvents::new();
+    let status = connection
+        .sign_in(
+            claude::SUBSCRIPTION_LOGIN,
+            claude::sign_in_options(Some(Duration::from_secs(10))),
+            &events,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(status.is_signed_in());
+    assert_eq!(
+        events.events()[0],
+        AuthEvent::already_opened_url("https://claude.ai/oauth/authorize?code=true")
+    );
+    assert_eq!(agent.received("auth/status").len(), 1);
+    assert!(agent.received("authenticate").is_empty());
+}
+
+#[test]
+fn a_terminal_login_left_waiting_is_stopped_by_the_timeout_and_by_cancel() {
+    let agent = claude_like().with_terminal_login(
+        TerminalLogin::new(
+            ["--cli", "auth", "login", "--claudeai"],
+            "https://claude.ai/oauth/authorize?code=true",
+        )
+        .waiting(),
+    );
+    let connection = connect(&agent);
+    let started = std::time::Instant::now();
+    let result = connection.sign_in(
+        claude::SUBSCRIPTION_LOGIN,
+        claude::sign_in_options(Some(Duration::from_millis(200))),
+        &RecordingAuthEvents::new(),
+        &CancelToken::new(),
+    );
+    assert!(
+        matches!(result, Err(AgentError::Timeout { .. })),
+        "{result:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    let cancel = CancelToken::new();
+    let events = Arc::new(RecordingAuthEvents::new());
+    let canceller = {
+        let (cancel, events) = (cancel.clone(), events.clone());
+        thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while events.events().is_empty() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            cancel.cancel();
+        })
+    };
+    let result = connection.sign_in(
+        claude::SUBSCRIPTION_LOGIN,
+        claude::sign_in_options(None),
+        &*events,
+        &cancel,
+    );
+    canceller.join().unwrap();
+    assert_eq!(result.unwrap_err(), AgentError::Cancelled);
+    assert!(!agent.is_signed_in());
+}
+
+#[test]
+fn a_method_the_agent_doesnt_offer_is_unsupported() {
+    let agent = FakeAcpAgent::new();
+    let connection = connect(&agent);
+    let result = connection.sign_in(
+        "nope",
+        SignInOptions::new(None),
+        &RecordingAuthEvents::new(),
+        &CancelToken::new(),
+    );
+    assert!(
+        matches!(result, Err(AgentError::Unsupported { .. })),
+        "{result:?}"
+    );
+    assert!(agent.received("authenticate").is_empty());
 }

@@ -1,6 +1,8 @@
-//! Signing in: the agent's auth methods and status, `authenticate` (with URL elicitations bridged
-//! to [`AuthEvent`]s and `$/cancel_request` on Cancel), `logout`, and running a terminal sign-in
-//! command (Claude's `_meta["terminal-auth"]`).
+//! Signing in: the agent's auth methods and status, `authenticate` (with URL elicitations and the
+//! URLs the agent prints bridged to [`AuthEvent`]s, and `$/cancel_request` on Cancel), `logout`,
+//! running a terminal sign-in command (Claude's `_meta["terminal-auth"]`), and
+//! [`AcpConnection::sign_in`], which runs whichever of those a method needs and re-reads the
+//! status.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -258,6 +260,7 @@ impl AcpAuthStatus {
                 account_label: self.account_label(),
                 plan: self.plan.clone(),
                 shared_machine_wide: false,
+                linked_login: false,
             },
             AcpAuthState::Unauthenticated => AuthStatus::SignedOut { methods },
             AcpAuthState::Unknown => AuthStatus::Unknown {
@@ -366,6 +369,34 @@ impl Shared {
         drop(auth);
         self.auth_changed.notify_all();
     }
+
+    /// A line the agent printed outside the protocol. While `authenticate` runs, what the adapter
+    /// finds in it ([`AcpAdapter::sign_in_output_events`](super::AcpAdapter::sign_in_output_events))
+    /// goes to the sign-in, each URL once.
+    pub(crate) fn on_sign_in_output(&self, line: &str, from_stderr: bool) {
+        let method_id = match lock(&self.auth).sign_in.as_ref() {
+            Some(bridge) if !bridge.cancel.is_cancelled() => bridge.method_id.clone(),
+            _ => return,
+        };
+        let events = self
+            .adapter
+            .sign_in_output_events(&method_id, line, from_stderr);
+        if events.is_empty() {
+            return;
+        }
+        let mut auth = lock(&self.auth);
+        let Some(bridge) = auth.sign_in.as_mut() else {
+            return;
+        };
+        if bridge.method_id != method_id {
+            return;
+        }
+        for event in events {
+            if bridge.is_new(&event) {
+                let _ = bridge.events.send(event);
+            }
+        }
+    }
 }
 
 /// Clears the sign-in bridge when `authenticate` returns.
@@ -449,9 +480,11 @@ impl AcpConnection {
     ///
     /// URL elicitations the agent sends meanwhile (Codex's device code) come out of `events` as
     /// the adapter's [`elicitation_auth_events`](super::AcpAdapter::elicitation_auth_events), and
-    /// are accepted once shown. When `cancel` fires or `timeout` passes, the request is
-    /// cancelled with `$/cancel_request` (which stops Codex's browser login and frees its fixed
-    /// port), and elicitations that arrive after that are declined.
+    /// are accepted once shown. So do the URLs it prints on stderr (Antigravity's Google login), as
+    /// the adapter's [`sign_in_output_events`](super::AcpAdapter::sign_in_output_events) has them,
+    /// each once. When `cancel` fires or `timeout` passes, the request is cancelled with
+    /// `$/cancel_request` (which stops Codex's browser login and frees its fixed port), and
+    /// elicitations that arrive after that are declined.
     pub fn authenticate(
         &self,
         method_id: &str,
@@ -470,8 +503,10 @@ impl AcpConnection {
                 )));
             }
             auth.sign_in = Some(SignInBridge {
+                method_id: method_id.to_owned(),
                 events: tx,
                 cancel: cancel.clone(),
+                urls: BTreeSet::new(),
             });
         }
         let _bridge = BridgeGuard(&self.shared);
@@ -533,6 +568,132 @@ impl AcpConnection {
             other => other.map(drop),
         }
     }
+
+    /// Signs in with `method_id`, whichever way the method works, and returns the status
+    /// afterwards.
+    ///
+    /// A method with a terminal command (Claude's `_meta["terminal-auth"]`, or an ACP `terminal`
+    /// method) runs it with [`run_terminal_auth`] and the agent's own spec, its URLs reported as
+    /// [`SignInOptions::terminal_urls`] says. Any other method goes through
+    /// [`AcpConnection::authenticate`] with [`SignInOptions::meta`]. The whole sign-in gives up
+    /// when `cancel` fires or [`SignInOptions::timeout`] passes, stopping the login command or
+    /// sending `$/cancel_request`.
+    ///
+    /// The status is then read again: from `auth/status` when the agent offers it, and otherwise
+    /// the status it pushes next (it may take a few seconds). An agent that says nothing is
+    /// taken to be signed in, since the method succeeded.
+    pub fn sign_in(
+        &self,
+        method_id: &str,
+        options: SignInOptions,
+        events: &dyn AuthEventSink,
+        cancel: &CancelToken,
+    ) -> Result<AcpAuthStatus, AgentError> {
+        let Some(method) = self.info.auth_method(method_id) else {
+            return Err(AgentError::Unsupported {
+                operation: format!(
+                    "signing in to {} with `{method_id}`, which it doesn't offer",
+                    self.shared.label
+                ),
+            });
+        };
+        let started = Instant::now();
+        let deadline = options
+            .timeout
+            .and_then(|timeout| started.checked_add(timeout));
+        let pushes = self.auth_pushes();
+        match &method.terminal {
+            Some(command) => run_terminal_auth(
+                &self.shared.ctx,
+                command.spec(&self.spec),
+                options.terminal_urls,
+                events,
+                options.timeout,
+                cancel,
+            )?,
+            None => {
+                self.authenticate(method_id, options.meta, events, options.timeout, cancel)?;
+            }
+        }
+        let left = |cap: Duration| match deadline {
+            Some(deadline) => deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_default()
+                .min(cap),
+            None => cap,
+        };
+        if self.info.auth_status {
+            let answer = self
+                .request(
+                    "auth/status",
+                    json!({}),
+                    Some(left(self.options.request_timeout).max(Duration::from_millis(1))),
+                    Some(cancel),
+                )
+                .map_err(|err| match err {
+                    AgentError::Timeout { .. } => AgentError::Timeout {
+                        after_secs: options.timeout.map(|timeout| timeout.as_secs()),
+                    },
+                    other => other,
+                })?;
+            let mut auth = lock(&self.shared.auth);
+            let status = auth.status.get_or_insert_with(AcpAuthStatus::default);
+            status.merge_standard(&answer);
+            return Ok(status.clone());
+        }
+        let pushed = self.wait_for_auth_push(pushes, left(STATUS_AFTER_SIGN_IN));
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        Ok(match pushed {
+            Some(status) if self.auth_pushes() > pushes => status,
+            stale => AcpAuthStatus {
+                state: AcpAuthState::Authenticated,
+                ..stale.unwrap_or_default()
+            },
+        })
+    }
+}
+
+/// How long [`AcpConnection::sign_in`] waits for an agent without `auth/status` to push its new
+/// status.
+const STATUS_AFTER_SIGN_IN: Duration = Duration::from_secs(5);
+
+/// How [`AcpConnection::sign_in`] signs in.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SignInOptions {
+    /// `_meta` for `authenticate` (Codex's API key goes in `_meta["api-key"]`).
+    pub meta: Option<Map<String, Value>>,
+    /// Who opens the URLs a terminal sign-in command prints. Claude's opens the browser itself.
+    pub terminal_urls: UrlOpening,
+    /// How long the sign-in may take, re-reading the status included. `None` waits as long as
+    /// it takes, which only a caller with a Cancel of its own should do.
+    pub timeout: Option<Duration>,
+}
+
+impl SignInOptions {
+    /// Options for `authenticate` with no `_meta`, whose terminal commands' URLs the host opens,
+    /// giving up after `timeout`.
+    pub fn new(timeout: Option<Duration>) -> Self {
+        Self {
+            meta: None,
+            terminal_urls: UrlOpening::HostOpens,
+            timeout,
+        }
+    }
+
+    #[must_use]
+    pub fn with_meta(mut self, meta: Map<String, Value>) -> Self {
+        self.meta = Some(meta);
+        self
+    }
+
+    #[must_use]
+    pub fn with_terminal_urls(mut self, urls: UrlOpening) -> Self {
+        self.terminal_urls = urls;
+        self
+    }
 }
 
 /// Who opens the URLs a terminal sign-in command prints.
@@ -544,6 +705,17 @@ pub enum UrlOpening {
     AlreadyOpened,
     /// The host opens them ([`AuthEvent::open_url`]).
     HostOpens,
+}
+
+/// The URLs in a line the agent printed, as [`AuthEvent::OpenUrl`]s opened as `urls` says.
+pub fn url_events(line: &str, urls: UrlOpening) -> Vec<AuthEvent> {
+    find_urls(line)
+        .into_iter()
+        .map(|url| match urls {
+            UrlOpening::AlreadyOpened => AuthEvent::already_opened_url(url),
+            UrlOpening::HostOpens => AuthEvent::open_url(url),
+        })
+        .collect()
 }
 
 /// The URLs in a line of output.
@@ -762,6 +934,7 @@ mod tests {
                 account_label: Some("me@example.com".into()),
                 plan: Some("pro".into()),
                 shared_machine_wide: false,
+                linked_login: false,
             }
         );
 

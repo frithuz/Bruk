@@ -90,6 +90,7 @@ impl From<ModuleError> for AgentError {
             ModuleError::Cancelled => Self::Cancelled,
             ModuleError::Unsupported { operation } => Self::Unsupported { operation },
             ModuleError::Process { error } => error.into(),
+            ModuleError::Agent { error } => error,
             other => Self::Other {
                 message: other.to_string(),
             },

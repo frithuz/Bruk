@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ApiVersionMismatch, ManifestError,
+    agent::AgentError,
     services::{HttpError, ProcessError, StorageError},
 };
 
@@ -41,6 +42,13 @@ pub enum ModuleError {
     Http {
         #[from]
         error: HttpError,
+    },
+    /// The agent's own error, from a call that isn't part of a session (signing in timed out,
+    /// say), so the host can act on it as it does in sessions.
+    #[error(transparent)]
+    Agent {
+        #[from]
+        error: AgentError,
     },
     #[error("{message}")]
     Other { message: String },
@@ -85,6 +93,9 @@ impl ModuleError {
                 }
                 | Self::Http {
                     error: HttpError::Cancelled
+                }
+                | Self::Agent {
+                    error: AgentError::Cancelled
                 }
         )
     }
@@ -131,6 +142,21 @@ mod tests {
     fn cancellation_is_recognised_through_service_errors() {
         assert!(ModuleError::Cancelled.is_cancelled());
         assert!(ModuleError::from(HttpError::Cancelled).is_cancelled());
+        assert!(ModuleError::from(AgentError::Cancelled).is_cancelled());
         assert!(!ModuleError::other("boom").is_cancelled());
+    }
+
+    #[test]
+    fn agent_errors_keep_their_variant_through_a_module_error() {
+        let timeout = AgentError::Timeout {
+            after_secs: Some(900),
+        };
+        let err = ModuleError::from(timeout.clone());
+        assert_eq!(err.to_string(), "the agent didn't finish in time");
+        assert_eq!(
+            serde_json::to_value(&err).unwrap(),
+            serde_json::json!({ "kind": "agent", "error": { "kind": "timeout", "after_secs": 900 } })
+        );
+        assert_eq!(AgentError::from(err), timeout);
     }
 }

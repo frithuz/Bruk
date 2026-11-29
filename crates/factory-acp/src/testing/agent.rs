@@ -42,16 +42,49 @@ pub enum AuthBehavior {
     /// Sends `elicitation/create` for `url` with `message`, and signs in when the client accepts
     /// (Codex's device code). A decline ends `authenticate` with "Sign-in did not complete".
     Elicitation { url: String, message: String },
+    /// Prints `Please visit <url> to sign in.` (on stderr unless `on_stdout`), as Antigravity's
+    /// Google login does, then signs in after `signs_in_after`, or waits for `$/cancel_request`
+    /// when it's `None` (nobody finished in the browser).
+    PrintsUrl {
+        url: String,
+        on_stdout: bool,
+        signs_in_after: Option<Duration>,
+    },
+    /// Fails at once with this JSON-RPC error.
+    Fails { code: i32, message: String },
+}
+
+impl AuthBehavior {
+    /// [`AuthBehavior::PrintsUrl`] on stderr, signing in shortly after.
+    pub fn prints_url(url: impl Into<String>) -> Self {
+        Self::PrintsUrl {
+            url: url.into(),
+            on_stdout: false,
+            signs_in_after: Some(Duration::from_millis(50)),
+        }
+    }
+
+    /// [`AuthBehavior::PrintsUrl`] on stderr, never signing in.
+    pub fn prints_url_and_waits(url: impl Into<String>) -> Self {
+        Self::PrintsUrl {
+            url: url.into(),
+            on_stdout: false,
+            signs_in_after: None,
+        }
+    }
 }
 
 /// A terminal sign-in command: when the client spawns a process with exactly these arguments,
 /// it prints a line with `url` on stdout, signs the agent in (when `exit_code` is 0) and exits.
+/// One that [`waits`](TerminalLogin::waiting) runs until it's stopped instead, like a login
+/// whose browser page was abandoned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TerminalLogin {
     pub args: Vec<String>,
     pub url: String,
     pub exit_code: i32,
+    pub waits: bool,
 }
 
 impl TerminalLogin {
@@ -64,12 +97,20 @@ impl TerminalLogin {
             args: args.into_iter().map(Into::into).collect(),
             url: url.into(),
             exit_code: 0,
+            waits: false,
         }
     }
 
     #[must_use]
     pub fn with_exit_code(mut self, code: i32) -> Self {
         self.exit_code = code;
+        self
+    }
+
+    /// Prints the URL, then waits until it's stopped.
+    #[must_use]
+    pub fn waiting(mut self) -> Self {
+        self.waits = true;
         self
     }
 }
@@ -529,6 +570,13 @@ impl FakeAcpAgent {
             let (agent, out, err, exit) = (self.clone(), out.clone(), err.clone(), exit.clone());
             thread::spawn(move || {
                 out.text(&format!("Opening {} in your browser.", login.url));
+                if login.waits {
+                    let deadline = Instant::now() + PATIENCE;
+                    while exit.get().is_none() && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    return;
+                }
                 thread::sleep(Duration::from_millis(20));
                 if login.exit_code == 0 {
                     agent.set_signed_in(true);
@@ -814,6 +862,29 @@ impl Proc {
         rx.recv_timeout(PATIENCE).unwrap_or(Value::Null)
     }
 
+    /// Waits up to `wait` for the client to cancel request `id`, and says whether it did.
+    fn wait_for_cancel_request(&self, id: &Value, wait: Duration) -> bool {
+        let inner = &self.agent.inner;
+        let deadline = Instant::now() + wait;
+        let mut world = lock(&inner.world);
+        loop {
+            if world
+                .cancelled_requests
+                .iter()
+                .any(|cancel| cancel["requestId"] == *id)
+            {
+                return true;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            world = inner
+                .changed
+                .wait_timeout(world, left)
+                .map_or_else(|poisoned| poisoned.into_inner().0, |(world, _)| world);
+        }
+    }
+
     fn push_status(&self) {
         let state = if self.world().authenticated {
             "authenticated"
@@ -972,6 +1043,36 @@ impl Proc {
                 drop(world);
                 process.fail(&id, -32800, "Request cancelled");
             }
+            AuthBehavior::PrintsUrl {
+                url,
+                on_stdout,
+                signs_in_after,
+            } => {
+                let line = format!("Please visit {url} to sign in.");
+                if on_stdout {
+                    process.out.text(&line);
+                } else {
+                    process.err.text(&line);
+                }
+                // Printed twice, as a login that repeats its URL does.
+                process
+                    .err
+                    .text(&format!("Waiting for the browser at {url}"));
+                if let Some(after) = signs_in_after
+                    && !process.wait_for_cancel_request(&id, after)
+                {
+                    process.agent.set_signed_in(true);
+                    process.respond(&id, json!({}));
+                    process.push_status();
+                    return;
+                }
+                if signs_in_after.is_some() || process.wait_for_cancel_request(&id, PATIENCE) {
+                    process.fail(&id, -32800, "Request cancelled");
+                } else {
+                    process.fail(&id, -32603, "The browser never came back");
+                }
+            }
+            AuthBehavior::Fails { code, message } => process.fail(&id, code, &message),
             AuthBehavior::Elicitation { url, message } => {
                 let answer = process.ask(
                     "elicitation/create",
