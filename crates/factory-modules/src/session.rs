@@ -18,7 +18,7 @@ use factory_module_api::{
     agent::{
         AgentDescriptor, AgentError, AgentEvent, AgentSession, AgentSessionCallbacks,
         McpServerConfig, PermissionDecision, PermissionRequest, PromptRequest, SandboxMode,
-        SessionConfigOption, SessionStartRequest, StopReason, ToolKind, UsageReport,
+        SessionConfigOption, SessionStartRequest, StopReason, ToolKind, UsageReport, UsageScope,
     },
     services::{SessionEnvToken, SettingsScope},
     settings::SettingsMap,
@@ -234,6 +234,9 @@ pub struct Refusal {
 #[non_exhaustive]
 pub struct TurnOutcome {
     pub stop_reason: StopReason,
+    /// What the turn used, follow-up prompts after a refusal included: the agent's own report
+    /// at the end of each prompt, or else the last [`UsageScope::Turn`] report it sent during
+    /// it, added up.
     pub usage: Option<UsageReport>,
     /// The agent's reply in this turn, redacted: what Bruk stores, rather than the chunks joined
     /// together. Text the agent sent outside the turn, like a reopened session's replayed
@@ -308,6 +311,8 @@ impl TurnOutcome {
 struct CallbackState {
     redactor: EventRedactor,
     refusals: Vec<Refusal>,
+    /// The latest [`UsageScope::Turn`] report of the prompt that is running.
+    turn_usage: Option<UsageReport>,
 }
 
 /// What the module's session reports to: redacts events before they reach the sink, and answers
@@ -328,6 +333,11 @@ impl HostCallbacks {
 
     fn emit(&self, event: AgentEvent) {
         let mut state = lock(&self.state);
+        if let AgentEvent::Usage(report) = &event
+            && report.scope == UsageScope::Turn
+        {
+            state.turn_usage = Some(report.clone());
+        }
         self.emit_locked(&mut state, event);
     }
 
@@ -336,6 +346,7 @@ impl HostCallbacks {
     fn begin_turn(&self) {
         let mut state = lock(&self.state);
         state.refusals.clear();
+        state.turn_usage = None;
         self.close_streams_locked(&mut state);
     }
 
@@ -352,14 +363,19 @@ impl HostCallbacks {
         }
     }
 
-    /// Flushes the streams and returns the turn's reply text and refusals.
-    fn finish_turn(&self) -> (String, Vec<Refusal>) {
+    /// Flushes the streams and returns the turn's reply text, its refusals, and the last
+    /// turn usage it reported.
+    fn finish_turn(&self) -> (String, Vec<Refusal>, Option<UsageReport>) {
         let mut state = lock(&self.state);
         let (events, text) = state.redactor.finish_turn();
         for event in events {
             self.sink.on_event(event);
         }
-        (text, std::mem::take(&mut state.refusals))
+        (
+            text,
+            std::mem::take(&mut state.refusals),
+            state.turn_usage.take(),
+        )
     }
 
     fn redact_error(&self, err: AgentError) -> AgentError {
@@ -397,6 +413,33 @@ impl AgentSessionCallbacks for HostCallbacks {
         }
         decision
     }
+}
+
+/// Two prompts' usage together: tokens and costs added up (a cost only one of them knows
+/// counts), the context window as the later one left it.
+fn add_usage(mut total: UsageReport, next: &UsageReport) -> UsageReport {
+    total.input_tokens = total.input_tokens.saturating_add(next.input_tokens);
+    total.output_tokens = total.output_tokens.saturating_add(next.output_tokens);
+    total.cache_read_tokens = total
+        .cache_read_tokens
+        .saturating_add(next.cache_read_tokens);
+    total.cache_write_tokens = total
+        .cache_write_tokens
+        .saturating_add(next.cache_write_tokens);
+    total.reasoning_tokens = total.reasoning_tokens.saturating_add(next.reasoning_tokens);
+    total.cost_micros = match (total.cost_micros, next.cost_micros) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (a, b) => a.or(b),
+    };
+    total.cost_is_estimate |= next.cost_is_estimate;
+    if next.context_used_tokens.is_some() {
+        total.context_used_tokens = next.context_used_tokens;
+        total.context_window_tokens = next.context_window_tokens;
+    }
+    if next.model.is_some() {
+        total.model = next.model.clone();
+    }
+    total
 }
 
 /// The prompt that tells an agent its last request was refused, so it carries on without it.
@@ -521,7 +564,7 @@ impl HostSession {
             let result = guard("running a prompt", || inner.session.prompt(request, cancel))
                 .map_err(AgentError::from)
                 .and_then(|result| result);
-            let (text, refusals) = inner.callbacks.finish_turn();
+            let (text, refusals, reported_usage) = inner.callbacks.finish_turn();
             outcome.message_text.push_str(&text);
             outcome.refusals.extend(refusals.iter().cloned());
             let result = result.map_err(|err| HostError::Agent(inner.callbacks.redact_error(err)));
@@ -533,8 +576,11 @@ impl HostSession {
                 }
             };
             outcome.stop_reason = turn.stop_reason;
-            if turn.usage.is_some() {
-                outcome.usage = turn.usage;
+            if let Some(usage) = turn.usage.or(reported_usage) {
+                outcome.usage = Some(match outcome.usage.take() {
+                    Some(so_far) => add_usage(so_far, &usage),
+                    None => usage,
+                });
             }
             let stopped_by_user =
                 cancel.is_cancelled() || inner.stop_requested.load(Ordering::SeqCst);
@@ -734,6 +780,7 @@ impl ModuleHost {
             state: Mutex::new(CallbackState {
                 redactor: EventRedactor::new(redactor),
                 refusals: Vec::new(),
+                turn_usage: None,
             }),
         });
 

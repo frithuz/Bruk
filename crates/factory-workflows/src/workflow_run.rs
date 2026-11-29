@@ -131,6 +131,11 @@ pub enum StepTranscriptEntry {
     SecretProblem {
         problem: factory_types::SecretProblem,
     },
+    /// Something people should know that didn't stop the step, such as a request Bruk refused
+    /// for the step's sandbox mode, or an MCP server the agent can't start.
+    Notice {
+        message: String,
+    },
 }
 
 /// Agent and execution sandbox metadata shown in the right-hand step inspector.
@@ -214,6 +219,10 @@ pub struct BudgetGuardState {
     pub spent_cents: u64,
     pub limit_cents: u64,
     pub pause_when_reached: bool,
+    /// Some of `spent_cents` was worked out from list prices rather than billed: an agent
+    /// module marked its usage `cost_is_estimate`, as Claude's does on a subscription.
+    #[serde(default)]
+    pub cost_is_estimate: bool,
 }
 
 impl BudgetGuardState {
@@ -295,6 +304,7 @@ impl WorkflowRunViewData {
                 spent_cents: 0,
                 limit_cents: 500,
                 pause_when_reached: true,
+                cost_is_estimate: false,
             },
         }
     }
@@ -833,6 +843,7 @@ impl WorkflowRunViewData {
                 spent_cents: 84,
                 limit_cents: 500,
                 pause_when_reached: true,
+                cost_is_estimate: false,
             },
         }
     }

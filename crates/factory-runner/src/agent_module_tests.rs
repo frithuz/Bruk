@@ -1,0 +1,905 @@
+//! Agent steps through an agent module, end to end with a fake module in a real module host.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+use factory_module_api::{
+    AgentProviderId, CancelToken, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest,
+    agent::{
+        AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
+        AgentSessionCallbacks, AgentStatus, AuthStatus, FileDiff, InstallStatus, McpServerState,
+        McpServerTransport, PermissionDecision, PermissionOption, PermissionOptionKind,
+        PermissionRequest, PromptContent, PromptOutcome, PromptRequest, SandboxMode,
+        SessionStartRequest, StopReason, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind,
+        UsageReport, UsageScope,
+    },
+};
+use factory_modules::{ModuleHost, ModuleHostConfig};
+use factory_providers::{claude_settings::ClaudeSpawnSettings, codex_settings::CodexSpawnSettings};
+use factory_types::{IssueSourceAuthMode, ProjectSandboxMode, ProviderKind};
+use factory_workflows::{
+    definitions::{
+        AgentTaskStepDef, BrukCatalog, DefinitionOrigin, WorkflowDef, WorkflowNodeDef,
+        WorkflowTriggersDef,
+    },
+    workflow_run::{RunExecutionState, RunStepStatus, StepTranscriptEntry, ToolStatusTone},
+};
+
+use crate::{AgentModules, RunControlHandle, RunnerEvent, WorkflowRunRequest, spawn_workflow_run};
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Everything the fake agent was asked to do.
+#[derive(Default)]
+struct Recorded {
+    starts: Mutex<Vec<SessionStartRequest>>,
+    prompts: Mutex<Vec<PromptRequest>>,
+    steered: Mutex<Vec<String>>,
+    steered_cv: Condvar,
+    decisions: Mutex<Vec<PermissionDecision>>,
+    cancels: AtomicU32,
+    closes: AtomicU32,
+    /// Lets a waiting turn finish.
+    release: AtomicBool,
+}
+
+impl Recorded {
+    fn prompt_texts(&self) -> Vec<String> {
+        lock(&self.prompts)
+            .iter()
+            .map(|prompt| {
+                prompt
+                    .content
+                    .iter()
+                    .filter_map(|part| match part {
+                        PromptContent::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect()
+    }
+}
+
+/// What a fake turn can do.
+struct Turn<'a> {
+    callbacks: &'a dyn AgentSessionCallbacks,
+    /// The prompt's token (Bruk's Stop).
+    cancel: &'a CancelToken,
+    /// Cancelled by `AgentSession::cancel`.
+    session_cancel: &'a CancelToken,
+    rec: &'a Recorded,
+}
+
+impl Turn<'_> {
+    fn send(&self, event: AgentEvent) {
+        self.callbacks.on_event(event);
+    }
+
+    /// Waits until the turn is stopped either way, and says whether it was.
+    fn wait_for_stop(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if self.cancel.is_cancelled() || self.session_cancel.is_cancelled() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    fn wait_for_release(&self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while !self.rec.release.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for_steering(&self, limit: Duration) -> Vec<String> {
+        let steered = lock(&self.rec.steered);
+        let (steered, _) = self
+            .rec
+            .steered_cv
+            .wait_timeout_while(steered, limit, |steered| steered.is_empty())
+            .unwrap();
+        steered.clone()
+    }
+}
+
+type Script = dyn Fn(&Turn<'_>) -> Result<PromptOutcome, AgentError> + Send + Sync;
+
+struct FakeClaude {
+    capabilities: AgentCapabilities,
+    script: Arc<Script>,
+    rec: Arc<Recorded>,
+}
+
+impl AgentProvider for FakeClaude {
+    fn descriptor(&self) -> AgentDescriptor {
+        AgentDescriptor::new(AgentProviderId::from_static("claude"), "Claude", "Cl")
+            .with_capabilities(self.capabilities.clone())
+    }
+
+    fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
+        Ok(AgentStatus::new(
+            InstallStatus::installed("1.0.0"),
+            AuthStatus::signed_in(),
+        ))
+    }
+
+    fn open_session(
+        &self,
+        _ctx: &ModuleContext,
+        request: SessionStartRequest,
+        callbacks: Arc<dyn AgentSessionCallbacks>,
+        _cancel: &CancelToken,
+    ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        lock(&self.rec.starts).push(request);
+        Ok(Arc::new(FakeSession {
+            callbacks,
+            script: Arc::clone(&self.script),
+            rec: Arc::clone(&self.rec),
+            cancelled: CancelToken::new(),
+        }))
+    }
+}
+
+struct FakeSession {
+    callbacks: Arc<dyn AgentSessionCallbacks>,
+    script: Arc<Script>,
+    rec: Arc<Recorded>,
+    cancelled: CancelToken,
+}
+
+impl AgentSession for FakeSession {
+    fn session_id(&self) -> &str {
+        "fake-session"
+    }
+
+    fn prompt(
+        &self,
+        request: PromptRequest,
+        cancel: &CancelToken,
+    ) -> Result<PromptOutcome, AgentError> {
+        lock(&self.rec.prompts).push(request);
+        (self.script)(&Turn {
+            callbacks: self.callbacks.as_ref(),
+            cancel,
+            session_cancel: &self.cancelled,
+            rec: &self.rec,
+        })
+    }
+
+    fn steer(&self, note: &str) -> Result<(), AgentError> {
+        lock(&self.rec.steered).push(note.to_owned());
+        self.rec.steered_cv.notify_all();
+        Ok(())
+    }
+
+    fn cancel(&self) -> Result<(), AgentError> {
+        self.rec.cancels.fetch_add(1, Ordering::SeqCst);
+        self.cancelled.cancel();
+        Ok(())
+    }
+
+    fn close(&self) -> Result<(), AgentError> {
+        self.rec.closes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+struct FakeModule {
+    agent: Arc<FakeClaude>,
+}
+
+impl Module for FakeModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(
+            ModuleId::from_static("bruk.fake-claude"),
+            "Fake Claude",
+            "1.0.0",
+        )
+        .with_agent_provider(AgentProviderId::from_static("claude"))
+    }
+
+    fn agent_providers(&self) -> Vec<Arc<dyn AgentProvider>> {
+        vec![Arc::clone(&self.agent) as Arc<dyn AgentProvider>]
+    }
+}
+
+fn caps() -> AgentCapabilities {
+    AgentCapabilities::new()
+        .with_cancel(true)
+        .with_enforced_read_only(true)
+        .with_mcp_stdio(true)
+}
+
+/// A module host with the fake Claude module, and what the fake was asked.
+fn fake_host(
+    dir: &Path,
+    capabilities: AgentCapabilities,
+    script: Arc<Script>,
+) -> (Arc<ModuleHost>, Arc<Recorded>) {
+    let rec = Arc::new(Recorded::default());
+    let module = FakeModule {
+        agent: Arc::new(FakeClaude {
+            capabilities,
+            script,
+            rec: Arc::clone(&rec),
+        }),
+    };
+    let host = ModuleHost::start(
+        ModuleHostConfig::new(dir.join("modules")),
+        vec![Arc::new(module)],
+    );
+    assert!(host.failures().is_empty(), "{:?}", host.failures());
+    (Arc::new(host), rec)
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+fn init_repo(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "--quiet", "--initial-branch=main"]);
+    git(dir, &["config", "user.email", "test@example.com"]);
+    git(dir, &["config", "user.name", "Test"]);
+    git(dir, &["config", "commit.gpgsign", "false"]);
+    fs::write(dir.join("README.md"), "hello\n").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "--quiet", "-m", "init"]);
+}
+
+fn agent_step(id: &str, agent: Option<&str>, prompt: &str, mcp: &[&str]) -> WorkflowNodeDef {
+    WorkflowNodeDef::AgentTask(AgentTaskStepDef {
+        id: id.to_owned(),
+        name: format!("Step {id}"),
+        agent: agent.map(str::to_owned),
+        provider: Some(ProviderKind::Claude),
+        model: None,
+        skills: Vec::new(),
+        prompt: prompt.to_owned(),
+        inputs: BTreeMap::new(),
+        outputs: Vec::new(),
+        mcp: mcp.iter().map(|name| (*name).to_owned()).collect(),
+    })
+}
+
+/// A run in `repo` itself (no worktree) with no agent CLIs, so only a module can run its steps.
+fn module_request(
+    repo: &Path,
+    nodes: Vec<WorkflowNodeDef>,
+    runtime_root: PathBuf,
+    agent_modules: AgentModules,
+) -> WorkflowRunRequest {
+    WorkflowRunRequest {
+        run_id: "run-module".to_owned(),
+        run_number: 1,
+        project_id: 7,
+        project_name: "repo".to_owned(),
+        project_root: repo.to_path_buf(),
+        default_branch: "main".to_owned(),
+        workflow: WorkflowDef {
+            id: "work".to_owned(),
+            name: "Work".to_owned(),
+            description: String::new(),
+            draft: false,
+            triggers: WorkflowTriggersDef::default(),
+            inputs: BTreeMap::new(),
+            nodes,
+            origin: DefinitionOrigin::BuiltIn,
+        },
+        catalog: BrukCatalog::builtin_only(),
+        inputs: BTreeMap::new(),
+        issue_number: None,
+        github_repo: None,
+        github_auth: None,
+        github_auth_mode: IssueSourceAuthMode::GitHubCli,
+        github_pat_secret_id: None,
+        secret_resolver: None,
+        default_provider: ProviderKind::Claude,
+        default_sandbox: ProjectSandboxMode::WorkspaceWrite,
+        model_override: None,
+        claude_binary: None,
+        claude_default_model: None,
+        claude_settings: ClaudeSpawnSettings::default(),
+        codex_binary: None,
+        codex_default_model: None,
+        codex_settings: CodexSpawnSettings::default(),
+        source_codex_home: None,
+        antigravity_binary: None,
+        antigravity_default_model: None,
+        use_isolated_worktrees: false,
+        branch_prefix: "agent/".to_owned(),
+        open_prs_as_draft: false,
+        link_pr_closes_issue: false,
+        project_env: BTreeMap::new(),
+        path_env: None,
+        ssh_auth_sock: None,
+        runtime_root: Some(runtime_root),
+        budget_limit_cents: 500,
+        agent_modules,
+    }
+}
+
+/// Collects a run's events until it finishes, calling `on_event` with each as it arrives.
+fn run_with(
+    req: WorkflowRunRequest,
+    mut on_event: impl FnMut(&RunControlHandle, &RunnerEvent),
+) -> Vec<RunnerEvent> {
+    let (control, rx) = spawn_workflow_run(req);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut events = Vec::new();
+    loop {
+        let event = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(event) => event,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                control.stop();
+                panic!("the run didn't finish within 60s: {events:#?}");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        on_event(&control, &event);
+        let done = matches!(event, RunnerEvent::RunFinished { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    events
+}
+
+fn run_finished(events: &[RunnerEvent]) -> (RunExecutionState, Option<String>, u64, bool) {
+    events
+        .iter()
+        .find_map(|event| match event {
+            RunnerEvent::RunFinished {
+                status,
+                error,
+                total_cost_cents,
+                cost_is_estimate,
+                ..
+            } => Some((*status, error.clone(), *total_cost_cents, *cost_is_estimate)),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn transcript(events: &[RunnerEvent], step: usize) -> Vec<StepTranscriptEntry> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::TranscriptAppended { step_index, entry } if *step_index == step => {
+                Some(entry.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn notices(events: &[RunnerEvent], step: usize) -> Vec<String> {
+    transcript(events, step)
+        .into_iter()
+        .filter_map(|entry| match entry {
+            StepTranscriptEntry::Notice { message } => Some(message),
+            _ => None,
+        })
+        .collect()
+}
+
+fn step_finished(events: &[RunnerEvent], step: usize) -> (RunStepStatus, u64, u64, bool) {
+    events
+        .iter()
+        .find_map(|event| match event {
+            RunnerEvent::StepFinished {
+                step_index,
+                status,
+                tokens_used,
+                cost_cents,
+                cost_is_estimate,
+                ..
+            } if *step_index == step => {
+                Some((*status, *tokens_used, *cost_cents, *cost_is_estimate))
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn modules(host: &Arc<ModuleHost>) -> AgentModules {
+    AgentModules::new(Some(Arc::clone(host)), [ProviderKind::Claude])
+}
+
+#[test]
+fn an_agent_step_runs_through_its_module_with_the_steps_context_and_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Looks "));
+        turn.send(AgentEvent::message("good."));
+        turn.send(AgentEvent::MessageBoundary);
+        turn.send(AgentEvent::ToolCallStarted(ToolCall::new(
+            "t1",
+            "src/lib.rs",
+            ToolKind::Read,
+        )));
+        turn.send(AgentEvent::ToolCallUpdated(
+            ToolCallUpdate::new("t1")
+                .with_status(ToolCallStatus::Completed)
+                .with_output_text("fn main() {}"),
+        ));
+        let decision = turn.callbacks.request_permission(
+            PermissionRequest::new("t2", "Edit README.md", ToolKind::Edit)
+                .with_option(PermissionOption::new(
+                    "once",
+                    "Allow",
+                    PermissionOptionKind::AllowOnce,
+                ))
+                .with_option(PermissionOption::new(
+                    "reject",
+                    "Reject",
+                    PermissionOptionKind::RejectOnce,
+                )),
+        );
+        lock(&turn.rec.decisions).push(decision);
+        turn.send(AgentEvent::Usage(
+            UsageReport::new(UsageScope::Turn)
+                .with_input_tokens(100)
+                .with_output_tokens(20)
+                .with_cost_micros(12_345)
+                .with_cost_is_estimate(true),
+        ));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let req = module_request(
+        &repo,
+        vec![agent_step("review", Some("reviewer"), "Review it", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |_, _| {});
+
+    let (status, error, total_cents, estimate) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert_eq!(total_cents, 1);
+    assert!(estimate);
+
+    // One session, in the run's working directory, with the step's agent, mode and instructions.
+    let starts = lock(&rec.starts).clone();
+    assert_eq!(starts.len(), 1);
+    let start = &starts[0];
+    assert_eq!(
+        start.working_dir.canonicalize().unwrap(),
+        repo.canonicalize().unwrap()
+    );
+    assert_eq!(
+        start.sandbox_mode,
+        SandboxMode::ReadOnly,
+        "the reviewer is read-only"
+    );
+    assert!(!start.is_isolated_worktree);
+    assert!(start.include_repo_instructions);
+    let instructions = start.system_instructions.as_deref().unwrap();
+    assert!(instructions.contains("code review"), "{instructions}");
+    assert!(instructions.contains("## Skill:"), "{instructions}");
+    assert!(start.mcp_servers.is_empty());
+    assert_eq!(rec.prompt_texts(), ["Review it"]);
+    assert_eq!(
+        rec.closes.load(Ordering::SeqCst),
+        1,
+        "the session wasn't closed"
+    );
+
+    // The host answered the edit from the step's read-only mode.
+    assert_eq!(
+        *lock(&rec.decisions),
+        [PermissionDecision::selected("reject")]
+    );
+    let notes = notices(&events, 0);
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("Bruk refused") && note.contains("Edit README.md")),
+        "{notes:?}"
+    );
+
+    let started = events
+        .iter()
+        .find_map(|event| match event {
+            RunnerEvent::StepStarted { agent_info, .. } => Some(agent_info.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        started.config.contains("Agent module bruk.fake-claude"),
+        "{}",
+        started.config
+    );
+    let entries = transcript(&events, 0);
+    assert!(entries.iter().any(|entry| matches!(
+        entry,
+        StepTranscriptEntry::AgentTurn { body, badge, .. } if body == "Looks good." && badge == "Claude"
+    )));
+    let tool = entries
+        .iter()
+        .find_map(|entry| match entry {
+            StepTranscriptEntry::ToolCall {
+                verb,
+                target,
+                status_text,
+                status_tone,
+                output_lines,
+                ..
+            } => Some((
+                verb.clone(),
+                target.clone(),
+                status_text.clone(),
+                *status_tone,
+                output_lines
+                    .iter()
+                    .map(|l| l.text.clone())
+                    .collect::<Vec<_>>(),
+            )),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        tool,
+        (
+            "Read".to_owned(),
+            "src/lib.rs".to_owned(),
+            "done".to_owned(),
+            ToolStatusTone::Success,
+            vec!["fn main() {}".to_owned()]
+        )
+    );
+    assert_eq!(
+        step_finished(&events, 0),
+        (RunStepStatus::Done, 120, 1, true)
+    );
+}
+
+#[test]
+fn edits_show_their_diffs_and_the_step_output_is_the_reply() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let readme = repo.join("README.md");
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        fs::write(&readme, "hello\nworld\n").unwrap();
+        turn.send(AgentEvent::ToolCallStarted(
+            ToolCall::new("e1", "README.md", ToolKind::Edit)
+                .with_diff(FileDiff::new("README.md", "hello\nworld\n").with_old_text("hello\n")),
+        ));
+        turn.send(AgentEvent::ToolCallUpdated(
+            ToolCallUpdate::new("e1").with_status(ToolCallStatus::Completed),
+        ));
+        turn.send(AgentEvent::message("Added a line."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, _rec) = fake_host(temp.path(), caps(), script);
+    let mut nodes = vec![agent_step("edit", None, "Edit the readme", &[])];
+    nodes.push(agent_step(
+        "next",
+        None,
+        "Was: {{ steps.edit.output }}",
+        &[],
+    ));
+    let req = module_request(&repo, nodes, temp.path().join("rt"), modules(&host));
+    let events = run_with(req, |_, _| {});
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+
+    let edit = transcript(&events, 0)
+        .into_iter()
+        .find_map(|entry| match entry {
+            StepTranscriptEntry::ToolCall {
+                verb, output_lines, ..
+            } if verb == "Edit" => Some(output_lines),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(edit[0].badge.as_deref(), Some("Edit"));
+    assert_eq!(edit[0].text, "README.md");
+    assert_eq!(edit[0].muted_suffix.as_deref(), Some("+1 \u{2212}0"));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RunnerEvent::DiffUpdated { diffs } if diffs.iter().any(|d| d.path.contains("README.md"))
+    )));
+    // A reply with no boundary is still shown, and becomes the step's output.
+    assert!(transcript(&events, 0).iter().any(|entry| matches!(
+        entry,
+        StepTranscriptEntry::AgentTurn { body, .. } if body == "Added a line."
+    )));
+    assert!(transcript(&events, 1).iter().any(|entry| matches!(
+        entry,
+        StepTranscriptEntry::AgentTurn { body, .. } if body == "Added a line."
+    )));
+}
+
+#[test]
+fn the_steps_mcp_servers_reach_the_module_and_a_failing_required_one_stops_the_step() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".agents")).unwrap();
+    fs::write(
+        repo.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"proj":{"command":"sh","args":["-c","true"],"env":{"TOKEN":"${PROJ_TOKEN}"}},"other":{"command":"sh"}}}"#,
+    )
+    .unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::McpServerStatus {
+            server_name: "proj".into(),
+            state: McpServerState::Failed,
+            message: Some("exited with 1".into()),
+        });
+        if turn.wait_for_stop(Duration::from_secs(10)) {
+            Ok(PromptOutcome::new(StopReason::Cancelled))
+        } else {
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        }
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &["proj"])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    req.project_env
+        .insert("PROJ_TOKEN".to_owned(), "tok-123".to_owned());
+    let events = run_with(req, |_, _| {});
+
+    let starts = lock(&rec.starts).clone();
+    let servers: Vec<&str> = starts[0]
+        .mcp_servers
+        .iter()
+        .map(|server| server.name.as_str())
+        .collect();
+    assert_eq!(servers, ["proj"], "only the servers the step names");
+    match &starts[0].mcp_servers[0].transport {
+        McpServerTransport::Stdio { env, .. } => {
+            assert_eq!(env.get("TOKEN").map(String::as_str), Some("tok-123"));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    assert!(
+        rec.cancels.load(Ordering::SeqCst) >= 1,
+        "the turn wasn't stopped without the server it needs"
+    );
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Failed);
+    assert!(error.unwrap().contains("proj"));
+    let failed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::McpServerFailed {
+                provider,
+                server,
+                reason,
+                ..
+            } => Some((*provider, server.clone(), reason.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        failed,
+        [(
+            ProviderKind::Claude,
+            "proj".to_owned(),
+            "failed to start: exited with 1".to_owned()
+        )]
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RunnerEvent::McpProblem { problem, .. } if problem.blocking
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RunnerEvent::McpServersReady { .. }))
+    );
+    assert_eq!(step_finished(&events, 0).0, RunStepStatus::Failed);
+}
+
+#[test]
+fn stop_cancels_the_running_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Working"));
+        turn.send(AgentEvent::MessageBoundary);
+        if turn.wait_for_stop(Duration::from_secs(20)) {
+            Ok(PromptOutcome::new(StopReason::Cancelled))
+        } else {
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        }
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let started = Instant::now();
+    let events = run_with(req, |control, event| {
+        if matches!(
+            event,
+            RunnerEvent::TranscriptAppended {
+                entry: StepTranscriptEntry::AgentTurn { .. },
+                ..
+            }
+        ) {
+            control.stop();
+        }
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "Stop took too long"
+    );
+    assert_eq!(run_finished(&events).0, RunExecutionState::Stopped);
+    assert_eq!(step_finished(&events, 0).0, RunStepStatus::Stopped);
+    assert!(
+        rec.cancels.load(Ordering::SeqCst) >= 1,
+        "the session wasn't cancelled"
+    );
+    assert_eq!(rec.closes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn steering_reaches_the_running_turn_when_the_agent_can_be_steered() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        let steered = turn.wait_for_steering(Duration::from_secs(10));
+        turn.send(AgentEvent::message(format!("Got {}", steered.len())));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps().with_steering(true), script);
+    let nodes = vec![
+        agent_step("one", None, "First", &[]),
+        agent_step("two", None, "Second", &[]),
+    ];
+    let mut pushed = false;
+    let req = module_request(&repo, nodes, temp.path().join("rt"), modules(&host));
+    let events = run_with(req, |control, event| {
+        if !pushed && matches!(event, RunnerEvent::StepStarted { .. }) {
+            pushed = true;
+            control.push_steering("Use the fast path".to_owned());
+        }
+    });
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+    assert_eq!(lock(&rec.steered)[0], "Use the fast path");
+    assert!(transcript(&events, 0).iter().any(|entry| matches!(
+        entry,
+        StepTranscriptEntry::UserSteering { message } if message == "Use the fast path"
+    )));
+    let prompts = rec.prompt_texts();
+    assert!(
+        prompts.iter().all(|prompt| !prompt.contains("fast path")),
+        "a steered note also went into a prompt: {prompts:?}"
+    );
+}
+
+#[test]
+fn steering_waits_for_the_next_step_when_the_agent_cant_be_steered() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        if lock(&turn.rec.prompts).len() == 1 {
+            turn.wait_for_release(Duration::from_secs(10));
+        }
+        turn.send(AgentEvent::message("ok"));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let nodes = vec![
+        agent_step("one", None, "First", &[]),
+        agent_step("two", None, "Second", &[]),
+    ];
+    let mut pushed = false;
+    let rec_for_events = Arc::clone(&rec);
+    let req = module_request(&repo, nodes, temp.path().join("rt"), modules(&host));
+    let events = run_with(req, |control, event| {
+        if !pushed && matches!(event, RunnerEvent::StepStarted { .. }) {
+            pushed = true;
+            control.push_steering("Use the fast path".to_owned());
+            rec_for_events.release.store(true, Ordering::SeqCst);
+        }
+    });
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+    assert!(lock(&rec.steered).is_empty());
+    let prompts = rec.prompt_texts();
+    assert_eq!(prompts[0], "First");
+    assert!(
+        prompts[1].contains("Operator steering:\n- Use the fast path"),
+        "{prompts:?}"
+    );
+    assert!(transcript(&events, 1).iter().any(|entry| matches!(
+        entry,
+        StepTranscriptEntry::UserSteering { message } if message == "Use the fast path"
+    )));
+}
+
+#[test]
+fn a_turn_the_host_fails_fails_the_step_and_says_why() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|_turn: &Turn<'_>| {
+        Err(AgentError::AuthRequired {
+            message: "Sign in to Claude in Settings.".into(),
+        })
+    });
+    let (host, _rec) = fake_host(temp.path(), caps(), script);
+    let req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Failed);
+    assert!(error.unwrap().contains("Sign in to Claude"));
+    assert_eq!(step_finished(&events, 0).0, RunStepStatus::Failed);
+    assert!(
+        notices(&events, 0)
+            .iter()
+            .any(|note| note.contains("Sign in to Claude"))
+    );
+}
+
+#[test]
+fn a_switched_on_agent_without_its_module_fails_instead_of_using_the_cli() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let marker = temp.path().join("cli-ran");
+    let cli = temp.path().join("fake-claude");
+    fs::write(&cli, format!("#!/bin/sh\ntouch \"{}\"\n", marker.display())).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        temp.path().join("rt"),
+        AgentModules::new(None, [ProviderKind::Claude]),
+    );
+    req.claude_binary = Some(cli);
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Failed);
+    assert!(error.unwrap().contains("module host isn't running"));
+    assert!(!marker.exists(), "the CLI ran");
+    assert_eq!(step_finished(&events, 0).0, RunStepStatus::Failed);
+}

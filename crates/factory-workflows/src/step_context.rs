@@ -199,6 +199,10 @@ pub struct StepMcpScope<'a> {
     pub resolved_secrets: Option<&'a ResolvedSecrets>,
     /// Project id for attaching to [`SecretProblem`]s.
     pub project_id: Option<ProjectId>,
+    /// Providers whose steps run through their agent module rather than their CLI. Such a step
+    /// gets its servers in its session, with every `${VAR}` filled in from its environment by
+    /// the module host, whichever agent it is; nothing goes through a CLI's own MCP options.
+    pub module_providers: &'a [ProviderKind],
 }
 
 impl StepMcpScope<'static> {
@@ -211,6 +215,7 @@ impl StepMcpScope<'static> {
             env: &ENV,
             resolved_secrets: None,
             project_id: None,
+            module_providers: &[],
         }
     }
 }
@@ -430,33 +435,64 @@ pub fn compile_step_context(
     let mut codex_mcp = CodexMcpDelivery::default();
     let mut secret_problems = Vec::new();
 
-    match provider {
-        ProviderKind::Claude => {
-            if let Some(resolved) = mcp_scope.resolved_secrets {
-                secret_problems =
-                    preflight_mcp_servers_with_secrets(&mut mcp, resolved, mcp_scope.project_id);
-            } else {
-                preflight_mcp_servers(&mut mcp, &lookup);
-            }
+    if mcp_scope.module_providers.contains(&provider) {
+        if let Some(resolved) = mcp_scope.resolved_secrets {
+            secret_problems =
+                preflight_mcp_servers_with_secrets(&mut mcp, resolved, mcp_scope.project_id);
         }
-        ProviderKind::Codex => {
-            if let Some(resolved) = mcp_scope.resolved_secrets {
-                secret_problems =
-                    preflight_mcp_servers_with_secrets(&mut mcp, resolved, mcp_scope.project_id);
-                let agent_env = resolved.agent_and_steps_env();
-                codex_mcp = codex_mcp_delivery_with_secrets(&mut mcp, resolved, &agent_env);
-            } else {
-                preflight_mcp_servers(&mut mcp, &lookup);
-                codex_mcp = codex_mcp_delivery(&mut mcp, &lookup);
+        // The module host fills in `${VAR}`s from the session's environment alone (names match
+        // case-insensitively), so a variable only Bruk's own environment has doesn't count.
+        let agent_env = mcp_scope
+            .resolved_secrets
+            .map(ResolvedSecrets::agent_and_steps_env)
+            .unwrap_or_default();
+        let find = |env: &BTreeMap<String, String>, key: &str| {
+            env.get(key).cloned().or_else(|| {
+                env.iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                    .map(|(_, value)| value.clone())
+            })
+        };
+        let session_lookup = |key: &str| find(&agent_env, key).or_else(|| find(mcp_scope.env, key));
+        preflight_mcp_servers(&mut mcp, &session_lookup);
+    } else {
+        match provider {
+            ProviderKind::Claude => {
+                if let Some(resolved) = mcp_scope.resolved_secrets {
+                    secret_problems = preflight_mcp_servers_with_secrets(
+                        &mut mcp,
+                        resolved,
+                        mcp_scope.project_id,
+                    );
+                } else {
+                    preflight_mcp_servers(&mut mcp, &lookup);
+                }
             }
-        }
-        ProviderKind::Antigravity => {
-            antigravity_mcp_delivery(&mut mcp, mcp_scope.project, &allowlist);
-            if let Some(resolved) = mcp_scope.resolved_secrets {
-                secret_problems =
-                    preflight_mcp_servers_with_secrets(&mut mcp, resolved, mcp_scope.project_id);
-            } else {
-                preflight_mcp_servers(&mut mcp, &lookup);
+            ProviderKind::Codex => {
+                if let Some(resolved) = mcp_scope.resolved_secrets {
+                    secret_problems = preflight_mcp_servers_with_secrets(
+                        &mut mcp,
+                        resolved,
+                        mcp_scope.project_id,
+                    );
+                    let agent_env = resolved.agent_and_steps_env();
+                    codex_mcp = codex_mcp_delivery_with_secrets(&mut mcp, resolved, &agent_env);
+                } else {
+                    preflight_mcp_servers(&mut mcp, &lookup);
+                    codex_mcp = codex_mcp_delivery(&mut mcp, &lookup);
+                }
+            }
+            ProviderKind::Antigravity => {
+                antigravity_mcp_delivery(&mut mcp, mcp_scope.project, &allowlist);
+                if let Some(resolved) = mcp_scope.resolved_secrets {
+                    secret_problems = preflight_mcp_servers_with_secrets(
+                        &mut mcp,
+                        resolved,
+                        mcp_scope.project_id,
+                    );
+                } else {
+                    preflight_mcp_servers(&mut mcp, &lookup);
+                }
             }
         }
     }
@@ -1455,6 +1491,7 @@ mod tests {
             env,
             resolved_secrets: None,
             project_id: None,
+            module_providers: &[],
         }
     }
 
@@ -1493,6 +1530,57 @@ mod tests {
             ("WEB_TOKEN".to_owned(), "w-secret".to_owned()),
             ("PATH".to_owned(), "/bin:/usr/bin".to_owned()),
         ])
+    }
+
+    #[test]
+    fn module_steps_get_every_agents_servers_and_count_only_the_sessions_variables() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(repo.join(".agents")).unwrap();
+        // HOME is in Bruk's own environment, but not the session's.
+        fs::write(
+            repo.join(".agents/mcp_config.json"),
+            r#"{"mcpServers":{
+                "proj":{"command":"sh","args":["-c","true"],"env":{"TOKEN":"${proj_token}"}},
+                "home":{"command":"sh","env":{"H":"${HOME}"}},
+                "web":{"serverUrl":"https://example.com/mcp"}
+            }}"#,
+        )
+        .unwrap();
+        assert!(std::env::var("HOME").is_ok());
+        let project = factory_config::mcp::load_project_mcp(&repo);
+        let env = mcp_env();
+        let catalog = BrukCatalog::load_for_project(&repo);
+        for provider in [ProviderKind::Codex, ProviderKind::Antigravity] {
+            let mut mcp_scope = scope(&project, &env);
+            mcp_scope.module_providers = &[ProviderKind::Codex, ProviderKind::Antigravity];
+            let bundle = compile_step_context(
+                &catalog,
+                &agent_step(provider),
+                &TemplateContext::default(),
+                provider,
+                ProjectSandboxMode::WorkspaceWrite,
+                None,
+                mcp_scope,
+            )
+            .unwrap();
+            let names: Vec<&str> = bundle
+                .mcp
+                .servers
+                .iter()
+                .map(|server| server.def.name.as_str())
+                .collect();
+            assert_eq!(names, ["proj", "web"], "{provider:?}");
+            assert_eq!(bundle.codex_mcp, CodexMcpDelivery::default());
+            let problems: Vec<String> = bundle
+                .mcp
+                .problems
+                .iter()
+                .map(factory_types::McpProblem::title)
+                .collect();
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].contains("'home'") && problems[0].contains("HOME"));
+        }
     }
 
     #[test]

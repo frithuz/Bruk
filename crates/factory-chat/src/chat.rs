@@ -2147,6 +2147,7 @@ fn build_chat_command(
             env: &request.project_env,
             resolved_secrets: resolved_secrets_opt.as_ref(),
             project_id: Some(request.project_id),
+            module_providers: &[],
         },
     )?;
     for problem in &bundle.secret_problems {
