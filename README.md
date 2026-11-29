@@ -122,8 +122,10 @@ replaying it after that (`session/resume`, with the chat's model, effort and acc
 again). The session gets the chat's agent instructions, the repository's `CLAUDE.md` or
 `AGENTS.md` (unless the agent leaves them out), the project's MCP servers and the "Agent and
 steps" secrets, and the host answers the agent's permission requests from the chat's access.
-Attachments go in the message: every path is listed, images up to 3.75 MB go inline when the agent
-takes images, and the attachments folder is given to the agent as an extra folder. While it
+Attachments go in the message: every path is listed, and each file goes with it in the form the
+agent takes: an image up to 3.75 MB inline when it takes images, a text file up to 64 KB as its
+contents when it takes embedded resources, and otherwise a link to the file. An agent that takes
+extra folders also gets the attachments folder as one. While it
 replies, the composer takes more messages: an agent that can be steered (Claude) gets them in the
 running turn, and otherwise they're sent as the next message once the reply ends (after Stop,
 the chat lists the ones the agent never got). Stop cancels the turn, and the host stops the

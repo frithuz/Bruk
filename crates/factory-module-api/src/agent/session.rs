@@ -1,6 +1,10 @@
 //! Sessions: the conversation an agent holds for a workflow step or a chat.
 
-use std::{collections::BTreeMap, fmt, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -282,6 +286,28 @@ impl PromptContent {
             mime_type: None,
         }
     }
+
+    /// The text of the file at `path`, passed inline under the file's [`file_uri`].
+    pub fn embedded_file(path: &Path, mime_type: Option<String>, text: impl Into<String>) -> Self {
+        Self::EmbeddedResource {
+            uri: file_uri(path),
+            mime_type,
+            text: text.into(),
+        }
+    }
+}
+
+/// A `file://` URI for `path`, percent-encoding what isn't a plain path character.
+pub fn file_uri(path: &Path) -> String {
+    let mut uri = String::from("file://");
+    for byte in path.to_string_lossy().bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
 }
 
 impl From<&str> for PromptContent {
@@ -493,6 +519,22 @@ mod tests {
         assert_eq!(
             request,
             SessionStartRequest::new("/tmp/w", SandboxMode::ReadOnly, SessionEnvToken::new("t1"))
+        );
+    }
+
+    #[test]
+    fn file_uris_encode_what_paths_may_hold() {
+        assert_eq!(
+            file_uri(Path::new("/tmp/My Notes/a#1.md")),
+            "file:///tmp/My%20Notes/a%231.md"
+        );
+        assert_eq!(
+            PromptContent::embedded_file(Path::new("/c/build log.txt"), None, "error"),
+            PromptContent::EmbeddedResource {
+                uri: "file:///c/build%20log.txt".into(),
+                mime_type: None,
+                text: "error".into(),
+            }
         );
     }
 

@@ -924,11 +924,15 @@ Chats work the same way, one session per message: a new session for a chat's fir
 after that the chat's own session reopened with `resume_session_id` and `replay_history: false`,
 so keep sessions loadable (`supports_session_load`) and apply `model`, `reasoning_effort` and the
 sandbox mode again on every reopen. The prompt is the user's message with every attachment
-listed by path, plus `PromptContent::Image` parts when `prompt.images` is set; the attachments
-folder comes in `additional_dirs` when `prompt.additional_directories` is set. Messages the user
+listed by path, then one part for each attachment: `PromptContent::Image` for an image up to
+3.75 MB when `prompt.images` is set, `PromptContent::EmbeddedResource` with a text file's
+contents (up to 64 KB, under its `file_uri`) when `prompt.embedded_resources` is set, and
+`PromptContent::File` for anything else; the attachments folder comes in `additional_dirs` when
+`prompt.additional_directories` is set. Messages the user
 sends while a reply runs go to `AgentSession::steer` when `supports_steering` is set, and
 otherwise make the chat's next message. The chat's context window comes from your `UsageReport`s
 (`context_used_tokens` and `context_window_tokens`, during the turn or at its end), and its
 tokens, cost and `cost_is_estimate` from the turn's usage, so report them when
 `supports_context_window` and `supports_cost_reporting` say you do. Message and thought boundaries
-decide where the chat's transcript starts a new reply or reasoning block.
+decide where the chat's transcript starts a new reply or reasoning block. Tool call ids need only
+be unique within a turn: the chat matches a call's updates within the turn that started it.

@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -616,22 +616,15 @@ fn a_session_the_cli_started_isnt_reopened_by_the_module() {
 }
 
 #[test]
-fn attachments_go_in_the_prompt_and_their_folder_is_readable() {
+fn attachments_go_in_the_prompt_as_content_the_agent_takes() {
     let temp = tempfile::tempdir().unwrap();
     let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
         turn.send(AgentEvent::message("I see them."));
         Ok(PromptOutcome::new(StopReason::EndTurn))
     });
-    let capabilities = caps().with_prompt(
-        PromptCapabilities::new()
-            .with_images(true)
-            .with_additional_directories(true),
-    );
-    let (host, rec) = fake_host(temp.path(), capabilities, script);
-    let mut req = request(temp.path(), modules(&host));
     let sources = temp.path().join("downloads");
     fs::create_dir_all(&sources).unwrap();
-    let attach = |name: &str, mime: &str, bytes: &[u8]| {
+    let attach = |req: &ChatTurnRequest, name: &str, mime: &str, bytes: &[u8]| {
         let source = sources.join(name);
         fs::write(&source, bytes).unwrap();
         ChatAttachmentUpload {
@@ -644,9 +637,36 @@ fn attachments_go_in_the_prompt_and_their_folder_is_readable() {
             },
         }
     };
-    let image = attach("shot.png", "image/png", b"\x89PNG fake");
-    let log = attach("build.log", "text/plain", b"error: nope\n");
-    req.attachments = vec![image.clone(), log.clone()];
+    let attached = |rec: &Recorded| lock(&rec.prompts)[0].content[1..].to_vec();
+    let link = |upload: &ChatAttachmentUpload, mime: Option<&str>| PromptContent::File {
+        path: upload.attachment.path.clone(),
+        mime_type: mime.map(str::to_owned),
+    };
+
+    // An agent that takes images and embedded resources, and reads extra folders.
+    let capabilities = caps().with_prompt(
+        PromptCapabilities::new()
+            .with_images(true)
+            .with_embedded_resources(true)
+            .with_additional_directories(true),
+    );
+    let (host, rec) = fake_host(temp.path(), capabilities, Arc::clone(&script));
+    let mut req = request(temp.path(), modules(&host));
+    let image = attach(&req, "shot.png", "image/png", b"\x89PNG fake");
+    let log = attach(&req, "build.log", "text/plain", b"error: nope\n");
+    let code = attach(
+        &req,
+        "main.rs",
+        "application/octet-stream",
+        b"fn main() {}\n",
+    );
+    let pdf = attach(
+        &req,
+        "spec.pdf",
+        "application/pdf",
+        b"%PDF-1.7\n\xff\xfe\x00",
+    );
+    req.attachments = vec![image.clone(), log.clone(), code.clone(), pdf.clone()];
     let (status, events) = run(&req);
     assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
 
@@ -654,24 +674,43 @@ fn attachments_go_in_the_prompt_and_their_folder_is_readable() {
     assert_eq!(start.additional_dirs, [req.runtime_dir.join("attachments")]);
     let text = rec.prompt_text();
     assert!(text.starts_with("Explain the README"), "{text}");
-    for upload in [&image, &log] {
+    for upload in &req.attachments {
         assert!(upload.attachment.path.is_file(), "staged");
         assert!(
             text.contains(&upload.attachment.path.display().to_string()),
             "{text}"
         );
     }
-    let images: Vec<PathBuf> = lock(&rec.prompts)
-        .iter()
-        .flat_map(|prompt| &prompt.content)
-        .filter_map(|part| match part {
-            PromptContent::Image { path, mime_type } if mime_type == "image/png" => {
-                Some(path.clone())
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(images, std::slice::from_ref(&image.attachment.path));
+    assert_eq!(
+        attached(&rec),
+        [
+            PromptContent::image(&image.attachment.path, "image/png"),
+            PromptContent::embedded_file(
+                &log.attachment.path,
+                Some("text/plain".to_owned()),
+                "error: nope\n"
+            ),
+            PromptContent::embedded_file(&code.attachment.path, None, "fn main() {}\n"),
+            link(&pdf, Some("application/pdf")),
+        ]
+    );
+
+    // An agent that takes neither gets a link to each file, and no extra folder it can't read.
+    let (host, rec) = fake_host(&temp.path().join("plain"), caps(), script);
+    let mut plain = req.clone();
+    plain.agent_modules = modules(&host);
+    let (status, events) = run(&plain);
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    assert!(rec.start().additional_dirs.is_empty());
+    assert_eq!(
+        attached(&rec),
+        [
+            link(&image, Some("image/png")),
+            link(&log, Some("text/plain")),
+            link(&code, None),
+            link(&pdf, Some("application/pdf")),
+        ]
+    );
 }
 
 #[test]

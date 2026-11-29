@@ -13,18 +13,7 @@ use super::AgentInfo;
 /// The largest image or audio file sent inline.
 pub(crate) const MAX_INLINE_BYTES: u64 = 20 * 1024 * 1024;
 
-/// A `file://` URI for `path`, percent-encoding what isn't a plain path character.
-pub fn file_uri(path: &Path) -> String {
-    let mut uri = String::from("file://");
-    for byte in path.to_string_lossy().bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-            uri.push(byte as char);
-        } else {
-            uri.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    uri
-}
+pub use factory_module_api::agent::file_uri;
 
 fn file_name(path: &Path) -> String {
     path.file_name()
@@ -196,14 +185,6 @@ mod tests {
             mcp_http: true,
             ..AgentInfo::default()
         }
-    }
-
-    #[test]
-    fn file_uris_encode_what_paths_may_hold() {
-        assert_eq!(
-            file_uri(Path::new("/tmp/My Notes/a#1.md")),
-            "file:///tmp/My%20Notes/a%231.md"
-        );
     }
 
     #[test]
