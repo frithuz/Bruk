@@ -3,7 +3,7 @@ name = "factory-acp"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "Shared support for Bruk's ACP agent modules: the ACP Registry, and installing agents from it."
+description = "Shared support for Bruk's ACP agent modules: the ACP client, the ACP Registry, and installing agents from it."
 
 [lib]
 doctest = false
@@ -11,8 +11,13 @@ doctest = false
 # Agent modules depend on this crate, and a module may depend on no factory-* crate but
 # factory-module-api. Keep it that way: everything else comes through the host services.
 [dependencies]
+# The official ACP SDK, protocol v1 only. Its `process` feature stays off: agents are started
+# through the host's process service, so process groups, deadlines and Stop apply to them.
+agent-client-protocol.workspace = true
+base64.workspace = true
 factory-module-api.workspace = true
 flate2.workspace = true
+futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

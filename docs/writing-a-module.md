@@ -355,6 +355,28 @@ URL (Antigravity), and `AuthEvent::already_opened_url` when its login opens the 
 Set `shared_machine_wide` on `AuthStatus::SignedIn` when the login lives in the user's keychain or
 home folder and is shared with their own copy of the agent.
 
+#### Signing in over ACP
+
+`factory_acp::client::AcpConnection` wraps ACP's sign-in methods:
+
+- `agent_info().auth_methods`: the methods `initialize` listed, each with its terminal command when it
+  has one (`_meta["terminal-auth"]`, or an ACP `terminal` method). `to_auth_method` turns one into an
+  `AuthMethod` for the settings page.
+- `auth_status`: `auth/status` when the agent offers it, and otherwise the status it pushes
+  (`auth/status_update`, merged with the legacy `_auth/status_update` account kind, plan and email).
+  `AcpAuthStatus::to_auth_status` makes the `AuthStatus`.
+- `authenticate`: sends `authenticate` with the method's `_meta` (Codex's API key goes in
+  `_meta["api-key"]`). URL elicitations the agent sends meanwhile reach the `AuthEventSink` as a device
+  code or a URL and are accepted; Cancel and the timeout send `$/cancel_request`, which stops Codex's
+  browser login and frees its fixed port.
+- `run_terminal_auth`: runs a method's terminal command with the agent's own spec
+  (`TerminalAuthCommand::spec`), reporting the URLs it prints. Claude's command opens the browser
+  itself, so pass `UrlOpening::AlreadyOpened`.
+- `logout`.
+
+Ask for the client capabilities the agent needs in `ClientOptions`: `with_terminal_auth` (Claude lists
+no methods without it) and `with_elicitation_url` (Codex's device code).
+
 ### Settings
 
 An agent's settings page is a `SettingsSchema` that Bruk draws with its own controls, so a module
@@ -457,6 +479,93 @@ fix, `QuotaExceeded` says when to try again, and `McpServerFailed` with `blocks_
 start again without that server. An MCP server that fails without stopping the session is an
 `McpServerStatus` event with `McpServerState::Failed` instead.
 
+#### Sessions over ACP
+
+`factory_acp::client` implements all of this for an agent that speaks ACP v1, on the official SDK
+(`agent-client-protocol`). The agent module describes what its agent does differently in an
+`AcpAdapter`, whose hooks all default to the protocol's own behaviour, and forwards
+`open_session`:
+
+```rust
+use factory_acp::client::{AcpAdapter, AcpConnection, ClientOptions, SessionOpen, SessionOptions};
+
+struct Claude;
+
+impl AcpAdapter for Claude {
+    fn label(&self) -> &str {
+        "Claude"
+    }
+
+    // On every session/new, session/load and session/resume.
+    fn session_meta(&self, _open: &SessionOpen<'_>) -> Map<String, Value> {
+        json!({ "claudeCode": { "options": { "settingSources": [], "strictMcpConfig": true } } })
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    // Set after every open, and the session fails if the agent refuses it.
+    fn session_mode(&self, request: &SessionStartRequest) -> Option<String> {
+        Some("default".to_owned())
+    }
+
+    fn refine_permission(&self, raw: &Value, request: PermissionRequest) -> PermissionRequest {
+        match raw["toolCall"]["rawInput"]["host"].as_str() {
+            Some(host) => request.with_network_host(host),
+            None => request,
+        }
+    }
+}
+
+fn open_session(
+    &self,
+    ctx: &ModuleContext,
+    request: SessionStartRequest,
+    callbacks: Arc<dyn AgentSessionCallbacks>,
+    cancel: &CancelToken,
+) -> Result<Arc<dyn AgentSession>, AgentError> {
+    let options = ClientOptions::for_host(ctx.host())
+        .with_terminal_auth(true)
+        .with_session_notices(true);
+    let connection = AcpConnection::spawn(ctx, self.agent_spec(ctx, &request)?, options, Arc::new(Claude), cancel)?;
+    Ok(connection.open_session(&request, callbacks, SessionOptions::new(), cancel)?)
+}
+```
+
+What the client does:
+
+- **The process** is started through `ProcessService::spawn_piped`, so process groups, deadlines
+  and Stop apply, and its stdin and stdout are handed to the SDK. Each connection runs on a worker
+  thread of its own; every call blocks the calling thread instead. `clientInfo.name` is always
+  `bruk`. Lines the agent prints on stderr are logged (`stray_line_level` drops or demotes them)
+  and the last few go into the error when it exits.
+- **Opening** uses `session/new`; reopening uses `session/resume` when no history is wanted and the
+  agent offers it, and `session/load` otherwise, dropping what it replays unless
+  `replay_history` is set. Every open passes the MCP servers the agent can reach, the extra folders,
+  Bruk's instructions (ACP's `systemPrompt` append by default; Antigravity overrides
+  `apply_system_prompt`) and the adapter's `_meta`, then sets the mode, the model, the effort and
+  the other options with `session/set_config_option` (`config_settings`), because Codex puts them
+  back to the defaults on every reopen.
+- **Events** follow the redaction rules above: a boundary when the other stream starts, when a new
+  message starts, when a tool call starts, and when the turn ends. A notice naming one of the
+  session's MCP servers becomes its `McpServerStatus`; anything an agent reports its own way goes
+  through an `EventFilter` from `event_filter` (Codex's failed `mcp__<name>__startup` tool call).
+- **Permission requests** are filled in from the tool call they're about, and run off the
+  connection's thread while the host decides. Claude's `allow-with-updates` and Codex's
+  `allow_for_session` and `accept_execpolicy_amendment` are reported as `AllowAlways`, so Bruk never
+  picks them. Stop answers the ones still waiting as cancelled.
+- **Usage**: each turn's `UsageReport` has the prompt answer's tokens (input without the cached
+  ones), the context window from `usage_update`, and the change in the running cost, which carries on
+  across reopens; `cost_is_estimate` marks list-price costs. Pass the total the module kept
+  (`AcpSession::cost_total_micros`) as `SessionOptions::cost_baseline_micros` when reopening a
+  session whose agent doesn't report it while reopening.
+- **Steering** sends `_session/steering` with the adapter's `steering_meta`; **cancel** sends
+  `session/cancel`; **close** sends `session/close` and, by default, stops the agent.
+- **Errors** become structured `AgentError`s: `-32000` and sign-in wording are `AuthRequired`, quota
+  wording is `QuotaExceeded`, an error naming one of the session's MCP servers while opening is
+  `McpServerFailed` with `blocks_session`, and an agent that exits is `ProcessFailed` with its exit code.
+  `classify_error` runs first for anything an agent words its own way.
+
 ## Testing
 
 `factory_module_api::testing::TestHost` gives a module real host services backed by fakes, so a
@@ -496,6 +605,30 @@ For sessions, pass a `RecordingSessionCallbacks`: it keeps every event (`message
 reply) and answers permission requests with `allowing_once()` (as Bruk does in full access, which
 still refuses a `SwitchMode`), the default refusal, or a policy of your own (`with_policy`).
 `RecordingAuthEvents` and `RecordingProgress` do the same for sign-in and installs.
+
+For an agent that speaks ACP, `factory_acp::testing::FakeAcpAgent` is a process service whose every
+process is a fake agent speaking ACP v1 over in-memory pipes. Each turn runs a closure the test
+writes, which streams updates, asks for permission, waits for Stop or steering and ends with usage;
+sign-in can succeed at once, wait for `$/cancel_request`, go through a URL elicitation, or run a fake
+terminal command. Agents from one `FakeAcpAgent` share who is signed in and the sessions they kept,
+so a session can be loaded or resumed in a new process:
+
+```rust
+use factory_acp::testing::{FakeAcpAgent, FakeTurnEnd};
+
+let agent = FakeAcpAgent::new().on_prompt(|turn| {
+    turn.message("Working");
+    if turn.wait_for_cancel(Duration::from_secs(10)) {
+        FakeTurnEnd::cancelled()
+    } else {
+        FakeTurnEnd::end_turn()
+    }
+});
+// agent.services(...) puts it behind your other test services; agent.context() uses it alone.
+let connection = AcpConnection::spawn(&agent.context(), spec, options, Arc::new(Claude), &cancel)?;
+// ... then check what the client sent:
+assert_eq!(agent.received("session/cancel").len(), 1);
+```
 
 ## Compatibility
 

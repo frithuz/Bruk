@@ -1,0 +1,315 @@
+//! Signing in through the ACP client against the fake agent: pushed and requested statuses,
+//! `authenticate` with URL elicitations and `$/cancel_request`, `logout`, and terminal sign-in
+//! commands.
+
+use std::{sync::Arc, thread, time::Duration};
+
+use factory_acp::{
+    client::{
+        AcpAuthState, AcpConnection, ClientOptions, SessionOptions, StandardAdapter, UrlOpening,
+        run_terminal_auth,
+    },
+    testing::{AuthBehavior, FakeAcpAgent, TerminalLogin},
+};
+use factory_module_api::{
+    CancelToken,
+    agent::{AgentError, AuthEvent, AuthMethodKind, AuthStatus, SandboxMode, SessionStartRequest},
+    services::{ProcessSpec, SessionEnvToken},
+    testing::{RecordingAuthEvents, RecordingSessionCallbacks},
+};
+use serde_json::{Map, json};
+
+fn connect(agent: &FakeAcpAgent) -> Arc<AcpConnection> {
+    AcpConnection::spawn(
+        &agent.context(),
+        ProcessSpec::new("/opt/agents/fake-agent").with_env("FAKE_HOME", "/data/fake"),
+        ClientOptions::new("1.0.0")
+            .with_terminal_auth(true)
+            .with_elicitation_url(true)
+            .with_cancel_grace(Duration::from_secs(2))
+            .with_shutdown_grace(Duration::from_millis(200)),
+        Arc::new(StandardAdapter),
+        &CancelToken::new(),
+    )
+    .expect("the fake agent starts")
+}
+
+fn open(connection: &Arc<AcpConnection>) -> Result<(), AgentError> {
+    connection
+        .open_session(
+            &SessionStartRequest::new("/w", SandboxMode::ReadOnly, SessionEnvToken::new("t")),
+            Arc::new(RecordingSessionCallbacks::new()),
+            SessionOptions::new().with_close_connection(false),
+            &CancelToken::new(),
+        )
+        .map(drop)
+}
+
+#[test]
+fn pushed_statuses_are_merged_with_the_legacy_account_details() {
+    let agent = FakeAcpAgent::new()
+        .pushing_status_on_initialize()
+        .with_legacy_status(json!({ "kind": "account", "plan": "max", "email": "me@example.com" }));
+    agent.set_signed_in(true);
+    let connection = connect(&agent);
+    let status = connection
+        .auth_status(Duration::from_secs(5), &CancelToken::new())
+        .unwrap()
+        .expect("the agent pushed a status");
+    assert!(status.is_signed_in());
+    // Both pushes have landed once the legacy one is in.
+    let status = if status.plan.is_none() {
+        connection
+            .wait_for_auth_push(1, Duration::from_secs(5))
+            .unwrap()
+    } else {
+        status
+    };
+    assert_eq!(status.plan.as_deref(), Some("max"));
+    assert_eq!(status.account_kind.as_deref(), Some("account"));
+    assert_eq!(
+        status.to_auth_status(Vec::new()),
+        AuthStatus::SignedIn {
+            method_id: None,
+            account_label: Some("me@example.com".into()),
+            plan: Some("max".into()),
+            shared_machine_wide: false,
+        }
+    );
+    assert!(agent.received("auth/status").is_empty());
+}
+
+#[test]
+fn agents_that_offer_auth_status_are_asked() {
+    let agent = FakeAcpAgent::new().with_capabilities(json!({ "auth": { "status": {} } }));
+    let connection = connect(&agent);
+    assert!(connection.agent_info().auth_status);
+    let status = connection
+        .auth_status(Duration::ZERO, &CancelToken::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.state, AcpAuthState::Unauthenticated);
+    assert_eq!(agent.received("auth/status").len(), 1);
+}
+
+#[test]
+fn silent_agents_have_no_status() {
+    let agent = FakeAcpAgent::new();
+    let connection = connect(&agent);
+    assert_eq!(
+        connection
+            .auth_status(Duration::from_millis(50), &CancelToken::new())
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn authenticate_signs_in_with_the_methods_meta() {
+    let agent = FakeAcpAgent::new().requiring_auth().with_auth_methods(
+        json!([{ "id": "api-key", "name": "API key", "description": "Use an OpenAI key" }]),
+    );
+    let connection = connect(&agent);
+    assert!(matches!(
+        open(&connection),
+        Err(AgentError::AuthRequired { .. })
+    ));
+
+    let method = connection.agent_info().auth_method("api-key").unwrap();
+    let shown = method.to_auth_method(AuthMethodKind::ApiKey);
+    assert_eq!(shown.label, "API key");
+    assert_eq!(shown.description.as_deref(), Some("Use an OpenAI key"));
+
+    let pushes = connection.auth_pushes();
+    let mut meta = Map::new();
+    meta.insert("api-key".to_owned(), json!({ "apiKey": "sk-test" }));
+    let events = RecordingAuthEvents::new();
+    connection
+        .authenticate("api-key", Some(meta), &events, None, &CancelToken::new())
+        .unwrap();
+    let sent = &agent.received("authenticate")[0];
+    assert_eq!(sent["methodId"], "api-key");
+    assert_eq!(sent["_meta"]["api-key"]["apiKey"], "sk-test");
+    let status = connection
+        .wait_for_auth_push(pushes, Duration::from_secs(5))
+        .unwrap();
+    assert!(status.is_signed_in());
+    open(&connection).unwrap();
+}
+
+#[test]
+fn cancelling_a_browser_login_sends_cancel_request() {
+    let agent = FakeAcpAgent::new().with_auth("chat-gpt", AuthBehavior::UntilCancelled);
+    let connection = connect(&agent);
+    let cancel = CancelToken::new();
+    let canceller = {
+        let cancel = cancel.clone();
+        let agent = agent.clone();
+        thread::spawn(move || {
+            assert!(agent.wait_for("authenticate", 1, Duration::from_secs(5)));
+            cancel.cancel();
+        })
+    };
+    let result =
+        connection.authenticate("chat-gpt", None, &RecordingAuthEvents::new(), None, &cancel);
+    canceller.join().unwrap();
+    assert_eq!(result, Err(AgentError::Cancelled));
+    assert_eq!(agent.cancelled_requests().len(), 1);
+    assert!(!agent.is_signed_in());
+}
+
+#[test]
+fn a_login_that_takes_too_long_is_cancelled_and_times_out() {
+    let agent = FakeAcpAgent::new().with_auth("chat-gpt", AuthBehavior::UntilCancelled);
+    let connection = connect(&agent);
+    let result = connection.authenticate(
+        "chat-gpt",
+        None,
+        &RecordingAuthEvents::new(),
+        Some(Duration::from_millis(100)),
+        &CancelToken::new(),
+    );
+    assert!(
+        matches!(result, Err(AgentError::Timeout { .. })),
+        "{result:?}"
+    );
+    assert!(agent.wait_for("$/cancel_request", 1, Duration::from_secs(5)));
+}
+
+#[test]
+fn a_device_code_elicitation_is_shown_and_accepted() {
+    let agent = FakeAcpAgent::new().with_auth(
+        "chat-gpt-device-code",
+        AuthBehavior::Elicitation {
+            url: "https://auth.openai.com/codex/device".into(),
+            message: "Enter the code WXYZ-1234 to sign in to Codex".into(),
+        },
+    );
+    let connection = connect(&agent);
+    let events = RecordingAuthEvents::new();
+    connection
+        .authenticate(
+            "chat-gpt-device-code",
+            None,
+            &events,
+            None,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        events.events(),
+        [
+            AuthEvent::DeviceCode {
+                code: "WXYZ-1234".into(),
+                verification_url: "https://auth.openai.com/codex/device".into(),
+            },
+            AuthEvent::Status {
+                message: "Enter the code WXYZ-1234 to sign in to Codex".into()
+            },
+        ]
+    );
+    assert!(agent.is_signed_in());
+}
+
+#[test]
+fn logout_signs_out() {
+    let agent = FakeAcpAgent::new();
+    agent.set_signed_in(true);
+    let connection = connect(&agent);
+    let pushes = connection.auth_pushes();
+    connection.logout(&CancelToken::new()).unwrap();
+    assert!(!agent.is_signed_in());
+    let status = connection
+        .wait_for_auth_push(pushes, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(status.state, AcpAuthState::Unauthenticated);
+}
+
+fn claude_like() -> FakeAcpAgent {
+    FakeAcpAgent::new().with_auth_methods(json!([{
+        "id": "claude-ai-login",
+        "name": "Claude subscription",
+        "_meta": { "terminal-auth": {
+            "command": "/opt/agents/fake-agent",
+            "args": ["--cli", "auth", "login", "--claudeai"],
+            "label": "Claude Login",
+        }}
+    }]))
+}
+
+#[test]
+fn terminal_sign_in_runs_the_methods_command_with_the_agents_environment() {
+    let agent = claude_like().with_terminal_login(TerminalLogin::new(
+        ["--cli", "auth", "login", "--claudeai"],
+        "https://claude.ai/oauth/authorize?code=true",
+    ));
+    let connection = connect(&agent);
+    let command = connection
+        .agent_info()
+        .auth_method("claude-ai-login")
+        .and_then(|method| method.terminal.clone())
+        .expect("the method has a terminal command");
+    assert_eq!(command.label.as_deref(), Some("Claude Login"));
+    let spec = command.spec(connection.spec());
+
+    let events = RecordingAuthEvents::new();
+    run_terminal_auth(
+        &agent.context(),
+        spec,
+        UrlOpening::AlreadyOpened,
+        &events,
+        Some(Duration::from_secs(10)),
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        events.events(),
+        [
+            AuthEvent::already_opened_url("https://claude.ai/oauth/authorize?code=true"),
+            AuthEvent::Status {
+                message: "Login successful.".into()
+            },
+        ]
+    );
+    assert!(agent.is_signed_in());
+    let login = agent.spawned().pop().unwrap();
+    assert_eq!(login.args, ["--cli", "auth", "login", "--claudeai"]);
+    assert_eq!(
+        login.env.get("FAKE_HOME").map(String::as_str),
+        Some("/data/fake")
+    );
+}
+
+#[test]
+fn a_failed_terminal_sign_in_says_how_it_ended() {
+    let agent = claude_like().with_terminal_login(
+        TerminalLogin::new(
+            ["--cli", "auth", "login", "--claudeai"],
+            "https://claude.ai/oauth",
+        )
+        .with_exit_code(1),
+    );
+    let connection = connect(&agent);
+    let spec = connection.agent_info().auth_methods[0]
+        .terminal
+        .as_ref()
+        .unwrap()
+        .spec(connection.spec());
+    let result = run_terminal_auth(
+        &agent.context(),
+        spec,
+        UrlOpening::HostOpens,
+        &RecordingAuthEvents::new(),
+        None,
+        &CancelToken::new(),
+    );
+    match result {
+        Err(AgentError::ProcessFailed { message, exit_code }) => {
+            assert_eq!(exit_code, Some(1));
+            assert!(message.contains("exited with code 1"), "{message}");
+            assert!(message.contains("the browser was closed"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!agent.is_signed_in());
+}
