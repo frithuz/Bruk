@@ -3,6 +3,9 @@
 pub mod chat;
 pub mod chat_attachment;
 pub mod chat_git;
+mod chat_module;
+#[cfg(test)]
+mod chat_module_tests;
 
 pub use chat::{
     ChatContextCategory, ChatContextGroup, ChatContextItem, ChatContextKind, ChatContextUsage,

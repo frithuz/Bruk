@@ -893,3 +893,16 @@ diffs in the step's transcript, and counts the turn's `UsageReport`, follow-up p
 refusal included, as the step's tokens and cost, keeping `cost_is_estimate`. Report a server
 that fails to start with `McpServerStatus` (or `AgentError::McpServerFailed`): a server the
 step names stops the step.
+
+Chats work the same way, one session per message: a new session for a chat's first message, and
+after that the chat's own session reopened with `resume_session_id` and `replay_history: false`,
+so keep sessions loadable (`supports_session_load`) and apply `model`, `reasoning_effort` and the
+sandbox mode again on every reopen. The prompt is the user's message with every attachment
+listed by path, plus `PromptContent::Image` parts when `prompt.images` is set; the attachments
+folder comes in `additional_dirs` when `prompt.additional_directories` is set. Messages the user
+sends while a reply runs go to `AgentSession::steer` when `supports_steering` is set, and
+otherwise make the chat's next message. The chat's context window comes from your `UsageReport`s
+(`context_used_tokens` and `context_window_tokens`, during the turn or at its end), and its
+tokens, cost and `cost_is_estimate` from the turn's usage, so report them when
+`supports_context_window` and `supports_cost_reporting` say you do. Message and thought boundaries
+decide where the chat's transcript starts a new reply or reasoning block.

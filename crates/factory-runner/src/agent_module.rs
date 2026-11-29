@@ -7,7 +7,6 @@
 //! ends its turn; the runner turns what comes back into the step's transcript, usage and outcome.
 
 use std::{
-    fmt,
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
@@ -16,16 +15,16 @@ use factory_config::mcp::{McpFailureTracker, McpRuntimeFailure, ResolvedMcpSet};
 use factory_module_api::{
     AgentProviderId, CancelToken,
     agent::{
-        AgentError, AgentEvent, FileDiff, McpServerState, PromptRequest, SandboxMode, StopReason,
+        AgentError, AgentEvent, FileDiff, McpServerState, PromptRequest, StopReason,
         ToolCallStatus, ToolKind, UsageReport,
     },
 };
 use factory_modules::{
-    HostError, HostSession, ModuleHost, SessionEnvironment, SessionEventSink, SessionRequest,
-    TurnOutcome,
+    HostError, HostSession, SessionEnvironment, SessionEventSink, SessionRequest, TurnOutcome,
+    sandbox_mode,
 };
 use factory_secrets::ResolvedSecrets;
-use factory_types::{ProjectSandboxMode, ProviderKind};
+use factory_types::ProviderKind;
 use factory_workflows::{
     definitions::AgentTaskStepDef,
     step_context::{StepContextBundle, TemplateContext},
@@ -49,97 +48,6 @@ const STOP_GIVE_UP: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
 /// Lines of a tool's output kept in the transcript.
 const MAX_TOOL_OUTPUT_LINES: usize = 200;
-
-/// Which agents a run's steps reach through their agent module instead of their CLI, and the
-/// module host that runs them. Only builds with the `agent_modules` flag fill it in; without it,
-/// every agent step starts its agent's CLI.
-#[derive(Clone, Default)]
-pub struct AgentModules {
-    host: Option<Arc<ModuleHost>>,
-    providers: Vec<ProviderKind>,
-}
-
-impl AgentModules {
-    /// No agent goes through a module.
-    pub fn none() -> Self {
-        Self::default()
-    }
-
-    /// `providers` are the agents whose "Use the new agent module" switch is on, and `host` the
-    /// module host, `None` when it hasn't started. A step whose agent's switch is on runs through
-    /// the module or fails saying why; it never falls back to the CLI.
-    pub fn new(
-        host: Option<Arc<ModuleHost>>,
-        providers: impl IntoIterator<Item = ProviderKind>,
-    ) -> Self {
-        let mut list = Vec::new();
-        for provider in providers {
-            if !list.contains(&provider) {
-                list.push(provider);
-            }
-        }
-        Self {
-            host,
-            providers: list,
-        }
-    }
-
-    /// The agents whose steps go through their module.
-    pub fn providers(&self) -> &[ProviderKind] {
-        &self.providers
-    }
-
-    /// Whether `provider`'s steps go through its module (its switch is on).
-    pub fn uses_module(&self, provider: ProviderKind) -> bool {
-        self.providers.contains(&provider)
-    }
-
-    /// Whether `provider`'s steps can run through its module now: its switch is on and the
-    /// host has loaded the module.
-    pub fn is_available(&self, provider: ProviderKind) -> bool {
-        self.host_for(provider).is_ok()
-    }
-
-    fn host_for(&self, provider: ProviderKind) -> Result<&Arc<ModuleHost>, String> {
-        let label = provider.label();
-        let Some(host) = self.host.as_ref() else {
-            return Err(format!(
-                "{label}'s \u{201c}Use the new agent module\u{201d} switch is on, but Bruk's module host isn't running yet. Try again in a moment, or turn the switch off in Settings \u{203a} Providers to use the {label} CLI."
-            ));
-        };
-        if !host.provides(provider.slug()) {
-            let why = host
-                .failures()
-                .iter()
-                .map(|failure| failure.error.to_string())
-                .next()
-                .map(|error| format!(" (a module didn't load: {error})"))
-                .unwrap_or_default();
-            return Err(format!(
-                "{label}'s \u{201c}Use the new agent module\u{201d} switch is on, but no agent module for {label} is loaded{why}. Turn the switch off in Settings \u{203a} Providers to use the {label} CLI."
-            ));
-        }
-        Ok(host)
-    }
-}
-
-impl fmt::Debug for AgentModules {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AgentModules")
-            .field("host", &self.host.as_ref().map(|_| "running"))
-            .field("providers", &self.providers)
-            .finish()
-    }
-}
-
-/// Bruk's sandbox mode as the module API names it.
-pub(crate) fn sandbox_mode(mode: ProjectSandboxMode) -> SandboxMode {
-    match mode {
-        ProjectSandboxMode::ReadOnly => SandboxMode::ReadOnly,
-        ProjectSandboxMode::WorkspaceWrite => SandboxMode::WorkspaceWrite,
-        ProjectSandboxMode::FullAccess => SandboxMode::FullAccess,
-    }
-}
 
 /// The step's environment for the host: the resolved project variables and "Agent and steps"
 /// secrets (and what they say to keep out), the plain project variables, and the SSH agent.

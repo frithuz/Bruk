@@ -20,9 +20,9 @@ use serde::{Deserialize, Serialize};
 pub const CHAT_ATTACHMENTS_DIR: &str = "attachments";
 /// The largest file that can be attached.
 pub const CHAT_ATTACHMENT_MAX_BYTES: u64 = 100 * 1024 * 1024;
-/// The largest image Claude takes inline (its API caps an image at 5 MB of base64); larger
-/// ones are passed by path only.
-pub const CLAUDE_INLINE_IMAGE_MAX_BYTES: u64 = 3_750_000;
+/// The largest image sent to the model inline (Claude's API, the strictest, caps an image at
+/// 5 MB of base64); larger ones are passed by path only.
+pub const INLINE_IMAGE_MAX_BYTES: u64 = 3_750_000;
 
 /// A file attached to a user message, as stored with the transcript.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,11 +172,12 @@ pub(crate) fn prompt_with_attachments(prompt: &str, attachments: &[ChatAttachmen
     text
 }
 
-/// Images Claude gets inline as image blocks.
-pub(crate) fn claude_inline_images(attachments: &[ChatAttachment]) -> Vec<&ChatAttachment> {
+/// Images the model gets inline as image blocks (Claude's CLI, and agent modules that take
+/// images).
+pub(crate) fn inline_images(attachments: &[ChatAttachment]) -> Vec<&ChatAttachment> {
     attachments
         .iter()
-        .filter(|a| a.is_image() && a.size_bytes <= CLAUDE_INLINE_IMAGE_MAX_BYTES)
+        .filter(|a| a.is_image() && a.size_bytes <= INLINE_IMAGE_MAX_BYTES)
         .collect()
 }
 
@@ -339,7 +340,7 @@ mod tests {
         assert!(prompt.contains("(text/plain, 2 KB)"));
         assert_eq!(prompt_with_attachments("Hi", &[]), "Hi");
 
-        let images = claude_inline_images(&attachments);
+        let images = inline_images(&attachments);
         assert_eq!(images.len(), 1);
         let line = claude_user_message_line("Look", &images).unwrap();
         let value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();

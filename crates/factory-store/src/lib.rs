@@ -3410,6 +3410,9 @@ pub struct ActiveChatMeta {
     pub reasoning_effort: Option<String>,
     pub sandbox: ProjectSandboxMode,
     pub status: ChatSessionStatus,
+    /// The running reply takes messages: they reach the agent as it works when it can be
+    /// steered, and make its next turn otherwise (chats through an agent module).
+    pub takes_messages: bool,
     pub message_count: usize,
     pub total_tokens: u64,
     pub total_cost_cents: u64,
@@ -3494,8 +3497,9 @@ impl AppState {
         Some((working_dir, default_branch, is_worktree))
     }
 
-    /// The agents whose workflow steps go through their agent module ("Use the new agent
-    /// module" is on, in builds with the `agent_modules` flag), and the host that runs them.
+    /// The agents whose workflow steps and chat turns go through their agent module ("Use the
+    /// new agent module" is on, in builds with the `agent_modules` flag), and the host that runs
+    /// them.
     fn agent_modules(&self) -> factory_runner::AgentModules {
         let providers: Vec<ProviderKind> = ProviderKind::CLI_PROVIDERS
             .iter()
@@ -3749,11 +3753,31 @@ impl AppState {
             }
         };
 
+        self.begin_turn_in_chat(&chat_id, text, attachment_sources, now)
+            .map(|request| (chat_id, request))
+    }
+
+    /// Records the user's message in `chat_id` and resolves the turn to run. Fails, recording
+    /// nothing, while the chat is replying, archived or being pruned.
+    fn begin_turn_in_chat(
+        &mut self,
+        chat_id: &str,
+        text: &str,
+        attachment_sources: &[std::path::PathBuf],
+        now: i64,
+    ) -> Result<ChatTurnRequest, String> {
+        let chat_id = chat_id.to_owned();
+        let project_name = self
+            .chat_sessions
+            .get(&chat_id)
+            .and_then(|chat| self.factory.project(chat.project_id))
+            .map(|project| project.name.clone())
+            .ok_or_else(|| "That chat no longer exists".to_owned())?;
         let chat_dir = self.chat_runtime_dir(&chat_id);
         let worktree_dir = chat_dir.join("worktree");
         let branch_prefix = self
             .project_settings
-            .get(&project.name)
+            .get(&project_name)
             .map(|settings| settings.branch_prefix.clone())
             .unwrap_or_default();
         let session = self
@@ -3790,7 +3814,7 @@ impl AppState {
         match self.chat_turn_request(&chat_id, text) {
             Ok(mut request) => {
                 request.attachments = uploads;
-                Ok((chat_id, request))
+                Ok(request)
             }
             Err(message) => {
                 if let Some(session) = self.chat_sessions.get_mut(&chat_id) {
@@ -3806,6 +3830,32 @@ impl AppState {
                 Err(message)
             }
         }
+    }
+
+    /// Gives a message to the open chat's running reply, when it has one. `None` when the chat
+    /// isn't replying; an error when its reply can't take messages (it runs the agent's CLI) or
+    /// the message has only attachments, which wait for the next turn.
+    fn message_running_chat(&mut self, text: &str) -> Option<Result<(), String>> {
+        let chat_id = self.active_chat_id()?.clone();
+        let chat = self.chat_sessions.get(&chat_id)?;
+        if !chat.is_running() {
+            return None;
+        }
+        let agent = chat.agent_label();
+        let Some(control) = running_chat_turn(&chat_id).filter(ChatTurnControl::takes_messages)
+        else {
+            return Some(Err(
+                "Wait for the reply, or stop it, before sending another message".to_owned(),
+            ));
+        };
+        if text.is_empty() {
+            return Some(Err(format!(
+                "{agent} takes attachments with your next message, once this reply ends."
+            )));
+        }
+        control.push_message(text);
+        log::info!(target: "bruk::chat", "chat.message_while_running chat_id={chat_id}");
+        Some(Ok(()))
     }
 
     fn chat_runtime_dir(&self, chat_id: &str) -> std::path::PathBuf {
@@ -3868,6 +3918,7 @@ impl AppState {
             reasoning_effort: session.reasoning_effort.clone(),
             sandbox: session.sandbox,
             resume_session_id: session.provider_session_id.clone(),
+            resume_via_module: session.provider_session_via_module,
             prompt: prompt.to_owned(),
             attachments: Vec::new(),
             working_dir,
@@ -3898,6 +3949,7 @@ impl AppState {
                 .map(|ag| ag.default_model.clone()),
             secret_resolver,
             secrets_cache: Some(secrets_cache),
+            agent_modules: self.agent_modules(),
         })
     }
 }
@@ -4024,6 +4076,8 @@ pub fn active_chat_meta() -> Option<ActiveChatMeta> {
             reasoning_effort: chat.reasoning_effort.clone(),
             sandbox: chat.sandbox,
             status: chat.status,
+            takes_messages: chat.is_running()
+                && running_chat_turn(&chat.id).is_some_and(|turn| turn.takes_messages()),
             message_count: chat.message_count(),
             total_tokens: chat.total_tokens,
             total_cost_cents: chat.total_cost_cents(),
@@ -4223,8 +4277,22 @@ pub fn send_chat_message(text: &str) -> bool {
     let text = text.trim().to_owned();
     let now = current_unix_seconds();
     let mut prepared = None;
+    let mut sent_to_running = false;
     state().update(|s| {
         if text.is_empty() && s.chat_pending_attachments.is_empty() {
+            return;
+        }
+        if let Some(result) = s.message_running_chat(&text) {
+            match result {
+                Ok(()) => {
+                    sent_to_running = true;
+                    s.status_message = (!s.chat_pending_attachments.is_empty()).then(|| {
+                        "Your attachments wait for your next message, once this reply ends."
+                            .to_owned()
+                    });
+                }
+                Err(message) => s.status_message = Some(message),
+            }
             return;
         }
         let sources: Vec<std::path::PathBuf> = s
@@ -4240,6 +4308,9 @@ pub fn send_chat_message(text: &str) -> bool {
             s.chat_pending_attachments.clear();
         }
     });
+    if sent_to_running {
+        return true;
+    }
     match prepared {
         Some(Ok((chat_id, request))) => {
             start_chat_turn(chat_id, request);
@@ -4247,6 +4318,14 @@ pub fn send_chat_message(text: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// The running turn of a chat, when it has one.
+fn running_chat_turn(chat_id: &str) -> Option<ChatTurnControl> {
+    chat_registry()
+        .lock()
+        .ok()
+        .and_then(|reg| reg.active.get(chat_id).cloned())
 }
 
 /// A file waiting in the composer to go with the next message.
@@ -4391,7 +4470,7 @@ fn hex_digit(b: u8) -> Option<u8> {
 fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
     let (control, rx) = spawn_chat_turn(request);
     if let Ok(mut reg) = chat_registry().lock() {
-        reg.active.insert(chat_id.clone(), control);
+        reg.active.insert(chat_id.clone(), control.clone());
     }
 
     // Pump turn events onto the store without blocking rendering; a burst of streamed text
@@ -4497,9 +4576,7 @@ fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                     };
                     let mut used = ChatUsageDelta::default();
                     for event in &batch {
-                        let delta = chat.apply_event(event, now);
-                        used.tokens += delta.tokens;
-                        used.cost_micros += delta.cost_micros;
+                        used = used.plus(chat.apply_event(event, now));
                     }
                     if persist || !used.is_zero() {
                         s.persist_chat(&chat_id);
@@ -4516,7 +4593,12 @@ fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                     break;
                 }
             }
-            if let Ok(mut reg) = chat_registry().lock() {
+            if let Ok(mut reg) = chat_registry().lock()
+                && reg
+                    .active
+                    .get(&chat_id)
+                    .is_some_and(|active| active.is_same_turn(&control))
+            {
                 reg.active.remove(&chat_id);
             }
             // A turn whose thread ended without reporting back must not look busy forever.
@@ -4538,8 +4620,57 @@ fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                     s.persist_chat(&chat_id);
                 }
             });
+            // Messages sent while it replied that the agent didn't take mid-turn: the next turn.
+            send_messages_left_for_next_turn(&chat_id, control.take_messages());
         });
     });
+}
+
+/// Sends the messages a turn left behind (the user sent them while it replied, and the agent
+/// couldn't take them mid-turn) as the chat's next turn. After Stop or a failure they aren't
+/// sent: the chat says which ones the agent never got.
+fn send_messages_left_for_next_turn(chat_id: &str, messages: Vec<String>) {
+    if messages.is_empty() {
+        return;
+    }
+    let now = current_unix_seconds();
+    let mut prepared = None;
+    state().update(|s| {
+        let Some(chat) = s.chat_sessions.get_mut(chat_id) else {
+            return;
+        };
+        log::info!(
+            target: "bruk::chat",
+            "chat.turn.messages_left chat_id={chat_id} count={} status={:?}",
+            messages.len(),
+            chat.status
+        );
+        if matches!(
+            chat.status,
+            ChatSessionStatus::Stopped | ChatSessionStatus::Failed
+        ) || chat.is_archived()
+        {
+            let quoted: Vec<String> = messages
+                .iter()
+                .map(|message| format!("\u{201c}{message}\u{201d}"))
+                .collect();
+            let text = format!(
+                "{} didn't get what you sent while it replied: {}",
+                chat.agent_label(),
+                quoted.join(", ")
+            );
+            chat.apply_event(&ChatEvent::Notice { text }, now);
+            s.persist_chat(chat_id);
+            return;
+        }
+        prepared = Some(s.begin_turn_in_chat(chat_id, &messages.join("\n\n"), &[], now));
+        if let Some(Err(message)) = &prepared {
+            s.status_message = Some(message.clone());
+        }
+    });
+    if let Some(Ok(request)) = prepared {
+        start_chat_turn(chat_id.to_owned(), request);
+    }
 }
 
 /// Reads a chat's context window in the background (Claude Code reports it for a fork of the
@@ -4557,8 +4688,10 @@ fn refresh_chat_context(chat_id: String) {
         {
             return;
         }
+        // Chats through an agent module get the window from its usage reports instead.
         if let Ok(prepared) = s.chat_turn_request(&chat_id, "")
-            && prepared.resume_session_id.is_some()
+            && prepared.resumable_session_id().is_some()
+            && !prepared.uses_agent_module()
         {
             s.chat_context_loading.insert(chat_id.clone());
             s.chat_context_errors.remove(&chat_id);
