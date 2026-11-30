@@ -193,11 +193,15 @@ impl SecretRedactor {
 
 /// Rolling-tail streaming redactor for token-delta streams (e.g. Claude `--include-partial-messages`).
 ///
-/// Buffers at most `max_pattern_len - 1` trailing bytes across chunks so secrets split across
-/// arbitrarily many small token deltas never appear unredacted in the UI.
+/// Holds back at most `max_pattern_len - 1` trailing raw bytes across chunks, until no secret
+/// starting in them can still grow, so neither a secret split across arbitrarily many small token
+/// deltas nor the rest of a longer secret that starts with a shorter one appears unredacted in
+/// the UI.
 #[derive(Debug, Clone)]
 pub struct StreamingRedactor {
     redactor: Arc<SecretRedactor>,
+    /// Raw text not emitted yet. It is never redacted in place: a match that runs into the next
+    /// delta has to be found in the original bytes.
     pending: String,
 }
 
@@ -211,22 +215,35 @@ impl StreamingRedactor {
 
     /// Appends a streaming delta and returns the safe, redacted prefix ready to emit immediately.
     pub fn push(&mut self, delta: &str) -> String {
-        if self.redactor.is_empty() {
+        let Some(ac) = &self.redactor.automaton else {
             return delta.to_owned();
-        }
+        };
         self.pending.push_str(delta);
-        let redacted = self.redactor.redact(&self.pending);
+
+        // Every pattern that could start before `settled` ends inside the buffer, so under
+        // leftmost-longest matching more text can no longer change what matches there. A match
+        // starting at or after it may still grow into a longer secret with the next delta.
         let hold = self.redactor.max_pattern_len().saturating_sub(1);
-        if redacted.len() <= hold {
-            self.pending = redacted;
-            return String::new();
+        let mut settled = self.pending.len().saturating_sub(hold);
+        while !self.pending.is_char_boundary(settled) {
+            settled -= 1;
         }
-        let mut split_at = redacted.len() - hold;
-        while split_at > 0 && !redacted.is_char_boundary(split_at) {
-            split_at -= 1;
+
+        let mut emit = String::new();
+        let mut cut = 0;
+        for mat in ac.find_iter(&self.pending) {
+            if mat.start() >= settled {
+                break;
+            }
+            emit.push_str(&self.pending[cut..mat.start()]);
+            emit.push_str(&self.redactor.replacements[mat.pattern().as_usize()]);
+            cut = mat.end();
         }
-        let emit = redacted[..split_at].to_owned();
-        self.pending = redacted[split_at..].to_owned();
+        if cut < settled {
+            emit.push_str(&self.pending[cut..settled]);
+            cut = settled;
+        }
+        self.pending.drain(..cut);
         emit
     }
 
@@ -341,6 +358,96 @@ mod tests {
         }
         emitted.push_str(&stream.flush());
         assert_eq!(emitted, "Here is [secret:STRIPE_KEY] done!");
+    }
+
+    /// Streams `chunks` through a fresh [`StreamingRedactor`] and returns everything it emitted,
+    /// checking that it never holds back more than the longest pattern minus one byte.
+    fn stream_all(redactor: &Arc<SecretRedactor>, chunks: &[&str]) -> String {
+        let mut stream = StreamingRedactor::new(Arc::clone(redactor));
+        let mut emitted = String::new();
+        for chunk in chunks {
+            emitted.push_str(&stream.push(chunk));
+            assert!(
+                stream.pending.len() < redactor.max_pattern_len(),
+                "held back {} bytes",
+                stream.pending.len()
+            );
+        }
+        emitted.push_str(&stream.flush());
+        emitted
+    }
+
+    #[test]
+    fn streaming_redactor_waits_for_a_longer_secret_that_starts_with_a_shorter_one() {
+        let short = SecretString::from("tok_123456".to_owned());
+        let long = SecretString::from("tok_123456_extra_suffix".to_owned());
+        let redactor = Arc::new(SecretRedactor::from_secrets([
+            ("SHORT", &short),
+            ("LONG", &long),
+        ]));
+        let mut stream = StreamingRedactor::new(redactor);
+
+        let mut emitted = String::new();
+        for chunk in [
+            "found tok_123456",
+            "_extra_suffix",
+            " and tok_123456",
+            " done",
+        ] {
+            let piece = stream.push(chunk);
+            assert!(
+                !piece.contains("_extra_suffix"),
+                "leaked the end of the longer secret: {piece}"
+            );
+            emitted.push_str(&piece);
+        }
+        emitted.push_str(&stream.flush());
+        assert_eq!(emitted, "found [secret:LONG] and [secret:SHORT] done");
+    }
+
+    #[test]
+    fn streaming_redactor_matches_one_shot_redaction_however_the_text_is_split() {
+        let secrets = [
+            ("SHORT", "tok_123456"),
+            ("LONG", "tok_123456_extra_suffix"),
+            ("INNER", "456_extra"),
+            ("UNICODE", "clé-secrète-ü"),
+        ]
+        .map(|(label, raw)| (label, SecretString::from(raw.to_owned())));
+        let redactor = Arc::new(SecretRedactor::from_secrets(
+            secrets.iter().map(|(label, secret)| (*label, secret)),
+        ));
+        let text = "a tok_123456_extra_suffix b tok_123456 c tok_123456_extra d clé-secrète-ü \
+                    e tok_123456tok_123456_extra_suffix";
+        let expected = redactor.redact(text);
+        assert_eq!(
+            expected,
+            "a [secret:LONG] b [secret:SHORT] c [secret:SHORT]_extra d [secret:UNICODE] \
+             e [secret:SHORT][secret:LONG]"
+        );
+
+        // Every split into three chunks, empty ones included, so also every split into two.
+        let bounds: Vec<usize> = (0..=text.len())
+            .filter(|&i| text.is_char_boundary(i))
+            .collect();
+        for (i, &a) in bounds.iter().enumerate() {
+            for &b in &bounds[i..] {
+                let chunks = [&text[..a], &text[a..b], &text[b..]];
+                assert_eq!(
+                    stream_all(&redactor, &chunks),
+                    expected,
+                    "split at {a} and {b}"
+                );
+            }
+        }
+
+        let chars: Vec<String> = text.chars().map(String::from).collect();
+        let chunks: Vec<&str> = chars.iter().map(String::as_str).collect();
+        assert_eq!(
+            stream_all(&redactor, &chunks),
+            expected,
+            "one char at a time"
+        );
     }
 
     #[test]
