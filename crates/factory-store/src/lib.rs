@@ -99,8 +99,8 @@ use secrecy::{ExposeSecret, SecretString};
 struct RunnerRegistry {
     /// Control handles of runs that are still going, by run id.
     active_runs: BTreeMap<String, RunControlHandle>,
-    /// Pending approval gates by gate id, with the id of the run each belongs to.
-    gates_by_id: BTreeMap<String, (RunControlHandle, String)>,
+    /// Gates that runs wait at for the user, by gate id.
+    gates_by_id: BTreeMap<String, PendingGate>,
     /// The work queue item (project name, issue number) each run started from the queue is for,
     /// by run id. Kept here rather than in the app state so a state rebuild doesn't lose it.
     queue_items: BTreeMap<String, (String, u32)>,
@@ -110,6 +110,31 @@ struct RunnerRegistry {
     /// when it finishes, so the database alone would give overlapping runs the same number (and
     /// branch).
     next_run_numbers: BTreeMap<std::path::PathBuf, u32>,
+}
+
+impl RunnerRegistry {
+    /// The id of the review gate the run `run_id` waits at, if it waits at one.
+    fn review_gate_of(&self, run_id: &str) -> Option<String> {
+        self.gates_by_id
+            .iter()
+            .find(|(_, gate)| gate.run_id == run_id && gate.kind == GateKind::Review)
+            .map(|(gate_id, _)| gate_id.clone())
+    }
+}
+
+/// A gate a run waits at until the user decides it.
+struct PendingGate {
+    control: RunControlHandle,
+    run_id: String,
+    kind: GateKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateKind {
+    /// An approval gate step, which also has an item in the Inbox.
+    Review,
+    /// A step whose agent couldn't start MCP servers the step needs.
+    McpServers,
 }
 
 /// Hands out the run number for a new run of the project at `project_root`: the database's next
@@ -3085,23 +3110,40 @@ pub fn toggle_workflow_run_budget_pause() {
 }
 
 pub fn approve_workflow_run_review_gate() {
-    let mut control = None;
+    let mut gate_id = None;
+    let mut closed_id = None;
     state().update(|s| {
-        control = s.active_run_control();
+        let run_id = s
+            .workflow_run_slots
+            .get(&s.active_workflow_run_key)
+            .cloned();
         let (project, workflow) = s.active_workflow_run_key.clone();
         let run = s.ensure_workflow_run_mut(&project, &workflow);
         if run.approve_review_gate() {
             let run_no = run.run_number;
+            s.workflow_run_selected_step = run.active_step_index;
+            gate_id = run_id
+                .and_then(|run_id| runner_registry().lock().ok()?.review_gate_of(&run_id));
             log::info!(
                 target: "bruk::workflow",
-                "workflow.run.approve_gate project={project:?} workflow={workflow:?} run_number={run_no}"
+                "workflow.run.approve_gate project={project:?} workflow={workflow:?} run_number={run_no} gate_id={gate_id:?}"
             );
-            s.workflow_run_selected_step = run.active_step_index;
             s.status_message = Some(format!("Approved review gate for run #{run_no}"));
+            // Answer the gate's Inbox item too: left there, it would decide a later gate.
+            if let Some(answered) = gate_id
+                .as_deref()
+                .and_then(|id| s.inbox.approve_review(id, None))
+            {
+                closed_id = Some(answered.id);
+                s.sync_inbox_selection_and_drafts();
+            }
         }
     });
-    if let Some(handle) = control {
-        handle.resolve_gate(GateDecision::Approve { note: None });
+    if let Some(gate_id) = gate_id {
+        resolve_runner_gate_by_id(&gate_id, GateDecision::Approve { note: None });
+    }
+    if let Some(id) = closed_id {
+        nsh_core::element::close_notification(id);
     }
 }
 
@@ -12655,13 +12697,21 @@ pub fn start_run_step_without_mcp_servers() {
     }
 }
 
+/// Decides the gate `gate_id` and forgets it. The runner ignores a decision for a gate its run
+/// isn't waiting at.
 fn resolve_runner_gate_by_id(gate_id: &str, decision: GateDecision) {
-    let entry = runner_registry()
+    let gate = runner_registry()
         .lock()
         .ok()
         .and_then(|mut reg| reg.gates_by_id.remove(gate_id));
-    if let Some((handle, _key)) = entry {
-        handle.resolve_gate(decision);
+    if let Some(gate) = gate
+        && !gate.control.resolve_gate(gate_id, decision)
+    {
+        log::info!(
+            target: "bruk::workflow",
+            "workflow.run.gate_decision_ignored run_id={} gate_id={gate_id}",
+            gate.run_id
+        );
     }
 }
 
@@ -12971,8 +13021,14 @@ fn spawn_real_workflow_run(
                         ..
                     } => {
                         if let Ok(mut reg) = runner_registry().lock() {
-                            reg.gates_by_id
-                                .insert(gate_id.clone(), (control_for_gates.clone(), run_id.clone()));
+                            reg.gates_by_id.insert(
+                                gate_id.clone(),
+                                PendingGate {
+                                    control: control_for_gates.clone(),
+                                    run_id: run_id.clone(),
+                                    kind: GateKind::McpServers,
+                                },
+                            );
                         }
                         let gate = RunMcpGate {
                             gate_id: gate_id.clone(),
@@ -13004,8 +13060,14 @@ fn spawn_real_workflow_run(
                 } = event
                 {
                     if let Ok(mut reg) = runner_registry().lock() {
-                        reg.gates_by_id
-                            .insert(gate_id.clone(), (control_for_gates.clone(), run_id.clone()));
+                        reg.gates_by_id.insert(
+                            gate_id.clone(),
+                            PendingGate {
+                                control: control_for_gates.clone(),
+                                run_id: run_id.clone(),
+                                kind: GateKind::Review,
+                            },
+                        );
                     }
                     let req = AttentionRequest {
                         id: gate_id.clone(),
@@ -13199,7 +13261,7 @@ fn spawn_real_workflow_run(
                 if is_finished {
                     if let Ok(mut reg) = runner_registry().lock() {
                         reg.active_runs.remove(&run_id);
-                        reg.gates_by_id.retain(|_, (_, id)| *id != run_id);
+                        reg.gates_by_id.retain(|_, gate| gate.run_id != run_id);
                     }
                     break;
                 }
@@ -14542,6 +14604,31 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn the_run_header_approves_only_its_runs_review_gate() {
+        let gate = |run_id: &str, kind| PendingGate {
+            control: RunControlHandle::new(),
+            run_id: run_id.to_owned(),
+            kind,
+        };
+        let mut reg = RunnerRegistry::default();
+        reg.gates_by_id.insert(
+            "mcp-run-1-0-0".to_owned(),
+            gate("run-1", GateKind::McpServers),
+        );
+        assert_eq!(
+            reg.review_gate_of("run-1"),
+            None,
+            "an MCP gate isn't a review"
+        );
+        reg.gates_by_id
+            .insert("gate-run-2-1".to_owned(), gate("run-2", GateKind::Review));
+        reg.gates_by_id
+            .insert("gate-run-1-3".to_owned(), gate("run-1", GateKind::Review));
+        assert_eq!(reg.review_gate_of("run-1").as_deref(), Some("gate-run-1-3"));
+        assert_eq!(reg.review_gate_of("run-3"), None);
+    }
 
     #[test]
     fn agent_check_stops_at_a_composite_that_uses_itself() {
