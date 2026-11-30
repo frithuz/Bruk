@@ -2,7 +2,7 @@
 //!
 //! Default `Issues & intake` pane matches `05 ProjectSettings.png`.
 
-use factory_config::{ProjectIntakeRule, ProjectSettingsTab};
+use factory_config::{ProjectIntakeRule, ProjectSettingsTab, SandboxRequestAnswer};
 use factory_github::{GitHubFilterClause, GitHubFilterQualifier};
 use factory_types::{IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode, ProviderKind};
 use nsh_base::{SelectItem, SelectValue, button, input, select};
@@ -2698,14 +2698,16 @@ fn environment_tab() -> impl IntoElement {
 // --- Agents & Limits Tab ----------------------------------------------------------------
 
 fn agents_and_limits_tab() -> impl IntoElement {
+    let host_draft = signal(String::new());
     scroll().flex_1().bg(palette::canvas_bg()).child(
         view()
             .flex_1()
             .px(px(26.0))
             .py(px(22.0))
             .gap(px(18.0))
-            .child(dynamic(|| {
+            .child(dynamic(move || {
                 let settings = store::active_project_settings();
+                let network_card = sandbox_network_card(&settings.sandbox_network, host_draft);
 
                 let mut sandbox_picker = view()
                     .flex_row()
@@ -2837,8 +2839,177 @@ fn agents_and_limits_tab() -> impl IntoElement {
                                 runner_picker,
                             )),
                     )
+                    .child(network_card)
+                    .child(settings_messages_strip())
             })),
     )
+}
+
+/// A segmented Deny / Ask me picker; `test_ids` name its Deny and Ask me buttons.
+fn answer_picker(
+    current: SandboxRequestAnswer,
+    test_ids: [&'static str; 2],
+    on_pick: impl Fn(SandboxRequestAnswer) + Copy + 'static,
+) -> View {
+    let mut picker = view()
+        .flex_row()
+        .p(px(2.5))
+        .rounded(px(8.0))
+        .bg(palette::segmented_track_bg())
+        .gap(px(2.0));
+    for (answer, test_id) in SandboxRequestAnswer::ALL.iter().copied().zip(test_ids) {
+        let active = current == answer;
+        picker = picker.child(
+            button()
+                .test_id(test_id)
+                .accessibility_label(answer.label())
+                .on_press(move || on_pick(answer))
+                .px(px(11.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .bg(if active {
+                    palette::control_bg()
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                })
+                .active(|s| s.opacity(0.8))
+                .child(
+                    text(answer.label())
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if active {
+                            palette::text_primary()
+                        } else {
+                            palette::text_muted()
+                        }),
+                ),
+        );
+    }
+    picker
+}
+
+/// How workspace-write steps and chats answer an agent's sandbox when it asks to reach a host or
+/// to run a command outside the sandbox: the trusted hosts, and whether the rest are denied or
+/// asked about.
+fn sandbox_network_card(
+    policy: &factory_config::SandboxNetworkPolicy,
+    host_draft: Signal<String>,
+) -> impl IntoElement {
+    let mut hosts = view().gap(px(6.0));
+    if policy.trusted_hosts.is_empty() {
+        hosts = hosts.child(
+            text("No trusted hosts yet.")
+                .text_size(px(12.0))
+                .text_color(palette::text_muted()),
+        );
+    }
+    for host in &policy.trusted_hosts {
+        let remove = host.clone();
+        hosts = hosts.child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    text(host.clone())
+                        .selectable(true)
+                        .app_class("font-mono")
+                        .text_size(px(12.5))
+                        .text_color(palette::text_primary()),
+                )
+                .child(secondary_button(
+                    "ps-trusted-host-remove",
+                    "Remove",
+                    move || store::remove_project_trusted_host(&remove),
+                )),
+        );
+    }
+    let add = move || {
+        if store::add_project_trusted_host(&host_draft.get_untracked()) {
+            host_draft.set(String::new());
+        }
+    };
+    let trusted = view()
+        .px(px(16.0))
+        .py(px(12.0))
+        .gap(px(8.0))
+        .child(
+            view()
+                .gap(px(2.0))
+                .child(
+                    text("Trusted hosts")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    text("Reached without asking when the agent's sandbox names the host it wants (Claude does). Use a name, or *.example.com for every name under it.")
+                        .text_size(px(11.5))
+                        .text_color(palette::text_muted()),
+                ),
+        )
+        .child(hosts)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    input()
+                        .test_id("ps-trusted-host-input")
+                        .value(move || host_draft.get())
+                        .on_change(move |v: &str| host_draft.set(v.to_owned()))
+                        .placeholder("registry.npmjs.org")
+                        .app_class("font-mono")
+                        .flex_1()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(palette::border_color())
+                        .bg(palette::card_inset_bg())
+                        .text_size(px(12.5))
+                        .text_color(palette::text_primary()),
+                )
+                .child(secondary_button("ps-trusted-host-add", "Add", add)),
+        );
+
+    grouped_card("Network & sandbox escapes")
+        .child(card_divider())
+        .child(setting_row(
+            "Other hosts",
+            "When a workspace-write agent's sandbox asks to reach a host that isn't trusted below. Read-only steps and chats always deny it; full access allows everything.",
+            answer_picker(
+                policy.network_requests,
+                ["ps-network-requests-deny", "ps-network-requests-ask"],
+                store::set_project_network_requests,
+            ),
+        ))
+        .child(card_divider())
+        .child(trusted)
+        .child(card_divider())
+        .child(setting_row(
+            "Commands outside the sandbox",
+            "When a workspace-write agent asks to run a command without its sandbox (Codex does for blocked network access and writes outside the workspace). Allowing one runs it with no sandbox at all.",
+            answer_picker(
+                policy.sandbox_escapes,
+                ["ps-sandbox-escapes-deny", "ps-sandbox-escapes-ask"],
+                store::set_project_sandbox_escapes,
+            ),
+        ))
+        .child(card_divider())
+        .child(setting_row(
+            "Answer within",
+            "Questions go to the Inbox for workflow runs and into the chat for chats, and only ever allow the one request. One nobody answers in time is denied.",
+            stepper_control(
+                format!("{} min", policy.prompt_timeout_minutes),
+                "Shorten the wait for an answer",
+                "Lengthen the wait for an answer",
+                || store::step_project_permission_timeout(false),
+                || store::step_project_permission_timeout(true),
+            ),
+        ))
 }
 
 // --- Shared Project Settings Primitives -------------------------------------------------

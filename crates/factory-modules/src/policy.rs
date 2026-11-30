@@ -1,11 +1,15 @@
 //! Bruk's permission policy: how the host answers an agent's permission requests from the step's
-//! or chat's [`SandboxMode`] (BRUK-13).
+//! or chat's [`SandboxMode`] (BRUK-13) and the project's network policy (BRUK-89).
 //!
-//! | Mode | Allowed | Refused |
-//! |---|---|---|
-//! | Read-only | reads, searches, fetches, other tools | edits, deletes, moves, commands, network access (`network_host`), sandbox escapes |
-//! | Workspace write | the above, edits inside the working directory, sandboxed commands | edits elsewhere or to unnamed files, network access, sandbox escapes |
-//! | Full access | everything | — |
+//! | Mode | Allowed | Asked about | Refused |
+//! |---|---|---|---|
+//! | Read-only | reads, searches, fetches, other tools | — | edits, deletes, moves, commands, network access (`network_host`), sandbox escapes |
+//! | Workspace write | the above, edits inside the working directory, sandboxed commands, the project's trusted hosts | other hosts and sandbox escapes, when the project's policy says to ask | edits elsewhere or to unnamed files, other hosts and sandbox escapes when it doesn't |
+//! | Full access | everything | — | — |
+//!
+//! A request the policy leaves to people ([`Ruling::Ask`]) is put to them by the host
+//! ([`PermissionPrompter`](crate::PermissionPrompter)): allowed once, or refused when they deny
+//! it, nobody answers in time, or there is nobody to ask. A read-only session never asks.
 //!
 //! Every mode refuses [`ToolKind::SwitchMode`]: the step's mode decides what the agent may do,
 //! so the agent can't switch itself into another one.
@@ -16,13 +20,16 @@
 //! that mapping for Claude, Codex and Antigravity. The policy reads only a request's
 //! structured fields, never its `raw_input`, and never chooses an option that lasts beyond the
 //! request: it allows with [`PermissionOptionKind::AllowOnce`] and refuses with
-//! [`PermissionOptionKind::RejectOnce`] (or no answer, when the agent offers no such option).
+//! [`PermissionOptionKind::RejectOnce`] (or no answer, when the agent offers no such option). A
+//! request whose agent offers only to allow it from now on is refused rather than asked about, so
+//! nobody is ever offered "allow always".
 
 use std::{
     io,
     path::{Component, Path, PathBuf},
 };
 
+use factory_config::{SandboxNetworkPolicy, SandboxRequestAnswer};
 use factory_module_api::agent::{
     PermissionDecision, PermissionOptionKind, PermissionRequest, SandboxMode, ToolKind,
 };
@@ -33,20 +40,40 @@ pub struct PolicyContext {
     sandbox_mode: SandboxMode,
     /// Canonical when it exists.
     working_dir: PathBuf,
+    network: SandboxNetworkPolicy,
 }
 
 impl PolicyContext {
+    /// A session with the default network policy, which refuses every network request and
+    /// sandbox escape without asking.
     pub fn new(sandbox_mode: SandboxMode, working_dir: impl Into<PathBuf>) -> Self {
         let working_dir = working_dir.into();
         let working_dir = working_dir.canonicalize().unwrap_or(working_dir);
         Self {
             sandbox_mode,
             working_dir,
+            network: SandboxNetworkPolicy::default(),
         }
+    }
+
+    /// The project's network policy, for workspace-write sessions.
+    #[must_use]
+    pub fn with_network_policy(mut self, network: SandboxNetworkPolicy) -> Self {
+        self.network = network;
+        self
     }
 
     pub fn sandbox_mode(&self) -> SandboxMode {
         self.sandbox_mode
+    }
+
+    pub fn network_policy(&self) -> &SandboxNetworkPolicy {
+        &self.network
+    }
+
+    /// The working directory, canonical when it exists.
+    pub fn working_dir(&self) -> &Path {
+        &self.working_dir
     }
 }
 
@@ -56,6 +83,9 @@ pub enum Verdict {
     Allow,
     /// Refused, with the reason, for the transcript and for the agent's follow-up prompt.
     Refuse(String),
+    /// Up to people: what the agent asks for (`network access to registry.npmjs.org`), to word
+    /// the reason if it's refused.
+    Ask(String),
 }
 
 fn kind_label(kind: ToolKind) -> &'static str {
@@ -94,8 +124,8 @@ pub fn evaluate(request: &PermissionRequest, ctx: &PolicyContext) -> Verdict {
             refuse_network_and_escapes(request, mode).unwrap_or(Verdict::Allow)
         }
         SandboxMode::WorkspaceWrite => {
-            if let Some(refused) = refuse_network_and_escapes(request, mode) {
-                return refused;
+            if let Some(verdict) = network_and_escapes(request, &ctx.network) {
+                return verdict;
             }
             if matches!(
                 request.kind,
@@ -126,8 +156,7 @@ pub fn evaluate(request: &PermissionRequest, ctx: &PolicyContext) -> Verdict {
     }
 }
 
-/// Network requests and sandbox escapes, refused in every mode but full access. Until Bruk can
-/// ask people about them (BRUK-89), they fail closed.
+/// Network requests and sandbox escapes in a read-only session: refused, never asked about.
 fn refuse_network_and_escapes(request: &PermissionRequest, mode: SandboxMode) -> Option<Verdict> {
     let mode = mode.label().to_ascii_lowercase();
     if let Some(host) = &request.network_host {
@@ -143,6 +172,57 @@ fn refuse_network_and_escapes(request: &PermissionRequest, mode: SandboxMode) ->
     None
 }
 
+/// Network requests and sandbox escapes in a workspace-write session, from the project's network
+/// policy: a trusted host is allowed, and anything else is refused or asked about as the policy
+/// says. A request that is both is refused if either part is, asked about if either part is, and
+/// allowed only when both are. `None` when the request is neither.
+fn network_and_escapes(
+    request: &PermissionRequest,
+    policy: &SandboxNetworkPolicy,
+) -> Option<Verdict> {
+    let network = request.network_host.as_deref().map(|host| {
+        if policy.trusts_host(host) {
+            return Verdict::Allow;
+        }
+        match policy.network_requests {
+            SandboxRequestAnswer::Ask => Verdict::Ask(format!("network access to {host}")),
+            SandboxRequestAnswer::Deny => Verdict::Refuse(format!(
+                "network access to {host} isn't allowed in a workspace write step: it isn't one of the project's trusted hosts"
+            )),
+        }
+    });
+    let escape = request
+        .escapes_sandbox
+        .then(|| match policy.sandbox_escapes {
+            SandboxRequestAnswer::Ask => Verdict::Ask(format!(
+                "running \u{201c}{}\u{201d} outside the agent's sandbox",
+                request.command.as_deref().unwrap_or(&request.title)
+            )),
+            SandboxRequestAnswer::Deny => Verdict::Refuse(
+                "running outside the agent's sandbox isn't allowed in a workspace write step"
+                    .to_owned(),
+            ),
+        });
+    match (network, escape) {
+        (None, None) => None,
+        (Some(verdict), None) | (None, Some(verdict)) => match verdict {
+            // The rest of the policy still applies to an allowed request.
+            Verdict::Allow => None,
+            verdict => Some(verdict),
+        },
+        (Some(network), Some(escape)) => match (network, escape) {
+            (Verdict::Refuse(reason), _) | (_, Verdict::Refuse(reason)) => {
+                Some(Verdict::Refuse(reason))
+            }
+            (Verdict::Ask(network), Verdict::Ask(escape)) => {
+                Some(Verdict::Ask(format!("{network}, {escape}")))
+            }
+            (Verdict::Ask(what), _) | (_, Verdict::Ask(what)) => Some(Verdict::Ask(what)),
+            (Verdict::Allow, Verdict::Allow) => None,
+        },
+    }
+}
+
 fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     chars
@@ -151,27 +231,65 @@ fn capitalized(text: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The answer for `request`, and the reason when it is a refusal.
+/// What the host does with a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ruling {
+    /// Answer it now, with the reason when it's a refusal.
+    Answer(PermissionDecision, Option<String>),
+    /// Ask people whether to allow it once. `subject` says what the agent asks for
+    /// (`network access to registry.npmjs.org`), for the reason if it ends up refused.
+    Ask { subject: String },
+}
+
+/// What the host does with `request`: answers it, or asks people about it.
+pub fn rule(request: &PermissionRequest, ctx: &PolicyContext) -> Ruling {
+    match evaluate(request, ctx) {
+        Verdict::Allow => {
+            let (decision, reason) = allow_once(request);
+            Ruling::Answer(decision, reason)
+        }
+        Verdict::Refuse(reason) => Ruling::Answer(refuse(request), Some(reason)),
+        // Asking only to refuse an approval would waste people's time.
+        Verdict::Ask(_) if request.option(PermissionOptionKind::AllowOnce).is_none() => {
+            Ruling::Answer(refuse(request), Some(ONLY_ALWAYS.to_owned()))
+        }
+        Verdict::Ask(subject) => Ruling::Ask { subject },
+    }
+}
+
+const ONLY_ALWAYS: &str =
+    "the agent only offered to allow this from now on, which Bruk never chooses on its own";
+
+/// The answer for `request` when nobody can be asked, and the reason when it is a refusal: what
+/// [`rule`] says, with every question refused.
 pub fn decide(
     request: &PermissionRequest,
     ctx: &PolicyContext,
 ) -> (PermissionDecision, Option<String>) {
-    match evaluate(request, ctx) {
-        Verdict::Allow => match request.option(PermissionOptionKind::AllowOnce) {
-            Some(option) => (PermissionDecision::selected(&option.id), None),
-            None => (
-                request.choose(&[PermissionOptionKind::RejectOnce]),
-                Some(
-                    "the agent only offered to allow this from now on, which Bruk never chooses on its own"
-                        .to_owned(),
-                ),
-            ),
-        },
-        Verdict::Refuse(reason) => (
-            request.choose(&[PermissionOptionKind::RejectOnce]),
-            Some(reason),
+    match rule(request, ctx) {
+        Ruling::Answer(decision, reason) => (decision, reason),
+        Ruling::Ask { subject } => (
+            refuse(request),
+            Some(format!(
+                "{subject} needs someone to allow it, and there's nobody Bruk can ask here"
+            )),
         ),
     }
+}
+
+/// Allows `request` once: its [`PermissionOptionKind::AllowOnce`] option, never one that lasts.
+/// When the agent offers none, it's refused instead, with the reason.
+pub fn allow_once(request: &PermissionRequest) -> (PermissionDecision, Option<String>) {
+    match request.option(PermissionOptionKind::AllowOnce) {
+        Some(option) => (PermissionDecision::selected(&option.id), None),
+        None => (refuse(request), Some(ONLY_ALWAYS.to_owned())),
+    }
+}
+
+/// Refuses `request` once: its [`PermissionOptionKind::RejectOnce`] option, or no answer when the
+/// agent offers none.
+pub fn refuse(request: &PermissionRequest) -> PermissionDecision {
+    request.choose(&[PermissionOptionKind::RejectOnce])
 }
 
 /// Whether `path` (relative paths are taken from `root`) is inside `root`, following symlinks as
@@ -355,6 +473,143 @@ mod tests {
         let ctx = ctx(SandboxMode::WorkspaceWrite, dir.path());
         let edit = request(ToolKind::Edit).with_location(FileLocation::new("link/file"));
         assert!(refused(&decide(&edit, &ctx).0));
+    }
+
+    fn asking(
+        network: SandboxRequestAnswer,
+        escapes: SandboxRequestAnswer,
+        hosts: &[&str],
+    ) -> SandboxNetworkPolicy {
+        let mut policy = SandboxNetworkPolicy {
+            network_requests: network,
+            sandbox_escapes: escapes,
+            ..SandboxNetworkPolicy::default()
+        };
+        for host in hosts {
+            policy.add_trusted_host(host).unwrap();
+        }
+        policy
+    }
+
+    #[test]
+    fn workspace_write_allows_trusted_hosts_and_asks_or_refuses_the_rest_as_the_project_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let network = |host: &str| request(ToolKind::Other).with_network_host(host);
+        let escape = request(ToolKind::Execute)
+            .with_command("curl https://example.com")
+            .with_escapes_sandbox(true);
+
+        let deny = ctx(SandboxMode::WorkspaceWrite, dir.path()).with_network_policy(asking(
+            SandboxRequestAnswer::Deny,
+            SandboxRequestAnswer::Deny,
+            &["registry.npmjs.org", "*.githubusercontent.com"],
+        ));
+        assert!(allowed(&decide(&network("registry.npmjs.org"), &deny).0));
+        assert!(allowed(
+            &decide(&network("raw.githubusercontent.com:443"), &deny).0
+        ));
+        let (decision, reason) = decide(&network("evil.example"), &deny);
+        assert!(refused(&decision));
+        assert!(reason.unwrap().contains("trusted hosts"));
+        assert!(matches!(rule(&escape, &deny), Ruling::Answer(_, Some(_))));
+
+        let ask = ctx(SandboxMode::WorkspaceWrite, dir.path()).with_network_policy(asking(
+            SandboxRequestAnswer::Ask,
+            SandboxRequestAnswer::Ask,
+            &["registry.npmjs.org"],
+        ));
+        assert_eq!(
+            rule(&network("api.example.com"), &ask),
+            Ruling::Ask {
+                subject: "network access to api.example.com".to_owned()
+            }
+        );
+        assert!(allowed(&decide(&network("registry.npmjs.org"), &ask).0));
+        assert_eq!(
+            rule(&escape, &ask),
+            Ruling::Ask {
+                subject:
+                    "running \u{201c}curl https://example.com\u{201d} outside the agent's sandbox"
+                        .to_owned()
+            }
+        );
+        // With nobody to ask, a question is a refusal.
+        let (decision, reason) = decide(&escape, &ask);
+        assert!(refused(&decision));
+        assert!(reason.unwrap().contains("nobody Bruk can ask"));
+
+        // A trusted host doesn't let a sandbox escape through, and either part refused refuses it.
+        let both = network("registry.npmjs.org").with_escapes_sandbox(true);
+        assert!(matches!(rule(&both, &ask), Ruling::Ask { .. }));
+        assert!(refused(&decide(&both, &deny).0));
+        let mixed = ctx(SandboxMode::WorkspaceWrite, dir.path()).with_network_policy(asking(
+            SandboxRequestAnswer::Ask,
+            SandboxRequestAnswer::Deny,
+            &[],
+        ));
+        assert!(matches!(
+            rule(&network("x.example").with_escapes_sandbox(true), &mixed),
+            Ruling::Answer(_, Some(_))
+        ));
+
+        // An allowed host still goes through the rest of the policy: an edit outside is refused.
+        let outside_edit = request(ToolKind::Edit)
+            .with_location(FileLocation::new("/etc/hosts"))
+            .with_network_host("registry.npmjs.org");
+        assert!(refused(&decide(&outside_edit, &deny).0));
+    }
+
+    #[test]
+    fn read_only_never_asks_whatever_the_project_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(SandboxMode::ReadOnly, dir.path()).with_network_policy(asking(
+            SandboxRequestAnswer::Ask,
+            SandboxRequestAnswer::Ask,
+            &["registry.npmjs.org"],
+        ));
+        for request in [
+            request(ToolKind::Other).with_network_host("registry.npmjs.org"),
+            request(ToolKind::Other).with_network_host("api.example.com"),
+            request(ToolKind::Read).with_escapes_sandbox(true),
+        ] {
+            assert!(
+                matches!(rule(&request, &ctx), Ruling::Answer(ref d, Some(_)) if refused(d)),
+                "{request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nobody_is_asked_about_a_request_that_can_only_be_allowed_from_now_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(SandboxMode::WorkspaceWrite, dir.path()).with_network_policy(asking(
+            SandboxRequestAnswer::Ask,
+            SandboxRequestAnswer::Ask,
+            &[],
+        ));
+        let only_always = PermissionRequest::new("c", "Network access", ToolKind::Other)
+            .with_network_host("api.example.com")
+            .with_option(PermissionOption::new(
+                "always",
+                "Always",
+                PermissionOptionKind::AllowAlways,
+            ))
+            .with_option(PermissionOption::new(
+                "no",
+                "No",
+                PermissionOptionKind::RejectOnce,
+            ));
+        assert_eq!(
+            rule(&only_always, &ctx),
+            Ruling::Answer(
+                PermissionDecision::selected("no"),
+                Some(ONLY_ALWAYS.to_owned())
+            )
+        );
+        assert_eq!(
+            allow_once(&only_always).0,
+            PermissionDecision::selected("no")
+        );
     }
 
     #[test]

@@ -851,10 +851,7 @@ fn agent_why_callout(agent: AgentBadge, why_text: &str) -> impl IntoElement {
 
 // --- Permission Detail ------------------------------------------------------------------
 
-fn permission_detail_section(
-    req: &AttentionRequest,
-    detail: &PermissionDetail,
-) -> impl IntoElement {
+fn permission_detail_section(req: &AttentionRequest, detail: &PermissionDetail) -> AnyElement {
     let editing = store::inbox_editing_command();
     let edited_command = store::inbox_edited_command();
     let always_allow_open = store::inbox_always_allow_open();
@@ -905,6 +902,10 @@ fn permission_detail_section(
                 }),
         );
         risk_row = risk_row.child(pill);
+    }
+
+    if detail.once_only {
+        return once_only_permission_section(detail, risk_row).into_element();
     }
 
     let command_card = view()
@@ -1179,6 +1180,142 @@ fn permission_detail_section(
             &req.note_placeholder,
             note_draft,
         ))
+        .into_element()
+}
+
+/// An agent's live question about a network host or a sandbox escape: what it asks for in full,
+/// a warning when allowing it drops the sandbox, and only Allow Once and Deny. Nothing here
+/// allows it for longer, and the command can't be edited (the agent runs its own).
+fn once_only_permission_section(detail: &PermissionDetail, risk_row: View) -> impl IntoElement {
+    let (heading, value) = match (&detail.network_host, detail.warning.is_some()) {
+        (Some(host), false) => ("Network access", host.clone()),
+        _ => ("Run command outside the sandbox", detail.command.clone()),
+    };
+    let mut body = view()
+        .p(px(14.0))
+        .gap(px(12.0))
+        .child(
+            text(value)
+                .selectable(true)
+                .app_class("font-mono")
+                .text_size(px(13.0))
+                .text_color(palette::text_primary()),
+        )
+        .child(risk_row);
+    if let Some(warning) = detail.warning.clone() {
+        body = body.child(
+            view()
+                .test_id("inbox-permission-warning")
+                .flex_row()
+                .items_start()
+                .gap(px(8.0))
+                .px(px(11.0))
+                .py(px(9.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(palette::pill_warning_border())
+                .bg(palette::pill_warning_bg())
+                .child(icons::alert_circle(palette::pill_warning_text()))
+                .child(
+                    text(warning)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::pill_warning_text()),
+                ),
+        );
+    }
+    let card = view()
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_bg())
+        .overflow_hidden()
+        .child(
+            view()
+                .px(px(14.0))
+                .py(px(9.0))
+                .bg(palette::subtle_surface_bg())
+                .border_b_1()
+                .border_color(palette::border_color())
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    text(heading)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    text(format!(
+                        "on {} in {}",
+                        detail.machine_name, detail.working_dir
+                    ))
+                    .text_size(px(12.0))
+                    .text_color(palette::text_muted())
+                    .truncate(),
+                ),
+        )
+        .child(body);
+
+    let actions = view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            button()
+                .test_id("inbox-allow-once")
+                .accessibility_label("Allow Once")
+                .on_press(store::inbox_allow_once)
+                .h(px(34.0))
+                .px(px(16.0))
+                .rounded(px(8.0))
+                .bg(palette::nav_active_bg())
+                .items_center()
+                .justify_center()
+                .active(|s| s.opacity(0.85))
+                .child(
+                    text("Allow Once")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::nav_active_fg()),
+                ),
+        )
+        .child(
+            button()
+                .test_id("inbox-deny-btn")
+                .accessibility_label("Deny")
+                .on_press(store::inbox_deny_selected)
+                .h(px(34.0))
+                .px(px(16.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::control_bg())
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(palette::pill_error_bg()))
+                .active(|s| s.opacity(0.82))
+                .child(
+                    text("Deny")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::destructive_text()),
+                ),
+        );
+
+    view()
+        .gap(px(16.0))
+        .child(card)
+        .child(actions)
+        .child(
+            text("Bruk only ever allows this once. To let a host through every time, trust it in Project Settings \u{203a} Agents & limits.")
+                .text_size(px(11.5))
+                .text_color(palette::text_muted()),
+        )
 }
 
 fn always_allow_scope_button(scope: AlwaysAllowScope) -> impl IntoElement {

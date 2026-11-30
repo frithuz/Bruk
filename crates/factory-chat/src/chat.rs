@@ -18,7 +18,9 @@
 //! runs its turns through its agent module instead (`chat_module`): one session per turn
 //! through the module host, reopening the chat's own session after the first, with messages sent
 //! during a reply steering it ([`ChatTurnControl::push_message`]) and the context window taken
-//! from the agent's usage reports.
+//! from the agent's usage reports. When the project's network policy leaves a request to people
+//! (a host to reach, a command to run outside the sandbox), the turn waits while the chat shows
+//! the question ([`ChatSession::permission_prompts`]) with Allow Once and Deny.
 
 use std::{
     collections::BTreeMap,
@@ -38,13 +40,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use factory_config::mcp::{
-    ANTIGRAVITY_LOG_FILE, McpFailureTracker, McpOrigin, McpProblem, ProjectMcpState,
-    ResolvedMcpSet, antigravity_log_failures, claude_init_failures, codex_stderr_failure,
-    load_project_mcp,
+use factory_config::{
+    SandboxNetworkPolicy,
+    mcp::{
+        ANTIGRAVITY_LOG_FILE, McpFailureTracker, McpOrigin, McpProblem, ProjectMcpState,
+        ResolvedMcpSet, antigravity_log_failures, claude_init_failures, codex_stderr_failure,
+        load_project_mcp,
+    },
 };
 use factory_module_api::CancelToken;
-use factory_modules::AgentModules;
+use factory_modules::{AgentModules, PermissionPrompt, PromptSettled};
 use factory_providers::{claude_settings::ClaudeSpawnSettings, codex_settings::CodexSpawnSettings};
 use factory_secrets::{
     CancellationToken, ChatSecretsCache, ResolvedSecrets, SecretProblem, SecretRedactor,
@@ -610,6 +615,10 @@ pub struct ChatSession {
     /// even when its agent names them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_left_out: Vec<String>,
+    /// Questions the running turn waits on (a host to reach, a command to run outside the
+    /// sandbox), oldest first. Never saved: a question doesn't outlive its turn.
+    #[serde(skip)]
+    pub permission_prompts: Vec<PermissionPrompt>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -669,6 +678,7 @@ impl ChatSession {
             turn_start: 0,
             archived_at: None,
             mcp_left_out: Vec::new(),
+            permission_prompts: Vec::new(),
             created_at: now,
             updated_at: now,
         }
@@ -841,6 +851,14 @@ impl ChatSession {
                     text: text.trim().to_owned(),
                     tone: ChatNoticeTone::Info,
                 });
+            }
+            ChatEvent::PermissionRequested(prompt) => {
+                self.finish_streaming();
+                self.permission_prompts.retain(|p| p.id != prompt.id);
+                self.permission_prompts.push(prompt.clone());
+            }
+            ChatEvent::PermissionSettled { prompt_id, .. } => {
+                self.permission_prompts.retain(|p| p.id != *prompt_id);
             }
             ChatEvent::WorktreeReady { path, branch } => {
                 self.worktree = Some(ChatWorktree {
@@ -1030,6 +1048,8 @@ impl ChatSession {
                 self.finish_streaming();
                 self.settle_turn_tokens();
                 self.turn_start = 0;
+                // Nothing waits on a question once its turn is over.
+                self.permission_prompts.clear();
                 let settled = if *status == ChatSessionStatus::Idle {
                     ChatToolStatus::Succeeded
                 } else {
@@ -1154,6 +1174,16 @@ pub enum ChatEvent {
     /// a reopened conversation it couldn't keep).
     Notice {
         text: String,
+    },
+    /// The agent asks for something the project's network policy leaves to the user, and the
+    /// turn waits until they answer through
+    /// [`ModuleHost::answer_permission`](factory_modules::ModuleHost::answer_permission) with
+    /// the prompt's id (Allow Once or Deny), or until its wait runs out.
+    PermissionRequested(PermissionPrompt),
+    /// A [`ChatEvent::PermissionRequested`] question doesn't wait any more.
+    PermissionSettled {
+        prompt_id: String,
+        how: PromptSettled,
     },
     /// More text of the reply being written.
     AssistantDelta {
@@ -2102,6 +2132,9 @@ pub struct ChatTurnRequest {
     pub agent_modules: AgentModules,
     /// MCP servers the chat starts without ([`ChatSession::mcp_left_out`]).
     pub mcp_left_out: Vec<String>,
+    /// How a workspace-write chat through an agent module answers network requests and sandbox
+    /// escapes: the project's policy.
+    pub sandbox_network: SandboxNetworkPolicy,
 }
 
 impl ChatTurnRequest {
@@ -4682,6 +4715,7 @@ mod tests {
             antigravity_default_model: None,
             agent_modules: AgentModules::none(),
             mcp_left_out: Vec::new(),
+            sandbox_network: SandboxNetworkPolicy::default(),
         }
     }
 

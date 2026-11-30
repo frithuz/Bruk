@@ -406,10 +406,12 @@ pub trait AgentSessionCallbacks: Send + Sync {
     fn on_event(&self, event: AgentEvent);
 
     /// Asks whether the agent may go ahead with a tool call, and blocks until the host decides
-    /// (from the session's [`SandboxMode`](super::SandboxMode), or by asking the user). The host
-    /// never chooses [`PermissionOptionKind::AllowAlways`](super::PermissionOptionKind::AllowAlways)
-    /// or [`PermissionOptionKind::RejectAlways`](super::PermissionOptionKind::RejectAlways) on
-    /// its own.
+    /// (from the session's [`SandboxMode`](super::SandboxMode) and the project's network policy,
+    /// or by asking the user, which can take minutes: call it off the thread that reads the
+    /// agent's messages). The host never chooses
+    /// [`PermissionOptionKind::AllowAlways`](super::PermissionOptionKind::AllowAlways) or
+    /// [`PermissionOptionKind::RejectAlways`](super::PermissionOptionKind::RejectAlways), and
+    /// people can only allow a request once.
     ///
     /// The host decides from the request's structured fields, never from its
     /// [`raw_input`](PermissionRequest::raw_input), so fill in

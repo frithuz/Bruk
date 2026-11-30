@@ -1,12 +1,16 @@
 //! Bruk's sandbox modes end to end (BRUK-13): the host's permission policy answering the fake ACP
 //! agent made to behave like Claude, Codex and Antigravity, each run in the mode
-//! `factory_acp::sandbox` maps the step's mode to.
+//! `factory_acp::sandbox` maps the step's mode to. And the project's network policy (BRUK-89):
+//! trusted hosts, and the questions the host puts to people about the rest.
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
+    thread,
     time::Duration,
 };
+
+use factory_config::{SandboxNetworkPolicy, SandboxRequestAnswer};
 
 use factory_acp::{
     client::{AcpAdapter, AcpConnection, ClientOptions, SessionOpen, SessionOptions},
@@ -26,8 +30,9 @@ use factory_module_api::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    HostSession, MAX_REFUSAL_RECOVERIES, ModuleHost, ModuleHostConfig, SessionRequest, TurnOutcome,
-    lock, tests::init_repo,
+    HostSession, MAX_REFUSAL_RECOVERIES, ModuleHost, ModuleHostConfig, PermissionAnswer,
+    PermissionPrompt, PermissionPrompter, PromptSettled, SessionRequest, TurnOutcome, lock,
+    tests::init_repo,
 };
 
 const MODES: [SandboxMode; 3] = [
@@ -770,5 +775,447 @@ fn antigravity_edits_ask_in_workspace_write_so_only_those_inside_are_allowed() {
     assert_eq!(
         answers(&full),
         ["edit=allow", "outside=allow", "command=allow"]
+    );
+}
+
+// --- The project's network policy and questions (BRUK-89) ---------------------------------------
+
+/// Puts a session's questions on a channel for the test to answer, and notes how each settled.
+struct Questions {
+    shown: Mutex<Vec<PermissionPrompt>>,
+    settled: Mutex<Vec<(String, PromptSettled)>>,
+    tx: Mutex<mpsc::Sender<PermissionPrompt>>,
+}
+
+impl PermissionPrompter for Questions {
+    fn show(&self, prompt: &PermissionPrompt) {
+        lock(&self.shown).push(prompt.clone());
+        let _ = lock(&self.tx).send(prompt.clone());
+    }
+
+    fn settled(&self, prompt_id: &str, how: PromptSettled) {
+        lock(&self.settled).push((prompt_id.to_owned(), how));
+    }
+}
+
+impl Questions {
+    fn shown(&self) -> Vec<PermissionPrompt> {
+        lock(&self.shown).clone()
+    }
+
+    fn settled(&self) -> Vec<PromptSettled> {
+        lock(&self.settled).iter().map(|(_, how)| *how).collect()
+    }
+}
+
+fn network_policy(
+    network: SandboxRequestAnswer,
+    escapes: SandboxRequestAnswer,
+    trusted: &[&str],
+) -> SandboxNetworkPolicy {
+    let mut policy = SandboxNetworkPolicy {
+        network_requests: network,
+        sandbox_escapes: escapes,
+        ..SandboxNetworkPolicy::default()
+    };
+    for host in trusted {
+        policy.add_trusted_host(host).unwrap();
+    }
+    policy
+}
+
+impl Fixture {
+    /// Runs one turn of a session that asks through a [`Questions`], answering each question as
+    /// `answer` says (`None` leaves it unanswered) through the host, as the Inbox and chats do.
+    fn turn_asking(
+        &self,
+        request: SessionRequest,
+        prompt: &str,
+        mut answer: impl FnMut(&ModuleHost, &HostSession, &PermissionPrompt) -> Option<PermissionAnswer>,
+    ) -> (TurnOutcome, Arc<Questions>, Vec<AgentEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let questions = Arc::new(Questions {
+            shown: Mutex::new(Vec::new()),
+            settled: Mutex::new(Vec::new()),
+            tx: Mutex::new(tx),
+        });
+        let request =
+            request.with_permission_prompter(Arc::clone(&questions) as Arc<dyn PermissionPrompter>);
+        let (session, events) = self.open(request);
+        let outcome = thread::scope(|scope| {
+            let turn = scope.spawn(|| {
+                session
+                    .prompt(PromptRequest::text(prompt), &CancelToken::new())
+                    .unwrap()
+            });
+            loop {
+                match rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(question) => {
+                        if let Some(answer) = answer(&self.host, &session, &question) {
+                            assert!(
+                                self.host.answer_permission(&question.id, answer),
+                                "{question:?}"
+                            );
+                        }
+                    }
+                    Err(_) if turn.is_finished() => break,
+                    Err(_) => {}
+                }
+            }
+            turn.join().unwrap()
+        });
+        let events = lock(&events).clone();
+        (outcome, questions, events)
+    }
+}
+
+/// A Claude turn whose sandbox asks to reach each of `hosts` in turn, and reports the answers.
+fn claude_reaching(hosts: &'static [&'static str]) -> impl Fn(&mut FakeTurn) -> FakeTurnEnd {
+    move |turn| {
+        let answers: Vec<String> = hosts
+            .iter()
+            .enumerate()
+            .map(|(n, host)| {
+                let answer = ask(
+                    turn,
+                    json!({
+                        "toolCallId": format!("net-{n}"), "title": "Network access", "kind": "other",
+                        "rawInput": { "host": host },
+                    }),
+                    &[("allow", "allow_once"), ("reject", "reject_once")],
+                );
+                format!("{host}={answer}")
+            })
+            .collect();
+        turn.message(&answers.join(" "));
+        FakeTurnEnd::end_turn()
+    }
+}
+
+fn warnings(events: &[AgentEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::Warning { message } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn claude_reaches_trusted_hosts_and_asks_about_the_others_once() {
+    let f = fixture(
+        Agent::Claude,
+        claude_reaching(&["registry.npmjs.org:443", "api.example.com", "evil.example"]),
+    );
+    let request = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_network_policy(network_policy(
+            SandboxRequestAnswer::Ask,
+            SandboxRequestAnswer::Deny,
+            &["registry.npmjs.org"],
+        ));
+    let (outcome, questions, events) = f.turn_asking(request, "install", |_, _, question| {
+        Some(match question.network_host.as_deref() {
+            Some("api.example.com") => PermissionAnswer::AllowOnce,
+            _ => PermissionAnswer::Deny,
+        })
+    });
+
+    assert_eq!(
+        answers(&outcome),
+        [
+            "registry.npmjs.org:443=allow",
+            "api.example.com=allow",
+            "evil.example=reject"
+        ]
+    );
+    // The trusted host isn't asked about; the others each get a question of their own.
+    let shown = questions.shown();
+    let hosts: Vec<_> = shown.iter().map(|q| q.network_host.as_deref()).collect();
+    assert_eq!(hosts, [Some("api.example.com"), Some("evil.example")]);
+    assert_ne!(shown[0].id, shown[1].id);
+    for question in &shown {
+        assert_eq!(question.agent, "Claude");
+        assert_eq!(question.kind, ToolKind::Other);
+        assert!(!question.escapes_sandbox);
+        assert_eq!(question.warning(), None);
+        assert_eq!(question.working_dir, f.workspace.canonicalize().unwrap());
+    }
+    assert_eq!(
+        shown[0].question(),
+        "Allow Claude to reach api.example.com?"
+    );
+    assert_eq!(
+        questions.settled(),
+        [PromptSettled::Allowed, PromptSettled::Denied]
+    );
+    let [refusal] = &outcome.refusals[..] else {
+        panic!("{:?}", outcome.refusals);
+    };
+    assert_eq!(
+        refusal.reason,
+        "the user denied network access to evil.example"
+    );
+    let warnings = warnings(&events);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w == "Allowed once: Claude may reach api.example.com."),
+        "{warnings:?}"
+    );
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    assert_eq!(outcome.failure(), None);
+}
+
+#[test]
+fn the_default_policy_refuses_untrusted_hosts_and_escapes_without_asking() {
+    let f = fixture(
+        Agent::Claude,
+        claude_reaching(&["registry.npmjs.org", "api.example.com"]),
+    );
+    let request = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_network_policy(network_policy(
+            SandboxRequestAnswer::Deny,
+            SandboxRequestAnswer::Deny,
+            &["registry.npmjs.org"],
+        ));
+    let (outcome, questions, _) = f.turn_asking(request, "install", |_, _, _| {
+        panic!("nobody should be asked")
+    });
+    assert_eq!(
+        answers(&outcome),
+        ["registry.npmjs.org=allow", "api.example.com=reject"]
+    );
+    assert!(questions.shown().is_empty());
+    assert!(outcome.refusals[0].reason.contains("trusted hosts"));
+
+    // A session without a policy of its own trusts nothing.
+    let (outcome, questions, _) = f.turn_asking(
+        f.request(SandboxMode::WorkspaceWrite),
+        "install",
+        |_, _, _| panic!("nobody should be asked"),
+    );
+    assert_eq!(
+        answers(&outcome),
+        ["registry.npmjs.org=reject", "api.example.com=reject"]
+    );
+    assert!(questions.shown().is_empty());
+}
+
+#[test]
+fn read_only_sessions_never_ask_whatever_the_project_says() {
+    let f = fixture(Agent::Claude, |turn| {
+        let network = ask(
+            turn,
+            json!({
+                "toolCallId": "net", "title": "Network access", "kind": "other",
+                "rawInput": { "host": "registry.npmjs.org" },
+            }),
+            &[("allow", "allow_once"), ("reject", "reject_once")],
+        );
+        let unsandboxed = ask(
+            turn,
+            command_call(
+                "esc",
+                json!({ "command": "npm install", "dangerouslyDisableSandbox": true }),
+            ),
+            &[("allow-once", "allow_once"), ("reject", "reject_once")],
+        );
+        turn.message(&format!("network={network} unsandboxed={unsandboxed}"));
+        FakeTurnEnd::end_turn()
+    });
+    let request = f
+        .request(SandboxMode::ReadOnly)
+        .with_network_policy(network_policy(
+            SandboxRequestAnswer::Ask,
+            SandboxRequestAnswer::Ask,
+            &["registry.npmjs.org"],
+        ));
+    let (outcome, questions, _) = f.turn_asking(request, "look", |_, _, _| {
+        panic!("a read-only session never asks")
+    });
+    assert_eq!(answers(&outcome), ["network=reject", "unsandboxed=reject"]);
+    assert!(questions.shown().is_empty());
+    assert_eq!(outcome.refusals.len(), 2);
+}
+
+#[test]
+fn a_question_nobody_answers_is_denied_when_its_wait_runs_out() {
+    let f = fixture(Agent::Claude, claude_reaching(&["api.example.com"]));
+    let request = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_network_policy(network_policy(
+            SandboxRequestAnswer::Ask,
+            SandboxRequestAnswer::Deny,
+            &[],
+        ))
+        .with_permission_timeout(Duration::from_millis(150));
+    let (outcome, questions, _) = f.turn_asking(request, "fetch", |_, _, _| None);
+    assert_eq!(answers(&outcome), ["api.example.com=reject"]);
+    assert_eq!(questions.settled(), [PromptSettled::TimedOut]);
+    let [question] = &questions.shown()[..] else {
+        panic!("{:?}", questions.shown());
+    };
+    assert_eq!(question.timeout, Duration::from_millis(150));
+    assert_eq!(
+        outcome.refusals[0].reason,
+        "nobody allowed network access to api.example.com within 150 ms, so Bruk denied it"
+    );
+    // The Inbox item answered after the deadline changes nothing.
+    assert!(
+        !f.host
+            .answer_permission(&question.id, PermissionAnswer::AllowOnce)
+    );
+}
+
+#[test]
+fn answers_for_other_or_finished_questions_are_ignored() {
+    let f = fixture(
+        Agent::Claude,
+        claude_reaching(&["first.example", "second.example"]),
+    );
+    let request = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_network_policy(network_policy(
+            SandboxRequestAnswer::Ask,
+            SandboxRequestAnswer::Deny,
+            &[],
+        ));
+    let mut first_id = None;
+    let (outcome, questions, _) = f.turn_asking(request, "fetch", |host, _, question| {
+        match &first_id {
+            None => {
+                assert!(!host.answer_permission("perm-made-up-1", PermissionAnswer::AllowOnce));
+                first_id = Some(question.id.clone());
+                Some(PermissionAnswer::AllowOnce)
+            }
+            Some(first) => {
+                // An approval left over from the first question can't approve this one.
+                assert!(!host.answer_permission(first, PermissionAnswer::AllowOnce));
+                Some(PermissionAnswer::Deny)
+            }
+        }
+    });
+    assert_eq!(
+        answers(&outcome),
+        ["first.example=allow", "second.example=reject"]
+    );
+    assert_eq!(
+        questions.settled(),
+        [PromptSettled::Allowed, PromptSettled::Denied]
+    );
+}
+
+#[test]
+fn nobody_is_asked_without_a_prompter_and_the_request_is_refused() {
+    let f = fixture(Agent::Claude, claude_reaching(&["api.example.com"]));
+    let (session, _) = f.open(f.request(SandboxMode::WorkspaceWrite).with_network_policy(
+        network_policy(SandboxRequestAnswer::Ask, SandboxRequestAnswer::Ask, &[]),
+    ));
+    let outcome = session
+        .prompt(PromptRequest::text("fetch"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(answers(&outcome), ["api.example.com=reject"]);
+    assert!(
+        outcome.refusals[0].reason.contains("nobody Bruk can ask"),
+        "{}",
+        outcome.refusals[0].reason
+    );
+}
+
+#[test]
+fn codex_escalations_warn_that_allowing_drops_the_sandbox_and_a_denial_is_recovered_from() {
+    let workspace = Arc::new(Mutex::new(PathBuf::new()));
+    let f = fixture(Agent::Codex, codex_turn(Arc::clone(&workspace)));
+    *lock(&workspace) = f.workspace.clone();
+    let policy = network_policy(SandboxRequestAnswer::Deny, SandboxRequestAnswer::Ask, &[]);
+
+    let request = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_network_policy(policy.clone());
+    let (denied, questions, _) =
+        f.turn_asking(request, "fetch", |_, _, _| Some(PermissionAnswer::Deny));
+    let [question] = &questions.shown()[..] else {
+        panic!("{:?}", questions.shown());
+    };
+    assert!(question.escapes_sandbox);
+    assert_eq!(question.kind, ToolKind::Execute);
+    assert_eq!(
+        question.command.as_deref(),
+        Some("curl https://example.com")
+    );
+    assert_eq!(question.network_host, None);
+    assert_eq!(
+        question.question(),
+        "Allow Codex to run a command outside its sandbox?"
+    );
+    assert!(question.warning().unwrap().contains("no sandbox at all"));
+    // Denied, Codex's turn ends as cancelled, and the host tells it to carry on without it.
+    assert_eq!(denied.recovery_prompts, 1);
+    assert_eq!(denied.message_text, "Carrying on without it.");
+    assert!(
+        denied.refusals[0]
+            .reason
+            .starts_with("the user denied running"),
+        "{}",
+        denied.refusals[0].reason
+    );
+    assert_eq!(denied.failure(), None);
+    let prompts = f.prompts();
+    assert!(prompts[1].contains("Bruk refused"), "{}", prompts[1]);
+
+    // Allowed, it gets Codex's "allow once", never "don't ask again" or a command rule.
+    let request = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_network_policy(policy);
+    let (allowed, _, _) = f.turn_asking(request, "fetch", |_, _, _| {
+        Some(PermissionAnswer::AllowOnce)
+    });
+    assert_eq!(allowed.message_text, "Done.");
+    assert!(allowed.refusals.is_empty());
+    assert_eq!(allowed.recovery_prompts, 0);
+}
+
+#[test]
+fn stopping_a_turn_withdraws_its_question() {
+    let f = fixture(Agent::Claude, |turn| {
+        let answer = ask(
+            turn,
+            json!({
+                "toolCallId": "net", "title": "Network access", "kind": "other",
+                "rawInput": { "host": "api.example.com" },
+            }),
+            &[("allow", "allow_once"), ("reject", "reject_once")],
+        );
+        turn.message(&format!("answer={answer}"));
+        if turn.is_cancelled() {
+            FakeTurnEnd::cancelled()
+        } else {
+            FakeTurnEnd::end_turn()
+        }
+    });
+    let request = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_network_policy(network_policy(
+            SandboxRequestAnswer::Ask,
+            SandboxRequestAnswer::Deny,
+            &[],
+        ));
+    let mut asked = None;
+    let (outcome, questions, _) = f.turn_asking(request, "fetch", |_, session, question| {
+        asked = Some(question.id.clone());
+        session.cancel().unwrap();
+        None
+    });
+    assert_eq!(questions.settled(), [PromptSettled::Withdrawn]);
+    assert_eq!(outcome.stop_reason, StopReason::Cancelled);
+    // Withdrawn isn't refused: there's no follow-up prompt and nothing for the step to fail on.
+    assert!(outcome.refusals.is_empty());
+    assert_eq!(outcome.recovery_prompts, 0);
+    assert!(
+        !f.host
+            .answer_permission(&asked.unwrap(), PermissionAnswer::AllowOnce)
     );
 }

@@ -28,6 +28,7 @@ use factory_secrets::SecretRedactor;
 
 use crate::{
     HostError,
+    approval::PermissionBroker,
     environment::{HostEnvironmentService, SessionEnvRegistry},
     gate::{Gate, Gated},
     http::{HostHttpService, HttpTransport, UreqTransport},
@@ -114,6 +115,8 @@ pub(crate) struct Shared {
     pub(crate) redactors: Arc<ActiveRedactors>,
     pub(crate) notifications: Arc<NotificationCenter>,
     pub(crate) settings: Arc<dyn SettingsBackend>,
+    /// Permission questions waiting for people, across sessions.
+    pub(crate) permissions: Arc<PermissionBroker>,
     transport: Arc<dyn HttpTransport>,
 }
 
@@ -260,6 +263,7 @@ impl ModuleHost {
             redactors: ActiveRedactors::new(),
             notifications: NotificationCenter::new(),
             settings: config.settings,
+            permissions: PermissionBroker::new(),
             transport,
         });
         let mut host = Self {

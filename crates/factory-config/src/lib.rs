@@ -1,11 +1,12 @@
 //! Application configuration, Bruk home folder management, MCP resolution,
-//! project settings, preferences, and inbox attention models.
+//! project settings (with their sandbox network policy), preferences, and inbox attention models.
 
 pub mod bruk_home;
 pub mod inbox;
 pub mod mcp;
 pub mod preferences;
 pub mod project_settings;
+pub mod sandbox_policy;
 
 pub use bruk_home::{
     BRUK_HOME_ENV, BrukHome, CloneError, CloneSource, ClonedRepository, DEFAULT_HOME_DIR_NAME,
@@ -32,3 +33,4 @@ pub use project_settings::{
     IssueSourceAuthMode, IssueSourceKind, ProjectEnvVar, ProjectIntakeRule, ProjectSandboxMode,
     ProjectSettings, ProjectSettingsError, ProjectSettingsTab, ProjectWorkflowSetting,
 };
+pub use sandbox_policy::{SandboxNetworkPolicy, SandboxRequestAnswer, TrustedHostError};

@@ -1063,6 +1063,26 @@ fn transcript(
                             |row: &ChatEntryRow| (row.chat_id.clone(), row.index),
                             |row, _| chat_entry_view(row),
                         ))
+                        .child(dynamic(move || {
+                            let chat_id = meta.get().map(|m| m.id).unwrap_or_default();
+                            let mut prompts = view().gap(px(10.0));
+                            for prompt in store::active_chat_permission_prompts() {
+                                prompts = prompts.child(permission_prompt_card(
+                                    chat_id.clone(),
+                                    prompt.id.clone(),
+                                    prompt.question(),
+                                    prompt
+                                        .command
+                                        .clone()
+                                        .or_else(|| prompt.network_host.clone())
+                                        .unwrap_or_else(|| prompt.title.clone()),
+                                    prompt.network_host.is_some() && !prompt.escapes_sandbox,
+                                    prompt.warning(),
+                                    prompt.timeout_label(),
+                                ));
+                            }
+                            prompts.into_element()
+                        }))
                         .child(when(
                             move || {
                                 let running = meta.get().is_some_and(|m| m.status.is_running());
@@ -2802,6 +2822,144 @@ fn notice_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
         )
 }
 
+/// A question the running turn waits on (a host to reach, a command to run outside the sandbox),
+/// with Allow Once and Deny. Nothing here allows it for longer.
+fn permission_prompt_card(
+    chat_id: String,
+    prompt_id: String,
+    question: String,
+    target: String,
+    is_network: bool,
+    warning: Option<String>,
+    wait: String,
+) -> impl IntoElement {
+    let warns = warning.is_some();
+    let mut card = view()
+        .test_id("chat-permission-prompt")
+        .ml(px(34.0))
+        .p(px(12.0))
+        .gap(px(10.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(if warns {
+            palette::pill_warning_border()
+        } else {
+            palette::border_color()
+        })
+        .bg(palette::card_bg())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .child(if is_network {
+                    icons::globe(palette::text_muted()).into_element()
+                } else {
+                    icons::alert_circle(palette::pill_warning_text()).into_element()
+                })
+                .child(
+                    text(question)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_primary()),
+                ),
+        )
+        .child(
+            view()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(7.0))
+                .bg(palette::subtle_surface_bg())
+                .child(
+                    text(target)
+                        .selectable(true)
+                        .app_class("font-mono")
+                        .text_size(px(12.5))
+                        .text_color(palette::text_primary()),
+                ),
+        );
+    if let Some(warning) = warning {
+        card = card.child(
+            view()
+                .test_id("chat-permission-warning")
+                .flex_row()
+                .items_start()
+                .gap(px(7.0))
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(palette::pill_warning_border())
+                .bg(palette::pill_warning_bg())
+                .child(
+                    text(warning)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::pill_warning_text()),
+                ),
+        );
+    }
+    let (allow_chat, allow_prompt) = (chat_id.clone(), prompt_id.clone());
+    card.child(
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                text(format!("Denied if you don't answer within {wait}."))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(11.5))
+                    .text_color(palette::text_muted()),
+            )
+            .child(
+                button()
+                    .test_id("chat-permission-deny")
+                    .accessibility_label("Deny")
+                    .on_press(move || store::deny_chat_permission(&chat_id, &prompt_id))
+                    .h(px(28.0))
+                    .px(px(12.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(palette::border_color())
+                    .bg(palette::control_bg())
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(palette::pill_error_bg()))
+                    .active(|s| s.opacity(0.82))
+                    .child(
+                        text("Deny")
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::destructive_text()),
+                    ),
+            )
+            .child(
+                button()
+                    .test_id("chat-permission-allow-once")
+                    .accessibility_label("Allow Once")
+                    .on_press(move || store::allow_chat_permission_once(&allow_chat, &allow_prompt))
+                    .h(px(28.0))
+                    .px(px(12.0))
+                    .rounded(px(7.0))
+                    .bg(palette::nav_active_bg())
+                    .items_center()
+                    .justify_center()
+                    .active(|s| s.opacity(0.85))
+                    .child(
+                        text("Allow Once")
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::nav_active_fg()),
+                    ),
+            ),
+    )
+}
+
 fn working_indicator(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement {
     view()
         .flex_row()
@@ -2812,7 +2970,11 @@ fn working_indicator(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement {
         .child(
             text(move || {
                 let name = meta.get().map(|m| m.agent_label).unwrap_or_default();
-                format!("{name} is working…")
+                if store::active_chat_permission_prompts().is_empty() {
+                    format!("{name} is working…")
+                } else {
+                    format!("{name} is waiting for your answer…")
+                }
             })
             .text_size(px(12.0))
             .text_color(palette::text_muted()),

@@ -117,6 +117,17 @@ pub struct PermissionDetail {
     pub always_allow_workflow: String,
     pub always_allow_pattern: String,
     pub always_allow_note: String,
+    /// The host the agent's sandbox asks to reach, for a network request.
+    #[serde(default)]
+    pub network_host: Option<String>,
+    /// Shown as a warning badge before people allow it: a sandbox escape runs with no sandbox at
+    /// all.
+    #[serde(default)]
+    pub warning: Option<String>,
+    /// An agent's live question about a network host or a sandbox escape (BRUK-89): it can only
+    /// be allowed once or denied, never for the run, always, or with an edited command.
+    #[serde(default)]
+    pub once_only: bool,
 }
 
 /// Suggested answer option for an agent question request.
@@ -287,11 +298,12 @@ impl AttentionRequest {
         format!("{} · {}", self.menubar_subtitle, self.menubar_age())
     }
 
-    /// Whether the menu bar popover should show inline `Allow` / `Deny` buttons.
+    /// Whether the menu bar popover should show inline `Allow` / `Deny` buttons. Never for a
+    /// network host or a sandbox escape: those are read in full before they're allowed.
     pub fn allows_menubar_quick_answer(&self) -> bool {
         matches!(
             &self.body,
-            AttentionRequestBody::Permission(detail) if detail.is_low_risk
+            AttentionRequestBody::Permission(detail) if detail.is_low_risk && !detail.once_only
         )
     }
 
@@ -595,6 +607,9 @@ impl InboxState {
                         always_allow_workflow: "Fix issue".to_owned(),
                         always_allow_pattern: "npm install --save-dev @vitest/*".to_owned(),
                         always_allow_note: "You can narrow it before saving. Rules never cover network access to new hosts.".to_owned(),
+                        network_host: None,
+                        warning: None,
+                        once_only: false,
                     }),
                 },
                 AttentionRequest {
@@ -637,6 +652,9 @@ impl InboxState {
                         always_allow_workflow: "Fix issue".to_owned(),
                         always_allow_pattern: "npm run lint*".to_owned(),
                         always_allow_note: "Safe workspace formatter rule for this workflow. Rules never cover network access.".to_owned(),
+                        network_host: None,
+                        warning: None,
+                        once_only: false,
                     }),
                 },
             ],
@@ -888,6 +906,26 @@ impl InboxState {
 
     pub fn deny(&mut self, id: &str, note: Option<&str>) -> Option<AnsweredInboxItem> {
         self.resolve_request(id, "Denied".to_owned(), note)
+    }
+
+    /// Moves a request that no longer waits to *Answered today*, saying how it ended (an
+    /// agent's question that was denied when nobody answered in time, say).
+    pub fn settle(
+        &mut self,
+        id: &str,
+        outcome: &str,
+        note: Option<&str>,
+    ) -> Option<AnsweredInboxItem> {
+        self.resolve_request(id, outcome.to_owned(), note)
+    }
+
+    /// Whether `id` is a question that can only be allowed once or denied
+    /// ([`PermissionDetail::once_only`]).
+    pub fn is_once_only(&self, id: &str) -> bool {
+        matches!(
+            self.pending_by_id(id).map(|r| &r.body),
+            Some(AttentionRequestBody::Permission(detail)) if detail.once_only
+        )
     }
 
     pub fn answer_question(&mut self, id: &str, answer: &str) -> Option<AnsweredInboxItem> {
