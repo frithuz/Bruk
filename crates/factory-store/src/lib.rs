@@ -1,6 +1,12 @@
 //! Reactive per-surface application state backed by `factory-core` and SQLite.
 
 mod agent_pages;
+mod run_cleanup;
+
+use run_cleanup::{
+    RunCheckout, RunCheckoutCleanup, RunFolderSweep, clean_up_run_checkout, run_worktree_goes,
+    sweep_run_folders,
+};
 
 pub use agent_pages::{
     AgentModulePage, InstallActivity, SignInActivity, agent_module_page, builtin_modules_replaced,
@@ -1757,6 +1763,7 @@ pub fn init_default() {
         span.finish(format!("mode={:?}", appearance.mode));
     }
     sweep_secret_tombstones_async();
+    sweep_old_run_folders_async();
     // The host starts first, so the checks below wait for it rather than finding none.
     start_module_host();
     check_agents_async();
@@ -1798,6 +1805,7 @@ fn install_state(loaded: AppState) {
     state().set(loaded);
     apply_appearance_settings(&appearance);
     sweep_secret_tombstones_async();
+    sweep_old_run_folders_async();
     // The host starts first, so the checks below wait for it rather than finding none.
     start_module_host();
     check_agents_async();
@@ -11305,6 +11313,9 @@ fn spawn_real_workflow_run(
     let default_provider_label = request.default_provider.label().to_owned();
     let budget_limit_cents = request.budget_limit_cents;
     let run_key = (proj_name.clone(), wf_name.clone());
+    let project_root = request.project_root.clone();
+    let default_branch = request.default_branch.clone();
+    let ssh_auth_sock = request.ssh_auth_sock.clone();
 
     let (control, rx) = spawn_workflow_run(request);
     if let Ok(mut reg) = runner_registry().lock() {
@@ -11342,6 +11353,9 @@ fn spawn_real_workflow_run(
     Owner::detached().run(|| {
         spawn(async move {
             let mut preflight_secret_problem: Option<SecretProblem> = None;
+            // The run's own worktree, once it has one.
+            let mut run_checkout: Option<RunCheckout> = None;
+            let mut worktree_goes = false;
             loop {
                 let rx_clone = rx_shared.clone();
                 let next_event = spawn_blocking_task(move || {
@@ -11354,6 +11368,20 @@ fn spawn_real_workflow_run(
                 };
 
                 let is_finished = matches!(event, RunnerEvent::RunFinished { .. });
+                if let RunnerEvent::RunStarted {
+                    is_isolated_worktree: true,
+                    ref worktree_path,
+                    ref branch_name,
+                    ..
+                } = event
+                {
+                    run_checkout = Some(RunCheckout {
+                        project_root: project_root.clone(),
+                        worktree: worktree_path.clone(),
+                        branch: branch_name.clone(),
+                        base_branch: default_branch.clone(),
+                    });
+                }
                 match &event {
                     RunnerEvent::McpProblem {
                         step_title,
@@ -11701,6 +11729,13 @@ fn spawn_real_workflow_run(
                         }
                         s.status_message = Some(summary.clone());
                         s.background_run_views.remove(&run_id);
+                        worktree_goes = run_worktree_goes(
+                            status,
+                            s.project_settings
+                                .get(&proj_name)
+                                .is_none_or(|ps| ps.auto_cleanup_worktrees),
+                            s.preferences.advanced.keep_worktrees_on_failure,
+                        );
                     }
                 });
 
@@ -11737,6 +11772,10 @@ fn spawn_real_workflow_run(
                         });
                         close_notifications(closed);
                     }
+                    if worktree_goes && let Some(checkout) = run_checkout.take() {
+                        clean_up_finished_run_worktree(&run_id, checkout, ssh_auth_sock.clone())
+                            .await;
+                    }
                     break;
                 }
             }
@@ -11744,6 +11783,118 @@ fn spawn_real_workflow_run(
     });
 
     Ok(launched)
+}
+
+/// Removes the worktree of a run that just ended, and its branch when no commits go with it,
+/// off the UI thread. What stays, and why, goes to the log.
+async fn clean_up_finished_run_worktree(
+    run_id: &str,
+    checkout: RunCheckout,
+    ssh_auth_sock: Option<String>,
+) {
+    let path = checkout.worktree.clone();
+    let branch = checkout.branch.clone();
+    let outcome =
+        spawn_blocking_task(move || clean_up_run_checkout(&checkout, ssh_auth_sock.as_deref()))
+            .await;
+    match &outcome {
+        RunCheckoutCleanup::Failed(_) => log::warn!(
+            target: "bruk::workflow",
+            "workflow.worktree.cleanup_failed run_id={run_id} path={} branch={branch} outcome={:?}",
+            path.display(),
+            outcome.describe()
+        ),
+        _ => log::info!(
+            target: "bruk::workflow",
+            "workflow.worktree.cleanup run_id={run_id} path={} branch={branch} outcome={:?}",
+            path.display(),
+            outcome.describe()
+        ),
+    }
+}
+
+/// Deletes the run folders in the Bruk folder's `runs/` older than Preferences › Advanced › Log
+/// retention, on a background thread at startup. A folder whose worktree has to stay (see
+/// [`sweep_run_folders`]) stays with it, and so does a run that is still going.
+fn sweep_old_run_folders_async() {
+    let job = state().with_untracked(|s| {
+        if s.demo_mode || s.db_path_change_pending.is_some() {
+            return None;
+        }
+        let runs_dir = s.home.as_ref()?.runs_dir();
+        let days = s.preferences.advanced.log_retention_days.max(1);
+        let projects: Vec<(std::path::PathBuf, String)> = s
+            .factory
+            .projects()
+            .iter()
+            .map(|project| {
+                let base = s
+                    .project_settings
+                    .get(&project.name)
+                    .map(|ps| ps.default_branch.trim().to_owned())
+                    .filter(|branch| !branch.is_empty())
+                    .unwrap_or_else(|| project.default_branch.clone());
+                (project.root_path.clone(), base)
+            })
+            .collect();
+        let ssh_auth_sock = Some(s.preferences.advanced.ssh_auth_sock.trim().to_owned())
+            .filter(|sock| !sock.is_empty());
+        Some((runs_dir, days, projects, s.db.clone(), ssh_auth_sock))
+    });
+    let Some((runs_dir, days, projects, db, ssh_auth_sock)) = job else {
+        return;
+    };
+    if !runs_dir.is_dir() {
+        return;
+    }
+    let boot_span = factory_logging::boot_log::span("boot.async.sweep_run_folders");
+    Owner::detached().run(|| {
+        spawn(async move {
+            let report = spawn_blocking_task(move || {
+                let run_branches = db
+                    .as_ref()
+                    .and_then(|db| db.lock().ok())
+                    .and_then(|db| db.list_all_workflow_runs().ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|run| (run.id, run.branch_name))
+                    .collect();
+                let sweep = RunFolderSweep {
+                    runs_dir,
+                    retention: std::time::Duration::from_secs(u64::from(days) * 24 * 60 * 60),
+                    now: std::time::SystemTime::now(),
+                    projects,
+                    run_branches,
+                    ssh_auth_sock,
+                };
+                // A run waiting at an approval gate is still going.
+                sweep_run_folders(&sweep, |run_id| {
+                    runner_registry().lock().is_ok_and(|reg| {
+                        reg.active_runs.contains_key(run_id)
+                            || reg.gates_by_id.values().any(|gate| gate.run_id == run_id)
+                    })
+                })
+            })
+            .await;
+            for (run_id, reason) in &report.kept {
+                log::info!(
+                    target: "bruk::workflow",
+                    "workflow.run_dir.kept run_id={run_id} reason={reason:?}"
+                );
+            }
+            log::info!(
+                target: "bruk::workflow",
+                "workflow.run_dirs.swept retention_days={days} removed={} kept={}",
+                report.removed.len(),
+                report.kept.len()
+            );
+            boot_span.finish(format!(
+                "removed={} kept={}",
+                report.removed.len(),
+                report.kept.len()
+            ));
+        });
+    });
 }
 
 // --- Secrets & Secret Managers ----------------------------------------------------------

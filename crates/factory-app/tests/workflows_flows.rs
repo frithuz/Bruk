@@ -1367,3 +1367,103 @@ fn two_runs_of_one_workflow_at_once_keep_their_own_gates_numbers_and_records() {
     // Each run's record holds its own view, not one shared by both.
     assert!(runs.iter().all(|r| r.view.run_number == r.run_number));
 }
+
+#[test]
+fn a_runs_worktree_goes_after_it_succeeds_and_stays_after_it_fails_by_default() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("runner-repo");
+    std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
+    for (id, name, command) in [("pass", "Pass", "echo ok"), ("fail", "Fail", "exit 3")] {
+        std::fs::write(
+            repo_dir.join(format!(".agents/bruk/workflows/{id}.yaml")),
+            format!(
+                "id: {id}\nname: {name}\ndescription: Runs one shell step\ntriggers:\n  work_queue: false\n  ad_hoc: true\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: {command}\n"
+            ),
+        )
+        .unwrap();
+    }
+    let git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git(&["init", "--quiet", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "init"]);
+
+    let mut app = start_with_db(db_path.clone());
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "runner-repo").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'runner-repo'").unwrap();
+
+    for (id, name, finished) in [
+        (
+            "fail",
+            "Fail",
+            "Failed 'Fail': process execution failed: shell step 'Check' exited with status 3",
+        ),
+        ("pass", "Pass", "Completed 'Pass' (1 step)"),
+    ] {
+        app.press("id:sidebar-workflows-1").unwrap();
+        app.wait_for(name).unwrap();
+        app.press(&format!("id:wfo-row-{id}")).unwrap();
+        app.press("id:wfo-inspector-adhoc").unwrap();
+        app.wait_for("id:wfo-adhoc-input").unwrap();
+        app.type_text("id:wfo-adhoc-input", "Check the worktree")
+            .unwrap();
+        app.press("id:wfo-adhoc-start").unwrap();
+        app.wait_for(finished).unwrap();
+    }
+
+    // The successful run's worktree and branch go once it has ended, off the UI thread.
+    let worktree_of = |run: &factory_core::PersistedWorkflowRun| {
+        temp.path().join("runs").join(&run.id).join("worktree")
+    };
+    let mut runs = Vec::new();
+    for _ in 0..100 {
+        runs = factory_core::ProjectDatabase::open(&db_path)
+            .unwrap()
+            .list_all_workflow_runs()
+            .unwrap();
+        let branches = git(&["branch", "--list", "--format=%(refname:short)"]);
+        if runs.len() == 2
+            && runs.iter().any(|r| {
+                r.workflow_id == "pass"
+                    && !worktree_of(r).exists()
+                    && !branches.lines().any(|b| b == r.branch_name)
+            })
+        {
+            break;
+        }
+        app.idle(std::time::Duration::from_millis(100)).unwrap();
+    }
+    let run = |id: &str| runs.iter().find(|r| r.workflow_id == id).unwrap();
+    let (passed, failed) = (run("pass"), run("fail"));
+    assert_eq!(passed.status, factory_core::RunExecutionState::Succeeded);
+    assert_eq!(failed.status, factory_core::RunExecutionState::Failed);
+    assert!(!worktree_of(passed).exists());
+    assert!(worktree_of(failed).is_dir(), "failed worktrees are kept");
+    let branches = git(&["branch", "--list", "--format=%(refname:short)"]);
+    assert!(
+        !branches.contains(&passed.branch_name),
+        "a branch with no commits of its own goes: {branches}"
+    );
+    assert!(branches.contains(&failed.branch_name), "{branches}");
+}

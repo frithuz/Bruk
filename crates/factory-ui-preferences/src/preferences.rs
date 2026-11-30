@@ -2987,14 +2987,14 @@ fn advanced_tab() -> impl IntoElement {
                             .child(card_divider())
                             .child(toggle_row(
                                 "Keep failed git worktrees",
-                                "Preserve worktree folders after failed runs for manual inspection.",
+                                "Keep a failed or stopped run's worktree for inspection. When off, it's removed unless it has uncommitted changes.",
                                 prefs.keep_worktrees_on_failure,
                                 store::toggle_keep_worktrees_on_failure,
                             ))
                             .child(card_divider())
                             .child(setting_row(
                                 "Log retention",
-                                "Days to keep archived run logs in local storage.",
+                                "Days to keep each run's folder in Run workspaces. Older ones are deleted when Bruk starts, except worktrees with uncommitted changes.",
                                 stepper_control(
                                     format!("{} days", prefs.log_retention_days),
                                     "Decrease log retention",

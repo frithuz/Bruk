@@ -1680,7 +1680,7 @@ fn general_tab() -> impl IntoElement {
                             .child(card_divider())
                             .child(toggle_row(
                                 "Clean up worktrees after successful runs",
-                                "Automatically remove temporary worktrees once a run completes cleanly.",
+                                "Remove a successful run's worktree unless it has uncommitted changes, and its branch when no commits are lost.",
                                 settings.auto_cleanup_worktrees,
                                 store::toggle_project_auto_cleanup_worktrees,
                             )),

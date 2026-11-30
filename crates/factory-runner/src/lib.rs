@@ -62,6 +62,10 @@ mod agent_module_tests;
 
 pub use factory_modules::{AgentModules, PermissionAnswer, PermissionPrompt, PromptSettled};
 
+/// The folder of a run's runtime directory (`runs/<run_id>`) its isolated worktree is checked
+/// out in.
+pub const RUN_WORKTREE_DIR: &str = "worktree";
+
 /// Errors produced by workflow runner setup or execution.
 #[derive(Debug, Error)]
 pub enum RunnerError {
@@ -320,6 +324,9 @@ pub enum RunnerEvent {
         run_number: u32,
         branch_name: String,
         worktree_path: PathBuf,
+        /// The run works in a worktree of its own at `worktree_path`, rather than in the
+        /// project's checkout.
+        is_isolated_worktree: bool,
         steps: Vec<PlannedStepSummary>,
     },
     /// A step is running. An agent step that waited for Bruk's agents to start is announced
@@ -518,6 +525,7 @@ pub fn execute_workflow_blocking(
         run_number: request.run_number,
         branch_name: branch_name.clone(),
         worktree_path: working_dir.clone(),
+        is_isolated_worktree,
         steps: planned,
     });
 
@@ -1605,11 +1613,8 @@ fn execute_loop(
             return Err(RunnerError::Stopped);
         }
 
-        if attempt > 1 && lp.discard_file_changes && cursor.working_dir.join(".git").exists() {
-            let _ = Command::new("git")
-                .args(["checkout", "--", "."])
-                .current_dir(cursor.working_dir)
-                .output();
+        if attempt > 1 && lp.discard_file_changes {
+            discard_attempt_changes(cursor, lp, attempt);
         }
 
         ctx.loop_attempt = Some(attempt);
@@ -2026,6 +2031,45 @@ fn run_git(dir: &Path, args: &[&str], ssh_auth_sock: Option<&str>) -> Result<Str
     })
 }
 
+/// Puts the run's worktree back to its last commit before a loop's next attempt, for a loop that
+/// discards file changes between attempts. A run without a worktree of its own works in the
+/// project's checkout, where the changes may be the user's own, so nothing is discarded there:
+/// the previous attempt's last step says so instead.
+fn discard_attempt_changes(cursor: &ExecutionCursor<'_>, lp: &LoopNodeDef, attempt: u32) {
+    if !cursor.is_isolated_worktree {
+        log::warn!(
+            "workflow.loop.discard_refused run_id={} loop={} attempt={attempt} reason=not_isolated",
+            cursor.request.run_id,
+            lp.id,
+        );
+        if let Some(step_index) = cursor.next_step_index.checked_sub(1) {
+            let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
+                step_index,
+                entry: StepTranscriptEntry::Notice {
+                    message: format!(
+                        "File changes weren't discarded before attempt {attempt} of '{}': this \
+                         run works in the project's checkout, whose changes Bruk never discards. \
+                         Turn on isolated worktrees in Project Settings for attempts that start \
+                         from a clean checkout.",
+                        lp.name
+                    ),
+                },
+            });
+        }
+        return;
+    }
+    if !cursor.working_dir.join(".git").exists() {
+        return;
+    }
+    if let Err(err) = run_git(cursor.working_dir, &["checkout", "--", "."], None) {
+        log::warn!(
+            "workflow.loop.discard_failed run_id={} loop={} attempt={attempt} err={err}",
+            cursor.request.run_id,
+            lp.id,
+        );
+    }
+}
+
 fn evaluate_exit_condition(
     cond: &factory_workflows::definitions::LoopExitConditionDef,
     iter_outputs: &BTreeMap<String, String>,
@@ -2077,7 +2121,7 @@ fn prepare_checkout(
     }
 
     let branch_name = unused_branch_name(&request.project_root, &wanted_branch);
-    let worktree_dir = runtime_root.join("worktree");
+    let worktree_dir = runtime_root.join(RUN_WORKTREE_DIR);
     let worktree_arg = worktree_dir.to_string_lossy();
     match run_git(
         &request.project_root,
@@ -2405,6 +2449,7 @@ pub fn apply_runner_event_to_view_data(
             run_number,
             branch_name,
             worktree_path,
+            is_isolated_worktree,
             steps,
             ..
         } => {
@@ -2444,7 +2489,11 @@ pub fn apply_runner_event_to_view_data(
                         approvals: "—".to_owned(),
                     },
                     git: StepGitInfo {
-                        mode_badge: "Worktree".to_owned(),
+                        mode_badge: if *is_isolated_worktree {
+                            "Worktree".to_owned()
+                        } else {
+                            "Checkout".to_owned()
+                        },
                         machine: "This Mac".to_owned(),
                         branch: branch_name.clone(),
                         checkout: view.worktree_name.clone(),
@@ -3228,6 +3277,106 @@ mod tests {
         assert_eq!(branch.as_deref(), Some("agent/fix-run-1-2"));
         assert!(runtime_root.join("worktree/marker.txt").exists());
         assert!(!repo.join("marker.txt").exists());
+    }
+
+    /// A loop of two attempts that discards file changes between them, whose step notes what
+    /// `status.txt` holds and then changes it.
+    fn discarding_loop() -> Vec<WorkflowNodeDef> {
+        vec![WorkflowNodeDef::Loop(LoopNodeDef {
+            id: "again".to_owned(),
+            name: "Again".to_owned(),
+            repeat: LoopRepeatMode::FixedCount,
+            max_attempts: 2,
+            wait_between: LoopWaitBetween::None,
+            pass_previous_outputs: false,
+            discard_file_changes: true,
+            exit_conditions: Vec::new(),
+            on_exhausted: LoopExhaustedAction::FailRun,
+            fallback: None,
+            steps: vec![shell_step(
+                "edit",
+                "cat status.txt >> seen.txt; echo changed > status.txt",
+            )],
+        })]
+    }
+
+    fn notices(events: &[RunnerEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                RunnerEvent::TranscriptAppended {
+                    entry: StepTranscriptEntry::Notice { message },
+                    ..
+                } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_loop_discards_changes_between_attempts_only_in_the_runs_own_worktree() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let runtime_root = temp.path().join("rt");
+
+        let events = run_to_end(tool_only_request(
+            &repo,
+            discarding_loop(),
+            runtime_root.clone(),
+        ));
+
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&events)
+        );
+        let worktree = runtime_root.join("worktree");
+        assert_eq!(
+            fs::read_to_string(worktree.join("seen.txt")).unwrap(),
+            "broken\nbroken\n",
+            "the second attempt starts from the last commit"
+        );
+        assert!(notices(&events).is_empty(), "{:?}", notices(&events));
+    }
+
+    #[test]
+    fn a_loop_never_discards_changes_in_the_projects_checkout() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        // The user's own uncommitted change.
+        fs::write(repo.join("status.txt"), "mine\n").unwrap();
+        let mut req = tool_only_request(&repo, discarding_loop(), temp.path().join("rt"));
+        req.use_isolated_worktrees = false;
+
+        let events = run_to_end(req);
+
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&events)
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("seen.txt")).unwrap(),
+            "mine\nchanged\n",
+            "nothing was discarded between attempts"
+        );
+        let notices = notices(&events);
+        assert!(
+            notices.len() == 1
+                && notices[0].contains("weren't discarded before attempt 2 of 'Again'"),
+            "{notices:?}"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RunnerEvent::RunStarted {
+                is_isolated_worktree: false,
+                ..
+            }
+        )));
     }
     fn write_self_using_composite(repo: &Path) {
         fs::create_dir_all(repo.join(".agents/bruk/composites")).unwrap();
