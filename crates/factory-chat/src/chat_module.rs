@@ -577,6 +577,10 @@ pub(crate) fn run_module_turn(
     .with_replay_history(false)
     .with_network_policy(request.sandbox_network.clone())
     .with_permission_prompter(Arc::new(ChatPrompter { tx: tx.clone() }));
+    session_request.project_root = request
+        .worktree
+        .as_ref()
+        .map(|tree| tree.project_root.clone());
     if !bundle.system_instructions.trim().is_empty() {
         session_request =
             session_request.with_system_instructions(bundle.system_instructions.clone());

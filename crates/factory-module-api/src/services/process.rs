@@ -46,6 +46,10 @@ pub struct ProcessSpec {
     /// Set on top of [`ProcessSpec::env_mode`]'s environment (`CODEX_HOME`, `GEMINI_HOME`).
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Explicit settings that must reach the child with their specified value. If host
+    /// policy strips an isolation setting, fail before the process can use its defaults.
+    #[serde(default)]
+    pub required_env: Vec<String>,
     /// Removed from the final environment.
     #[serde(default)]
     pub env_remove: Vec<String>,
@@ -74,6 +78,7 @@ impl ProcessSpec {
             current_dir: None,
             env_mode: ProcessEnvMode::Minimal,
             env: BTreeMap::new(),
+            required_env: Vec::new(),
             env_remove: Vec::new(),
             env_remove_prefixes: Vec::new(),
             env_keep: Vec::new(),
@@ -87,6 +92,14 @@ impl ProcessSpec {
     pub fn with_env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.insert(name.into(), value.into());
         self
+    }
+
+    /// Sets an isolation variable that the process cannot safely start without.
+    #[must_use]
+    pub fn with_required_env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        let name = name.into();
+        self.required_env.push(name.clone());
+        self.with_env(name, value)
     }
 
     /// Whether [`ProcessSpec::env_remove`] or [`ProcessSpec::env_remove_prefixes`] remove `name`

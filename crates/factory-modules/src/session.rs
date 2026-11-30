@@ -86,6 +86,9 @@ where
 pub struct SessionRequest {
     pub provider: AgentProviderId,
     pub working_dir: PathBuf,
+    /// Original project checkout when the working directory is a separate worktree.
+    /// For trust configuration only. This does not grant access to another directory.
+    pub project_root: Option<PathBuf>,
     pub additional_dirs: Vec<PathBuf>,
     /// `working_dir` is a worktree Bruk made for this run or chat.
     pub is_isolated_worktree: bool,
@@ -137,6 +140,7 @@ impl SessionRequest {
         Self {
             provider,
             working_dir: working_dir.into(),
+            project_root: None,
             additional_dirs: Vec::new(),
             is_isolated_worktree: false,
             sandbox_mode,
@@ -1119,6 +1123,7 @@ impl ModuleHost {
             request.sandbox_mode,
             token.clone(),
         );
+        start.project_root = request.project_root.clone();
         start.additional_dirs = request.additional_dirs.clone();
         start.is_isolated_worktree = request.is_isolated_worktree;
         start.system_instructions = request.system_instructions.clone();

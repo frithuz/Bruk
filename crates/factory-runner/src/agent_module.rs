@@ -554,6 +554,9 @@ fn session_request(
     .with_project_id(cursor.request.project_id)
     .with_network_policy(cursor.request.sandbox_network.clone())
     .with_permission_prompter(Arc::new(prompter));
+    if cursor.is_isolated_worktree {
+        request.project_root = Some(cursor.request.project_root.clone());
+    }
     if !bundle.system_instructions.trim().is_empty() {
         request = request.with_system_instructions(bundle.system_instructions.clone());
     }

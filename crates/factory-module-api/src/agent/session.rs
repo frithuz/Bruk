@@ -143,6 +143,10 @@ impl McpServerConfig {
 #[non_exhaustive]
 pub struct SessionStartRequest {
     pub working_dir: PathBuf,
+    /// Original project checkout when the working directory is a separate worktree.
+    /// For trust configuration only. This does not grant access to another directory.
+    #[serde(default)]
+    pub project_root: Option<PathBuf>,
     /// Other folders the agent may read (attachments, say).
     #[serde(default)]
     pub additional_dirs: Vec<PathBuf>,
@@ -194,6 +198,7 @@ impl SessionStartRequest {
     ) -> Self {
         Self {
             working_dir: working_dir.into(),
+            project_root: None,
             additional_dirs: Vec::new(),
             is_isolated_worktree: false,
             sandbox_mode,
@@ -219,6 +224,7 @@ impl SessionStartRequest {
 }
 
 setters!(SessionStartRequest {
+    with_project_root(project_root): some PathBuf;
     with_additional_dir(additional_dirs): push PathBuf;
     with_isolated_worktree(is_isolated_worktree): exact bool;
     with_system_instructions(system_instructions): some String;

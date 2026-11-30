@@ -99,6 +99,17 @@ fn agents_that_offer_auth_status_are_asked() {
 }
 
 #[test]
+fn an_initial_unknown_answer_waits_for_the_account_update() {
+    let agent = FakeAcpAgent::new().with_deferred_auth_status();
+    let connection = connect(&agent);
+    let status = connection
+        .auth_status(Duration::from_secs(2), &CancelToken::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.state, AcpAuthState::Unauthenticated);
+}
+
+#[test]
 fn silent_agents_have_no_status() {
     let agent = FakeAcpAgent::new();
     let connection = connect(&agent);

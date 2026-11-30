@@ -224,6 +224,15 @@ impl HostProcessService {
             );
         }
         let env = child_environment(spec, session.as_deref(), &host_var);
+        for name in &spec.required_env {
+            if !env.contains_key(name) || env.get(name) != spec.env.get(name) {
+                return Err(ProcessError::InvalidSpec {
+                    message: format!(
+                        "The process requires {name}, which the host environment policy overrides"
+                    ),
+                });
+            }
+        }
         let mut command = ChildCommand::new(&spec.program)
             .args(&spec.args)
             .env_clear()
@@ -499,6 +508,22 @@ mod tests {
             let output = service.run(spec, &CancelToken::new()).unwrap();
             assert!(output.success());
             assert_eq!(output.stdout, "hello");
+        }
+
+        #[test]
+        fn an_isolation_setting_stripped_by_the_host_prevents_launch() {
+            let (service, sessions) = service("bruk.test");
+            let lease = sessions.register(
+                &ModuleId::from_static("bruk.test"),
+                SessionEnvironment::new().with_stripped("CODEX_HOME"),
+            );
+            let spec = ProcessSpec::new("/bin/true")
+                .with_env_mode(ProcessEnvMode::Session(lease.token().clone()))
+                .with_required_env("CODEX_HOME", "/private/dir");
+            assert!(matches!(
+                service.run(spec, &CancelToken::new()),
+                Err(ProcessError::InvalidSpec { .. })
+            ));
         }
 
         #[test]

@@ -6,6 +6,7 @@ members = [
     "crates/factory-module-api",
     "crates/factory-acp",
     "crates/factory-module-claude",
+    "crates/factory-module-codex",
     "crates/factory-modules",
     "crates/factory-machines",
     "crates/factory-github",
@@ -50,6 +51,7 @@ factory-machines = { path = "crates/factory-machines" }
 factory-acp = { path = "crates/factory-acp" }
 factory-module-api = { path = "crates/factory-module-api" }
 factory-module-claude = { path = "crates/factory-module-claude" }
+factory-module-codex = { path = "crates/factory-module-codex" }
 factory-modules = { path = "crates/factory-modules" }
 factory-providers = { path = "crates/factory-providers" }
 factory-runner = { path = "crates/factory-runner" }
@@ -84,6 +86,7 @@ serde-saphyr = "1.3"
 sha2 = "0.10"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
+toml = "0.8.23"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1.8"

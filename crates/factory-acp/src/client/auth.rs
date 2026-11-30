@@ -423,21 +423,42 @@ impl AcpConnection {
         wait: Duration,
         cancel: &CancelToken,
     ) -> Result<Option<AcpAuthStatus>, AgentError> {
-        if self.info.auth_status {
-            let answer = self.request(
+        let answer = if self.info.auth_status {
+            Some(self.request(
                 "auth/status",
                 json!({}),
                 Some(self.options.request_timeout),
                 Some(cancel),
-            )?;
-            let mut auth = lock(&self.shared.auth);
-            let status = auth.status.get_or_insert_with(AcpAuthStatus::default);
-            status.merge_standard(&answer);
-            return Ok(Some(status.clone()));
-        }
+            )?)
+        } else {
+            None
+        };
+        self.resolve_auth_status(answer.as_ref(), wait, cancel)
+    }
+
+    fn resolve_auth_status(
+        &self,
+        answer: Option<&Value>,
+        wait: Duration,
+        cancel: &CancelToken,
+    ) -> Result<Option<AcpAuthStatus>, AgentError> {
         let deadline = Instant::now() + wait;
         let mut auth = lock(&self.shared.auth);
-        while auth.status.is_none() && !cancel.is_cancelled() && !self.has_ended() {
+        if let Some(answer) = answer {
+            // Codex initially answers "unknown" while it reads the account, then pushes the
+            // result. That placeholder can arrive after the push on the dispatch thread.
+            let status = auth.status.get_or_insert_with(AcpAuthStatus::default);
+            if answer["state"] != "unknown" {
+                status.merge_standard(answer);
+            }
+        }
+        while auth
+            .status
+            .as_ref()
+            .is_none_or(|s| s.state == AcpAuthState::Unknown)
+            && !cancel.is_cancelled()
+            && !self.has_ended()
+        {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
@@ -636,10 +657,9 @@ impl AcpConnection {
                     },
                     other => other,
                 })?;
-            let mut auth = lock(&self.shared.auth);
-            let status = auth.status.get_or_insert_with(AcpAuthStatus::default);
-            status.merge_standard(&answer);
-            return Ok(status.clone());
+            return Ok(self
+                .resolve_auth_status(Some(&answer), left(STATUS_AFTER_SIGN_IN), cancel)?
+                .unwrap_or_default());
         }
         let pushed = self.wait_for_auth_push(pushes, left(STATUS_AFTER_SIGN_IN));
         if cancel.is_cancelled() {
