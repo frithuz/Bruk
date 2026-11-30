@@ -19,7 +19,8 @@ pub use definitions::{
     LoadedModuleInfo, LoopExitConditionDef, LoopNodeDef, ModuleDecl, ModuleFetchPolicy,
     ModuleSource, OpenPullRequestStepDef, PROJECT_NAMESPACE, ResolvedAgent, SetIssueStatusStepDef,
     ShellCommandStepDef, SkillDef, WorkflowDef, WorkflowNodeDef, WorkflowTriggersDef,
-    default_module_cache_dir, sync_project_workflows_from_catalog, validate_identifier,
+    check_step_ids, default_module_cache_dir, invalid_step_ids,
+    sync_project_workflows_from_catalog, validate_identifier,
 };
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
 pub use shell_safety::{ShellStepProblem, shell_step_problems, shell_step_problems_with_catalog};

@@ -101,6 +101,8 @@ const BUILTIN_WORKFLOW_FILES: &[(&str, &str)] = &[
 pub enum CatalogError {
     #[error("invalid identifier '{0}': expected lowercase letters, digits, '-' or '_'")]
     InvalidIdentifier(String),
+    #[error("invalid step id '{0}': expected lowercase letters, digits, '-' or '_'")]
+    InvalidStepId(String),
     #[error("invalid namespace '{0}': reserved or malformed definition pack name")]
     InvalidModuleName(String),
     #[error("failed to read '{path}': {source}")]
@@ -842,6 +844,7 @@ impl CompositeDef {
             parsed.id = parsed.id.trim().to_owned();
         }
         validate_identifier(&parsed.id)?;
+        check_step_ids(&parsed.nodes)?;
         check_shell_steps(&parsed.nodes)?;
         if parsed.name.trim().is_empty() {
             parsed.name = title_case_slug(&parsed.id);
@@ -896,6 +899,7 @@ impl WorkflowDef {
             parsed.id = parsed.id.trim().to_owned();
         }
         validate_identifier(&parsed.id)?;
+        check_step_ids(&parsed.nodes)?;
         check_shell_steps(&parsed.nodes)?;
         if parsed.name.trim().is_empty() {
             parsed.name = title_case_slug(&parsed.id);
@@ -1796,6 +1800,7 @@ impl BrukCatalog {
     ) -> Result<PathBuf, CatalogError> {
         validate_identifier(&workflow.id)?;
         // A file the catalog would refuse to load isn't written.
+        check_step_ids(&workflow.nodes)?;
         check_shell_steps(&workflow.nodes)?;
         let dir = project_root
             .as_ref()
@@ -1871,6 +1876,39 @@ impl BrukCatalog {
         })?;
         Ok(file_path)
     }
+}
+
+/// Refuses a workflow or composite with a step, inside loops and their fallbacks too, whose id
+/// isn't an identifier (see [`invalid_step_ids`]).
+pub fn check_step_ids(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
+    match invalid_step_ids(nodes).first() {
+        Some(id) => Err(CatalogError::InvalidStepId((*id).to_owned())),
+        None => Ok(()),
+    }
+}
+
+/// The ids of the steps in `nodes`, inside loops and their fallbacks too, that aren't
+/// identifiers by [`validate_identifier`]'s rule, in order.
+///
+/// A step's id names its outputs (`steps.<id>.output`) and can end up in the names of files and
+/// directories a run keeps for it, so an id like `a/../../x` must never get that far.
+pub fn invalid_step_ids(nodes: &[WorkflowNodeDef]) -> Vec<&str> {
+    fn walk<'a>(nodes: &'a [WorkflowNodeDef], invalid: &mut Vec<&'a str>) {
+        for node in nodes {
+            if validate_identifier(node.id()).is_err() {
+                invalid.push(node.id());
+            }
+            if let WorkflowNodeDef::Loop(lp) = node {
+                walk(&lp.steps, invalid);
+                if let Some(fallback) = lp.fallback.as_deref() {
+                    walk(std::slice::from_ref(fallback), invalid);
+                }
+            }
+        }
+    }
+    let mut invalid = Vec::new();
+    walk(nodes, &mut invalid);
+    invalid
 }
 
 /// Refuses a workflow or composite whose shell steps, read on their own, can't run safely: a
@@ -2760,5 +2798,109 @@ mod tests {
                     && d.message.contains("'{{ inputs.prompt }}'")),
             "{diagnostics:?}"
         );
+    }
+
+    #[test]
+    fn workflows_and_composites_whose_step_ids_are_not_identifiers_do_not_load() {
+        let workflow = WorkflowDef::parse_yaml(
+            "wf",
+            "id: wf\nname: Wf\nnodes:\n  - kind: shell_command\n    id: a/../../x\n    name: Run\n    command: \"true\"\n",
+            DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        );
+        assert!(
+            matches!(&workflow, Err(CatalogError::InvalidStepId(id)) if id == "a/../../x"),
+            "{workflow:?}"
+        );
+        let in_loop = CompositeDef::parse_yaml(
+            "comp",
+            "id: comp\nname: Comp\nnodes:\n  - kind: loop\n    id: again\n    name: Again\n    steps:\n      - kind: shell_command\n        id: /../worktree\n        name: Run\n        command: \"true\"\n",
+            DefinitionOrigin::BuiltIn,
+            "comp.yaml",
+        );
+        assert!(
+            matches!(&in_loop, Err(CatalogError::InvalidStepId(id)) if id == "/../worktree"),
+            "{in_loop:?}"
+        );
+        let as_fallback = WorkflowDef::parse_yaml(
+            "wf",
+            "id: wf\nname: Wf\nnodes:\n  - kind: loop\n    id: again\n    name: Again\n    fallback:\n      kind: comment_on_issue\n      id: Report.Failure\n      name: Report\n    steps:\n      - kind: shell_command\n        id: run\n        name: Run\n        command: \"true\"\n",
+            DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        );
+        assert!(
+            matches!(&as_fallback, Err(CatalogError::InvalidStepId(id)) if id == "Report.Failure"),
+            "{as_fallback:?}"
+        );
+
+        // A project file like that is reported, and the rest of the catalog loads.
+        let temp = TempDir::new().unwrap();
+        let workflows = temp
+            .path()
+            .join(BRUK_CONFIG_DIR)
+            .join(BRUK_WORKFLOWS_SUBDIR);
+        fs::create_dir_all(&workflows).unwrap();
+        fs::write(
+            workflows.join("escape.yaml"),
+            "id: escape\nname: Escape\nnodes:\n  - kind: shell_command\n    id: ../../worktree\n    name: Run\n    command: \"true\"\n",
+        )
+        .unwrap();
+        let catalog = BrukCatalog::load_for_project(temp.path());
+        assert!(catalog.resolve_workflow("escape").is_none());
+        assert!(catalog.resolve_workflow("fix-issue").is_some());
+        assert!(
+            catalog
+                .load_diagnostics
+                .iter()
+                .any(|d| d.severity == DiagnosticSeverity::Error
+                    && d.subject.ends_with("escape.yaml")
+                    && d.message.contains("invalid step id '../../worktree'")),
+            "{:?}",
+            catalog.load_diagnostics
+        );
+    }
+
+    #[test]
+    fn a_workflow_whose_step_ids_are_not_identifiers_is_not_saved() {
+        let temp = TempDir::new().unwrap();
+        let workflow = WorkflowDef {
+            id: "escape".to_owned(),
+            name: "Escape".to_owned(),
+            description: String::new(),
+            draft: false,
+            triggers: WorkflowTriggersDef::default(),
+            inputs: BTreeMap::new(),
+            nodes: vec![WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+                id: "a/../../x".to_owned(),
+                name: "Run".to_owned(),
+                command: "true".to_owned(),
+                env: BTreeMap::new(),
+            })],
+            origin: DefinitionOrigin::BuiltIn,
+        };
+
+        let saved = BrukCatalog::save_project_workflow(temp.path(), &workflow);
+
+        assert!(
+            matches!(&saved, Err(CatalogError::InvalidStepId(id)) if id == "a/../../x"),
+            "{saved:?}"
+        );
+        assert!(
+            !temp
+                .path()
+                .join(BRUK_CONFIG_DIR)
+                .join(BRUK_WORKFLOWS_SUBDIR)
+                .join("escape.yaml")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn invalid_step_ids_lists_every_bad_id_in_loops_and_fallbacks() {
+        let raw = "id: wf\nname: Wf\nnodes:\n  - kind: shell_command\n    id: ok_1\n    name: Ok\n    command: \"true\"\n  - kind: loop\n    id: Loop\n    name: Loop\n    fallback:\n      kind: comment_on_issue\n      id: \"\"\n      name: Report\n    steps:\n      - kind: shell_command\n        id: ok-2\n        name: Ok\n        command: \"true\"\n      - kind: shell_command\n        id: \"two words\"\n        name: Bad\n        command: \"true\"\n";
+        // Read without parse_yaml, which would refuse it.
+        let workflow: WorkflowDef = serde_saphyr::from_str(raw).unwrap();
+
+        assert_eq!(invalid_step_ids(&workflow.nodes), ["Loop", "two words", ""]);
     }
 }

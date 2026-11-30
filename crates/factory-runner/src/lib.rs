@@ -40,9 +40,9 @@ use factory_types::{
 };
 use factory_workflows::{
     definitions::{
-        AgentTaskStepDef, BrukCatalog, CommentOnIssueStepDef, CompositeStepDef, LoopNodeDef,
-        OpenPullRequestStepDef, SetIssueStatusStepDef, ShellCommandStepDef, WorkflowDef,
-        WorkflowNodeDef,
+        AgentTaskStepDef, BrukCatalog, CatalogError, CommentOnIssueStepDef, CompositeStepDef,
+        LoopNodeDef, OpenPullRequestStepDef, SetIssueStatusStepDef, ShellCommandStepDef,
+        WorkflowDef, WorkflowNodeDef, check_step_ids,
     },
     shell_safety::shell_step_problems_with_catalog,
     step_context::{
@@ -85,6 +85,9 @@ pub enum RunnerError {
     CompositeCycle(String),
     #[error("this workflow can't run: {0}")]
     UnsafeShellStep(factory_workflows::ShellStepProblem),
+    /// A step's id isn't an identifier, so it can't be trusted in anything named after it.
+    #[error("this workflow can't run: {0}")]
+    InvalidStepId(CatalogError),
     /// An agent step that ran through the agent's module failed.
     #[error("{0}")]
     AgentModule(String),
@@ -473,13 +476,17 @@ pub fn execute_workflow_blocking(
     });
     let _ = fs::create_dir_all(&runtime_root);
 
-    // A workflow whose composites use themselves, or whose shell steps would run untrusted text,
-    // fails before anything is set up, and a run that should be isolated but can't get its
-    // worktree fails before any step runs, rather than going ahead in the user's own checkout.
+    // A workflow whose composites use themselves, whose step ids aren't identifiers, or whose
+    // shell steps would run untrusted text, fails before anything is set up, and a run that should
+    // be isolated but can't get its worktree fails before any step runs, rather than going ahead
+    // in the user's own checkout. (The catalog's composites had their step ids checked when they
+    // loaded.)
     let checkout = if let Some(chain) =
         find_composite_cycle(&request.workflow.nodes, &request.catalog, &mut Vec::new())
     {
         Err(RunnerError::CompositeCycle(chain))
+    } else if let Err(err) = check_step_ids(&request.workflow.nodes) {
+        Err(RunnerError::InvalidStepId(err))
     } else if let Some(problem) =
         shell_step_problems_with_catalog(&request.workflow.nodes, &request.catalog)
             .into_iter()
@@ -2675,6 +2682,7 @@ mod tests {
         EnvScope, Exposure, MemoryStore, SecretKind, SecretRecord, SecretSource, SecretState,
         SecretStore, SecretsMetadataSnapshot,
     };
+    use factory_types::LoopWaitBetween;
     use factory_workflows::definitions::{ApprovalGateStepDef, WorkflowTriggersDef};
 
     #[test]
@@ -3342,6 +3350,56 @@ mod tests {
                 error.as_deref().is_some_and(|e| e.contains("can't run")
                     && e.contains(step)
                     && e.contains("untrusted text")),
+                "{error:?}"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, RunnerEvent::StepStarted { .. })),
+                "no step may start"
+            );
+            assert!(!repo.join("marker.txt").exists());
+            assert!(!runtime_root.join("worktree").exists());
+        }
+    }
+
+    #[test]
+    fn a_run_whose_step_ids_are_not_identifiers_fails_before_any_step() {
+        let in_loop = WorkflowNodeDef::Loop(LoopNodeDef {
+            id: "again".to_owned(),
+            name: "Again".to_owned(),
+            repeat: LoopRepeatMode::FixedCount,
+            max_attempts: 1,
+            wait_between: LoopWaitBetween::None,
+            pass_previous_outputs: true,
+            discard_file_changes: false,
+            exit_conditions: Vec::new(),
+            on_exhausted: LoopExhaustedAction::FailRun,
+            fallback: None,
+            steps: vec![shell_step("/../worktree", "true")],
+        });
+        for (bad, id) in [
+            (shell_step("a/../../escape", "true"), "'a/../../escape'"),
+            (in_loop, "'/../worktree'"),
+        ] {
+            let temp = TempDir::new().unwrap();
+            let repo = temp.path().join("repo");
+            init_repo_with_commit(&repo);
+            let runtime_root = temp.path().join("rt");
+            let req = tool_only_request(
+                &repo,
+                vec![touch_marker_step().remove(0), bad],
+                runtime_root.clone(),
+            );
+
+            let events = run_to_end(req);
+
+            assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+            let error = run_error(&events);
+            assert!(
+                error.as_deref().is_some_and(|e| e.contains("can't run")
+                    && e.contains("invalid step id")
+                    && e.contains(id)),
                 "{error:?}"
             );
             assert!(

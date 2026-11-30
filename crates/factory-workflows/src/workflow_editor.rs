@@ -12,7 +12,7 @@ use crate::{
         AgentTaskStepDef, ApprovalGateStepDef, BrukCatalog, CommentOnIssueStepDef, CompositeDef,
         CompositeStepDef, ConditionStepDef, DefinitionOrigin, LoopExitConditionDef, LoopNodeDef,
         OpenPullRequestStepDef, SetIssueStatusStepDef, ShellCommandStepDef, WorkflowDef,
-        WorkflowNodeDef, WorkflowTriggersDef,
+        WorkflowNodeDef, WorkflowTriggersDef, invalid_step_ids,
     },
     shell_safety::{ShellStepProblem, shell_step_problems, shell_step_problems_with_catalog},
     workflows_overview::{
@@ -1196,8 +1196,12 @@ impl WorkflowEditorDocument {
                 }
             }
         }
+        let workflow = self.to_workflow_def();
+        issues.extend(invalid_step_ids(&workflow.nodes).into_iter().map(|id| {
+            format!("Step id '{id}' can only use lowercase letters, digits, '-' and '_'.")
+        }));
         issues.extend(
-            shell_step_problems(&self.to_workflow_def().nodes)
+            shell_step_problems(&workflow.nodes)
                 .iter()
                 .map(shell_step_issue),
         );
@@ -2227,6 +2231,26 @@ mod tests {
               pass it through the step's env: and use the quoted variable (\"$NAME\") in the \
               command instead."
             ]
+        );
+        assert_eq!(doc.validate_with_catalog(&catalog).issues, report.issues);
+    }
+
+    #[test]
+    fn validation_reports_step_ids_that_are_not_identifiers() {
+        let catalog = BrukCatalog::builtin_only();
+        let original = shell_workflow(vec![WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+            id: "a/../../x".to_owned(),
+            name: "Run".to_owned(),
+            command: "cargo test".to_owned(),
+            env: BTreeMap::new(),
+        })]);
+        let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+
+        let report = doc.validate();
+        assert!(!report.is_valid);
+        assert_eq!(
+            report.issues,
+            ["Step id 'a/../../x' can only use lowercase letters, digits, '-' and '_'."]
         );
         assert_eq!(doc.validate_with_catalog(&catalog).issues, report.issues);
     }
