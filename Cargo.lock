@@ -1116,6 +1116,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory-module-antigravity"
+version = "0.0.0"
+dependencies = [
+ "factory-acp",
+ "factory-module-api",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "factory-module-api"
 version = "0.1.0"
 dependencies = [
@@ -1155,6 +1165,7 @@ dependencies = [
  "factory-acp",
  "factory-config",
  "factory-flags",
+ "factory-module-antigravity",
  "factory-module-api",
  "factory-module-claude",
  "factory-module-codex",

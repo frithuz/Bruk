@@ -227,7 +227,7 @@ works around the rest:
 ```rust
 fn descriptor(&self) -> AgentDescriptor {
     AgentDescriptor::new(AgentProviderId::from_static("antigravity"), "Antigravity", "Ag")
-        .with_description("Antigravity (`agy`), over the Agent Client Protocol.")
+        .with_description("Google's Antigravity, through the ACP Registry's antigravity-acp server.")
         .with_capabilities(
             AgentCapabilities::new()
                 .with_session_load(true)
@@ -237,13 +237,17 @@ fn descriptor(&self) -> AgentDescriptor {
                 .with_prompt(PromptCapabilities::new().with_images(true)),
         )
         .with_side_effects(
-            WorkspaceSideEffects::new().with_git_exclude_path("skills/system/run-workflow/SKILL.md"),
+            WorkspaceSideEffects::new()
+                .with_git_exclude_path("skills/system/run-workflow/SKILL.md")
+                .with_user_checkout_warning(
+                    "Antigravity writes skills/system/run-workflow/SKILL.md into the folder it works in.",
+                ),
         )
         .with_caveat(Notice::new(
             "shared-login",
             NoticeTone::Info,
-            "Uses your Antigravity login",
-            "Antigravity keeps its login in your keychain, shared with your own agy.",
+            "Signs in machine-wide",
+            "Antigravity keeps its sign-in in your login keychain, shared with other apps that run this server.",
         ))
 }
 ```
@@ -274,6 +278,9 @@ A few capabilities change what Bruk does:
   names it stops and offers to start without it.
 - `side_effects.git_exclude_paths`: files the agent writes into the workspace, which Bruk adds to a
   worktree's `.git/info/exclude` so they don't show up as changes.
+- `side_effects.user_checkout_warning`: what to tell people before the agent runs in their own
+  checkout, where nothing hides those files. The host doesn't start such a session until the
+  request says the warning was seen (`HostError::CheckoutWarning`).
 
 ### Status, installing and updating
 
@@ -453,7 +460,8 @@ Say where the login lives on `AuthStatus::SignedIn`, so the settings page can te
 signing out does:
 
 - `shared_machine_wide`: the login lives in the user's keychain or home folder and is shared with
-  their own copy of the agent (Antigravity), so signing out here signs them out there too.
+  their own copy of the agent (Antigravity's, with every app that runs its ACP server), so signing
+  out here signs them out there too.
 - `linked_login`: the login is the user's own, linked into the agent's private folder (Codex's
   `~/.codex/auth.json`). Signing out here only removes the link and leaves them signed in.
 
@@ -490,7 +498,7 @@ no methods without it) and `with_elicitation_url` (Codex's device code).
 |---|---|---|---|
 | `methods` offers | the subscription and Console logins that have a terminal command | the user's own login when there's one to link (`USER_LOGIN`), then the device code, the browser and an API key | Google login, Gemini Enterprise and Agent Platform; not the API key |
 | Signing in | `sign_in_options`: the command's URLs are only shown | `prepare_private_sign_in` first, `sign_in_status` while the browser login waits, `sign_in_options` (the key in `_meta`); the adapter's `sign_in_output_events` and `classify_error` (port 1455 taken) come from here | the client's default: the URL on stderr is opened by Bruk |
-| `auth_status` | Bruk's own login | `linked_login` for a linked login | `shared_machine_wide` |
+| `auth_status` | Bruk's own login | `linked_login` for a linked login | `shared_machine_wide`; the server has no `auth/status`, so its module goes by the method its `settings.json` names (`auth.type`, which both the server and the module write after signing in) |
 | Signing out | `logout` | `sign_out`: a linked login only loses its link, never `logout` (it revokes the user's tokens with OpenAI); Bruk's own gets `logout` | `logout` |
 
 Codex links the user's `~/.codex/auth.json` into its private `CODEX_HOME` with `link_user_login`

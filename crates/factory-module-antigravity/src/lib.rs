@@ -1,0 +1,130 @@
+//! Bruk's Antigravity agent module (`bruk.antigravity`, agent `antigravity`).
+//!
+//! It runs the ACP Registry's `antigravity-acp` entry: Google's standalone ACP server
+//! (`agy_acp_server.par` and its `localharness_external`), a different program from the `agy`
+//! CLI. Everything it does goes through `factory-module-api` and the shared ACP client in
+//! `factory-acp`, as a module from outside Bruk would. What the server does by default, and why
+//! each workaround below is needed, is in the spike notes ("Antigravity ACP server: observed
+//! behaviour and workarounds"); re-check them against a new version of the server.
+//!
+//! - **Isolation.** The server runs with `GEMINI_HOME` set to a private folder in the module's
+//!   data folder ([`home`]), so the user's `~/.gemini` settings, global MCP servers, hooks and
+//!   trust list stay out. Bruk writes `antigravity-acp/settings.json` (`auth.type` after
+//!   signing in, and the Google Cloud project for Gemini Enterprise and Agent Platform), and
+//!   records every folder a session works in as untrusted in
+//!   `antigravity-acp/trusted_workspaces.json`, so the repository's own hooks never run and the
+//!   server never stops a turn to ask whether to trust them.
+//! - **MCP servers.** The server never reads the repository's `.agents/mcp_config.json`, so the
+//!   session's servers (with every `${VAR}` already filled in by the host) go in every
+//!   `session/new` and `session/load`. One that fails to start fails every prompt; the module
+//!   reports it as [`AgentError::McpServerFailed`](factory_module_api::agent::AgentError) with
+//!   `blocks_session`, so the host offers to start again without it ([`adapter`], [`session`]).
+//! - **Sessions.** Bruk's instructions go in `_meta.antigravity.systemPrompt.append`; the model,
+//!   thinking level and mode go through the session's config options (`model`,
+//!   `thinking_level`, `mode`), the mode from [`factory_acp::sandbox::antigravity`]. It loads
+//!   the repository's `GEMINI.md` and `AGENTS.md` by itself.
+//! - **Workspaces.** Each session writes `skills/system/run-workflow/SKILL.md` where it works:
+//!   the host hides it from git in worktrees and warns before a run in the user's own checkout.
+//! - **Read-only.** It has no read-only mode and not every write asks, so the host refuses its
+//!   edits and commands in read-only steps, checks the workspace afterwards, and puts back what
+//!   changed.
+//! - **Sign-in** is the client's default: `authenticate`, whose Google sign-in URL on stderr Bruk
+//!   opens. The login lives in the login keychain, machine-wide, whatever `GEMINI_HOME` says.
+//! - **Logs.** Its Python `SyntaxWarning`s at every start are left out.
+
+mod adapter;
+mod agent;
+mod home;
+mod session;
+mod settings;
+#[cfg(test)]
+mod tests;
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use factory_acp::registry::{REGISTRY_HOST, RegistryRefresher};
+use factory_module_api::{
+    AgentProviderId, Capability, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest,
+    agent::AgentProvider,
+};
+
+pub use agent::AntigravityAgent;
+
+/// The module's id, which names its folder, settings and log category.
+pub const MODULE_ID: &str = "bruk.antigravity";
+
+/// The agent's id, matching Bruk's own `antigravity` provider.
+pub const PROVIDER_ID: &str = "antigravity";
+
+/// The server's entry in the ACP Registry.
+pub const REGISTRY_ID: &str = "antigravity-acp";
+
+/// Where the registry and the server's archive come from.
+pub const NETWORK_HOSTS: &[&str] = &[REGISTRY_HOST, "dl.google.com"];
+
+/// The Antigravity module.
+pub struct AntigravityModule {
+    agent: Arc<AntigravityAgent>,
+    refresher: Mutex<Option<RegistryRefresher>>,
+}
+
+impl AntigravityModule {
+    pub fn new() -> Self {
+        Self {
+            agent: Arc::new(AntigravityAgent::new()),
+            refresher: Mutex::new(None),
+        }
+    }
+}
+
+impl Default for AntigravityModule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Module for AntigravityModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(
+            ModuleId::from_static(MODULE_ID),
+            "Antigravity",
+            env!("CARGO_PKG_VERSION"),
+        )
+        .with_description("Google's Antigravity, over the Agent Client Protocol.")
+        .with_capability(Capability::process())
+        .with_capability(Capability::Storage)
+        .with_capability(Capability::Settings)
+        .with_capability(Capability::network(NETWORK_HOSTS.iter().copied()))
+        .with_agent_provider(AgentProviderId::from_static(PROVIDER_ID))
+    }
+
+    /// Fetches the registry now, then every hour, so the agent's status shows updates.
+    fn init(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+        let refresher = RegistryRefresher::start(self.agent.registry().clone(), ctx.clone());
+        let previous = self
+            .refresher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(refresher);
+        if let Some(previous) = previous {
+            previous.stop();
+        }
+        Ok(())
+    }
+
+    fn shutdown(&self) -> Result<(), ModuleError> {
+        let refresher = self
+            .refresher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(refresher) = refresher {
+            refresher.stop();
+        }
+        Ok(())
+    }
+
+    fn agent_providers(&self) -> Vec<Arc<dyn AgentProvider>> {
+        vec![self.agent.clone()]
+    }
+}

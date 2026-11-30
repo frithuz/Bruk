@@ -1,0 +1,779 @@
+//! The module against the fake ACP agent, made to behave like Google's `antigravity-acp` server.
+
+use std::{
+    fs,
+    path::PathBuf,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use factory_acp::{
+    install::InstalledVersion,
+    sign_in::antigravity::{AGENT_PLATFORM, API_KEY, ENTERPRISE_LOGIN, GOOGLE_LOGIN},
+    testing::{AuthBehavior, FakeAcpAgent, FakeTurnEnd},
+};
+use factory_module_api::{
+    CancelToken, Capability, HostInfo, Module, ModuleContext,
+    agent::{
+        AgentError, AgentEvent, AgentProvider, AgentSession, AuthEvent, AuthStatus,
+        McpServerConfig, McpServerState, McpServerTransport, PromptRequest, SandboxMode,
+        SessionStartRequest, SignInRequest,
+    },
+    services::{ProcessEnvMode, ProcessSpec, SessionEnvToken, SettingsScope},
+    testing::{RecordingAuthEvents, RecordingSessionCallbacks, TestHost},
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use crate::{
+    AntigravityAgent, AntigravityModule, MODULE_ID, NETWORK_HOSTS, PROVIDER_ID, agent, home,
+};
+
+const WAIT: Duration = Duration::from_secs(10);
+const SERVER: &str = "agy_acp_server.par";
+const VERSION: &str = "1.5.2";
+const GOOGLE_URL: &str = "https://accounts.google.com/o/oauth2/auth?client_id=agy&state=1";
+const MCP_FAILURE: &str = "The MCP server 'broken' failed to initialize: broken_mcp: connection closed: calling \"initialize\": EOF. Fix the MCP server, or remove it from your configuration and start a new session, to continue.";
+
+/// What `antigravity-acp` 1.5.2 says it can do: no ACP `systemPrompt` (it reads
+/// `_meta.antigravity.systemPrompt.append` instead), no `session/close`, no `auth/status`.
+fn antigravity_capabilities() -> Value {
+    json!({
+        "loadSession": true,
+        "promptCapabilities": { "image": true, "audio": true, "embeddedContext": true },
+        "mcpCapabilities": { "http": true, "sse": true },
+        "sessionCapabilities": { "systemPrompt": null, "close": null, "list": {} },
+        "auth": { "logout": {} },
+        "_meta": { "antigravity": { "tier": true, "systemPrompt": { "append": true } } },
+    })
+}
+
+fn antigravity_methods() -> Value {
+    json!([
+        { "id": GOOGLE_LOGIN, "name": "Sign in with Google" },
+        { "id": ENTERPRISE_LOGIN, "name": "Gemini Enterprise" },
+        { "id": API_KEY, "name": "Gemini API key" },
+        { "id": AGENT_PLATFORM, "name": "Agent Platform" },
+    ])
+}
+
+/// The options a new session offers: the model family, its thinking level, and the mode.
+fn antigravity_options() -> Value {
+    let select = |id: &str, category: &str, current: &str, values: &[&str]| {
+        json!({
+            "id": id, "name": id, "type": "select", "category": category, "currentValue": current,
+            "options": values.iter().map(|value| json!({ "value": value, "name": value })).collect::<Vec<_>>(),
+        })
+    };
+    json!([
+        select(
+            "model",
+            "model",
+            "gemini-3.8-flash",
+            &["gemini-3.8-flash", "gemini-4-neon"]
+        ),
+        select(
+            "thinking_level",
+            "thought_level",
+            "high",
+            &["low", "medium", "high", "extra_high"]
+        ),
+        select("mode", "mode", "default", &["default", "auto_edit", "yolo"]),
+    ])
+}
+
+fn stdio(name: &str) -> McpServerConfig {
+    McpServerConfig::new(
+        name,
+        McpServerTransport::Stdio {
+            command: "npx".to_owned(),
+            args: vec![format!("{name}-mcp")],
+            env: Default::default(),
+        },
+    )
+}
+
+fn eventually(what: &str, check: impl Fn() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn read_json(path: PathBuf) -> Value {
+    serde_json::from_slice(
+        &fs::read(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display())),
+    )
+    .unwrap()
+}
+
+struct Fixture {
+    _dir: TempDir,
+    workspace: TempDir,
+    host: TestHost,
+    agent: AntigravityAgent,
+    fake: FakeAcpAgent,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::with(FakeAcpAgent::new())
+    }
+
+    fn with(fake: FakeAcpAgent) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let host = TestHost::for_module(&AntigravityModule::new(), dir.path())
+            .with_host_info(HostInfo::new("0.0.0-test").with_os("macos"));
+        let fake = fake
+            .with_capabilities(antigravity_capabilities())
+            .with_auth_methods(antigravity_methods())
+            .with_config_options(antigravity_options());
+        Self {
+            _dir: dir,
+            workspace: tempfile::tempdir().unwrap(),
+            host,
+            agent: AntigravityAgent::new(),
+            fake,
+        }
+    }
+
+    /// The host's services (capabilities checked), with the fake agent as the process service.
+    fn ctx(&self) -> ModuleContext {
+        let base = self.host.context();
+        ModuleContext::new(
+            base.module_id().clone(),
+            base.host().clone(),
+            self.fake.services(base.services().clone()),
+        )
+    }
+
+    /// Puts `version` in the version store, as installing it from the registry would.
+    fn install(&self, version: &str) -> PathBuf {
+        let ctx = self.ctx();
+        let store = self.agent.installer().store();
+        let staged = store.stage(&ctx, version).unwrap();
+        fs::write(staged.path().join(SERVER), "#!/bin/sh\n").unwrap();
+        fs::write(staged.path().join("localharness_external"), "#!/bin/sh\n").unwrap();
+        let state = store
+            .commit(&ctx, staged, InstalledVersion::new(version, SERVER))
+            .unwrap();
+        assert_eq!(state.current.as_deref(), Some(version));
+        store.version_dir(&ctx, version).unwrap().join(SERVER)
+    }
+
+    /// The private `GEMINI_HOME`, as the module names it.
+    fn home(&self) -> PathBuf {
+        self.ctx()
+            .storage()
+            .data_dir()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .join(home::HOME_DIR)
+    }
+
+    fn settings_file(&self) -> PathBuf {
+        self.home().join(home::ACP_DIR).join(home::SETTINGS_FILE)
+    }
+
+    fn trust_file(&self) -> PathBuf {
+        self.home().join(home::ACP_DIR).join(home::TRUST_FILE)
+    }
+
+    fn request(&self, mode: SandboxMode) -> SessionStartRequest {
+        SessionStartRequest::new(
+            self.workspace.path(),
+            mode,
+            SessionEnvToken::new("run-1/step-1"),
+        )
+    }
+
+    fn open(
+        &self,
+        request: SessionStartRequest,
+        callbacks: &Arc<RecordingSessionCallbacks>,
+    ) -> Arc<dyn AgentSession> {
+        self.agent
+            .open_session(&self.ctx(), request, callbacks.clone(), &CancelToken::new())
+            .expect("the session opens")
+    }
+
+    /// The spec of the `n`th process started, of those that ran the server.
+    fn server_spec(&self, n: usize) -> ProcessSpec {
+        self.fake
+            .spawned()
+            .into_iter()
+            .filter(|spec| spec.program.ends_with(SERVER))
+            .nth(n)
+            .expect("the server was started")
+    }
+
+    fn config_set(&self) -> Vec<(String, Value)> {
+        self.fake
+            .received("session/set_config_option")
+            .into_iter()
+            .map(|params| {
+                (
+                    params["configId"].as_str().unwrap().to_owned(),
+                    params["value"].clone(),
+                )
+            })
+            .collect()
+    }
+}
+
+fn method_ids(status: &AuthStatus) -> Vec<String> {
+    status
+        .methods()
+        .iter()
+        .map(|method| method.id.clone())
+        .collect()
+}
+
+#[test]
+fn the_module_loads_with_only_what_it_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = AntigravityModule::new();
+    let manifest = module.manifest();
+    manifest.validate().unwrap();
+    assert_eq!(manifest.id.as_str(), MODULE_ID);
+    assert_eq!(
+        manifest.capabilities,
+        [
+            Capability::process(),
+            Capability::Storage,
+            // The settings page holds the Google Cloud project for Enterprise sign-ins.
+            Capability::Settings,
+            Capability::network(NETWORK_HOSTS.iter().copied()),
+        ]
+    );
+    for host in ["cdn.agentclientprotocol.com", "dl.google.com"] {
+        assert!(NETWORK_HOSTS.contains(&host), "{host}");
+    }
+    let host = TestHost::for_module(&module, dir.path());
+    let providers = host.load(&module).unwrap();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0].descriptor().id.as_str(), PROVIDER_ID);
+    module.shutdown().unwrap();
+}
+
+#[test]
+fn the_descriptor_says_what_antigravity_does_and_doesnt() {
+    let descriptor = AntigravityAgent::new().descriptor();
+    let caps = &descriptor.capabilities;
+    assert!(caps.supports_session_load && caps.supports_cancel && caps.supports_context_window);
+    assert!(caps.supports_mcp_stdio && caps.supports_mcp_http && caps.supports_mcp_sse);
+    assert!(caps.supports_sign_out && caps.supports_version_pinning && caps.supports_rollback);
+    // No steering, and no cost: the host prices its tokens.
+    assert!(!caps.supports_steering && !caps.supports_cost_reporting);
+    // No command sandbox and no read-only mode: the host checks read-only steps itself.
+    assert!(!caps.supports_command_sandbox && !caps.enforces_read_only);
+    assert!(!caps.refusal_cancels_turn);
+    assert!(caps.prompt.images && caps.prompt.audio && caps.prompt.embedded_resources);
+    assert!(caps.prompt.additional_directories);
+
+    // The file every session writes is hidden from git in worktrees, and the host warns before a
+    // run in the user's own checkout.
+    assert_eq!(
+        descriptor.side_effects.git_exclude_paths,
+        [agent::WORKSPACE_FILE]
+    );
+    assert_eq!(agent::WORKSPACE_FILE, "skills/system/run-workflow/SKILL.md");
+    let warning = descriptor
+        .side_effects
+        .user_checkout_warning
+        .as_deref()
+        .unwrap();
+    assert!(warning.contains(agent::WORKSPACE_FILE), "{warning}");
+
+    let caveats: Vec<_> = descriptor.caveats.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        caveats,
+        [
+            "unsandboxed-commands",
+            "read-only",
+            "helper-outside-home",
+            "shared-login"
+        ]
+    );
+    assert!(
+        descriptor.caveats[2]
+            .body
+            .contains("~/.gemini/antigravity/bin/")
+    );
+    assert!(descriptor.caveats[3].body.contains("keychain"));
+}
+
+#[test]
+fn the_settings_page_is_valid_and_leaves_the_defaults_to_antigravity() {
+    let f = Fixture::new();
+    let schema = f.agent.settings_schema(&f.ctx()).unwrap();
+    schema.validate().unwrap();
+    let defaults = schema.defaults();
+    assert!(schema.check_values(&defaults).is_empty());
+    assert!(schema.session_options(&defaults).is_empty());
+    assert_eq!(
+        schema.field("model").unwrap().session_option_key.as_deref(),
+        Some("model")
+    );
+    assert_eq!(
+        schema
+            .field("thinking_level")
+            .unwrap()
+            .session_option_key
+            .as_deref(),
+        Some("reasoning_effort")
+    );
+    assert!(
+        schema.field("mode").is_none(),
+        "the sandbox mode decides the mode"
+    );
+    let chosen = [
+        ("model".to_owned(), json!("gemini-4-neon")),
+        ("thinking_level".to_owned(), json!("extra_high")),
+    ]
+    .into_iter()
+    .collect();
+    assert!(schema.check_values(&chosen).is_empty());
+
+    let shown = serde_json::to_string(&schema).unwrap();
+    assert!(shown.contains(&f.home().display().to_string()), "{shown}");
+}
+
+#[test]
+fn nothing_starts_before_antigravity_is_installed() {
+    let f = Fixture::new();
+    let status = f.agent.status(&f.ctx()).unwrap();
+    assert_eq!(status.install.usable_version(), None);
+    assert!(matches!(status.auth, AuthStatus::Unknown { .. }));
+    assert!(!status.available_models.is_empty());
+
+    let opened = f.agent.open_session(
+        &f.ctx(),
+        f.request(SandboxMode::WorkspaceWrite),
+        Arc::new(RecordingSessionCallbacks::new()),
+        &CancelToken::new(),
+    );
+    assert!(matches!(opened, Err(AgentError::NotInstalled { .. })));
+    assert!(f.fake.spawned().is_empty());
+}
+
+#[test]
+fn sessions_run_in_a_private_home_with_bruks_instructions_in_the_meta() {
+    let f = Fixture::new();
+    let program = f.install(VERSION);
+    fs::write(f.workspace.path().join("GEMINI.md"), "Use tabs.").unwrap();
+
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let request = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_system_instructions("You are the triage step.")
+        .with_model("gemini-4-neon")
+        .with_reasoning_effort("xhigh")
+        .with_mcp_server(stdio("linear"));
+    let session = f.open(request, &callbacks);
+
+    // The process: Bruk's GEMINI_HOME (or nothing), the session's environment, and none of the
+    // variables that would undo the isolation.
+    let spec = f.server_spec(0);
+    assert_eq!(spec.program, program);
+    assert_eq!(spec.current_dir.as_deref(), Some(f.workspace.path()));
+    assert_eq!(
+        spec.env_mode,
+        ProcessEnvMode::Session(SessionEnvToken::new("run-1/step-1"))
+    );
+    assert_eq!(spec.env["GEMINI_HOME"], f.home().display().to_string());
+    assert!(spec.required_env.iter().any(|name| name == "GEMINI_HOME"));
+    for name in home::REMOVED_ENV {
+        assert!(spec.removes_var(name), "{name}");
+    }
+    assert!(!spec.env.contains_key("HOME"), "HOME stays the user's");
+
+    // `session/new`: Bruk's instructions where the server reads them, not ACP's `systemPrompt`,
+    // and not the repository's GEMINI.md, which the server loads itself; and the session's MCP
+    // servers, which it would never read from the repository.
+    let new = &f.fake.received("session/new")[0];
+    assert!(new.get("systemPrompt").is_none());
+    let append = new["_meta"]["antigravity"]["systemPrompt"]["append"]
+        .as_str()
+        .unwrap();
+    assert!(append.contains("You are the triage step."), "{append}");
+    assert!(!append.contains("Use tabs."), "{append}");
+    assert_eq!(new["mcpServers"][0]["name"], "linear");
+
+    // Then the mode, the model and the thinking level, in Antigravity's words.
+    let set = f.config_set();
+    for wanted in [
+        ("mode", json!("default")),
+        ("model", json!("gemini-4-neon")),
+        ("thinking_level", json!("extra_high")),
+    ] {
+        assert!(
+            set.contains(&(wanted.0.to_owned(), wanted.1.clone())),
+            "{wanted:?} not in {set:?}"
+        );
+    }
+    // `auto_edit` approves every edit without asking, so it isn't offered.
+    let mode = session
+        .config_options()
+        .into_iter()
+        .find(|option| option.id == "mode")
+        .unwrap();
+    let modes: Vec<_> = mode
+        .choices
+        .iter()
+        .map(|choice| choice.value.as_str())
+        .collect();
+    assert_eq!(modes, ["default", "yolo"]);
+
+    // The workspace is listed as untrusted, so its hooks don't run and nothing asks.
+    let workspace = f.workspace.path().canonicalize().unwrap();
+    assert_eq!(
+        read_json(f.trust_file()),
+        json!({ "trusted": [], "untrusted": [workspace.display().to_string()] })
+    );
+
+    session
+        .prompt(PromptRequest::text("hello"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(callbacks.message_text(), "You said: hello");
+    session.close().unwrap();
+}
+
+#[test]
+fn each_sandbox_mode_runs_in_the_mode_that_asks_about_what_bruk_decides() {
+    let f = Fixture::new();
+    f.install(VERSION);
+    for (mode, expected) in [
+        (SandboxMode::ReadOnly, "default"),
+        (SandboxMode::WorkspaceWrite, "default"),
+        (SandboxMode::FullAccess, "yolo"),
+    ] {
+        let session = f.open(f.request(mode), &Arc::new(RecordingSessionCallbacks::new()));
+        assert_eq!(
+            f.fake.session_option(session.session_id(), "mode"),
+            Some(json!(expected)),
+            "{mode:?}"
+        );
+        session.close().unwrap();
+    }
+    assert!(
+        !f.config_set()
+            .contains(&("mode".to_owned(), json!("auto_edit")))
+    );
+}
+
+#[test]
+fn reopened_sessions_get_their_mcp_servers_and_instructions_again() {
+    let f = Fixture::new();
+    f.install(VERSION);
+    let request = || {
+        f.request(SandboxMode::WorkspaceWrite)
+            .with_system_instructions("Chat with the user.")
+            .with_mcp_server(stdio("linear"))
+    };
+    let session = f.open(request(), &Arc::new(RecordingSessionCallbacks::new()));
+    let session_id = session.session_id().to_owned();
+    session.close().unwrap();
+
+    for (replay, method) in [(false, "session/resume"), (true, "session/load")] {
+        let reopened = f.open(
+            request()
+                .with_resume_session_id(session_id.clone())
+                .with_replay_history(replay),
+            &Arc::new(RecordingSessionCallbacks::new()),
+        );
+        let params = f.fake.received(method).pop().unwrap();
+        assert_eq!(params["mcpServers"][0]["name"], "linear", "{method}");
+        assert_eq!(
+            params["_meta"]["antigravity"]["systemPrompt"]["append"], "Chat with the user.",
+            "{method}"
+        );
+        reopened.close().unwrap();
+    }
+}
+
+#[test]
+fn every_workspace_stays_untrusted_and_nothing_is_trusted() {
+    let f = Fixture::new();
+    f.install(VERSION);
+    fs::create_dir_all(f.trust_file().parent().unwrap()).unwrap();
+    fs::write(
+        f.trust_file(),
+        r#"{"trusted": ["/Users/someone/trusted"], "untrusted": ["/Users/someone/other"]}"#,
+    )
+    .unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let first = f.open(
+        f.request(SandboxMode::ReadOnly),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    let second = f.open(
+        SessionStartRequest::new(
+            other.path(),
+            SandboxMode::ReadOnly,
+            SessionEnvToken::new("t"),
+        ),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    let mut untrusted = vec![
+        "/Users/someone/other".to_owned(),
+        "/Users/someone/trusted".to_owned(),
+        f.workspace
+            .path()
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string(),
+        other.path().canonicalize().unwrap().display().to_string(),
+    ];
+    untrusted.sort();
+    assert_eq!(
+        read_json(f.trust_file()),
+        json!({ "trusted": [], "untrusted": untrusted })
+    );
+    first.close().unwrap();
+    second.close().unwrap();
+}
+
+#[test]
+fn a_server_that_fails_to_start_fails_the_turn_so_bruk_offers_to_start_without_it() {
+    let fake = FakeAcpAgent::new().on_prompt(|turn| {
+        // As the server does: the failure as a message of its own, then the turn ends normally.
+        turn.message(MCP_FAILURE);
+        FakeTurnEnd::end_turn()
+    });
+    let f = Fixture::with(fake);
+    f.install(VERSION);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(
+        f.request(SandboxMode::WorkspaceWrite)
+            .with_mcp_server(stdio("ok"))
+            .with_mcp_server(stdio("broken")),
+        &callbacks,
+    );
+    let result = session.prompt(PromptRequest::text("go"), &CancelToken::new());
+    match result {
+        Err(AgentError::McpServerFailed {
+            server_name,
+            message,
+            blocks_session,
+        }) => {
+            assert_eq!(server_name, "broken");
+            assert!(blocks_session);
+            assert!(message.contains("failed to initialize"), "{message}");
+        }
+        other => panic!("expected the server's failure, got {other:?}"),
+    }
+    // The server's status, not part of the reply.
+    assert_eq!(callbacks.message_text(), "");
+    assert!(callbacks.events().iter().any(|event| matches!(
+        event,
+        AgentEvent::McpServerStatus { server_name, state: McpServerState::Failed, .. }
+            if server_name == "broken"
+    )));
+    session.close().unwrap();
+}
+
+#[test]
+fn an_old_failure_in_a_replayed_conversation_is_only_history() {
+    let f = Fixture::new();
+    f.install(VERSION);
+    f.fake
+        .add_session("sess-old", &[("user", "go"), ("agent", MCP_FAILURE)], 0.0);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(
+        f.request(SandboxMode::WorkspaceWrite)
+            .with_mcp_server(stdio("broken"))
+            .with_resume_session_id("sess-old")
+            .with_replay_history(true),
+        &callbacks,
+    );
+    assert_eq!(f.fake.received("session/load").len(), 1);
+    assert!(
+        !callbacks
+            .events()
+            .iter()
+            .any(|event| matches!(event, AgentEvent::McpServerStatus { .. })),
+        "{:?}",
+        callbacks.events()
+    );
+    // The server started this time, so the turn runs.
+    session
+        .prompt(PromptRequest::text("again"), &CancelToken::new())
+        .unwrap();
+    assert!(callbacks.message_text().ends_with("You said: again"));
+    session.close().unwrap();
+}
+
+#[test]
+fn a_message_about_a_server_the_session_doesnt_have_is_just_a_message() {
+    let fake = FakeAcpAgent::new().on_prompt(|turn| {
+        turn.message(MCP_FAILURE);
+        FakeTurnEnd::end_turn()
+    });
+    let f = Fixture::with(fake);
+    f.install(VERSION);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(
+        f.request(SandboxMode::WorkspaceWrite)
+            .with_mcp_server(stdio("ok")),
+        &callbacks,
+    );
+    session
+        .prompt(PromptRequest::text("go"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(callbacks.message_text(), MCP_FAILURE);
+    session.close().unwrap();
+}
+
+#[test]
+fn a_server_that_keeps_the_session_from_opening_is_named() {
+    let f = Fixture::with(FakeAcpAgent::new().failing_mcp_server("broken"));
+    f.install(VERSION);
+    let opened = f.agent.open_session(
+        &f.ctx(),
+        f.request(SandboxMode::WorkspaceWrite)
+            .with_mcp_server(stdio("broken")),
+        Arc::new(RecordingSessionCallbacks::new()),
+        &CancelToken::new(),
+    );
+    assert!(
+        matches!(
+            &opened,
+            Err(AgentError::McpServerFailed { server_name, blocks_session: true, .. })
+                if server_name == "broken"
+        ),
+        "{:?}",
+        opened.err()
+    );
+}
+
+#[test]
+fn signing_in_opens_the_google_page_and_sessions_then_start_with_that_method() {
+    let fake = FakeAcpAgent::new().with_auth(GOOGLE_LOGIN, AuthBehavior::prints_url(GOOGLE_URL));
+    let f = Fixture::with(fake);
+    f.install(VERSION);
+    f.host
+        .settings()
+        .set_value(SettingsScope::Global, "gcp_project", " my-project ");
+
+    // Before signing in: the methods the server offers, without the API key.
+    let before = f.agent.status(&f.ctx()).unwrap().auth;
+    assert!(matches!(before, AuthStatus::SignedOut { .. }), "{before:?}");
+    assert_eq!(
+        method_ids(&before),
+        [GOOGLE_LOGIN, ENTERPRISE_LOGIN, AGENT_PLATFORM]
+    );
+    // The status check ran in Bruk's home, with nothing from any project.
+    let probe = f.server_spec(0);
+    assert_eq!(probe.env_mode, ProcessEnvMode::Minimal);
+    assert_eq!(probe.current_dir.as_deref(), Some(f.home().as_path()));
+    assert_eq!(probe.env["GEMINI_HOME"], f.home().display().to_string());
+
+    let events = RecordingAuthEvents::new();
+    let status = f
+        .agent
+        .sign_in(
+            &f.ctx(),
+            SignInRequest::new(GOOGLE_LOGIN),
+            &events,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            &status,
+            AuthStatus::SignedIn { method_id: Some(method), shared_machine_wide: true, linked_login: false, .. }
+                if method == GOOGLE_LOGIN
+        ),
+        "{status:?}"
+    );
+    // The server only prints the page, so Bruk opens it.
+    assert_eq!(events.events(), [AuthEvent::open_url(GOOGLE_URL)]);
+    assert_eq!(
+        read_json(f.settings_file()),
+        json!({ "auth": { "type": GOOGLE_LOGIN }, "gcp": { "project": "my-project" } })
+    );
+    let after = f.agent.status(&f.ctx()).unwrap().auth;
+    assert!(
+        matches!(&after, AuthStatus::SignedIn { method_id: Some(method), shared_machine_wide: true, .. } if method == GOOGLE_LOGIN),
+        "{after:?}"
+    );
+
+    // Signing out logs out (machine-wide) and forgets the method; the project stays.
+    let out = f.agent.sign_out(&f.ctx()).unwrap();
+    assert!(matches!(out, AuthStatus::SignedOut { .. }));
+    assert_eq!(f.fake.received("logout").len(), 1);
+    assert_eq!(
+        read_json(f.settings_file()),
+        json!({ "gcp": { "project": "my-project" } })
+    );
+    assert!(matches!(
+        f.agent.status(&f.ctx()).unwrap().auth,
+        AuthStatus::SignedOut { .. }
+    ));
+}
+
+#[test]
+fn the_api_key_isnt_offered() {
+    let f = Fixture::new();
+    f.install(VERSION);
+    let result = f.agent.sign_in(
+        &f.ctx(),
+        SignInRequest::new(API_KEY),
+        &RecordingAuthEvents::new(),
+        &CancelToken::new(),
+    );
+    assert!(result.is_err(), "{result:?}");
+    assert!(f.fake.received("authenticate").is_empty());
+}
+
+#[test]
+fn settings_written_by_the_server_are_kept() {
+    let f = Fixture::new();
+    f.install(VERSION);
+    fs::create_dir_all(f.settings_file().parent().unwrap()).unwrap();
+    fs::write(
+        f.settings_file(),
+        r#"{"auth": {"type": "oauth-business"}, "gcp": {"project": "old", "location": "global"}}"#,
+    )
+    .unwrap();
+    f.host
+        .settings()
+        .set_value(SettingsScope::Global, "gcp_project", "new");
+    let session = f.open(
+        f.request(SandboxMode::ReadOnly),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    // The page's project replaces the old one, and a location the page doesn't have goes.
+    assert_eq!(
+        read_json(f.settings_file()),
+        json!({ "auth": { "type": "oauth-business" }, "gcp": { "project": "new" } })
+    );
+    session.close().unwrap();
+}
+
+#[test]
+fn pythons_start_up_warnings_stay_out_of_the_log() {
+    let fake = FakeAcpAgent::new()
+        .with_stderr_on_start(
+            "/tmp/agy_acp_server.par/google3/x.py:12: SyntaxWarning: invalid escape sequence '\\d'",
+        )
+        .with_stderr_on_start("  pattern = re.compile('\\d+')")
+        .with_stderr_on_start("listening on stdio");
+    let f = Fixture::with(fake);
+    f.install(VERSION);
+    let session = f.open(
+        f.request(SandboxMode::ReadOnly),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    eventually("the stderr line to be logged", || {
+        f.fake.log().contains("listening on stdio")
+    });
+    assert!(!f.fake.log().contains("SyntaxWarning"));
+    assert!(!f.fake.log().contains("re.compile"));
+    session.close().unwrap();
+}
