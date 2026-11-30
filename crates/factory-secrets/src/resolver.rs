@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc, Condvar, Mutex, RwLock,
+        Arc, Condvar, Mutex, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -286,16 +286,16 @@ impl SecretsCache for ChatSecretsCache {
 // Single-flight manager coalescing
 // ---------------------------------------------------------------------------------------------
 
-type CoalescedBatchResults = (
-    Instant,
-    BTreeMap<String, Result<SecretString, SecretFailure>>,
-);
+/// The values a finished batch resolved, by reference, and when it finished. Failures are never
+/// kept: a locked manager, a timeout or the leader's own cancellation says nothing about the next
+/// caller's attempt.
+type CoalescedBatchValues = (Instant, BTreeMap<String, SecretString>);
 
 struct SingleFlightEntry {
     in_flight: Mutex<bool>,
     cv: Condvar,
-    /// Short-lived coalesced results shared among callers that arrived while a batch was running.
-    recent: Mutex<Option<CoalescedBatchResults>>,
+    /// Short-lived values shared among callers that arrived while a batch was running.
+    recent: Mutex<Option<CoalescedBatchValues>>,
 }
 
 impl SingleFlightEntry {
@@ -305,6 +305,25 @@ impl SingleFlightEntry {
             cv: Condvar::new(),
             recent: Mutex::new(None),
         }
+    }
+}
+
+/// Held by the caller that is invoking a manager. Dropping it, when the batch returns or while a
+/// panic unwinds, releases leadership and wakes the waiting callers, so none of them waits on a
+/// batch that will never finish.
+struct SingleFlightLeader<'a> {
+    entry: &'a SingleFlightEntry,
+}
+
+impl Drop for SingleFlightLeader<'_> {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .entry
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *in_flight = false;
+        self.entry.cv.notify_all();
     }
 }
 
@@ -769,6 +788,11 @@ impl SecretResolver {
 
     /// Single-flight coalescing per manager so parallel runs starting concurrently do not trigger
     /// duplicate Touch ID prompts or colliding CLI calls.
+    ///
+    /// A caller reuses the values a batch resolved within [`SINGLE_FLIGHT_COALESCE_WINDOW`] only
+    /// when there's one for every reference it needs; otherwise it calls the manager itself with
+    /// its own cancellation token, so another caller's failure or cancellation never becomes its
+    /// result.
     fn resolve_manager_single_flight(
         &self,
         manager_id: &str,
@@ -787,7 +811,8 @@ impl SecretResolver {
             )
         };
 
-        // Wait if another thread is currently invoking this manager.
+        // Wait if another thread is currently invoking this manager. Only this caller's own
+        // cancellation ends the wait early.
         let mut guard = entry.in_flight.lock().expect("in_flight lock poisoned");
         while *guard {
             if cancel.is_cancelled() {
@@ -804,42 +829,41 @@ impl SecretResolver {
             guard = new_guard;
         }
 
-        // Check if the just-completed leader already resolved all the refs we need.
+        // Reuse what the just-completed leader resolved when it has a value for every ref we need.
         {
             let recent = entry.recent.lock().expect("recent lock poisoned");
-            if let Some((at, map)) = recent.as_ref()
+            if let Some((at, values)) = recent.as_ref()
                 && at.elapsed() <= SINGLE_FLIGHT_COALESCE_WINDOW
-                && refs.iter().all(|r| map.contains_key(r))
+                && refs.iter().all(|r| values.contains_key(r))
             {
-                let mut out = BTreeMap::new();
-                for r in refs {
-                    if let Some(val) = map.get(r) {
-                        out.insert(r.clone(), val.clone());
-                    }
-                }
-                return out;
+                return refs
+                    .iter()
+                    .map(|r| (r.clone(), Ok(values[r].clone())))
+                    .collect();
             }
         }
 
-        // Become the leader for this manager.
+        // Become the leader for this manager until `leader` is dropped, even by a panic.
         *guard = true;
         drop(guard);
+        let leader = SingleFlightLeader { entry: &entry };
 
         let ref_slices: Vec<&str> = refs.iter().map(String::as_str).collect();
         let resolved = manager.resolve(&ref_slices, cancel);
 
-        // Publish results briefly for any follower waiting on the same refs (e.g. concurrent runs).
+        // Publish the values, never the failures, briefly for any follower waiting on the same
+        // refs (e.g. concurrent runs).
         {
+            let values = resolved
+                .iter()
+                .filter_map(|(r, res)| res.as_ref().ok().map(|val| (r.clone(), val.clone())))
+                .collect();
             let mut recent = entry.recent.lock().expect("recent lock poisoned");
-            *recent = Some((Instant::now(), resolved.clone()));
+            *recent = Some((Instant::now(), values));
         }
 
         // Release leadership and wake waiting threads.
-        {
-            let mut guard = entry.in_flight.lock().expect("in_flight lock poisoned");
-            *guard = false;
-            entry.cv.notify_all();
-        }
+        drop(leader);
 
         resolved
     }
@@ -1199,12 +1223,18 @@ mod tests {
         );
     }
 
-    struct CountingManager {
+    type ManagerScript =
+        dyn Fn(usize, &CancellationToken) -> Result<SecretString, SecretFailure> + Send + Sync;
+
+    /// A manager whose every reference gets what `script` returns for the call's index (0 for the
+    /// first call).
+    struct ScriptedManager {
         id: ManagerId,
         calls: Arc<AtomicUsize>,
+        script: Box<ManagerScript>,
     }
 
-    impl SecretManager for CountingManager {
+    impl SecretManager for ScriptedManager {
         fn id(&self) -> &ManagerId {
             &self.id
         }
@@ -1214,17 +1244,12 @@ mod tests {
         fn resolve(
             &self,
             refs: &[&str],
-            _: &CancellationToken,
+            cancel: &CancellationToken,
         ) -> BTreeMap<String, Result<SecretString, SecretFailure>> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(80));
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let result = (self.script)(call, cancel);
             refs.iter()
-                .map(|r| {
-                    (
-                        (*r).to_owned(),
-                        Ok(SecretString::from("coalesced_secret_val".to_owned())),
-                    )
-                })
+                .map(|r| ((*r).to_owned(), result.clone()))
                 .collect()
         }
         fn validate_reference(&self, _: &str) -> Result<(), String> {
@@ -1232,12 +1257,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn single_flight_coalesces_concurrent_manager_calls() {
+    /// A resolver for project 1 with one `LINEAR_TOKEN` secret read from a scripted "1password"
+    /// manager, and that manager's call counter.
+    fn scripted_manager_resolver(
+        script: impl Fn(usize, &CancellationToken) -> Result<SecretString, SecretFailure>
+        + Send
+        + Sync
+        + 'static,
+    ) -> (Arc<SecretResolver>, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
-        let mgr = Arc::new(CountingManager {
+        let mgr = Arc::new(ScriptedManager {
             id: "1password".to_owned(),
             calls: Arc::clone(&calls),
+            script: Box::new(script),
         });
         let snap = SecretsMetadataSnapshot {
             db_instance_id: "db1".to_owned(),
@@ -1263,6 +1295,36 @@ mod tests {
         };
         let resolver = Arc::new(SecretResolver::new(Arc::new(MemoryStore::new()), snap));
         resolver.register_custom_manager(mgr);
+        (resolver, calls)
+    }
+
+    fn secret_value(value: &str) -> Result<SecretString, SecretFailure> {
+        Ok(SecretString::from(value.to_owned()))
+    }
+
+    fn resolved_token(out: &ResolvedSecrets) -> &str {
+        out.values
+            .get("LINEAR_TOKEN")
+            .unwrap_or_else(|| panic!("LINEAR_TOKEN didn't resolve: {:?}", out.failures))
+            .value
+            .expose_secret()
+    }
+
+    /// Waits until the manager has been called `n` times.
+    fn wait_for_calls(calls: &AtomicUsize, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while calls.load(Ordering::SeqCst) < n {
+            assert!(Instant::now() < deadline, "manager wasn't called {n} times");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn single_flight_coalesces_concurrent_manager_calls() {
+        let (resolver, calls) = scripted_manager_resolver(|_, _| {
+            std::thread::sleep(Duration::from_millis(80));
+            secret_value("coalesced_secret_val")
+        });
 
         let r1 = Arc::clone(&resolver);
         let r2 = Arc::clone(&resolver);
@@ -1291,5 +1353,115 @@ mod tests {
             1,
             "concurrent runs should coalesce into 1 manager call"
         );
+    }
+
+    #[test]
+    fn single_flight_never_reuses_a_failure() {
+        let (resolver, calls) = scripted_manager_resolver(|call, _| {
+            if call == 0 {
+                Err(SecretFailure::ManagerLocked {
+                    manager: "1password".to_owned(),
+                    detail: "locked".to_owned(),
+                })
+            } else {
+                secret_value("unlocked_secret_val")
+            }
+        });
+        let resolve =
+            || resolver.resolve_for_execution(1, &mut NoopSecretsCache, &CancellationToken::new());
+
+        let locked = resolve();
+        assert!(matches!(
+            locked.failures.get("LINEAR_TOKEN"),
+            Some(SecretFailure::ManagerLocked { .. })
+        ));
+
+        // Within the coalescing window the lock isn't reused: the manager is asked again, and the
+        // value it then returns is shared.
+        assert_eq!(resolved_token(&resolve()), "unlocked_secret_val");
+        assert_eq!(resolved_token(&resolve()), "unlocked_secret_val");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn single_flight_follower_outlives_a_cancelled_leader() {
+        let (resolver, calls) = scripted_manager_resolver(|call, cancel| {
+            if call == 0 {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !cancel.is_cancelled() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(SecretFailure::Cancelled)
+            } else {
+                secret_value("follower_secret_val")
+            }
+        });
+
+        let leader_cancel = CancellationToken::new();
+        let leader = {
+            let resolver = Arc::clone(&resolver);
+            let cancel = leader_cancel.clone();
+            std::thread::spawn(move || {
+                resolver.resolve_for_execution(1, &mut NoopSecretsCache, &cancel)
+            })
+        };
+        wait_for_calls(&calls, 1);
+        let follower = {
+            let resolver = Arc::clone(&resolver);
+            std::thread::spawn(move || {
+                resolver.resolve_for_execution(1, &mut NoopSecretsCache, &CancellationToken::new())
+            })
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        leader_cancel.cancel();
+
+        let leader_out = leader.join().unwrap();
+        assert_eq!(
+            leader_out.failures.get("LINEAR_TOKEN"),
+            Some(&SecretFailure::Cancelled)
+        );
+        let follower_out = follower.join().unwrap();
+        assert_eq!(resolved_token(&follower_out), "follower_secret_val");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn single_flight_releases_waiters_when_the_leader_panics() {
+        let (resolver, calls) = scripted_manager_resolver(|call, _| {
+            if call == 0 {
+                std::thread::sleep(Duration::from_millis(80));
+                panic!("manager panicked");
+            }
+            secret_value("after_panic_secret_val")
+        });
+
+        let leader = {
+            let resolver = Arc::clone(&resolver);
+            std::thread::spawn(move || {
+                resolver.resolve_for_execution(1, &mut NoopSecretsCache, &CancellationToken::new())
+            })
+        };
+        wait_for_calls(&calls, 1);
+        let follower_cancel = CancellationToken::new();
+        let follower = {
+            let resolver = Arc::clone(&resolver);
+            let cancel = follower_cancel.clone();
+            std::thread::spawn(move || {
+                resolver.resolve_for_execution(1, &mut NoopSecretsCache, &cancel)
+            })
+        };
+
+        // A follower left waiting on a leader that never finished would only return once
+        // cancelled, without a value.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !follower.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        follower_cancel.cancel();
+
+        assert!(leader.join().is_err(), "the leader should have panicked");
+        let follower_out = follower.join().unwrap();
+        assert_eq!(resolved_token(&follower_out), "after_panic_secret_val");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
