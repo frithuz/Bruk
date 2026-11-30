@@ -508,6 +508,39 @@ fn provider_and_model_card() -> impl IntoElement {
 fn provider_radio_group() -> impl IntoElement {
     view().test_id("chat-new-provider").child(dynamic(|| {
         let providers = store::chat_provider_options();
+        if providers.is_empty() {
+            return view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    text("Add an agent in Settings \u{203a} Providers to start a chat.")
+                        .test_id("chat-new-no-agents")
+                        .flex_1()
+                        .text_size(px(12.5))
+                        .text_color(palette::text_muted()),
+                )
+                .child(
+                    button()
+                        .test_id("chat-new-add-agent")
+                        .accessibility_label("Add an Agent")
+                        .on_press(store::open_providers_preferences)
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(palette::border_color())
+                        .bg(palette::control_bg())
+                        .hover(|s| s.bg(palette::subtle_surface_bg()))
+                        .child(
+                            text("Add an Agent")
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette::text_primary()),
+                        ),
+                )
+                .into_element();
+        }
         let single = providers.len() <= 1;
         let mut row = view().flex_row().items_stretch().gap(px(8.0));
         for provider in providers {
@@ -837,8 +870,7 @@ fn model_picker() -> impl IntoElement {
                 format!("Default ({})", store::chat_default_model_label()),
             )];
             let options = store::chat_model_options();
-            // A model picked before the CLI's list loaded (or hidden by the family filter)
-            // stays choosable.
+            // A model picked before the agent's module listed its models stays choosable.
             if let Some(current) = store::chat_new_model()
                 && !options.iter().any(|(value, _)| *value == current)
             {
@@ -1560,11 +1592,6 @@ fn window_share(tokens: u64, window: u64) -> String {
 
 fn context_panel() -> impl IntoElement {
     let context = computed(store::active_chat_context);
-    let busy = move || {
-        context
-            .get()
-            .is_some_and(|c| c.loading || c.running || !c.has_session)
-    };
 
     view()
         .w(px(CONTEXT_PANEL_WIDTH))
@@ -1587,21 +1614,6 @@ fn context_panel() -> impl IntoElement {
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_primary()),
-                )
-                .child(
-                    button()
-                        .test_id("chat-context-refresh")
-                        .accessibility_label("Measure again")
-                        .disabled(busy)
-                        .on_press(store::refresh_active_chat_context)
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .rounded(px(6.0))
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .disabled_style(|s| s.opacity(0.4))
-                        .child(icons::sync_arrows(palette::text_subdued())),
                 )
                 .child(
                     button()
@@ -1637,48 +1649,16 @@ fn context_panel() -> impl IntoElement {
 
 fn context_body(context: ActiveChatContext) -> AnyElement {
     let Some(usage) = context.usage.clone() else {
-        let (message, retry) = if context.loading {
-            ("Measuring the context window…".to_owned(), false)
-        } else if let Some(error) = context.error.clone() {
-            (error, context.has_session)
-        } else if !context.has_session || context.running {
-            (
-                "Send a message to see how the agent's context window fills up.".to_owned(),
-                false,
-            )
+        let message = if !context.has_session || context.running {
+            "Send a message to see how the agent's context window fills up."
         } else {
-            ("Not measured yet.".to_owned(), true)
+            "The agent hasn't said how full its context window is yet."
         };
-        return view()
-            .gap(px(8.0))
-            .child(
-                text(message)
-                    .test_id("chat-context-status")
-                    .selectable(true)
-                    .text_size(px(12.0))
-                    .text_color(palette::text_subdued()),
-            )
-            .child(when(
-                move || retry,
-                || {
-                    button()
-                        .accessibility_label("Measure now")
-                        .on_press(store::refresh_active_chat_context)
-                        .self_start()
-                        .px(px(9.0))
-                        .py(px(4.5))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .child(
-                            text("Measure now")
-                                .text_size(px(11.5))
-                                .text_color(palette::text_primary()),
-                        )
-                },
-            ))
+        return text(message)
+            .test_id("chat-context-status")
+            .selectable(true)
+            .text_size(px(12.0))
+            .text_color(palette::text_subdued())
             .into_element();
     };
 
@@ -1693,12 +1673,7 @@ fn context_body(context: ActiveChatContext) -> AnyElement {
 
     let mut body = view()
         .gap(px(14.0))
-        .child(context_summary(
-            &usage,
-            context.loading,
-            context.running,
-            context.error.clone(),
-        ))
+        .child(context_summary(&usage, context.running))
         .child(table);
     if !deferred.is_empty() {
         body = body.child(
@@ -1730,13 +1705,7 @@ fn context_body(context: ActiveChatContext) -> AnyElement {
         "now" => "just now".to_owned(),
         ago => format!("{ago} ago"),
     };
-    notes.push(if usage.live && context.running {
-        "Updates live as the agent works; measured in full when the reply ends.".to_owned()
-    } else if usage.live {
-        format!("Last updated {ago}, while a reply ran.")
-    } else {
-        format!("Measured {ago} after the latest reply.")
-    });
+    notes.push(format!("Last reported by the agent {ago}."));
     body.child(
         text(notes.join(" "))
             .text_size(px(11.5))
@@ -1745,12 +1714,7 @@ fn context_body(context: ActiveChatContext) -> AnyElement {
     .into_element()
 }
 
-fn context_summary(
-    usage: &ChatContextUsage,
-    updating: bool,
-    running: bool,
-    error: Option<String>,
-) -> impl IntoElement {
+fn context_summary(usage: &ChatContextUsage, running: bool) -> impl IntoElement {
     let fraction = if usage.window_tokens == 0 {
         0.0
     } else {
@@ -1763,10 +1727,8 @@ fn context_summary(
     if let Some(model) = usage.model.as_ref() {
         detail.push(model.clone());
     }
-    if running && usage.live {
+    if running {
         detail.push("live".to_owned());
-    } else if updating {
-        detail.push("updating…".to_owned());
     }
     view()
         .gap(px(3.0))
@@ -1796,13 +1758,6 @@ fn context_summary(
                 }
             },
         ))
-        .child(match error {
-            Some(message) => text(message)
-                .text_size(px(11.5))
-                .text_color(palette::destructive_text())
-                .into_element(),
-            None => view().into_element(),
-        })
 }
 
 /// "4.2K of 200K tokens", or "4.2K tokens" before the window's size is known.

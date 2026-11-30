@@ -1,41 +1,29 @@
 //! Native macOS Preferences window (`⌘,`) with tabbed settings and provider account management.
 
-use factory_config::{CliAccount, ConnectionTestState, DefaultLandingView, PreferencesTab};
+use factory_config::{AgentAccount, DefaultLandingView, PreferencesTab};
 use factory_machines::{
     CoreUpdatePolicy, MachineAgentKind, MachineConnectionStatus, MachinePlatform, MachineRecord,
     SchemaCompatibility,
 };
-use factory_providers::format_reset_schedule_now;
 use factory_types::{
-    AppearanceMode, ClaudeModelOption, ClaudeQuotaReset, ClaudeUsageSummary, ClaudeUsageWindow,
-    DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, FontPreference, ProviderKind,
-    model_family_from_id,
+    AppearanceMode, DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, FontPreference, ProviderKind,
 };
 use nsh_base::{button, input};
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowPosition},
     element::desktop::{current_window, window},
-    file_dialog::OpenDialog,
     prelude::*,
 };
 
 use factory_store::{self as store, GeneralFlag};
 use factory_ui_kit::{icons, palette};
 
-use crate::{
-    agent_module_page::{AgentModulePageUi, agent_module_page, readiness},
-    claude_spawn_settings::{ClaudeSpawnUiState, claude_spawn_settings_card},
-    codex_spawn_settings::{CodexSpawnUiState, codex_spawn_settings_card},
-};
+use crate::agent_module_page::{AgentModulePageUi, agent_module_page, readiness};
 
 /// Active inline editor inside the Providers detail pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProviderEditor {
-    AddCodexAccount,
-    AddAntigravityAccount,
-    EditCliPath(String),
-    ChangeModel(String),
-    ConfirmRemove(String),
+    ConfirmRemove(ProviderKind),
 }
 
 /// Active inline editor or disclosure panel inside the Machines detail pane.
@@ -232,12 +220,6 @@ fn tab_icon(tab: PreferencesTab, color: impl IntoReactive<AdaptiveColor> + 'stat
 fn providers_tab() -> impl IntoElement {
     let active_editor: Signal<Option<ProviderEditor>> = signal(None);
     let add_menu_open = signal(false);
-
-    // Form draft signals for inline editors.
-    let draft_primary = signal(String::new());
-    let draft_model = signal(String::new());
-    let claude_spawn_ui = ClaudeSpawnUiState::new();
-    let codex_spawn_ui = CodexSpawnUiState::new();
     let module_ui = AgentModulePageUi::new();
 
     scroll().flex_1().bg(palette::canvas_bg()).child(
@@ -250,25 +232,12 @@ fn providers_tab() -> impl IntoElement {
                     .flex_row()
                     .items_start()
                     .gap(px(18.0))
-                    .child(providers_left_rail(
-                        active_editor,
-                        add_menu_open,
-                        draft_primary,
-                        draft_model,
-                    ))
-                    .child(providers_detail_column(
-                        active_editor,
-                        add_menu_open,
-                        draft_primary,
-                        draft_model,
-                        claude_spawn_ui,
-                        codex_spawn_ui,
-                        module_ui,
-                    )),
+                    .child(providers_left_rail(active_editor, add_menu_open))
+                    .child(providers_detail_column(active_editor, module_ui)),
             )
             .child(
                 text(
-                    "Claude, Codex and Antigravity use your existing system CLI logins on PATH (or a custom binary path if installed elsewhere).",
+                    "Bruk runs Claude, Codex and Antigravity through its agent modules, installing and updating each agent itself.",
                 )
                 .text_size(px(12.0))
                 .text_color(palette::text_muted()),
@@ -279,8 +248,6 @@ fn providers_tab() -> impl IntoElement {
 fn providers_left_rail(
     active_editor: Signal<Option<ProviderEditor>>,
     add_menu_open: Signal<bool>,
-    draft_primary: Signal<String>,
-    draft_model: Signal<String>,
 ) -> impl IntoElement {
     view()
         .w(px(236.0))
@@ -289,10 +256,6 @@ fn providers_left_rail(
         .child(dynamic(move || {
             let prefs = store::preferences();
             let selected_id = store::selected_provider_id();
-            let is_adding_account = matches!(
-                active_editor.get(),
-                Some(ProviderEditor::AddCodexAccount | ProviderEditor::AddAntigravityAccount)
-            );
 
             let mut card = view()
                 .rounded(px(10.0))
@@ -302,63 +265,39 @@ fn providers_left_rail(
                 .p(px(10.0))
                 .gap(px(10.0));
 
-            // Claude group
-            card = card
-                .child(provider_group_header(ProviderKind::Claude))
-                .child(provider_list_row(
-                    prefs.claude.id.clone(),
-                    ProviderKind::Claude.badge(),
-                    prefs.claude.display_name.clone(),
-                    prefs.agent_list_subtitle(&prefs.claude),
-                    selected_id == prefs.claude.id && !is_adding_account,
-                    active_editor,
-                    add_menu_open,
-                ));
-
-            // Codex group
-            card = card.child(provider_group_header(ProviderKind::Codex));
-            if let Some(codex) = &prefs.codex {
-                card = card.child(provider_list_row(
-                    codex.id.clone(),
-                    ProviderKind::Codex.badge(),
-                    codex.display_name.clone(),
-                    prefs.agent_list_subtitle(codex),
-                    selected_id == codex.id && !is_adding_account,
-                    active_editor,
-                    add_menu_open,
-                ));
-            } else {
-                card = card.child(
-                    text("No Codex account configured")
-                        .px(px(6.0))
-                        .py(px(4.0))
-                        .text_size(px(12.0))
-                        .text_color(palette::text_muted()),
-                );
+            let accounts = prefs.agent_accounts();
+            if accounts.is_empty() {
+                return card
+                    .child(
+                        text("No agents yet")
+                            .test_id("prefs-agents-empty")
+                            .px(px(6.0))
+                            .pt(px(4.0))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::text_primary()),
+                    )
+                    .child(
+                        text("Add Claude, Codex or Antigravity with Add Account.")
+                            .px(px(6.0))
+                            .pb(px(4.0))
+                            .text_size(px(12.0))
+                            .text_color(palette::text_muted()),
+                    );
             }
-
-            // Antigravity group
-            card = card.child(provider_group_header(ProviderKind::Antigravity));
-            if let Some(antigravity) = &prefs.antigravity {
-                card = card.child(provider_list_row(
-                    antigravity.id.clone(),
-                    ProviderKind::Antigravity.badge(),
-                    antigravity.display_name.clone(),
-                    prefs.agent_list_subtitle(antigravity),
-                    selected_id == antigravity.id && !is_adding_account,
-                    active_editor,
-                    add_menu_open,
-                ));
-            } else {
-                card = card.child(
-                    text("No Antigravity account configured")
-                        .px(px(6.0))
-                        .py(px(4.0))
-                        .text_size(px(12.0))
-                        .text_color(palette::text_muted()),
-                );
+            for account in accounts {
+                card =
+                    card.child(provider_group_header(account.provider))
+                        .child(provider_list_row(
+                            account.id.clone(),
+                            account.provider.badge(),
+                            account.display_name.clone(),
+                            prefs.agent_list_subtitle(account),
+                            selected_id == account.id,
+                            active_editor,
+                            add_menu_open,
+                        ));
             }
-
             card
         }))
         .child(
@@ -395,60 +334,33 @@ fn providers_left_rail(
                     move || add_menu_open.get(),
                     move || {
                         dynamic(move || {
-                            let has_codex = store::preferences().codex.is_some();
-                            let codex_option = if has_codex {
-                                menu_option_button("Manage Codex CLI account", move || {
-                                    add_menu_open.set(false);
-                                    active_editor.set(None);
-                                    store::select_provider("codex".to_owned());
-                                })
-                                .into_element()
-                            } else {
-                                menu_option_button("Add Codex CLI account...", move || {
-                                    add_menu_open.set(false);
-                                    store::clear_preferences_messages();
-                                    draft_primary.set("codex".to_owned());
-                                    draft_model.set("gpt-5.3-codex".to_owned());
-                                    active_editor.set(Some(ProviderEditor::AddCodexAccount));
-                                })
-                                .into_element()
-                            };
-                            let has_antigravity = store::preferences().antigravity.is_some();
-                            let antigravity_option = if has_antigravity {
-                                menu_option_button("Manage Antigravity CLI account", move || {
-                                    add_menu_open.set(false);
-                                    active_editor.set(None);
-                                    store::select_provider("antigravity".to_owned());
-                                })
-                                .into_element()
-                            } else {
-                                menu_option_button("Add Antigravity CLI account...", move || {
-                                    add_menu_open.set(false);
-                                    store::clear_preferences_messages();
-                                    draft_primary.set("agy".to_owned());
-                                    draft_model.set(
-                                        factory_providers::ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
-                                    );
-                                    active_editor.set(Some(ProviderEditor::AddAntigravityAccount));
-                                })
-                                .into_element()
-                            };
-
-                            view()
+                            let prefs = store::preferences();
+                            let mut menu = view()
                                 .w_full()
                                 .rounded(px(9.0))
                                 .border_1()
                                 .border_color(palette::border_color())
                                 .bg(palette::card_bg())
                                 .p(px(4.0))
-                                .gap(px(2.0))
-                                .child(menu_option_button("Manage Claude CLI account", move || {
+                                .gap(px(2.0));
+                            for provider in ProviderKind::ALL.iter().copied() {
+                                let added = prefs.agent_account_for(provider).is_some();
+                                let label = if added {
+                                    format!("Show {}", provider.label())
+                                } else {
+                                    format!("Add {}", provider.label())
+                                };
+                                menu = menu.child(menu_option_button(label, move || {
                                     add_menu_open.set(false);
                                     active_editor.set(None);
-                                    store::select_provider("claude".to_owned());
-                                }))
-                                .child(codex_option)
-                                .child(antigravity_option)
+                                    if added {
+                                        store::select_provider(provider.slug().to_owned());
+                                    } else {
+                                        store::add_agent_account(provider);
+                                    }
+                                }));
+                            }
+                            menu
                         })
                     },
                 )),
@@ -565,7 +477,7 @@ fn provider_list_row(
         )
 }
 
-fn menu_option_button(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+fn menu_option_button(label: String, on_press: impl Fn() + 'static) -> impl IntoElement {
     button()
         .on_press(on_press)
         .w_full()
@@ -585,11 +497,6 @@ fn menu_option_button(label: &'static str, on_press: impl Fn() + 'static) -> imp
 
 fn providers_detail_column(
     active_editor: Signal<Option<ProviderEditor>>,
-    add_menu_open: Signal<bool>,
-    draft_primary: Signal<String>,
-    draft_model: Signal<String>,
-    claude_spawn_ui: ClaudeSpawnUiState,
-    codex_spawn_ui: CodexSpawnUiState,
     module_ui: AgentModulePageUi,
 ) -> impl IntoElement {
     view()
@@ -597,737 +504,141 @@ fn providers_detail_column(
         .min_w(px(0.0))
         .gap(px(14.0))
         .child(dynamic(move || {
-            let editor = active_editor.get();
-            if editor == Some(ProviderEditor::AddCodexAccount) {
-                return add_cli_account_card(
-                    ProviderKind::Codex,
-                    active_editor,
-                    draft_primary,
-                    draft_model,
-                )
-                .into_element();
-            }
-            if editor == Some(ProviderEditor::AddAntigravityAccount) {
-                return add_cli_account_card(
-                    ProviderKind::Antigravity,
-                    active_editor,
-                    draft_primary,
-                    draft_model,
-                )
-                .into_element();
-            }
-
             let prefs = store::preferences();
             let selected_id = store::selected_provider_id();
-            if let Some(account) = prefs.cli_account(&selected_id).cloned() {
-                cli_account_detail_pane(
-                    account,
-                    active_editor,
-                    add_menu_open,
-                    draft_primary,
-                    draft_model,
-                    claude_spawn_ui,
-                    codex_spawn_ui,
-                    module_ui,
-                )
-            } else {
-                cli_account_detail_pane(
-                    prefs.claude,
-                    active_editor,
-                    add_menu_open,
-                    draft_primary,
-                    draft_model,
-                    claude_spawn_ui,
-                    codex_spawn_ui,
-                    module_ui,
-                )
+            let account = prefs
+                .agent_account(&selected_id)
+                .or_else(|| prefs.agent_accounts().first().copied())
+                .cloned();
+            match account {
+                Some(account) => agent_detail_pane(&account, active_editor, module_ui),
+                None => agents_empty_pane().into_element(),
             }
         }))
 }
 
-fn add_cli_account_card(
-    provider: ProviderKind,
-    active_editor: Signal<Option<ProviderEditor>>,
-    draft_binary: Signal<String>,
-    draft_model: Signal<String>,
-) -> impl IntoElement {
-    let is_antigravity = provider == ProviderKind::Antigravity;
-    let label = provider.label();
-    let slug = provider.slug();
-    let (binary_placeholder, model_placeholder) = if is_antigravity {
-        ("agy", factory_providers::ANTIGRAVITY_DEFAULT_MODEL)
-    } else {
-        ("codex", "gpt-5.3-codex")
-    };
-    let submit = move || {
-        let binary = draft_binary.get_untracked();
-        let model = draft_model.get_untracked();
-        let added = if is_antigravity {
-            store::add_antigravity_account(&binary, &model)
-        } else {
-            store::add_codex_account(&binary, &model)
-        };
-        if added {
-            active_editor.set(None);
-        }
-    };
-
-    view()
-        .gap(px(12.0))
+/// What the detail column shows before any agent is added.
+fn agents_empty_pane() -> impl IntoElement {
+    grouped_card("Agents")
+        .child(card_divider())
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(detail_badge(provider.badge()))
+                .px(px(16.0))
+                .py(px(14.0))
+                .gap(px(6.0))
                 .child(
-                    view()
-                        .gap(px(1.5))
-                        .child(
-                            text(format!("Add {label} CLI account"))
-                                .text_size(px(15.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::text_primary()),
-                        )
-                        .child(
-                            text(format!(
-                                "Uses your existing system {label} CLI login on PATH (or a custom binary path)",
-                            ))
-                            .text_size(px(12.0))
-                            .text_color(palette::text_muted()),
-                        ),
+                    text("Add an agent to run workflow steps and chats.")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    text("Choose Add Account, then Claude, Codex or Antigravity. Bruk installs the agent and signs it in from its page here.")
+                        .text_size(px(12.0))
+                        .text_color(palette::text_muted()),
                 ),
-        )
-        .child(
-            grouped_card(&format!("{label} CLI")).child(card_divider()).child(
-                view()
-                    .p(px(16.0))
-                    .gap(px(12.0))
-                    .child(form_field(
-                        "CLI binary",
-                        input()
-                            .test_id(&format!("prefs-new-{slug}-binary"))
-                            .value(move || draft_binary.get())
-                            .on_change(move |v: &str| draft_binary.set(v.to_owned()))
-                            .placeholder(binary_placeholder)
-                            .app_class("font-mono")
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .border_1()
-                            .border_color(palette::border_color())
-                            .bg(palette::card_inset_bg())
-                            .rounded(px(7.0))
-                            .text_color(palette::text_primary()),
-                    ))
-                    .child(form_field(
-                        "Default model",
-                        input()
-                            .test_id(&format!("prefs-new-{slug}-model"))
-                            .value(move || draft_model.get())
-                            .on_change(move |v: &str| draft_model.set(v.to_owned()))
-                            .placeholder(model_placeholder)
-                            .app_class("font-mono")
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .border_1()
-                            .border_color(palette::border_color())
-                            .bg(palette::card_inset_bg())
-                            .rounded(px(7.0))
-                            .text_color(palette::text_primary()),
-                    ))
-                    .child(preferences_error_banner())
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(8.0))
-                            .child(secondary_button("Cancel", move || {
-                                store::clear_preferences_messages();
-                                active_editor.set(None);
-                            }))
-                            .child(
-                                button()
-                                    .test_id(&format!("prefs-new-{slug}-submit"))
-                                    .on_press(submit)
-                                    .px(px(13.0))
-                                    .py(px(6.0))
-                                    .rounded(px(7.0))
-                                    .bg(palette::nav_active_bg())
-                                    .active(|s| s.opacity(0.8))
-                                    .child(
-                                        text(format!("Add {label}"))
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette::nav_active_fg()),
-                                    ),
-                            ),
-                    ),
-            ),
         )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cli_account_detail_pane(
-    account: CliAccount,
+/// An agent's page: what its module reports (see [`crate::agent_module_page`]), the projects that
+/// use it, and a way to take it off the list.
+fn agent_detail_pane(
+    account: &AgentAccount,
     active_editor: Signal<Option<ProviderEditor>>,
-    add_menu_open: Signal<bool>,
-    draft_cli_path: Signal<String>,
-    draft_model: Signal<String>,
-    claude_spawn_ui: ClaudeSpawnUiState,
-    codex_spawn_ui: CodexSpawnUiState,
     module_ui: AgentModulePageUi,
 ) -> AnyElement {
     let provider = account.provider;
-    // An agent whose switch is on gets the page its module describes; the CLI's page stays for
-    // agents still on their CLI.
-    if factory_flags::agent_modules() && store::agent_module_switch(provider) {
-        return module_detail_pane(&account, module_ui);
-    }
-    let is_claude = provider == ProviderKind::Claude;
-    let is_codex = provider == ProviderKind::Codex;
-    // Codex and Antigravity are registered on request, so they can be removed again.
-    let is_removable = matches!(provider, ProviderKind::Codex | ProviderKind::Antigravity);
     let provider_slug = provider.slug();
-    let account_id_model = account.id.clone();
-    let account_id_remove = account.id.clone();
-    let account_id_path = account.id.clone();
-    let account_id_path_cta = account.id.clone();
-    let current_model = account.default_model.clone();
-    let current_custom_path = account.custom_cli_path.clone().unwrap_or_default();
-    let current_custom_path_cta = current_custom_path.clone();
-    let has_custom_path = account.custom_cli_path.is_some();
-    let connected = account.connected;
-    let binary_found = account.binary_found;
-    let uses_system_login = account.uses_system_login;
-    let is_changing_model =
-        active_editor.get() == Some(ProviderEditor::ChangeModel(account.id.clone()));
-    let is_editing_cli_path =
-        active_editor.get() == Some(ProviderEditor::EditCliPath(account.id.clone()));
-    let is_confirming_remove =
-        active_editor.get() == Some(ProviderEditor::ConfirmRemove(account.id.clone()));
-
-    let total_available_models = account.available_models.len();
-    let visible_models = account.visible_available_models();
-    let model_families: Vec<(String, bool)> = account
-        .available_model_families()
-        .into_iter()
-        .map(|family| {
-            let visible = account.is_model_family_visible(&family);
-            (family, visible)
-        })
-        .collect();
-    let has_model_families = !model_families.is_empty();
-    let hidden_family_names: Vec<String> = model_families
-        .iter()
-        .filter(|(_, visible)| !*visible)
-        .map(|(family, _)| family.clone())
-        .collect();
-    let usage_summary = account.usage.clone();
-    let usage_warning = account.usage_warning.clone();
-
-    let model_presets: Vec<&'static str> = match provider {
-        ProviderKind::Claude => ["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"]
-            .into_iter()
-            .filter(|id| {
-                model_family_from_id(id)
-                    .map(|family| account.is_model_family_visible(&family))
-                    .unwrap_or(true)
-            })
-            .collect(),
-        ProviderKind::Codex => ["gpt-5.3-codex", "gpt-5.2-codex", "o4-mini"]
-            .into_iter()
-            .filter(|id| {
-                model_family_from_id(id)
-                    .map(|family| account.is_model_family_visible(&family))
-                    .unwrap_or(true)
-            })
-            .collect(),
-        ProviderKind::Antigravity => [
-            "gemini-4-neon-medium",
-            "gemini-4-neon-high",
-            "gemini-3.8-flash-medium",
-        ]
-        .into_iter()
-        .filter(|id| {
-            model_family_from_id(id)
-                .map(|family| account.is_model_family_visible(&family))
-                .unwrap_or(true)
-        })
-        .collect(),
-    };
-
+    let is_confirming_remove = active_editor.get() == Some(ProviderEditor::ConfirmRemove(provider));
     let projects_display = if account.used_by_projects.is_empty() {
         "None".to_owned()
     } else {
         account.used_by_projects.join(" · ")
     };
-
-    let account_display = if connected {
-        if account.email.is_empty() {
-            "Signed in".to_owned()
-        } else {
-            account.email.clone()
-        }
-    } else if !binary_found {
-        "CLI not found".to_owned()
-    } else {
-        "Not signed in".to_owned()
-    };
-
-    let subscription_display = if connected && !account.plan.trim().is_empty() {
-        account.plan.clone()
-    } else {
-        "—".to_owned()
-    };
-
-    let cli_binary_row: AnyElement = {
-        let binary_text = if binary_found {
-            account.cli_binary.clone()
-        } else if let Some(custom) = &account.custom_cli_path {
-            format!("{custom} (not found)")
-        } else {
-            "Not found on default PATH".to_owned()
-        };
-        let path_badge_label = if has_custom_path {
-            "Custom"
-        } else if binary_found {
-            "PATH"
-        } else {
-            ""
-        };
-        let edit_btn_label = if binary_found {
-            "Change..."
-        } else {
-            "Set Path..."
-        };
-        let path_edit_test_id = format!("prefs-{provider_slug}-path-edit");
-
-        view()
-            .gap(px(8.0))
-            .px(px(16.0))
-            .py(px(11.0))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(12.0))
-                            .child(row_label("CLI binary"))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex_row()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap(px(6.0))
-                                    .child(
-                                        text(binary_text)
-                                            .app_class("font-mono")
-                                            .text_size(px(12.5))
-                                            .text_color(if binary_found {
-                                                palette::text_primary()
-                                            } else {
-                                                palette::destructive_text()
-                                            }),
-                                    )
-                                    .child(when(
-                                        move || !path_badge_label.is_empty(),
-                                        move || {
-                                            view()
-                                                .px(px(6.0))
-                                                .py(px(1.5))
-                                                .rounded(px(4.5))
-                                                .border_1()
-                                                .border_color(palette::border_color())
-                                                .bg(palette::card_inset_bg())
-                                                .child(
-                                                    text(path_badge_label)
-                                                        .text_size(px(10.5))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(palette::text_secondary()),
-                                                )
-                                        },
-                                    )),
-                            ),
-                    )
-                    .child(
-                        button()
-                            .test_id(&path_edit_test_id)
-                            .on_press(move || {
-                                add_menu_open.set(false);
-                                store::clear_preferences_messages();
-                                draft_cli_path.set(current_custom_path.clone());
-                                active_editor.set(Some(ProviderEditor::EditCliPath(
-                                    account_id_path.clone(),
-                                )));
-                            })
-                            .px(px(12.0))
-                            .py(px(5.5))
-                            .rounded(px(7.0))
-                            .border_1()
-                            .border_color(palette::border_color())
-                            .bg(palette::control_bg())
-                            .hover(|s| s.bg(palette::subtle_surface_bg()))
-                            .active(|s| s.opacity(0.8))
-                            .child(
-                                text(edit_btn_label)
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette::text_primary()),
-                            ),
-                    ),
-            )
-            .child(when(
-                move || is_editing_cli_path,
-                move || cli_path_editor(provider, draft_cli_path, has_custom_path, active_editor),
-            ))
-            .into_element()
-    };
-
-    let remove_test_id = format!("prefs-{provider_slug}-remove");
-    let remove_account_button = move || {
-        let remove_id = account_id_remove.clone();
-        button()
-            .test_id(&remove_test_id)
-            .on_press(move || {
-                add_menu_open.set(false);
-                store::clear_preferences_messages();
-                active_editor.set(Some(ProviderEditor::ConfirmRemove(remove_id.clone())));
-            })
-            .px(px(12.0))
-            .py(px(6.0))
-            .rounded(px(7.0))
-            .border_1()
-            .border_color(palette::border_color())
-            .bg(palette::control_bg())
-            .hover(|s| s.bg(palette::subtle_surface_bg()))
-            .active(|s| s.opacity(0.8))
-            .child(
-                text("Remove...")
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette::destructive_text()),
-            )
-    };
-
-    let bottom_actions: AnyElement = {
-        let mut row = view().flex_row().items_center().gap(px(8.0));
-        if connected {
-            let status_copy = if uses_system_login {
-                format!("Using your existing system {} CLI login.", provider.label())
-            } else {
-                format!("Signed in to {} CLI.", provider.label())
-            };
-            row = row.child(
-                text(status_copy)
-                    .text_size(px(12.0))
-                    .text_color(palette::text_muted()),
-            );
-        } else if binary_found {
-            let sign_in_test_id = format!("prefs-{provider_slug}-sign-in");
-            let sign_in_busy = move || match provider {
-                ProviderKind::Claude => store::claude_sign_in_in_progress(),
-                ProviderKind::Antigravity => store::antigravity_sign_in_in_progress(),
-                _ => store::codex_sign_in_in_progress(),
-            };
-            row = row.child(
-                button()
-                    .test_id(&sign_in_test_id)
-                    .disabled(sign_in_busy)
-                    .on_press(move || match provider {
-                        ProviderKind::Claude => store::sign_in_claude(),
-                        ProviderKind::Antigravity => store::sign_in_antigravity(),
-                        _ => store::sign_in_codex(),
-                    })
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .rounded(px(7.0))
-                    .bg(palette::nav_active_bg())
-                    .active(|s| s.opacity(0.8))
-                    .disabled_style(|s| s.opacity(0.5))
-                    .child(
-                        text(move || {
-                            if sign_in_busy() {
-                                "Signing in...".to_owned()
-                            } else {
-                                "Sign In".to_owned()
-                            }
-                        })
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::nav_active_fg()),
-                    ),
-            );
-        } else {
-            let set_path_test_id = format!("prefs-{provider_slug}-set-path-cta");
-            let set_path_label = format!("Set {} Path...", provider.label());
-            row = row.child(
-                button()
-                    .test_id(&set_path_test_id)
-                    .on_press(move || {
-                        add_menu_open.set(false);
-                        store::clear_preferences_messages();
-                        draft_cli_path.set(current_custom_path_cta.clone());
-                        active_editor.set(Some(ProviderEditor::EditCliPath(
-                            account_id_path_cta.clone(),
-                        )));
-                    })
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .rounded(px(7.0))
-                    .bg(palette::nav_active_bg())
-                    .active(|s| s.opacity(0.8))
-                    .child(
-                        text(set_path_label)
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::nav_active_fg()),
-                    ),
-            );
-        }
-
-        if is_removable {
-            row = row.child(remove_account_button());
-        }
-
-        row.into_element()
-    };
-
-    view()
-        .gap(px(14.0))
-        .child(detail_header(
-            account.provider.badge(),
-            account.display_name.clone(),
-            account.header_subtitle(),
-            &account.test_state,
-            "CLI works",
-        ))
-        .child(
-            grouped_card("CLI Account")
-                .child(card_divider())
-                .child(static_row("Account", account_display, false))
-                .child(card_divider())
-                .child(static_row("Subscription", subscription_display, false))
-                .child(card_divider())
-                .child(cli_binary_row)
-                .child(card_divider())
-                .child(static_row(
-                    "Config folder",
-                    account.config_dir.clone(),
-                    true,
-                )),
-        )
-        .child(when(
-            move || connected,
-            move || {
-                let loading = match provider {
-                    ProviderKind::Claude => store::claude_details_loading(),
-                    ProviderKind::Antigravity => store::antigravity_details_loading(),
-                    _ => store::codex_details_loading(),
-                };
-                cli_usage_card(
-                    provider,
-                    usage_summary.clone(),
-                    usage_warning.clone(),
-                    loading,
-                )
-            },
-        ))
-        .child(
-            grouped_card("Defaults for this provider")
-                .child(card_divider())
-                .child(
-                    view()
-                        .gap(px(8.0))
-                        .px(px(16.0))
-                        .py(px(11.0))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.0))
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(12.0))
-                                        .child(row_label("Model"))
-                                        .child(
-                                            text(account.default_model.clone())
-                                                .app_class("font-mono")
-                                                .text_size(px(12.5))
-                                                .text_color(palette::text_primary()),
-                                        ),
-                                )
-                                .child(
-                                    button()
-                                        .test_id("prefs-cli-model-change")
-                                        .on_press(move || {
-                                            add_menu_open.set(false);
-                                            store::clear_preferences_messages();
-                                            draft_model.set(current_model.clone());
-                                            active_editor.set(Some(ProviderEditor::ChangeModel(
-                                                account_id_model.clone(),
-                                            )));
-                                        })
-                                        .px(px(12.0))
-                                        .py(px(5.5))
-                                        .rounded(px(7.0))
-                                        .border_1()
-                                        .border_color(palette::border_color())
-                                        .bg(palette::control_bg())
-                                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                                        .active(|s| s.opacity(0.8))
-                                        .child(
-                                            text("Change...")
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(palette::text_primary()),
-                                        ),
-                                ),
-                        )
-                        .child(when(
-                            move || is_changing_model,
-                            move || {
-                                if total_available_models > 0 {
-                                    cli_dynamic_model_picker(
-                                        provider,
-                                        draft_model,
-                                        visible_models.clone(),
-                                        total_available_models,
-                                        hidden_family_names.clone(),
-                                        active_editor,
-                                    )
-                                    .into_element()
-                                } else {
-                                    model_picker_editor(draft_model, &model_presets, active_editor)
-                                        .into_element()
-                                }
-                            },
-                        )),
-                )
-                .child(when(
-                    move || has_model_families,
-                    move || {
-                        view()
-                            .child(card_divider())
-                            .child(cli_model_family_filter_row(
-                                provider,
-                                model_families.clone(),
-                            ))
-                    },
-                )),
-        )
-        .child(when(factory_flags::agent_modules, move || {
-            agent_module_card(provider)
-        }))
-        .child(when(
-            move || is_claude,
-            move || claude_spawn_settings_card(claude_spawn_ui),
-        ))
-        .child(when(
-            move || is_codex,
-            move || codex_spawn_settings_card(codex_spawn_ui),
-        ))
-        .child(
-            grouped_card("Used by")
-                .child(card_divider())
-                .child(static_row("Projects", projects_display, false)),
-        )
-        .child(preferences_error_banner())
-        .child(bottom_actions)
-        .child(when(
-            move || is_removable && is_confirming_remove,
-            move || {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .p(px(12.0))
-                    .rounded(px(9.0))
-                    .border_1()
-                    .border_color(palette::destructive_text())
-                    .bg(palette::card_bg())
-                    .child(
-                        text(format!(
-                            "Remove {} CLI account from Bruk?",
-                            provider.label()
-                        ))
-                        .text_size(px(12.5))
-                        .text_color(palette::text_primary()),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(secondary_button("Cancel", move || {
-                                active_editor.set(None);
-                            }))
-                            .child(
-                                button()
-                                    .test_id(&format!("prefs-{provider_slug}-confirm-remove"))
-                                    .on_press(move || {
-                                        if provider == ProviderKind::Antigravity {
-                                            store::remove_antigravity_account();
-                                        } else {
-                                            store::remove_codex_account();
-                                        }
-                                        active_editor.set(None);
-                                    })
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(7.0))
-                                    .bg(palette::destructive_text())
-                                    .active(|s| s.opacity(0.8))
-                                    .child(
-                                        text("Remove Account")
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette::nav_active_fg()),
-                                    ),
-                            ),
-                    )
-            },
-        ))
-        .child(preferences_feedback_caption())
-        .into_element()
-}
-
-/// The page of an agent that runs through its agent module: the switch, then what the module
-/// reports (see [`crate::agent_module_page`]).
-fn module_detail_pane(account: &CliAccount, module_ui: AgentModulePageUi) -> AnyElement {
-    let provider = account.provider;
-    let projects_display = if account.used_by_projects.is_empty() {
-        "None".to_owned()
-    } else {
-        account.used_by_projects.join(" · ")
-    };
-    view()
+    let mut pane = view()
         .gap(px(14.0))
         .child(module_detail_header(provider))
-        .child(agent_module_card(provider))
         .child(agent_module_page(provider, module_ui))
         .child(
             grouped_card("Used by")
                 .child(card_divider())
                 .child(static_row("Projects", projects_display, false)),
         )
-        .child(preferences_error_banner())
-        .child(preferences_feedback_caption())
-        .into_element()
+        .child(preferences_error_banner());
+    if !is_confirming_remove {
+        pane = pane.child(
+            view().flex_row().items_center().child(
+                button()
+                    .test_id(&format!("prefs-{provider_slug}-remove"))
+                    .on_press(move || {
+                        store::clear_preferences_messages();
+                        active_editor.set(Some(ProviderEditor::ConfirmRemove(provider)));
+                    })
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(palette::border_color())
+                    .bg(palette::control_bg())
+                    .hover(|s| s.bg(palette::subtle_surface_bg()))
+                    .active(|s| s.opacity(0.8))
+                    .child(
+                        text("Remove...")
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::destructive_text()),
+                    ),
+            ),
+        );
+    }
+    if is_confirming_remove {
+        pane = pane.child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .p(px(12.0))
+                .rounded(px(9.0))
+                .border_1()
+                .border_color(palette::destructive_text())
+                .bg(palette::card_bg())
+                .child(
+                    text(format!("Remove {} from Bruk?", provider.label()))
+                        .text_size(px(12.5))
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(secondary_button("Cancel", move || {
+                            active_editor.set(None);
+                        }))
+                        .child(
+                            button()
+                                .test_id(&format!("prefs-{provider_slug}-confirm-remove"))
+                                .on_press(move || {
+                                    store::remove_agent_account(provider);
+                                    active_editor.set(None);
+                                })
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .bg(palette::destructive_text())
+                                .active(|s| s.opacity(0.8))
+                                .child(
+                                    text("Remove")
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette::nav_active_fg()),
+                                ),
+                        ),
+                ),
+        );
+    }
+    pane.child(preferences_feedback_caption()).into_element()
 }
 
 fn module_detail_header(provider: ProviderKind) -> impl IntoElement {
@@ -1413,690 +724,6 @@ fn module_readiness(provider: ProviderKind, state: String, ready: bool) -> impl 
         )
 }
 
-fn cli_usage_card(
-    provider: ProviderKind,
-    usage: Option<ClaudeUsageSummary>,
-    warning: Option<String>,
-    loading: bool,
-) -> impl IntoElement {
-    let refresh_test_id = format!("prefs-{}-usage-refresh", provider.slug());
-    let mut card = view()
-        .rounded(px(10.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::card_bg())
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(16.0))
-                .py(px(9.0))
-                .child(
-                    text("Usage remaining")
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    button()
-                        .test_id(&refresh_test_id)
-                        .disabled(loading)
-                        .on_press(move || match provider {
-                            ProviderKind::Claude => store::refresh_claude_details_async(),
-                            ProviderKind::Antigravity => {
-                                store::refresh_antigravity_details_async();
-                            }
-                            _ => store::refresh_codex_details_async(),
-                        })
-                        .px(px(9.0))
-                        .py(px(3.5))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .active(|s| s.opacity(0.8))
-                        .disabled_style(|s| s.opacity(0.5))
-                        .child(
-                            text(if loading { "Refreshing..." } else { "Refresh" })
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::text_primary()),
-                        ),
-                ),
-        );
-
-    match usage {
-        Some(summary) if summary.rate_limits_available && !summary.windows.is_empty() => {
-            for window in &summary.windows {
-                card = card
-                    .child(card_divider())
-                    .child(cli_usage_window_row(window));
-            }
-            let resets = summary.upcoming_resets();
-            if !resets.is_empty() {
-                card = card
-                    .child(card_divider())
-                    .child(cli_quota_resets_section(&resets));
-            }
-            if let Some(extra) = summary.extra_usage_note {
-                card = card.child(card_divider()).child(
-                    view().px(px(16.0)).py(px(10.0)).child(
-                        text(extra)
-                            .text_size(px(12.0))
-                            .text_color(palette::text_muted()),
-                    ),
-                );
-            }
-        }
-        Some(_) => {
-            card = card.child(card_divider()).child(
-                view().px(px(16.0)).py(px(11.0)).child(
-                    text("Plan usage limits are not available for this authentication method.")
-                        .text_size(px(12.0))
-                        .text_color(palette::text_muted()),
-                ),
-            );
-        }
-        None if loading => {
-            card = card.child(card_divider()).child(
-                view().px(px(16.0)).py(px(11.0)).child(
-                    text(format!(
-                        "Checking remaining usage from {} CLI...",
-                        provider.label()
-                    ))
-                    .text_size(px(12.0))
-                    .text_color(palette::text_muted()),
-                ),
-            );
-        }
-        None => {
-            let msg = warning.unwrap_or_else(|| {
-                "Usage limits have not been loaded yet. Click Refresh to check.".to_owned()
-            });
-            card = card.child(card_divider()).child(
-                view().px(px(16.0)).py(px(11.0)).child(
-                    text(msg)
-                        .text_size(px(12.0))
-                        .text_color(palette::text_muted()),
-                ),
-            );
-        }
-    }
-
-    card
-}
-
-fn cli_usage_window_row(window: &ClaudeUsageWindow) -> impl IntoElement {
-    let remaining_fraction = (window.remaining_percent as f32 / 100.0).clamp(0.0, 1.0);
-    let tone_color = if window.remaining_percent <= 10 || window.severity == "critical" {
-        palette::destructive_text()
-    } else if window.remaining_percent <= 25 || window.severity == "warning" {
-        palette::warning_text()
-    } else {
-        palette::success_text()
-    };
-
-    view()
-        .px(px(16.0))
-        .py(px(11.0))
-        .gap(px(6.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    text(window.label.clone())
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            text(format!("{}% remaining", window.remaining_percent))
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .tabular_nums()
-                                .text_color(tone_color),
-                        )
-                        .child(
-                            text(format!("{}% used", window.used_percent))
-                                .text_size(px(11.5))
-                                .tabular_nums()
-                                .text_color(palette::text_muted()),
-                        ),
-                ),
-        )
-        .child(
-            view()
-                .w_full()
-                .h(px(6.0))
-                .rounded_full()
-                .bg(palette::card_inset_bg())
-                .overflow_hidden()
-                .flex_row()
-                .child(
-                    view()
-                        .h_full()
-                        .w(relative(remaining_fraction))
-                        .rounded_full()
-                        .bg(tone_color),
-                ),
-        )
-}
-
-fn cli_quota_resets_section(resets: &[ClaudeQuotaReset]) -> impl IntoElement {
-    let mut rows = view().gap(px(5.0));
-    for item in resets {
-        let formatted =
-            format_reset_schedule_now(&item.resets_at).unwrap_or_else(|| item.resets_at.clone());
-        rows = rows.child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    text(item.label.clone())
-                        .text_size(px(12.0))
-                        .text_color(palette::text_secondary()),
-                )
-                .child(
-                    text(formatted)
-                        .text_size(px(12.0))
-                        .tabular_nums()
-                        .text_color(palette::text_muted()),
-                ),
-        );
-    }
-
-    view()
-        .px(px(16.0))
-        .py(px(10.0))
-        .gap(px(6.0))
-        .child(
-            text("Quota resets")
-                .text_size(px(11.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette::text_secondary()),
-        )
-        .child(rows)
-}
-
-fn cli_model_family_filter_row(
-    provider: ProviderKind,
-    families: Vec<(String, bool)>,
-) -> impl IntoElement {
-    let provider_slug = provider.slug();
-    let mut checkboxes = view().flex_row().flex_wrap().gap(px(8.0));
-    for (family, checked) in families {
-        let family_for_press = family.clone();
-        let test_id = format!(
-            "prefs-{provider_slug}-family-{}",
-            family.to_ascii_lowercase()
-        );
-        let label_for_a11y = format!("{family} model family");
-        checkboxes = checkboxes.child(
-            button()
-                .test_id(&test_id)
-                .accessibility_label(label_for_a11y)
-                .on_press(move || match provider {
-                    ProviderKind::Claude => store::toggle_claude_model_family(&family_for_press),
-                    ProviderKind::Antigravity => {
-                        store::toggle_antigravity_model_family(&family_for_press);
-                    }
-                    _ => store::toggle_codex_model_family(&family_for_press),
-                })
-                .px(px(9.0))
-                .py(px(5.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(if checked {
-                    palette::card_selected_border()
-                } else {
-                    palette::border_color()
-                })
-                .bg(if checked {
-                    palette::card_selected_bg()
-                } else {
-                    palette::control_bg()
-                })
-                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                .active(|s| s.opacity(0.8))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            view()
-                                .w(px(14.0))
-                                .h(px(14.0))
-                                .rounded(px(3.5))
-                                .border_1()
-                                .border_color(if checked {
-                                    palette::nav_active_bg()
-                                } else {
-                                    palette::border_color()
-                                })
-                                .bg(if checked {
-                                    palette::nav_active_bg()
-                                } else {
-                                    palette::card_inset_bg()
-                                })
-                                .items_center()
-                                .justify_center()
-                                .child(when(
-                                    move || checked,
-                                    || icons::check(palette::nav_active_fg()),
-                                )),
-                        )
-                        .child(
-                            text(family)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if checked {
-                                    palette::text_primary()
-                                } else {
-                                    palette::text_muted()
-                                }),
-                        ),
-                ),
-        );
-    }
-
-    view()
-        .px(px(16.0))
-        .py(px(11.0))
-        .gap(px(8.0))
-        .child(
-            view()
-                .gap(px(2.0))
-                .child(
-                    text("Model Family Filter")
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    text("Uncheck a model family to hide it from the model selection view.")
-                        .text_size(px(11.5))
-                        .text_color(palette::text_muted()),
-                ),
-        )
-        .child(checkboxes)
-}
-
-fn cli_dynamic_model_picker(
-    provider: ProviderKind,
-    draft_model: Signal<String>,
-    models: Vec<ClaudeModelOption>,
-    total_count: usize,
-    hidden_families: Vec<String>,
-    active_editor: Signal<Option<ProviderEditor>>,
-) -> impl IntoElement {
-    let provider_label = provider.label();
-    let provider_slug = provider.slug();
-    let visible_count = models.len();
-    let caption = if hidden_families.is_empty() {
-        format!("Available from {provider_label} CLI ({total_count} models)")
-    } else {
-        format!(
-            "Showing {visible_count} of {total_count} models from {provider_label} CLI ({} hidden)",
-            hidden_families.join(", ")
-        )
-    };
-    let mut list = view().gap(px(4.0));
-    if models.is_empty() {
-        list = list.child(
-            text("All model families are hidden by your Model Family Filter. Check a family below to show models.")
-                .text_size(px(12.0))
-                .text_color(palette::text_muted()),
-        );
-    }
-    for option in models {
-        let value = option.value.clone();
-        let value_for_select = value.clone();
-        let value_for_check = value.clone();
-        let resolved_for_check = option.resolved_model.clone();
-        let meta_label = if option.value != option.resolved_model {
-            format!("{} · {}", option.value, option.resolved_model)
-        } else {
-            option.value.clone()
-        };
-        let description = option.description.clone();
-        let has_description = !description.is_empty();
-        let test_id = format!("prefs-{provider_slug}-model-{}", option.value);
-
-        list = list.child(
-            button()
-                .test_id(&test_id)
-                .on_press(move || draft_model.set(value_for_select.clone()))
-                .w_full()
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(move || {
-                    let current = draft_model.get();
-                    if current == value_for_check || current == resolved_for_check {
-                        palette::card_selected_border()
-                    } else {
-                        palette::border_color()
-                    }
-                })
-                .bg(move || {
-                    let current = draft_model.get();
-                    if current == value || current == option.resolved_model {
-                        palette::card_selected_bg()
-                    } else {
-                        palette::card_inset_bg()
-                    }
-                })
-                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                .child(
-                    view()
-                        .w_full()
-                        .gap(px(2.0))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(
-                                    text(option.display_name.clone())
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette::text_primary()),
-                                )
-                                .child(
-                                    text(meta_label)
-                                        .app_class("font-mono")
-                                        .text_size(px(11.0))
-                                        .text_color(palette::text_muted()),
-                                ),
-                        )
-                        .child(when(
-                            move || has_description,
-                            move || {
-                                text(description.clone())
-                                    .text_size(px(11.5))
-                                    .text_color(palette::text_muted())
-                            },
-                        )),
-                ),
-        );
-    }
-
-    view()
-        .pt(px(4.0))
-        .gap(px(8.0))
-        .child(
-            text(caption)
-                .text_size(px(11.5))
-                .text_color(palette::text_muted()),
-        )
-        .child(list)
-        .child(inline_single_field_editor(
-            draft_model,
-            "Model alias or full model ID",
-            true,
-            "Save Model",
-            move || {
-                if store::update_selected_provider_model(&draft_model.get_untracked()) {
-                    active_editor.set(None);
-                }
-            },
-            move || {
-                store::clear_preferences_messages();
-                active_editor.set(None);
-            },
-        ))
-}
-
-fn cli_path_editor(
-    provider: ProviderKind,
-    draft_path: Signal<String>,
-    has_custom_path: bool,
-    active_editor: Signal<Option<ProviderEditor>>,
-) -> impl IntoElement {
-    let provider_slug = provider.slug();
-    let bin_name = match provider {
-        ProviderKind::Antigravity => "agy",
-        other => other.slug(),
-    };
-    let dialog_title = format!("Select {} CLI Binary", provider.label());
-    let helper_copy = format!(
-        "Leave blank to auto-detect '{bin_name}' on the default PATH, or enter the full path to the executable."
-    );
-    let placeholder = format!("/usr/local/bin/{bin_name} or ~/.local/bin/{bin_name}");
-    let input_test_id = format!("prefs-{provider_slug}-path-input");
-    let browse_test_id = format!("prefs-{provider_slug}-path-browse");
-    let reset_test_id = format!("prefs-{provider_slug}-path-reset");
-    let save_test_id = format!("prefs-{provider_slug}-path-save");
-
-    let save_path = move || {
-        let raw = draft_path.get_untracked();
-        let ok = match provider {
-            ProviderKind::Claude => store::update_claude_cli_path(&raw),
-            ProviderKind::Antigravity => store::update_antigravity_cli_path(&raw),
-            _ => store::update_codex_cli_path(&raw),
-        };
-        if ok {
-            active_editor.set(None);
-        }
-    };
-    let on_submit = save_path;
-
-    let browse_binary = move || {
-        let answer = pick_paths(
-            OpenDialog::files()
-                .title(dialog_title.clone())
-                .button_label("Select"),
-        );
-        Owner::detached().run(|| {
-            spawn(async move {
-                if let Ok(Some(paths)) = answer.await
-                    && let Some(chosen) = paths.into_iter().next()
-                {
-                    draft_path.set(chosen.display().to_string());
-                }
-            });
-        });
-    };
-
-    view()
-        .pt(px(4.0))
-        .gap(px(8.0))
-        .child(
-            text(helper_copy)
-                .text_size(px(11.5))
-                .text_color(palette::text_muted()),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    input()
-                        .test_id(&input_test_id)
-                        .value(move || draft_path.get())
-                        .on_change(move |v: &str| draft_path.set(v.to_owned()))
-                        .on_submit(move |_: &str| on_submit())
-                        .placeholder(placeholder)
-                        .app_class("font-mono")
-                        .flex_1()
-                        .px(px(10.0))
-                        .py(px(6.5))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::card_inset_bg())
-                        .rounded(px(7.0))
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    button()
-                        .test_id(&browse_test_id)
-                        .on_press(browse_binary)
-                        .px(px(12.0))
-                        .py(px(5.5))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .active(|s| s.opacity(0.8))
-                        .child(
-                            text("Browse...")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::text_primary()),
-                        ),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(when(
-                    move || has_custom_path,
-                    move || {
-                        button()
-                            .test_id(&reset_test_id)
-                            .on_press(move || {
-                                match provider {
-                                    ProviderKind::Claude => store::reset_claude_cli_path(),
-                                    ProviderKind::Antigravity => {
-                                        store::reset_antigravity_cli_path();
-                                    }
-                                    _ => store::reset_codex_cli_path(),
-                                }
-                                active_editor.set(None);
-                            })
-                            .px(px(10.0))
-                            .py(px(5.5))
-                            .rounded(px(7.0))
-                            .border_1()
-                            .border_color(palette::border_color())
-                            .bg(palette::control_bg())
-                            .hover(|s| s.bg(palette::subtle_surface_bg()))
-                            .active(|s| s.opacity(0.8))
-                            .child(
-                                text("Use Default PATH")
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette::text_secondary()),
-                            )
-                    },
-                ))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(secondary_button("Cancel", move || {
-                            store::clear_preferences_messages();
-                            active_editor.set(None);
-                        }))
-                        .child(
-                            button()
-                                .test_id(&save_test_id)
-                                .on_press(save_path)
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(7.0))
-                                .bg(palette::nav_active_bg())
-                                .active(|s| s.opacity(0.8))
-                                .child(
-                                    text("Save Path")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette::nav_active_fg()),
-                                ),
-                        ),
-                ),
-        )
-}
-
-fn detail_header(
-    badge: &'static str,
-    title: String,
-    subtitle: String,
-    test_state: &ConnectionTestState,
-    ok_label: &'static str,
-) -> impl IntoElement {
-    let status_el: AnyElement = match test_state {
-        ConnectionTestState::Works => view()
-            .flex_row()
-            .items_center()
-            .gap(px(5.0))
-            .child(icons::check(palette::success_text()))
-            .child(
-                text(ok_label)
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::success_text()),
-            )
-            .into_element(),
-        ConnectionTestState::Failed(msg) => text(msg.clone())
-            .text_size(px(12.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(palette::destructive_text())
-            .into_element(),
-        ConnectionTestState::Untested => text("Not tested")
-            .text_size(px(12.0))
-            .text_color(palette::text_muted())
-            .into_element(),
-    };
-
-    view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(detail_badge(badge))
-                .child(
-                    view()
-                        .gap(px(1.5))
-                        .child(
-                            text(title)
-                                .text_size(px(15.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::text_primary()),
-                        )
-                        .child(
-                            text(subtitle)
-                                .text_size(px(12.0))
-                                .text_color(palette::text_muted()),
-                        ),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(status_el)
-                .child(secondary_button("Test", store::test_selected_provider)),
-        )
-}
-
 fn detail_badge(label: &'static str) -> impl IntoElement {
     view()
         .w(px(36.0))
@@ -2112,54 +739,6 @@ fn detail_badge(label: &'static str) -> impl IntoElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text_secondary()),
         )
-}
-
-fn model_picker_editor(
-    draft_model: Signal<String>,
-    presets: &[&'static str],
-    active_editor: Signal<Option<ProviderEditor>>,
-) -> impl IntoElement {
-    let mut chips = view().flex_row().flex_wrap().gap(px(6.0));
-    for preset in presets {
-        let preset_str = *preset;
-        chips = chips.child(
-            button()
-                .on_press(move || draft_model.set(preset_str.to_owned()))
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::card_inset_bg())
-                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                .child(
-                    text(preset_str)
-                        .app_class("font-mono")
-                        .text_size(px(11.5))
-                        .text_color(palette::text_secondary()),
-                ),
-        );
-    }
-
-    view()
-        .pt(px(4.0))
-        .gap(px(8.0))
-        .child(chips)
-        .child(inline_single_field_editor(
-            draft_model,
-            "Model identifier",
-            true,
-            "Save Model",
-            move || {
-                if store::update_selected_provider_model(&draft_model.get_untracked()) {
-                    active_editor.set(None);
-                }
-            },
-            move || {
-                store::clear_preferences_messages();
-                active_editor.set(None);
-            },
-        ))
 }
 
 fn inline_single_field_editor(
@@ -4648,22 +3227,6 @@ fn setting_row(
                 ),
         )
         .child(control)
-}
-
-/// The agent's "Use the new agent module" switch, in builds with the `agent_modules` flag.
-fn agent_module_card(provider: ProviderKind) -> impl IntoElement {
-    let label = provider.label();
-    grouped_card("Agent module")
-        .test_id(&format!("prefs-{}-agent-module", provider.slug()))
-        .child(card_divider())
-        .child(toggle_row(
-            "Use the new agent module",
-            format!(
-                "Run {label} through its agent module over the Agent Client Protocol instead of the {label} CLI. Off until the module has been tested side by side with the CLI."
-            ),
-            store::agent_module_switch(provider),
-            move || store::toggle_agent_module_switch(provider),
-        ))
 }
 
 fn toggle_row(

@@ -12,14 +12,12 @@ factory-config.workspace = true
 factory-github.workspace = true
 factory-module-api.workspace = true
 factory-modules.workspace = true
-factory-providers.workspace = true
 factory-secrets.workspace = true
 factory-types.workspace = true
 factory-workflows.workspace = true
 log.workspace = true
 secrecy.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 

@@ -721,6 +721,9 @@ fn pending_detail_surface(req: &AttentionRequest) -> impl IntoElement {
         AttentionRequestBody::SecretProblem(detail) => {
             body = body.child(secret_problem_detail_section(req, detail));
         }
+        AttentionRequestBody::AgentsMoved(detail) => {
+            body = body.child(agents_moved_detail_section(detail));
+        }
     }
 
     let mut pane = view()
@@ -1749,6 +1752,76 @@ fn mcp_problem_detail_section(
             .text_color(palette::text_muted()),
         )
         .child(actions)
+}
+
+/// What moving the agents to their modules means for each one, with a way to their settings.
+fn agents_moved_detail_section(detail: &factory_config::AgentsMovedDetail) -> impl IntoElement {
+    let mut notes = view().gap(px(8.0));
+    for note in &detail.notes {
+        notes = notes.child(
+            view()
+                .flex_row()
+                .items_start()
+                .gap(px(8.0))
+                .child(
+                    text("\u{2022}")
+                        .text_size(px(12.5))
+                        .text_color(palette::text_muted()),
+                )
+                .child(
+                    text(note.clone())
+                        .flex_1()
+                        .selectable(true)
+                        .text_size(px(12.5))
+                        .text_color(palette::text_primary()),
+                ),
+        );
+    }
+    let actions = view()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            button()
+                .test_id("inbox-agents-moved-open-settings")
+                .accessibility_label("Open Settings")
+                .on_press(store::inbox_fix_setup_item)
+                .h(px(34.0))
+                .px(px(16.0))
+                .rounded(px(8.0))
+                .bg(palette::nav_active_bg())
+                .items_center()
+                .justify_center()
+                .active(|s| s.opacity(0.85))
+                .child(
+                    text("Open Settings")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::nav_active_fg()),
+                ),
+        )
+        .child(
+            button()
+                .test_id("inbox-agents-moved-dismiss")
+                .accessibility_label("Dismiss")
+                .on_press(store::inbox_dismiss_setup_item)
+                .h(px(34.0))
+                .px(px(16.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::control_bg())
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(palette::subtle_surface_bg()))
+                .child(
+                    text("Dismiss")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_primary()),
+                ),
+        );
+    view().gap(px(14.0)).child(notes).child(actions)
 }
 
 fn secret_problem_detail_section(

@@ -34,9 +34,8 @@
 //! - **Everything else an agent does** (status, settings pages, installs) goes through the host
 //!   too, to the module that provides it.
 //!
-//! All of it sits behind the `agent_modules` build flag ([`ModuleHost::enabled`]): release
-//! builds start no host, and even with the flag on each agent keeps its old CLI driver until its
-//! "Use the new agent module" switch is turned on.
+//! Every build starts a host, and every agent runs through its module: workflow steps, chat
+//! turns, status checks and settings pages alike.
 //!
 //! [`MINIMAL_ENV_VARS`]: factory_module_api::services::MINIMAL_ENV_VARS
 

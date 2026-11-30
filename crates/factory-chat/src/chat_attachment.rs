@@ -2,12 +2,10 @@
 //!
 //! An attachment is copied into the chat's runtime folder (`<chat>/attachments/`) when its
 //! message is sent, so the agent reads a copy that stays put for the chat's life, and is
-//! deleted with the chat. Images go to the model natively where the provider takes them
-//! (Claude: base64 image blocks on a stream-json message; Codex: `--image`); every
-//! attachment is also listed in the message with its path, so the agent can read it with
-//! its own tools (a PDF, a log, an image too large to inline) or copy it into the project.
-//! An agent module also gets each attachment as prompt content: an image inline, a small text
-//! file's contents, or else a link to the file.
+//! deleted with the chat. The agent gets each attachment as prompt content (an image inline
+//! where the agent takes images, a small text file's contents, or else a link to the file),
+//! and every attachment is also listed in the message with its path, so the agent can read it
+//! with its own tools (a PDF, a log, an image too large to inline) or copy it into the project.
 
 use std::{
     collections::BTreeSet,
@@ -16,7 +14,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 
 /// The folder inside a chat's runtime folder that holds its attachments.
@@ -201,38 +198,6 @@ pub(crate) fn prompt_with_attachments(prompt: &str, attachments: &[ChatAttachmen
     text
 }
 
-/// Images the model gets inline as image blocks (Claude's CLI, and agent modules that take
-/// images).
-pub(crate) fn inline_images(attachments: &[ChatAttachment]) -> Vec<&ChatAttachment> {
-    attachments.iter().filter(|a| a.is_inline_image()).collect()
-}
-
-/// One stream-json user message for Claude Code: the text, then each image as a base64
-/// block. Reads the images, so the attachments must be staged.
-pub(crate) fn claude_user_message_line(
-    text: &str,
-    images: &[&ChatAttachment],
-) -> Result<String, String> {
-    let mut content = vec![serde_json::json!({ "type": "text", "text": text })];
-    for image in images {
-        let bytes =
-            fs::read(&image.path).map_err(|err| format!("Couldn't read {}: {err}", image.name))?;
-        content.push(serde_json::json!({
-            "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": image.mime_type,
-                "data": base64::engine::general_purpose::STANDARD.encode(bytes),
-            },
-        }));
-    }
-    let line = serde_json::json!({
-        "type": "user",
-        "message": { "role": "user", "content": content },
-    });
-    Ok(format!("{line}\n"))
-}
-
 /// "812 B", "14 KB", "2.4 MB".
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
@@ -339,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn prompts_list_attachments_and_claude_messages_inline_images() {
+    fn prompts_list_attachments() {
         let temp = TempDir::new().unwrap();
         let image = temp.path().join("a.png");
         fs::write(&image, [1u8, 2, 3]).unwrap();
@@ -365,16 +330,6 @@ mod tests {
         assert!(prompt.contains(&format!("- {} (image/png, 3 B)", image.display())));
         assert!(prompt.contains("(text/plain, 2 KB)"));
         assert_eq!(prompt_with_attachments("Hi", &[]), "Hi");
-
-        let images = inline_images(&attachments);
-        assert_eq!(images.len(), 1);
-        let line = claude_user_message_line("Look", &images).unwrap();
-        let value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(value["type"], "user");
-        let content = &value["message"]["content"];
-        assert_eq!(content[0]["text"], "Look");
-        assert_eq!(content[1]["source"]["media_type"], "image/png");
-        assert_eq!(content[1]["source"]["data"], "AQID");
     }
 
     #[test]

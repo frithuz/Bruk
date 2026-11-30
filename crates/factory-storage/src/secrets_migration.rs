@@ -5,7 +5,8 @@
 //! 2. `ProjectEnvVar` with `is_secret == true` -> Project Env secret (`Exposure::AgentAndSteps`)
 //! 3. Bruk's own MCP server lists (App & Project), which no longer exist: dropped, with their
 //!    inline tokens scrubbed from transcripts
-//! 4. Claude & Codex spawn-settings credential env vars -> `Internal { purpose: ProviderSpawnEnv }`
+//! 4. (Retired) Claude & Codex spawn-settings credential env vars; the spawn settings went with
+//!    the CLI drivers, and preferences that still have them drop them when next saved
 //! 5. (Retired) OpenRouter keys; OpenRouter was removed, so there is nothing left to migrate
 //! 6. Structured JSON transcript scrubbing (`workflow_runs`, `chat_sessions`, `chat_usage`)
 //! 7. `DROP TABLE project_secrets`, `PRAGMA wal_checkpoint(TRUNCATE)`, `VACUUM`, `secrets_migration_v1`
@@ -403,115 +404,6 @@ pub fn migrate_plaintext_secrets(
         db.save_project_settings(p.id, ps)?;
     }
 
-    // -----------------------------------------------------------------------------------------
-    // Step 4: Claude & Codex spawn-settings credential env vars -> Internal { ProviderSpawnEnv }
-    // -----------------------------------------------------------------------------------------
-    let claude_keys: Vec<(String, String)> = prefs
-        .claude_spawn_settings
-        .env_vars
-        .iter()
-        .filter(|(k, v)| {
-            looks_like_secret_key(k) && !v.trim().is_empty() && !contains_env_reference(v)
-        })
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    for (k, raw_val) in claude_keys {
-        let record = SecretRecord {
-            id: new_secret_id(),
-            name: format!("Claude {k}"),
-            kind: SecretKind::Internal {
-                purpose: InternalPurpose::ProviderSpawnEnv,
-            },
-            source: SecretSource::Keychain,
-            state: SecretState::NeedsValue,
-            description: format!("Migrated from Claude spawn settings ({k})"),
-            preview: None,
-            created_at: now,
-            updated_at: now,
-            last_used_at: None,
-        };
-        let secret_val = SecretString::from(raw_val.clone());
-        match atomic_migrate_keychain_secret(
-            db,
-            store,
-            &db_instance_id,
-            &record,
-            &secret_val,
-            None,
-            || {
-                prefs.claude_spawn_settings.env_vars.remove(&k);
-                prefs
-                    .claude_spawn_settings
-                    .secret_env_vars
-                    .insert(k.clone(), record.id.clone());
-                db.save_preferences(&prefs)?;
-                Ok(())
-            },
-        ) {
-            Ok(()) => {
-                prefs_dirty = true;
-                report.migrated_names.push(format!("Claude {k}"));
-                migrated_raw_pairs.push(("internal".to_owned(), raw_val));
-            }
-            Err(_) => {
-                had_value_bearing_failure = true;
-            }
-        }
-    }
-
-    let codex_keys: Vec<(String, String)> = prefs
-        .codex_spawn_settings
-        .env_vars
-        .iter()
-        .filter(|(k, v)| {
-            looks_like_secret_key(k) && !v.trim().is_empty() && !contains_env_reference(v)
-        })
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    for (k, raw_val) in codex_keys {
-        let record = SecretRecord {
-            id: new_secret_id(),
-            name: format!("Codex {k}"),
-            kind: SecretKind::Internal {
-                purpose: InternalPurpose::ProviderSpawnEnv,
-            },
-            source: SecretSource::Keychain,
-            state: SecretState::NeedsValue,
-            description: format!("Migrated from Codex spawn settings ({k})"),
-            preview: None,
-            created_at: now,
-            updated_at: now,
-            last_used_at: None,
-        };
-        let secret_val = SecretString::from(raw_val.clone());
-        match atomic_migrate_keychain_secret(
-            db,
-            store,
-            &db_instance_id,
-            &record,
-            &secret_val,
-            None,
-            || {
-                prefs.codex_spawn_settings.env_vars.remove(&k);
-                prefs
-                    .codex_spawn_settings
-                    .secret_env_vars
-                    .insert(k.clone(), record.id.clone());
-                db.save_preferences(&prefs)?;
-                Ok(())
-            },
-        ) {
-            Ok(()) => {
-                prefs_dirty = true;
-                report.migrated_names.push(format!("Codex {k}"));
-                migrated_raw_pairs.push(("internal".to_owned(), raw_val));
-            }
-            Err(_) => {
-                had_value_bearing_failure = true;
-            }
-        }
-    }
-
     if prefs_dirty {
         db.save_preferences(&prefs)?;
     }
@@ -769,19 +661,9 @@ mod tests {
         db.save_project_settings_json(project.id, &settings_json.to_string())
             .unwrap();
 
-        // 3) Preferences with Claude & Codex spawn credential env vars
-        let mut prefs = AppPreferences::empty();
-        prefs
-            .claude_spawn_settings
-            .set_env_var("ANTHROPIC_API_KEY", "sk-ant-legacy-spawn-key-9999")
-            .unwrap();
-        prefs
-            .codex_spawn_settings
-            .set_env_var("OPENAI_API_KEY", "sk-openai-legacy-spawn-8888")
-            .unwrap();
-        db.save_preferences(&prefs).unwrap();
+        db.save_preferences(&AppPreferences::empty()).unwrap();
 
-        // 4) Chat session containing a leaked secret in JSON
+        // 3) Chat session containing a leaked secret in JSON
         let mut chat = ChatSession::new(
             "chat-1".to_owned(),
             project.id,
@@ -809,7 +691,11 @@ mod tests {
         let report = migrate_plaintext_secrets(&db, &store, false, true).unwrap();
         assert!(!report.skipped);
         assert!(report.disk_cleanup_completed);
-        assert!(report.migrated_names.len() >= 4);
+        assert!(
+            report.migrated_names.len() >= 2,
+            "{:?}",
+            report.migrated_names
+        );
         assert_eq!(
             report.agent_and_steps_for_review,
             vec!["STRIPE_SECRET_KEY (api)".to_owned()]
@@ -839,33 +725,6 @@ mod tests {
                 .iter()
                 .any(|r| r.description.contains("MCP server")),
             "dropped, not moved to the Keychain"
-        );
-
-        // Verify spawn settings moved secrets out of plaintext env_vars.
-        let reloaded_prefs = db.load_preferences().unwrap().unwrap();
-        assert!(
-            !reloaded_prefs
-                .claude_spawn_settings
-                .env_vars
-                .contains_key("ANTHROPIC_API_KEY")
-        );
-        assert!(
-            reloaded_prefs
-                .claude_spawn_settings
-                .secret_env_vars
-                .contains_key("ANTHROPIC_API_KEY")
-        );
-        assert!(
-            !reloaded_prefs
-                .codex_spawn_settings
-                .env_vars
-                .contains_key("OPENAI_API_KEY")
-        );
-        assert!(
-            reloaded_prefs
-                .codex_spawn_settings
-                .secret_env_vars
-                .contains_key("OPENAI_API_KEY")
         );
 
         // Verify Step 6 JSON scrubbing kept chat JSON valid & redacted the leaked value.

@@ -109,7 +109,9 @@ pub enum InternalPurpose {
     GitHubPat,
     /// Auth token for 1Password Service Account or a Command Manager (MUST be Keychain-backed).
     ManagerAuth { manager: ManagerId },
-    /// Secret backing a Claude or Codex spawn-settings env var.
+    /// Secret that backed a Claude or Codex CLI spawn-settings env var. Nothing reads these any
+    /// more (the spawn settings went with the CLI drivers); kept so records saved before still
+    /// load.
     ProviderSpawnEnv,
 }
 

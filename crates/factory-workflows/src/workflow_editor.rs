@@ -124,9 +124,9 @@ impl StepTypeKind {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::ClaudeTask => "Claude Code in the project",
-            Self::CodexTask => "Codex CLI in the project",
-            Self::AntigravityTask => "Antigravity CLI in the project",
+            Self::ClaudeTask => "Claude in the project",
+            Self::CodexTask => "Codex in the project",
+            Self::AntigravityTask => "Antigravity in the project",
             Self::Loop => "Repeat steps until a check passes",
             Self::Condition => "Branch on an output",
             Self::ApprovalGate => "Waits for a person",

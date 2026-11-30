@@ -9,12 +9,23 @@ use nsh_core::{
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
-pub fn start_with_db(db_path: PathBuf) -> Headless {
-    start_with_db_and_claude_path(db_path, OsString::new())
+/// Keeps Bruk's real agent modules out of the app: their status checks reach the ACP Registry
+/// over the network. Every app a test starts gets an empty module list unless the test put its
+/// own modules in place first (`agent_modules_flows.rs` does, with a fake).
+pub fn without_builtin_modules() {
+    if !factory_store::builtin_modules_replaced() {
+        factory_store::replace_builtin_modules(Vec::new());
+    }
 }
 
-pub fn start_with_db_and_claude_path(db_path: PathBuf, path_env: OsString) -> Headless {
-    let mut config = EngineConfig::new(factory_app::root_with_db_path_and_claude_path(
+pub fn start_with_db(db_path: PathBuf) -> Headless {
+    start_with_db_and_path_env(db_path, OsString::new())
+}
+
+/// Starts the app on `db_path`, looking helper CLIs such as `gh` up on `path_env`.
+pub fn start_with_db_and_path_env(db_path: PathBuf, path_env: OsString) -> Headless {
+    without_builtin_modules();
+    let mut config = EngineConfig::new(factory_app::root_with_db_path_and_path_env(
         db_path, path_env,
     ));
     config.environment.os = Os::MacOs;
@@ -24,16 +35,17 @@ pub fn start_with_db_and_claude_path(db_path: PathBuf, path_env: OsString) -> He
     app
 }
 
-/// Waits for the launch-time provider probes to settle, then presses a provider row in
-/// Preferences until that provider's detail pane shows `pane`.
+/// Waits for the launch-time agent checks to settle, then presses an agent's row in Preferences
+/// until that agent's detail pane shows `pane`.
 ///
-/// Provider CLI probes finish on background threads after launch and rebuild Preferences.
-/// `Headless::press` dispatches to the node it found on its last screen snapshot, so a probe that
-/// lands mid-press swaps that node out and the press is silently dropped (a real pointer would
-/// hit-test the new row). Selecting a provider is idempotent, so pressing again is safe.
+/// Each added agent is checked through its module on a background thread after launch, and what
+/// the check finds rebuilds Preferences. `Headless::press` dispatches to the node it found on its
+/// last screen snapshot, so a check that lands mid-press swaps that node out and the press is
+/// silently dropped (a real pointer would hit-test the new row). Selecting an agent is
+/// idempotent, so pressing again is safe.
 pub fn select_provider(app: &mut Headless, row: &str, pane: &str) {
     app.wait_for(row).unwrap();
-    // Let the launch probes and the detail refreshes they trigger land before pressing anything.
+    // Let the launch checks and the redraws they trigger land before pressing anything.
     app.idle(std::time::Duration::from_millis(750)).unwrap();
     for _ in 0..5 {
         app.press(row).unwrap();
@@ -47,31 +59,6 @@ pub fn select_provider(app: &mut Headless, row: &str, pane: &str) {
     app.wait_for(pane).unwrap();
 }
 
-/// Waits for an account's refreshes to settle, then expands the collapsed spawn-settings section
-/// `name` by pressing `header` until `shows` is on screen.
-///
-/// Adding a CLI account starts its account, usage and model refreshes on background threads, and
-/// each one that lands rebuilds the provider's detail pane, section headers included. A press sent
-/// to a header that a refresh just swapped out is dropped (see `select_provider`). The header
-/// toggles, so it is pressed again only while its label still says the section is collapsed.
-pub fn expand_section(app: &mut Headless, header: &str, name: &str, shows: &str) {
-    let collapsed = format!("label:{name} section (collapsed)");
-    app.wait_for(&collapsed).unwrap();
-    app.idle(std::time::Duration::from_millis(750)).unwrap();
-    for _ in 0..5 {
-        if app.screen().matches(&collapsed) == Ok(true) {
-            app.press(header).unwrap();
-        }
-        if app
-            .wait_for_within(shows, std::time::Duration::from_secs(1))
-            .is_ok()
-        {
-            return;
-        }
-    }
-    app.wait_for(shows).unwrap();
-}
-
 pub fn enable_demo_mode_in_db(db_path: &std::path::Path) {
     let db = factory_core::ProjectDatabase::open(db_path).unwrap();
     let mut prefs = db
@@ -83,6 +70,7 @@ pub fn enable_demo_mode_in_db(db_path: &std::path::Path) {
 }
 
 pub fn start_with_demo_db(db_path: PathBuf) -> Headless {
+    without_builtin_modules();
     enable_demo_mode_in_db(&db_path);
     let mut config = EngineConfig::new(factory_app::root_with_db_path(db_path));
     config.environment.os = Os::MacOs;
@@ -92,8 +80,18 @@ pub fn start_with_demo_db(db_path: PathBuf) -> Headless {
     app
 }
 
+/// Starts the app with its menu bar popover open, on `db_path`.
+pub fn start_menubar_popover(db_path: PathBuf) -> Headless {
+    without_builtin_modules();
+    let mut config = EngineConfig::new(factory_app::root_with_db_path_and_menubar_popover(db_path));
+    config.environment.os = Os::MacOs;
+    config.viewport = Size::new(px(1360.0), px(920.0));
+    Headless::start(config).unwrap()
+}
+
+/// Writes an executable script named `name` into `dir`, for a fake helper CLI such as `gh`.
 #[cfg(unix)]
-pub fn write_fake_claude(dir: &std::path::Path, name: &str, script: &str) -> PathBuf {
+pub fn write_fake_cli(dir: &std::path::Path, name: &str, script: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
     let path = dir.join(name);
@@ -116,6 +114,7 @@ pub fn isolated_home_environment(temp: &std::path::Path) -> factory_core::HomeEn
 }
 
 pub fn start_with_home_environment(environment: factory_core::HomeEnvironment) -> Headless {
+    without_builtin_modules();
     let mut config = EngineConfig::new(factory_app::root_with_home_environment(
         environment,
         OsString::new(),

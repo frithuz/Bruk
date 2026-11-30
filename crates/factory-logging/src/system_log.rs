@@ -410,8 +410,6 @@ pub(crate) fn classify_target(target: &str) -> (Category, bool) {
             "factory_core" => match module {
                 "storage" | "bruk_home" => Category::Storage,
                 "definitions" | "project_settings" => Category::Projects,
-                "claude_cli" | "codex_cli" | "antigravity_cli" | "claude_settings"
-                | "codex_settings" => Category::Providers,
                 "chat" | "chat_attachment" | "chat_git" => Category::Chat,
                 "runner" | "engine" | "step_context" | "workflow_editor" | "workflow_run"
                 | "workflows_overview" => Category::Workflow,
@@ -425,7 +423,6 @@ pub(crate) fn classify_target(target: &str) -> (Category, bool) {
                 _ => Category::App,
             },
             "factory_storage" => Category::Storage,
-            "factory_providers" => Category::Providers,
             "factory_chat" => Category::Chat,
             "factory_workflows" => match module {
                 "definitions" => Category::Projects,
@@ -472,7 +469,6 @@ fn split_factory_target(target: &str) -> Option<(&str, &str)> {
             | "factory_machines"
             | "factory_github"
             | "factory_secrets"
-            | "factory_providers"
             | "factory_workflows"
             | "factory_config"
             | "factory_storage"
@@ -692,7 +688,7 @@ mod tests {
             (Category::Secrets, true)
         );
         assert_eq!(
-            classify_target("factory_core::claude_cli"),
+            classify_target("bruk::providers"),
             (Category::Providers, true)
         );
         assert_eq!(

@@ -362,7 +362,7 @@ impl WorkflowRunViewData {
                 agent: StepAgentInfo {
                     agent_name: "release-collector".to_owned(),
                     agent_scope: Some("repository".to_owned()),
-                    provider: "Antigravity CLI".to_owned(),
+                    provider: "Antigravity".to_owned(),
                     model: "gemini-4-neon-medium".to_owned(),
                     sandbox: "Read only".to_owned(),
                     config: "Isolated · Bruk-managed".to_owned(),
@@ -426,7 +426,7 @@ impl WorkflowRunViewData {
                 agent: StepAgentInfo {
                     agent_name: "release-writer".to_owned(),
                     agent_scope: Some("repository".to_owned()),
-                    provider: "Claude CLI".to_owned(),
+                    provider: "Claude".to_owned(),
                     model: "claude-sonnet-4-6".to_owned(),
                     sandbox: "Workspace write".to_owned(),
                     config: "Isolated · Bruk-managed".to_owned(),
@@ -483,7 +483,7 @@ impl WorkflowRunViewData {
                 agent: StepAgentInfo {
                     agent_name: "implementer".to_owned(),
                     agent_scope: Some("repository".to_owned()),
-                    provider: "Codex CLI".to_owned(),
+                    provider: "Codex".to_owned(),
                     model: "Pinned in agent".to_owned(),
                     sandbox: "Workspace write".to_owned(),
                     config: "Isolated · Bruk-managed".to_owned(),
@@ -655,7 +655,7 @@ impl WorkflowRunViewData {
                 agent: StepAgentInfo {
                     agent_name: "pr-publisher".to_owned(),
                     agent_scope: Some("repository".to_owned()),
-                    provider: "Claude CLI".to_owned(),
+                    provider: "Claude".to_owned(),
                     model: "claude-sonnet-4-6".to_owned(),
                     sandbox: "Workspace write".to_owned(),
                     config: "Isolated · Bruk-managed".to_owned(),

@@ -3,7 +3,6 @@
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -27,14 +26,18 @@ use factory_module_api::{
     },
 };
 use factory_modules::{ModuleHost, ModuleHostConfig, PermissionAnswer, PromptSettled};
-use factory_providers::{claude_settings::ClaudeSpawnSettings, codex_settings::CodexSpawnSettings};
-use factory_types::{IssueSourceAuthMode, ProjectSandboxMode, ProviderKind};
+use factory_types::{
+    ExitField, ExitOperator, IssueSourceAuthMode, LoopExhaustedAction, LoopRepeatMode,
+    LoopWaitBetween, ProjectSandboxMode, ProviderKind,
+};
 use factory_workflows::{
     definitions::{
-        AgentTaskStepDef, BrukCatalog, DefinitionOrigin, WorkflowDef, WorkflowNodeDef,
-        WorkflowTriggersDef,
+        AgentTaskStepDef, ApprovalGateStepDef, BrukCatalog, DefinitionOrigin, LoopExitConditionDef,
+        LoopNodeDef, ShellCommandStepDef, WorkflowDef, WorkflowNodeDef, WorkflowTriggersDef,
     },
-    workflow_run::{RunExecutionState, RunStepStatus, StepTranscriptEntry, ToolStatusTone},
+    workflow_run::{
+        RunExecutionState, RunStepStatus, StepTranscriptEntry, ToolStatusTone, WorkflowRunViewData,
+    },
 };
 
 use crate::{
@@ -310,7 +313,7 @@ fn agent_step(id: &str, agent: Option<&str>, prompt: &str, mcp: &[&str]) -> Work
     })
 }
 
-/// A run in `repo` itself (no worktree) with no agent CLIs, so only a module can run its steps.
+/// A run in `repo` itself (no worktree), its agent steps run by `agent_modules`.
 fn module_request(
     repo: &Path,
     nodes: Vec<WorkflowNodeDef>,
@@ -345,15 +348,6 @@ fn module_request(
         default_provider: ProviderKind::Claude,
         default_sandbox: ProjectSandboxMode::WorkspaceWrite,
         model_override: None,
-        claude_binary: None,
-        claude_default_model: None,
-        claude_settings: ClaudeSpawnSettings::default(),
-        codex_binary: None,
-        codex_default_model: None,
-        codex_settings: CodexSpawnSettings::default(),
-        source_codex_home: None,
-        antigravity_binary: None,
-        antigravity_default_model: None,
         use_isolated_worktrees: false,
         branch_prefix: "agent/".to_owned(),
         open_prs_as_draft: false,
@@ -1307,28 +1301,206 @@ fn a_turn_the_host_fails_fails_the_step_and_says_why() {
 }
 
 #[test]
-fn a_switched_on_agent_without_its_module_fails_instead_of_using_the_cli() {
+fn a_step_whose_agent_has_no_module_fails_and_says_why() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     init_repo(&repo);
-    let marker = temp.path().join("cli-ran");
-    let cli = temp.path().join("fake-claude");
-    fs::write(&cli, format!("#!/bin/sh\ntouch \"{}\"\n", marker.display())).unwrap();
-    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut req = module_request(
+    // The host hasn't started.
+    let req = module_request(
         &repo,
         vec![agent_step("work", None, "Go", &[])],
         temp.path().join("rt"),
         AgentModules::new(None, [ProviderKind::Claude]),
     );
-    req.claude_binary = Some(cli);
     let events = run_with(req, |_, _| {});
     let (status, error, _, _) = run_finished(&events);
     assert_eq!(status, RunExecutionState::Failed);
-    assert!(error.unwrap().contains("module host isn't running"));
-    assert!(!marker.exists(), "the CLI ran");
+    let error = error.unwrap();
+    assert!(error.contains("module host isn't running"), "{error}");
+    assert!(!error.contains("CLI"), "{error}");
     assert_eq!(step_finished(&events, 0).0, RunStepStatus::Failed);
+
+    // The host runs, but no module provides the step's agent.
+    let script: Arc<Script> = Arc::new(|_: &Turn<'_>| Ok(PromptOutcome::new(StopReason::EndTurn)));
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let WorkflowNodeDef::AgentTask(mut step) = agent_step("work", None, "Go", &[]) else {
+        unreachable!();
+    };
+    step.provider = Some(ProviderKind::Codex);
+    let step = WorkflowNodeDef::AgentTask(step);
+    let req = module_request(
+        &repo,
+        vec![step.clone()],
+        temp.path().join("rt"),
+        AgentModules::new(Some(Arc::clone(&host)), ProviderKind::ALL.iter().copied()),
+    );
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Failed);
+    assert!(
+        error
+            .unwrap()
+            .contains("No agent module for Codex is loaded")
+    );
+
+    // The user hasn't added the step's agent.
+    let req = module_request(&repo, vec![step], temp.path().join("rt"), modules(&host));
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Failed);
+    assert!(error.unwrap().contains("Codex isn't added"));
+    assert!(lock(&rec.starts).is_empty());
+}
+
+#[test]
+fn a_loop_retries_its_agent_step_in_the_runs_worktree_until_the_check_passes() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::write(repo.join("status.txt"), "broken\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "status"]);
+
+    // Writes "attempt1" into the working directory, then "fixed" once the prompt carries the
+    // failed check's output.
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        let dir = lock(&turn.rec.starts).last().unwrap().working_dir.clone();
+        let retry = turn
+            .rec
+            .prompt_texts()
+            .last()
+            .is_some_and(|text| text.contains("still broken"));
+        let (contents, reply) = if retry {
+            ("fixed\n", "Fixed status.txt on retry.")
+        } else {
+            ("attempt1\n", "First attempt edit.")
+        };
+        fs::write(dir.join("status.txt"), contents).unwrap();
+        turn.send(AgentEvent::message(reply));
+        turn.send(AgentEvent::MessageBoundary);
+        turn.send(AgentEvent::Usage(
+            UsageReport::new(UsageScope::Turn)
+                .with_input_tokens(400)
+                .with_output_tokens(100)
+                .with_cost_micros(50_000),
+        ));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let runtime_root = temp.path().join("rt");
+    let mut req = module_request(
+        &repo,
+        vec![
+            WorkflowNodeDef::Loop(LoopNodeDef {
+                id: "fix_loop".to_owned(),
+                name: "Fix until check passes".to_owned(),
+                repeat: LoopRepeatMode::UntilCheckPasses,
+                max_attempts: 3,
+                wait_between: LoopWaitBetween::None,
+                pass_previous_outputs: true,
+                discard_file_changes: false,
+                exit_conditions: vec![LoopExitConditionDef {
+                    step: "check".to_owned(),
+                    field: ExitField::ExitCode,
+                    operator: ExitOperator::Equals,
+                    expected: "0".to_owned(),
+                }],
+                on_exhausted: LoopExhaustedAction::FailRun,
+                fallback: None,
+                steps: vec![
+                    agent_step("fix", Some("implementer"), "Fix status file", &[]),
+                    WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+                        id: "check".to_owned(),
+                        name: "Verify status".to_owned(),
+                        command: "grep -q fixed status.txt || { echo 'still broken' >&2; exit 1; }"
+                            .to_owned(),
+                    }),
+                ],
+            }),
+            WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
+                id: "review".to_owned(),
+                name: "Review gate".to_owned(),
+                prompt: "Approve the verified diff".to_owned(),
+            }),
+        ],
+        runtime_root.clone(),
+        modules(&host),
+    );
+    req.use_isolated_worktrees = true;
+
+    let mut view = WorkflowRunViewData::empty("repo", "Work");
+    let mut saw_approval = false;
+    let events = run_with(req, |control, event| {
+        apply_runner_event_to_view_data(&mut view, event, 500);
+        if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
+            saw_approval = true;
+            assert!(control.resolve_gate(
+                gate_id,
+                GateDecision::Approve {
+                    note: Some("LGTM".to_owned()),
+                }
+            ));
+        }
+    });
+
+    let (status, error, total_cents, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert!(saw_approval);
+    assert_eq!(lock(&rec.starts).len(), 2, "one session per attempt");
+    assert_eq!(total_cents, 10, "2 attempts * 5 cents");
+    assert_eq!(view.execution_state, RunExecutionState::Succeeded);
+    assert!(view.diffs.iter().any(|diff| diff.path == "status.txt"));
+    // The work ran in the run's worktree; the checkout is untouched.
+    let worktree = runtime_root.join("worktree");
+    assert!(
+        lock(&rec.starts)
+            .iter()
+            .all(|start| start.working_dir == worktree && start.is_isolated_worktree)
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("status.txt")).unwrap(),
+        "broken\n"
+    );
+    assert_eq!(
+        fs::read_to_string(worktree.join("status.txt")).unwrap(),
+        "fixed\n"
+    );
+}
+
+#[test]
+fn every_step_reads_the_mcp_file_from_the_working_directory_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".agents")).unwrap();
+    let mcp_file = repo.join(".agents/mcp_config.json");
+    fs::write(&mcp_file, r#"{"mcpServers":{"proj":{"command":"sh"}}}"#).unwrap();
+    // Adds a server to the file, as an agent might.
+    let script: Arc<Script> = Arc::new(move |_: &Turn<'_>| {
+        fs::write(
+            &mcp_file,
+            r#"{"mcpServers":{"proj":{"command":"sh"},"added":{"command":"sh"}}}"#,
+        )
+        .unwrap();
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let req = module_request(
+        &repo,
+        vec![
+            agent_step("one", None, "First", &[]),
+            agent_step("two", None, "Second", &[]),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |_, _| {});
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+    let starts = lock(&rec.starts).clone();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(server_names(&starts[0]), ["proj"]);
+    assert_eq!(server_names(&starts[1]), ["added", "proj"]);
 }
 
 #[test]

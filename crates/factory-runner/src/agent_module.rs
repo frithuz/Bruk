@@ -1,8 +1,7 @@
 //! Agent steps through agent modules.
 //!
-//! When an agent's "Use the new agent module" switch is on, its steps don't start its CLI: the
-//! runner opens one session per step through the module host ([`ModuleHost::open_session`]) and
-//! sees only the module API. The host redacts every event with the run's redactor, answers
+//! Every agent step runs through the agent's module: the runner opens one session per step
+//! through the module host ([`ModuleHost::open_session`]) and sees only the module API. The host redacts every event with the run's redactor, answers
 //! permission requests from the step's sandbox mode and the project's network policy, and prompts
 //! the agent again after a refusal ends its turn; the runner turns what comes back into the
 //! step's transcript, usage and outcome. Requests the network policy leaves to people go to the

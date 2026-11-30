@@ -8,7 +8,6 @@ publish.workspace = true
 doctest = false
 
 [dependencies]
-chrono.workspace = true
 dirs.workspace = true
 serde.workspace = true
 

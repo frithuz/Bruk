@@ -1,6 +1,6 @@
 //! Layered Bruk workflow/agent/skill definitions (YAML + embedded builtins),
 //! visual workflow editor, workflows overview, dry-run engine, run view models,
-//! and isolated step context compilation.
+//! and per-step context compilation.
 
 pub mod definitions;
 pub mod engine;
@@ -22,11 +22,8 @@ pub use definitions::{
 };
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
 pub use step_context::{
-    ANTIGRAVITY_READ_ONLY_DENY_RULES, ANTIGRAVITY_WORKSPACE_WRITE_ALLOW_RULES,
-    AntigravitySpawnPlan, MaterializedStepContext, StepContextBundle, StepContextError,
-    SubagentContextSpec, TemplateContext, build_isolated_antigravity_spawn_plan,
-    build_isolated_claude_spawn_plan, build_isolated_codex_spawn_plan, compile_step_context,
-    default_step_runtime_dir, materialize_step_context, provider_effort_levels,
+    StepContextBundle, StepContextError, SubagentContextSpec, TemplateContext,
+    compile_step_context, default_step_runtime_dir, provider_effort_levels,
 };
 pub use workflow_editor::{
     EditorFallbackStep, EditorLoopBlock, EditorNode, EditorRevision, EditorSelection, EditorStep,

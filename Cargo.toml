@@ -12,7 +12,6 @@ members = [
     "crates/factory-machines",
     "crates/factory-github",
     "crates/factory-secrets",
-    "crates/factory-providers",
     "crates/factory-config",
     "crates/factory-workflows",
     "crates/factory-chat",
@@ -55,7 +54,6 @@ factory-module-claude = { path = "crates/factory-module-claude" }
 factory-module-codex = { path = "crates/factory-module-codex" }
 factory-module-antigravity = { path = "crates/factory-module-antigravity" }
 factory-modules = { path = "crates/factory-modules" }
-factory-providers = { path = "crates/factory-providers" }
 factory-runner = { path = "crates/factory-runner" }
 factory-secrets = { path = "crates/factory-secrets" }
 factory-storage = { path = "crates/factory-storage" }

@@ -16,18 +16,18 @@ pub use bruk_home::{
     resolve_new_repository_destination, resolve_system_home, validate_branch_name,
 };
 pub use inbox::{
-    AgentBadge, AlwaysAllowScope, AnsweredInboxItem, AttentionRequest, AttentionRequestBody,
-    AttentionRequestKind, InboxFilter, InboxState, LoopAttemptSummary, LoopExhaustedDetail,
-    McpProblemDetail, PermissionDetail, PermissionRiskTag, QuestionDetail, QuestionOption,
-    ReviewDetail, ReviewFileStat, SecretProblemDetail, WaitingRulesConfig,
+    AgentBadge, AgentsMovedDetail, AlwaysAllowScope, AnsweredInboxItem, AttentionRequest,
+    AttentionRequestBody, AttentionRequestKind, InboxFilter, InboxState, LoopAttemptSummary,
+    LoopExhaustedDetail, McpProblemDetail, PermissionDetail, PermissionRiskTag, QuestionDetail,
+    QuestionOption, ReviewDetail, ReviewFileStat, SecretProblemDetail, WaitingRulesConfig,
 };
 pub use preferences::{
-    AdvancedSettings, AgentModuleCheck, AgentModuleSettings, AppPreferences, AppearanceMode,
-    AppearanceSettings, CliAccount, ConnectionTestState, DEFAULT_MONO_FONT_FAMILY,
-    DEFAULT_UI_FONT_FAMILY, DefaultLandingView, FontPreference, GeneralSettings, MachinesSettings,
-    ModuleEntry, ModulesSettings, PreferencesError, PreferencesTab, ProviderKind,
-    SSH_AGENT_PRESETS, SSH_AUTH_SOCK_ENV, SshAgentPreset, detected_ssh_auth_sock,
-    format_dollars_cents, format_whole_or_cents,
+    AdvancedSettings, AgentAccount, AgentModuleCheck, AgentModuleSettings, AppPreferences,
+    AppearanceMode, AppearanceSettings, DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY,
+    DefaultLandingView, FontPreference, GeneralSettings, MachinesSettings, ModuleEntry,
+    ModulesSettings, PreferencesError, PreferencesTab, ProviderKind, SSH_AGENT_PRESETS,
+    SSH_AUTH_SOCK_ENV, SshAgentPreset, detected_ssh_auth_sock, format_dollars_cents,
+    format_whole_or_cents,
 };
 pub use project_settings::{
     IssueSourceAuthMode, IssueSourceKind, ProjectEnvVar, ProjectIntakeRule, ProjectSandboxMode,

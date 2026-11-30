@@ -81,7 +81,7 @@ fn fresh_launch_without_demo_mode_shows_empty_machines_states() {
     assert!(!app.screen().shows("build-box-01"));
 
     app.press_key("mod+,").unwrap();
-    app.wait_for("No Codex account configured").unwrap();
+    app.wait_for("No agents yet").unwrap();
     app.press("id:prefs-tab-machines").unwrap();
     app.wait_for("No machines configured").unwrap();
     assert!(!app.screen().shows("Ubuntu 24.04.1 LTS"));

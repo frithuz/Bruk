@@ -2236,16 +2236,24 @@ mod tests {
 
             let mut prefs = AppPreferences::sample();
             prefs.appearance.mode = factory_types::AppearanceMode::Dark;
-            prefs
-                .update_provider_model("claude", "claude-opus-5-5")
-                .unwrap();
+            prefs.agent_modules.record_check(
+                "claude",
+                factory_config::AgentModuleCheck::SignedOut {
+                    version: "2.0.0".to_owned(),
+                },
+            );
             db.save_preferences(&prefs).unwrap();
         }
 
         let reopened = ProjectDatabase::open(&db_path).unwrap();
         let loaded = reopened.load_preferences().unwrap().unwrap();
         assert_eq!(loaded.appearance.mode, factory_types::AppearanceMode::Dark);
-        assert_eq!(loaded.claude.default_model, "claude-opus-5-5");
+        assert_eq!(
+            loaded.agent_modules.last_check("claude"),
+            Some(&factory_config::AgentModuleCheck::SignedOut {
+                version: "2.0.0".to_owned()
+            })
+        );
     }
 
     #[test]
@@ -2263,7 +2271,7 @@ mod tests {
             factory_config::preferences::PREFERENCES_SCHEMA_VERSION
         );
         assert!(!migrated.demo_mode);
-        assert!(!migrated.claude.connected);
+        assert!(migrated.claude.is_none());
         assert!(migrated.codex.is_none());
         assert!(migrated.modules.entries.is_empty());
         assert_eq!(
@@ -2309,13 +2317,12 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v2_unconnected_codex_placeholder_while_preserving_other_settings() {
+    fn migrates_v2_codex_placeholder_while_preserving_other_settings() {
         let db = ProjectDatabase::open_in_memory().unwrap();
         let mut v2 = AppPreferences::empty();
         v2.schema_version = 2;
-        v2.claude.custom_cli_path = Some("/opt/bin/claude".to_owned());
-        v2.claude.default_model = "sonnet".to_owned();
-        v2.add_codex_account("codex", "gpt-5.3-codex").unwrap();
+        v2.appearance.mode = factory_types::AppearanceMode::Dark;
+        v2.add_agent_account(ProviderKind::Codex);
         db.save_preferences(&v2).unwrap();
 
         let migrated = db.load_preferences().unwrap().unwrap();
@@ -2325,148 +2332,63 @@ mod tests {
         );
         assert!(migrated.codex.is_none());
         assert_eq!(
-            migrated.claude.custom_cli_path.as_deref(),
-            Some("/opt/bin/claude")
-        );
-        assert_eq!(migrated.claude.default_model, "sonnet");
-        assert!(migrated.claude_spawn_settings.is_empty());
-        assert!(migrated.codex_spawn_settings.is_empty());
-    }
-
-    #[test]
-    fn persists_claude_spawn_settings_across_reopen() {
-        let temp = TempDir::new().unwrap();
-        let db_path = temp.path().join("factory.db");
-
-        {
-            let db = ProjectDatabase::open(&db_path).unwrap();
-            let mut prefs = AppPreferences::empty();
-            prefs
-                .claude_spawn_settings
-                .set_from_text("cli.permission-mode", "acceptEdits")
-                .unwrap();
-            prefs
-                .claude_spawn_settings
-                .set_value(
-                    "alwaysThinkingEnabled",
-                    factory_providers::ClaudeSettingValue::Bool(true),
-                )
-                .unwrap();
-            prefs
-                .claude_spawn_settings
-                .set_from_text("permissions.allow", "Bash(cargo test*), Read(*)")
-                .unwrap();
-            prefs
-                .claude_spawn_settings
-                .set_env_var("DISABLE_TELEMETRY", "1")
-                .unwrap();
-            prefs
-                .claude_spawn_settings
-                .set_extra_cli_args("--max-turns 15")
-                .unwrap();
-            prefs
-                .claude_spawn_settings
-                .set_extra_settings_json(r#"{"customKey":"abc"}"#)
-                .unwrap();
-            db.save_preferences(&prefs).unwrap();
-        }
-
-        let reopened = ProjectDatabase::open(&db_path).unwrap();
-        let loaded = reopened.load_preferences().unwrap().unwrap();
-        assert_eq!(loaded.claude_spawn_settings.override_count(), 6);
-        assert_eq!(
-            loaded.claude_spawn_settings.get("cli.permission-mode"),
-            Some(&factory_providers::ClaudeSettingValue::String(
-                "acceptEdits".to_owned()
-            ))
-        );
-        assert_eq!(
-            loaded.claude_spawn_settings.get("alwaysThinkingEnabled"),
-            Some(&factory_providers::ClaudeSettingValue::Bool(true))
-        );
-        assert_eq!(
-            loaded
-                .claude_spawn_settings
-                .env_vars
-                .get("DISABLE_TELEMETRY")
-                .map(String::as_str),
-            Some("1")
-        );
-        assert_eq!(
-            loaded.claude_spawn_settings.extra_cli_args,
-            "--max-turns 15"
+            migrated.appearance.mode,
+            factory_types::AppearanceMode::Dark
         );
     }
 
     #[test]
-    fn persists_codex_spawn_settings_across_reopen() {
-        let temp = TempDir::new().unwrap();
-        let db_path = temp.path().join("factory.db");
+    fn preferences_from_before_the_move_to_agent_modules_load_once_with_the_notice() {
+        let db = ProjectDatabase::open_in_memory().unwrap();
+        // What version 4 saved: CLI accounts, spawn settings and the module switch.
+        let mut json = serde_json::to_value(AppPreferences::empty()).unwrap();
+        json["schema_version"] = 4.into();
+        json["claude"] = serde_json::json!({
+            "id": "claude",
+            "provider": "claude",
+            "display_name": "Claude",
+            "custom_cli_path": "/opt/bin/claude",
+            "default_model": "sonnet",
+            "used_by_projects": []
+        });
+        json["claude_spawn_settings"] =
+            serde_json::json!({ "env_vars": { "DISABLE_TELEMETRY": "1" } });
+        json["agent_modules"]["use_module"] = serde_json::json!(["claude"]);
+        db.conn
+            .execute(
+                "INSERT INTO app_settings (key, value_json, updated_at)
+                 VALUES (?1, ?2, unixepoch())
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                params![PREFERENCES_KEY, json.to_string()],
+            )
+            .unwrap();
 
-        {
-            let db = ProjectDatabase::open(&db_path).unwrap();
-            let mut prefs = AppPreferences::empty();
-            prefs
-                .codex_spawn_settings
-                .set_from_text("cli.sandbox", "workspace-write")
-                .unwrap();
-            prefs
-                .codex_spawn_settings
-                .set_value(
-                    "sandbox_workspace_write.network_access",
-                    factory_providers::CodexSettingValue::Bool(true),
-                )
-                .unwrap();
-            prefs
-                .codex_spawn_settings
-                .set_from_text(
-                    "sandbox_workspace_write.writable_roots",
-                    "/tmp/cache, /opt/tools",
-                )
-                .unwrap();
-            prefs
-                .codex_spawn_settings
-                .set_env_var("NO_COLOR", "1")
-                .unwrap();
-            prefs
-                .codex_spawn_settings
-                .set_extra_cli_args("--ephemeral")
-                .unwrap();
-            prefs
-                .codex_spawn_settings
-                .set_extra_config_overrides("custom_flag = true")
-                .unwrap();
-            db.save_preferences(&prefs).unwrap();
-        }
+        let migrated = db.load_preferences().unwrap().unwrap();
+        assert_eq!(
+            migrated.schema_version,
+            factory_config::preferences::PREFERENCES_SCHEMA_VERSION
+        );
+        assert!(migrated.agent_modules.move_notice_pending);
+        assert!(migrated.claude.is_some(), "Claude stays listed");
+        // The migrated preferences were saved without what's no longer read.
+        let saved: String = db
+            .conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = ?1",
+                params![PREFERENCES_KEY],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!saved.contains("claude_spawn_settings"), "{saved}");
+        assert!(!saved.contains("use_module"), "{saved}");
+        assert!(!saved.contains("custom_cli_path"), "{saved}");
 
-        let reopened = ProjectDatabase::open(&db_path).unwrap();
-        let loaded = reopened.load_preferences().unwrap().unwrap();
-        assert_eq!(loaded.codex_spawn_settings.override_count(), 6);
-        assert_eq!(
-            loaded.codex_spawn_settings.get("cli.sandbox"),
-            Some(&factory_providers::CodexSettingValue::String(
-                "workspace-write".to_owned()
-            ))
-        );
-        assert_eq!(
-            loaded
-                .codex_spawn_settings
-                .get("sandbox_workspace_write.network_access"),
-            Some(&factory_providers::CodexSettingValue::Bool(true))
-        );
-        assert_eq!(
-            loaded
-                .codex_spawn_settings
-                .env_vars
-                .get("NO_COLOR")
-                .map(String::as_str),
-            Some("1")
-        );
-        assert_eq!(loaded.codex_spawn_settings.extra_cli_args, "--ephemeral");
-        assert_eq!(
-            loaded.codex_spawn_settings.extra_config_overrides,
-            "custom_flag = true"
-        );
+        // Once dealt with, the next load leaves it alone.
+        let mut dealt_with = migrated;
+        dealt_with.agent_modules.move_notice_pending = false;
+        db.save_preferences(&dealt_with).unwrap();
+        let reloaded = db.load_preferences().unwrap().unwrap();
+        assert!(!reloaded.agent_modules.move_notice_pending);
     }
 
     #[test]

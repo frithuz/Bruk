@@ -27,14 +27,14 @@ use factory_module_api::{
 use factory_modules::{
     AgentModules, ModuleHost, ModuleHostConfig, PermissionAnswer, PermissionPrompt, PromptSettled,
 };
-use factory_providers::{claude_settings::ClaudeSpawnSettings, codex_settings::CodexSpawnSettings};
 use factory_types::{ProjectSandboxMode, ProviderKind};
 use factory_workflows::definitions::BrukCatalog;
 
 use crate::{
     ChatAttachment, ChatAttachmentUpload, ChatEntry, ChatEvent, ChatNoticeTone, ChatSession,
     ChatSessionStatus, ChatTokenBreakdown, ChatToolStatus, ChatTurnControl, ChatTurnRequest,
-    execute_chat_turn_blocking, query_chat_context, spawn_chat_turn,
+    ChatWorktree, ChatWorktreeSetup, execute_chat_turn_blocking, remove_chat_worktree,
+    spawn_chat_turn,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -281,7 +281,7 @@ fn fake_host_opening(
     (Arc::new(host), rec)
 }
 
-/// A chat turn in `<temp>/repo` with no agent CLIs, so only a module can run it.
+/// A chat turn in `<temp>/repo`, run by `agent_modules`.
 fn request(temp: &Path, agent_modules: AgentModules) -> ChatTurnRequest {
     let repo = temp.join("repo");
     fs::create_dir_all(&repo).unwrap();
@@ -305,15 +305,6 @@ fn request(temp: &Path, agent_modules: AgentModules) -> ChatTurnRequest {
         project_env: BTreeMap::new(),
         secret_resolver: None,
         secrets_cache: None,
-        claude_binary: None,
-        claude_default_model: None,
-        claude_settings: ClaudeSpawnSettings::default(),
-        codex_binary: None,
-        codex_default_model: None,
-        codex_settings: CodexSpawnSettings::default(),
-        source_codex_home: None,
-        antigravity_binary: None,
-        antigravity_default_model: None,
         agent_modules,
         mcp_left_out: Vec::new(),
         sandbox_network: SandboxNetworkPolicy::default(),
@@ -571,12 +562,6 @@ fn a_chat_turn_runs_through_its_module_with_the_chats_context_and_policy() {
     );
     assert_eq!(context.model.as_deref(), Some("claude-opus"));
     assert!(!context.has_breakdown);
-
-    // Reading the window again needs no CLI: the usage reports carry it.
-    let mut later = req.clone();
-    later.resume_session_id = Some("fake-1".to_owned());
-    later.resume_via_module = true;
-    assert!(query_chat_context(&later, 1).is_err());
 }
 
 #[test]
@@ -630,13 +615,11 @@ fn a_session_the_cli_started_isnt_reopened_by_the_module() {
     assert_eq!(chat.provider_session_id.as_deref(), Some("fake-1"));
     assert!(chat.provider_session_via_module);
 
-    // And the CLI doesn't try to reopen the module's session once the switch is off.
-    let mut cli = request(temp.path(), AgentModules::none());
-    cli.resume_session_id = Some("fake-1".to_owned());
-    cli.resume_via_module = true;
-    assert_eq!(cli.resumable_session_id(), None);
-    cli.resume_via_module = false;
-    assert_eq!(cli.resumable_session_id(), Some("fake-1"));
+    // The next turn reopens the module's session, with no notice.
+    req.resume_session_id = chat.provider_session_id.clone();
+    req.resume_via_module = chat.provider_session_via_module;
+    assert_eq!(req.resumable_session_id(), Some("fake-1"));
+    assert_eq!(req.session_left_behind(), None);
 }
 
 #[test]
@@ -752,7 +735,6 @@ fn messages_sent_while_it_works_reach_an_agent_that_can_be_steered() {
     let mut pushed = false;
     let (control, events) = run_spawned(req, |control, event| {
         if !pushed && matches!(event, ChatEvent::ProviderSessionStarted { .. }) {
-            assert!(control.takes_messages());
             assert!(control.push_message("  check the tests too "));
             assert!(!control.push_message("   "));
             pushed = true;
@@ -813,10 +795,10 @@ fn messages_an_agent_cant_take_mid_turn_wait_for_the_next_turn() {
     );
     assert_eq!(control.take_messages(), ["and then the docs"]);
 
-    // A turn of the agent's CLI takes none.
-    let cli = ChatTurnControl::new();
-    assert!(!cli.takes_messages());
-    assert!(!cli.push_message("hello"));
+    // Empty messages aren't queued.
+    let other = ChatTurnControl::new();
+    assert!(!other.push_message("  "));
+    assert!(other.take_messages().is_empty());
 }
 
 #[test]
@@ -864,6 +846,146 @@ fn a_chat_whose_module_isnt_loaded_fails_naming_the_agent() {
     let error = error.unwrap();
     assert!(error.contains("Claude"), "{error}");
     assert!(error.contains("module host isn't running"), "{error}");
+    assert!(!error.contains("CLI"), "{error}");
+
+    // An agent the user hasn't added doesn't run.
+    let (status, events) = run(&request(temp.path(), AgentModules::none()));
+    assert_eq!(status, ChatSessionStatus::Failed);
+    let (_, error) = finished(&events);
+    assert!(error.unwrap().contains("Claude isn't added"));
+}
+
+/// A git repository with one commit on `main`.
+fn git_repo(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("README.md"), "demo\n").unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test"],
+        vec!["config", "commit.gpgsign", "false"],
+        vec!["add", "."],
+        vec!["commit", "-m", "initial"],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+}
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn worktree_chats_get_their_own_branch_and_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Here."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = request(temp.path(), modules(&host));
+    let repo = req.working_dir.clone();
+    git_repo(&repo);
+    // Someone already has the branch the title asks for.
+    git_in(&repo, &["branch", "agent/chat-explain"]);
+
+    let worktree = req.runtime_dir.join("worktree");
+    req.working_dir = worktree.clone();
+    req.worktree = Some(ChatWorktreeSetup {
+        project_root: repo.clone(),
+        path: worktree.clone(),
+        branch: "agent/chat-explain".to_owned(),
+    });
+    let mut chat = session();
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    apply(&mut chat, &events);
+    assert_eq!(
+        chat.worktree,
+        Some(ChatWorktree {
+            path: worktree.clone(),
+            branch: "agent/chat-explain-2".to_owned(),
+        })
+    );
+    assert!(worktree.join("README.md").is_file());
+    // Later turns reuse it, and the agent works in it.
+    let (status, _) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle);
+    let starts = lock(&rec.starts).clone();
+    assert_eq!(starts.len(), 2);
+    for start in &starts {
+        assert_eq!(start.working_dir, worktree);
+        assert!(start.is_isolated_worktree);
+    }
+
+    // Removing the worktree keeps its branch.
+    remove_chat_worktree(&repo, &worktree).unwrap();
+    assert!(!worktree.exists());
+    let branches = git_in(&repo, &["branch", "--list", "agent/chat-explain-2"]);
+    assert!(branches.contains("agent/chat-explain-2"), "{branches}");
+    let listed = git_in(&repo, &["worktree", "list"]);
+    assert_eq!(listed.lines().count(), 1, "{listed}");
+
+    // A project that isn't a git repository can't have one.
+    let plain = temp.path().join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    req.worktree = Some(ChatWorktreeSetup {
+        project_root: plain.clone(),
+        path: temp.path().join("other-worktree"),
+        branch: "agent/chat-x".to_owned(),
+    });
+    req.working_dir = plain;
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Failed);
+    let (_, error) = finished(&events);
+    let error = error.unwrap();
+    assert!(error.contains("isn't a git repository"), "{error}");
+    assert_eq!(
+        lock(&rec.starts).len(),
+        2,
+        "no session without its worktree"
+    );
+}
+
+#[test]
+fn chat_turns_get_the_mcp_servers_of_their_working_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|_: &Turn<'_>| Ok(PromptOutcome::new(StopReason::EndTurn)));
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = request(temp.path(), modules(&host));
+    let write_mcp = |dir: &Path, server: &str| {
+        fs::create_dir_all(dir.join(".agents")).unwrap();
+        fs::write(
+            dir.join(".agents/mcp_config.json"),
+            format!(r#"{{"mcpServers":{{"{server}":{{"command":"sh"}}}}}}"#),
+        )
+        .unwrap();
+    };
+    write_mcp(&temp.path().join("repo"), "checkout");
+    let worktree = temp.path().join("worktree");
+    write_mcp(&worktree, "branch");
+    req.working_dir = worktree.clone();
+
+    assert_eq!(run(&req).0, ChatSessionStatus::Idle);
+    // An edit to the file reaches the next turn.
+    write_mcp(&worktree, "edited");
+    assert_eq!(run(&req).0, ChatSessionStatus::Idle);
+    let starts = lock(&rec.starts).clone();
+    assert_eq!(server_names(&starts[0]), ["branch"]);
+    assert_eq!(server_names(&starts[1]), ["edited"]);
 }
 
 #[test]

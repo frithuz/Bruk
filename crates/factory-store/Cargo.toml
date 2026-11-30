@@ -17,7 +17,6 @@ factory-logging.workspace = true
 factory-machines.workspace = true
 factory-module-api.workspace = true
 factory-modules.workspace = true
-factory-providers.workspace = true
 factory-runner.workspace = true
 factory-secrets.workspace = true
 factory-storage.workspace = true
@@ -28,7 +27,6 @@ log.workspace = true
 nsh-core.workspace = true
 secrecy.workspace = true
 serde_json.workspace = true
-zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

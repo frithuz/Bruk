@@ -608,7 +608,7 @@ pub struct LoopExitConditionDef {
     pub expected: String,
 }
 
-/// Agent invocation step (Claude CLI or Codex CLI).
+/// Agent invocation step, run by the agent's module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTaskStepDef {
     pub id: String,

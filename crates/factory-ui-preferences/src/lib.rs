@@ -1,6 +1,4 @@
-//! Preferences window and provider spawn settings UI views.
+//! Preferences window and the agents' settings pages.
 
 pub mod agent_module_page;
-pub mod claude_spawn_settings;
-pub mod codex_spawn_settings;
 pub mod preferences;

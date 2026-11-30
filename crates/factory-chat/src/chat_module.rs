@@ -1,10 +1,9 @@
 //! Chat turns through agent modules.
 //!
-//! When an agent's "Use the new agent module" switch is on, its chat turns don't start its CLI:
-//! each turn opens a session through the module host ([`ModuleHost::open_session`]), a new one
+//! Each turn opens a session through the module host ([`ModuleHost::open_session`]), a new one
 //! for the chat's first turn and the chat's own session reopened after that (without replaying
 //! it, so the agent prefers `session/resume` where it has it), sends the message, and closes the
-//! session once the reply ends, so the agent runs for one turn at a time as its CLI did. The host
+//! session once the reply ends, so the agent runs for one turn at a time. The host
 //! redacts every event with the turn's redactor, answers permission requests from the chat's
 //! access mode and the project's network policy, and prompts again after a refusal ends the turn;
 //! this turns what comes back into the chat's events: its transcript, tokens and cost, and how
@@ -529,7 +528,7 @@ pub(crate) fn run_module_turn(
     // The project's MCP file, read from the chat's working directory every turn, so the
     // branch's servers apply; the host fills in their `${VAR}`s from the session's environment.
     let project_mcp = load_project_mcp(&request.working_dir);
-    let secrets = resolve_chat_secrets(request, control.cancellation_token(), false);
+    let secrets = resolve_chat_secrets(request, control.cancellation_token());
     let resolved = secrets.resolved;
     let mut problems = secrets.problems;
     let bundle = compile_chat_context(request, &project_mcp, resolved.as_ref(), &mut problems)?;

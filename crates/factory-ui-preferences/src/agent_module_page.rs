@@ -1,9 +1,9 @@
-//! The settings page of an agent that runs through its agent module (BRUK-67).
+//! The settings page of an agent, from its agent module (BRUK-67).
 //!
 //! Everything on it comes from the module, through the module host: the installed version and
 //! updates, the sign-in, the settings (drawn by the shared [`SettingsForm`]) and the module's
 //! caveats. Nothing here knows which agent it is showing, so a new agent module gets its page
-//! without any UI code of its own. Agents still on their CLI keep their CLI pages.
+//! without any UI code of its own.
 //!
 //! Test ids start with `prefs-<agent>-module-`; the settings form's start with
 //! `prefs-<agent>-setting-`.

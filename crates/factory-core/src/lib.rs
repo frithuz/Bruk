@@ -8,9 +8,6 @@ pub use factory_chat::{chat, chat_attachment, chat_git};
 pub use factory_config::{bruk_home, inbox, mcp, preferences, project_settings};
 pub use factory_github::{github_intake, work_queue};
 pub use factory_machines as machines;
-pub use factory_providers::{
-    antigravity_cli, claude_cli, claude_settings, codex_cli, codex_settings,
-};
 pub use factory_runner as runner;
 pub use factory_storage::{dashboard, secrets_migration, storage};
 pub use factory_types::model;
@@ -27,15 +24,6 @@ pub mod secrets {
     };
 }
 
-pub use antigravity_cli::{
-    ANTIGRAVITY_BINARY_NAME, ANTIGRAVITY_DEFAULT_CONFIG_DIR, ANTIGRAVITY_DEFAULT_MODEL,
-    ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV, ANTIGRAVITY_DISABLE_AUTO_UPDATE_VALUE,
-    AntigravityBinaryError, AntigravityCliDetails, AntigravityCliProbe, AntigravityContextReading,
-    apply_mandatory_antigravity_spawn_env, fetch_antigravity_details, fetch_antigravity_usage,
-    new_antigravity_command, parse_antigravity_models_output, parse_antigravity_usage_output,
-    probe_antigravity_cli, probe_antigravity_cli_from_env, read_antigravity_context,
-    resolve_antigravity_binary, resolve_antigravity_binary_from_env, run_antigravity_login,
-};
 pub use bruk_home::{
     BRUK_HOME_ENV, BrukHome, CloneError, CloneSource, ClonedRepository, DEFAULT_HOME_DIR_NAME,
     HOME_DATABASE_FILE, HomeEnvironment, HomeError, HomeResolution, HomeSetup, InitRepositoryError,
@@ -46,13 +34,10 @@ pub use bruk_home::{
 pub use chat::{
     ChatContextCategory, ChatContextGroup, ChatContextItem, ChatContextKind, ChatContextUsage,
     ChatEntry, ChatEvent, ChatNoticeTone, ChatProviderTotals, ChatSession, ChatSessionStatus,
-    ChatSessionSummary, ChatStreamItem, ChatTokenBreakdown, ChatToolStatus, ChatTurnControl,
-    ChatTurnError, ChatTurnRequest, ChatUsageDelta, ChatWorkspace, ChatWorktree, ChatWorktreeSetup,
-    TokenScope, UNTITLED_CHAT_TITLE, UsageCount, build_chat_turn_command, chat_title_from_message,
-    chat_worktree_branch, execute_chat_turn_blocking, micros_to_cents, parse_antigravity_chat_line,
-    parse_claude_chat_line, parse_claude_context_usage, parse_codex_chat_line,
-    parse_codex_rollout_context, parse_codex_rollout_token_totals, query_chat_context,
-    remove_chat_worktree, spawn_chat_turn,
+    ChatSessionSummary, ChatTokenBreakdown, ChatToolStatus, ChatTurnControl, ChatTurnError,
+    ChatTurnRequest, ChatUsageDelta, ChatWorkspace, ChatWorktree, ChatWorktreeSetup, TokenScope,
+    UNTITLED_CHAT_TITLE, UsageCount, chat_title_from_message, chat_worktree_branch,
+    execute_chat_turn_blocking, remove_chat_worktree, spawn_chat_turn,
 };
 pub use chat_attachment::{
     CHAT_ATTACHMENT_MAX_BYTES, CHAT_ATTACHMENTS_DIR, ChatAttachment, ChatAttachmentUpload,
@@ -63,36 +48,6 @@ pub use chat_git::{
     ChatPullRequestRequest, ChatPullRequestResult, apply_chat_worktree_to_checkout,
     commit_chat_changes, inspect_chat_git_status, open_chat_pull_request, open_dir_in_terminal,
     open_url_in_browser,
-};
-pub use claude_cli::{
-    CLAUDE_BINARY_NAME, ClaudeBinaryError, ClaudeCliDetails, ClaudeCliProbe, ClaudeModelOption,
-    ClaudeQuotaReset, ClaudeUsageSummary, ClaudeUsageWindow, expand_tilde, fetch_claude_details,
-    format_reset_countdown, format_reset_countdown_now, format_reset_schedule,
-    format_reset_schedule_now, model_family_from_id, parse_claude_auth_status,
-    parse_claude_details_stream, probe_claude_cli, probe_claude_cli_from_env,
-    resolve_claude_binary, resolve_claude_binary_from_env, run_claude_auth_login,
-};
-pub use claude_settings::{
-    CLAUDE_DISABLE_AUTOUPDATER_ENV, CLAUDE_DISABLE_AUTOUPDATER_VALUE, CLAUDE_ENV_PRESETS,
-    CLAUDE_SETTING_SPECS, ClaudeEnvPreset, ClaudeSettingCategory, ClaudeSettingKind,
-    ClaudeSettingSpec, ClaudeSettingTarget, ClaudeSettingValue, ClaudeSettingsError,
-    ClaudeSpawnOptions, ClaudeSpawnPlan, ClaudeSpawnSettings, CliFlagEncoding,
-    apply_mandatory_claude_spawn_env, build_claude_command, build_claude_spawn_plan,
-    claude_setting_specs_for_category, find_claude_setting_spec, new_claude_command,
-    split_shell_words,
-};
-pub use codex_cli::{
-    CODEX_BINARY_NAME, CodexBinaryError, CodexCliDetails, CodexCliProbe, fetch_codex_details,
-    parse_codex_account_stream, parse_codex_details_stream, probe_codex_cli,
-    probe_codex_cli_from_env, resolve_codex_binary, resolve_codex_binary_from_env, run_codex_login,
-};
-pub use codex_settings::{
-    CODEX_DISABLE_UPDATE_CHECK_ARG, CODEX_DISABLE_UPDATE_CHECK_KEY,
-    CODEX_DISABLE_UPDATE_CHECK_VALUE, CODEX_ENV_PRESETS, CODEX_SETTING_SPECS, CodexEnvPreset,
-    CodexSettingCategory, CodexSettingKind, CodexSettingSpec, CodexSettingTarget,
-    CodexSettingValue, CodexSettingsError, CodexSpawnOptions, CodexSpawnPlan, CodexSpawnSettings,
-    apply_mandatory_codex_spawn_args, build_codex_command, build_codex_spawn_plan,
-    codex_setting_specs_for_category, find_codex_setting_spec, new_codex_subcommand,
 };
 pub use dashboard::{
     DashboardDataset, DashboardGranularity, DashboardInsight, DashboardQuery, DashboardSnapshot,
@@ -137,21 +92,20 @@ pub use model::{
     Workflow, WorkflowId, WorkflowRun, WorkflowStep,
 };
 pub use preferences::{
-    AdvancedSettings, AppPreferences, AppearanceMode, AppearanceSettings, CliAccount,
-    ConnectionTestState, DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, DefaultLandingView,
-    FontPreference, GeneralSettings, MachinesSettings, ModuleEntry, ModulesSettings,
-    PreferencesError, PreferencesTab, ProviderKind, SSH_AGENT_PRESETS, SSH_AUTH_SOCK_ENV,
-    SshAgentPreset, detected_ssh_auth_sock, format_dollars_cents, format_whole_or_cents,
+    AdvancedSettings, AgentAccount, AppPreferences, AppearanceMode, AppearanceSettings,
+    DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, DefaultLandingView, FontPreference,
+    GeneralSettings, MachinesSettings, ModuleEntry, ModulesSettings, PreferencesError,
+    PreferencesTab, ProviderKind, SSH_AGENT_PRESETS, SSH_AUTH_SOCK_ENV, SshAgentPreset,
+    detected_ssh_auth_sock, format_dollars_cents, format_whole_or_cents,
 };
 pub use project_settings::{
     IssueSourceAuthMode, IssueSourceKind, ProjectEnvVar, ProjectIntakeRule, ProjectSandboxMode,
     ProjectSettings, ProjectSettingsError, ProjectSettingsTab, ProjectWorkflowSetting,
 };
 pub use runner::{
-    GateDecision, ParsedStreamEvent, PlannedStepSummary, RunControlHandle, RunOutcomeSummary,
-    RunnerError, RunnerEvent, WorkflowRunRequest, apply_runner_event_to_view_data,
-    collect_git_diffs, execute_workflow_blocking, parse_antigravity_json_line,
-    parse_claude_stream_json_line, parse_codex_json_line, parse_unified_diff, spawn_workflow_run,
+    GateDecision, PlannedStepSummary, RunControlHandle, RunOutcomeSummary, RunnerError,
+    RunnerEvent, WorkflowRunRequest, apply_runner_event_to_view_data, collect_git_diffs,
+    execute_workflow_blocking, parse_unified_diff, spawn_workflow_run,
 };
 pub use secrets::{
     BRUK_KEYCHAIN_SERVICE, BUILT_IN_COMMAND_MANAGER_PRESETS, CancellationToken, ChatSecretsCache,
@@ -168,11 +122,8 @@ pub use secrets::{
     validate_op_reference, validate_secret_value,
 };
 pub use step_context::{
-    ANTIGRAVITY_READ_ONLY_DENY_RULES, ANTIGRAVITY_WORKSPACE_WRITE_ALLOW_RULES,
-    AntigravitySpawnPlan, MaterializedStepContext, StepContextBundle, StepContextError,
-    SubagentContextSpec, TemplateContext, build_isolated_antigravity_spawn_plan,
-    build_isolated_claude_spawn_plan, build_isolated_codex_spawn_plan, compile_step_context,
-    default_step_runtime_dir, materialize_step_context, provider_effort_levels,
+    StepContextBundle, StepContextError, SubagentContextSpec, TemplateContext,
+    compile_step_context, default_step_runtime_dir, provider_effort_levels,
 };
 pub use storage::{PersistedChatUsage, PersistedWorkflowRun, ProjectDatabase, StorageError};
 pub use work_queue::{

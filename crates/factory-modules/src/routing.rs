@@ -1,4 +1,4 @@
-//! Which agents go through their agent module, for the runner and chats.
+//! The module host that runs the agents, for the runner and chats.
 
 use std::{fmt, sync::Arc};
 
@@ -7,63 +7,55 @@ use factory_types::{ProjectSandboxMode, ProviderKind};
 
 use crate::ModuleHost;
 
-/// Which agents' workflow steps and chat turns go through their agent module instead of their
-/// CLI, and the module host that runs them. Only builds with the `agent_modules` flag fill it in;
-/// without it, every agent step and chat turn starts its agent's CLI.
+/// The agents the user has added in Settings › Providers, and the module host that runs their
+/// workflow steps and chat turns, for the runner and chats. The host is `None` until it has
+/// started.
 #[derive(Clone, Default)]
 pub struct AgentModules {
     host: Option<Arc<ModuleHost>>,
-    providers: Vec<ProviderKind>,
+    agents: Vec<ProviderKind>,
 }
 
 impl AgentModules {
-    /// No agent goes through a module.
+    /// No agents and no host.
     pub fn none() -> Self {
         Self::default()
     }
 
-    /// `providers` are the agents whose "Use the new agent module" switch is on, and `host` the
-    /// module host, `None` when it hasn't started. A step or chat turn whose agent's switch is on
-    /// runs through the module or fails saying why; it never falls back to the CLI.
+    /// `agents` are the ones the user added; `host` runs their sessions (`None` when it hasn't
+    /// started yet). An agent that isn't added doesn't run, even when its module is loaded.
     pub fn new(
         host: Option<Arc<ModuleHost>>,
-        providers: impl IntoIterator<Item = ProviderKind>,
+        agents: impl IntoIterator<Item = ProviderKind>,
     ) -> Self {
         let mut list = Vec::new();
-        for provider in providers {
-            if !list.contains(&provider) {
-                list.push(provider);
+        for agent in agents {
+            if !list.contains(&agent) {
+                list.push(agent);
             }
         }
-        Self {
-            host,
-            providers: list,
-        }
+        Self { host, agents: list }
     }
 
-    /// The agents whose steps and chat turns go through their module.
-    pub fn providers(&self) -> &[ProviderKind] {
-        &self.providers
-    }
-
-    /// Whether `provider`'s steps and chat turns go through its module (its switch is on).
-    pub fn uses_module(&self, provider: ProviderKind) -> bool {
-        self.providers.contains(&provider)
-    }
-
-    /// Whether `provider`'s steps and chat turns can run through its module now: its switch is on
-    /// and the host has loaded the module.
+    /// Whether `provider`'s steps and chat turns can run now: it's added and the host has
+    /// loaded its module.
     pub fn is_available(&self, provider: ProviderKind) -> bool {
         self.host_for(provider).is_ok()
     }
 
-    /// The host that runs `provider`'s sessions, or why there is none: the host hasn't started,
-    /// or no loaded module provides the agent. The reason names the agent and the switch.
+    /// The host that runs `provider`'s sessions, or why there is none: the agent isn't added,
+    /// the host hasn't started, or no loaded module provides the agent. The reason names the
+    /// agent.
     pub fn host_for(&self, provider: ProviderKind) -> Result<&Arc<ModuleHost>, String> {
         let label = provider.label();
+        if !self.agents.contains(&provider) {
+            return Err(format!(
+                "{label} isn't added. Add it in Settings \u{203a} Providers to use it."
+            ));
+        }
         let Some(host) = self.host.as_ref() else {
             return Err(format!(
-                "{label}'s \u{201c}Use the new agent module\u{201d} switch is on, but Bruk's module host isn't running yet. Try again in a moment, or turn the switch off in Settings \u{203a} Providers to use the {label} CLI."
+                "{label} can't start yet: Bruk's module host isn't running. Try again in a moment."
             ));
         };
         if !host.provides(provider.slug()) {
@@ -74,9 +66,7 @@ impl AgentModules {
                 .next()
                 .map(|error| format!(" (a module didn't load: {error})"))
                 .unwrap_or_default();
-            return Err(format!(
-                "{label}'s \u{201c}Use the new agent module\u{201d} switch is on, but no agent module for {label} is loaded{why}. Turn the switch off in Settings \u{203a} Providers to use the {label} CLI."
-            ));
+            return Err(format!("No agent module for {label} is loaded{why}."));
         }
         Ok(host)
     }
@@ -86,7 +76,7 @@ impl fmt::Debug for AgentModules {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AgentModules")
             .field("host", &self.host.as_ref().map(|_| "running"))
-            .field("providers", &self.providers)
+            .field("agents", &self.agents)
             .finish()
     }
 }
@@ -105,17 +95,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_agent_whose_switch_is_on_needs_a_running_host_with_its_module() {
+    fn an_agent_needs_adding_and_a_running_host_with_its_module() {
         let modules = AgentModules::new(None, [ProviderKind::Claude, ProviderKind::Claude]);
-        assert_eq!(modules.providers(), [ProviderKind::Claude]);
-        assert!(modules.uses_module(ProviderKind::Claude));
-        assert!(!modules.uses_module(ProviderKind::Codex));
+        assert_eq!(modules.agents, [ProviderKind::Claude]);
         assert!(!modules.is_available(ProviderKind::Claude));
         let Err(reason) = modules.host_for(ProviderKind::Claude) else {
             panic!("no host, so no module");
         };
         assert!(reason.contains("module host isn't running"), "{reason}");
-        assert!(reason.contains("Claude CLI"), "{reason}");
+        assert!(!reason.contains("CLI"), "{reason}");
+        let Err(reason) = modules.host_for(ProviderKind::Codex) else {
+            panic!("Codex isn't added");
+        };
+        assert_eq!(
+            reason,
+            "Codex isn't added. Add it in Settings \u{203a} Providers to use it."
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let host = Arc::new(ModuleHost::start(
@@ -126,10 +121,7 @@ mod tests {
         let Err(reason) = modules.host_for(ProviderKind::Codex) else {
             panic!("no module provides Codex");
         };
-        assert!(
-            reason.contains("no agent module for Codex is loaded"),
-            "{reason}"
-        );
-        assert!(AgentModules::none().providers().is_empty());
+        assert_eq!(reason, "No agent module for Codex is loaded.");
+        assert!(AgentModules::none().agents.is_empty());
     }
 }

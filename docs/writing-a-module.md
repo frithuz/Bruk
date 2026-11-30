@@ -544,8 +544,7 @@ fn settings_schema(&self, ctx: &ModuleContext) -> Result<SettingsSchema, ModuleE
 }
 ```
 
-Bruk draws the page in Preferences › Providers once the agent's "Use the new agent module" switch
-is on (agents still on their CLI keep their CLI pages). Above the schema's sections it draws, from
+Bruk draws the agent's page in Preferences › Providers. Above the schema's sections it draws, from
 what `status` and the descriptor say, the installed version with *Check for Updates*, the update
 and, as the capabilities allow, *Keep This Version* (`pin_version`) and going back
 (`rollback_version`); before the first install, the `DownloadPreview` (what, from where, how big,
@@ -926,10 +925,8 @@ modules from outside Bruk:
 
 None of this can be turned off from a module, so a module can't skip it.
 
-Bruk's built-in modules are listed in `factory_modules::builtin_modules`. Everything module-based
-sits behind the `agent_modules` build flag, and each agent keeps its old CLI driver until its
-"Use the new agent module" switch (Preferences › Providers) is turned on. Then the runner opens one
-session per workflow step: the step's working directory, sandbox mode and instructions (in
+Bruk's built-in modules are listed in `factory_modules::builtin_modules`. Every build loads them,
+and every agent runs through its module. The runner opens one session per workflow step: the step's working directory, sandbox mode and instructions (in
 `system_instructions`; the prompt is the step's task), `include_repo_instructions` from the
 agent definition, and only the MCP servers the step's `mcp:` lists allow. It cancels the turn
 on Stop, sends steering notes with `AgentSession::steer` when `supports_steering` is set (and

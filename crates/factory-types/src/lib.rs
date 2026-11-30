@@ -25,10 +25,7 @@ pub use model::{
     LogEntry, LogLevel, Project, ProjectId, RunId, RunStatus, StepKind, StepRun, StepRunStatus,
     Workflow, WorkflowId, WorkflowRun, WorkflowStep,
 };
-pub use provider::{
-    ClaudeModelOption, ClaudeQuotaReset, ClaudeUsageSummary, ClaudeUsageWindow, CliFlagEncoding,
-    ProviderKind, SSH_AUTH_SOCK_ENV, model_family_from_id,
-};
+pub use provider::{ClaudeModelOption, ProviderKind, SSH_AUTH_SOCK_ENV, model_family_from_id};
 pub use secrets::{
     AGENTS_MCP_CONFIG_PATH, EnvScope, Exposure, InternalPurpose, ManagerId, McpFix, McpOrigin,
     McpProblem, ONE_PASSWORD_MANAGER_ID, ProjectMcpFile, ROOT_MCP_JSON_PATH, SecretFailure,
@@ -36,10 +33,9 @@ pub use secrets::{
     env_references,
 };
 pub use util::{
-    BRUK_APP_VERSION, BRUK_DATA_SCHEMA, clamp_percent, current_unix_seconds,
-    default_severity_for_used, expand_tilde, format_cost_cents, format_dollars_cents,
-    format_whole_or_cents, is_executable_file, metadata_is_executable, micros_to_cents,
-    split_shell_words_raw,
+    BRUK_APP_VERSION, BRUK_DATA_SCHEMA, current_unix_seconds, expand_tilde, format_cost_cents,
+    format_dollars_cents, format_whole_or_cents, is_executable_file, metadata_is_executable,
+    micros_to_cents,
 };
 pub use workflow::{
     DiffFileChange, DiffLine, DiffLineKind, ExitField, ExitOperator, IssueSourceAuthMode,

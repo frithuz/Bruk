@@ -69,19 +69,19 @@ pub fn root_with_db_path(db_path: PathBuf) -> Root {
     Root::new::<AppWithDb>(move || AppWithDbProps {
         db_path: db_path.clone(),
         open_menubar_popover: false,
-        claude_path_env: None,
+        path_env_override: None,
     })
 }
 
 /// Builds a Native Shell [`Root`] backed by a specific SQLite database file and an explicit
-/// `PATH` search value for deterministic Claude CLI discovery in tests.
-pub fn root_with_db_path_and_claude_path(db_path: PathBuf, path_env: OsString) -> Root {
+/// `PATH` that helper CLIs (`gh`) are looked up on, for deterministic tests.
+pub fn root_with_db_path_and_path_env(db_path: PathBuf, path_env: OsString) -> Root {
     let db_path = db_path.to_string_lossy().into_owned();
-    let claude_path_env = Some(path_env.to_string_lossy().into_owned());
+    let path_env_override = Some(path_env.to_string_lossy().into_owned());
     Root::new::<AppWithDb>(move || AppWithDbProps {
         db_path: db_path.clone(),
         open_menubar_popover: false,
-        claude_path_env: claude_path_env.clone(),
+        path_env_override: path_env_override.clone(),
     })
 }
 
@@ -92,13 +92,13 @@ pub fn root_with_db_path_and_menubar_popover(db_path: PathBuf) -> Root {
     Root::new::<AppWithDb>(move || AppWithDbProps {
         db_path: db_path.clone(),
         open_menubar_popover: true,
-        claude_path_env: Some(String::new()),
+        path_env_override: Some(String::new()),
     })
 }
 
 /// Builds a Native Shell [`Root`] that resolves the Bruk folder from an explicit
 /// [`factory_core::HomeEnvironment`] instead of this machine's, so first-launch setup can be
-/// exercised in isolated tests. `path_env` is the `PATH` used for provider CLI discovery.
+/// exercised in isolated tests. `path_env` is the `PATH` helper CLIs (`gh`) are looked up on.
 pub fn root_with_home_environment(
     environment: factory_config::HomeEnvironment,
     path_env: OsString,
@@ -112,7 +112,7 @@ pub fn root_with_home_environment(
             .into_iter()
             .map(path_string)
             .collect(),
-        claude_path_env: path_env.to_string_lossy().into_owned(),
+        path_env_override: path_env.to_string_lossy().into_owned(),
     };
     Root::new::<AppWithHome>(move || props.clone())
 }
@@ -127,7 +127,7 @@ struct AppWithHomeProps {
     default_root: String,
     locator_path: String,
     legacy_database_paths: Vec<String>,
-    claude_path_env: String,
+    path_env_override: String,
 }
 
 #[component]
@@ -143,7 +143,7 @@ fn AppWithHome(props: AppWithHomeProps) -> impl IntoElement {
                 .map(PathBuf::from)
                 .collect(),
         },
-        store::ClaudePathLookup::ExplicitPath(OsString::from(&props.claude_path_env)),
+        store::PathLookup::ExplicitPath(OsString::from(&props.path_env_override)),
     );
     app_surface()
 }
@@ -152,15 +152,15 @@ fn AppWithHome(props: AppWithHomeProps) -> impl IntoElement {
 struct AppWithDbProps {
     db_path: String,
     open_menubar_popover: bool,
-    claude_path_env: Option<String>,
+    path_env_override: Option<String>,
 }
 
 #[component]
 fn AppWithDb(props: AppWithDbProps) -> impl IntoElement {
-    match &props.claude_path_env {
-        Some(path_env) => store::init_with_database_path_and_claude_path(
+    match &props.path_env_override {
+        Some(path_env) => store::init_with_database_path_and_path_lookup(
             std::path::Path::new(&props.db_path),
-            store::ClaudePathLookup::ExplicitPath(OsString::from(path_env)),
+            store::PathLookup::ExplicitPath(OsString::from(path_env)),
         ),
         None => store::init_with_database_path(std::path::Path::new(&props.db_path)),
     }

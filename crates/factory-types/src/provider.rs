@@ -1,6 +1,5 @@
-//! Provider identity, CLI flag encoding, and live model/usage summary types.
+//! Provider identity and the model options agents report.
 
-use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 
 /// Standard SSH agent socket environment variable name.
@@ -16,9 +15,8 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
-    /// The agent CLIs Bruk can run, in the order Settings and pickers list them.
-    pub const CLI_PROVIDERS: &'static [ProviderKind] =
-        &[Self::Claude, Self::Codex, Self::Antigravity];
+    /// The agents Bruk can run, in the order Settings and pickers list them.
+    pub const ALL: &'static [ProviderKind] = &[Self::Claude, Self::Codex, Self::Antigravity];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -52,31 +50,12 @@ impl ProviderKind {
     }
 }
 
-/// How a CLI launch flag setting is serialized into `argv`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CliFlagEncoding {
-    /// Emits `flag` when `Bool(true)`; omitted when `Bool(false)` or unset.
-    BoolFlag(&'static str),
-    /// Emits `on` when `Bool(true)`, `off` when `Bool(false)`.
-    BoolTogglePair { on: &'static str, off: &'static str },
-    /// Emits `flag` followed by `"true"` or `"false"`.
-    BoolValueFlag(&'static str),
-    /// Emits `flag` followed by the scalar string/number value.
-    ValueFlag(&'static str),
-    /// Emits just `flag` when string is empty, or `flag <value>` when non-empty.
-    OptionalValueFlag(&'static str),
-    /// Emits `flag` followed by all list items as separate arguments.
-    MultiValueFlag(&'static str),
-    /// Emits `flag <item>` once per list item.
-    RepeatableFlag(&'static str),
-}
-
-/// One model option reported by a provider CLI's model listing.
+/// One model option an agent's module reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaudeModelOption {
-    /// Model alias or identifier accepted by `claude --model <value>`.
+    /// Model alias or identifier the agent accepts.
     pub value: String,
-    /// Concrete model ID resolved by the CLI (e.g. `"claude-opus-5-5"`).
+    /// Concrete model ID it resolves to (e.g. `"claude-opus-5-5"`).
     pub resolved_model: String,
     /// Human-readable display name (e.g. `"Opus 5.5"`).
     pub display_name: String,
@@ -202,71 +181,5 @@ fn title_case_word(word: &str) -> String {
             chars.as_str().to_ascii_lowercase()
         ),
         None => String::new(),
-    }
-}
-
-/// One plan usage/rate-limit window returned by a provider CLI.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClaudeUsageWindow {
-    /// Human-readable label (e.g. `"Current session (5h)"`, `"Weekly (all models)"`).
-    pub label: String,
-    /// Percentage of the quota window already consumed (`0..=100`).
-    pub used_percent: u8,
-    /// Percentage of the quota window remaining (`0..=100`).
-    pub remaining_percent: u8,
-    /// Optional ISO-8601 reset timestamp reported by the CLI.
-    pub resets_at: Option<String>,
-    /// Severity string reported by the CLI (`"normal"`, `"warning"`, `"critical"`).
-    pub severity: String,
-}
-
-/// One scheduled quota reset entry reported by a provider CLI usage API.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClaudeQuotaReset {
-    /// Window label (e.g. `"Current session (5h)"`, `"Weekly (all models)"`).
-    pub label: String,
-    /// Raw RFC-3339 reset timestamp from the CLI.
-    pub resets_at: String,
-}
-
-/// Plan usage and remaining rate-limit summary fetched from a provider CLI.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClaudeUsageSummary {
-    /// Whether subscription rate-limit windows are available for this account.
-    pub rate_limits_available: bool,
-    /// Active quota windows (5-hour session, weekly all models, model-scoped weekly, etc.).
-    pub windows: Vec<ClaudeUsageWindow>,
-    /// Optional note describing extra usage credits or billing status.
-    pub extra_usage_note: Option<String>,
-}
-
-impl ClaudeUsageSummary {
-    /// Returns all available scheduled quota resets reported by the usage API, sorted soonest-first.
-    pub fn upcoming_resets(&self) -> Vec<ClaudeQuotaReset> {
-        let mut entries: Vec<(Option<i64>, usize, ClaudeQuotaReset)> = self
-            .windows
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, window)| {
-                let raw = window.resets_at.as_deref()?.trim();
-                if raw.is_empty() {
-                    return None;
-                }
-                let sort_key = DateTime::parse_from_rfc3339(raw)
-                    .ok()
-                    .map(|dt| dt.timestamp());
-                Some((
-                    sort_key,
-                    idx,
-                    ClaudeQuotaReset {
-                        label: window.label.clone(),
-                        resets_at: raw.to_owned(),
-                    },
-                ))
-            })
-            .collect();
-
-        entries.sort_by_key(|(ts, idx, _)| (ts.unwrap_or(i64::MAX), *idx));
-        entries.into_iter().map(|(_, _, item)| item).collect()
     }
 }

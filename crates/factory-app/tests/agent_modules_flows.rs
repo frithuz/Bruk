@@ -1,30 +1,34 @@
-//! Headless Native Shell UI tests for everything behind the `agent_modules` build flag.
+//! Headless Native Shell UI tests for flows that run an agent: each agent's page in
+//! Preferences › Providers, drawn from its agent module, and chats.
 //!
-//! Build flags are process-wide, so every test in this binary turns the flag on first and tests
-//! that need it off live in the other test binaries. The module host is process-wide too, so the
-//! tests here run one at a time, each with a fake Claude module in place of the real one (which
-//! would reach the ACP Registry).
+//! Every agent runs through its agent module, by way of the module host. The host is
+//! process-wide (each app start launches a new one and shuts the last one down), so the tests here
+//! run one at a time, each holding `SERIAL` for its whole run, with a fake Claude module in place
+//! of the real one (which would reach the ACP Registry). Tests in the other binaries run with no
+//! agent modules at all.
 
 mod common;
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
+    process::Command,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
 };
 
 use factory_config::AgentModuleCheck;
-use factory_flags::Flag;
 use factory_module_api::{
     AgentProviderId, CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId,
     ModuleManifest, ProgressReport, ProgressSink,
     agent::{
         AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthEvent, AuthEventSink, AuthMethod, AuthMethodKind,
-        AuthStatus, DownloadPreview, InstallRequest, InstallStatus, PermissionDecision,
-        PermissionOption, PermissionOptionKind, PermissionRequest, PromptContent, PromptOutcome,
-        PromptRequest, SessionStartRequest, SignInRequest, StopReason, ToolKind,
+        AuthStatus, DownloadPreview, InstallRequest, InstallStatus, McpServerState,
+        PermissionDecision, PermissionOption, PermissionOptionKind, PermissionRequest,
+        PromptCapabilities, PromptContent, PromptOutcome, PromptRequest, SessionStartRequest,
+        SignInRequest, StopReason, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind, UsageReport,
+        UsageScope,
     },
     services::SettingsScope,
     settings::{
@@ -33,6 +37,7 @@ use factory_module_api::{
     },
 };
 use factory_storage::ProjectDatabase;
+use factory_types::ProviderKind;
 use nsh_testing::Headless;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -40,7 +45,6 @@ use tempfile::TempDir;
 #[allow(unused_imports)]
 use common::*;
 
-const SWITCH: &str = "role:button[Use the new agent module]";
 const CHECK: &str = "id:prefs-claude-module-check";
 const LOGIN_URL: &str = "https://fake.example.com/login";
 const DEVICE_URL: &str = "https://fake.example.com/device";
@@ -76,7 +80,30 @@ struct FakeState {
     release_status: bool,
     /// The MCP servers each session was opened with, by name.
     session_servers: Vec<Vec<String>>,
+    /// Each chat session that opened, in order.
+    sessions: Vec<OpenedSession>,
+    /// What each prompt sent, in order.
+    prompts: Vec<Vec<PromptContent>>,
+    /// What each prompt does; without a script, a session answers as `default_turn` does.
+    script: Option<Script>,
+    /// A turn is waiting in `Turn::hold` until `release_turn` is set.
+    turn_held: bool,
+    release_turn: bool,
+    /// The agent the fake stands in for, by id and name, when it isn't Claude.
+    agent: Option<(&'static str, &'static str)>,
 }
+
+/// A chat session as the fake opened it.
+#[derive(Debug, Clone)]
+struct OpenedSession {
+    id: String,
+    working_dir: PathBuf,
+    additional_dirs: Vec<PathBuf>,
+    /// The earlier session it reopens.
+    resumed: Option<String>,
+}
+
+type Script = Arc<dyn Fn(&Turn<'_>) -> PromptOutcome + Send + Sync>;
 
 #[derive(Clone, Default)]
 struct Fake(Arc<Mutex<FakeState>>);
@@ -88,8 +115,41 @@ impl Fake {
         fake
     }
 
+    /// Installed and signed in, ready to chat.
+    fn ready() -> Self {
+        let fake = Self::installed("1.2.0");
+        fake.state().account = Some("me@example.com".to_owned());
+        fake
+    }
+
+    /// Installed and signed in, standing in for the agent `id` called `name`.
+    fn ready_as(id: &'static str, name: &'static str) -> Self {
+        let fake = Self::ready();
+        fake.state().agent = Some((id, name));
+        fake
+    }
+
+    /// The agent the fake stands in for: its id and name.
+    fn agent(&self) -> (&'static str, &'static str) {
+        self.state().agent.unwrap_or(("claude", "Claude"))
+    }
+
+    /// Has every prompt answered by `script`.
+    fn script(&self, script: impl Fn(&Turn<'_>) -> PromptOutcome + Send + Sync + 'static) {
+        self.state().script = Some(Arc::new(script));
+    }
+
     fn state(&self) -> MutexGuard<'_, FakeState> {
         lock(&self.0)
+    }
+
+    /// The text of each prompt sent, in order.
+    fn prompt_texts(&self) -> Vec<String> {
+        self.state()
+            .prompts
+            .iter()
+            .map(|content| text_of(content))
+            .collect()
     }
 
     /// What the host saved for the module's page.
@@ -148,10 +208,15 @@ struct FakeModule(Fake);
 
 impl Module for FakeModule {
     fn manifest(&self) -> ModuleManifest {
-        ModuleManifest::new(ModuleId::from_static("test.claude"), "Fake Claude", "1.0.0")
-            .with_capability(Capability::Storage)
-            .with_capability(Capability::Settings)
-            .with_agent_provider(AgentProviderId::from_static("claude"))
+        let (id, name) = self.0.agent();
+        ModuleManifest::new(
+            ModuleId::new(format!("test.{id}")).unwrap(),
+            format!("Fake {name}"),
+            "1.0.0",
+        )
+        .with_capability(Capability::Storage)
+        .with_capability(Capability::Settings)
+        .with_agent_provider(AgentProviderId::from_static(id))
     }
 
     fn init(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
@@ -201,14 +266,23 @@ impl FakeAgent {
 
 impl AgentProvider for FakeAgent {
     fn descriptor(&self) -> AgentDescriptor {
-        AgentDescriptor::new(AgentProviderId::from_static("claude"), "Claude", "Cl")
-            .with_description("A fake Claude for UI tests.")
+        let (id, name) = self.0.agent();
+        AgentDescriptor::new(AgentProviderId::from_static(id), name, &name[..2])
+            .with_description(format!("A fake {name} for UI tests."))
             .with_capabilities(
                 AgentCapabilities::new()
                     .with_sign_out(true)
                     .with_version_pinning(true)
                     .with_rollback(true)
-                    .with_mcp_stdio(true),
+                    .with_mcp_stdio(true)
+                    .with_session_load(true)
+                    .with_cost_reporting(true)
+                    .with_context_window(true)
+                    .with_prompt(
+                        PromptCapabilities::new()
+                            .with_images(true)
+                            .with_additional_directories(true),
+                    ),
             )
             .with_caveat(Notice::new(
                 "private-login",
@@ -411,8 +485,8 @@ impl AgentProvider for FakeAgent {
         Ok(self.auth())
     }
 
-    /// A session that answers every prompt with one reply, unless it's given the MCP server
-    /// `broken`, which keeps it from starting, as Antigravity does.
+    /// A session that answers each prompt as the test's script says, unless it's given the MCP
+    /// server `broken`, which keeps it from starting, as Antigravity does.
     fn open_session(
         &self,
         _ctx: &ModuleContext,
@@ -426,7 +500,8 @@ impl AgentProvider for FakeAgent {
             .map(|server| server.name.clone())
             .collect();
         let broken = servers.iter().any(|name| name == "broken");
-        self.0.state().session_servers.push(servers);
+        let mut state = self.0.state();
+        state.session_servers.push(servers);
         if broken {
             return Err(AgentError::McpServerFailed {
                 server_name: "broken".to_owned(),
@@ -434,61 +509,62 @@ impl AgentProvider for FakeAgent {
                 blocks_session: true,
             });
         }
-        Ok(Arc::new(FakeChatSession { callbacks }))
+        let new_sessions = state
+            .sessions
+            .iter()
+            .filter(|s| s.resumed.is_none())
+            .count();
+        let id = request
+            .resume_session_id
+            .clone()
+            .unwrap_or_else(|| format!("fake-session-{}", new_sessions + 1));
+        state.sessions.push(OpenedSession {
+            id: id.clone(),
+            working_dir: request.working_dir.clone(),
+            additional_dirs: request.additional_dirs.clone(),
+            resumed: request.resume_session_id.clone(),
+        });
+        Ok(Arc::new(FakeChatSession {
+            fake: self.0.clone(),
+            callbacks,
+            id,
+            working_dir: request.working_dir,
+        }))
     }
 }
 
 struct FakeChatSession {
+    fake: Fake,
     callbacks: Arc<dyn AgentSessionCallbacks>,
+    id: String,
+    working_dir: PathBuf,
 }
 
 impl AgentSession for FakeChatSession {
     fn session_id(&self) -> &str {
-        "fake-chat"
+        &self.id
     }
 
-    /// Replies with one message; told to fetch, its sandbox first asks to reach
-    /// `api.example.com`, and the reply says how Bruk answered.
     fn prompt(
         &self,
         request: PromptRequest,
         _cancel: &CancelToken,
     ) -> Result<PromptOutcome, AgentError> {
-        let fetch = request
-            .content
-            .iter()
-            .any(|part| matches!(part, PromptContent::Text { text } if text.contains("fetch")));
-        let reply = if fetch {
-            let decision = self.callbacks.request_permission(
-                PermissionRequest::new("net", "Network access", ToolKind::Other)
-                    .with_network_host("api.example.com")
-                    .with_option(PermissionOption::new(
-                        "always",
-                        "Always",
-                        PermissionOptionKind::AllowAlways,
-                    ))
-                    .with_option(PermissionOption::new(
-                        "once",
-                        "Yes",
-                        PermissionOptionKind::AllowOnce,
-                    ))
-                    .with_option(PermissionOption::new(
-                        "no",
-                        "No",
-                        PermissionOptionKind::RejectOnce,
-                    )),
-            );
-            if decision == PermissionDecision::selected("once") {
-                "Fetched it once."
-            } else {
-                "Couldn't fetch it."
-            }
-        } else {
-            "Hello without broken."
+        let script = {
+            let mut state = self.fake.state();
+            state.prompts.push(request.content.clone());
+            state.script.clone()
         };
-        self.callbacks.on_event(AgentEvent::message(reply));
-        self.callbacks.on_event(AgentEvent::MessageBoundary);
-        Ok(PromptOutcome::new(StopReason::EndTurn))
+        let turn = Turn {
+            fake: &self.fake,
+            callbacks: self.callbacks.as_ref(),
+            text: text_of(&request.content),
+            working_dir: &self.working_dir,
+        };
+        Ok(match script {
+            Some(script) => script(&turn),
+            None => default_turn(&turn),
+        })
     }
 
     fn cancel(&self) -> Result<(), AgentError> {
@@ -500,41 +576,214 @@ impl AgentSession for FakeChatSession {
     }
 }
 
+/// The text parts of a prompt, one after another.
+fn text_of(content: &[PromptContent]) -> String {
+    content
+        .iter()
+        .filter_map(|part| match part {
+            PromptContent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One prompt to a fake chat session, for its script to answer.
+struct Turn<'a> {
+    fake: &'a Fake,
+    callbacks: &'a dyn AgentSessionCallbacks,
+    /// What the prompt says (attachments are listed in it by path).
+    text: String,
+    /// Where the session works: the project checkout, or the chat's worktree.
+    working_dir: &'a Path,
+}
+
+impl Turn<'_> {
+    fn emit(&self, event: AgentEvent) {
+        self.callbacks.on_event(event);
+    }
+
+    /// Sends `text` as one whole message.
+    fn reply(&self, text: &str) {
+        self.emit(AgentEvent::message(text));
+        self.emit(AgentEvent::MessageBoundary);
+    }
+
+    /// Reports what the turn has used so far: its tokens, cost and how full the window is.
+    fn usage(&self, report: UsageReport) {
+        self.emit(AgentEvent::Usage(report));
+    }
+
+    /// Waits until the test sets `release_turn`, as a long reply would.
+    fn hold(&self) {
+        self.fake.state().turn_held = true;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.fake.state().release_turn && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let mut state = self.fake.state();
+        state.turn_held = false;
+        state.release_turn = false;
+    }
+
+    /// Runs git where the session works, as an agent's shell would.
+    fn git(&self, args: &[&str]) {
+        git(self.working_dir, args);
+    }
+}
+
+/// What a session answers without a script: one reply; told to fetch, its sandbox first asks to
+/// reach `api.example.com`, and the reply says how Bruk answered.
+fn default_turn(turn: &Turn<'_>) -> PromptOutcome {
+    let reply = if turn.text.contains("fetch") {
+        let decision = turn.callbacks.request_permission(
+            PermissionRequest::new("net", "Network access", ToolKind::Other)
+                .with_network_host("api.example.com")
+                .with_option(PermissionOption::new(
+                    "always",
+                    "Always",
+                    PermissionOptionKind::AllowAlways,
+                ))
+                .with_option(PermissionOption::new(
+                    "once",
+                    "Yes",
+                    PermissionOptionKind::AllowOnce,
+                ))
+                .with_option(PermissionOption::new(
+                    "no",
+                    "No",
+                    PermissionOptionKind::RejectOnce,
+                )),
+        );
+        if decision == PermissionDecision::selected("once") {
+            "Fetched it once."
+        } else {
+            "Couldn't fetch it."
+        }
+    } else {
+        "Hello without broken."
+    };
+    turn.reply(reply);
+    done()
+}
+
+/// The turn ended as it should.
+fn done() -> PromptOutcome {
+    PromptOutcome::new(StopReason::EndTurn)
+}
+
+/// A turn's tokens, without a cost (Bruk has no price for the fake's models).
+fn used(input: u64, output: u64) -> UsageReport {
+    UsageReport::new(UsageScope::Turn)
+        .with_input_tokens(input)
+        .with_output_tokens(output)
+}
+
 // ---- Helpers -------------------------------------------------------------------------------
 
-/// Turns the flag on and puts `fake` in place of Bruk's modules, for one test at a time.
+/// Puts `fake` in place of Bruk's modules, for one test at a time: hold the guard until the
+/// test ends, since any app started meanwhile would replace the module host under it.
 fn with_fake(fake: &Fake) -> MutexGuard<'static, ()> {
+    with_fakes(&[fake])
+}
+
+/// Puts a module for each of `fakes` in place of Bruk's modules, as `with_fake` does.
+fn with_fakes(fakes: &[&Fake]) -> MutexGuard<'static, ()> {
     let serial = lock(&SERIAL);
-    factory_flags::testing::enable(Flag::AgentModules);
-    factory_store::replace_builtin_modules(vec![Arc::new(FakeModule(fake.clone()))]);
+    factory_store::replace_builtin_modules(
+        fakes
+            .iter()
+            .map(|fake| Arc::new(FakeModule((*fake).clone())) as Arc<dyn Module>)
+            .collect(),
+    );
     serial
 }
 
-/// Presses the switch once launch probes have settled, pressing again only if the press was
-/// dropped (see `select_provider`), and waits for `feedback`.
-fn flip_switch(app: &mut Headless, feedback: &str) {
-    app.wait_for("id:prefs-claude-agent-module").unwrap();
-    app.idle(Duration::from_millis(750)).unwrap();
-    for _ in 0..5 {
-        app.press(SWITCH).unwrap();
-        if app
-            .wait_for_within(feedback, Duration::from_secs(1))
-            .is_ok()
-        {
-            return;
-        }
+/// Adds `agents` to what the app at `db_path` has saved, as if the user had added them in
+/// Settings › Providers: a new Bruk folder lists no agents.
+fn add_agents(db_path: &Path, agents: &[ProviderKind]) {
+    let db = ProjectDatabase::open(db_path).unwrap();
+    let mut prefs = db
+        .load_preferences()
+        .unwrap()
+        .unwrap_or_else(factory_core::AppPreferences::empty);
+    for agent in agents {
+        prefs.add_agent_account(*agent);
     }
-    app.wait_for(feedback).unwrap();
+    db.save_preferences(&prefs).unwrap();
 }
 
-/// Opens Claude's page with its module switch on.
-fn open_module_page(db_path: std::path::PathBuf) -> Headless {
-    let mut app = start_with_db(db_path);
+/// Starts the app at `db_path` with Claude on its agent list.
+fn start_with_claude(db_path: PathBuf) -> Headless {
+    add_agents(&db_path, &[ProviderKind::Claude]);
+    start_with_db(db_path)
+}
+
+/// Opens Preferences on Claude's page, the only agent on the list.
+fn open_module_page(db_path: PathBuf) -> Headless {
+    let mut app = start_with_claude(db_path);
     app.press_key("mod+,").unwrap();
-    flip_switch(&mut app, "Claude will run through its agent module.");
     app.wait_for_within("id:prefs-claude-module-install", WAIT)
         .unwrap();
+    // Claude is checked at launch and again as its page opens; let what those find redraw the
+    // page before anything is pressed (see `select_provider`).
+    app.idle(Duration::from_millis(750)).unwrap();
     app
+}
+
+/// Links the repository at `repo_dir` as the project `name`, and opens its chats.
+fn open_chats_for(app: &mut Headless, name: &str, repo_dir: &Path) {
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", name).unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for(&format!("Registered project '{name}'"))
+        .unwrap();
+    app.press("id:sidebar-chats-1").unwrap();
+    app.wait_for(&format!("Chat with an agent in {name}"))
+        .unwrap();
+}
+
+/// Runs git in `dir` and returns what it printed.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Makes `dir` a repository on `main` with one commit of a README.
+fn init_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("README.md"), "demo\n").unwrap();
+    git(dir, &["init", "-b", "main"]);
+    git(dir, &["config", "user.email", "test@example.com"]);
+    git(dir, &["config", "user.name", "Test User"]);
+    git(dir, &["config", "commit.gpgsign", "false"]);
+    git(dir, &["config", "tag.gpgsign", "false"]);
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "initial"]);
+}
+
+/// Gives the repository at `dir` a bare `origin` at `origin`, with `main` pushed to it.
+fn add_origin(dir: &Path, origin: &Path) {
+    std::fs::create_dir_all(origin).unwrap();
+    git(origin, &["init", "--bare", "-b", "main"]);
+    git(
+        dir,
+        &["remote", "add", "origin", &origin.display().to_string()],
+    );
+    git(dir, &["push", "-u", "origin", "main"]);
 }
 
 /// Presses `selector` until `then` shows: a redraw landing mid-press drops the press.
@@ -593,25 +842,13 @@ fn wait_for_saved(app: &mut Headless, fake: &Fake, field: &str, expected: Value)
 
 // ---- Tests ---------------------------------------------------------------------------------
 
-#[test]
-fn each_agent_has_a_use_the_new_agent_module_switch_that_persists() {
-    let fake = Fake::installed("1.2.0");
-    let _serial = with_fake(&fake);
-    let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("factory.db");
-
-    {
-        let mut app = start_with_db(db_path.clone());
-        app.press_key("mod+,").unwrap();
-        flip_switch(&mut app, "Claude will run through its agent module.");
-    }
-
-    // The switch is saved: after a restart, pressing it turns it off again.
-    let mut app = start_with_db(db_path);
-    app.press_key("mod+,").unwrap();
-    flip_switch(&mut app, "Claude will run through the Claude CLI.");
-    // Back on the CLI, the CLI's own page returns.
-    app.wait_for_within("CLI Account", WAIT).unwrap();
+/// Nothing on screen talks about an agent's CLI: every agent runs through its module.
+fn assert_no_cli_wording(app: &Headless) {
+    let texts = app.screen().texts();
+    assert!(
+        !texts.iter().any(|t| t.contains("CLI")),
+        "CLI wording on screen: {texts:?}"
+    );
 }
 
 #[test]
@@ -621,7 +858,7 @@ fn a_module_backed_agent_gets_its_page_from_its_module() {
     let temp = TempDir::new().unwrap();
     let mut app = open_module_page(temp.path().join("factory.db"));
 
-    // What the module reports, drawn by Bruk, in place of the CLI's page.
+    // What the module reports, drawn by Bruk.
     app.wait_for_within("A fake Claude for UI tests.", WAIT)
         .unwrap();
     app.wait_for_within("Not signed in", WAIT).unwrap();
@@ -640,7 +877,7 @@ fn a_module_backed_agent_gets_its_page_from_its_module() {
     ] {
         assert!(app.shows(shown), "the page doesn't show {shown:?}");
     }
-    assert!(!app.shows("CLI Account"), "the CLI's page is gone");
+    assert_no_cli_wording(&app);
     assert!(!app.shows("Gateway URL"), "hidden until the gateway is on");
 
     // A choice, grouped and with what each option costs.
@@ -953,66 +1190,39 @@ fn an_older_status_answer_doesnt_replace_a_newer_one() {
     assert!(!app.shows("Found Claude 1.2.0, but it isn\u{2019}t signed in."));
 }
 
-#[cfg(unix)]
 #[test]
-fn an_agent_on_its_module_is_checked_through_it_at_launch_instead_of_its_cli() {
-    let fake = Fake::installed("1.2.0");
-    fake.state().account = Some("me@example.com".to_owned());
+fn an_agent_is_checked_through_its_module_at_launch() {
+    let fake = Fake::ready();
     let _serial = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
-    let bin_dir = temp.path().join("bin");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    // A Claude CLI that notes each time it runs.
-    let runs = temp.path().join("claude-runs");
-    write_fake_claude(
-        &bin_dir,
-        "claude",
-        &format!(
-            r#"#!/bin/sh
-echo run >> '{}'
-echo '{{"loggedIn":false,"authMethod":"none","configDirectory":"/tmp/.claude"}}'
-exit 1
-"#,
-            runs.display()
-        ),
-    );
-    let path_env = bin_dir.as_os_str().to_os_string();
 
-    // The switch is off at the first launch, so the CLI is probed then.
+    // Claude is always on the list, so every launch checks it through its module.
     {
-        let mut app = start_with_db_and_claude_path(db_path.clone(), path_env.clone());
-        wait_until(&mut app, "probing the CLI at launch", || runs.exists());
-        app.press_key("mod+,").unwrap();
-        flip_switch(&mut app, "Claude will run through its agent module.");
-        app.wait_for_within("Ready", WAIT).unwrap();
-        wait_until(&mut app, "saving the check", || {
+        let mut app = start_with_claude(db_path.clone());
+        wait_until(&mut app, "checking the module at launch", || {
             saved_check(&db_path) == Some(ready_as("me@example.com"))
         });
     }
-    std::fs::remove_file(&runs).unwrap();
 
-    // Signed in as someone else since: the next launch asks the module, not the CLI.
+    // Signed in as someone else since: the next launch finds out, and the row says so.
     fake.state().account = Some("other@example.com".to_owned());
-    let mut app = start_with_db_and_claude_path(db_path.clone(), path_env);
-    wait_until(&mut app, "checking the module at launch", || {
+    let calls = fake.state().status_calls;
+    let mut app = start_with_claude(db_path.clone());
+    wait_until(&mut app, "checking the module at the next launch", || {
         saved_check(&db_path) == Some(ready_as("other@example.com"))
     });
-    assert!(!runs.exists(), "the CLI was probed at launch");
+    assert!(fake.state().status_calls > calls);
     app.press_key("mod+,").unwrap();
     app.wait_for_within("other@example.com · Max", WAIT)
         .unwrap();
-    assert!(!runs.exists(), "the CLI was probed for its page");
-
-    // Back on the CLI, the CLI is probed again.
-    flip_switch(&mut app, "Claude will run through the Claude CLI.");
-    wait_until(&mut app, "probing the CLI again", || runs.exists());
+    app.wait_for_within("Ready", WAIT).unwrap();
+    assert_no_cli_wording(&app);
 }
 
 #[test]
 fn a_chat_starts_without_a_server_that_keeps_its_session_from_starting() {
-    let fake = Fake::installed("1.2.0");
-    fake.state().account = Some("me@example.com".to_owned());
+    let fake = Fake::ready();
     let _serial = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
@@ -1024,25 +1234,8 @@ fn a_chat_starts_without_a_server_that_keeps_its_session_from_starting() {
     )
     .unwrap();
 
-    let mut app = start_with_db(db_path);
-    app.press_key("mod+,").unwrap();
-    flip_switch(&mut app, "Claude will run through its agent module.");
-    app.press_key("mod+w").unwrap();
-
-    app.press("id:dashboard-empty-register-project").unwrap();
-    app.wait_for("Add a project").unwrap();
-    app.press("id:register-mode-link").unwrap();
-    app.type_text("text:Project name", "mcp-module-chat")
-        .unwrap();
-    app.type_text("text:Repository path", &repo_dir.display().to_string())
-        .unwrap();
-    app.press("role:button[Link Project]").unwrap();
-    app.wait_for("Registered project 'mcp-module-chat'")
-        .unwrap();
-
-    app.press("id:sidebar-chats-1").unwrap();
-    app.wait_for("Chat with an agent in mcp-module-chat")
-        .unwrap();
+    let mut app = start_with_claude(db_path);
+    open_chats_for(&mut app, "mcp-module-chat", &repo_dir);
     app.type_text("id:chat-composer-input", "Look something up")
         .unwrap();
     app.press("id:chat-send-btn").unwrap();
@@ -1090,18 +1283,14 @@ fn a_chat_starts_without_a_server_that_keeps_its_session_from_starting() {
 
 #[test]
 fn a_chat_asks_before_reaching_a_host_the_project_doesnt_trust() {
-    let fake = Fake::installed("1.2.0");
-    fake.state().account = Some("me@example.com".to_owned());
+    let fake = Fake::ready();
     let _serial = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("network-chat");
     std::fs::create_dir_all(&repo_dir).unwrap();
 
-    let mut app = start_with_db(db_path);
-    app.press_key("mod+,").unwrap();
-    flip_switch(&mut app, "Claude will run through its agent module.");
-    app.press_key("mod+w").unwrap();
+    let mut app = start_with_claude(db_path);
 
     app.press("id:dashboard-empty-register-project").unwrap();
     app.wait_for("Add a project").unwrap();
@@ -1167,4 +1356,949 @@ fn a_chat_asks_before_reaching_a_host_the_project_doesnt_trust() {
             .shows("Allowed once: Claude may reach api.example.com.")
     );
     assert!(!app.screen().matches("id:chat-permission-prompt").unwrap());
+}
+
+#[test]
+fn a_server_the_agent_fails_to_start_in_a_chat_shows_on_the_mcp_view() {
+    let fake = Fake::ready();
+    // The agent couldn't start "docs", carries on without it, and starts "ok".
+    fake.script(|turn| {
+        turn.emit(AgentEvent::McpServerStatus {
+            server_name: "docs".to_owned(),
+            state: McpServerState::Failed,
+            message: None,
+        });
+        turn.emit(AgentEvent::McpServerStatus {
+            server_name: "ok".to_owned(),
+            state: McpServerState::Ready,
+            message: None,
+        });
+        turn.reply("Done without docs");
+        turn.usage(used(1, 1));
+        done()
+    });
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("mcp-chat");
+    std::fs::create_dir_all(repo_dir.join(".agents")).unwrap();
+    std::fs::write(
+        repo_dir.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"docs":{"command":"docs-server"},"ok":{"command":"ok-server"}}}"#,
+    )
+    .unwrap();
+
+    let mut app = start_with_claude(db_path);
+    open_chats_for(&mut app, "mcp-chat", &repo_dir);
+    app.type_text("id:chat-composer-input", "Look something up")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    app.wait_for_within("Done without docs", WAIT).unwrap();
+
+    // The MCP view shows the server's last error, and nothing for the one that started.
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("id:ps-tab-mcp-servers").unwrap();
+    app.press("id:ps-tab-mcp-servers").unwrap();
+    app.wait_for("id:ps-mcp-server-error").unwrap();
+    assert_eq!(app.screen().count("id:ps-mcp-server-error").unwrap(), 1);
+    assert!(app.screen().shows("Claude couldn't start it · just now"));
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.starts_with("Failed to start or connect (Chat '")),
+        "{:?}",
+        app.screen().texts()
+    );
+}
+
+#[test]
+fn chat_sessions_stream_replies_resume_the_agent_session_and_persist() {
+    let fake = Fake::ready();
+    fake.script(|turn| {
+        if turn.text.contains("Show me the tests") {
+            // A later turn reports how full the window is while the reply runs.
+            turn.usage(
+                UsageReport::new(UsageScope::Turn)
+                    .with_input_tokens(12)
+                    .with_cache_read_tokens(6488)
+                    .with_context_used_tokens(6500)
+                    .with_context_window_tokens(200_000),
+            );
+            turn.hold();
+        }
+        turn.emit(AgentEvent::thought(
+            "Auth lives in src/auth.rs, check it first.",
+        ));
+        turn.emit(AgentEvent::ThoughtBoundary);
+        turn.emit(AgentEvent::ToolCallStarted(
+            ToolCall::new("toolu_1", "src/auth.rs", ToolKind::Read)
+                .with_status(ToolCallStatus::InProgress)
+                .with_raw_input(json!({"file_path": "src/auth.rs"})),
+        ));
+        turn.emit(AgentEvent::ToolCallUpdated(
+            ToolCallUpdate::new("toolu_1")
+                .with_status(ToolCallStatus::Completed)
+                .with_output_text("fn login()\n    check_password()"),
+        ));
+        turn.reply(&format!("Reply to: {}", turn.text));
+        turn.usage(
+            used(1200, 34)
+                .with_cost_micros(20_000)
+                .with_context_used_tokens(4234)
+                .with_context_window_tokens(200_000)
+                .with_model("claude-test"),
+        );
+        done()
+    });
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("chat-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    {
+        let mut app = start_with_claude(db_path.clone());
+
+        // Chats sit beside the project's workflows with a fresh composer.
+        open_chats_for(&mut app, "chat-repo", &repo_dir);
+        assert!(app.screen().shows("chat-repo · Chats"));
+        assert!(
+            app.screen()
+                .shows("No chats yet. Ask an agent about this project, or have it make a change.")
+        );
+        assert!(!app.screen().enabled("id:chat-send-btn").unwrap());
+
+        // The first message starts the chat, names it, and streams the reply with its tool calls.
+        app.type_text("id:chat-composer-input", "Where is auth handled")
+            .unwrap();
+        app.press("id:chat-send-btn").unwrap();
+        app.wait_for_within("Reply to: Where is auth handled", WAIT)
+            .unwrap();
+        assert!(app.screen().shows("src/auth.rs"));
+        // Tool calls and thinking start folded; opening one shows all it took and gave back.
+        assert!(app.screen().shows("Thinking"));
+        assert!(!app.screen().shows("fn login()"));
+        assert!(!app.screen().matches("id:chat-tool-2-details").unwrap());
+        app.press("id:chat-tool-2").unwrap();
+        app.wait_for("id:chat-tool-2-details").unwrap();
+        assert!(app.screen().shows("file_path: src/auth.rs"));
+        assert!(app.screen().shows("fn login()\n    check_password()"));
+        app.press("id:chat-tool-2").unwrap();
+        assert!(!app.screen().matches("id:chat-tool-2-details").unwrap());
+        app.press("id:chat-reasoning-1").unwrap();
+        app.wait_for("Auth lives in src/auth.rs, check it first.")
+            .unwrap();
+        app.wait_for("Claude · 1 message · 1K tokens · $0.02")
+            .unwrap();
+        assert!(
+            app.screen()
+                .matches("role:button[Where is auth handled]")
+                .unwrap()
+        );
+        app.wait_for("id:chat-send-btn").unwrap();
+        assert!(
+            app.screen().shows(
+                "Return to send · Shift+Return for a new line · Drop or paste files to attach · Works in the project checkout"
+            )
+        );
+
+        // The agent's usage report says how full the window is; the panel shows it.
+        app.wait_for("4.2K / 200K").unwrap();
+        app.press("id:chat-context-btn").unwrap();
+        app.wait_for("4.2K of 200K tokens").unwrap();
+        assert!(app.screen().matches("id:chat-context-table").unwrap());
+        assert!(
+            app.screen()
+                .matches("id:chat-context-table-row-messages")
+                .unwrap()
+        );
+        for shown in [
+            "Context window",
+            "Portion",
+            "Tokens",
+            "Share",
+            "2% full · claude-test",
+            "Messages",
+            "Free space",
+            "Claude reports how full the window is, not what fills it.",
+            // What the chat used, by kind.
+            "Tokens used in this chat",
+            "Input",
+            "Output",
+            "Cache reads",
+            "Cache writes",
+            "1,200",
+            "1,234",
+        ] {
+            assert!(
+                app.screen()
+                    .texts()
+                    .iter()
+                    .any(|t| *t == shown || t.starts_with(&format!("{shown} "))),
+                "missing {shown}: {:?}",
+                app.screen().texts()
+            );
+        }
+        assert!(app.screen().matches("id:chat-tokens-table").unwrap());
+        assert!(!app.screen().shows("Live"));
+        assert!(!app.screen().shows("Measure again"));
+
+        // Return sends the next message, which reopens the same agent session.
+        app.type_text("id:chat-composer-input", "Show me the tests")
+            .unwrap();
+        app.submit("id:chat-composer-input").unwrap();
+        // The window's count and the chat's tokens follow the running reply, then settle
+        // after it.
+        app.wait_for_within("6.5K / 200K", WAIT).unwrap();
+        app.wait_for("7,734").unwrap();
+        assert!(app.screen().matches("id:chat-tokens-live").unwrap());
+        assert!(app.screen().shows("6,488"));
+        assert!(fake.state().turn_held);
+        fake.state().release_turn = true;
+        app.wait_for_within("Reply to: Show me the tests", WAIT)
+            .unwrap();
+        app.wait_for("4.2K / 200K").unwrap();
+        app.wait_for("2,468").unwrap();
+        app.press("id:chat-context-close").unwrap();
+        assert!(!app.screen().shows("4.2K of 200K tokens"));
+        app.wait_for("Claude · 2 messages · 2K tokens · $0.04")
+            .unwrap();
+        assert!(app.screen().shows("Reply to: Where is auth handled"));
+
+        // The Dashboard counts what the chat used.
+        app.press("id:sidebar-dashboard-btn").unwrap();
+        app.wait_for("Highest token runs & chats").unwrap();
+        app.wait_for("chat-repo · Chat · Claude").unwrap();
+        assert!(app.screen().shows("$0.04 · 2 replies"));
+        app.press("id:sidebar-chats-1").unwrap();
+        app.wait_for("Reply to: Show me the tests").unwrap();
+
+        // A new chat leaves the first one in the list.
+        app.press("id:chat-new-btn").unwrap();
+        app.wait_for("Chat with an agent in chat-repo").unwrap();
+        assert!(
+            app.screen()
+                .matches("role:button[Where is auth handled]")
+                .unwrap()
+        );
+    }
+
+    // The second turn reopened the session the first one started.
+    assert_eq!(
+        fake.prompt_texts(),
+        ["Where is auth handled", "Show me the tests"]
+    );
+    let sessions = fake.state().sessions.clone();
+    assert_eq!(sessions.len(), 2, "{sessions:?}");
+    assert_eq!(sessions[0].resumed, None);
+    assert_eq!(
+        sessions[1].resumed.as_deref(),
+        Some(sessions[0].id.as_str())
+    );
+
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let chats = db.list_chat_sessions().unwrap();
+    assert_eq!(chats.len(), 1);
+    assert_eq!(chats[0].title, "Where is auth handled");
+    assert_eq!(
+        chats[0].provider_session_id.as_deref(),
+        Some(sessions[0].id.as_str())
+    );
+    assert!(chats[0].provider_session_via_module);
+    assert_eq!(chats[0].status, factory_core::ChatSessionStatus::Idle);
+    assert_eq!(
+        chats[0]
+            .context
+            .as_ref()
+            .map(|c| (c.used_tokens, c.window_tokens)),
+        Some((4_234, 200_000))
+    );
+    let usage = db.list_chat_usage().unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(
+        (usage[0].tokens, usage[0].cost_micros, usage[0].turns),
+        (2_468, 40_000, 2)
+    );
+    drop(db);
+
+    // Chats survive a restart and can be deleted.
+    let mut reopened = start_with_claude(db_path.clone());
+    reopened.press("id:sidebar-chats-1").unwrap();
+    reopened
+        .wait_for("role:button[Where is auth handled]")
+        .unwrap();
+    reopened
+        .press("role:button[Where is auth handled]")
+        .unwrap();
+    reopened.wait_for("Reply to: Show me the tests").unwrap();
+    reopened.press("id:chat-delete-btn").unwrap();
+    reopened.press("id:chat-delete-confirm").unwrap();
+    reopened
+        .wait_for("Deleted chat 'Where is auth handled'")
+        .unwrap();
+    assert!(reopened.screen().shows("Chat with an agent in chat-repo"));
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    assert!(db.list_chat_sessions().unwrap().is_empty());
+
+    // What a deleted chat used still counts.
+    reopened.press("id:sidebar-dashboard-btn").unwrap();
+    reopened.wait_for("$0.04 · 2 replies · deleted").unwrap();
+    assert!(db.list_chat_usage().unwrap()[0].deleted);
+}
+
+#[test]
+fn a_chat_the_claude_cli_started_starts_a_new_conversation() {
+    let fake = Fake::ready();
+    fake.script(|turn| {
+        turn.reply(&format!("Reply to: {}", turn.text));
+        turn.usage(used(10, 2));
+        done()
+    });
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("cli-chat");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    {
+        let mut app = start_with_claude(db_path.clone());
+        open_chats_for(&mut app, "cli-chat", &repo_dir);
+        app.type_text("id:chat-composer-input", "Where is auth handled")
+            .unwrap();
+        app.press("id:chat-send-btn").unwrap();
+        app.wait_for_within("Reply to: Where is auth handled", WAIT)
+            .unwrap();
+    }
+
+    // Saved as a chat the Claude CLI ran, before Bruk ran agents through their modules.
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let mut chat = db.list_chat_sessions().unwrap().remove(0);
+    chat.provider_session_id = Some("cli-session".to_owned());
+    chat.provider_session_via_module = false;
+    db.save_chat_session(&chat).unwrap();
+    drop(db);
+
+    let mut app = start_with_claude(db_path.clone());
+    app.press("id:sidebar-chats-1").unwrap();
+    app.wait_for("role:button[Where is auth handled]").unwrap();
+    app.press("role:button[Where is auth handled]").unwrap();
+    app.wait_for("Reply to: Where is auth handled").unwrap();
+    app.type_text("id:chat-composer-input", "And the tests?")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    app.wait_for_within("Reply to: And the tests?", WAIT)
+        .unwrap();
+    assert!(app.screen().shows(
+        "This message starts a new Claude conversation: the earlier one ran through the Claude CLI, which Claude's agent module can't reopen."
+    ));
+
+    // The module wasn't asked to reopen the CLI's session; the chat keeps the new one.
+    let sessions = fake.state().sessions.clone();
+    assert_eq!(sessions.len(), 2, "{sessions:?}");
+    assert_eq!(sessions[1].resumed, None);
+    let chat = ProjectDatabase::open(&db_path)
+        .unwrap()
+        .list_chat_sessions()
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        chat.provider_session_id.as_deref(),
+        Some(sessions[1].id.as_str())
+    );
+    assert!(chat.provider_session_via_module);
+}
+
+#[test]
+fn chat_attachments_drop_paste_and_send_images_to_the_agent() {
+    let fake = Fake::ready();
+    fake.script(|turn| {
+        turn.reply("I see a red square.");
+        done()
+    });
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("attach-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let drops = temp.path().join("drops");
+    std::fs::create_dir_all(&drops).unwrap();
+    let screenshot = drops.join("red square.png");
+    std::fs::write(&screenshot, [0x89, b'P', b'N', b'G']).unwrap();
+    let notes = drops.join("notes.txt");
+    std::fs::write(&notes, "hello").unwrap();
+
+    let mut app = start_with_claude(db_path.clone());
+    open_chats_for(&mut app, "attach-repo", &repo_dir);
+
+    // Files dropped on the chat wait in the composer; Send works with no text.
+    app.drop_files(
+        "id:chat-drop-zone",
+        vec![
+            "file://".to_owned() + &screenshot.display().to_string().replace(' ', "%20"),
+            format!("file://{}", notes.display()),
+            format!("file://{}", drops.display()),
+        ],
+    )
+    .unwrap();
+    app.wait_for("id:chat-pending-attachments").unwrap();
+    assert_eq!(app.screen().count("id:chat-pending-attachment").unwrap(), 2);
+    assert!(app.screen().shows("notes.txt"));
+    assert!(app.screen().shows("Text · 5 B"));
+    assert!(app.screen().shows("Couldn't attach: drops is a folder."));
+    assert!(app.screen().enabled("id:chat-send-btn").unwrap());
+
+    // A pasted screenshot attaches too; a file can be taken off again.
+    let mut paste = nsh_core::PasteEvent::new("");
+    paste
+        .files
+        .push(nsh_core::PastedFile::image(vec![0x89, b'P', b'N', b'G']));
+    app.paste("id:chat-composer-input", &paste).unwrap();
+    app.wait_until("the pasted image", Duration::from_secs(5), |screen| {
+        screen.count("id:chat-pending-attachment").unwrap() == 3
+    })
+    .unwrap();
+    app.press("role:button[Remove notes.txt]").unwrap();
+    assert_eq!(app.screen().count("id:chat-pending-attachment").unwrap(), 2);
+
+    app.type_text("id:chat-composer-input", "What is in these?")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    app.wait_for_within("I see a red square.", WAIT).unwrap();
+    assert!(!app.screen().matches("id:chat-pending-attachments").unwrap());
+    assert_eq!(app.screen().count("id:chat-sent-attachment").unwrap(), 2);
+
+    // The agent gets the text, listing each file by path, then both images inline.
+    let prompts = fake.state().prompts.clone();
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    let content = &prompts[0];
+    assert_eq!(content.len(), 3, "the text, then both images: {content:?}");
+    let text = text_of(content);
+    assert!(text.starts_with("What is in these?"), "{text}");
+    assert!(text.contains("red square.png"), "{text}");
+    assert!(!text.contains("notes.txt"), "{text}");
+    let images: Vec<PathBuf> = content[1..]
+        .iter()
+        .map(|part| match part {
+            PromptContent::Image { path, mime_type } => {
+                assert_eq!(mime_type, "image/png");
+                path.clone()
+            }
+            other => panic!("not an image: {other:?}"),
+        })
+        .collect();
+    assert!(
+        images[0].ends_with("attachments/red square.png"),
+        "{images:?}"
+    );
+    assert!(images[1].ends_with("attachments/image.png"), "{images:?}");
+    // The chat's attachments folder is readable to the agent, outside its working directory.
+    let session = fake.state().sessions[0].clone();
+    assert!(
+        session
+            .additional_dirs
+            .iter()
+            .any(|dir| dir.ends_with("attachments")),
+        "{session:?}"
+    );
+
+    // The transcript keeps the chat's own copies, which outlive the originals.
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    let chats = db.list_chat_sessions().unwrap();
+    let Some(factory_core::ChatEntry::User { attachments, .. }) = chats[0].entries.first() else {
+        panic!("no user message: {:?}", chats[0].entries);
+    };
+    assert_eq!(attachments.len(), 2);
+    assert_eq!(attachments[0].name, "red square.png");
+    assert_eq!(attachments[1].name, "image.png");
+    std::fs::remove_file(&screenshot).unwrap();
+    assert!(attachments.iter().all(|a| a.path.is_file()));
+    assert!(attachments[0].path.ends_with("attachments/red square.png"));
+    assert_eq!(images[0], attachments[0].path);
+}
+
+#[test]
+fn worktree_chats_work_on_their_own_branch_and_leave_the_checkout_alone() {
+    let fake = Fake::ready();
+    // The agent "edits" a file wherever it works.
+    fake.script(|turn| {
+        std::fs::write(turn.working_dir.join("agent-notes.txt"), "edited\n").unwrap();
+        turn.reply("Wrote agent-notes.txt");
+        turn.usage(used(10, 2));
+        done()
+    });
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("wt-repo");
+    init_repo(&repo_dir);
+
+    let mut app = start_with_claude(db_path.clone());
+    open_chats_for(&mut app, "wt-repo", &repo_dir);
+    app.press("id:chat-new-workspace").unwrap();
+    app.press("role:option[New worktree]").unwrap();
+    app.wait_for("The agent gets a new branch from HEAD in a folder of its own, so your checkout stays as it is.")
+        .unwrap();
+    assert!(
+        app.screen()
+            .shows("Return to send · Shift+Return for a new line · Drop or paste files to attach · Works in a new worktree")
+    );
+
+    app.type_text("id:chat-composer-input", "Add release notes")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    app.wait_for_within("Wrote agent-notes.txt", WAIT).unwrap();
+    app.wait_for(
+        "Return to send · Shift+Return for a new line · Drop or paste files to attach · Works in worktree agent/chat-add-release-notes",
+    )
+    .unwrap();
+    assert!(
+        app.screen()
+            .matches("role:button[Show worktree agent/chat-add-release-notes in Finder]")
+            .unwrap()
+    );
+
+    // The edit landed in the chat's worktree, not in the checkout.
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    let chat = db.list_chat_sessions().unwrap().remove(0);
+    drop(db);
+    let worktree = chat.worktree.clone().unwrap();
+    assert_eq!(worktree.branch, "agent/chat-add-release-notes");
+    assert!(
+        worktree
+            .path
+            .ends_with(format!("chats/{}/worktree", chat.id))
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.path.join("agent-notes.txt")).unwrap(),
+        "edited\n"
+    );
+    assert!(!repo_dir.join("agent-notes.txt").exists());
+    let sessions = fake.state().sessions.clone();
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(
+        std::fs::canonicalize(&sessions[0].working_dir).unwrap(),
+        std::fs::canonicalize(&worktree.path).unwrap()
+    );
+
+    // Deleting the chat removes its worktree; the branch stays.
+    app.press("id:chat-delete-btn").unwrap();
+    app.wait_for("Delete the chat and its worktree? Uncommitted changes there are lost.")
+        .unwrap();
+    app.press("id:chat-delete-confirm").unwrap();
+    app.wait_for("Deleted chat 'Add release notes' and its worktree. Branch agent/chat-add-release-notes is kept.")
+        .unwrap();
+    wait_until(&mut app, "removing the worktree", || {
+        !worktree.path.exists()
+    });
+    assert!(
+        git(
+            &repo_dir,
+            &["branch", "--list", "agent/chat-add-release-notes"]
+        )
+        .contains("agent/chat-add-release-notes")
+    );
+}
+
+#[test]
+fn project_page_prunes_merged_chat_worktrees_and_archives_their_chats() {
+    let fake = Fake::ready();
+    // The agent commits a file named after its chat wherever it works.
+    fake.script(|turn| {
+        let chat_dir = turn.working_dir.parent().unwrap();
+        let name = format!("{}.txt", chat_dir.file_name().unwrap().to_string_lossy());
+        std::fs::write(turn.working_dir.join(&name), "work\n").unwrap();
+        turn.git(&["add", &name]);
+        turn.git(&["commit", "-q", "-m", &format!("Add {name}")]);
+        turn.reply("Committed the work");
+        turn.usage(used(10, 2));
+        done()
+    });
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("prune-repo");
+    init_repo(&repo_dir);
+    let origin = temp.path().join("origin.git");
+    add_origin(&repo_dir, &origin);
+    let on_origin = |branch: &str| {
+        Command::new("git")
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ])
+            .current_dir(&origin)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+
+    let mut app = start_with_claude(db_path.clone());
+    open_chats_for(&mut app, "prune-repo", &repo_dir);
+    for message in ["Add release notes", "Draft the roadmap"] {
+        app.press("id:chat-new-btn").unwrap();
+        app.wait_for("Chat with an agent in prune-repo").unwrap();
+        app.press("id:chat-new-workspace").unwrap();
+        app.press("role:option[New worktree]").unwrap();
+        app.type_text("id:chat-composer-input", message).unwrap();
+        app.press("id:chat-send-btn").unwrap();
+        app.wait_for_within("Claude · 1 message · 12 tokens", WAIT)
+            .unwrap();
+        assert!(app.screen().shows("Committed the work"));
+    }
+
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    let chats = db.list_chat_sessions().unwrap();
+    drop(db);
+    let chat_named = |title: &str| chats.iter().find(|c| c.title == title).unwrap().clone();
+    let merged = chat_named("Add release notes");
+    let open = chat_named("Draft the roadmap");
+    let merged_worktree = merged.worktree.clone().unwrap();
+    let open_worktree = open.worktree.clone().unwrap();
+    assert!(merged_worktree.path.is_dir() && open_worktree.path.is_dir());
+
+    // Only the release notes branch, pushed for review, merges.
+    git(
+        &repo_dir,
+        &["push", "-u", "origin", &merged_worktree.branch],
+    );
+    git(
+        &repo_dir,
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "Merge release notes",
+            &merged_worktree.branch,
+        ],
+    );
+
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("Prune Merged Worktrees").unwrap();
+    app.press("id:workspace-prune-worktrees").unwrap();
+    app.wait_for(
+        "Pruned 1 merged worktree and archived its chat: 'Add release notes'. Deleted 1 local branch and 1 remote branch. 1 branch not merged yet.",
+    )
+    .unwrap();
+    assert!(!merged_worktree.path.exists());
+    assert!(open_worktree.path.is_dir());
+    // The merged branch is gone here and on origin; the other one stays.
+    assert_eq!(
+        git(&repo_dir, &["branch", "--list", &merged_worktree.branch]),
+        ""
+    );
+    assert!(!on_origin(&merged_worktree.branch));
+    assert!(on_origin("main"));
+    assert!(!git(&repo_dir, &["branch", "--list", &open_worktree.branch]).is_empty());
+
+    // The archived chat moves out of the list, keeps its transcript, and takes no messages.
+    app.press("id:sidebar-chats-1").unwrap();
+    app.wait_for("Archived · 1").unwrap();
+    assert!(
+        app.screen()
+            .matches("role:button[Draft the roadmap]")
+            .unwrap()
+    );
+    assert!(
+        !app.screen()
+            .matches("role:button[Add release notes]")
+            .unwrap()
+    );
+    app.press("id:chat-archived-toggle").unwrap();
+    app.press("role:button[Add release notes]").unwrap();
+    app.wait_for("id:chat-archived-banner").unwrap();
+    assert!(app.screen().shows("Committed the work"));
+    assert!(!app.screen().matches("id:chat-composer-input").unwrap());
+
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    let saved = db
+        .list_chat_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == merged.id)
+        .unwrap();
+    drop(db);
+    assert!(saved.archived_at.is_some());
+
+    // Unarchiving brings the composer back.
+    app.press("id:chat-unarchive-btn").unwrap();
+    app.wait_for("Unarchived chat 'Add release notes'").unwrap();
+    app.wait_for("id:chat-composer-input").unwrap();
+    assert!(!app.screen().shows("Archived · 1"));
+
+    // Archiving by hand keeps the worktree, until its branch merges and is pruned.
+    app.press("role:button[Draft the roadmap]").unwrap();
+    app.wait_for("id:chat-archive-btn").unwrap();
+    app.press("id:chat-archive-btn").unwrap();
+    app.wait_for("Archived chat 'Draft the roadmap'").unwrap();
+    app.wait_for("id:chat-archived-banner").unwrap();
+    assert!(app.screen().shows("Archived · 1"));
+    assert!(!app.screen().matches("id:chat-archive-btn").unwrap());
+    assert!(open_worktree.path.is_dir());
+
+    git(
+        &repo_dir,
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "Merge roadmap",
+            &open_worktree.branch,
+        ],
+    );
+    app.press("id:sidebar-project-1").unwrap();
+    app.press("id:workspace-prune-worktrees").unwrap();
+    app.wait_for(
+        "Pruned 1 merged worktree and archived its chat: 'Draft the roadmap'. Deleted 1 local branch.",
+    )
+    .unwrap();
+    assert!(!open_worktree.path.exists());
+    assert_eq!(
+        git(&repo_dir, &["branch", "--list", &open_worktree.branch]),
+        ""
+    );
+}
+
+/// Waits until the chat's Changes drawer has finished reading git status (its Refresh button is
+/// disabled while it reads). Each read redraws the drawer when it starts and when it ends, and
+/// a press that lands on a view as it's redrawn is lost.
+#[cfg(unix)]
+fn wait_for_chat_git_status(app: &mut Headless) {
+    app.wait_until(
+        "the chat's git status to load",
+        Duration::from_secs(5),
+        |screen| screen.enabled("id:chat-changes-refresh").unwrap_or(false),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn chat_changes_drawer_inspects_diffs_applies_commits_and_opens_pr() {
+    let fake = Fake::ready();
+    fake.script(|turn| {
+        if turn.text.contains("create a git commit") {
+            turn.git(&["add", "-A"]);
+            turn.git(&["commit", "-q", "-m", "Add hello module"]);
+            turn.reply("Committed the changes as Add hello module.");
+            turn.usage(used(8, 3));
+        } else {
+            std::fs::write(
+                turn.working_dir.join("README.md"),
+                "demo\nupdated by agent\n",
+            )
+            .unwrap();
+            std::fs::write(
+                turn.working_dir.join("hello.rs"),
+                "pub fn hello() -> &str { \"hi\" }\n",
+            )
+            .unwrap();
+            turn.reply("Updated README.md and created hello.rs");
+            turn.usage(used(12, 4));
+        }
+        done()
+    });
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("changes-repo");
+    init_repo(&repo_dir);
+    add_origin(&repo_dir, &temp.path().join("origin.git"));
+
+    // Opening the pull request goes through `gh`.
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let gh_log = temp.path().join("gh-calls.log");
+    write_fake_cli(
+        &bin_dir,
+        "gh",
+        &format!(
+            "#!/bin/sh\necho \"$*\" > '{}'\necho 'https://github.com/acme/changes-repo/pull/77'\n",
+            gh_log.display()
+        ),
+    );
+
+    add_agents(&db_path, &[ProviderKind::Claude]);
+    let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.into_os_string());
+    open_chats_for(&mut app, "changes-repo", &repo_dir);
+
+    // Start a worktree chat and let the agent edit README.md + create hello.rs.
+    app.press("id:chat-new-workspace").unwrap();
+    app.press("role:option[New worktree]").unwrap();
+    app.type_text("id:chat-composer-input", "Add hello module")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    app.wait_for_within("Updated README.md and created hello.rs", WAIT)
+        .unwrap();
+
+    // Header Changes button updates automatically with file count & diff stats.
+    app.wait_for("2 files").unwrap();
+    app.press("id:chat-changes-btn").unwrap();
+    app.wait_for("id:chat-changes-panel").unwrap();
+    wait_for_chat_git_status(&mut app);
+    app.wait_for("Uncommitted changes · 2 files").unwrap();
+    assert!(app.screen().shows("README.md"));
+    assert!(app.screen().shows("hello.rs"));
+    assert!(app.screen().shows("New"));
+    assert!(app.screen().shows("+updated by agent"));
+
+    // Collapse all and Expand all toggle every file card in the diff view.
+    assert!(app.screen().shows("Collapse all"));
+    app.press("id:chat-diff-toggle-all").unwrap();
+    app.wait_for("Expand all").unwrap();
+    assert!(!app.screen().shows("+updated by agent"));
+    app.press("id:chat-diff-toggle-all").unwrap();
+    app.wait_for("Collapse all").unwrap();
+    assert!(app.screen().shows("+updated by agent"));
+
+    // Apply uncommitted worktree changes to the main project checkout.
+    app.press("id:chat-changes-apply-btn").unwrap();
+    app.wait_for("Applied 2 files to the project checkout.")
+        .unwrap();
+    wait_for_chat_git_status(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("README.md")).unwrap(),
+        "demo\nupdated by agent\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("hello.rs")).unwrap(),
+        "pub fn hello() -> &str { \"hi\" }\n"
+    );
+
+    // Pressing Commit sends a message to the agent to create the commit, and the drawer refreshes.
+    app.press("id:chat-changes-commit-btn").unwrap();
+    app.wait_for_within("Committed the changes as Add hello module.", WAIT)
+        .unwrap();
+    app.wait_for("Branch diff · 2 files").unwrap();
+    wait_for_chat_git_status(&mut app);
+    assert!(app.screen().shows("1 commit ahead of main"));
+    assert!(!app.screen().shows("Uncommitted changes"));
+
+    // Push branch and open a Pull Request via the inline PR form.
+    app.press("id:chat-changes-pr-toggle").unwrap();
+    app.wait_for("id:chat-pr-form").unwrap();
+    app.press("id:chat-pr-submit").unwrap();
+    app.wait_for("id:chat-pr-link-card").unwrap();
+    assert!(
+        app.screen()
+            .shows("https://github.com/acme/changes-repo/pull/77")
+    );
+    let gh_args = std::fs::read_to_string(&gh_log).unwrap();
+    assert!(gh_args.contains("pr create"));
+    assert!(gh_args.contains("Add hello module"));
+}
+
+#[test]
+fn antigravity_chats_stream_live_context_and_token_use() {
+    let claude = Fake::ready();
+    let antigravity = Fake::ready_as("antigravity", "Antigravity");
+    antigravity.script(|turn| {
+        let window = |used: u64| {
+            UsageReport::new(UsageScope::Turn)
+                .with_context_used_tokens(used)
+                .with_context_window_tokens(1_048_576)
+        };
+        if turn.text.contains("Second turn") {
+            // The reply's first request reports its tokens and the window, then the reply
+            // goes on.
+            turn.usage(
+                window(6540)
+                    .with_input_tokens(500)
+                    .with_output_tokens(40)
+                    .with_reasoning_tokens(10)
+                    .with_cache_read_tokens(6000),
+            );
+            turn.hold();
+            turn.reply("All set.");
+            turn.usage(
+                window(4200)
+                    .with_input_tokens(600)
+                    .with_output_tokens(60)
+                    .with_reasoning_tokens(15)
+                    .with_cache_read_tokens(12_500),
+            );
+        } else {
+            turn.reply("First reply.");
+            turn.usage(window(4200).with_input_tokens(1200).with_output_tokens(34));
+        }
+        done()
+    });
+    let _serial = with_fakes(&[&claude, &antigravity]);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("agy-chat-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    // Antigravity is on the agent list; Codex isn't.
+    let mut prefs = factory_core::AppPreferences::empty();
+    prefs.add_agent_account(ProviderKind::Antigravity);
+    ProjectDatabase::open(&db_path)
+        .unwrap()
+        .save_preferences(&prefs)
+        .unwrap();
+
+    let mut app = start_with_claude(db_path);
+    open_chats_for(&mut app, "agy-chat-repo", &repo_dir);
+
+    // Only the agents on the list are offered, grouped above Model & Effort; Workspace &
+    // Access and Agent sit in their own groups.
+    for shown in [
+        "id:chat-new-provider-group",
+        "id:chat-new-workspace-group",
+        "id:chat-new-agent-group",
+        "id:chat-new-provider-claude",
+        "id:chat-new-provider-antigravity",
+        "id:chat-new-model",
+        "id:chat-new-effort",
+    ] {
+        assert!(app.screen().matches(shown).unwrap(), "missing {shown}");
+    }
+    assert!(!app.screen().matches("id:chat-new-provider-codex").unwrap());
+
+    // Antigravity's models carry their own effort, so the Effort picker goes.
+    press_until(
+        &mut app,
+        "id:chat-new-provider-antigravity",
+        "id:chat-new-effort-note",
+    );
+    assert!(app.screen().matches("id:chat-new-model").unwrap());
+    assert!(!app.screen().matches("id:chat-new-effort").unwrap());
+    assert!(
+        app.screen()
+            .shows("Effort is determined by the selected Antigravity model.")
+    );
+
+    // The first turn reports a window of 4.2K of 1M tokens, and 1,234 tokens used.
+    app.type_text("id:chat-composer-input", "First turn")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    app.wait_for_within("First reply.", WAIT).unwrap();
+    app.wait_for("4.2K / 1M").unwrap();
+    app.press("id:chat-context-btn").unwrap();
+    app.wait_for("4.2K of 1M tokens").unwrap();
+    assert!(app.screen().matches("id:chat-tokens-table").unwrap());
+    assert!(app.screen().shows("1,234"));
+    assert!(!app.screen().shows("Live"));
+
+    // The second turn's first report updates both while the reply runs: 6,540 in the window,
+    // and 1,234 + 6,550 tokens used.
+    app.type_text("id:chat-composer-input", "Second turn")
+        .unwrap();
+    app.submit("id:chat-composer-input").unwrap();
+    app.wait_for_within("6.5K / 1M", WAIT).unwrap();
+    app.wait_for("7,784").unwrap();
+    assert!(app.screen().matches("id:chat-tokens-live").unwrap());
+    assert!(app.screen().shows("6,000"));
+
+    // Once it ends: 1,234 + 13,175 tokens used, and the window as the reply left it.
+    antigravity.state().release_turn = true;
+    app.wait_for_within("All set.", WAIT).unwrap();
+    app.wait_for("14,409").unwrap();
+    app.wait_for("4.2K / 1M").unwrap();
+
+    // Both turns went to Antigravity's module, none to Claude's.
+    assert_eq!(antigravity.prompt_texts(), ["First turn", "Second turn"]);
+    assert!(claude.state().prompts.is_empty());
 }

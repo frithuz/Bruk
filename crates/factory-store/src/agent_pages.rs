@@ -1,16 +1,15 @@
 //! Agent settings pages drawn from what each agent module reports (BRUK-67).
 //!
-//! When an agent's "Use the new agent module" switch is on, Preferences › Providers shows a page
-//! built from the module, through the module host: who the agent is and its caveats
+//! Preferences › Providers shows each agent's page built from its module, through the module
+//! host: who the agent is and its caveats
 //! ([`AgentDescriptor`]), whether it is installed and signed in ([`AgentStatus`]), and its
 //! settings ([`SettingsSchema`]). Bruk draws all of it itself; nothing here knows which agent it
 //! is showing.
 //!
 //! Every call into the host blocks, so each runs on a worker thread and its answer is applied on
 //! the UI thread. Status checks (BRUK-37) go through the host's `refresh_status`, whose sequence
-//! numbers drop an answer that a newer check overtook. They replace the CLI's probes for an agent
-//! on its module: at launch, when the page opens, on Check Again, and after installs, sign-ins and
-//! settings changes. What each check finds is kept in Preferences for the agent's row, and the
+//! numbers drop an answer that a newer check overtook. An agent is checked at launch, when its
+//! page opens, on Check Again, and after installs, sign-ins and settings changes. What each check finds is kept in Preferences for the agent's row, and the
 //! models it lists fill the agent's pickers. Installs and sign-ins are followed while they run:
 //! their progress, the page to sign in at and the device code are read every quarter second.
 //! Pages are kept in a signal of their own, so following an install doesn't draw the rest of the
@@ -177,7 +176,7 @@ fn host_for(provider: ProviderKind) -> Result<Arc<ModuleHost>, Unavailable> {
             .map(|failure| format!(" A module didn't load: {}.", failure.error))
             .unwrap_or_default();
         return Err(Unavailable::Missing(format!(
-            "No agent module for {label} is loaded.{why} Turn \u{201c}Use the new agent module\u{201d} off to use the {label} CLI."
+            "No agent module for {label} is loaded.{why}"
         )));
     }
     Ok(host)
@@ -207,10 +206,8 @@ pub fn load_agent_module_page(provider: ProviderKind) {
             if waited >= HOST_START_WAIT {
                 update_page(provider, |page| {
                     page.loading = false;
-                    page.unavailable = Some(
-                        "Bruk's module host didn't start. Quit and reopen Bruk, or turn \u{201c}Use the new agent module\u{201d} off."
-                            .to_owned(),
-                    );
+                    page.unavailable =
+                        Some("Bruk's module host didn't start. Quit and reopen Bruk.".to_owned());
                 });
                 return;
             }
@@ -280,7 +277,7 @@ pub fn check_agent_module_status(provider: ProviderKind) {
     check_status(provider, true);
 }
 
-/// Checks a module-backed agent at launch, in place of probing its CLI, once the module host has
+/// Checks an agent at launch through its module, once the module host has
 /// started.
 pub(crate) fn check_agent_module_on_launch(provider: ProviderKind) {
     check_when_host_starts(provider, Duration::ZERO);
@@ -460,22 +457,17 @@ fn record_check(
     let slug = provider.slug();
     let differs = state().with_untracked(|s| {
         let prefs = &s.preferences;
-        prefs.uses_agent_module(provider)
-            && (prefs.agent_modules.last_check(slug) != Some(&check)
-                || models.as_ref().is_some_and(|models| {
-                    prefs
-                        .cli_account_for(provider)
-                        .is_some_and(|account| &account.available_models != models)
-                }))
+        prefs.agent_modules.last_check(slug) != Some(&check)
+            || models.as_ref().is_some_and(|models| {
+                prefs
+                    .agent_account_for(provider)
+                    .is_some_and(|account| &account.available_models != models)
+            })
     });
     if !differs && !explicit {
         return;
     }
     state().update(|s| {
-        // The switch was turned off while the module was asked: the CLI's probe has the row back.
-        if !s.preferences.uses_agent_module(provider) {
-            return;
-        }
         let changed = s.preferences.agent_modules.record_check(slug, check);
         if let Some(models) = models {
             s.preferences.set_agent_module_models(provider, models);
@@ -1071,8 +1063,7 @@ pub fn sign_out_agent_module(provider: ProviderKind) {
 }
 
 /// Forgets the pages read so far (only `provider`'s, when given), so they're read again from their
-/// modules the next time they're shown: when Preferences opens again, or the switch is turned on
-/// again. Pages with an install, sign-in or action still running are kept.
+/// modules the next time they're shown: when Preferences opens again. Pages with an install, sign-in or action still running are kept.
 pub(crate) fn forget_agent_module_pages(provider: Option<ProviderKind>) {
     let forgets = |slug: &str, page: &AgentModulePage| {
         let busy = page.install.is_some()
@@ -1098,6 +1089,14 @@ pub fn replace_builtin_modules(modules: Vec<Arc<dyn Module>>) {
     *MODULES_OVERRIDE
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = Some(modules);
+}
+
+/// Whether a test has replaced Bruk's built-in modules ([`replace_builtin_modules`]).
+pub fn builtin_modules_replaced() -> bool {
+    MODULES_OVERRIDE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
 }
 
 /// The modules the host loads: Bruk's built-in ones unless a test replaced them.

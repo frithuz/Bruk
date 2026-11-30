@@ -33,7 +33,6 @@ DOMAIN_CRATES = frozenset(
         "factory-machines",
         "factory-github",
         "factory-secrets",
-        "factory-providers",
         "factory-config",
         "factory-workflows",
         "factory-chat",

@@ -192,6 +192,8 @@ pub enum AttentionRequestBody {
     LoopExhausted(LoopExhaustedDetail),
     McpProblem(McpProblemDetail),
     SecretProblem(SecretProblemDetail),
+    /// The agents moved from their CLIs to Bruk's agent modules (shown once, after the update).
+    AgentsMoved(AgentsMovedDetail),
 }
 
 /// An MCP server that didn't reach an agent, with what to do about it.
@@ -200,6 +202,14 @@ pub struct McpProblemDetail {
     pub problem: factory_types::McpProblem,
     /// Whether it stopped the step or chat turn.
     pub stopped_work: bool,
+}
+
+/// What moving the agents from their CLIs to Bruk's agent modules means for each agent the user
+/// had, before its next step or chat turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsMovedDetail {
+    /// One line per agent (what it needs), then what changed for everything else.
+    pub notes: Vec<String>,
 }
 
 /// A secret or secret-manager problem surfaced in Inbox *Setup* and banners.
@@ -259,11 +269,14 @@ pub struct AttentionRequest {
 
 impl AttentionRequest {
     /// Breadcrumb string shown in Inbox rows and detail header:
-    /// `api-gateway › Dependency upgrade › run #44 · build-box-01`.
+    /// `api-gateway › Dependency upgrade › run #44 · build-box-01`. Items that belong to no
+    /// project or run leave those parts out.
     pub fn breadcrumb(&self) -> String {
-        format!(
-            "{} › {} › run #{} · {}",
-            self.project_name, self.context_label, self.run_number, self.machine_name
+        breadcrumb(
+            &self.project_name,
+            &self.context_label,
+            self.run_number,
+            &self.machine_name,
         )
     }
 
@@ -332,6 +345,7 @@ impl AttentionRequest {
                 AttentionRequestBody::SecretProblem(detail) => {
                     detail.problem.fix.button_label().unwrap_or("Dismiss")
                 }
+                AttentionRequestBody::AgentsMoved(_) => "Open Settings",
                 _ => "Fix…",
             },
         }
@@ -357,12 +371,28 @@ pub struct AnsweredInboxItem {
 }
 
 impl AnsweredInboxItem {
+    /// Like [`AttentionRequest::breadcrumb`].
     pub fn breadcrumb(&self) -> String {
-        format!(
-            "{} › {} › run #{} · {}",
-            self.project_name, self.context_label, self.run_number, self.machine_name
+        breadcrumb(
+            &self.project_name,
+            &self.context_label,
+            self.run_number,
+            &self.machine_name,
         )
     }
+}
+
+/// `project › context › run #N · machine`, leaving out an empty project or context and run 0.
+fn breadcrumb(project: &str, context: &str, run_number: u32, machine: &str) -> String {
+    let mut parts: Vec<String> = [project, context]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if run_number > 0 {
+        parts.push(format!("run #{run_number}"));
+    }
+    format!("{} · {machine}", parts.join(" › "))
 }
 
 /// Waiting timeout and reminder rules displayed from the Inbox footer's `Waiting rules` link.
@@ -1067,6 +1097,19 @@ impl InboxState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn breadcrumbs_leave_out_an_empty_project_and_run_zero() {
+        assert_eq!(
+            breadcrumb("api-gateway", "Dependency upgrade", 44, "build-box-01"),
+            "api-gateway › Dependency upgrade › run #44 · build-box-01"
+        );
+        assert_eq!(
+            breadcrumb("api", "Chat 'Fix it'", 0, "This Mac"),
+            "api › Chat 'Fix it' · This Mac"
+        );
+        assert_eq!(breadcrumb("", "Agents", 0, "This Mac"), "Agents · This Mac");
+    }
 
     #[test]
     fn sample_inbox_orders_oldest_first_in_inbox_and_newest_first_in_menubar() {

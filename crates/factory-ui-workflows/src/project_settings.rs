@@ -1697,32 +1697,23 @@ fn providers_tab() -> impl IntoElement {
                 let settings = store::active_project_settings();
                 let prefs = store::preferences();
 
+                // The agents added in Preferences, and the project's default even when it isn't.
                 let mut provider_picker = view()
                     .flex_row()
                     .p(px(2.5))
                     .rounded(px(8.0))
                     .bg(palette::segmented_track_bg())
-                    .gap(px(2.0))
-                    .child(segment_button(
-                        "Claude",
-                        settings.default_provider == ProviderKind::Claude,
-                        || store::set_project_default_provider(ProviderKind::Claude),
-                    ));
-                if prefs.codex.is_some() || settings.default_provider == ProviderKind::Codex {
-                    provider_picker = provider_picker.child(segment_button(
-                        "Codex",
-                        settings.default_provider == ProviderKind::Codex,
-                        || store::set_project_default_provider(ProviderKind::Codex),
-                    ));
-                }
-                if prefs.antigravity.is_some()
-                    || settings.default_provider == ProviderKind::Antigravity
-                {
-                    provider_picker = provider_picker.child(segment_button(
-                        "Antigravity",
-                        settings.default_provider == ProviderKind::Antigravity,
-                        || store::set_project_default_provider(ProviderKind::Antigravity),
-                    ));
+                    .gap(px(2.0));
+                for provider in ProviderKind::ALL.iter().copied() {
+                    if prefs.agent_account_for(provider).is_some()
+                        || settings.default_provider == provider
+                    {
+                        provider_picker = provider_picker.child(segment_button(
+                            provider.label(),
+                            settings.default_provider == provider,
+                            move || store::set_project_default_provider(provider),
+                        ));
+                    }
                 }
 
                 view()
@@ -1770,32 +1761,21 @@ fn providers_tab() -> impl IntoElement {
                             ),
                     )
                     .child({
-                        let mut accounts_card = grouped_card("Available accounts")
-                            .child(card_divider())
-                            .child(static_row(
-                                "Claude CLI",
-                                format!(
-                                    "{} · Inherited from Preferences",
-                                    prefs.agent_list_subtitle(&prefs.claude)
-                                ),
-                                false,
-                            ));
-                        if let Some(codex) = &prefs.codex {
+                        let mut accounts_card = grouped_card("Available accounts");
+                        let accounts = prefs.agent_accounts();
+                        if accounts.is_empty() {
                             accounts_card = accounts_card.child(card_divider()).child(static_row(
-                                "Codex CLI",
-                                format!(
-                                    "{} · Inherited from Preferences",
-                                    prefs.agent_list_subtitle(codex)
-                                ),
+                                "Agents",
+                                "None added yet · Add one in Preferences".to_owned(),
                                 false,
                             ));
                         }
-                        if let Some(antigravity) = &prefs.antigravity {
+                        for account in accounts {
                             accounts_card = accounts_card.child(card_divider()).child(static_row(
-                                "Antigravity CLI",
+                                account.provider.label(),
                                 format!(
                                     "{} · Inherited from Preferences",
-                                    prefs.agent_list_subtitle(antigravity)
+                                    prefs.agent_list_subtitle(account)
                                 ),
                                 false,
                             ));

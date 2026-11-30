@@ -3,7 +3,7 @@
 mod agent_pages;
 
 pub use agent_pages::{
-    AgentModulePage, InstallActivity, SignInActivity, agent_module_page,
+    AgentModulePage, InstallActivity, SignInActivity, agent_module_page, builtin_modules_replaced,
     cancel_agent_module_install, cancel_agent_module_sign_in, check_agent_module_status,
     ensure_agent_module_page, install_agent_module, is_openable_sign_in_url,
     load_agent_module_page, open_agent_module_sign_in_url, pin_agent_module_version,
@@ -17,10 +17,7 @@ use std::{
     future::Future,
     path::Path,
     pin::Pin,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
 };
 
@@ -32,12 +29,12 @@ use factory_chat::{
     RemoteBranchCleanup, apply_chat_worktree_to_checkout, attachment_mime_type,
     chat_branch_merge_evidence, chat_worktree_branch, delete_merged_branch, fetch_base_branch,
     format_bytes, inspect_chat_git_status, is_model_image_type, open_chat_pull_request,
-    open_dir_in_terminal, open_url_in_browser, plan_chat_attachments, query_chat_context,
-    remove_chat_worktree, spawn_chat_turn, worktree_has_uncommitted_changes,
+    open_dir_in_terminal, open_url_in_browser, plan_chat_attachments, remove_chat_worktree,
+    spawn_chat_turn, worktree_has_uncommitted_changes,
 };
 use factory_config::{
-    AgentBadge, AlwaysAllowScope, AnsweredInboxItem, AppPreferences, AttentionRequest,
-    AttentionRequestBody, AttentionRequestKind, BrukHome, CliAccount, DefaultLandingView,
+    AgentBadge, AgentsMovedDetail, AlwaysAllowScope, AnsweredInboxItem, AppPreferences,
+    AttentionRequest, AttentionRequestBody, AttentionRequestKind, BrukHome, DefaultLandingView,
     FontPreference, HomeEnvironment, HomeError, HomeResolution, InboxFilter, InboxState,
     InitRepositoryOptions, PermissionDetail, PermissionRiskTag, PreferencesTab, ProjectSettings,
     ProjectSettingsTab, ReviewDetail, SandboxRequestAnswer, SecretProblemDetail, clone_repository,
@@ -54,14 +51,6 @@ use factory_machines::{
     CoreUpdatePolicy, MachineAgentKind, MachinePlatform, MachineRecord, MachinesFleet,
     NewMachineDraft,
 };
-use factory_providers::{
-    AntigravityCliProbe, ClaudeCliProbe, ClaudeSettingValue, ClaudeSpawnOptions, ClaudeSpawnPlan,
-    ClaudeSpawnSettings, CodexCliProbe, CodexSettingValue, CodexSpawnOptions, CodexSpawnPlan,
-    CodexSpawnSettings, fetch_antigravity_details, fetch_antigravity_usage, fetch_claude_details,
-    fetch_codex_details, find_claude_setting_spec, find_codex_setting_spec, probe_antigravity_cli,
-    probe_claude_cli, probe_codex_cli, resolve_antigravity_binary, resolve_claude_binary,
-    resolve_codex_binary, run_antigravity_login, run_claude_auth_login, run_codex_login,
-};
 use factory_runner::{
     GateDecision, PermissionAnswer, PermissionPrompt, RunControlHandle, RunnerEvent,
     WorkflowRunRequest, apply_runner_event_to_view_data, spawn_workflow_run,
@@ -71,8 +60,7 @@ use factory_secrets::{
     ManagerId, ManagerStatus, MemoryStore, ONE_PASSWORD_MANAGER_ID, OnePasswordAuthMode,
     OnePasswordManager, SecretFix, SecretId, SecretKind, SecretManager, SecretProblem,
     SecretRecord, SecretRedactor, SecretResolver, SecretState, SecretStore,
-    SecretsMetadataSnapshot, Sharing, StoreStatus, default_secret_store, validate_env_name,
-    validate_secret_value,
+    SecretsMetadataSnapshot, Sharing, StoreStatus, default_secret_store,
 };
 use factory_storage::{
     DashboardDataset, DashboardGranularity, DashboardQuery, DashboardSnapshot,
@@ -187,9 +175,9 @@ pub enum ActiveView {
     Chat,
 }
 
-/// Controls how `claude` is searched on `PATH` when no custom binary path is configured.
+/// The `PATH` helper CLIs Bruk runs itself (`gh`, `git`) are looked up on.
 #[derive(Debug, Clone, Default)]
-pub enum ClaudePathLookup {
+pub enum PathLookup {
     /// Search the current process's `PATH` environment variable (production default).
     #[default]
     SystemPath,
@@ -197,7 +185,7 @@ pub enum ClaudePathLookup {
     ExplicitPath(OsString),
 }
 
-impl ClaudePathLookup {
+impl PathLookup {
     fn resolve_path_env(&self) -> Option<OsString> {
         match self {
             Self::SystemPath => std::env::var_os("PATH"),
@@ -271,16 +259,7 @@ struct AppState {
     demo_mode: bool,
     using_sample_projects: bool,
     saved_real_preferences: Option<AppPreferences>,
-    claude_path_lookup: ClaudePathLookup,
-    claude_sign_in_in_progress: bool,
-    claude_details_loading: bool,
-    claude_probe_seq: Arc<AtomicU64>,
-    codex_sign_in_in_progress: bool,
-    codex_details_loading: bool,
-    codex_probe_seq: Arc<AtomicU64>,
-    antigravity_sign_in_in_progress: bool,
-    antigravity_details_loading: bool,
-    antigravity_probe_seq: Arc<AtomicU64>,
+    path_lookup: PathLookup,
     active_view: ActiveView,
     selected_project: Option<ProjectId>,
     expanded_projects: BTreeSet<ProjectId>,
@@ -383,10 +362,6 @@ struct AppState {
     chat_pending_attachments: Vec<PendingChatAttachment>,
     /// Whether chats show their context-window panel.
     chat_context_open: bool,
-    /// Chats whose context window is being read.
-    chat_context_loading: BTreeSet<String>,
-    /// Why reading a chat's context window failed.
-    chat_context_errors: BTreeMap<String, String>,
     /// Whether chats show their Changes / Git panel.
     chat_changes_open: bool,
     /// Latest git status & diffs inspected for each chat.
@@ -440,34 +415,7 @@ impl Default for AppState {
             let _s = factory_logging::boot_log::span("boot.store.secret_store_init");
             default_secret_store()
         };
-        Self::from_environment(home_env, ClaudePathLookup::SystemPath, secret_store)
-    }
-}
-
-fn claude_probe_outcome(probe: &ClaudeCliProbe) -> &'static str {
-    match probe {
-        ClaudeCliProbe::Authenticated { .. } => "authenticated",
-        ClaudeCliProbe::NotAuthenticated { .. } => "not_authenticated",
-        ClaudeCliProbe::BinaryNotFound { .. } => "binary_not_found",
-        ClaudeCliProbe::ProbeFailed { .. } => "probe_failed",
-    }
-}
-
-fn codex_probe_outcome(probe: &CodexCliProbe) -> &'static str {
-    match probe {
-        CodexCliProbe::Authenticated { .. } => "authenticated",
-        CodexCliProbe::NotAuthenticated { .. } => "not_authenticated",
-        CodexCliProbe::BinaryNotFound { .. } => "binary_not_found",
-        CodexCliProbe::ProbeFailed { .. } => "probe_failed",
-    }
-}
-
-fn antigravity_probe_outcome(probe: &AntigravityCliProbe) -> &'static str {
-    match probe {
-        AntigravityCliProbe::Authenticated { .. } => "authenticated",
-        AntigravityCliProbe::NotAuthenticated { .. } => "not_authenticated",
-        AntigravityCliProbe::BinaryNotFound { .. } => "binary_not_found",
-        AntigravityCliProbe::ProbeFailed { .. } => "probe_failed",
+        Self::from_environment(home_env, PathLookup::SystemPath, secret_store)
     }
 }
 
@@ -484,7 +432,7 @@ impl AppState {
     /// Opens the Bruk folder this machine is configured for, or waits for first-launch setup.
     fn from_environment(
         environment: Result<HomeEnvironment, HomeError>,
-        claude_path_lookup: ClaudePathLookup,
+        path_lookup: PathLookup,
         secret_store: Arc<dyn SecretStore>,
     ) -> Self {
         match environment {
@@ -498,12 +446,12 @@ impl AppState {
                 });
                 match resolution {
                     HomeResolution::Ready(home) => {
-                        Self::from_home(home, claude_path_lookup, secret_store, legacy_paths)
+                        Self::from_home(home, path_lookup, secret_store, legacy_paths)
                     }
                     HomeResolution::NeedsSetup { suggested_root } => Self::awaiting_home_setup(
                         environment,
                         &suggested_root,
-                        claude_path_lookup,
+                        path_lookup,
                         secret_store,
                     ),
                 }
@@ -513,7 +461,7 @@ impl AppState {
                 Self::from_database_result_with_path(
                     Err(StorageError::Home(err)),
                     None,
-                    claude_path_lookup,
+                    path_lookup,
                     secret_store,
                     Vec::new(),
                 )
@@ -523,7 +471,7 @@ impl AppState {
 
     fn from_home(
         home: BrukHome,
-        claude_path_lookup: ClaudePathLookup,
+        path_lookup: PathLookup,
         secret_store: Arc<dyn SecretStore>,
         legacy_database_paths: Vec<std::path::PathBuf>,
     ) -> Self {
@@ -537,7 +485,7 @@ impl AppState {
         Self::from_database_result_with_path(
             result,
             Some(home),
-            claude_path_lookup,
+            path_lookup,
             secret_store,
             legacy_database_paths,
         )
@@ -546,7 +494,7 @@ impl AppState {
     fn awaiting_home_setup(
         environment: HomeEnvironment,
         suggested_root: &Path,
-        claude_path_lookup: ClaudePathLookup,
+        path_lookup: PathLookup,
         secret_store: Arc<dyn SecretStore>,
     ) -> Self {
         let legacy_paths = environment.legacy_database_paths.clone();
@@ -558,7 +506,7 @@ impl AppState {
             false,
             None,
             None,
-            claude_path_lookup,
+            path_lookup,
             None,
             secret_store,
             legacy_paths,
@@ -577,7 +525,7 @@ impl AppState {
     fn from_database_result_with_path(
         result: Result<ProjectDatabase, StorageError>,
         home: Option<BrukHome>,
-        claude_path_lookup: ClaudePathLookup,
+        path_lookup: PathLookup,
         secret_store: Arc<dyn SecretStore>,
         legacy_database_paths: Vec<std::path::PathBuf>,
     ) -> Self {
@@ -654,7 +602,7 @@ impl AppState {
             demo_mode,
             status_message,
             reg_error,
-            claude_path_lookup,
+            path_lookup,
             home,
             secret_store,
             legacy_database_paths,
@@ -670,7 +618,7 @@ impl AppState {
         demo_mode: bool,
         status_message: Option<String>,
         registration_error: Option<String>,
-        claude_path_lookup: ClaudePathLookup,
+        path_lookup: PathLookup,
         home: Option<BrukHome>,
         secret_store: Arc<dyn SecretStore>,
         legacy_database_paths: Vec<std::path::PathBuf>,
@@ -857,15 +805,12 @@ impl AppState {
             sample.demo_mode = true;
             sample.general = persisted_prefs.general;
             sample.appearance = persisted_prefs.appearance;
-            sample.claude_spawn_settings = persisted_prefs.claude_spawn_settings;
-            sample.codex_spawn_settings = persisted_prefs.codex_spawn_settings;
             sample.machines = persisted_prefs.machines;
             sample.advanced = persisted_prefs.advanced;
             (sample, Some(real_copy))
         } else {
-            // Provider CLI probes (`claude`, `codex`, `agy`) run in parallel on background
-            // threads via `probe_providers_async` after mount so subprocesses do not block
-            // the first GUI frame.
+            // The agents' modules are checked on background threads after mount
+            // (`check_agents_async`), so the first GUI frame doesn't wait for them.
             let mut clean = persisted_prefs;
             clean.demo_mode = false;
             (clean, None)
@@ -1175,16 +1120,7 @@ impl AppState {
             demo_mode,
             using_sample_projects,
             saved_real_preferences,
-            claude_path_lookup,
-            claude_sign_in_in_progress: false,
-            claude_details_loading: false,
-            claude_probe_seq: Arc::new(AtomicU64::new(0)),
-            codex_sign_in_in_progress: false,
-            codex_details_loading: false,
-            codex_probe_seq: Arc::new(AtomicU64::new(0)),
-            antigravity_sign_in_in_progress: false,
-            antigravity_details_loading: false,
-            antigravity_probe_seq: Arc::new(AtomicU64::new(0)),
+            path_lookup,
             active_view,
             selected_project,
             expanded_projects,
@@ -1275,8 +1211,6 @@ impl AppState {
             chat_new_workspace: None,
             chat_pending_attachments: Vec::new(),
             chat_context_open: false,
-            chat_context_loading: BTreeSet::new(),
-            chat_context_errors: BTreeMap::new(),
             chat_changes_open: false,
             chat_git_status: BTreeMap::new(),
             chat_git_loading: BTreeSet::new(),
@@ -1307,6 +1241,7 @@ impl AppState {
             updater_state: factory_updater::UpdaterState::Idle,
             updater_banner_dismissed: false,
         };
+        app.file_agents_moved_notice();
         for (project_name, problem) in startup_secret_problems {
             let _ = app.file_secret_problem(
                 McpProblemContext {
@@ -1729,8 +1664,6 @@ impl AppState {
                 .get_or_insert_with(AppPreferences::empty);
             real.general = self.preferences.general.clone();
             real.appearance = self.preferences.appearance.clone();
-            real.claude_spawn_settings = self.preferences.claude_spawn_settings.clone();
-            real.codex_spawn_settings = self.preferences.codex_spawn_settings.clone();
             real.machines = self.preferences.machines.clone();
             real.advanced = self.preferences.advanced.clone();
             real.secrets = self.preferences.secrets.clone();
@@ -1750,41 +1683,6 @@ impl AppState {
             self.preferences_error = Some(format!("Could not save preferences: {err}"));
         }
         self.refresh_secrets_state();
-    }
-
-    fn refresh_claude_status(&mut self, explicit_test: bool) -> ClaudeCliProbe {
-        self.claude_probe_seq.fetch_add(1, Ordering::AcqRel);
-        let path_env = self.claude_path_lookup.resolve_path_env();
-        let probe = probe_claude_cli(
-            self.preferences.claude.custom_cli_path.as_deref(),
-            path_env.as_deref(),
-        );
-        self.preferences.apply_claude_probe(&probe, explicit_test);
-        probe
-    }
-
-    fn refresh_codex_status(&mut self, explicit_test: bool) -> Option<CodexCliProbe> {
-        self.codex_probe_seq.fetch_add(1, Ordering::AcqRel);
-        let custom_path = self.preferences.codex.as_ref()?.custom_cli_path.clone();
-        let path_env = self.claude_path_lookup.resolve_path_env();
-        let probe = probe_codex_cli(custom_path.as_deref(), path_env.as_deref());
-        self.preferences.apply_codex_probe(&probe, explicit_test);
-        Some(probe)
-    }
-
-    fn refresh_antigravity_status(&mut self, explicit_test: bool) -> Option<AntigravityCliProbe> {
-        self.antigravity_probe_seq.fetch_add(1, Ordering::AcqRel);
-        let custom_path = self
-            .preferences
-            .antigravity
-            .as_ref()?
-            .custom_cli_path
-            .clone();
-        let path_env = self.claude_path_lookup.resolve_path_env();
-        let probe = probe_antigravity_cli(custom_path.as_deref(), path_env.as_deref());
-        self.preferences
-            .apply_antigravity_probe(&probe, explicit_test);
-        Some(probe)
     }
 }
 
@@ -1814,8 +1712,13 @@ fn draft_defaults_for_selection(
     }
 }
 
+/// The agent Settings › Providers opens on: the first one added, or none.
 fn default_selected_provider_id(prefs: &AppPreferences) -> String {
-    prefs.claude.id.clone()
+    prefs
+        .agent_accounts()
+        .first()
+        .map(|account| account.id.clone())
+        .unwrap_or_default()
 }
 
 fn landing_to_active_view(landing: DefaultLandingView) -> ActiveView {
@@ -1853,7 +1756,7 @@ pub fn init_default() {
         span.finish(format!("mode={:?}", appearance.mode));
     }
     sweep_secret_tombstones_async();
-    probe_providers_async();
+    check_agents_async();
     start_module_host();
     maybe_check_for_updates_on_launch();
     init_span.finish("");
@@ -1861,16 +1764,17 @@ pub fn init_default() {
 
 /// Initializes the per-surface store against an explicit SQLite DB path.
 pub fn init_with_database_path(path: &Path) {
-    init_with_database_path_and_claude_path(path, ClaudePathLookup::SystemPath);
+    init_with_database_path_and_path_lookup(path, PathLookup::SystemPath);
 }
 
-/// Initializes the per-surface store against an explicit SQLite DB path and Claude `PATH` lookup.
+/// Initializes the per-surface store against an explicit SQLite DB path and the `PATH` helper CLIs
+/// are looked up on.
 /// Uses an isolated in-memory secret store so tests and custom DB paths never touch the OS keychain.
-pub fn init_with_database_path_and_claude_path(path: &Path, claude_path_lookup: ClaudePathLookup) {
+pub fn init_with_database_path_and_path_lookup(path: &Path, path_lookup: PathLookup) {
     let loaded = AppState::from_database_result_with_path(
         ProjectDatabase::open(path),
         Some(BrukHome::with_database_path(path)),
-        claude_path_lookup,
+        path_lookup,
         Arc::new(MemoryStore::new()),
         Vec::new(),
     );
@@ -1879,13 +1783,10 @@ pub fn init_with_database_path_and_claude_path(path: &Path, claude_path_lookup: 
 
 /// Initializes the per-surface store by resolving the Bruk folder from an explicit environment
 /// (first-launch setup runs when no folder is configured there).
-pub fn init_with_home_environment(
-    environment: HomeEnvironment,
-    claude_path_lookup: ClaudePathLookup,
-) {
+pub fn init_with_home_environment(environment: HomeEnvironment, path_lookup: PathLookup) {
     install_state(AppState::from_environment(
         Ok(environment),
-        claude_path_lookup,
+        path_lookup,
         Arc::new(MemoryStore::new()),
     ));
 }
@@ -1895,20 +1796,16 @@ fn install_state(loaded: AppState) {
     state().set(loaded);
     apply_appearance_settings(&appearance);
     sweep_secret_tombstones_async();
-    probe_providers_async();
+    check_agents_async();
     start_module_host();
 }
 
 /// The module host for the active Bruk folder, once it has started.
 static MODULE_HOST: Mutex<Option<Arc<factory_modules::ModuleHost>>> = Mutex::new(None);
 
-/// Starts the module host for the active Bruk folder, in builds with the `agent_modules` flag,
-/// loading Bruk's built-in modules on a worker thread. A host already running for another folder
-/// is shut down once the new one is up.
+/// Starts the module host for the active Bruk folder, loading Bruk's built-in modules on a worker
+/// thread. A host already running for another folder is shut down once the new one is up.
 fn start_module_host() {
-    if !factory_modules::ModuleHost::enabled() {
-        return;
-    }
     let Some(home) = state().with_untracked(|s| s.home.clone()) else {
         return;
     };
@@ -1947,8 +1844,8 @@ fn start_module_host() {
     }
 }
 
-/// The module host, in builds with the `agent_modules` flag once it has started. The runner,
-/// chats and agent settings pages reach agent modules through it.
+/// The module host, once it has started. The runner, chats and agent settings pages reach agent
+/// modules through it.
 pub fn module_host() -> Option<Arc<factory_modules::ModuleHost>> {
     MODULE_HOST
         .lock()
@@ -1999,169 +1896,17 @@ fn sweep_secret_tombstones_async() {
     });
 }
 
-/// Checks every configured provider in parallel on background threads without blocking GUI
-/// startup: through its agent module when it runs through one, and otherwise by probing its CLI
-/// and chaining into the authenticated CLI's live usage/model refresh.
-fn probe_providers_async() {
-    let from_boot = factory_logging::boot_log::is_booting();
-    for provider in ProviderKind::CLI_PROVIDERS.iter().copied() {
-        probe_provider_async(provider, from_boot);
-    }
-}
-
-/// Checks whether `provider` is installed and signed in, on a background thread. An agent that
-/// runs through its agent module is asked through the module host (BRUK-37), and its CLI isn't
-/// probed.
-fn probe_provider_async(provider: ProviderKind, from_boot: bool) {
-    let (uses_module, set_up) = state().with_untracked(|s| {
-        (
-            s.preferences.uses_agent_module(provider),
-            !s.demo_mode && s.preferences.cli_account_for(provider).is_some(),
-        )
-    });
-    if uses_module {
-        if set_up {
+/// Checks each added agent through its module on a background thread once the module host has
+/// started, without blocking GUI startup.
+fn check_agents_async() {
+    for provider in ProviderKind::ALL.iter().copied() {
+        let added = state().with_untracked(|s| {
+            !s.demo_mode && s.preferences.agent_account_for(provider).is_some()
+        });
+        if added {
             agent_pages::check_agent_module_on_launch(provider);
         }
-        return;
     }
-    match provider {
-        ProviderKind::Claude => probe_claude_async(from_boot),
-        ProviderKind::Codex => probe_codex_async(from_boot),
-        ProviderKind::Antigravity => probe_antigravity_async(from_boot),
-    }
-}
-
-fn probe_claude_async(from_boot: bool) {
-    let job = state().with_untracked(|s| {
-        if s.demo_mode {
-            return None;
-        }
-        let expected_seq = s.claude_probe_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        Some((
-            expected_seq,
-            s.preferences.claude.custom_cli_path.clone(),
-            s.claude_path_lookup.resolve_path_env(),
-        ))
-    });
-    let Some((expected_seq, custom_path, path_env)) = job else {
-        return;
-    };
-    let boot_span = factory_logging::boot_log::async_span("boot.async.probe_claude_cli", from_boot);
-    Owner::detached().run(|| {
-        spawn(async move {
-            let probe = spawn_blocking_task(move || {
-                probe_claude_cli(custom_path.as_deref(), path_env.as_deref())
-            })
-            .await;
-            let outcome = claude_probe_outcome(&probe);
-            let mut should_refresh_details = false;
-            state().update(|s| {
-                if s.demo_mode
-                    || s.claude_probe_seq.load(Ordering::Acquire) != expected_seq
-                    || s.claude_sign_in_in_progress
-                {
-                    return;
-                }
-                s.preferences.apply_claude_probe(&probe, false);
-                should_refresh_details = matches!(probe, ClaudeCliProbe::Authenticated { .. });
-            });
-            boot_span.finish(format!("outcome={outcome}"));
-            if should_refresh_details {
-                refresh_claude_details_async_inner(from_boot);
-            }
-        });
-    });
-}
-
-fn probe_codex_async(from_boot: bool) {
-    let job = state().with_untracked(|s| {
-        if s.demo_mode {
-            return None;
-        }
-        let codex = s.preferences.codex.as_ref()?;
-        let expected_seq = s.codex_probe_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        Some((
-            expected_seq,
-            codex.custom_cli_path.clone(),
-            s.claude_path_lookup.resolve_path_env(),
-        ))
-    });
-    let Some((expected_seq, custom_path, path_env)) = job else {
-        return;
-    };
-    let boot_span = factory_logging::boot_log::async_span("boot.async.probe_codex_cli", from_boot);
-    Owner::detached().run(|| {
-        spawn(async move {
-            let probe = spawn_blocking_task(move || {
-                probe_codex_cli(custom_path.as_deref(), path_env.as_deref())
-            })
-            .await;
-            let outcome = codex_probe_outcome(&probe);
-            let mut should_refresh_details = false;
-            state().update(|s| {
-                if s.demo_mode
-                    || s.codex_probe_seq.load(Ordering::Acquire) != expected_seq
-                    || s.codex_sign_in_in_progress
-                    || s.preferences.codex.is_none()
-                {
-                    return;
-                }
-                s.preferences.apply_codex_probe(&probe, false);
-                should_refresh_details = matches!(probe, CodexCliProbe::Authenticated { .. });
-            });
-            boot_span.finish(format!("outcome={outcome}"));
-            if should_refresh_details {
-                refresh_codex_details_async_inner(from_boot);
-            }
-        });
-    });
-}
-
-fn probe_antigravity_async(from_boot: bool) {
-    let job = state().with_untracked(|s| {
-        if s.demo_mode {
-            return None;
-        }
-        let antigravity = s.preferences.antigravity.as_ref()?;
-        let expected_seq = s.antigravity_probe_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        Some((
-            expected_seq,
-            antigravity.custom_cli_path.clone(),
-            s.claude_path_lookup.resolve_path_env(),
-        ))
-    });
-    let Some((expected_seq, custom_path, path_env)) = job else {
-        return;
-    };
-    let boot_span =
-        factory_logging::boot_log::async_span("boot.async.probe_antigravity_cli", from_boot);
-    Owner::detached().run(|| {
-        spawn(async move {
-            let probe = spawn_blocking_task(move || {
-                probe_antigravity_cli(custom_path.as_deref(), path_env.as_deref())
-            })
-            .await;
-            let outcome = antigravity_probe_outcome(&probe);
-            let mut should_refresh_usage = false;
-            state().update(|s| {
-                if s.demo_mode
-                    || s.antigravity_probe_seq.load(Ordering::Acquire) != expected_seq
-                    || s.antigravity_sign_in_in_progress
-                    || s.preferences.antigravity.is_none()
-                {
-                    return;
-                }
-                s.preferences.apply_antigravity_probe(&probe, false);
-                should_refresh_usage = matches!(probe, AntigravityCliProbe::Authenticated { .. });
-            });
-            boot_span.finish(format!("outcome={outcome}"));
-            if should_refresh_usage {
-                // `probe_antigravity_cli` already ran `agy models`; only fetch usage quota here.
-                refresh_antigravity_usage_async_inner(from_boot);
-            }
-        });
-    });
 }
 
 // --- Bruk folder ------------------------------------------------------------------------
@@ -2225,14 +1970,10 @@ pub fn home_setup_error() -> Option<String> {
 
 /// Creates (or adopts) the chosen Bruk folder, then loads the app from it.
 pub fn complete_home_setup() {
-    let Some((draft, claude_path_lookup, secret_store)) = state().with_untracked(|s| {
-        s.home_setup.clone().map(|draft| {
-            (
-                draft,
-                s.claude_path_lookup.clone(),
-                Arc::clone(&s.secret_store),
-            )
-        })
+    let Some((draft, path_lookup, secret_store)) = state().with_untracked(|s| {
+        s.home_setup
+            .clone()
+            .map(|draft| (draft, s.path_lookup.clone(), Arc::clone(&s.secret_store)))
     }) else {
         return;
     };
@@ -2251,7 +1992,7 @@ pub fn complete_home_setup() {
                 setup.imported_from.is_some()
             );
             let mut loaded =
-                AppState::from_home(setup.home, claude_path_lookup, secret_store, legacy_paths);
+                AppState::from_home(setup.home, path_lookup, secret_store, legacy_paths);
             if loaded.status_message.is_none() {
                 loaded.status_message = Some(
                     match (&setup.imported_from, setup.adopted_existing) {
@@ -2633,7 +2374,7 @@ pub fn set_demo_mode(enabled: bool) {
         let prev_sidebar_visible = s.sidebar_visible;
         let prev_prefs_open = s.preferences_open;
         let prev_prefs_tab = s.preferences_tab;
-        let claude_path_lookup = s.claude_path_lookup.clone();
+        let path_lookup = s.path_lookup.clone();
         let secret_store = Arc::clone(&s.secret_store);
         let legacy_database_paths = s.legacy_database_paths.clone();
 
@@ -2674,7 +2415,7 @@ pub fn set_demo_mode(enabled: bool) {
             enabled,
             status,
             None,
-            claude_path_lookup,
+            path_lookup,
             home,
             secret_store,
             legacy_database_paths,
@@ -2716,7 +2457,7 @@ pub fn set_demo_mode(enabled: bool) {
     }
     if !enabled {
         sweep_secret_tombstones_async();
-        probe_providers_async();
+        check_agents_async();
     }
 }
 
@@ -3471,14 +3212,6 @@ fn load_chat_sessions(db: Option<&Arc<Mutex<ProjectDatabase>>>) -> BTreeMap<Stri
     sessions
 }
 
-/// Provider binaries and the Codex home that agent turns (workflow steps, chats) spawn with.
-struct ProviderLaunch {
-    claude_binary: Option<std::path::PathBuf>,
-    codex_binary: Option<std::path::PathBuf>,
-    source_codex_home: Option<std::path::PathBuf>,
-    antigravity_binary: Option<std::path::PathBuf>,
-}
-
 /// Compact git change badge shown in the chat header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatGitSummary {
@@ -3544,9 +3277,7 @@ pub struct ActiveChatContext {
     pub chat_id: String,
     pub provider: ProviderKind,
     pub usage: Option<ChatContextUsage>,
-    pub loading: bool,
-    pub error: Option<String>,
-    /// The provider has a session to measure (a turn has run).
+    /// The agent has a session (a turn has run).
     pub has_session: bool,
     pub running: bool,
     /// The chat's tokens by kind, the running reply's so far included.
@@ -3589,19 +3320,16 @@ impl AppState {
         Some((working_dir, default_branch, is_worktree))
     }
 
-    /// The agents whose workflow steps and chat turns go through their agent module ("Use the
-    /// new agent module" is on, in builds with the `agent_modules` flag), and the host that runs
-    /// them.
+    /// The agents the user added, and the module host that runs their workflow steps and chat
+    /// turns once it has started.
     fn agent_modules(&self) -> factory_runner::AgentModules {
-        let providers: Vec<ProviderKind> = ProviderKind::CLI_PROVIDERS
-            .iter()
-            .copied()
-            .filter(|provider| self.preferences.uses_agent_module(*provider))
-            .collect();
-        if providers.is_empty() {
-            return factory_runner::AgentModules::none();
-        }
-        factory_runner::AgentModules::new(module_host(), providers)
+        factory_runner::AgentModules::new(
+            module_host(),
+            self.preferences
+                .agent_accounts()
+                .into_iter()
+                .map(|account| account.provider),
+        )
     }
 
     /// The extra environment every agent process gets: the project's variables, plus the
@@ -3621,34 +3349,6 @@ impl AppState {
         env
     }
 
-    fn provider_launch(&self) -> ProviderLaunch {
-        let path_env = self.claude_path_lookup.resolve_path_env();
-        let claude_binary = resolve_claude_binary(
-            self.preferences.claude.custom_cli_path.as_deref(),
-            path_env.as_deref(),
-        )
-        .ok();
-        let codex_binary = self.preferences.codex.as_ref().and_then(|cx| {
-            resolve_codex_binary(cx.custom_cli_path.as_deref(), path_env.as_deref()).ok()
-        });
-        let source_codex_home = Some(
-            self.preferences
-                .codex
-                .as_ref()
-                .map(|cx| expand_tilde(&cx.config_dir))
-                .unwrap_or_else(|| expand_tilde("~/.codex")),
-        );
-        let antigravity_binary = self.preferences.antigravity.as_ref().and_then(|ag| {
-            resolve_antigravity_binary(ag.custom_cli_path.as_deref(), path_env.as_deref()).ok()
-        });
-        ProviderLaunch {
-            claude_binary,
-            codex_binary,
-            source_codex_home,
-            antigravity_binary,
-        }
-    }
-
     fn selected_project_settings(&self) -> Option<&ProjectSettings> {
         let project = self
             .selected_project
@@ -3656,12 +3356,9 @@ impl AppState {
         self.project_settings.get(&project.name)
     }
 
+    /// Whether new chats can pick `provider`: the user has added it.
     fn chat_provider_allowed(&self, provider: ProviderKind) -> bool {
-        match provider {
-            ProviderKind::Claude => true,
-            ProviderKind::Codex => self.preferences.codex.is_some(),
-            ProviderKind::Antigravity => self.preferences.antigravity.is_some(),
-        }
+        self.preferences.agent_account_for(provider).is_some()
     }
 
     fn resolved_chat_new_provider(&self) -> ProviderKind {
@@ -3671,6 +3368,12 @@ impl AppState {
                 self.selected_project_settings()
                     .map(|settings| settings.default_provider)
                     .filter(|p| self.chat_provider_allowed(*p))
+            })
+            .or_else(|| {
+                self.preferences
+                    .agent_accounts()
+                    .first()
+                    .map(|account| account.provider)
             })
             .unwrap_or(ProviderKind::Claude)
     }
@@ -3689,15 +3392,6 @@ impl AppState {
         self.chat_new_effort.clone().filter(|e| {
             provider_effort_levels(self.resolved_chat_new_provider()).contains(&e.as_str())
         })
-    }
-
-    /// The CLI account behind a provider, when it is set up.
-    fn cli_account(&self, provider: ProviderKind) -> Option<&CliAccount> {
-        match provider {
-            ProviderKind::Claude => Some(&self.preferences.claude),
-            ProviderKind::Codex => self.preferences.codex.as_ref(),
-            ProviderKind::Antigravity => self.preferences.antigravity.as_ref(),
-        }
     }
 
     /// Sets the provider for the next new chat; a model or effort picked for another provider
@@ -3808,6 +3502,11 @@ impl AppState {
         let chat_id = match self.active_chat_id().cloned() {
             Some(id) => id,
             None => {
+                if self.preferences.agent_accounts().is_empty() {
+                    return Err(
+                        "Add an agent in Settings \u{203a} Providers to start a chat".to_owned(),
+                    );
+                }
                 let seq = chat_registry()
                     .lock()
                     .map(|mut reg| {
@@ -3925,8 +3624,8 @@ impl AppState {
     }
 
     /// Gives a message to the open chat's running reply, when it has one. `None` when the chat
-    /// isn't replying; an error when its reply can't take messages (it runs the agent's CLI) or
-    /// the message has only attachments, which wait for the next turn.
+    /// isn't replying; an error when its reply hasn't started taking messages yet or the message
+    /// has only attachments, which wait for the next turn.
     fn message_running_chat(&mut self, text: &str) -> Option<Result<(), String>> {
         let chat_id = self.active_chat_id()?.clone();
         let chat = self.chat_sessions.get(&chat_id)?;
@@ -3934,8 +3633,7 @@ impl AppState {
             return None;
         }
         let agent = chat.agent_label();
-        let Some(control) = running_chat_turn(&chat_id).filter(ChatTurnControl::takes_messages)
-        else {
+        let Some(control) = running_chat_turn(&chat_id) else {
             return Some(Err(
                 "Wait for the reply, or stop it, before sending another message".to_owned(),
             ));
@@ -3957,8 +3655,7 @@ impl AppState {
             .unwrap_or_else(|| std::env::temp_dir().join("bruk-chats").join(chat_id))
     }
 
-    /// What a chat's next turn (or a reading of its context window) runs with, resolved from
-    /// the chat, its project and preferences.
+    /// What a chat's next turn runs with, resolved from the chat, its project and preferences.
     fn chat_turn_request(
         &mut self,
         chat_id: &str,
@@ -3980,7 +3677,6 @@ impl AppState {
             .cloned()
             .unwrap_or_else(|| load_catalog(self.home.as_ref(), &project.root_path));
         let settings = self.project_settings.get(&project.name).cloned();
-        let launch = self.provider_launch();
         let project_env = self.agent_env(settings.as_ref());
         let secrets_cache = self.ensure_chat_secrets_cache(chat_id);
         let secret_resolver = if self.demo_mode {
@@ -4022,23 +3718,6 @@ impl AppState {
                 .map(|s| s.model_override.trim().to_owned())
                 .filter(|m| !m.is_empty()),
             project_env,
-            claude_binary: launch.claude_binary,
-            claude_default_model: Some(self.preferences.claude.default_model.clone()),
-            claude_settings: self.preferences.claude_spawn_settings.clone(),
-            codex_binary: launch.codex_binary,
-            codex_default_model: self
-                .preferences
-                .codex
-                .as_ref()
-                .map(|cx| cx.default_model.clone()),
-            codex_settings: self.preferences.codex_spawn_settings.clone(),
-            source_codex_home: launch.source_codex_home,
-            antigravity_binary: launch.antigravity_binary,
-            antigravity_default_model: self
-                .preferences
-                .antigravity
-                .as_ref()
-                .map(|ag| ag.default_model.clone()),
             secret_resolver,
             secrets_cache: Some(secrets_cache),
             agent_modules: self.agent_modules(),
@@ -4119,12 +3798,6 @@ impl AppState {
     fn chat_mcp_offer(&self, chat_id: &str, index: usize) -> Option<ChatMcpOffer> {
         let chat = self.chat_sessions.get(chat_id)?;
         if chat.is_running() || chat.is_archived() {
-            return None;
-        }
-        // Antigravity's CLI reads the MCP file itself, so it can't be given fewer servers.
-        if chat.provider == ProviderKind::Antigravity
-            && !self.preferences.uses_agent_module(chat.provider)
-        {
             return None;
         }
         let ChatEntry::McpProblem {
@@ -4375,8 +4048,7 @@ pub fn active_chat_meta() -> Option<ActiveChatMeta> {
             reasoning_effort: chat.reasoning_effort.clone(),
             sandbox: chat.sandbox,
             status: chat.status,
-            takes_messages: chat.is_running()
-                && running_chat_turn(&chat.id).is_some_and(|turn| turn.takes_messages()),
+            takes_messages: chat.is_running() && running_chat_turn(&chat.id).is_some(),
             message_count: chat.message_count(),
             total_tokens: chat.total_tokens,
             total_cost_cents: chat.total_cost_cents(),
@@ -4415,7 +4087,7 @@ pub fn active_chat_rows() -> Vec<ChatEntryRow> {
 /// Providers a chat can talk to: Claude, and Codex or Antigravity once added in Settings.
 pub fn chat_provider_options() -> Vec<ProviderKind> {
     state().with(|s| {
-        ProviderKind::CLI_PROVIDERS
+        ProviderKind::ALL
             .iter()
             .copied()
             .filter(|p| s.chat_provider_allowed(*p))
@@ -4446,15 +4118,17 @@ pub fn set_chat_new_provider(provider: ProviderKind) {
     state().update(|s| s.choose_chat_new_provider(provider));
 }
 
-/// Models the next new chat's provider offers, as `(value, name)`, from its CLI (the Model
-/// Family Filter applied).
+/// Models the next new chat's provider offers, as `(value, name)`: the ones its module listed at
+/// its last check.
 pub fn chat_model_options() -> Vec<(String, String)> {
     state().with(|s| {
-        s.cli_account(s.resolved_chat_new_provider())
+        s.preferences
+            .agent_account_for(s.resolved_chat_new_provider())
             .map(|account| {
                 account
-                    .visible_available_models()
-                    .into_iter()
+                    .available_models
+                    .iter()
+                    .cloned()
                     .map(|m| {
                         let name = if m.display_name.trim().is_empty() {
                             m.value.clone()
@@ -4470,10 +4144,9 @@ pub fn chat_model_options() -> Vec<(String, String)> {
 }
 
 /// What the next new chat uses when no model is picked: its agent's model, the project's
-/// override, or the provider's default.
+/// override, or the one the agent's module is set to.
 pub fn chat_default_model_label() -> String {
     state().with(|s| {
-        let provider = s.resolved_chat_new_provider();
         let agent_model = s
             .chat_new_agent
             .as_deref()
@@ -4484,13 +4157,8 @@ pub fn chat_default_model_label() -> String {
             .selected_project_settings()
             .map(|settings| settings.model_override.trim().to_owned())
             .filter(|m| !m.is_empty());
-        let provider_model = s
-            .cli_account(provider)
-            .map(|a| a.default_model.trim().to_owned())
-            .filter(|m| !m.is_empty());
         agent_model
             .or(project_model)
-            .or(provider_model)
             .unwrap_or_else(|| "provider default".to_owned())
     })
 }
@@ -4901,8 +4569,7 @@ fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                     }
                 });
                 if finished {
-                    // See how the turn left the context window and the git working tree.
-                    refresh_chat_context(chat_id.clone());
+                    // See how the turn left the git working tree.
                     refresh_chat_git_status(chat_id.clone());
                     break;
                 }
@@ -4987,60 +4654,6 @@ fn send_messages_left_for_next_turn(chat_id: &str, messages: Vec<String>) {
     }
 }
 
-/// Reads a chat's context window in the background (Claude Code reports it for a fork of the
-/// session; Codex records it). Does nothing before the chat has a provider session.
-fn refresh_chat_context(chat_id: String) {
-    let mut request = None;
-    state().update(|s| {
-        if s.using_sample_projects || s.chat_context_loading.contains(&chat_id) {
-            return;
-        }
-        // Its worktree may be gone; the last reading stays shown.
-        if s.chat_sessions
-            .get(&chat_id)
-            .is_none_or(ChatSession::is_archived)
-        {
-            return;
-        }
-        // Chats through an agent module get the window from its usage reports instead.
-        if let Ok(prepared) = s.chat_turn_request(&chat_id, "")
-            && prepared.resumable_session_id().is_some()
-            && !prepared.uses_agent_module()
-        {
-            s.chat_context_loading.insert(chat_id.clone());
-            s.chat_context_errors.remove(&chat_id);
-            request = Some(prepared);
-        }
-    });
-    let Some(request) = request else {
-        return;
-    };
-    Owner::detached().run(|| {
-        spawn(async move {
-            let result =
-                spawn_blocking_task(move || query_chat_context(&request, current_unix_seconds()))
-                    .await;
-            state().update(|s| {
-                s.chat_context_loading.remove(&chat_id);
-                match result {
-                    Ok(usage) => {
-                        if let Some(chat) = s.chat_sessions.get_mut(&chat_id) {
-                            chat.apply_event(
-                                &ChatEvent::ContextUsage(usage),
-                                current_unix_seconds(),
-                            );
-                            s.persist_chat(&chat_id);
-                        }
-                    }
-                    Err(message) => {
-                        s.chat_context_errors.insert(chat_id.clone(), message);
-                    }
-                }
-            });
-        });
-    });
-}
-
 pub fn chat_new_workspace() -> ChatWorkspace {
     state().with(AppState::resolved_chat_new_workspace)
 }
@@ -5058,27 +4671,14 @@ pub fn chat_context_open() -> bool {
     state().with(|s| s.chat_context_open)
 }
 
-/// Shows or hides the context-window panel, reading the open chat's window when it has none.
+/// Shows or hides the context-window panel.
 pub fn toggle_chat_context() {
-    let mut opened = false;
     state().update(|s| {
         s.chat_context_open = !s.chat_context_open;
-        opened = s.chat_context_open;
-        if opened {
+        if s.chat_context_open {
             s.chat_changes_open = false;
         }
     });
-    if opened {
-        let missing = state().with(|s| {
-            s.active_chat_id()
-                .and_then(|id| s.chat_sessions.get(id))
-                .filter(|chat| chat.context.is_none() && !chat.is_running())
-                .map(|chat| chat.id.clone())
-        });
-        if let Some(id) = missing {
-            refresh_chat_context(id);
-        }
-    }
 }
 
 pub fn chat_changes_open() -> bool {
@@ -5280,7 +4880,7 @@ pub fn open_active_chat_pr(title: String, body: String, draft: bool) {
                 Some(configured.to_owned())
             }
         };
-        let path_env = s.claude_path_lookup.resolve_path_env();
+        let path_env = s.path_lookup.resolve_path_env();
         let resolver = Arc::clone(&s.secret_resolver);
         s.chat_git_busy.insert(chat_id.clone());
         s.chat_git_errors.remove(&chat_id);
@@ -5481,13 +5081,6 @@ pub fn open_active_chat_pr_url() {
     }
 }
 
-/// Reads the open chat's context window again.
-pub fn refresh_active_chat_context() {
-    if let Some(id) = active_chat_id() {
-        refresh_chat_context(id);
-    }
-}
-
 pub fn active_chat_context() -> Option<ActiveChatContext> {
     state().with(|s| {
         let chat = s.active_chat_id().and_then(|id| s.chat_sessions.get(id))?;
@@ -5495,8 +5088,6 @@ pub fn active_chat_context() -> Option<ActiveChatContext> {
             chat_id: chat.id.clone(),
             provider: chat.provider,
             usage: chat.context.clone(),
-            loading: s.chat_context_loading.contains(&chat.id),
-            error: s.chat_context_errors.get(&chat.id).cloned(),
             has_session: chat.provider_session_id.is_some(),
             running: chat.is_running(),
             tokens: chat.token_use(),
@@ -5582,8 +5173,6 @@ pub fn delete_chat(id: &str) {
         if s.chat_selected.get(&chat.project_id).map(String::as_str) == Some(id) {
             s.chat_selected.remove(&chat.project_id);
         }
-        s.chat_context_loading.remove(id);
-        s.chat_context_errors.remove(id);
         s.chat_git_status.remove(id);
         s.chat_git_loading.remove(id);
         s.chat_git_refresh_pending.remove(id);
@@ -5760,7 +5349,7 @@ pub fn prune_merged_worktrees() {
         let pat_id = settings.and_then(|ps| ps.github_pat_id.clone());
         let ssh_auth_sock = Some(s.preferences.advanced.ssh_auth_sock.trim().to_owned())
             .filter(|sock| !sock.is_empty());
-        let path_env = s.claude_path_lookup.resolve_path_env();
+        let path_env = s.path_lookup.resolve_path_env();
         let resolver = Arc::clone(&s.secret_resolver);
         s.worktree_prune_projects.insert(pid);
         s.chats_pruning
@@ -6154,7 +5743,7 @@ fn spawn_github_working_label_update(issue_number: u32, add: bool) {
         {
             return None;
         }
-        let path_env = s.claude_path_lookup.resolve_path_env();
+        let path_env = s.path_lookup.resolve_path_env();
         Some((
             settings.github_repo,
             settings.github_auth_mode,
@@ -6461,7 +6050,7 @@ pub fn open_work_queue_issue_url(url: &str) {
     let url_owned = url.to_owned();
     let should_open = state().with_untracked(|s| {
         !s.demo_mode
-            && matches!(s.claude_path_lookup, ClaudePathLookup::SystemPath)
+            && matches!(s.path_lookup, PathLookup::SystemPath)
             && (url_owned.starts_with("https://") || url_owned.starts_with("http://"))
     });
     set_status_message(format!("Issue URL: {url_owned}"));
@@ -6566,7 +6155,7 @@ fn sync_github_issues_for_active_project(from_settings: bool) {
         }
 
         let filter_clauses = settings.effective_intake_filter_clauses();
-        let path_env = s.claude_path_lookup.resolve_path_env();
+        let path_env = s.path_lookup.resolve_path_env();
         s.work_queue_syncing = true;
         s.project_settings_error = None;
         let syncing_msg = format!("Syncing GitHub issues for {raw_repo}…");
@@ -8252,6 +7841,11 @@ fn available_preferences_tab(tab: PreferencesTab) -> PreferencesTab {
     }
 }
 
+/// Opens Preferences on Settings › Providers, where agents are added.
+pub fn open_providers_preferences() {
+    open_preferences_tab(PreferencesTab::Providers);
+}
+
 pub fn open_preferences_tab(tab: PreferencesTab) {
     let tab = available_preferences_tab(tab);
     state().update(|s| {
@@ -8318,1757 +7912,37 @@ pub fn clear_preferences_messages() {
     });
 }
 
-pub fn test_selected_provider() {
-    // An agent on its module is checked through it, off the UI thread (BRUK-37).
-    let on_module = state().with_untracked(|s| {
-        ProviderKind::CLI_PROVIDERS
-            .iter()
-            .copied()
-            .find(|provider| {
-                s.preferences
-                    .cli_account_for(*provider)
-                    .is_some_and(|account| account.id == s.selected_provider_id)
-            })
-            .filter(|provider| !s.demo_mode && s.preferences.uses_agent_module(*provider))
-    });
-    if let Some(provider) = on_module {
-        clear_preferences_messages();
-        check_agent_module_status(provider);
-        return;
-    }
-    let mut should_refresh_claude = false;
-    let mut should_refresh_codex = false;
-    let mut should_refresh_antigravity = false;
-    state().update(|s| {
-        let id = s.selected_provider_id.clone();
-        if !s.demo_mode
-            && s.preferences
-                .antigravity
-                .as_ref()
-                .is_some_and(|account| account.id == id)
-        {
-            if let Some(probe) = s.refresh_antigravity_status(true) {
-                antigravity_probe_feedback(s, &probe, "Verified");
-                should_refresh_antigravity =
-                    matches!(probe, AntigravityCliProbe::Authenticated { .. });
-            }
-            s.persist_preferences();
-            return;
-        }
-        if !s.demo_mode && id == s.preferences.claude.id {
-            match s.refresh_claude_status(true) {
-                ClaudeCliProbe::Authenticated {
-                    binary_path, email, ..
-                } => {
-                    s.preferences_error = None;
-                    s.preferences_feedback = Some(format!(
-                        "Verified Claude CLI at {} ({email}).",
-                        binary_path.display()
-                    ));
-                    should_refresh_claude = true;
-                }
-                ClaudeCliProbe::NotAuthenticated { binary_path, .. } => {
-                    s.preferences_error = None;
-                    s.preferences_feedback = Some(format!(
-                        "Found Claude CLI at {}, but no active system login was detected.",
-                        binary_path.display()
-                    ));
-                }
-                ClaudeCliProbe::BinaryNotFound { error } => {
-                    s.preferences_feedback = None;
-                    s.preferences_error = Some(error.to_string());
-                }
-                ClaudeCliProbe::ProbeFailed { message, .. } => {
-                    s.preferences_feedback = None;
-                    s.preferences_error = Some(message);
-                }
-            }
-            s.persist_preferences();
-            return;
-        }
-        if !s.demo_mode
-            && s.preferences
-                .codex
-                .as_ref()
-                .is_some_and(|codex| codex.id == id)
-        {
-            if let Some(probe) = s.refresh_codex_status(true) {
-                match probe {
-                    CodexCliProbe::Authenticated {
-                        binary_path, email, ..
-                    } => {
-                        s.preferences_error = None;
-                        s.preferences_feedback = Some(format!(
-                            "Verified Codex CLI at {} ({email}).",
-                            binary_path.display()
-                        ));
-                        should_refresh_codex = true;
-                    }
-                    CodexCliProbe::NotAuthenticated { binary_path, .. } => {
-                        s.preferences_error = None;
-                        s.preferences_feedback = Some(format!(
-                            "Found Codex CLI at {}, but no active system login was detected.",
-                            binary_path.display()
-                        ));
-                    }
-                    CodexCliProbe::BinaryNotFound { error } => {
-                        s.preferences_feedback = None;
-                        s.preferences_error = Some(error.to_string());
-                    }
-                    CodexCliProbe::ProbeFailed { message, .. } => {
-                        s.preferences_feedback = None;
-                        s.preferences_error = Some(message);
-                    }
-                }
-            }
-            s.persist_preferences();
-            return;
-        }
-        match s.preferences.test_provider(&id) {
-            Ok(_) => {
-                s.preferences_error = None;
-                s.preferences_feedback = Some("Connection verified.".to_owned());
-                s.persist_preferences();
-            }
-            Err(err) => {
-                s.preferences_error = Some(err.to_string());
-            }
-        }
-    });
-    if should_refresh_claude {
-        refresh_claude_details_async();
-    }
-    if should_refresh_codex {
-        refresh_codex_details_async();
-    }
-    if should_refresh_antigravity {
-        refresh_antigravity_details_async();
-    }
-}
-
-/// Reports an Antigravity probe in Preferences; `verb` starts the success message.
-fn antigravity_probe_feedback(s: &mut AppState, probe: &AntigravityCliProbe, verb: &str) {
-    match probe {
-        AntigravityCliProbe::Authenticated { binary_path, .. } => {
-            s.preferences_error = None;
-            s.preferences_feedback = Some(format!(
-                "{verb} Antigravity CLI at {}.",
-                binary_path.display()
-            ));
-        }
-        AntigravityCliProbe::NotAuthenticated { binary_path, .. } => {
-            s.preferences_error = None;
-            s.preferences_feedback = Some(format!(
-                "Found Antigravity CLI at {}, but it isn't signed in.",
-                binary_path.display()
-            ));
-        }
-        AntigravityCliProbe::BinaryNotFound { error } => {
-            s.preferences_feedback = None;
-            s.preferences_error = Some(error.to_string());
-        }
-        AntigravityCliProbe::ProbeFailed { message, .. } => {
-            s.preferences_feedback = None;
-            s.preferences_error = Some(message.clone());
-        }
-    }
-}
-
-pub fn update_selected_provider_model(model: &str) -> bool {
-    let mut updated = false;
-    state().update(|s| {
-        let id = s.selected_provider_id.clone();
-        match s.preferences.update_provider_model(&id, model) {
-            Ok(()) => {
-                s.preferences_error = None;
-                s.preferences_feedback = Some(format!("Default model set to {}.", model.trim()));
-                s.persist_preferences();
-                updated = true;
-            }
-            Err(err) => {
-                s.preferences_error = Some(err.to_string());
-            }
-        }
-    });
-    updated
-}
-
-pub fn add_codex_account(cli_binary: &str, default_model: &str) -> bool {
-    let mut added = false;
-    let mut should_refresh_details = false;
-    let mut check_module = false;
-    state().update(
-        |s| match s.preferences.add_codex_account(cli_binary, default_model) {
-            Ok(id) => {
-                s.selected_provider_id = id;
-                // An agent on its module is checked through it, off the UI thread (BRUK-37).
-                if s.demo_mode {
-                    // Demo accounts aren't probed.
-                } else if s.preferences.uses_agent_module(ProviderKind::Codex) {
-                    check_module = true;
-                } else if let Some(CodexCliProbe::Authenticated { .. }) =
-                    s.refresh_codex_status(false)
-                {
-                    should_refresh_details = true;
-                }
-                s.preferences_error = None;
-                s.preferences_feedback = Some("Added Codex CLI account.".to_owned());
-                s.persist_preferences();
-                added = true;
-            }
-            Err(err) => {
-                s.preferences_error = Some(err.to_string());
-            }
-        },
-    );
-    if should_refresh_details {
-        refresh_codex_details_async();
-    }
-    if check_module {
-        refresh_agent_module_status(ProviderKind::Codex);
-    }
-    added
-}
-
-pub fn remove_codex_account() {
-    state().update(|s| match s.preferences.remove_codex_account() {
-        Ok(next_selected) => {
-            s.codex_probe_seq.fetch_add(1, Ordering::AcqRel);
-            s.codex_details_loading = false;
-            s.codex_sign_in_in_progress = false;
-            s.selected_provider_id = next_selected;
-            s.preferences_error = None;
-            s.preferences_feedback = Some("Removed Codex CLI account.".to_owned());
-            s.persist_preferences();
-        }
-        Err(err) => {
-            s.preferences_error = Some(err.to_string());
-        }
-    });
-}
-
-pub fn add_antigravity_account(cli_binary: &str, default_model: &str) -> bool {
-    let mut added = false;
-    let mut should_refresh_usage = false;
+/// Adds an agent to Settings › Providers and selects it. Its module is checked off
+/// the UI thread, so its row says whether it needs installing or signing in.
+pub fn add_agent_account(provider: ProviderKind) {
     let mut check_module = false;
     state().update(|s| {
-        match s
-            .preferences
-            .add_antigravity_account(cli_binary, default_model)
-        {
-            Ok(id) => {
-                s.selected_provider_id = id;
-                // An agent on its module is checked through it, off the UI thread (BRUK-37).
-                if s.demo_mode {
-                    // Demo accounts aren't probed.
-                } else if s.preferences.uses_agent_module(ProviderKind::Antigravity) {
-                    check_module = true;
-                } else if let Some(AntigravityCliProbe::Authenticated { .. }) =
-                    s.refresh_antigravity_status(false)
-                {
-                    should_refresh_usage = true;
-                }
-                s.preferences_error = None;
-                s.preferences_feedback = Some("Added Antigravity CLI account.".to_owned());
-                s.persist_preferences();
-                added = true;
-            }
-            Err(err) => {
-                s.preferences_error = Some(err.to_string());
-            }
+        let new = s.preferences.agent_account_for(provider).is_none();
+        s.selected_provider_id = s.preferences.add_agent_account(provider);
+        s.preferences_error = None;
+        if new {
+            s.preferences_feedback = Some(format!("Added {}.", provider.label()));
+            s.persist_preferences();
         }
+        check_module = !s.demo_mode;
     });
-    if should_refresh_usage {
-        refresh_antigravity_usage_async();
-    }
     if check_module {
-        refresh_agent_module_status(ProviderKind::Antigravity);
+        refresh_agent_module_status(provider);
     }
-    added
 }
 
-pub fn remove_antigravity_account() {
-    state().update(|s| match s.preferences.remove_antigravity_account() {
+/// Takes an agent off Settings › Providers. What its module installed stays, for when it's
+/// added again.
+pub fn remove_agent_account(provider: ProviderKind) {
+    state().update(|s| match s.preferences.remove_agent_account(provider) {
         Ok(next_selected) => {
-            s.antigravity_probe_seq.fetch_add(1, Ordering::AcqRel);
-            s.antigravity_details_loading = false;
-            s.antigravity_sign_in_in_progress = false;
-            s.selected_provider_id = next_selected;
+            s.selected_provider_id = next_selected.unwrap_or_default();
             s.preferences_error = None;
-            s.preferences_feedback = Some("Removed Antigravity CLI account.".to_owned());
+            s.preferences_feedback = Some(format!("Removed {}.", provider.label()));
             s.persist_preferences();
         }
-        Err(err) => {
-            s.preferences_error = Some(err.to_string());
-        }
+        Err(err) => s.preferences_error = Some(err.to_string()),
     });
-}
-
-pub fn antigravity_sign_in_in_progress() -> bool {
-    state().with(|s| s.antigravity_sign_in_in_progress)
-}
-
-pub fn antigravity_details_loading() -> bool {
-    state().with(|s| s.antigravity_details_loading)
-}
-
-/// Lists the signed-in Antigravity account's models and quota on a background thread.
-pub fn refresh_antigravity_details_async() {
-    refresh_antigravity_async_inner(false, false);
-}
-
-/// Fetches only the signed-in Antigravity account's quota on a background thread (used right
-/// after `probe_antigravity_cli`, which already fetched the live model list).
-fn refresh_antigravity_usage_async() {
-    refresh_antigravity_async_inner(true, false);
-}
-
-fn refresh_antigravity_usage_async_inner(from_boot: bool) {
-    refresh_antigravity_async_inner(true, from_boot);
-}
-
-fn refresh_antigravity_async_inner(usage_only: bool, from_boot: bool) {
-    let mut binary_to_query = None;
-    state().update(|s| {
-        if s.demo_mode || s.antigravity_details_loading {
-            return;
-        }
-        let Some(account) = &mut s.preferences.antigravity else {
-            return;
-        };
-        if !account.connected {
-            return;
-        }
-        let binary = account.cli_binary.trim();
-        if binary.is_empty() {
-            return;
-        }
-        s.antigravity_details_loading = true;
-        account.usage_warning = None;
-        binary_to_query = Some(std::path::PathBuf::from(binary));
-    });
-
-    if let Some(binary_path) = binary_to_query {
-        let expected_binary = binary_path.display().to_string();
-        let phase = if usage_only {
-            "boot.async.antigravity_usage"
-        } else {
-            "boot.async.antigravity_details"
-        };
-        let boot_span = factory_logging::boot_log::async_span(phase, from_boot);
-        Owner::detached().run(|| {
-            spawn(async move {
-                let details = spawn_blocking_task(move || {
-                    if usage_only {
-                        fetch_antigravity_usage(&binary_path)
-                    } else {
-                        fetch_antigravity_details(&binary_path)
-                    }
-                })
-                .await;
-                let models_count = details.models.len();
-                let has_usage = details.usage.is_some();
-                let has_warning = details.warning.is_some();
-                state().update(|s| {
-                    s.antigravity_details_loading = false;
-                    let still_matching = !s.demo_mode
-                        && s.preferences
-                            .antigravity
-                            .as_ref()
-                            .is_some_and(|a| a.connected && a.cli_binary == expected_binary);
-                    if still_matching {
-                        s.preferences.apply_antigravity_details(details);
-                    }
-                });
-                boot_span.finish(format!(
-                    "usage={has_usage} models={models_count} has_warning={has_warning}"
-                ));
-            });
-        });
-    }
-}
-
-/// Updates or clears the custom Antigravity CLI binary path and re-probes its login.
-///
-/// Returns `true` if the path was accepted (or cleared back to default `PATH`), `false` if the
-/// entered path could not be resolved to an executable binary.
-pub fn update_antigravity_cli_path(raw_path: &str) -> bool {
-    let mut updated = false;
-    let mut should_refresh_details = false;
-    state().update(|s| {
-        if s.preferences.antigravity.is_none() {
-            return;
-        }
-        let trimmed = raw_path.trim();
-        if s.demo_mode {
-            s.preferences
-                .set_antigravity_custom_path(Some(trimmed).filter(|t| !t.is_empty()));
-            if let Some(account) = &mut s.preferences.antigravity {
-                account.cli_binary = if trimmed.is_empty() { "agy" } else { trimmed }.to_owned();
-            }
-            s.preferences_error = None;
-            s.preferences_feedback = Some(if trimmed.is_empty() {
-                "Using Antigravity CLI from default PATH.".to_owned()
-            } else {
-                format!("Antigravity CLI path set to {trimmed}.")
-            });
-            s.persist_preferences();
-            updated = true;
-            return;
-        }
-        if !trimmed.is_empty() {
-            let path_env = s.claude_path_lookup.resolve_path_env();
-            if let Err(err) = resolve_antigravity_binary(Some(trimmed), path_env.as_deref()) {
-                s.preferences_feedback = None;
-                s.preferences_error = Some(err.to_string());
-                return;
-            }
-        }
-        s.preferences
-            .set_antigravity_custom_path(Some(trimmed).filter(|t| !t.is_empty()));
-        if let Some(probe) = s.refresh_antigravity_status(false) {
-            should_refresh_details = matches!(probe, AntigravityCliProbe::Authenticated { .. });
-            if trimmed.is_empty()
-                && let AntigravityCliProbe::BinaryNotFound { error } = &probe
-            {
-                s.preferences_error = None;
-                s.preferences_feedback = Some(format!("Cleared custom path. {error}"));
-            } else {
-                antigravity_probe_feedback(s, &probe, "Using");
-            }
-        }
-        s.persist_preferences();
-        updated = true;
-    });
-    if should_refresh_details {
-        refresh_antigravity_usage_async();
-    }
-    updated
-}
-
-/// Clears any custom Antigravity CLI binary path and reverts to default `PATH` discovery.
-pub fn reset_antigravity_cli_path() {
-    let _ = update_antigravity_cli_path("");
-}
-
-/// Toggles visibility of an Antigravity model family (e.g. `"Flash"`) in the model picker.
-pub fn toggle_antigravity_model_family(family: &str) {
-    state().update(|s| {
-        let now_visible = s.preferences.toggle_antigravity_model_family(family);
-        s.preferences_error = None;
-        s.preferences_feedback = Some(if now_visible {
-            format!("Showing {family} models in selection.")
-        } else {
-            format!("Hiding {family} models from selection.")
-        });
-        s.persist_preferences();
-    });
-}
-
-/// Opens Antigravity's Google sign-in on a background thread and refreshes the login state
-/// when it finishes.
-pub fn sign_in_antigravity() {
-    let mut binary_to_run = None;
-    state().update(|s| {
-        if s.demo_mode {
-            let _ = s.preferences.set_cli_connected("antigravity", true);
-            s.preferences_error = None;
-            s.preferences_feedback = Some("Signed in to Antigravity CLI.".to_owned());
-            return;
-        }
-        if s.antigravity_sign_in_in_progress {
-            return;
-        }
-        let Some(account) = &s.preferences.antigravity else {
-            return;
-        };
-        let path_env = s.claude_path_lookup.resolve_path_env();
-        match resolve_antigravity_binary(account.custom_cli_path.as_deref(), path_env.as_deref())
-        {
-            Ok(binary_path) => {
-                s.antigravity_sign_in_in_progress = true;
-                s.preferences_error = None;
-                s.preferences_feedback = Some(
-                    "Opening Antigravity sign-in in your browser... Bruk will update when login finishes."
-                        .to_owned(),
-                );
-                binary_to_run = Some(binary_path);
-            }
-            Err(err) => {
-                s.preferences_feedback = None;
-                s.preferences_error = Some(err.to_string());
-            }
-        }
-    });
-
-    if let Some(binary_path) = binary_to_run {
-        Owner::detached().run(|| {
-            spawn(async move {
-                let login_result =
-                    spawn_blocking_task(move || run_antigravity_login(&binary_path)).await;
-                let mut should_refresh_details = false;
-                state().update(|s| {
-                    s.antigravity_sign_in_in_progress = false;
-                    if s.demo_mode || s.preferences.antigravity.is_none() {
-                        return;
-                    }
-                    match login_result {
-                        Ok(()) => {
-                            if let Some(probe) = s.refresh_antigravity_status(false) {
-                                if matches!(probe, AntigravityCliProbe::NotAuthenticated { .. }) {
-                                    s.preferences_feedback = None;
-                                    s.preferences_error = Some(
-                                        "Antigravity sign-in finished, but no active login was detected."
-                                            .to_owned(),
-                                    );
-                                } else {
-                                    should_refresh_details = matches!(
-                                        probe,
-                                        AntigravityCliProbe::Authenticated { .. }
-                                    );
-                                    antigravity_probe_feedback(s, &probe, "Signed in to");
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            s.preferences_feedback = None;
-                            s.preferences_error = Some(err);
-                        }
-                    }
-                    s.persist_preferences();
-                });
-                if should_refresh_details {
-                    refresh_antigravity_usage_async();
-                }
-            });
-        });
-    }
-}
-
-pub fn claude_sign_in_in_progress() -> bool {
-    state().with(|s| s.claude_sign_in_in_progress)
-}
-
-pub fn claude_details_loading() -> bool {
-    state().with(|s| s.claude_details_loading)
-}
-
-pub fn codex_sign_in_in_progress() -> bool {
-    state().with(|s| s.codex_sign_in_in_progress)
-}
-
-pub fn codex_details_loading() -> bool {
-    state().with(|s| s.codex_details_loading)
-}
-
-/// Fetches the live model catalog and remaining plan usage from the authenticated `codex` CLI
-/// on a background thread without blocking the UI.
-pub fn refresh_codex_details_async() {
-    refresh_codex_details_async_inner(false);
-}
-
-fn refresh_codex_details_async_inner(from_boot: bool) {
-    let mut binary_to_query = None;
-    state().update(|s| {
-        if s.demo_mode || s.codex_details_loading {
-            return;
-        }
-        let Some(codex) = &mut s.preferences.codex else {
-            return;
-        };
-        if !codex.connected {
-            return;
-        }
-        let binary = codex.cli_binary.trim();
-        if binary.is_empty() {
-            return;
-        }
-        s.codex_details_loading = true;
-        codex.usage_warning = None;
-        binary_to_query = Some(std::path::PathBuf::from(binary));
-    });
-
-    if let Some(binary_path) = binary_to_query {
-        let expected_binary = binary_path.display().to_string();
-        let boot_span =
-            factory_logging::boot_log::async_span("boot.async.codex_details", from_boot);
-        Owner::detached().run(|| {
-            spawn(async move {
-                let details = spawn_blocking_task(move || fetch_codex_details(&binary_path)).await;
-                let models_count = details.models.len();
-                let has_warning = details.warning.is_some();
-                state().update(|s| {
-                    s.codex_details_loading = false;
-                    let still_matching = !s.demo_mode
-                        && s.preferences
-                            .codex
-                            .as_ref()
-                            .is_some_and(|c| c.connected && c.cli_binary == expected_binary);
-                    if !still_matching {
-                        return;
-                    }
-                    s.preferences.apply_codex_details(details);
-                });
-                boot_span.finish(format!("models={models_count} has_warning={has_warning}"));
-            });
-        });
-    }
-}
-
-/// Fetches the live model catalog and remaining plan usage from the authenticated `claude` CLI
-/// on a background thread without blocking the UI.
-pub fn refresh_claude_details_async() {
-    refresh_claude_details_async_inner(false);
-}
-
-fn refresh_claude_details_async_inner(from_boot: bool) {
-    let mut binary_to_query = None;
-    state().update(|s| {
-        if s.demo_mode || !s.preferences.claude.connected || s.claude_details_loading {
-            return;
-        }
-        let binary = s.preferences.claude.cli_binary.trim();
-        if binary.is_empty() {
-            return;
-        }
-        s.claude_details_loading = true;
-        s.preferences.claude.usage_warning = None;
-        binary_to_query = Some(std::path::PathBuf::from(binary));
-    });
-
-    if let Some(binary_path) = binary_to_query {
-        let expected_binary = binary_path.display().to_string();
-        let boot_span =
-            factory_logging::boot_log::async_span("boot.async.claude_details", from_boot);
-        Owner::detached().run(|| {
-            spawn(async move {
-                let details = spawn_blocking_task(move || fetch_claude_details(&binary_path)).await;
-                let models_count = details.models.len();
-                let has_warning = details.warning.is_some();
-                state().update(|s| {
-                    s.claude_details_loading = false;
-                    if s.demo_mode
-                        || !s.preferences.claude.connected
-                        || s.preferences.claude.cli_binary != expected_binary
-                    {
-                        return;
-                    }
-                    s.preferences.apply_claude_details(details);
-                });
-                boot_span.finish(format!("models={models_count} has_warning={has_warning}"));
-            });
-        });
-    }
-}
-
-/// Updates or clears the custom Claude CLI binary path and re-probes system authentication.
-///
-/// Returns `true` if the path was accepted (or cleared back to default `PATH`), `false` if the
-/// entered path could not be resolved to an executable binary.
-pub fn update_claude_cli_path(raw_path: &str) -> bool {
-    let mut updated = false;
-    let mut should_refresh_details = false;
-    state().update(|s| {
-        let trimmed = raw_path.trim();
-        if trimmed.is_empty() {
-            s.preferences.set_claude_custom_path(None);
-            if s.demo_mode {
-                s.preferences.claude.cli_binary = "claude".to_owned();
-                s.preferences_error = None;
-                s.preferences_feedback = Some("Using Claude CLI from default PATH.".to_owned());
-            } else {
-                match s.refresh_claude_status(false) {
-                    ClaudeCliProbe::Authenticated { binary_path, .. } => {
-                        s.preferences_error = None;
-                        s.preferences_feedback = Some(format!(
-                            "Using default PATH — verified Claude CLI at {}.",
-                            binary_path.display()
-                        ));
-                        should_refresh_details = true;
-                    }
-                    ClaudeCliProbe::NotAuthenticated { binary_path, .. } => {
-                        s.preferences_error = None;
-                        s.preferences_feedback = Some(format!(
-                            "Using default PATH ({}) — sign in to verify authentication.",
-                            binary_path.display()
-                        ));
-                    }
-                    ClaudeCliProbe::BinaryNotFound { error } => {
-                        s.preferences_error = None;
-                        s.preferences_feedback = Some(format!("Cleared custom path. {}", error));
-                    }
-                    ClaudeCliProbe::ProbeFailed { message, .. } => {
-                        s.preferences_feedback = None;
-                        s.preferences_error = Some(message);
-                    }
-                }
-            }
-            s.persist_preferences();
-            updated = true;
-            return;
-        }
-
-        if s.demo_mode {
-            s.preferences.set_claude_custom_path(Some(trimmed));
-            s.preferences.claude.cli_binary = trimmed.to_owned();
-            s.preferences_error = None;
-            s.preferences_feedback = Some(format!("Claude CLI path set to {trimmed}."));
-            s.persist_preferences();
-            updated = true;
-            return;
-        }
-
-        let path_env = s.claude_path_lookup.resolve_path_env();
-        if let Err(err) = resolve_claude_binary(Some(trimmed), path_env.as_deref()) {
-            s.preferences_feedback = None;
-            s.preferences_error = Some(err.to_string());
-            return;
-        }
-
-        s.preferences.set_claude_custom_path(Some(trimmed));
-        match s.refresh_claude_status(false) {
-            ClaudeCliProbe::Authenticated {
-                binary_path, email, ..
-            } => {
-                s.preferences_error = None;
-                s.preferences_feedback = Some(format!(
-                    "Claude CLI verified at {} ({email}).",
-                    binary_path.display()
-                ));
-                should_refresh_details = true;
-            }
-            ClaudeCliProbe::NotAuthenticated { binary_path, .. } => {
-                s.preferences_error = None;
-                s.preferences_feedback = Some(format!(
-                    "Found Claude CLI at {}. Sign in to verify authentication.",
-                    binary_path.display()
-                ));
-            }
-            ClaudeCliProbe::BinaryNotFound { error } => {
-                s.preferences_feedback = None;
-                s.preferences_error = Some(error.to_string());
-            }
-            ClaudeCliProbe::ProbeFailed { message, .. } => {
-                s.preferences_feedback = None;
-                s.preferences_error = Some(message);
-            }
-        }
-        s.persist_preferences();
-        updated = true;
-    });
-    if should_refresh_details {
-        refresh_claude_details_async();
-    }
-    updated
-}
-
-/// Clears any custom Claude CLI binary path override and reverts to default `PATH` discovery.
-pub fn reset_claude_cli_path() {
-    let _ = update_claude_cli_path("");
-}
-
-/// Whether `provider`'s "Use the new agent module" switch is on (whatever the build flag says).
-pub fn agent_module_switch(provider: ProviderKind) -> bool {
-    state().with(|s| s.preferences.agent_modules.is_on(provider.slug()))
-}
-
-/// Flips `provider`'s "Use the new agent module" switch and saves it. Only reachable in builds
-/// with the `agent_modules` flag.
-pub fn toggle_agent_module_switch(provider: ProviderKind) {
-    if !factory_flags::agent_modules() {
-        return;
-    }
-    let mut turned_on = false;
-    state().update(|s| {
-        let on = !s.preferences.agent_modules.is_on(provider.slug());
-        s.preferences.agent_modules.set(provider.slug(), on);
-        turned_on = on;
-        s.preferences_error = None;
-        s.preferences_feedback = Some(if on {
-            format!("{} will run through its agent module.", provider.label())
-        } else {
-            format!(
-                "{} will run through the {} CLI.",
-                provider.label(),
-                provider.label()
-            )
-        });
-        log::info!(
-            target: "bruk::preferences",
-            "agent_module.switch provider={} on={on}",
-            provider.slug()
-        );
-        s.persist_preferences();
-    });
-    // The module's page is read afresh (with its status) each time the switch is turned on. Turned
-    // off, the CLI is probed again: it wasn't while the agent ran through its module.
-    if turned_on {
-        agent_pages::forget_agent_module_pages(Some(provider));
-    } else {
-        probe_provider_async(provider, false);
-    }
-}
-
-/// Toggles visibility of a Claude model family (e.g. `"Fable"`) in the model selection view.
-pub fn toggle_claude_model_family(family: &str) {
-    state().update(|s| {
-        let now_visible = s.preferences.toggle_claude_model_family(family);
-        s.preferences_error = None;
-        s.preferences_feedback = Some(if now_visible {
-            format!("Showing {family} models in selection.")
-        } else {
-            format!("Hiding {family} models from selection.")
-        });
-        s.persist_preferences();
-    });
-}
-
-/// Returns the persisted custom Claude spawn settings.
-pub fn claude_spawn_settings() -> ClaudeSpawnSettings {
-    state().with(|s| s.preferences.claude_spawn_settings.clone())
-}
-
-/// Builds a live spawn preview plan for the current Claude binary, default model, and spawn settings.
-pub fn claude_spawn_preview_plan() -> Result<ClaudeSpawnPlan, String> {
-    state().with(|s| {
-        s.preferences
-            .build_claude_spawn_plan(&ClaudeSpawnOptions::default())
-            .map_err(|err| err.to_string())
-    })
-}
-
-/// Sets or clears (`None`) a boolean Claude spawn setting override.
-pub fn set_claude_spawn_bool(spec_id: &str, value: Option<bool>) {
-    state().update(|s| {
-        let label = find_claude_setting_spec(spec_id)
-            .map(|spec| spec.label)
-            .unwrap_or(spec_id);
-        match value {
-            Some(flag) => {
-                match s
-                    .preferences
-                    .claude_spawn_settings
-                    .set_value(spec_id, ClaudeSettingValue::Bool(flag))
-                {
-                    Ok(()) => {
-                        s.preferences_error = None;
-                        s.preferences_feedback = Some(format!(
-                            "Set {label} to {}.",
-                            if flag { "On" } else { "Off" }
-                        ));
-                        s.persist_preferences();
-                    }
-                    Err(err) => {
-                        s.preferences_feedback = None;
-                        s.preferences_error = Some(err.to_string());
-                    }
-                }
-            }
-            None => {
-                s.preferences.claude_spawn_settings.clear(spec_id);
-                s.preferences_error = None;
-                s.preferences_feedback = Some(format!("Reset {label} to CLI default."));
-                s.persist_preferences();
-            }
-        }
-    });
-}
-
-/// Sets or clears (`None`) a choice/enum Claude spawn setting override.
-pub fn set_claude_spawn_choice(spec_id: &str, choice: Option<&str>) {
-    state().update(|s| {
-        let label = find_claude_setting_spec(spec_id)
-            .map(|spec| spec.label)
-            .unwrap_or(spec_id);
-        match choice {
-            Some(raw) => {
-                match s
-                    .preferences
-                    .claude_spawn_settings
-                    .set_from_text(spec_id, raw)
-                {
-                    Ok(()) => {
-                        s.preferences_error = None;
-                        s.preferences_feedback = Some(format!("Set {label} to '{raw}'."));
-                        s.persist_preferences();
-                    }
-                    Err(err) => {
-                        s.preferences_feedback = None;
-                        s.preferences_error = Some(err.to_string());
-                    }
-                }
-            }
-            None => {
-                s.preferences.claude_spawn_settings.clear(spec_id);
-                s.preferences_error = None;
-                s.preferences_feedback = Some(format!("Reset {label} to CLI default."));
-                s.persist_preferences();
-            }
-        }
-    });
-}
-
-/// Parses and saves a text-edited Claude spawn setting override. Returns `true` on success.
-pub fn set_claude_spawn_text(spec_id: &str, raw: &str) -> bool {
-    let mut ok = false;
-    state().update(|s| {
-        let label = find_claude_setting_spec(spec_id)
-            .map(|spec| spec.label)
-            .unwrap_or(spec_id);
-        match s
-            .preferences
-            .claude_spawn_settings
-            .set_from_text(spec_id, raw)
-        {
-            Ok(()) => {
-                s.preferences_error = None;
-                s.preferences_feedback = Some(format!("Updated {label}."));
-                s.persist_preferences();
-                ok = true;
-            }
-            Err(err) => {
-                s.preferences_feedback = None;
-                s.preferences_error = Some(err.to_string());
-            }
-        }
-    });
-    ok
-}
-
-/// Clears a single Claude spawn setting override back to the CLI default.
-pub fn clear_claude_spawn_setting(spec_id: &str) {
-    state().update(|s| {
-        let label = find_claude_setting_spec(spec_id)
-            .map(|spec| spec.label)
-            .unwrap_or(spec_id);
-        s.preferences.claude_spawn_settings.clear(spec_id);
-        s.preferences_error = None;
-        s.preferences_feedback = Some(format!("Reset {label} to CLI default."));
-        s.persist_preferences();
-    });
-}
-
-/// Adds or updates a Claude spawn environment variable override. Returns `true` on success.
-pub fn set_claude_spawn_env_var(key: &str, value: &str) -> bool {
-    let mut ok = false;
-    state().update(|s| {
-        let normalized = key.trim().to_owned();
-        match s
-            .preferences
-            .claude_spawn_settings
-            .set_env_var(&normalized, value)
-        {
-            Ok(()) => {
-                if let Some(old_secret_id) = s
-                    .preferences
-                    .claude_spawn_settings
-                    .secret_env_vars
-                    .remove(&normalized)
-                    && !s.demo_mode
-                    && let Some(db_arc) = s.db.as_ref()
-                    && let Ok(db) = db_arc.lock()
-                {
-                    let _ = db.delete_secret(s.secret_store.as_ref(), &old_secret_id);
-                }
-                s.preferences_error = None;
-                s.preferences_feedback = Some(format!("Saved environment variable {normalized}."));
-                s.persist_preferences();
-                ok = true;
-            }
-            Err(err) => {
-                s.preferences_feedback = None;
-                s.preferences_error = Some(err.to_string());
-            }
-        }
-    });
-    ok
-}
-
-/// Adds or updates a secret Claude spawn environment variable stored in Keychain.
-pub fn set_claude_spawn_secret_env_var(key: &str, raw_value: &str) -> bool {
-    let mut ok = false;
-    state().update(|s| {
-        let normalized = key.trim().to_owned();
-        if let Err(err) = validate_env_name(&normalized) {
-            s.preferences_feedback = None;
-            s.preferences_error = Some(err.to_string());
-            return;
-        }
-        if let Err(err) = validate_secret_value(raw_value) {
-            s.preferences_feedback = None;
-            s.preferences_error = Some(err.to_string());
-            return;
-        }
-        if !s.demo_mode
-            && let Some(db_arc) = s.db.as_ref()
-            && let Ok(db) = db_arc.lock()
-        {
-            let secret = SecretString::from(raw_value.to_owned());
-            let secret_id = if let Some(existing_id) = s
-                .preferences
-                .claude_spawn_settings
-                .secret_env_vars
-                .get(&normalized)
-                .cloned()
-            {
-                match db.replace_keychain_secret(
-                    s.secret_store.as_ref(),
-                    &existing_id,
-                    &secret,
-                    None,
-                ) {
-                    Ok(rec) => rec.id,
-                    Err(err) => {
-                        s.preferences_error =
-                            Some(format!("Could not update secret in Keychain: {err}"));
-                        return;
-                    }
-                }
-            } else {
-                let record = SecretRecord::new_keychain(
-                    format!("Claude · {normalized}"),
-                    SecretKind::Internal {
-                        purpose: InternalPurpose::ProviderSpawnEnv,
-                    },
-                    current_unix_seconds(),
-                );
-                match db.create_keychain_secret(s.secret_store.as_ref(), record, &secret, None) {
-                    Ok(rec) => rec.id,
-                    Err(err) => {
-                        s.preferences_error =
-                            Some(format!("Could not save secret in Keychain: {err}"));
-                        return;
-                    }
-                }
-            };
-            s.preferences
-                .claude_spawn_settings
-                .env_vars
-                .remove(&normalized);
-            s.preferences
-                .claude_spawn_settings
-                .secret_env_vars
-                .insert(normalized.clone(), secret_id);
-        }
-        s.preferences_error = None;
-        s.preferences_feedback = Some(format!(
-            "Saved secret environment variable {normalized} in Keychain."
-        ));
-        s.persist_preferences();
-        ok = true;
-    });
-    ok
-}
-
-/// Removes a configured Claude spawn environment variable (plain or secret).
-pub fn remove_claude_spawn_env_var(key: &str) {
-    state().update(|s| {
-        let removed_plain = s.preferences.claude_spawn_settings.remove_env_var(key);
-        let removed_secret = s
-            .preferences
-            .claude_spawn_settings
-            .secret_env_vars
-            .remove(key);
-        if let Some(secret_id) = removed_secret.as_deref()
-            && !s.demo_mode
-            && let Some(db_arc) = s.db.as_ref()
-            && let Ok(db) = db_arc.lock()
-        {
-            let _ = db.delete_secret(s.secret_store.as_ref(), secret_id);
-        }
-        if removed_plain || removed_secret.is_some() {
-            s.preferences_error = None;
-            s.preferences_feedback = Some(format!("Removed environment variable {key}."));
-            s.persist_preferences();
-        }
-    });
-}
-
-/// Updates extra raw CLI arguments appended when spawning Claude. Returns `true` on success.
-pub fn set_claude_spawn_extra_cli_args(raw: &str) -> bool {
-    let mut ok = false;
-    state().update(
-        |s| match s.preferences.claude_spawn_settings.set_extra_cli_args(raw) {
-            Ok(()) => {
-                s.preferences_error = None;
-                s.preferences_feedback = Some(if raw.trim().is_empty() {
-                    "Cleared extra Claude CLI arguments.".to_owned()
-                } else {
-                    "Updated extra Claude CLI arguments.".to_owned()
-                });
-                s.persist_preferences();
-                ok = true;
-            }
-            Err(err) => {
-                s.preferences_feedback = None;
-                s.preferences_error = Some(err.to_string());
-            }
-        },
-    );
-    ok
-}
-
-/// Updates extra raw JSON merged into `--settings` when spawning Claude. Returns `true` on success.
-pub fn set_claude_spawn_extra_settings_json(raw: &str) -> bool {
-    let mut ok = false;
-    state().update(|s| {
-        match s
-            .preferences
-            .claude_spawn_settings
-            .set_extra_settings_json(raw)
-        {
-            Ok(()) => {
-                s.preferences_error = None;
-                s.preferences_feedback = Some(if raw.trim().is_empty() {
-                    "Cleared extra Claude --settings JSON.".to_owned()
-                } else {
-                    "Updated extra Claude --settings JSON.".to_owned()
-                });
-                s.persist_preferences();
-                ok = true;
-            }
-            Err(err) => {
-                s.preferences_feedback = None;
-                s.preferences_error = Some(err.to_string());
-            }
-        }
-    });
-    ok
-}
-
-/// Resets all custom Claude spawn settings back to CLI defaults.
-pub fn reset_all_claude_spawn_settings() {
-    state().update(|s| {
-        s.preferences.claude_spawn_settings.reset_all();
-        s.preferences_error = None;
-        s.preferences_feedback =
-            Some("Reset all Claude spawn settings to CLI defaults.".to_owned());
-        s.persist_preferences();
-    });
-}
-
-/// Returns the persisted custom Codex spawn settings.
-pub fn codex_spawn_settings() -> CodexSpawnSettings {
-    state().with(|s| s.preferences.codex_spawn_settings.clone())
-}
-
-/// Builds a live spawn preview plan for the current Codex binary, default model, and spawn settings.
-pub fn codex_spawn_preview_plan() -> Result<CodexSpawnPlan, String> {
-    state().with(|s| {
-        s.preferences
-            .build_codex_spawn_plan(&CodexSpawnOptions::default())
-            .map_err(|err| err.to_string())
-    })
-}
-
-/// Sets or clears (`None`) a boolean Codex spawn setting override.
-pub fn set_codex_spawn_bool(spec_id: &str, value: Option<bool>) {
-    state().update(|s| {
-        let label = find_codex_setting_spec(spec_id)
-            .map(|spec| spec.label)
-            .unwrap_or(spec_id);
-        match value {
-            Some(flag) => {
-                match s
-                    .preferences
-                    .codex_spawn_settings
-                    .set_value(spec_id, CodexSettingValue::Bool(flag))
-                {
-                    Ok(()) => {
-                        s.preferences_error = None;
-                        s.preferences_feedback = Some(format!(
-                            "Set {label} to {}.",
-                            if flag { "On" } else { "Off" }
-                        ));
-                        s.persist_preferences();
-                    }
-                    Err(err) => {
-                        s.preferences_feedback = None;
-                        s.preferences_error = Some(err.to_string());
-                    }
-                }
-            }
-            None => {
-                s.preferences.codex_spawn_settings.clear(spec_id);
-                s.preferences_error = None;
-                s.preferences_feedback = Some(format!("Reset {label} to CLI default."));
-                s.persist_preferences();
-            }
-        }
-    });
-}
-
-/// Sets or clears (`None`) a choice/enum Codex spawn setting override.
-pub fn set_codex_spawn_choice(spec_id: &str, choice: Option<&str>) {
-    state().update(|s| {
-        let label = find_codex_setting_spec(spec_id)
-            .map(|spec| spec.label)
-            .unwrap_or(spec_id);
-        match choice {
-            Some(raw) => {
-                match s
-                    .preferences
-                    .codex_spawn_settings
-                    .set_from_text(spec_id, raw)
-                {
-                    Ok(()) => {
-                        s.preferences_error = None;
-                        s.preferences_feedback = Some(format!("Set {label} to '{raw}'."));
-                        s.persist_preferences();
-                    }
-                    Err(err) => {
-                        s.preferences_feedback = None;
-                        s.preferences_error = Some(err.to_string());
-                    }
-                }
-            }
-            None => {
-                s.preferences.codex_spawn_settings.clear(spec_id);
-                s.preferences_error = None;
-                s.preferences_feedback = Some(format!("Reset {label} to CLI default."));
-                s.persist_preferences();
-            }
-        }
-    });
-}
-
-/// Parses and saves a text-edited Codex spawn setting override. Returns `true` on success.
-pub fn set_codex_spawn_text(spec_id: &str, raw: &str) -> bool {
-    let mut ok = false;
-    state().update(|s| {
-        let label = find_codex_setting_spec(spec_id)
-            .map(|spec| spec.label)
-            .unwrap_or(spec_id);
-        match s
-            .preferences
-            .codex_spawn_settings
-            .set_from_text(spec_id, raw)
-        {
-            Ok(()) => {
-                s.preferences_error = None;
-                s.preferences_feedback = Some(format!("Updated {label}."));
-                s.persist_preferences();
-                ok = true;
-            }
-            Err(err) => {
-                s.preferences_feedback = None;
-                s.preferences_error = Some(err.to_string());
-            }
-        }
-    });
-    ok
-}
-
-/// Clears a single Codex spawn setting override back to the CLI default.
-pub fn clear_codex_spawn_setting(spec_id: &str) {
-    state().update(|s| {
-        let label = find_codex_setting_spec(spec_id)
-            .map(|spec| spec.label)
-            .unwrap_or(spec_id);
-        s.preferences.codex_spawn_settings.clear(spec_id);
-        s.preferences_error = None;
-        s.preferences_feedback = Some(format!("Reset {label} to CLI default."));
-        s.persist_preferences();
-    });
-}
-
-/// Adds or updates a Codex spawn environment variable override. Returns `true` on success.
-pub fn set_codex_spawn_env_var(key: &str, value: &str) -> bool {
-    let mut ok = false;
-    state().update(|s| {
-        let normalized = key.trim().to_owned();
-        match s
-            .preferences
-            .codex_spawn_settings
-            .set_env_var(&normalized, value)
-        {
-            Ok(()) => {
-                if let Some(old_secret_id) = s
-                    .preferences
-                    .codex_spawn_settings
-                    .secret_env_vars
-                    .remove(&normalized)
-                    && !s.demo_mode
-                    && let Some(db_arc) = s.db.as_ref()
-                    && let Ok(db) = db_arc.lock()
-                {
-                    let _ = db.delete_secret(s.secret_store.as_ref(), &old_secret_id);
-                }
-                s.preferences_error = None;
-                s.preferences_feedback = Some(format!("Saved environment variable {normalized}."));
-                s.persist_preferences();
-                ok = true;
-            }
-            Err(err) => {
-                s.preferences_feedback = None;
-                s.preferences_error = Some(err.to_string());
-            }
-        }
-    });
-    ok
-}
-
-/// Adds or updates a secret Codex spawn environment variable stored in Keychain.
-pub fn set_codex_spawn_secret_env_var(key: &str, raw_value: &str) -> bool {
-    let mut ok = false;
-    state().update(|s| {
-        let normalized = key.trim().to_owned();
-        if let Err(err) = validate_env_name(&normalized) {
-            s.preferences_feedback = None;
-            s.preferences_error = Some(err.to_string());
-            return;
-        }
-        if let Err(err) = validate_secret_value(raw_value) {
-            s.preferences_feedback = None;
-            s.preferences_error = Some(err.to_string());
-            return;
-        }
-        if !s.demo_mode
-            && let Some(db_arc) = s.db.as_ref()
-            && let Ok(db) = db_arc.lock()
-        {
-            let secret = SecretString::from(raw_value.to_owned());
-            let secret_id = if let Some(existing_id) = s
-                .preferences
-                .codex_spawn_settings
-                .secret_env_vars
-                .get(&normalized)
-                .cloned()
-            {
-                match db.replace_keychain_secret(
-                    s.secret_store.as_ref(),
-                    &existing_id,
-                    &secret,
-                    None,
-                ) {
-                    Ok(rec) => rec.id,
-                    Err(err) => {
-                        s.preferences_error =
-                            Some(format!("Could not update secret in Keychain: {err}"));
-                        return;
-                    }
-                }
-            } else {
-                let record = SecretRecord::new_keychain(
-                    format!("Codex · {normalized}"),
-                    SecretKind::Internal {
-                        purpose: InternalPurpose::ProviderSpawnEnv,
-                    },
-                    current_unix_seconds(),
-                );
-                match db.create_keychain_secret(s.secret_store.as_ref(), record, &secret, None) {
-                    Ok(rec) => rec.id,
-                    Err(err) => {
-                        s.preferences_error =
-                            Some(format!("Could not save secret in Keychain: {err}"));
-                        return;
-                    }
-                }
-            };
-            s.preferences
-                .codex_spawn_settings
-                .env_vars
-                .remove(&normalized);
-            s.preferences
-                .codex_spawn_settings
-                .secret_env_vars
-                .insert(normalized.clone(), secret_id);
-        }
-        s.preferences_error = None;
-        s.preferences_feedback = Some(format!(
-            "Saved secret environment variable {normalized} in Keychain."
-        ));
-        s.persist_preferences();
-        ok = true;
-    });
-    ok
-}
-
-/// Removes a configured Codex spawn environment variable (plain or secret).
-pub fn remove_codex_spawn_env_var(key: &str) {
-    state().update(|s| {
-        let removed_plain = s.preferences.codex_spawn_settings.remove_env_var(key);
-        let removed_secret = s
-            .preferences
-            .codex_spawn_settings
-            .secret_env_vars
-            .remove(key);
-        if let Some(secret_id) = removed_secret.as_deref()
-            && !s.demo_mode
-            && let Some(db_arc) = s.db.as_ref()
-            && let Ok(db) = db_arc.lock()
-        {
-            let _ = db.delete_secret(s.secret_store.as_ref(), secret_id);
-        }
-        if removed_plain || removed_secret.is_some() {
-            s.preferences_error = None;
-            s.preferences_feedback = Some(format!("Removed environment variable {key}."));
-            s.persist_preferences();
-        }
-    });
-}
-
-/// Updates extra raw CLI arguments appended when spawning Codex. Returns `true` on success.
-pub fn set_codex_spawn_extra_cli_args(raw: &str) -> bool {
-    let mut ok = false;
-    state().update(
-        |s| match s.preferences.codex_spawn_settings.set_extra_cli_args(raw) {
-            Ok(()) => {
-                s.preferences_error = None;
-                s.preferences_feedback = Some(if raw.trim().is_empty() {
-                    "Cleared extra Codex CLI arguments.".to_owned()
-                } else {
-                    "Updated extra Codex CLI arguments.".to_owned()
-                });
-                s.persist_preferences();
-                ok = true;
-            }
-            Err(err) => {
-                s.preferences_feedback = None;
-                s.preferences_error = Some(err.to_string());
-            }
-        },
-    );
-    ok
-}
-
-/// Updates extra raw `-c` config.toml overrides when spawning Codex. Returns `true` on success.
-pub fn set_codex_spawn_extra_config_overrides(raw: &str) -> bool {
-    let mut ok = false;
-    state().update(|s| {
-        match s
-            .preferences
-            .codex_spawn_settings
-            .set_extra_config_overrides(raw)
-        {
-            Ok(()) => {
-                s.preferences_error = None;
-                s.preferences_feedback = Some(if raw.trim().is_empty() {
-                    "Cleared extra Codex -c config overrides.".to_owned()
-                } else {
-                    "Updated extra Codex -c config overrides.".to_owned()
-                });
-                s.persist_preferences();
-                ok = true;
-            }
-            Err(err) => {
-                s.preferences_feedback = None;
-                s.preferences_error = Some(err.to_string());
-            }
-        }
-    });
-    ok
-}
-
-/// Resets all custom Codex spawn settings back to CLI defaults.
-pub fn reset_all_codex_spawn_settings() {
-    state().update(|s| {
-        s.preferences.codex_spawn_settings.reset_all();
-        s.preferences_error = None;
-        s.preferences_feedback = Some("Reset all Codex spawn settings to CLI defaults.".to_owned());
-        s.persist_preferences();
-    });
-}
-
-/// Launches `claude auth login` on a background thread and refreshes system login status when done.
-pub fn sign_in_claude() {
-    let mut binary_to_run = None;
-    state().update(|s| {
-        if s.demo_mode {
-            let _ = s.preferences.set_cli_connected("claude", true);
-            s.preferences_error = None;
-            s.preferences_feedback = Some("Signed in to Claude CLI.".to_owned());
-            return;
-        }
-        if s.claude_sign_in_in_progress {
-            return;
-        }
-        let path_env = s.claude_path_lookup.resolve_path_env();
-        match resolve_claude_binary(
-            s.preferences.claude.custom_cli_path.as_deref(),
-            path_env.as_deref(),
-        ) {
-            Ok(binary_path) => {
-                s.claude_sign_in_in_progress = true;
-                s.preferences_error = None;
-                s.preferences_feedback = Some(
-                    "Opening Claude sign-in in your browser... Bruk will update when login finishes."
-                        .to_owned(),
-                );
-                binary_to_run = Some(binary_path);
-            }
-            Err(err) => {
-                s.preferences_feedback = None;
-                s.preferences_error = Some(err.to_string());
-            }
-        }
-    });
-
-    if let Some(binary_path) = binary_to_run {
-        Owner::detached().run(|| {
-            spawn(async move {
-                let login_result =
-                    spawn_blocking_task(move || run_claude_auth_login(&binary_path)).await;
-                let mut should_refresh_details = false;
-                state().update(|s| {
-                    s.claude_sign_in_in_progress = false;
-                    if s.demo_mode {
-                        return;
-                    }
-                    match login_result {
-                        Ok(()) => match s.refresh_claude_status(false) {
-                            ClaudeCliProbe::Authenticated { email, .. } => {
-                                s.preferences_error = None;
-                                s.preferences_feedback =
-                                    Some(format!("Signed in to Claude CLI as {email}."));
-                                should_refresh_details = true;
-                            }
-                            ClaudeCliProbe::NotAuthenticated { .. } => {
-                                s.preferences_feedback = None;
-                                s.preferences_error = Some(
-                                    "Claude sign-in finished, but no active login was detected."
-                                        .to_owned(),
-                                );
-                            }
-                            ClaudeCliProbe::BinaryNotFound { error } => {
-                                s.preferences_feedback = None;
-                                s.preferences_error = Some(error.to_string());
-                            }
-                            ClaudeCliProbe::ProbeFailed { message, .. } => {
-                                s.preferences_feedback = None;
-                                s.preferences_error = Some(message);
-                            }
-                        },
-                        Err(err) => {
-                            s.preferences_feedback = None;
-                            s.preferences_error = Some(err);
-                        }
-                    }
-                    s.persist_preferences();
-                });
-                if should_refresh_details {
-                    refresh_claude_details_async();
-                }
-            });
-        });
-    }
-}
-
-/// Updates or clears the custom Codex CLI binary path and re-probes system authentication.
-///
-/// Returns `true` if the path was accepted (or cleared back to default `PATH`), `false` if the
-/// entered path could not be resolved to an executable binary.
-pub fn update_codex_cli_path(raw_path: &str) -> bool {
-    let mut updated = false;
-    let mut should_refresh_details = false;
-    state().update(|s| {
-        if s.preferences.codex.is_none() {
-            return;
-        }
-        let trimmed = raw_path.trim();
-        if trimmed.is_empty() {
-            s.preferences.set_codex_custom_path(None);
-            if s.demo_mode {
-                if let Some(codex) = &mut s.preferences.codex {
-                    codex.cli_binary = "codex".to_owned();
-                }
-                s.preferences_error = None;
-                s.preferences_feedback = Some("Using Codex CLI from default PATH.".to_owned());
-            } else if let Some(probe) = s.refresh_codex_status(false) {
-                match probe {
-                    CodexCliProbe::Authenticated { binary_path, .. } => {
-                        s.preferences_error = None;
-                        s.preferences_feedback = Some(format!(
-                            "Using default PATH — verified Codex CLI at {}.",
-                            binary_path.display()
-                        ));
-                        should_refresh_details = true;
-                    }
-                    CodexCliProbe::NotAuthenticated { binary_path, .. } => {
-                        s.preferences_error = None;
-                        s.preferences_feedback = Some(format!(
-                            "Using default PATH ({}) — sign in to verify authentication.",
-                            binary_path.display()
-                        ));
-                    }
-                    CodexCliProbe::BinaryNotFound { error } => {
-                        s.preferences_error = None;
-                        s.preferences_feedback = Some(format!("Cleared custom path. {error}"));
-                    }
-                    CodexCliProbe::ProbeFailed { message, .. } => {
-                        s.preferences_feedback = None;
-                        s.preferences_error = Some(message);
-                    }
-                }
-            }
-            s.persist_preferences();
-            updated = true;
-            return;
-        }
-
-        if s.demo_mode {
-            s.preferences.set_codex_custom_path(Some(trimmed));
-            if let Some(codex) = &mut s.preferences.codex {
-                codex.cli_binary = trimmed.to_owned();
-            }
-            s.preferences_error = None;
-            s.preferences_feedback = Some(format!("Codex CLI path set to {trimmed}."));
-            s.persist_preferences();
-            updated = true;
-            return;
-        }
-
-        let path_env = s.claude_path_lookup.resolve_path_env();
-        if let Err(err) = resolve_codex_binary(Some(trimmed), path_env.as_deref()) {
-            s.preferences_feedback = None;
-            s.preferences_error = Some(err.to_string());
-            return;
-        }
-
-        s.preferences.set_codex_custom_path(Some(trimmed));
-        if let Some(probe) = s.refresh_codex_status(false) {
-            match probe {
-                CodexCliProbe::Authenticated {
-                    binary_path, email, ..
-                } => {
-                    s.preferences_error = None;
-                    s.preferences_feedback = Some(format!(
-                        "Codex CLI verified at {} ({email}).",
-                        binary_path.display()
-                    ));
-                    should_refresh_details = true;
-                }
-                CodexCliProbe::NotAuthenticated { binary_path, .. } => {
-                    s.preferences_error = None;
-                    s.preferences_feedback = Some(format!(
-                        "Found Codex CLI at {}. Sign in to verify authentication.",
-                        binary_path.display()
-                    ));
-                }
-                CodexCliProbe::BinaryNotFound { error } => {
-                    s.preferences_feedback = None;
-                    s.preferences_error = Some(error.to_string());
-                }
-                CodexCliProbe::ProbeFailed { message, .. } => {
-                    s.preferences_feedback = None;
-                    s.preferences_error = Some(message);
-                }
-            }
-        }
-        s.persist_preferences();
-        updated = true;
-    });
-    if should_refresh_details {
-        refresh_codex_details_async();
-    }
-    updated
-}
-
-/// Clears any custom Codex CLI binary path override and reverts to default `PATH` discovery.
-pub fn reset_codex_cli_path() {
-    let _ = update_codex_cli_path("");
-}
-
-/// Toggles visibility of a Codex model family (e.g. `"Luna"`) in the model selection view.
-pub fn toggle_codex_model_family(family: &str) {
-    state().update(|s| {
-        let now_visible = s.preferences.toggle_codex_model_family(family);
-        s.preferences_error = None;
-        s.preferences_feedback = Some(if now_visible {
-            format!("Showing {family} models in selection.")
-        } else {
-            format!("Hiding {family} models from selection.")
-        });
-        s.persist_preferences();
-    });
-}
-
-/// Launches `codex login` on a background thread and refreshes system login status when done.
-pub fn sign_in_codex() {
-    let mut binary_to_run = None;
-    state().update(|s| {
-        if s.demo_mode {
-            let _ = s.preferences.set_cli_connected("codex", true);
-            s.preferences_error = None;
-            s.preferences_feedback = Some("Signed in to Codex CLI.".to_owned());
-            return;
-        }
-        if s.codex_sign_in_in_progress {
-            return;
-        }
-        let Some(codex) = &s.preferences.codex else {
-            return;
-        };
-        let path_env = s.claude_path_lookup.resolve_path_env();
-        match resolve_codex_binary(codex.custom_cli_path.as_deref(), path_env.as_deref()) {
-            Ok(binary_path) => {
-                s.codex_sign_in_in_progress = true;
-                s.preferences_error = None;
-                s.preferences_feedback = Some(
-                    "Opening Codex sign-in in your browser... Bruk will update when login finishes."
-                        .to_owned(),
-                );
-                binary_to_run = Some(binary_path);
-            }
-            Err(err) => {
-                s.preferences_feedback = None;
-                s.preferences_error = Some(err.to_string());
-            }
-        }
-    });
-
-    if let Some(binary_path) = binary_to_run {
-        Owner::detached().run(|| {
-            spawn(async move {
-                let login_result =
-                    spawn_blocking_task(move || run_codex_login(&binary_path)).await;
-                let mut should_refresh_details = false;
-                state().update(|s| {
-                    s.codex_sign_in_in_progress = false;
-                    if s.demo_mode || s.preferences.codex.is_none() {
-                        return;
-                    }
-                    match login_result {
-                        Ok(()) => {
-                            if let Some(probe) = s.refresh_codex_status(false) {
-                                match probe {
-                                    CodexCliProbe::Authenticated { email, .. } => {
-                                        s.preferences_error = None;
-                                        s.preferences_feedback =
-                                            Some(format!("Signed in to Codex CLI as {email}."));
-                                        should_refresh_details = true;
-                                    }
-                                    CodexCliProbe::NotAuthenticated { .. } => {
-                                        s.preferences_feedback = None;
-                                        s.preferences_error = Some(
-                                            "Codex sign-in finished, but no active login was detected."
-                                                .to_owned(),
-                                        );
-                                    }
-                                    CodexCliProbe::BinaryNotFound { error } => {
-                                        s.preferences_feedback = None;
-                                        s.preferences_error = Some(error.to_string());
-                                    }
-                                    CodexCliProbe::ProbeFailed { message, .. } => {
-                                        s.preferences_feedback = None;
-                                        s.preferences_error = Some(message);
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            s.preferences_feedback = None;
-                            s.preferences_error = Some(err);
-                        }
-                    }
-                    s.persist_preferences();
-                });
-                if should_refresh_details {
-                    refresh_codex_details_async();
-                }
-            });
-        });
-    }
 }
 
 pub fn set_appearance_mode(mode: AppearanceMode) {
@@ -10616,6 +8490,87 @@ pub fn apply_mcp_fix(project_name: Option<&str>, fix: &factory_config::mcp::McpF
 }
 
 /// Where an MCP problem happened, for its Inbox item.
+/// The Inbox › Setup item that says what moving the agents from their CLIs to their modules means.
+const AGENTS_MOVED_ID: &str = "setup:agents-moved";
+
+impl AppState {
+    /// Files the Inbox › Setup item about the agents' move to their modules, while preferences
+    /// say it's due (the first launch after the update, until it's dealt with).
+    fn file_agents_moved_notice(&mut self) {
+        if self.demo_mode
+            || !self.preferences.agent_modules.move_notice_pending
+            || self.inbox.pending.iter().any(|r| r.id == AGENTS_MOVED_ID)
+        {
+            return;
+        }
+        let prefs = &self.preferences;
+        let mut notes = Vec::new();
+        if prefs.claude.is_some() {
+            notes.push(
+                "Claude: install it in Settings \u{203a} Providers (200 MB or more) and sign in again. Its login is its own now, apart from Claude Code's.".to_owned(),
+            );
+        }
+        if prefs.codex.is_some() {
+            notes.push(
+                "Codex: install it in Settings \u{203a} Providers. It uses your existing Codex login."
+                    .to_owned(),
+            );
+        }
+        if prefs.antigravity.is_some() {
+            notes.push(
+                "Antigravity: install it in Settings \u{203a} Providers (200 MB or more) and sign in again. Its login is its own now, apart from the Antigravity CLI's.".to_owned(),
+            );
+        }
+        notes.push(
+            "Chats that ran through a CLI start a new conversation with their next message."
+                .to_owned(),
+        );
+        notes.push(
+            "The CLIs' launch settings, the per-step spending cap among them, no longer apply."
+                .to_owned(),
+        );
+        let title = "Agents now run through Bruk\u{2019}s agent modules".to_owned();
+        let subtitle = "Install and sign in to each agent before its next step or chat".to_owned();
+        self.inbox.pending.insert(
+            0,
+            AttentionRequest {
+                id: AGENTS_MOVED_ID.to_owned(),
+                kind: AttentionRequestKind::Setup,
+                agent: AgentBadge::Claude,
+                project_name: String::new(),
+                workflow_name: String::new(),
+                context_label: "Agents".to_owned(),
+                run_number: 0,
+                machine_name: "This Mac".to_owned(),
+                inbox_title: title.clone(),
+                inbox_subtitle: subtitle.clone(),
+                menubar_title: title,
+                menubar_subtitle: subtitle,
+                waiting_minutes: 0,
+                past_reminder_threshold: false,
+                status_pill: "Needs setup".to_owned(),
+                why_text: "Bruk no longer runs the Claude, Codex and Antigravity CLIs. Each agent runs through its agent module, which Bruk installs and keeps up to date.".to_owned(),
+                deadline_badge: None,
+                timeout_footer: "Shown once, until you open Settings or dismiss it.".to_owned(),
+                note_placeholder: String::new(),
+                body: AttentionRequestBody::AgentsMoved(AgentsMovedDetail { notes }),
+            },
+        );
+        if self.inbox_selected_id.is_none() {
+            self.inbox_selected_id = self.inbox.default_selected_id();
+        }
+        self.sync_inbox_selection_and_drafts();
+    }
+
+    /// The agents-moved item was dealt with: it isn't filed again.
+    fn agents_moved_notice_done(&mut self) {
+        if self.preferences.agent_modules.move_notice_pending {
+            self.preferences.agent_modules.move_notice_pending = false;
+            self.persist_preferences();
+        }
+    }
+}
+
 struct McpProblemContext<'a> {
     project_name: &'a str,
     /// The workflow or chat it happened in.
@@ -10977,6 +8932,10 @@ pub fn inbox_fix_setup_item() {
             }
             apply_secret_fix(Some(&req.project_name), &detail.problem.fix);
         }
+        AttentionRequestBody::AgentsMoved(_) => {
+            inbox_dismiss_setup_item();
+            open_preferences_tab(PreferencesTab::Providers);
+        }
         _ => {}
     }
 }
@@ -10988,6 +8947,9 @@ pub fn inbox_dismiss_setup_item() {
             return;
         };
         if let Some(answered) = s.inbox.dismiss_setup_item(&id) {
+            if answered.id == AGENTS_MOVED_ID {
+                s.agents_moved_notice_done();
+            }
             closed = Some(answered.id);
             s.sync_inbox_selection_and_drafts();
         }
@@ -11049,7 +9011,6 @@ pub fn reset_preferences_to_defaults() {
             s.saved_real_preferences = Some(AppPreferences::empty());
         } else {
             s.preferences = AppPreferences::empty();
-            s.refresh_claude_status(false);
         }
         s.selected_provider_id = default_selected_provider_id(&s.preferences);
         s.preferences_error = None;
@@ -11057,9 +9018,7 @@ pub fn reset_preferences_to_defaults() {
         s.persist_preferences();
     });
     apply_appearance_settings(&AppearanceSettings::default());
-    refresh_claude_details_async();
-    refresh_codex_details_async();
-    refresh_antigravity_details_async();
+    check_agents_async();
 }
 
 // --- Project Settings -------------------------------------------------------------------
@@ -13099,13 +11058,6 @@ fn spawn_real_workflow_run(
                 .unwrap_or(1);
         let run_number = reserve_run_number(&project.root_path, next_in_database);
 
-        let ProviderLaunch {
-            claude_binary,
-            codex_binary,
-            source_codex_home,
-            antigravity_binary,
-        } = s.provider_launch();
-
         let github_repo = if settings.github_repo.trim().is_empty() {
             None
         } else {
@@ -13158,29 +11110,12 @@ fn spawn_real_workflow_run(
                 } else {
                     Some(settings.model_override.clone())
                 },
-                claude_binary,
-                claude_default_model: Some(s.preferences.claude.default_model.clone()),
-                claude_settings: s.preferences.claude_spawn_settings.clone(),
-                codex_binary,
-                codex_default_model: s
-                    .preferences
-                    .codex
-                    .as_ref()
-                    .map(|cx| cx.default_model.clone()),
-                codex_settings: s.preferences.codex_spawn_settings.clone(),
-                source_codex_home,
-                antigravity_binary,
-                antigravity_default_model: s
-                    .preferences
-                    .antigravity
-                    .as_ref()
-                    .map(|ag| ag.default_model.clone()),
                 use_isolated_worktrees: settings.use_isolated_worktrees,
                 branch_prefix: settings.branch_prefix.clone(),
                 open_prs_as_draft: settings.open_prs_as_draft,
                 link_pr_closes_issue: settings.link_pr_closes_issue,
                 project_env,
-                path_env: s.claude_path_lookup.resolve_path_env(),
+                path_env: s.path_lookup.resolve_path_env(),
                 ssh_auth_sock: Some(s.preferences.advanced.ssh_auth_sock.trim().to_owned())
                     .filter(|sock| !sock.is_empty()),
                 secret_resolver,
@@ -13206,13 +11141,11 @@ fn spawn_real_workflow_run(
         return Err(message);
     };
 
-    // A run started from the work queue without an agent CLI (or agent module) would fail at its
-    // first agent step; report that instead, so the queue can hold the item until one is set up.
+    // A run started from the work queue before any agent is added, or before any agent's module
+    // is loaded, would fail at its first agent step; report that instead, so the queue can hold
+    // the item until one is.
     if !open_run_view
-        && request.claude_binary.is_none()
-        && request.codex_binary.is_none()
-        && request.antigravity_binary.is_none()
-        && !ProviderKind::CLI_PROVIDERS
+        && !ProviderKind::ALL
             .iter()
             .any(|provider| request.agent_modules.is_available(*provider))
         && workflow_requires_agent(&request.workflow, &request.catalog)
@@ -13222,9 +11155,12 @@ fn spawn_real_workflow_run(
             "workflow.launch.skipped_no_provider project={project_name:?} workflow={:?}",
             request.workflow.name
         );
-        return Err(
-            "no agent CLI is set up; add Claude, Codex or Antigravity in Settings".to_owned(),
-        );
+        let no_agents = state().with_untracked(|s| s.preferences.agent_accounts().is_empty());
+        return Err(if no_agents {
+            "no agent is added; add one in Settings \u{203a} Providers".to_owned()
+        } else {
+            "no agent module is loaded yet; Bruk's module host is starting".to_owned()
+        });
     }
 
     let run_id = request.run_id.clone();
@@ -15185,7 +13121,7 @@ mod tests {
         let mut s = AppState::from_database_result_with_path(
             ProjectDatabase::open(&db_path),
             Some(BrukHome::with_database_path(&db_path)),
-            ClaudePathLookup::ExplicitPath(OsString::new()),
+            PathLookup::ExplicitPath(OsString::new()),
             Arc::new(MemoryStore::new()),
             Vec::new(),
         );
@@ -15254,7 +13190,7 @@ mod tests {
         let mut s = AppState::from_database_result_with_path(
             ProjectDatabase::open(&db_path),
             Some(BrukHome::with_database_path(&db_path)),
-            ClaudePathLookup::ExplicitPath(OsString::new()),
+            PathLookup::ExplicitPath(OsString::new()),
             Arc::new(MemoryStore::new()),
             Vec::new(),
         );
@@ -15331,6 +13267,77 @@ mod tests {
         assert_eq!(reserve_run_number(project, 1), 10);
     }
 
+    fn state_for(db_path: &Path) -> AppState {
+        AppState::from_database_result_with_path(
+            ProjectDatabase::open(db_path),
+            Some(BrukHome::with_database_path(db_path)),
+            PathLookup::ExplicitPath(OsString::new()),
+            Arc::new(MemoryStore::new()),
+            Vec::new(),
+        )
+    }
+
+    fn agents_moved_notes(state: &AppState) -> Option<Vec<String>> {
+        state
+            .inbox
+            .pending
+            .iter()
+            .find(|req| req.id == AGENTS_MOVED_ID)
+            .map(|req| match &req.body {
+                AttentionRequestBody::AgentsMoved(detail) => detail.notes.clone(),
+                other => panic!("unexpected body {other:?}"),
+            })
+    }
+
+    #[test]
+    fn preferences_from_before_the_move_to_modules_file_the_agents_moved_notice_once() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        let mut old = AppPreferences::empty();
+        old.schema_version = 4;
+        old.add_agent_account(ProviderKind::Claude);
+        old.add_agent_account(ProviderKind::Codex);
+        db.save_preferences(&old).unwrap();
+
+        // The notice names each agent the user has, and only those.
+        let mut state = state_for(&db_path);
+        let notes = agents_moved_notes(&state).expect("the notice is filed");
+        assert!(notes.iter().any(|note| note.starts_with("Claude:")));
+        assert!(notes.iter().any(|note| note.starts_with("Codex:")));
+        assert!(!notes.iter().any(|note| note.starts_with("Antigravity:")));
+        let req = state.inbox.pending_by_id(AGENTS_MOVED_ID).unwrap();
+        assert_eq!(req.kind, AttentionRequestKind::Setup);
+        assert_eq!(req.primary_action_label(), "Open Settings");
+        assert_eq!(req.breadcrumb(), "Agents · This Mac");
+
+        // It comes back on every launch until it's dealt with, and never after.
+        assert!(agents_moved_notes(&state_for(&db_path)).is_some());
+        state.agents_moved_notice_done();
+        assert!(agents_moved_notes(&state_for(&db_path)).is_none());
+        assert!(
+            !db.load_preferences()
+                .unwrap()
+                .unwrap()
+                .agent_modules
+                .move_notice_pending
+        );
+    }
+
+    #[test]
+    fn new_preferences_and_demo_mode_get_no_agents_moved_notice() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("factory.db");
+        assert!(agents_moved_notes(&state_for(&db_path)).is_none());
+
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        let mut old = AppPreferences::empty();
+        old.schema_version = 4;
+        old.demo_mode = true;
+        db.save_preferences(&old).unwrap();
+        assert!(agents_moved_notes(&state_for(&db_path)).is_none());
+    }
+
     #[test]
     fn build_for_mode_toggles_between_empty_and_demo_without_losing_real_projects() {
         let temp = TempDir::new().unwrap();
@@ -15341,7 +13348,7 @@ mod tests {
         let clean = AppState::from_database_result_with_path(
             ProjectDatabase::open(&db_path),
             Some(BrukHome::with_database_path(&db_path)),
-            ClaudePathLookup::ExplicitPath(OsString::new()),
+            PathLookup::ExplicitPath(OsString::new()),
             Arc::new(MemoryStore::new()),
             Vec::new(),
         );
@@ -15350,7 +13357,7 @@ mod tests {
         assert!(clean.inbox.pending.is_empty());
         assert!(clean.machines_fleet.machines.is_empty());
         assert!(clean.deploy_watch_entries.is_empty());
-        assert!(!clean.preferences.claude.connected);
+        assert!(clean.preferences.agent_modules.last_checks.is_empty());
         assert!(clean.preferences.codex.is_none());
 
         // Enabling Demo Mode populates sample data for visual testing.
@@ -15361,7 +13368,7 @@ mod tests {
         let mut demo = AppState::from_database_result_with_path(
             ProjectDatabase::open(&db_path),
             Some(BrukHome::with_database_path(&db_path)),
-            ClaudePathLookup::ExplicitPath(OsString::new()),
+            PathLookup::ExplicitPath(OsString::new()),
             Arc::new(MemoryStore::new()),
             Vec::new(),
         );
@@ -15371,7 +13378,12 @@ mod tests {
         assert_eq!(demo.inbox.pending.len(), 5);
         assert_eq!(demo.machines_fleet.machines.len(), 5);
         assert_eq!(demo.deploy_watch_entries.len(), 2);
-        assert!(demo.preferences.claude.connected);
+        assert!(
+            demo.preferences
+                .agent_modules
+                .last_check("claude")
+                .is_some_and(|check| check.is_ready())
+        );
 
         // Saving preferences while in Demo Mode must NOT leak sample providers/modules to SQLite.
         demo.preferences.appearance.mode = AppearanceMode::Dark;
@@ -15379,7 +13391,7 @@ mod tests {
         let saved_in_db = db.load_preferences().unwrap().unwrap();
         assert!(saved_in_db.demo_mode);
         assert_eq!(saved_in_db.appearance.mode, AppearanceMode::Dark);
-        assert!(!saved_in_db.claude.connected);
+        assert!(saved_in_db.agent_modules.last_checks.is_empty());
         assert!(saved_in_db.codex.is_none());
         assert!(saved_in_db.modules.entries.is_empty());
 
@@ -15392,7 +13404,7 @@ mod tests {
         let restored = AppState::from_database_result_with_path(
             ProjectDatabase::open(&db_path),
             Some(BrukHome::with_database_path(&db_path)),
-            ClaudePathLookup::ExplicitPath(OsString::new()),
+            PathLookup::ExplicitPath(OsString::new()),
             Arc::new(MemoryStore::new()),
             Vec::new(),
         );

@@ -12,7 +12,6 @@ doctest = false
 base64.workspace = true
 dirs.workspace = true
 factory-config.workspace = true
-factory-flags.workspace = true
 factory-module-api.workspace = true
 factory-module-claude.workspace = true
 factory-module-codex.workspace = true

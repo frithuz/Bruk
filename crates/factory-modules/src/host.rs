@@ -234,12 +234,6 @@ pub struct ModuleHost {
 }
 
 impl ModuleHost {
-    /// Whether this build runs agents as modules at all (the `agent_modules` build flag). Without
-    /// it, nothing should start a host.
-    pub fn enabled() -> bool {
-        factory_flags::agent_modules()
-    }
-
     /// Starts a host with Bruk's built-in modules.
     pub fn start_builtin(config: ModuleHostConfig) -> Self {
         Self::start(config, crate::builtin_modules())

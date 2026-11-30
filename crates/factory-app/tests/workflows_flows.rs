@@ -224,7 +224,7 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
 
     // Verify right-hand Step 3 inspector sections.
     assert!(app.screen().shows("implementer · repository"));
-    assert!(app.screen().shows("Codex CLI"));
+    assert!(app.screen().shows("Codex"));
     assert!(app.screen().shows("Pinned in agent"));
     assert!(app.screen().shows("Workspace write"));
     assert!(app.screen().shows("Isolated · Bruk-managed"));
@@ -662,9 +662,9 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     // Verify left step types palette categories and entries.
     assert!(app.screen().shows("Agents"));
     assert!(app.screen().shows("Claude task"));
-    assert!(app.screen().shows("Claude Code in the project"));
+    assert!(app.screen().shows("Claude in the project"));
     assert!(app.screen().shows("Codex task"));
-    assert!(app.screen().shows("Codex CLI in the project"));
+    assert!(app.screen().shows("Codex in the project"));
     assert!(!app.screen().shows("Model call"));
     assert!(!app.screen().shows("One OpenRouter request"));
     assert!(app.screen().shows("Control"));
@@ -739,9 +739,9 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     app.type_text("id:wfe-palette-search", "Chat Notifier")
         .unwrap();
     assert!(app.screen().shows("Post update"));
-    assert!(!app.screen().shows("Claude Code in the project"));
+    assert!(!app.screen().shows("Claude in the project"));
     app.clear("id:wfe-palette-search").unwrap();
-    app.wait_for("Claude Code in the project").unwrap();
+    app.wait_for("Claude in the project").unwrap();
 
     // Update loop settings in the inspector and verify canvas updates live.
     app.press("id:wfe-repeat-fixed").unwrap();
@@ -838,7 +838,7 @@ fn github_intake_syncs_real_issues_persists_settings_and_updates_working_label()
     );
 
     // A shell-only stand-in for the builtin Fix issue workflow, so starting an issue runs a real
-    // workflow without an agent CLI.
+    // workflow without an agent.
     std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
     std::fs::write(
         repo_dir.join(".agents/bruk/workflows/fix-issue.yaml"),
@@ -862,11 +862,10 @@ exit 0
 "#,
         gh_log.display()
     );
-    write_fake_claude(&bin_dir, "gh", &gh_script);
+    write_fake_cli(&bin_dir, "gh", &gh_script);
 
     {
-        let mut app =
-            start_with_db_and_claude_path(db_path.clone(), bin_dir.as_os_str().to_owned());
+        let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
 
         // Register the real git repository.
         app.press("id:dashboard-empty-register-project").unwrap();
@@ -956,7 +955,7 @@ exit 0
     // Reopen the app against the same SQLite DB: settings and synced issues must persist.
     {
         let mut reopened =
-            start_with_db_and_claude_path(db_path.clone(), bin_dir.as_os_str().to_owned());
+            start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
         reopened.press("id:sidebar-work-queue-1").unwrap();
         reopened
             .wait_for("billing-api · GitHub Issues · acme/billing-api")
@@ -1004,9 +1003,9 @@ if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
 fi
 exit 0
 "#;
-    write_fake_claude(&bin_dir, "gh", gh_script);
+    write_fake_cli(&bin_dir, "gh", gh_script);
 
-    let mut app = start_with_db_and_claude_path(db_path.clone(), bin_dir.as_os_str().to_owned());
+    let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
 
     // Register a project and open Issues & intake settings.
     app.press("id:dashboard-empty-register-project").unwrap();

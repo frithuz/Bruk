@@ -6,12 +6,6 @@
 mod common;
 
 use factory_flags::Flag;
-use nsh_core::{
-    platform::Os,
-    prelude::{Size, px},
-};
-use nsh_engine::EngineConfig;
-use nsh_testing::Headless;
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
@@ -182,18 +176,19 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
         app.wait_for("jonathan@garbee.me · Max").unwrap();
         assert!(app.window_state("preferences").unwrap().is_some());
 
-        // Providers lists the agent CLIs only, with Claude selected.
+        // Providers lists the agents only, each with what its last check found, Claude selected.
         assert!(app.screen().shows("jonathan@garbee.me · Pro"));
         assert!(!app.screen().shows("OpenRouter"));
         assert!(!app.screen().shows("Acme team"));
 
-        // The Add Account menu offers CLI accounts only.
+        // The Add Account menu offers the agents only; Demo Mode has all of them added.
         app.press("role:button[Add Account]").unwrap();
-        app.wait_for("Manage Claude CLI account").unwrap();
-        assert!(app.screen().shows("Manage Codex CLI account"));
+        app.wait_for("Show Claude").unwrap();
+        assert!(app.screen().shows("Show Codex"));
+        assert!(app.screen().shows("Show Antigravity"));
         assert!(!app.screen().shows("Add OpenRouter key..."));
         app.press("role:button[Add Account]").unwrap();
-        assert!(!app.screen().shows("Manage Claude CLI account"));
+        assert!(!app.screen().shows("Show Claude"));
 
         // Switch across other Preferences tabs and verify their controls.
         app.press("id:prefs-tab-appearance").unwrap();
@@ -222,7 +217,7 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
     {
         let mut real_app = start_with_db(real_db_path.clone());
         real_app.press_key("mod+,").unwrap();
-        real_app.wait_for("No Codex account configured").unwrap();
+        real_app.wait_for("No agents yet").unwrap();
         assert!(!real_app.screen().shows("Acme team"));
         assert!(!real_app.screen().shows("OpenRouter"));
 
@@ -242,7 +237,7 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
 
     let mut reopened = start_with_db(real_db_path);
     reopened.press_key("mod+,").unwrap();
-    reopened.wait_for("No Codex account configured").unwrap();
+    reopened.wait_for("No agents yet").unwrap();
     assert!(!reopened.screen().shows("Acme team"));
 }
 
@@ -364,10 +359,7 @@ fn menubar_popover_handles_quick_answers_and_opens_inbox_in_primary_window() {
     let db_path = temp.path().join("factory.db");
     enable_demo_mode_in_db(&db_path);
 
-    let mut config = EngineConfig::new(factory_app::root_with_db_path_and_menubar_popover(db_path));
-    config.environment.os = Os::MacOs;
-    config.viewport = Size::new(px(1360.0), px(920.0));
-    let mut app = Headless::start(config).unwrap();
+    let mut app = start_menubar_popover(db_path);
     app.wait_for("Waiting on you · 5").unwrap();
 
     // Popover is open as a floating popup window; Inbox lives in the primary window.
@@ -554,12 +546,22 @@ fn fresh_launch_without_demo_mode_shows_proper_empty_states_across_views() {
     assert!(!app.screen().shows("Answered today · 6"));
     assert!(!app.screen().shows("@vitest/coverage-v8"));
 
-    // Preferences shows unconfigured providers and no fake modules.
+    // Preferences lists no agents, Claude included, and no fake modules.
     app.press_key("mod+,").unwrap();
-    app.wait_for("No Codex account configured").unwrap();
-    assert!(app.screen().shows("No Antigravity account configured"));
+    app.wait_for("No agents yet").unwrap();
+    assert!(
+        app.screen()
+            .shows("Add an agent to run workflow steps and chats.")
+    );
     assert!(!app.screen().shows("OpenRouter"));
-    assert!(!app.screen().matches("role:button[Codex]").unwrap());
+    for agent in ["Claude", "Codex", "Antigravity"] {
+        assert!(
+            !app.screen()
+                .matches(&format!("role:button[{agent}]"))
+                .unwrap(),
+            "{agent} is listed"
+        );
+    }
     assert!(!app.screen().shows("jonathan@garbee.me"));
     assert!(!app.screen().shows("Acme team"));
 
@@ -570,10 +572,7 @@ fn fresh_launch_without_demo_mode_shows_proper_empty_states_across_views() {
     app.press_window_close("preferences").unwrap();
 
     // Menu bar popover also shows a clean empty state when Demo Mode is disabled.
-    let mut config = EngineConfig::new(factory_app::root_with_db_path_and_menubar_popover(db_path));
-    config.environment.os = Os::MacOs;
-    config.viewport = Size::new(px(1360.0), px(920.0));
-    let mut popover_app = Headless::start(config).unwrap();
+    let mut popover_app = start_menubar_popover(db_path);
     popover_app
         .wait_for("No agents are waiting on you")
         .unwrap();
@@ -614,6 +613,19 @@ fn registered_project_without_demo_mode_shows_clean_empty_project_views() {
     assert!(!app.screen().shows("acme/my-service"));
     assert!(!app.screen().shows("Add health-check telemetry"));
 
+    // Chats need an agent: with none added, the new chat says where to add one, and sending
+    // starts no chat.
+    app.press("id:sidebar-chats-1").unwrap();
+    app.wait_for("Chat with an agent in my-service").unwrap();
+    app.wait_for("id:chat-new-no-agents").unwrap();
+    assert!(app.screen().matches("id:chat-new-add-agent").unwrap());
+    app.type_text("id:chat-composer-input", "Hello there")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    app.wait_for("Add an agent in Settings \u{203a} Providers to start a chat")
+        .unwrap();
+    assert!(!app.screen().matches("role:button[Hello there]").unwrap());
+
     // Workflows overview inherits built-in catalog workflows with zero fake runs or demo items.
     app.press("id:sidebar-workflows-1").unwrap();
     app.wait_for("my-service · 2 workflows · 0 running")
@@ -653,6 +665,6 @@ fn registered_project_without_demo_mode_shows_clean_empty_project_views() {
     app.wait_for("Choose which provider this project uses by default.")
         .unwrap();
     assert!(!app.screen().shows("OpenRouter"));
-    assert!(!app.screen().shows("Codex CLI"));
+    assert!(!app.screen().shows("Codex"));
     assert!(!app.screen().matches("role:button[Codex]").unwrap());
 }

@@ -49,25 +49,6 @@ pub fn metadata_is_executable(_metadata: &fs::Metadata) -> bool {
     true
 }
 
-/// Clamps a finite floating-point percentage into `0..=100`.
-pub fn clamp_percent(raw: f64) -> u8 {
-    if !raw.is_finite() {
-        return 0;
-    }
-    raw.round().clamp(0.0, 100.0) as u8
-}
-
-/// Maps a usage percentage into a severity string (`"normal"`, `"warning"`, `"critical"`).
-pub fn default_severity_for_used(used: u8) -> &'static str {
-    if used >= 90 {
-        "critical"
-    } else if used >= 75 {
-        "warning"
-    } else {
-        "normal"
-    }
-}
-
 /// Current Unix timestamp in whole seconds.
 pub fn current_unix_seconds() -> i64 {
     SystemTime::now()
@@ -104,76 +85,4 @@ pub fn format_whole_or_cents(cents: u64) -> String {
     } else {
         format_dollars_cents(cents)
     }
-}
-
-/// Splits a shell-style argument string respecting single quotes, double quotes, and escapes.
-pub fn split_shell_words_raw(input: &str) -> Result<Vec<String>, String> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut in_word = false;
-    let mut quote: Option<char> = None;
-    let mut chars = input.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some('\'') => {
-                if ch == '\'' {
-                    quote = None;
-                } else {
-                    current.push(ch);
-                }
-            }
-            Some('"') => {
-                if ch == '"' {
-                    quote = None;
-                } else if ch == '\\' {
-                    if let Some(&next) = chars.peek() {
-                        if matches!(next, '"' | '\\' | '$' | '`') {
-                            current.push(chars.next().unwrap());
-                        } else {
-                            current.push('\\');
-                        }
-                    } else {
-                        return Err("trailing backslash inside double quotes".to_owned());
-                    }
-                } else {
-                    current.push(ch);
-                }
-            }
-            None => match ch {
-                c if c.is_whitespace() => {
-                    if in_word {
-                        words.push(std::mem::take(&mut current));
-                        in_word = false;
-                    }
-                }
-                '\'' | '"' => {
-                    quote = Some(ch);
-                    in_word = true;
-                }
-                '\\' => {
-                    if let Some(escaped) = chars.next() {
-                        current.push(escaped);
-                        in_word = true;
-                    } else {
-                        return Err("trailing backslash at end of arguments".to_owned());
-                    }
-                }
-                other => {
-                    current.push(other);
-                    in_word = true;
-                }
-            },
-            Some(_) => unreachable!(),
-        }
-    }
-
-    if let Some(open) = quote {
-        return Err(format!("unclosed quote ({open})"));
-    }
-    if in_word {
-        words.push(current);
-    }
-
-    Ok(words)
 }

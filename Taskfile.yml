@@ -99,7 +99,6 @@ tasks:
         -p factory-machines
         -p factory-github
         -p factory-secrets
-        -p factory-providers
         -p factory-config
         -p factory-workflows
         -p factory-chat
