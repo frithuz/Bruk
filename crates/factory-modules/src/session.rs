@@ -23,7 +23,8 @@ use factory_module_api::{
     agent::{
         AgentDescriptor, AgentError, AgentEvent, AgentSession, AgentSessionCallbacks,
         McpServerConfig, PermissionDecision, PermissionRequest, PromptRequest, SandboxMode,
-        SessionConfigOption, SessionStartRequest, StopReason, ToolKind, UsageReport, UsageScope,
+        SessionConfigOption, SessionStartRequest, StopReason, ToolKind, ToolPolicy, UsageReport,
+        UsageScope,
     },
     services::{SessionEnvToken, SettingsScope},
     settings::SettingsMap,
@@ -116,6 +117,9 @@ pub struct SessionRequest {
     /// Where to ask people about the requests the network policy leaves to them. Without one,
     /// those requests are refused.
     pub permission_prompter: Option<PromptChannel>,
+    /// The agent's tool lists, from its definition: the host refuses what they rule out, and the
+    /// module passes them on to agents that take them.
+    pub tool_policy: ToolPolicy,
     /// How long a question waits for an answer before it's denied: the network policy's wait
     /// unless set otherwise.
     pub permission_timeout: Duration,
@@ -160,7 +164,15 @@ impl SessionRequest {
             network_policy: SandboxNetworkPolicy::default(),
             permission_prompter: None,
             permission_timeout: SandboxNetworkPolicy::default().prompt_timeout(),
+            tool_policy: ToolPolicy::default(),
         }
+    }
+
+    /// The agent's tool lists.
+    #[must_use]
+    pub fn with_tool_policy(mut self, tools: ToolPolicy) -> Self {
+        self.tool_policy = tools;
+        self
     }
 
     #[must_use]
@@ -541,9 +553,10 @@ impl HostCallbacks {
         let reason = state.redactor.text(&reason);
         log::info!(
             target: "bruk::modules",
-            "{} permission=refused kind={:?} mode={:?} reason={reason}",
+            "{} permission=refused kind={:?} tool={} mode={:?} reason={reason}",
             self.label,
             request.kind,
+            request.tool_name.as_deref().unwrap_or("-"),
             self.policy.sandbox_mode()
         );
         self.emit_locked(
@@ -1077,7 +1090,8 @@ impl ModuleHost {
         let callbacks = Arc::new(HostCallbacks {
             sink,
             policy: PolicyContext::new(request.sandbox_mode, &request.working_dir)
-                .with_network_policy(request.network_policy.clone()),
+                .with_network_policy(request.network_policy.clone())
+                .with_tool_policy(request.tool_policy.clone()),
             label: label.clone(),
             agent_name: descriptor.name.clone(),
             session_key: NEXT_SESSION_KEY.fetch_add(1, Ordering::SeqCst),
@@ -1132,6 +1146,7 @@ impl ModuleHost {
         start.reasoning_effort = request.reasoning_effort.clone();
         start.config_overrides = request.config_overrides.clone();
         start.mcp_servers = servers;
+        start.tool_policy = request.tool_policy.clone();
         start.resume_session_id = request.resume_session_id.clone();
         start.replay_history = request.replay_history;
         start.timeout_secs = request.timeout_secs;

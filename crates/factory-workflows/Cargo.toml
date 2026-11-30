@@ -9,6 +9,7 @@ doctest = false
 
 [dependencies]
 factory-config.workspace = true
+factory-module-api.workspace = true
 factory-secrets.workspace = true
 factory-types.workspace = true
 log.workspace = true

@@ -22,7 +22,7 @@ use factory_module_api::{
         McpServerTransport, PermissionDecision, PermissionOption, PermissionOptionKind,
         PermissionRequest, PromptContent, PromptOutcome, PromptRequest, SandboxMode,
         SessionStartRequest, StopReason, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind,
-        UsageReport, UsageScope,
+        ToolPolicy, UsageReport, UsageScope,
     },
 };
 use factory_modules::{
@@ -34,8 +34,9 @@ use factory_types::{
 };
 use factory_workflows::{
     definitions::{
-        AgentTaskStepDef, ApprovalGateStepDef, BrukCatalog, DefinitionOrigin, LoopExitConditionDef,
-        LoopNodeDef, ShellCommandStepDef, WorkflowDef, WorkflowNodeDef, WorkflowTriggersDef,
+        AgentTaskStepDef, ApprovalGateStepDef, BRUK_CONFIG_DIR, BrukCatalog, DefinitionOrigin,
+        LoopExitConditionDef, LoopNodeDef, ShellCommandStepDef, WorkflowDef, WorkflowNodeDef,
+        WorkflowTriggersDef,
     },
     workflow_run::{
         RunExecutionState, RunStepStatus, StepTranscriptEntry, ToolStatusTone, WorkflowRunViewData,
@@ -661,6 +662,102 @@ fn an_agent_step_runs_through_its_module_with_the_steps_context_and_policy() {
     assert_eq!(
         step_finished(&events, 0),
         (RunStepStatus::Done, 120, 1, true)
+    );
+}
+
+#[test]
+fn a_step_whose_agent_denies_a_tool_cant_use_it_even_with_full_access() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let agents = repo.join(BRUK_CONFIG_DIR).join("agents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(
+        agents.join("no-shell.md"),
+        "---
+id: no-shell
+sandbox: full_access
+tools:
+  deny:
+    - Bash
+---
+Don't run commands.
+",
+    )
+    .unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        let ask = |request: PermissionRequest| {
+            turn.callbacks.request_permission(
+                request
+                    .with_option(PermissionOption::new(
+                        "once",
+                        "Allow",
+                        PermissionOptionKind::AllowOnce,
+                    ))
+                    .with_option(PermissionOption::new(
+                        "reject",
+                        "Reject",
+                        PermissionOptionKind::RejectOnce,
+                    )),
+            )
+        };
+        let decisions = [
+            // An agent that names its tools...
+            ask(
+                PermissionRequest::new("t1", "cargo test", ToolKind::Execute)
+                    .with_command("cargo test")
+                    .with_tool_name("Bash"),
+            ),
+            // ...and one known only by the kind of call.
+            ask(PermissionRequest::new("t2", "make", ToolKind::Execute).with_command("make")),
+            ask(
+                PermissionRequest::new("t3", "Edit README.md", ToolKind::Edit)
+                    .with_tool_name("Edit"),
+            ),
+        ];
+        lock(&turn.rec.decisions).extend(decisions);
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = module_request(
+        &repo,
+        vec![agent_step("work", Some("no-shell"), "Go", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    req.catalog = BrukCatalog::load_for_project(&repo);
+    let events = run_with(req, |_, _| {});
+
+    let (status, error, ..) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    // The step's tool lists reach the agent's module with the session.
+    let starts = lock(&rec.starts).clone();
+    assert_eq!(starts[0].sandbox_mode, SandboxMode::FullAccess);
+    assert_eq!(
+        starts[0].tool_policy,
+        ToolPolicy::new(Vec::<String>::new(), ["Bash"])
+    );
+    // Full access allows everything else, but never the denied tool.
+    assert_eq!(
+        *lock(&rec.decisions),
+        [
+            PermissionDecision::selected("reject"),
+            PermissionDecision::selected("reject"),
+            PermissionDecision::selected("once"),
+        ]
+    );
+    let notes = notices(&events, 0);
+    assert!(
+        notes.iter().any(|note| note.contains("Bruk refused")
+            && note.contains("cargo test")
+            && note.contains("the agent's tool list denies `Bash`")),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("make") && note.contains("denies `Bash`")),
+        "{notes:?}"
     );
 }
 

@@ -1,5 +1,6 @@
 //! Bruk's permission policy: how the host answers an agent's permission requests from the step's
-//! or chat's [`SandboxMode`] (BRUK-13) and the project's network policy (BRUK-89).
+//! or chat's [`SandboxMode`] (BRUK-13), its agent's tool lists (BRUK-92) and the project's network
+//! policy (BRUK-89).
 //!
 //! | Mode | Allowed | Asked about | Refused |
 //! |---|---|---|---|
@@ -13,6 +14,12 @@
 //!
 //! Every mode refuses [`ToolKind::SwitchMode`]: the step's mode decides what the agent may do,
 //! so the agent can't switch itself into another one.
+//!
+//! Every mode, full access included, also refuses what the agent's tool lists rule out
+//! ([`ToolPolicy`]): a tool a deny rule names, or one the allow list leaves out. A request is
+//! matched by [`PermissionRequest::tool_name`] when the module fills it in, and by its kind
+//! otherwise. Network requests ([`PermissionRequest::network_host`]) are left to the network
+//! policy.
 //!
 //! The policy is the same for every agent. Each agent module runs its agent in the mode that
 //! asks about what the policy decides, and fills in [`PermissionRequest::network_host`] and
@@ -31,7 +38,8 @@ use std::{
 
 use factory_config::{SandboxNetworkPolicy, SandboxRequestAnswer};
 use factory_module_api::agent::{
-    PermissionDecision, PermissionOptionKind, PermissionRequest, SandboxMode, ToolKind,
+    PermissionDecision, PermissionOptionKind, PermissionRequest, SandboxMode, ToolCheck, ToolKind,
+    ToolPolicy,
 };
 
 /// What the policy needs to know about the session.
@@ -41,6 +49,7 @@ pub struct PolicyContext {
     /// Canonical when it exists.
     working_dir: PathBuf,
     network: SandboxNetworkPolicy,
+    tools: ToolPolicy,
 }
 
 impl PolicyContext {
@@ -53,7 +62,19 @@ impl PolicyContext {
             sandbox_mode,
             working_dir,
             network: SandboxNetworkPolicy::default(),
+            tools: ToolPolicy::default(),
         }
+    }
+
+    /// The agent's tool lists.
+    #[must_use]
+    pub fn with_tool_policy(mut self, tools: ToolPolicy) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    pub fn tool_policy(&self) -> &ToolPolicy {
+        &self.tools
     }
 
     /// The project's network policy, for workspace-write sessions.
@@ -111,6 +132,9 @@ pub fn evaluate(request: &PermissionRequest, ctx: &PolicyContext) -> Verdict {
                 .to_owned(),
         );
     }
+    if let Some(reason) = tool_list_refusal(request, &ctx.tools) {
+        return Verdict::Refuse(reason);
+    }
     let mode = ctx.sandbox_mode;
     match mode {
         SandboxMode::FullAccess => Verdict::Allow,
@@ -153,6 +177,27 @@ pub fn evaluate(request: &PermissionRequest, ctx: &PolicyContext) -> Verdict {
             }
             Verdict::Allow
         }
+    }
+}
+
+/// Why the agent's tool lists rule `request` out, if they do: by the tool's name when the request
+/// has one, and by its kind otherwise. Network requests are the network policy's to decide.
+fn tool_list_refusal(request: &PermissionRequest, tools: &ToolPolicy) -> Option<String> {
+    if tools.is_empty() || request.network_host.is_some() {
+        return None;
+    }
+    let command = request.command.as_deref();
+    let (check, what) = match request.tool_name.as_deref() {
+        Some(name) => (tools.check(name, command), format!("`{name}`")),
+        None => (
+            tools.check_kind(request.kind, command),
+            kind_label(request.kind).to_owned(),
+        ),
+    };
+    match check {
+        ToolCheck::Allowed => None,
+        ToolCheck::Denied(rule) => Some(format!("the agent's tool list denies `{rule}`")),
+        ToolCheck::NotAllowed => Some(format!("the agent's tool list doesn't allow {what}")),
     }
 }
 
@@ -610,6 +655,87 @@ mod tests {
             allow_once(&only_always).0,
             PermissionDecision::selected("no")
         );
+    }
+
+    #[test]
+    fn the_tool_lists_refuse_what_they_rule_out_in_every_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPolicy::new(
+            ["Read", "Grep", "Bash(git:*)", "mcp__linear"],
+            ["Bash(git push:*)"],
+        );
+        for mode in [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::FullAccess,
+        ] {
+            let ctx = ctx(mode, dir.path()).with_tool_policy(tools.clone());
+            // By the tool's name.
+            let fetch = request(ToolKind::Fetch).with_tool_name("WebFetch");
+            let (decision, reason) = decide(&fetch, &ctx);
+            assert!(refused(&decision), "{mode:?}");
+            assert_eq!(
+                reason.as_deref(),
+                Some("the agent's tool list doesn't allow `WebFetch`")
+            );
+            let push = request(ToolKind::Execute)
+                .with_tool_name("Bash")
+                .with_command("git push origin main");
+            let (decision, reason) = decide(&push, &ctx);
+            assert!(refused(&decision), "{mode:?}");
+            assert_eq!(
+                reason.as_deref(),
+                Some("the agent's tool list denies `Bash(git push:*)`")
+            );
+            let other_mcp = request(ToolKind::Other).with_tool_name("mcp__github__create_pr");
+            assert!(refused(&decide(&other_mcp, &ctx).0), "{mode:?}");
+            let linear = request(ToolKind::Other).with_tool_name("mcp__linear__get_issue");
+            assert!(allowed(&decide(&linear, &ctx).0), "{mode:?}");
+            // By kind, for agents that don't name their tools.
+            let edit = request(ToolKind::Edit).with_location(FileLocation::new("a.rs"));
+            let (decision, reason) = decide(&edit, &ctx);
+            assert!(refused(&decision), "{mode:?}");
+            assert_eq!(
+                reason.as_deref(),
+                Some("the agent's tool list doesn't allow editing files")
+            );
+            assert!(
+                allowed(&decide(&request(ToolKind::Search), &ctx).0),
+                "{mode:?}"
+            );
+        }
+
+        // The rest of the policy still applies to what the lists allow.
+        let read_only = ctx(SandboxMode::ReadOnly, dir.path()).with_tool_policy(tools.clone());
+        let log = request(ToolKind::Execute)
+            .with_tool_name("Bash")
+            .with_command("git log");
+        assert!(refused(&decide(&log, &read_only).0));
+        let full = ctx(SandboxMode::FullAccess, dir.path()).with_tool_policy(tools);
+        assert!(allowed(&decide(&log, &full).0));
+    }
+
+    #[test]
+    fn the_tool_lists_refuse_without_asking_and_leave_network_requests_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(SandboxMode::WorkspaceWrite, dir.path())
+            .with_network_policy(asking(
+                SandboxRequestAnswer::Ask,
+                SandboxRequestAnswer::Ask,
+                &[],
+            ))
+            .with_tool_policy(ToolPolicy::new(["Read"], Vec::<String>::new()));
+        // An escape the network policy would ask about is refused outright.
+        let escape = request(ToolKind::Execute)
+            .with_command("make")
+            .with_escapes_sandbox(true);
+        assert!(matches!(rule(&escape, &ctx), Ruling::Answer(ref d, Some(_)) if refused(d)));
+        // A host the sandbox asks to reach is still the network policy's question.
+        let network = request(ToolKind::Other).with_network_host("registry.npmjs.org");
+        assert!(matches!(rule(&network, &ctx), Ruling::Ask { .. }));
+        // Thinking and other unnamed calls aren't any tool the lists name.
+        assert!(allowed(&decide(&request(ToolKind::Think), &ctx).0));
+        assert!(allowed(&decide(&request(ToolKind::Other), &ctx).0));
     }
 
     #[test]

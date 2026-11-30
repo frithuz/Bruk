@@ -4,6 +4,7 @@ use factory_acp::{
     client::{AcpAdapter, EventFilter, SessionOpen, merge_json},
     instructions::{self, RepoInstructions},
     sandbox::claude::ClaudeSandbox,
+    tools,
 };
 use factory_module_api::agent::{
     AgentEvent, McpServerState, PermissionRequest, SessionStartRequest,
@@ -35,8 +36,8 @@ impl ClaudeAdapter {
 ///   otherwise run without asking);
 /// - `strictMcpConfig: true`: only the session's own MCP servers;
 /// - `settings.autoMemoryEnabled: false`: no memory notes shared by every session in a repository;
-/// - and the sandbox mode's command sandbox, denied tools and
-///   `allowDangerouslySkipPermissions: false` ([`ClaudeSandbox::session_meta`]).
+/// - and the sandbox mode's command sandbox, the tools the mode and the session's tool lists deny,
+///   and `allowDangerouslySkipPermissions: false` ([`ClaudeSandbox::session_meta`]).
 pub(crate) fn session_options(sandbox: &ClaudeSandbox, request: &SessionStartRequest) -> Value {
     let mut meta = json!({
         "claudeCode": {
@@ -74,8 +75,14 @@ impl AcpAdapter for ClaudeAdapter {
         Some(self.sandbox.session_mode(request.sandbox_mode).to_owned())
     }
 
-    fn refine_permission(&self, _raw: &Value, request: PermissionRequest) -> PermissionRequest {
-        self.sandbox.refine_permission(request)
+    // The host checks the session's tool lists against the tool's name.
+    fn refine_permission(&self, raw: &Value, request: PermissionRequest) -> PermissionRequest {
+        tools::claude::name_tool(raw, self.sandbox.refine_permission(request))
+    }
+
+    // The tool lists are in Claude's settings (`session_options`), and the rest is refused by name.
+    fn tool_policy_warning(&self, request: &SessionStartRequest) -> Option<String> {
+        tools::claude::gaps(&request.tool_policy).warning(self.label())
     }
 
     fn event_filter(&self, request: &SessionStartRequest) -> Option<Box<dyn EventFilter>> {

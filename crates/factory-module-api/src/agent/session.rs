@@ -9,7 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{AgentError, UsageReport};
+use super::{AgentError, ToolPolicy, UsageReport};
 use crate::{
     CancelToken,
     secret::RedactedValues,
@@ -172,6 +172,11 @@ pub struct SessionStartRequest {
     pub config_overrides: SettingsMap,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    /// The tools the Bruk agent's definition lets the agent use and keeps it from. The host
+    /// refuses permission requests they rule out; modules also pass them on to agents that take
+    /// them, and warn about what their agent can't be held to (see [`ToolPolicy`]).
+    #[serde(default)]
+    pub tool_policy: ToolPolicy,
     /// The session's environment, for
     /// [`ProcessEnvMode::Session`](crate::services::ProcessEnvMode::Session).
     pub env_token: SessionEnvToken,
@@ -208,6 +213,7 @@ impl SessionStartRequest {
             reasoning_effort: None,
             config_overrides: SettingsMap::new(),
             mcp_servers: Vec::new(),
+            tool_policy: ToolPolicy::default(),
             env_token,
             resume_session_id: None,
             replay_history: false,
@@ -232,6 +238,7 @@ setters!(SessionStartRequest {
     with_model(model): some String;
     with_reasoning_effort(reasoning_effort): some String;
     with_mcp_server(mcp_servers): push McpServerConfig;
+    with_tool_policy(tool_policy): exact ToolPolicy;
     with_resume_session_id(resume_session_id): some String;
     with_replay_history(replay_history): exact bool;
     with_timeout_secs(timeout_secs): some_exact u64;
@@ -521,6 +528,7 @@ mod tests {
         let request: SessionStartRequest = serde_json::from_value(json).unwrap();
         assert!(request.include_repo_instructions);
         assert!(!request.replay_history);
+        assert!(request.tool_policy.is_empty());
         assert_eq!(request.sandbox_mode, SandboxMode::ReadOnly);
         assert_eq!(
             request,

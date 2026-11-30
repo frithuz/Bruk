@@ -6,6 +6,7 @@ use factory_acp::{
     instructions::{CODEX_FILES, RepoInstructions},
     sandbox::codex,
     sign_in::codex as login,
+    tools,
 };
 use factory_module_api::agent::{
     AgentError, AgentEvent, AuthEvent, McpServerState, PermissionRequest, SessionConfigOption,
@@ -45,6 +46,22 @@ impl AcpAdapter for CodexAdapter {
 
     fn refine_permission(&self, _: &Value, request: PermissionRequest) -> PermissionRequest {
         codex::refine_permission(request)
+    }
+
+    // Codex doesn't name its tools, and runs commands in its sandbox (and in workspace-write steps
+    // edits files in the workspace) without asking.
+    fn tool_policy_warning(&self, request: &SessionStartRequest) -> Option<String> {
+        let servers: Vec<String> = request
+            .mcp_servers
+            .iter()
+            .map(|server| server.name.clone())
+            .collect();
+        tools::gaps_by_kind(
+            &request.tool_policy,
+            tools::codex_asks_first(request.sandbox_mode),
+            &servers,
+        )
+        .warning(self.label())
     }
 
     fn steering_meta(&self) -> Option<Map<String, Value>> {

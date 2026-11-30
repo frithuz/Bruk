@@ -329,6 +329,13 @@ impl AgentToolsPolicy {
     }
 }
 
+/// The lists as an agent session takes them, which the host and the agent's module apply.
+impl From<&AgentToolsPolicy> for factory_module_api::agent::ToolPolicy {
+    fn from(tools: &AgentToolsPolicy) -> Self {
+        Self::new(tools.allow.iter().cloned(), tools.deny.iter().cloned())
+    }
+}
+
 /// YAML frontmatter of `agents/<id>.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 struct AgentFrontmatter {

@@ -782,6 +782,12 @@ impl AcpConnection {
             params.insert("sessionId".to_owned(), json!(id));
         }
         let adapter = shared.adapter.clone();
+        // Once per conversation: a reopened session says nothing new.
+        if kind == OpenKind::New
+            && let Some(warning) = adapter.tool_policy_warning(request)
+        {
+            warnings.push(warning);
+        }
         let meta = adapter.session_meta(&SessionOpen {
             kind,
             request,

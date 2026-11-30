@@ -18,7 +18,7 @@ use factory_module_api::{
     agent::{
         AgentError, AgentEvent, AgentProvider, AgentSession, AuthEvent, AuthStatus,
         McpServerConfig, McpServerState, McpServerTransport, PromptRequest, SandboxMode,
-        SessionStartRequest, SignInRequest,
+        SessionStartRequest, SignInRequest, ToolPolicy,
     },
     services::{ProcessEnvMode, ProcessSpec, SessionEnvToken, SettingsScope},
     testing::{RecordingAuthEvents, RecordingSessionCallbacks, TestHost},
@@ -463,6 +463,47 @@ fn each_sandbox_mode_runs_in_the_mode_that_asks_about_what_bruk_decides() {
         !f.config_set()
             .contains(&("mode".to_owned(), json!("auto_edit")))
     );
+}
+
+#[test]
+fn a_new_session_says_which_of_the_agents_tool_lists_antigravity_cant_be_held_to() {
+    let f = Fixture::new();
+    f.install(VERSION);
+    let warnings = |mode: SandboxMode| {
+        let callbacks = Arc::new(RecordingSessionCallbacks::new());
+        let lists = ToolPolicy::new(
+            ["Read", "Glob", "Grep", "mcp__broken__read"],
+            Vec::<String>::new(),
+        );
+        let request = f
+            .request(mode)
+            .with_tool_policy(lists)
+            .with_mcp_server(stdio("broken"));
+        f.open(request, &callbacks).close().unwrap();
+        callbacks
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::Warning { message } if message.starts_with("Bruk can't hold") => {
+                    Some(message)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // Edits and commands ask first in `default`, so the host refuses those by kind; web tools and
+    // the server's other tools are out of its reach.
+    let [write] = &warnings(SandboxMode::WorkspaceWrite)[..] else {
+        panic!("one warning");
+    };
+    assert!(write.contains("`WebFetch` and `WebSearch`"), "{write}");
+    assert!(!write.contains("`Bash`"), "{write}");
+    assert!(write.contains("`mcp__broken__read`"), "{write}");
+    // In `yolo` nothing asks.
+    let [full] = &warnings(SandboxMode::FullAccess)[..] else {
+        panic!("one warning");
+    };
+    assert!(full.contains("`Bash`, `Edit`"), "{full}");
 }
 
 #[test]

@@ -8,8 +8,9 @@
 //!
 //! The host stands between a session and the rest of Bruk. It redacts secrets from every
 //! [`AgentEvent`] (see the event's docs for the streaming rules), answers
-//! [`AgentSessionCallbacks::request_permission`] from the session's [`SandboxMode`], and checks
-//! a read-only step's workspace afterwards when the agent doesn't enforce read-only itself.
+//! [`AgentSessionCallbacks::request_permission`] from the session's [`SandboxMode`] and its agent's
+//! tool lists ([`ToolPolicy`]), and checks a read-only step's workspace afterwards when the agent
+//! doesn't enforce read-only itself.
 
 mod auth;
 mod descriptor;
@@ -18,6 +19,7 @@ mod events;
 mod install;
 mod permission;
 mod session;
+mod tools;
 
 use std::sync::Arc;
 
@@ -38,6 +40,9 @@ pub use permission::{
 pub use session::{
     AgentSession, McpServerConfig, McpServerTransport, PromptContent, PromptOutcome, PromptRequest,
     SandboxMode, SessionConfigOption, SessionStartRequest, StopReason, file_uri,
+};
+pub use tools::{
+    COMMAND_TOOLS, ToolCheck, ToolPolicy, ToolRule, claude_mcp_server_name, claude_tools_for,
 };
 
 use crate::{

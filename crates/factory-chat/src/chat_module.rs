@@ -25,7 +25,7 @@ use factory_module_api::{
     AgentProviderId, CancelToken,
     agent::{
         AgentError, AgentEvent, FileDiff, McpServerState, PromptCapabilities, PromptContent,
-        PromptRequest, StopReason, ToolCallStatus, ToolKind, UsageReport, UsageScope,
+        PromptRequest, StopReason, ToolCallStatus, ToolKind, ToolPolicy, UsageReport, UsageScope,
     },
 };
 use factory_modules::{
@@ -586,6 +586,7 @@ pub(crate) fn run_module_turn(
     .with_project_id(request.project_id)
     .with_replay_history(false)
     .with_network_policy(request.sandbox_network.clone())
+    .with_tool_policy(ToolPolicy::from(&bundle.tools))
     .with_permission_prompter(Arc::new(ChatPrompter { tx: tx.clone() }));
     session_request.project_root = request
         .worktree

@@ -1379,6 +1379,7 @@ name = "factory-workflows"
 version = "0.0.0"
 dependencies = [
  "factory-config",
+ "factory-module-api",
  "factory-secrets",
  "factory-types",
  "log",

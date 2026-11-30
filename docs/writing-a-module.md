@@ -570,7 +570,8 @@ the result in the `SessionStartRequest`. `SettingsSchema::validate` checks a sch
 directory and any extra readable folders, whether that directory is a worktree Bruk made, the
 `SandboxMode`, the Bruk agent's instructions, the model and reasoning effort, the MCP servers to
 start (already chosen and with every `${VAR}` filled in, so treat them as secret: their `Debug`
-output hides values), and the session's `SessionEnvToken`.
+output hides values), the Bruk agent's tool lists (`tool_policy`, see below), and the session's
+`SessionEnvToken`.
 
 The session reports through the `AgentSessionCallbacks` it is given, which it keeps until it is
 closed. `AgentSession::prompt` runs one turn and blocks until the turn ends; along the way the
@@ -602,6 +603,9 @@ so fill in the ones that apply:
 - `escapes_sandbox` when approving runs the command outside the agent's sandbox altogether rather
   than inside it with more access. A Codex `workspace-write` escalation runs completely
   unsandboxed once approved.
+- `tool_name` when the agent says which tool it's using, as Claude names it (`Bash`, `Edit`,
+  `mcp__linear__create_issue`). Claude's adapter puts it in `toolCall._meta.claudeCode.toolName`.
+  Leave it out of network requests.
 
 ```rust
 // Claude's sandbox asking to reach a host.
@@ -614,6 +618,26 @@ Bruk refuses every `ToolKind::SwitchMode` request, in every mode, full access in
 (`ToolKind::always_refused`): the step's or chat's mode decides what the agent may do, so the
 agent can't switch itself into another one. Claude's "Approve Plan" is one, since it offers
 `bypassPermissions`. Report them as `SwitchMode` all the same, so Bruk can tell.
+
+#### Tool lists
+
+A Bruk agent's definition can restrict its tools (`tools.allow` and `tools.deny`), written with
+Claude's tool names and rule syntax (`Bash`, `Bash(git log:*)`, `mcp__linear`). They reach the
+module as `SessionStartRequest::tool_policy` (a `ToolPolicy`). Bruk refuses every permission
+request they rule out, in every mode: by `tool_name` when the request has one, and by its
+`ToolKind` otherwise (`ToolPolicy::check_kind`: an edit is refused when a deny rule names `Edit`,
+`Write` or `NotebookEdit`, or when the allow list names none of them). The step's context already
+leaves out the MCP servers the lists rule out entirely.
+
+That only covers what the agent asks about first. So a module also:
+
+- passes the lists to an agent that takes them, which covers the tools that don't ask
+  (`factory_acp::tools::claude::denied_tools` goes into Claude's `permissions.deny`: the deny
+  rules, and the built-in tools the allow list says nothing about);
+- says, when a session starts, what its agent still can't be held to: what it does without asking,
+  and rules Bruk can't check for it. The ACP client sends the adapter's `tool_policy_warning` as a
+  `Warning` on `session/new`; `factory_acp::tools::gaps_by_kind` works it out for an agent that
+  doesn't name its tools, from the kinds it asks about first in the session's mode.
 
 `cancel` and `steer` are called from another thread while `prompt` runs; `cancel` asks the agent
 to stop the turn, and `prompt` then returns `StopReason::Cancelled`. `close` ends the session and
@@ -716,8 +740,9 @@ What the client does:
   message starts, when a tool call starts, and when the turn ends. A notice naming one of the
   session's MCP servers becomes its `McpServerStatus`; anything an agent reports its own way goes
   through an `EventFilter` from `event_filter` (Codex's failed `mcp__<name>__startup` tool call).
-- **Permission requests** are filled in from the tool call they're about, and run off the
-  connection's thread while the host decides. Claude's `allow-with-updates` and Codex's
+- **Permission requests** are filled in from the tool call they're about (`refine_permission`
+  adds what only the agent's input says), and run off the connection's thread while the host
+  decides. Claude's `allow-with-updates` and Codex's
   `allow_for_session` and `accept_execpolicy_amendment` are reported as `AllowAlways`, so Bruk never
   picks them. Stop answers the ones still waiting as cancelled.
 - **Usage**: each turn's `UsageReport` has the prompt answer's tokens, each counted once (input
@@ -749,7 +774,9 @@ policy sees what it has to decide, and the agent's own sandbox stops the rest:
 - **Claude.** Write `sandbox::claude::config_settings()` to `<CLAUDE_CONFIG_DIR>/settings.json`:
   only that file turns off `auto` (a classifier approves actions) and `bypassPermissions`, and
   makes sessions start in `default`. `ClaudeSandbox::session_meta` adds the session's command
-  sandbox, denied tools and `allowDangerouslySkipPermissions: false` to `_meta.claudeCode.options`.
+  sandbox, the tools its mode and tool lists deny, and `allowDangerouslySkipPermissions: false` to
+  `_meta.claudeCode.options`. When the tool lists allow only some commands, sandboxed commands ask
+  first too, so Bruk can check each one.
   Pass `ClaudeSandbox::new(false)` when the command sandbox doesn't work on the machine: commands
   then count as escaping it, and Bruk refuses them outside full access. `plan` is never used.
 - **Codex.** Start the adapter with `sandbox::codex::INITIAL_MODE_ENV` (`INITIAL_AGENT_MODE=read-only`)
@@ -880,8 +907,9 @@ modules from outside Bruk:
   chunks joined together. Text sent outside a turn, like a reopened session's replayed history,
   is closed off once the session has opened and before each turn, so it shows right away and is
   never stored as part of a turn's reply.
-- **Permission policy.** Bruk answers every permission request from the session's `SandboxMode`
-  and the project's network policy, and only ever with an "allow once" or "reject once" option:
+- **Permission policy.** Bruk answers every permission request from the session's `SandboxMode`,
+  its tool lists and the project's network policy, and only ever with an "allow once" or "reject
+  once" option:
 
   | Mode | Allowed | Asked about | Refused |
   |---|---|---|---|
@@ -894,9 +922,9 @@ modules from outside Bruk:
   the turn is stopped (it's then cancelled). People can only allow it once or deny it: Bruk never
   offers or picks the agent's "always" options, and doesn't ask about a request whose agent offers
   only those. Each question has an id of its own, and an answer for one that no longer waits is
-  ignored. A module's part is only to fill in `network_host` and `escapes_sandbox`.
+  ignored. A module's part is only to fill in `network_host`, `escapes_sandbox` and `tool_name`.
 
-  Every mode refuses `ToolKind::SwitchMode`. Each refusal shows in the transcript as a `Warning`
+  Every mode refuses `ToolKind::SwitchMode`, and whatever the tool lists rule out. Each refusal shows in the transcript as a `Warning`
   event. For agents with `refusal_cancels_turn`, a turn that a refusal ended (rather than
   Stop) is followed by a prompt telling the agent to carry on without it, up to three times before
   the step fails. For agents that don't enforce read-only, the host notes the repository's state

@@ -20,7 +20,7 @@ use factory_module_api::{
     AgentProviderId, CancelToken,
     agent::{
         AgentError, AgentEvent, FileDiff, McpServerState, PromptRequest, StopReason,
-        ToolCallStatus, ToolKind, UsageReport,
+        ToolCallStatus, ToolKind, ToolPolicy, UsageReport,
     },
 };
 use factory_modules::{
@@ -579,6 +579,7 @@ fn session_request(
     .with_redactor(Arc::new(cursor.redactor.clone()))
     .with_project_id(cursor.request.project_id)
     .with_network_policy(cursor.request.sandbox_network.clone())
+    .with_tool_policy(ToolPolicy::from(&bundle.tools))
     .with_permission_prompter(Arc::new(prompter));
     if cursor.is_isolated_worktree {
         request.project_root = Some(cursor.request.project_root.clone());

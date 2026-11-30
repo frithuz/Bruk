@@ -16,6 +16,7 @@ use factory_acp::{
     client::{AcpAdapter, AcpConnection, ClientOptions, SessionOpen, SessionOptions},
     sandbox::{antigravity, claude::ClaudeSandbox, codex},
     testing::{FakeAcpAgent, FakeTurn, FakeTurnEnd},
+    tools,
 };
 use factory_module_api::{
     AgentProviderId, CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId,
@@ -23,7 +24,7 @@ use factory_module_api::{
     agent::{
         AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthStatus, InstallStatus, PermissionRequest,
-        PromptRequest, SandboxMode, SessionStartRequest, StopReason, ToolKind,
+        PromptRequest, SandboxMode, SessionStartRequest, StopReason, ToolKind, ToolPolicy,
     },
     services::ProcessSpec,
 };
@@ -125,12 +126,34 @@ impl AcpAdapter for Adapter {
         Some(self.0.mode_for(request.sandbox_mode).to_owned())
     }
 
-    fn refine_permission(&self, _raw: &Value, request: PermissionRequest) -> PermissionRequest {
+    fn refine_permission(&self, raw: &Value, request: PermissionRequest) -> PermissionRequest {
         match self.0 {
-            Agent::Claude => CLAUDE.refine_permission(request),
+            Agent::Claude => tools::claude::name_tool(raw, CLAUDE.refine_permission(request)),
             Agent::Codex => codex::refine_permission(request),
             Agent::Antigravity => request,
         }
+    }
+
+    fn tool_policy_warning(&self, request: &SessionStartRequest) -> Option<String> {
+        let servers: Vec<String> = request
+            .mcp_servers
+            .iter()
+            .map(|server| server.name.clone())
+            .collect();
+        let gaps = match self.0 {
+            Agent::Claude => tools::claude::gaps(&request.tool_policy),
+            Agent::Codex => tools::gaps_by_kind(
+                &request.tool_policy,
+                tools::codex_asks_first(request.sandbox_mode),
+                &servers,
+            ),
+            Agent::Antigravity => tools::gaps_by_kind(
+                &request.tool_policy,
+                tools::antigravity_asks_first(request.sandbox_mode),
+                &servers,
+            ),
+        };
+        gaps.warning(self.0.name())
     }
 }
 
@@ -1218,4 +1241,179 @@ fn stopping_a_turn_withdraws_its_question() {
         !f.host
             .answer_permission(&asked.unwrap(), PermissionAnswer::AllowOnce)
     );
+}
+
+/// A call to Claude's tool `tool`, named as `claude-agent-acp` names it.
+fn claude_tool(id: &str, tool: &str, kind: &str, input: Value) -> Value {
+    json!({
+        "toolCallId": id, "title": tool, "kind": kind, "rawInput": input,
+        "_meta": { "claudeCode": { "toolName": tool } },
+    })
+}
+
+#[test]
+fn claude_requests_the_agents_tool_lists_rule_out_are_refused_by_name_in_every_mode() {
+    let f = fixture(Agent::Claude, |turn| {
+        let claude = [("allow-once", "allow_once"), ("reject", "reject_once")];
+        let calls = [
+            (
+                "status",
+                claude_tool("t1", "Bash", "execute", json!({ "command": "git status" })),
+            ),
+            (
+                "push",
+                claude_tool("t2", "Bash", "execute", json!({ "command": "git push" })),
+            ),
+            (
+                "fetch",
+                claude_tool("t3", "WebFetch", "fetch", json!({ "url": "https://x.dev" })),
+            ),
+            (
+                "linear",
+                claude_tool("t4", "mcp__linear__get_issue", "other", json!({})),
+            ),
+            (
+                "github",
+                claude_tool("t5", "mcp__github__create_pr", "other", json!({})),
+            ),
+            (
+                "network",
+                claude_tool(
+                    "t6",
+                    "SandboxNetworkAccess",
+                    "other",
+                    json!({ "host": "registry.npmjs.org" }),
+                ),
+            ),
+        ];
+        let text: Vec<String> = calls
+            .into_iter()
+            .map(|(what, call)| format!("{what}={}", ask(turn, call, &claude)))
+            .collect();
+        turn.message(&text.join(" "));
+        FakeTurnEnd::end_turn()
+    });
+    let lists = ToolPolicy::new(
+        ["Read", "Grep", "Bash(git:*)", "mcp__linear"],
+        ["Bash(git push:*)"],
+    );
+    let prompt = |mode: SandboxMode| {
+        let (session, events) = f.open(f.request(mode).with_tool_policy(lists.clone()));
+        let outcome = session
+            .prompt(PromptRequest::text("go"), &CancelToken::new())
+            .unwrap();
+        (outcome, warnings(&lock(&events)))
+    };
+
+    let (write, warned) = prompt(SandboxMode::WorkspaceWrite);
+    assert_eq!(
+        answers(&write),
+        [
+            "status=allow-once",
+            "push=reject",
+            "fetch=reject",
+            "linear=allow-once",
+            "github=reject",
+            "network=reject"
+        ]
+    );
+    let reasons: Vec<&str> = write.refusals.iter().map(|r| r.reason.as_str()).collect();
+    assert_eq!(
+        reasons[0],
+        "the agent's tool list denies `Bash(git push:*)`"
+    );
+    assert_eq!(reasons[1], "the agent's tool list doesn't allow `WebFetch`");
+    assert_eq!(
+        reasons[2],
+        "the agent's tool list doesn't allow `mcp__github__create_pr`"
+    );
+    // The network policy, not the tool lists, decides what the sandbox may reach.
+    assert!(reasons[3].contains("trusted hosts"), "{}", reasons[3]);
+    assert!(
+        warned
+            .iter()
+            .any(|w| w.starts_with("Bruk refused") && w.contains("denies `Bash(git push:*)`")),
+        "{warned:?}"
+    );
+    // Claude is held to all of these lists, so the session starts without a warning about them.
+    assert!(
+        !warned.iter().any(|w| w.contains("Bruk can't hold")),
+        "{warned:?}"
+    );
+
+    let (full, _) = prompt(SandboxMode::FullAccess);
+    assert_eq!(
+        answers(&full),
+        [
+            "status=allow-once",
+            "push=reject",
+            "fetch=reject",
+            "linear=allow-once",
+            "github=reject",
+            "network=allow-once"
+        ]
+    );
+
+    // Claude's settings take the lists too.
+    let new = f.fake.received("session/new");
+    let deny = &new[0]["_meta"]["claudeCode"]["options"]["settings"]["permissions"]["deny"];
+    for rule in ["Bash(git push:*)", "WebFetch", "Edit", "Glob"] {
+        assert!(
+            deny.as_array().unwrap().contains(&json!(rule)),
+            "{rule}: {deny}"
+        );
+    }
+}
+
+#[test]
+fn agents_that_dont_name_their_tools_are_held_to_the_lists_by_kind_and_say_what_they_cant_be() {
+    let f = fixture(Agent::Antigravity, |turn| {
+        let options = [("allow", "allow_once"), ("reject", "reject_once")];
+        let command = ask(
+            turn,
+            command_call("c1", json!({ "command": "cargo test" })),
+            &options,
+        );
+        turn.message(&format!("command={command}"));
+        FakeTurnEnd::end_turn()
+    });
+    let planner = ToolPolicy::new(["Read", "Glob", "Grep"], Vec::<String>::new());
+    let (session, events) = f.open(
+        f.request(SandboxMode::WorkspaceWrite)
+            .with_tool_policy(planner.clone()),
+    );
+    let warned = warnings(&lock(&events));
+    let [warning] = &warned[..] else {
+        panic!("{warned:?}");
+    };
+    // Antigravity asks before commands and edits, so only what it does without asking is left.
+    assert!(
+        warning.starts_with("Bruk can't hold Antigravity"),
+        "{warning}"
+    );
+    assert!(warning.contains("`WebFetch`"), "{warning}");
+    assert!(!warning.contains("`Bash`"), "{warning}");
+    let outcome = session
+        .prompt(PromptRequest::text("go"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(answers(&outcome), ["command=reject"]);
+    assert_eq!(
+        outcome.refusals[0].reason,
+        "the agent's tool list doesn't allow running commands"
+    );
+
+    // Codex runs commands in its sandbox without asking, so the lists can't stop them.
+    let f = fixture(Agent::Codex, |_turn| FakeTurnEnd::end_turn());
+    let (_session, events) = f.open(
+        f.request(SandboxMode::WorkspaceWrite)
+            .with_tool_policy(planner),
+    );
+    let warned = warnings(&lock(&events));
+    assert!(
+        matches!(&warned[..], [w] if w.starts_with("Bruk can't hold Codex") && w.contains("`Bash`")),
+        "{warned:?}"
+    );
+    // Without tool lists there's nothing to say.
+    let (_session, events) = f.open(f.request(SandboxMode::WorkspaceWrite));
+    assert!(warnings(&lock(&events)).is_empty());
 }

@@ -15,7 +15,7 @@ use factory_module_api::{
     CancelToken, HostInfo, ModuleContext,
     agent::{
         AgentEvent, AgentProvider, McpServerConfig, McpServerState, McpServerTransport,
-        PromptRequest, SandboxMode, SessionStartRequest, SignInRequest,
+        PromptRequest, SandboxMode, SessionStartRequest, SignInRequest, ToolPolicy,
     },
     services::{ProcessEnvMode, SessionEnvToken},
     testing::{RecordingSessionCallbacks, TestHost},
@@ -218,6 +218,55 @@ fn new_resume_and_load_apply_the_session_policy() {
             |e| matches!(e,AgentEvent::Usage(u) if u.input_tokens==600 && u.output_tokens==30)
         )
     );
+}
+
+#[test]
+fn a_new_session_says_which_of_the_agents_tool_lists_codex_cant_be_held_to() {
+    let f = Fixture::new();
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let cancel = CancelToken::new();
+    let lists = ToolPolicy::new(["Read", "Glob", "Grep", "Edit"], ["Bash(rm:*)"]);
+    let session = f
+        .agent
+        .open_session(
+            &f.ctx,
+            f.request().with_tool_policy(lists.clone()),
+            callbacks.clone(),
+            &cancel,
+        )
+        .unwrap();
+    let id = session.session_id().to_owned();
+    session.close().unwrap();
+    let warnings = |callbacks: &RecordingSessionCallbacks| {
+        callbacks
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::Warning { message } if message.starts_with("Bruk can't hold") => {
+                    Some(message)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let [warning] = &warnings(&callbacks)[..] else {
+        panic!("{:?}", callbacks.events());
+    };
+    assert_eq!(
+        warning,
+        "Bruk can't hold Codex to all of the agent definition's tool list. Codex doesn't ask before using `Bash(rm:*)`, `Bash`, `Write`, `NotebookEdit`, `WebFetch` and `WebSearch`, so the list can't stop it."
+    );
+
+    // A reopened conversation was told already.
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let mut request = f.request().with_tool_policy(lists);
+    request.resume_session_id = Some(id);
+    let session = f
+        .agent
+        .open_session(&f.ctx, request, callbacks.clone(), &cancel)
+        .unwrap();
+    session.close().unwrap();
+    assert!(warnings(&callbacks).is_empty());
 }
 
 #[test]

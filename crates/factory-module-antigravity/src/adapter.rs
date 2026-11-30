@@ -10,6 +10,7 @@ use factory_acp::{
     instructions::{ANTIGRAVITY_FILES, RepoInstructions},
     sandbox::antigravity as sandbox,
     sign_in::antigravity as sign_in,
+    tools,
 };
 use factory_module_api::{
     agent::{
@@ -144,6 +145,21 @@ impl AcpAdapter for AntigravityAdapter {
                 .choices
                 .retain(|choice| choice.value != sandbox::MODE_AUTO_EDIT);
         }
+    }
+
+    // Antigravity doesn't name its tools, and in `default` only edits and commands ask first.
+    fn tool_policy_warning(&self, request: &SessionStartRequest) -> Option<String> {
+        let servers: Vec<String> = request
+            .mcp_servers
+            .iter()
+            .map(|server| server.name.clone())
+            .collect();
+        tools::gaps_by_kind(
+            &request.tool_policy,
+            tools::antigravity_asks_first(request.sandbox_mode),
+            &servers,
+        )
+        .warning(self.label())
     }
 
     // Other agents call the thinking level `xhigh`; Antigravity calls it `extra_high`.

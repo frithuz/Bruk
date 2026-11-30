@@ -73,6 +73,13 @@ pub struct PermissionRequest {
     /// commands.
     #[serde(default)]
     pub escapes_sandbox: bool,
+    /// The tool, as Claude names it (`Bash`, `Edit`, `mcp__linear__create_issue`), when the
+    /// module can tell. The host checks the session's tool lists against it, and against
+    /// [`kind`](Self::kind) without it (see [`ToolPolicy`](super::ToolPolicy)). Leave it out of
+    /// a network request ([`network_host`](Self::network_host)), which the project's network
+    /// policy decides.
+    #[serde(default)]
+    pub tool_name: Option<String>,
     pub options: Vec<PermissionOption>,
 }
 
@@ -88,6 +95,7 @@ impl PermissionRequest {
             raw_input: None,
             network_host: None,
             escapes_sandbox: false,
+            tool_name: None,
             options: Vec::new(),
         }
     }
@@ -116,6 +124,7 @@ setters!(PermissionRequest {
     with_raw_input(raw_input): some_exact Value;
     with_network_host(network_host): some String;
     with_escapes_sandbox(escapes_sandbox): exact bool;
+    with_tool_name(tool_name): some String;
     with_option(options): push PermissionOption;
 });
 
@@ -213,6 +222,7 @@ mod tests {
         .unwrap();
         assert_eq!(request.network_host, None);
         assert!(!request.escapes_sandbox);
+        assert_eq!(request.tool_name, None);
     }
 
     #[test]

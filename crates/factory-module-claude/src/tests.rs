@@ -19,7 +19,7 @@ use factory_module_api::{
     agent::{
         AgentError, AgentEvent, AgentProvider, AgentSession, AuthEvent, AuthStatus,
         McpServerConfig, McpServerState, McpServerTransport, PromptRequest, SandboxMode,
-        SessionStartRequest, SignInRequest, ToolKind, UsageReport,
+        SessionStartRequest, SignInRequest, ToolKind, ToolPolicy, UsageReport,
     },
     services::{ProcessEnvMode, ProcessSpec, SessionEnvToken, SettingsScope},
     testing::{RecordingAuthEvents, RecordingSessionCallbacks, TestHost},
@@ -691,6 +691,94 @@ fn network_requests_name_their_host() {
         Some("registry.npmjs.org")
     );
     assert!(!requests[0].escapes_sandbox);
+    session.close().unwrap();
+}
+
+#[test]
+fn the_agents_tool_lists_reach_claudes_settings_and_its_requests_name_their_tool() {
+    let fake = FakeAcpAgent::new().on_prompt(|turn| {
+        // claude-agent-acp names the tool on the tool call, and carries that over to the request.
+        let meta = json!({ "claudeCode": { "toolName": "Bash" } });
+        turn.tool_call(json!({
+            "toolCallId": "t1", "title": "git push", "kind": "execute", "status": "pending",
+            "rawInput": { "command": "git push" }, "_meta": meta,
+        }));
+        let chosen = turn.request_permission(
+            json!({ "toolCallId": "t1", "title": "git push", "_meta": meta }),
+            json!([
+                { "optionId": "allow", "name": "Yes", "kind": "allow_once" },
+                { "optionId": "reject", "name": "No", "kind": "reject_once" },
+            ]),
+        );
+        turn.message(&format!("chose {}", chosen.unwrap_or_default()));
+        FakeTurnEnd::end_turn()
+    });
+    let f = Fixture::on("macos", fake);
+    f.install(VERSION);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let request = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_tool_policy(ToolPolicy::new(
+            ["Read", "Grep", "Bash(git:*)", "Edit(src/**)"],
+            ["Bash(git push:*)"],
+        ));
+    let session = f.open(request, &callbacks);
+
+    // Claude takes the deny rules, and the built-in tools the allow list says nothing about, so
+    // tools that don't ask first are covered too. Only some commands are allowed, so each asks.
+    let new = &f.fake.received("session/new")[0];
+    let settings = &new["_meta"]["claudeCode"]["options"]["settings"];
+    assert_eq!(
+        settings["permissions"]["deny"],
+        json!([
+            "Bash(git push:*)",
+            "Monitor(git push:*)",
+            "Write",
+            "NotebookEdit",
+            "Glob",
+            "WebFetch",
+            "WebSearch"
+        ])
+    );
+    assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], false);
+    // What Bruk can't hold Claude to is said when the session starts.
+    let warnings: Vec<String> = callbacks
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentEvent::Warning { message } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(&warnings[..], [warning] if warning.contains("`Edit(src/**)`") && warning.contains("whole tool")),
+        "{warnings:?}"
+    );
+
+    session
+        .prompt(PromptRequest::text("push it"), &CancelToken::new())
+        .unwrap();
+    let requests = callbacks.permission_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].tool_name.as_deref(), Some("Bash"));
+    assert_eq!(requests[0].kind, ToolKind::Execute);
+    assert_eq!(requests[0].command.as_deref(), Some("git push"));
+    session.close().unwrap();
+
+    // A session without tool lists keeps the mode's settings and says nothing about them.
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
+    let new = &f.fake.received("session/new")[1];
+    assert_eq!(
+        new["_meta"]["claudeCode"]["options"]["settings"].get("permissions"),
+        None
+    );
+    assert!(
+        callbacks
+            .events()
+            .iter()
+            .all(|event| !matches!(event, AgentEvent::Warning { .. }))
+    );
     session.close().unwrap();
 }
 

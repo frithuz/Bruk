@@ -4,7 +4,8 @@
 //! - Only the step's resolved agent (with additive `extends` applied)
 //! - Only the skills explicitly referenced by that agent or step
 //! - Only the subagents explicitly declared by that agent
-//! - Only the project's MCP servers the agent and step allow, checked before the session opens
+//! - Only the project's MCP servers the agent and step allow, checked before the session opens,
+//!   less any the agent's tool lists keep it from entirely
 //!
 //! The agent's module opens the session with what the bundle holds; the module keeps the user's
 //! own agent configuration out of it.
@@ -18,6 +19,7 @@ use factory_config::mcp::{
     ProjectMcpState, ResolvedMcpSet, preflight_mcp_servers, preflight_mcp_servers_with_secrets,
     resolve_mcp_servers,
 };
+use factory_module_api::agent::ToolPolicy;
 use factory_secrets::{ResolvedSecrets, SecretProblem};
 use factory_types::{ProjectId, ProjectSandboxMode, ProviderKind};
 
@@ -316,6 +318,16 @@ pub fn compile_step_context(
     }
     let mut mcp = resolve_mcp_servers(mcp_scope.project, &allowlist);
     mcp.leave_out(mcp_scope.left_out);
+    // A server whose every tool the agent's tool lists rule out doesn't start, whatever the agent:
+    // that's how agents that don't name their MCP tools are kept from them (BRUK-92).
+    let policy = ToolPolicy::from(&tools);
+    let ruled_out: Vec<String> = mcp
+        .servers
+        .iter()
+        .map(|server| server.def.name.clone())
+        .filter(|name| policy.excludes_mcp_server(name))
+        .collect();
+    mcp.leave_out(&ruled_out);
     let mut secret_problems = Vec::new();
     if let Some(resolved) = mcp_scope.resolved_secrets {
         secret_problems =
@@ -537,6 +549,69 @@ mod tests {
             assert_eq!(problems.len(), 1, "{problems:?}");
             assert!(problems[0].contains("'home'") && problems[0].contains("HOME"));
         }
+    }
+
+    #[test]
+    fn servers_the_agents_tool_lists_rule_out_are_left_out() {
+        let temp = TempDir::new().unwrap();
+        let repo = mcp_repo(&temp);
+        fs::create_dir_all(repo.join(BRUK_CONFIG_DIR).join("agents")).unwrap();
+        fs::write(
+            repo.join(BRUK_CONFIG_DIR).join("agents/reader.md"),
+            "---
+id: reader
+tools:
+  allow:
+    - Read
+    - mcp__web__fetch
+---
+Read.
+",
+        )
+        .unwrap();
+        fs::write(
+            repo.join(BRUK_CONFIG_DIR).join("agents/no-web.md"),
+            "---
+id: no-web
+tools:
+  deny:
+    - mcp__web
+---
+Work.
+",
+        )
+        .unwrap();
+        let catalog = BrukCatalog::load_for_project(&repo);
+        let project = factory_config::mcp::load_project_mcp(&repo);
+        let env = mcp_env();
+        let names = |agent: &str| {
+            let mut step = agent_step(ProviderKind::Codex);
+            step.agent = Some(agent.to_owned());
+            let bundle = compile_step_context(
+                &catalog,
+                &step,
+                &TemplateContext::default(),
+                ProviderKind::Codex,
+                ProjectSandboxMode::WorkspaceWrite,
+                None,
+                scope(&project, &env),
+            )
+            .unwrap();
+            assert_eq!(
+                bundle.tools,
+                catalog.resolve_agent(agent).unwrap().tools,
+                "the bundle keeps the lists for the session"
+            );
+            bundle
+                .mcp
+                .servers
+                .iter()
+                .map(|server| server.def.name.clone())
+                .collect::<Vec<_>>()
+        };
+        // The allow list names one of `web`'s tools and none of `proj`'s.
+        assert_eq!(names("reader"), ["web"]);
+        assert_eq!(names("no-web"), ["proj"]);
     }
 
     #[test]

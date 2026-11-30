@@ -17,6 +17,8 @@
 use factory_module_api::agent::{PermissionRequest, SandboxMode, SessionStartRequest, ToolKind};
 use serde_json::{Map, Value, json};
 
+use crate::tools;
+
 /// `default` ("Manual"): edits and commands ask first.
 pub const MODE_DEFAULT: &str = "default";
 /// `acceptEdits`: edits, and shell commands that only write files, don't ask.
@@ -73,20 +75,31 @@ impl ClaudeSandbox {
 
     /// The permission part of a session's `_meta.claudeCode.options`:
     /// `allowDangerouslySkipPermissions: false`, and in `settings` (passed as `--settings`, which
-    /// is where Claude honours `allowUnsandboxedCommands`) the command sandbox and, for read-only
-    /// sessions, the denied tools:
+    /// is where Claude honours `allowUnsandboxedCommands`) the command sandbox and the denied
+    /// tools: the file-writing ones in read-only sessions, and what the session's tool lists rule
+    /// out ([`tools::claude::denied_tools`]):
     ///
     /// - read-only: the sandbox on with every folder of the session write-protected, and commands
     ///   still asking first;
-    /// - workspace write: the sandbox on, with sandboxed commands not asking;
+    /// - workspace write: the sandbox on, with sandboxed commands not asking, unless the tool
+    ///   lists allow only some commands ([`tools::claude::commands_must_ask`]);
     /// - full access, or without a working sandbox: the sandbox off.
     ///
     /// Merge it into the module's own options with [`merge_json`](crate::client::merge_json), or
     /// use [`ClaudeSandbox::session_meta`].
     pub fn session_options(&self, request: &SessionStartRequest) -> Value {
         let mut settings = json!({ "sandbox": self.sandbox_settings(request) });
+        let mut denied: Vec<String> = Vec::new();
         if request.sandbox_mode == SandboxMode::ReadOnly {
-            settings["permissions"] = json!({ "deny": READ_ONLY_DENIED_TOOLS });
+            denied.extend(READ_ONLY_DENIED_TOOLS.iter().map(|tool| (*tool).to_owned()));
+        }
+        for rule in tools::claude::denied_tools(&request.tool_policy) {
+            if !denied.contains(&rule) {
+                denied.push(rule);
+            }
+        }
+        if !denied.is_empty() {
+            settings["permissions"] = json!({ "deny": denied });
         }
         json!({
             "allowDangerouslySkipPermissions": false,
@@ -116,7 +129,8 @@ impl ClaudeSandbox {
             "allowUnsandboxedCommands": false,
             // A command fails rather than run unsandboxed when the sandbox can't start.
             "failIfUnavailable": true,
-            "autoAllowBashIfSandboxed": request.sandbox_mode == SandboxMode::WorkspaceWrite,
+            "autoAllowBashIfSandboxed": request.sandbox_mode == SandboxMode::WorkspaceWrite
+                && !tools::claude::commands_must_ask(&request.tool_policy),
         });
         if request.sandbox_mode == SandboxMode::ReadOnly {
             let protected: Vec<String> = std::iter::once(&request.working_dir)
@@ -247,6 +261,53 @@ mod tests {
         );
         let meta = ClaudeSandbox::new(true).session_meta(&request(SandboxMode::WorkspaceWrite));
         assert_eq!(meta["claudeCode"]["options"], options);
+    }
+
+    #[test]
+    fn the_tool_lists_add_to_the_denied_tools_and_can_make_commands_ask() {
+        use factory_module_api::agent::ToolPolicy;
+
+        let read_only = request(SandboxMode::ReadOnly)
+            .with_tool_policy(ToolPolicy::new(["Read", "Glob", "Grep"], ["Edit(.env)"]));
+        let options = ClaudeSandbox::new(true).session_options(&read_only);
+        assert_eq!(
+            options["settings"]["permissions"]["deny"],
+            json!([
+                "Edit",
+                "Write",
+                "NotebookEdit",
+                "Edit(.env)",
+                "Bash",
+                "Monitor",
+                "PowerShell",
+                "WebFetch",
+                "WebSearch"
+            ])
+        );
+
+        let write = request(SandboxMode::WorkspaceWrite).with_tool_policy(ToolPolicy::new(
+            ["Read", "Edit", "Bash(git:*)"],
+            ["Bash(git push:*)"],
+        ));
+        let options = ClaudeSandbox::new(true).session_options(&write);
+        assert_eq!(
+            options["settings"]["sandbox"]["autoAllowBashIfSandboxed"],
+            false
+        );
+        let denied = options["settings"]["permissions"]["deny"]
+            .as_array()
+            .unwrap();
+        assert!(denied.contains(&json!("Bash(git push:*)")));
+        assert!(denied.contains(&json!("Write")));
+        assert!(!denied.contains(&json!("Bash")));
+
+        let all_commands = request(SandboxMode::WorkspaceWrite)
+            .with_tool_policy(ToolPolicy::new(["Read", "Bash"], Vec::<String>::new()));
+        let options = ClaudeSandbox::new(true).session_options(&all_commands);
+        assert_eq!(
+            options["settings"]["sandbox"]["autoAllowBashIfSandboxed"],
+            true
+        );
     }
 
     #[test]

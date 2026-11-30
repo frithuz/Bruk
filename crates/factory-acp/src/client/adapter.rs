@@ -4,7 +4,7 @@
 //! [`AcpAdapter`] only overrides what its agent does differently: the `_meta` it wants on each
 //! session, where its system prompt goes, how it gets the repository's instructions, which mode a
 //! sandbox mode maps to, events it reports in its own way, permission requests that need more
-//! structure, and errors it words differently.
+//! structure, what of the agent's tool lists it can't be held to, and errors it words differently.
 
 use factory_module_api::{
     agent::{
@@ -280,6 +280,15 @@ pub trait AcpAdapter: Send + Sync {
     /// the `session/request_permission` params.
     fn refine_permission(&self, _raw: &Value, request: PermissionRequest) -> PermissionRequest {
         request
+    }
+
+    /// A warning for a new session about what of its tool lists
+    /// ([`SessionStartRequest::tool_policy`]) the agent can't be held to: what it does without
+    /// asking, and rules Bruk can't check for it. [`crate::tools`] works it out for Claude, Codex
+    /// and Antigravity. The default says nothing; the host still refuses every permission request
+    /// the lists rule out.
+    fn tool_policy_warning(&self, _request: &SessionStartRequest) -> Option<String> {
+        None
     }
 
     /// Whether costs the agent reports are worked out from list prices (Claude on a
