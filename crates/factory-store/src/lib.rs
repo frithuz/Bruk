@@ -17,7 +17,7 @@ use std::{
     future::Future,
     path::Path,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     task::{Context, Poll, Waker},
 };
 
@@ -1756,8 +1756,9 @@ pub fn init_default() {
         span.finish(format!("mode={:?}", appearance.mode));
     }
     sweep_secret_tombstones_async();
-    check_agents_async();
+    // The host starts first, so the checks below wait for it rather than finding none.
     start_module_host();
+    check_agents_async();
     maybe_check_for_updates_on_launch();
     init_span.finish("");
 }
@@ -1796,26 +1797,34 @@ fn install_state(loaded: AppState) {
     state().set(loaded);
     apply_appearance_settings(&appearance);
     sweep_secret_tombstones_async();
-    check_agents_async();
+    // The host starts first, so the checks below wait for it rather than finding none.
     start_module_host();
+    check_agents_async();
 }
 
-/// The module host for the active Bruk folder, once it has started.
-static MODULE_HOST: Mutex<Option<Arc<factory_modules::ModuleHost>>> = Mutex::new(None);
+/// Where the module host for the active Bruk folder is kept, from the moment it starts loading.
+static MODULE_HOST: LazyLock<factory_modules::ModuleHostSlot> =
+    LazyLock::new(factory_modules::ModuleHostSlot::new);
 
 /// Starts the module host for the active Bruk folder, loading Bruk's built-in modules on a worker
-/// thread. A host already running for another folder is shut down once the new one is up.
+/// thread. Work that needs the host waits for it from now on (BRUK-91). A host already running
+/// for another folder is shut down once the new one is up, and gets no new work meanwhile.
 fn start_module_host() {
     let Some(home) = state().with_untracked(|s| s.home.clone()) else {
         return;
     };
+    let slot = module_host_slot();
+    let start = slot.begin_start();
+    let starting = slot.clone();
     let spawned = std::thread::Builder::new()
         .name("bruk-module-host".to_owned())
         .spawn(move || {
+            let slot = starting;
             let config = match factory_modules::ModuleHostConfig::for_home(&home) {
                 Ok(config) => config,
                 Err(err) => {
                     log::warn!(target: "bruk::modules", "host.start_failed error={err}");
+                    slot.failed(start, err.to_string());
                     return;
                 }
             };
@@ -1831,37 +1840,33 @@ fn start_module_host() {
                 host.agents().len(),
                 host.failures().len()
             );
-            let previous = MODULE_HOST
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .replace(host);
-            if let Some(previous) = previous {
-                previous.shutdown();
-            }
+            slot.started(start, host);
         });
     if let Err(err) = spawned {
         log::warn!(target: "bruk::modules", "host.start_failed error={err}");
+        slot.failed(
+            start,
+            format!("Bruk couldn't start a thread for them: {err}"),
+        );
     }
 }
 
-/// The module host, once it has started. The runner, chats and agent settings pages reach agent
-/// modules through it.
+/// Where the module host is kept. The runner, chats and agent settings pages take the host from
+/// it when they reach an agent, waiting while it starts.
+pub fn module_host_slot() -> factory_modules::ModuleHostSlot {
+    MODULE_HOST.clone()
+}
+
+/// The module host that is up, without waiting. While a host for another Bruk folder starts, it
+/// is the old one: only for reaching sessions already open on it, such as to answer their
+/// permission prompts.
 pub fn module_host() -> Option<Arc<factory_modules::ModuleHost>> {
-    MODULE_HOST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    MODULE_HOST.current()
 }
 
 /// Closes every agent module session and shuts the modules down, for when Bruk quits.
 pub fn shutdown_module_host() {
-    let host = MODULE_HOST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    if let Some(host) = host {
-        host.shutdown();
-    }
+    MODULE_HOST.shutdown();
 }
 
 /// Retries outstanding secret deletion tombstones on a background thread so Keychain I/O
@@ -3320,11 +3325,11 @@ impl AppState {
         Some((working_dir, default_branch, is_worktree))
     }
 
-    /// The agents the user added, and the module host that runs their workflow steps and chat
-    /// turns once it has started.
+    /// The agents the user added, and where the module host that runs their workflow steps and
+    /// chat turns is kept. Each step and turn takes the host when its session opens.
     fn agent_modules(&self) -> factory_runner::AgentModules {
         factory_runner::AgentModules::new(
-            module_host(),
+            module_host_slot(),
             self.preferences
                 .agent_accounts()
                 .into_iter()
@@ -11141,13 +11146,14 @@ fn spawn_real_workflow_run(
         return Err(message);
     };
 
-    // A run started from the work queue before any agent is added, or before any agent's module
-    // is loaded, would fail at its first agent step; report that instead, so the queue can hold
-    // the item until one is.
+    // A run started from the work queue before any agent is added, or when no added agent's
+    // module is loaded, would fail at its first agent step; report that instead, so the queue can
+    // hold the item until one is. While Bruk's agents are starting, the run starts and its first
+    // agent step waits for them.
     if !open_run_view
         && !ProviderKind::ALL
             .iter()
-            .any(|provider| request.agent_modules.is_available(*provider))
+            .any(|provider| request.agent_modules.can_run(*provider))
         && workflow_requires_agent(&request.workflow, &request.catalog)
     {
         log::warn!(
@@ -11155,11 +11161,21 @@ fn spawn_real_workflow_run(
             "workflow.launch.skipped_no_provider project={project_name:?} workflow={:?}",
             request.workflow.name
         );
-        let no_agents = state().with_untracked(|s| s.preferences.agent_accounts().is_empty());
-        return Err(if no_agents {
+        let added: Vec<ProviderKind> = state().with_untracked(|s| {
+            s.preferences
+                .agent_accounts()
+                .into_iter()
+                .map(|account| account.provider)
+                .collect()
+        });
+        return Err(if added.is_empty() {
             "no agent is added; add one in Settings \u{203a} Providers".to_owned()
         } else {
-            "no agent module is loaded yet; Bruk's module host is starting".to_owned()
+            let why = added
+                .iter()
+                .find_map(|provider| request.agent_modules.unavailable(*provider))
+                .unwrap_or_default();
+            format!("no added agent can run: {why}")
         });
     }
 

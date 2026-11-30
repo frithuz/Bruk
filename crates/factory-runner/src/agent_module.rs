@@ -24,9 +24,9 @@ use factory_module_api::{
     },
 };
 use factory_modules::{
-    HostError, HostSession, ModuleHost, PermissionPrompt, PermissionPrompter, PromptSettled,
-    SessionEnvironment, SessionEventSink, SessionRequest, TurnOutcome, sandbox_mode,
-    unreachable_mcp_servers,
+    HostError, HostSession, ModuleHost, NoHost, PermissionPrompt, PermissionPrompter,
+    PromptSettled, STARTING_AGENTS, SessionEnvironment, SessionEventSink, SessionRequest,
+    TurnOutcome, sandbox_mode, unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretsCache};
 use factory_types::ProviderKind;
@@ -40,9 +40,9 @@ use factory_workflows::{
 };
 
 use crate::{
-    ExecutionCursor, GateDecision, RunnerError, RunnerEvent, StepOutputCapture, WorkflowRunRequest,
-    begin_agent_step, emit_live_diffs, record_step_outputs, report_mcp_failure, step_agent_info,
-    truncate_for_prompt,
+    ExecutionCursor, GateDecision, RunnerError, RunnerEvent, StepAgentInfo, StepOutputCapture,
+    WorkflowRunRequest, announce_agent_step, begin_agent_step, emit_live_diffs,
+    record_step_outputs, report_mcp_failure, step_agent_info, truncate_for_prompt,
 };
 
 /// How long Stop waits for the agent to end its turn before the host stops its processes.
@@ -491,6 +491,33 @@ impl StepUsage {
     }
 }
 
+/// What the step inspector shows about an agent step's agent, `module` naming the module that
+/// runs it (or saying it's loading, or not loaded).
+fn module_agent_info(bundle: &StepContextBundle, module: &str) -> StepAgentInfo {
+    let mut info = step_agent_info(bundle);
+    info.config = format!("{} \u{b7} Agent module {module}", info.config);
+    info.approvals = format!("Bruk's {} policy", bundle.sandbox.label().to_lowercase());
+    info
+}
+
+/// Ends an agent step that was stopped while it waited for Bruk's agents to start.
+fn stop_before_turn(
+    cursor: &ExecutionCursor<'_>,
+    step_index: usize,
+    started: Instant,
+) -> RunnerError {
+    let _ = cursor.tx.send(RunnerEvent::StepFinished {
+        step_index,
+        status: RunStepStatus::Stopped,
+        duration_ms: started.elapsed().as_millis() as u64,
+        output_preview: String::new(),
+        tokens_used: 0,
+        cost_cents: 0,
+        cost_is_estimate: false,
+    });
+    RunnerError::Stopped
+}
+
 /// Fails an agent step that ended before its agent took the prompt (of its last session).
 fn fail_before_turn(
     cursor: &ExecutionCursor<'_>,
@@ -775,29 +802,25 @@ pub(crate) fn execute_module_step(
     max_attempts: Option<u32>,
 ) -> Result<StepOutputCapture, RunnerError> {
     let provider = bundle.provider;
-    let host = cursor
-        .request
-        .agent_modules
-        .host_for(provider)
-        .map(Arc::clone);
-    let agent = host
-        .as_ref()
-        .ok()
-        .and_then(|host| host.agent(provider.slug()));
-    let module = agent.as_ref().map(|info| info.module_id.to_string());
-
-    let mut agent_info = step_agent_info(&bundle);
-    agent_info.config = format!(
-        "{} \u{b7} Agent module {}",
-        agent_info.config,
-        module.as_deref().unwrap_or("not loaded")
-    );
-    agent_info.approvals = format!("Bruk's {} policy", bundle.sandbox.label().to_lowercase());
+    let modules = &cursor.request.agent_modules;
+    let module_of = |host: &ModuleHost| {
+        host.agent(provider.slug()).map_or_else(
+            || "not loaded".to_owned(),
+            |info| info.module_id.to_string(),
+        )
+    };
+    // The module as it stands when the step starts. While Bruk's agents are starting, the step
+    // waits for them below, and is announced again once its module is known.
+    let shown = match modules.ready_host(provider) {
+        Some(host) => module_of(&host),
+        None if modules.can_run(provider) => "loading".to_owned(),
+        None => "not loaded".to_owned(),
+    };
     begin_agent_step(
         cursor,
         step,
         &bundle,
-        agent_info,
+        module_agent_info(&bundle, &shown),
         resolved.as_ref(),
         steering,
         step_index,
@@ -806,8 +829,41 @@ pub(crate) fn execute_module_step(
         max_attempts,
     )?;
     let no_usage = StepUsage::default();
-    let host =
-        host.map_err(|reason| fail_before_turn(cursor, step_index, started, reason, &no_usage))?;
+    let host = modules.wait_for_host(
+        provider,
+        || {
+            let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
+                step_index,
+                entry: StepTranscriptEntry::Notice {
+                    message: STARTING_AGENTS.to_owned(),
+                },
+            });
+        },
+        &|| cursor.control.is_stopped(),
+    );
+    let host = match host {
+        Ok(host) => host,
+        Err(NoHost::Stopped) => return Err(stop_before_turn(cursor, step_index, started)),
+        Err(NoHost::Unavailable(reason)) => {
+            return Err(fail_before_turn(
+                cursor, step_index, started, reason, &no_usage,
+            ));
+        }
+    };
+    let agent = host.agent(provider.slug());
+    let module = agent.as_ref().map(|info| info.module_id.to_string());
+    let loaded = module_of(&host);
+    if loaded != shown {
+        announce_agent_step(
+            cursor,
+            step,
+            &bundle,
+            module_agent_info(&bundle, &loaded),
+            step_index,
+            attempt,
+            max_attempts,
+        );
+    }
 
     let Ok(provider_id) = AgentProviderId::new(provider.slug()) else {
         return Err(fail_before_turn(

@@ -316,6 +316,8 @@ pub enum RunnerEvent {
         worktree_path: PathBuf,
         steps: Vec<PlannedStepSummary>,
     },
+    /// A step is running. An agent step that waited for Bruk's agents to start is announced
+    /// again once they have, with the module that runs it in its `agent_info`.
     StepStarted {
         step_index: usize,
         step_id: String,
@@ -939,21 +941,18 @@ fn step_agent_info(bundle: &StepContextBundle) -> StepAgentInfo {
     }
 }
 
-/// Announces an agent step (and the steering notes its prompt got), and reports the secret and
-/// MCP problems found before its agent starts. Fails the step when one of them blocks it.
-#[allow(clippy::too_many_arguments)]
-fn begin_agent_step(
+/// Says an agent step is running, with what the step inspector shows about its agent. Said again
+/// when that changes before the agent's turn: once Bruk's agents have started, when the step
+/// waited for them.
+fn announce_agent_step(
     cursor: &ExecutionCursor<'_>,
     step: &AgentTaskStepDef,
     bundle: &StepContextBundle,
     agent_info: StepAgentInfo,
-    resolved: Option<&ResolvedSecrets>,
-    steering: &[String],
     step_index: usize,
-    started: Instant,
     attempt: Option<u32>,
     max_attempts: Option<u32>,
-) -> Result<(), RunnerError> {
+) {
     let provider = bundle.provider;
     let actor_badge = match bundle.agent.as_ref() {
         Some(agent) => format!("{} · {}", provider.label(), agent.id),
@@ -971,6 +970,32 @@ fn begin_agent_step(
         agent_info: Box::new(agent_info),
         git_info: Box::new(git_info),
     });
+}
+
+/// Announces an agent step (and the steering notes its prompt got), and reports the secret and
+/// MCP problems found before its agent starts. Fails the step when one of them blocks it.
+#[allow(clippy::too_many_arguments)]
+fn begin_agent_step(
+    cursor: &ExecutionCursor<'_>,
+    step: &AgentTaskStepDef,
+    bundle: &StepContextBundle,
+    agent_info: StepAgentInfo,
+    resolved: Option<&ResolvedSecrets>,
+    steering: &[String],
+    step_index: usize,
+    started: Instant,
+    attempt: Option<u32>,
+    max_attempts: Option<u32>,
+) -> Result<(), RunnerError> {
+    announce_agent_step(
+        cursor,
+        step,
+        bundle,
+        agent_info,
+        step_index,
+        attempt,
+        max_attempts,
+    );
 
     for note in steering {
         let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {

@@ -32,18 +32,21 @@ use factory_module_api::{
     services::SettingsScope,
     settings::{FieldProblem, SelectChoice, SettingActionOutcome, SettingsMap, SettingsSchema},
 };
-use factory_modules::{BrowserOpener, HostError, ModuleHost, SignInProgress};
+use factory_modules::{
+    BrowserOpener, HOST_START_LIMIT, HostError, HostState, HostWaitError, ModuleHost,
+    STARTING_AGENTS, SignInProgress,
+};
 use factory_types::{ClaudeModelOption, ProviderKind};
 use nsh_core::prelude::*;
 use serde_json::Value;
 
-use crate::{module_host, spawn_blocking_task, state};
+use crate::{module_host_slot, spawn_blocking_task, state};
 
 /// How often a running install or sign-in is read again.
 const FOLLOW_EVERY: Duration = Duration::from_millis(250);
 
-/// How long a page waits for the module host to start before saying it hasn't.
-const HOST_START_WAIT: Duration = Duration::from_secs(20);
+/// How often a page, or an agent's check at launch, looks again for the module host while it
+/// starts. It waits up to [`HOST_START_LIMIT`], as runs and chats do.
 const HOST_START_POLL: Duration = Duration::from_millis(250);
 
 /// A module-backed agent's settings page.
@@ -161,13 +164,25 @@ fn in_background<T: Send + 'static>(
     });
 }
 
-/// The host and the agent's id, or why the page can't be shown.
+/// The host and the agent's id, or why the page can't be shown. While another Bruk folder's
+/// host replaces the one that is up, the page waits for the new one.
 fn host_for(provider: ProviderKind) -> Result<Arc<ModuleHost>, Unavailable> {
     let label = provider.label();
-    let Some(host) = module_host() else {
-        return Err(Unavailable::Starting(format!(
-            "Bruk's module host is starting. {label}'s page shows once it has loaded."
-        )));
+    let host = match module_host_slot().state() {
+        HostState::Ready(host) => host,
+        HostState::Starting => {
+            return Err(Unavailable::Starting(format!(
+                "{STARTING_AGENTS} {label}\u{2019}s page shows once they\u{2019}re ready."
+            )));
+        }
+        HostState::NotRunning => {
+            return Err(Unavailable::Missing(HostWaitError::NotRunning.to_string()));
+        }
+        HostState::Failed(reason) => {
+            return Err(Unavailable::Missing(
+                HostWaitError::Failed(reason).to_string(),
+            ));
+        }
     };
     if !host.provides(provider.slug()) {
         let why = host
@@ -203,11 +218,12 @@ pub fn load_agent_module_page(provider: ProviderKind) {
         Ok(host) => host,
         Err(Unavailable::Starting(reason)) => {
             let waited = page_untracked(provider).host_waited;
-            if waited >= HOST_START_WAIT {
+            if waited >= HOST_START_LIMIT {
+                // Try Again waits the whole time again.
                 update_page(provider, |page| {
                     page.loading = false;
-                    page.unavailable =
-                        Some("Bruk's module host didn't start. Quit and reopen Bruk.".to_owned());
+                    page.unavailable = Some(HostWaitError::TimedOut(HOST_START_LIMIT).to_string());
+                    page.host_waited = Duration::ZERO;
                 });
                 return;
             }
@@ -285,14 +301,22 @@ pub(crate) fn check_agent_module_on_launch(provider: ProviderKind) {
 
 fn check_when_host_starts(provider: ProviderKind, waited: Duration) {
     match host_for(provider) {
-        Err(Unavailable::Starting(_)) if waited < HOST_START_WAIT => {
+        Err(Unavailable::Starting(_)) if waited < HOST_START_LIMIT => {
             Owner::detached().run(|| {
                 set_timeout(HOST_START_POLL, move || {
                     check_when_host_starts(provider, waited + HOST_START_POLL)
                 });
             });
         }
-        Err(Unavailable::Starting(_)) => {}
+        // The agent's row says why it wasn't checked.
+        Err(Unavailable::Starting(_)) => record_check(
+            provider,
+            AgentModuleCheck::CheckFailed {
+                message: HostWaitError::TimedOut(HOST_START_LIMIT).to_string(),
+            },
+            None,
+            false,
+        ),
         _ => refresh_agent_module_status(provider),
     }
 }

@@ -29,9 +29,9 @@ use factory_module_api::{
     },
 };
 use factory_modules::{
-    HostError, HostSession, PermissionPrompt, PermissionPrompter, PromptSettled,
-    SessionEnvironment, SessionEventSink, SessionRequest, TurnOutcome, sandbox_mode,
-    unreachable_mcp_servers,
+    HostError, HostSession, NoHost, PermissionPrompt, PermissionPrompter, PromptSettled,
+    STARTING_AGENTS, SessionEnvironment, SessionEventSink, SessionRequest, TurnOutcome,
+    sandbox_mode, unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretRedactor};
 use factory_types::{SSH_AUTH_SOCK_ENV, current_unix_seconds};
@@ -513,9 +513,20 @@ pub(crate) fn run_module_turn(
 ) -> TurnResult {
     let provider = request.provider;
     let label = provider.label();
-    let host = match request.agent_modules.host_for(provider) {
-        Ok(host) => Arc::clone(host),
-        Err(reason) => return Ok(failed(&reason)),
+    // The host is taken now, waiting while Bruk's agents start, so a message sent at launch
+    // runs once they're ready.
+    let host = match request.agent_modules.wait_for_host(
+        provider,
+        || {
+            let _ = tx.send(ChatEvent::Notice {
+                text: STARTING_AGENTS.to_owned(),
+            });
+        },
+        &|| control.is_stopped(),
+    ) {
+        Ok(host) => host,
+        Err(NoHost::Stopped) => return Ok((ChatSessionStatus::Stopped, None)),
+        Err(NoHost::Unavailable(reason)) => return Ok(failed(&reason)),
     };
     let (Ok(provider_id), Some(agent)) = (
         AgentProviderId::new(provider.slug()),

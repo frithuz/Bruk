@@ -35,7 +35,8 @@
 //!   too, to the module that provides it.
 //!
 //! Every build starts a host, and every agent runs through its module: workflow steps, chat
-//! turns, status checks and settings pages alike.
+//! turns, status checks and settings pages alike. They take the host from a [`ModuleHostSlot`]
+//! when they reach an agent, waiting while it starts ([`HOST_START_LIMIT`]).
 //!
 //! [`MINIMAL_ENV_VARS`]: factory_module_api::services::MINIMAL_ENV_VARS
 
@@ -62,6 +63,7 @@ mod settings;
 mod sign_in;
 #[cfg(test)]
 mod sign_in_tests;
+mod slot;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -76,13 +78,16 @@ pub use error::HostError;
 pub use host::{AgentInfo, ModuleFailure, ModuleHost, ModuleHostConfig};
 pub use notification::{NotificationSink, SetupItem};
 pub use process::{INTERNAL_ENV_PREFIXES, INTERNAL_ENV_VARS};
-pub use routing::{AgentModules, sandbox_mode};
+pub use routing::{AgentModules, NoHost, sandbox_mode};
 pub use session::{
     HostSession, MAX_REFUSAL_RECOVERIES, PromptChannel, Refusal, SessionEventSink, SessionRequest,
     TurnOutcome, unreachable_mcp_servers,
 };
 pub use settings::{MemorySettings, SettingsBackend, SqliteSettings};
 pub use sign_in::{BrowserOpener, SignInProgress};
+pub use slot::{
+    HOST_START_LIMIT, HostStart, HostState, HostWaitError, ModuleHostSlot, STARTING_AGENTS,
+};
 pub use workspace::ReadOnlyCheck;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

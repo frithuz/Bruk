@@ -25,7 +25,9 @@ use factory_module_api::{
         UsageReport, UsageScope,
     },
 };
-use factory_modules::{ModuleHost, ModuleHostConfig, PermissionAnswer, PromptSettled};
+use factory_modules::{
+    ModuleHost, ModuleHostConfig, ModuleHostSlot, PermissionAnswer, PromptSettled, STARTING_AGENTS,
+};
 use factory_types::{
     ExitField, ExitOperator, IssueSourceAuthMode, LoopExhaustedAction, LoopRepeatMode,
     LoopWaitBetween, ProjectSandboxMode, ProviderKind,
@@ -447,7 +449,10 @@ fn step_finished(events: &[RunnerEvent], step: usize) -> (RunStepStatus, u64, u6
 }
 
 fn modules(host: &Arc<ModuleHost>) -> AgentModules {
-    AgentModules::new(Some(Arc::clone(host)), [ProviderKind::Claude])
+    AgentModules::new(
+        ModuleHostSlot::running(Arc::clone(host)),
+        [ProviderKind::Claude],
+    )
 }
 
 #[test]
@@ -1306,18 +1311,21 @@ fn a_step_whose_agent_has_no_module_fails_and_says_why() {
     let repo = temp.path().join("repo");
     init_repo(&repo);
 
-    // The host hasn't started.
+    // Nothing started a host.
     let req = module_request(
         &repo,
         vec![agent_step("work", None, "Go", &[])],
         temp.path().join("rt"),
-        AgentModules::new(None, [ProviderKind::Claude]),
+        AgentModules::new(ModuleHostSlot::new(), [ProviderKind::Claude]),
     );
     let events = run_with(req, |_, _| {});
     let (status, error, _, _) = run_finished(&events);
     assert_eq!(status, RunExecutionState::Failed);
     let error = error.unwrap();
-    assert!(error.contains("module host isn't running"), "{error}");
+    assert!(
+        error.contains("Claude can't start: Bruk's agents aren't running"),
+        "{error}"
+    );
     assert!(!error.contains("CLI"), "{error}");
     assert_eq!(step_finished(&events, 0).0, RunStepStatus::Failed);
 
@@ -1333,7 +1341,10 @@ fn a_step_whose_agent_has_no_module_fails_and_says_why() {
         &repo,
         vec![step.clone()],
         temp.path().join("rt"),
-        AgentModules::new(Some(Arc::clone(&host)), ProviderKind::ALL.iter().copied()),
+        AgentModules::new(
+            ModuleHostSlot::running(Arc::clone(&host)),
+            ProviderKind::ALL.iter().copied(),
+        ),
     );
     let events = run_with(req, |_, _| {});
     let (status, error, _, _) = run_finished(&events);
@@ -1351,6 +1362,147 @@ fn a_step_whose_agent_has_no_module_fails_and_says_why() {
     assert_eq!(status, RunExecutionState::Failed);
     assert!(error.unwrap().contains("Codex isn't added"));
     assert!(lock(&rec.starts).is_empty());
+}
+
+/// What the step inspector showed about each announcement of step `step`'s agent.
+fn agent_configs(events: &[RunnerEvent], step: usize) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::StepStarted {
+                step_index,
+                agent_info,
+                ..
+            } if *step_index == step => Some(agent_info.config.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_step_started_before_bruks_agents_are_up_waits_for_them_then_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Done."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let slot = ModuleHostSlot::new();
+    let start = slot.begin_start();
+    let req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        temp.path().join("rt"),
+        AgentModules::new(slot.clone(), [ProviderKind::Claude]),
+    );
+
+    // Bruk's agents come up once the step says it's waiting for them.
+    let mut host = Some(host);
+    let events = run_with(req, |_, event| {
+        if let RunnerEvent::TranscriptAppended {
+            entry: StepTranscriptEntry::Notice { message },
+            ..
+        } = event
+            && message == STARTING_AGENTS
+            && let Some(host) = host.take()
+        {
+            assert!(
+                lock(&rec.starts).is_empty(),
+                "no session before the host is up"
+            );
+            slot.started(start, host);
+        }
+    });
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert_eq!(step_finished(&events, 0).0, RunStepStatus::Done);
+    assert_eq!(notices(&events, 0), [STARTING_AGENTS]);
+    assert_eq!(lock(&rec.starts).len(), 1);
+    assert_eq!(rec.prompt_texts().len(), 1);
+
+    // The step is announced again once its module is known.
+    let configs = agent_configs(&events, 0);
+    assert_eq!(configs.len(), 2, "{configs:?}");
+    assert!(configs[0].ends_with("Agent module loading"), "{configs:?}");
+    assert!(
+        configs[1].ends_with("Agent module bruk.fake-claude"),
+        "{configs:?}"
+    );
+    let mut view = WorkflowRunViewData::empty("repo", "Work");
+    for event in &events {
+        apply_runner_event_to_view_data(&mut view, event, 500);
+    }
+    assert!(
+        view.steps[0]
+            .agent
+            .config
+            .ends_with("Agent module bruk.fake-claude")
+    );
+}
+
+#[test]
+fn a_step_that_waits_past_the_start_limit_fails_saying_bruks_agents_didnt_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let slot = ModuleHostSlot::new();
+    let _start = slot.begin_start();
+    let req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        temp.path().join("rt"),
+        AgentModules::new(slot, [ProviderKind::Claude])
+            .with_start_limit(Duration::from_millis(200)),
+    );
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Failed);
+    let error = error.unwrap();
+    assert!(
+        error.contains(
+            "Claude can't start: Bruk's agents were still starting after 1 second. Quit and reopen Bruk to try again."
+        ),
+        "{error}"
+    );
+    assert!(
+        !error.contains("CLI") && !error.contains("module host"),
+        "{error}"
+    );
+    assert_eq!(step_finished(&events, 0).0, RunStepStatus::Failed);
+    assert_eq!(notices(&events, 0), [STARTING_AGENTS]);
+    assert_eq!(agent_configs(&events, 0).len(), 1);
+}
+
+#[test]
+fn stopping_a_run_while_its_step_waits_for_bruks_agents_stops_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let slot = ModuleHostSlot::new();
+    let _start = slot.begin_start();
+    let req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        temp.path().join("rt"),
+        AgentModules::new(slot, [ProviderKind::Claude]),
+    );
+    let began = Instant::now();
+    let events = run_with(req, |control, event| {
+        if let RunnerEvent::TranscriptAppended {
+            entry: StepTranscriptEntry::Notice { message },
+            ..
+        } = event
+            && message == STARTING_AGENTS
+        {
+            control.stop();
+        }
+    });
+    assert!(began.elapsed() < Duration::from_secs(10));
+    let (status, _, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Stopped);
+    assert_eq!(step_finished(&events, 0).0, RunStepStatus::Stopped);
 }
 
 #[test]

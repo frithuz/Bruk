@@ -25,7 +25,8 @@ use factory_module_api::{
     },
 };
 use factory_modules::{
-    AgentModules, ModuleHost, ModuleHostConfig, PermissionAnswer, PermissionPrompt, PromptSettled,
+    AgentModules, ModuleHost, ModuleHostConfig, ModuleHostSlot, PermissionAnswer, PermissionPrompt,
+    PromptSettled, STARTING_AGENTS,
 };
 use factory_types::{ProjectSandboxMode, ProviderKind};
 use factory_workflows::definitions::BrukCatalog;
@@ -312,7 +313,10 @@ fn request(temp: &Path, agent_modules: AgentModules) -> ChatTurnRequest {
 }
 
 fn modules(host: &Arc<ModuleHost>) -> AgentModules {
-    AgentModules::new(Some(Arc::clone(host)), [ProviderKind::Claude])
+    AgentModules::new(
+        ModuleHostSlot::running(Arc::clone(host)),
+        [ProviderKind::Claude],
+    )
 }
 
 fn session() -> ChatSession {
@@ -839,13 +843,18 @@ fn stop_cancels_the_turn_and_closes_the_session() {
 #[test]
 fn a_chat_whose_module_isnt_loaded_fails_naming_the_agent() {
     let temp = tempfile::tempdir().unwrap();
-    let req = request(temp.path(), AgentModules::new(None, [ProviderKind::Claude]));
+    let req = request(
+        temp.path(),
+        AgentModules::new(ModuleHostSlot::new(), [ProviderKind::Claude]),
+    );
     let (status, events) = run(&req);
     assert_eq!(status, ChatSessionStatus::Failed);
     let (_, error) = finished(&events);
     let error = error.unwrap();
-    assert!(error.contains("Claude"), "{error}");
-    assert!(error.contains("module host isn't running"), "{error}");
+    assert!(
+        error.contains("Claude can't start: Bruk's agents aren't running"),
+        "{error}"
+    );
     assert!(!error.contains("CLI"), "{error}");
 
     // An agent the user hasn't added doesn't run.
@@ -853,6 +862,86 @@ fn a_chat_whose_module_isnt_loaded_fails_naming_the_agent() {
     assert_eq!(status, ChatSessionStatus::Failed);
     let (_, error) = finished(&events);
     assert!(error.unwrap().contains("Claude isn't added"));
+}
+
+#[test]
+fn a_message_sent_before_bruks_agents_are_up_waits_for_them_then_gets_its_reply() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Here it is."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let slot = ModuleHostSlot::new();
+    let start = slot.begin_start();
+    let req = request(
+        temp.path(),
+        AgentModules::new(slot.clone(), [ProviderKind::Claude]),
+    );
+
+    // Bruk's agents come up once the chat says it's waiting for them.
+    let mut host = Some(host);
+    let (_, events) = run_spawned(req, |_, event| {
+        if let ChatEvent::Notice { text } = event
+            && text == STARTING_AGENTS
+            && let Some(host) = host.take()
+        {
+            assert_eq!(rec.sessions.load(Ordering::SeqCst), 0);
+            slot.started(start, host);
+        }
+    });
+    let (status, error) = finished(&events);
+    assert_eq!(status, ChatSessionStatus::Idle, "{error:?}");
+    assert_eq!(notices(&events), [STARTING_AGENTS]);
+    assert_eq!(lock(&rec.starts).len(), 1);
+    let mut chat = session();
+    apply(&mut chat, &events);
+    assert!(
+        chat.entries.iter().any(
+            |entry| matches!(entry, ChatEntry::Assistant { text, .. } if text == "Here it is.")
+        ),
+        "{:?}",
+        chat.entries
+    );
+}
+
+#[test]
+fn a_message_that_waits_past_the_start_limit_fails_saying_bruks_agents_didnt_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let slot = ModuleHostSlot::new();
+    let _start = slot.begin_start();
+    let req = request(
+        temp.path(),
+        AgentModules::new(slot, [ProviderKind::Claude])
+            .with_start_limit(Duration::from_millis(200)),
+    );
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Failed);
+    let (_, error) = finished(&events);
+    let error = error.unwrap();
+    assert_eq!(
+        error,
+        "Claude can't start: Bruk's agents were still starting after 1 second. Quit and reopen Bruk to try again."
+    );
+    assert_eq!(notices(&events), [STARTING_AGENTS]);
+}
+
+#[test]
+fn stopping_a_message_that_waits_for_bruks_agents_stops_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let slot = ModuleHostSlot::new();
+    let _start = slot.begin_start();
+    let req = request(temp.path(), AgentModules::new(slot, [ProviderKind::Claude]));
+    let began = Instant::now();
+    let (_, events) = run_spawned(req, |control, event| {
+        if let ChatEvent::Notice { text } = event
+            && text == STARTING_AGENTS
+        {
+            control.stop();
+        }
+    });
+    assert!(began.elapsed() < Duration::from_secs(10));
+    assert_eq!(finished(&events).0, ChatSessionStatus::Stopped);
 }
 
 /// A git repository with one commit on `main`.
