@@ -754,8 +754,8 @@ fn the_steps_mcp_servers_reach_the_module_and_a_failing_required_one_stops_the_s
         .insert("PROJ_TOKEN".to_owned(), "tok-123".to_owned());
     // The step waits for the user, who doesn't start it without the server.
     let events = run_with(req, |control, event| {
-        if matches!(event, RunnerEvent::McpServersBlocked { .. }) {
-            control.resolve_gate(GateDecision::RequestChanges { note: None });
+        if let RunnerEvent::McpServersBlocked { gate_id, .. } = event {
+            assert!(control.resolve_gate(gate_id, GateDecision::RequestChanges { note: None }));
         }
     });
 
@@ -883,9 +883,9 @@ fn a_step_waits_when_a_server_it_needs_fails_and_starts_again_without_it() {
     let mut paused = None;
     let events = run_with(req, |control, event| {
         apply_runner_event_to_view_data(&mut view, event, 500);
-        if matches!(event, RunnerEvent::McpServersBlocked { .. }) {
+        if let RunnerEvent::McpServersBlocked { gate_id, .. } = event {
             paused = Some((view.execution_state, view.steps[0].status));
-            control.resolve_gate(GateDecision::Approve { note: None });
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
         }
     });
 
@@ -970,8 +970,8 @@ fn a_session_a_server_keeps_from_starting_waits_then_starts_without_it() {
         modules(&host),
     );
     let events = run_with(req, |control, event| {
-        if matches!(event, RunnerEvent::McpServersBlocked { .. }) {
-            control.resolve_gate(GateDecision::Approve { note: None });
+        if let RunnerEvent::McpServersBlocked { gate_id, .. } = event {
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
         }
     });
 
@@ -1110,8 +1110,8 @@ fn servers_the_agent_cant_reach_are_problems_that_dont_hold_up_the_others() {
         modules(&host),
     );
     let events = run_with(req, |control, event| {
-        if matches!(event, RunnerEvent::McpServersBlocked { .. }) {
-            control.resolve_gate(GateDecision::Approve { note: None });
+        if let RunnerEvent::McpServersBlocked { gate_id, .. } = event {
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
         }
     });
     assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);

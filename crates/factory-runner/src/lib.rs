@@ -226,11 +226,18 @@ impl RunControlHandle {
         self.shared.stopped.load(Ordering::SeqCst)
     }
 
-    /// Unblocks a waiting approval gate with the operator's decision.
-    pub fn resolve_gate(&self, decision: GateDecision) {
+    /// Unblocks the gate `gate_id` with the operator's decision, and returns whether it did.
+    /// The decision is ignored unless the run is waiting at that gate and nothing has decided it
+    /// yet, so an Inbox item left from a gate the run has already passed can't decide the gate
+    /// it waits at now.
+    pub fn resolve_gate(&self, gate_id: &str, decision: GateDecision) -> bool {
         let mut guard = self.shared.gate.lock().expect("gate mutex poisoned");
+        if guard.pending_gate_id.as_deref() != Some(gate_id) || guard.decision.is_some() {
+            return false;
+        }
         guard.decision = Some(decision);
         self.shared.gate_cv.notify_all();
+        true
     }
 
     /// Queues a steering note for the agent. An agent module that can be steered mid-turn gets
@@ -363,9 +370,9 @@ pub enum RunnerEvent {
         servers: Vec<(String, McpOrigin)>,
     },
     /// The agent of a step running through its module couldn't start MCP servers the step
-    /// needs, and the step waits for the user: [`RunControlHandle::resolve_gate`] with
-    /// `GateDecision::Approve` ("Start without it") starts the step again without them, anything
-    /// else ends it, and Stop ends the run.
+    /// needs, and the step waits for the user: [`RunControlHandle::resolve_gate`] with `gate_id`
+    /// and `GateDecision::Approve` ("Start without it") starts the step again without them,
+    /// anything else ends it, and Stop ends the run.
     McpServersBlocked {
         gate_id: String,
         step_index: usize,
@@ -3267,9 +3274,12 @@ mod tests {
     fn gate_decision_made_before_wait_starts_is_not_lost() {
         let control = RunControlHandle::new();
         control.open_gate("gate-1");
-        control.resolve_gate(GateDecision::Approve {
-            note: Some("early".to_owned()),
-        });
+        assert!(control.resolve_gate(
+            "gate-1",
+            GateDecision::Approve {
+                note: Some("early".to_owned()),
+            }
+        ));
         assert!(matches!(
             control.wait_for_gate(),
             GateDecision::Approve { note: Some(ref n) } if n == "early"
@@ -3277,9 +3287,9 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_gate_discards_a_stale_decision() {
+    fn a_decision_before_its_gate_opens_is_ignored() {
         let control = RunControlHandle::new();
-        control.resolve_gate(GateDecision::Approve { note: None });
+        assert!(!control.resolve_gate("gate-1", GateDecision::Approve { note: None }));
         control.open_gate("gate-1");
         let waiter = {
             let control = control.clone();
@@ -3287,9 +3297,48 @@ mod tests {
         };
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!waiter.is_finished());
-        control.resolve_gate(GateDecision::RequestChanges { note: None });
+        assert!(control.resolve_gate("gate-1", GateDecision::RequestChanges { note: None }));
         assert!(matches!(
             waiter.join().unwrap(),
+            GateDecision::RequestChanges { .. }
+        ));
+    }
+
+    #[test]
+    fn a_decision_for_a_gate_the_run_has_passed_is_ignored() {
+        // An Inbox item left from the first gate mustn't decide the gate the run waits at now.
+        let control = RunControlHandle::new();
+        control.open_gate("gate-run-0");
+        assert!(control.resolve_gate("gate-run-0", GateDecision::Approve { note: None }));
+        assert!(matches!(
+            control.wait_for_gate(),
+            GateDecision::Approve { .. }
+        ));
+        assert!(!control.resolve_gate("gate-run-0", GateDecision::Approve { note: None }));
+
+        control.open_gate("gate-run-2");
+        let waiter = {
+            let control = control.clone();
+            std::thread::spawn(move || control.wait_for_gate())
+        };
+        assert!(!control.resolve_gate("gate-run-0", GateDecision::Approve { note: None }));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!waiter.is_finished());
+        assert!(control.resolve_gate("gate-run-2", GateDecision::RequestChanges { note: None }));
+        assert!(matches!(
+            waiter.join().unwrap(),
+            GateDecision::RequestChanges { .. }
+        ));
+    }
+
+    #[test]
+    fn a_gate_takes_only_its_first_decision() {
+        let control = RunControlHandle::new();
+        control.open_gate("gate-1");
+        assert!(control.resolve_gate("gate-1", GateDecision::RequestChanges { note: None }));
+        assert!(!control.resolve_gate("gate-1", GateDecision::Approve { note: None }));
+        assert!(matches!(
+            control.wait_for_gate(),
             GateDecision::RequestChanges { .. }
         ));
     }
@@ -3453,11 +3502,14 @@ echo '{"type":"result","total_cost_usd":0.05,"usage":{"input_tokens":400,"output
             };
             apply_runner_event_to_view_data(&mut view, &event, 500);
             match event {
-                RunnerEvent::ApprovalRequested { .. } => {
+                RunnerEvent::ApprovalRequested { gate_id, .. } => {
                     saw_approval = true;
-                    control.resolve_gate(GateDecision::Approve {
-                        note: Some("LGTM".to_owned()),
-                    });
+                    assert!(control.resolve_gate(
+                        &gate_id,
+                        GateDecision::Approve {
+                            note: Some("LGTM".to_owned()),
+                        }
+                    ));
                 }
                 RunnerEvent::RunFinished { status, .. } => {
                     final_state = Some(status);
