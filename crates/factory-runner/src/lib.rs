@@ -531,7 +531,7 @@ pub fn execute_workflow_blocking(
         estimated_cost_cents: 0,
         secrets_cache: RunSecretsCache::new(),
         redactor: SecretRedactor::empty(),
-        internal_secrets_for_redaction: Vec::new(),
+        run_secrets: Vec::new(),
         composite_stack: Vec::new(),
     };
 
@@ -639,26 +639,54 @@ struct ExecutionCursor<'a> {
     estimated_cost_cents: u64,
     /// Per-run secret cache; cleared and zeroized on ApprovalGate suspension.
     secrets_cache: RunSecretsCache,
-    /// Structured redactor built from all resolved secrets used in this run.
+    /// Structured redactor built from all resolved secrets used in this run (`run_secrets`). It
+    /// only ever gains values, so whatever any step could show stays covered to the end of the
+    /// run, its final error included.
     redactor: SecretRedactor,
-    /// Internal secrets resolved during this run (for redaction across outputs/diffs/errors).
-    internal_secrets_for_redaction: Vec<SecretString>,
+    /// Every secret value resolved during this run, under the label its placeholder shows: the
+    /// steps' secrets and Bruk's internal credentials (the GitHub token). None is dropped, not
+    /// when a later step resolves without it and not when its secret changes while the run
+    /// waits at an approval gate. Like the redactor's patterns, they outlast that wait; only
+    /// `secrets_cache` is zeroized there.
+    run_secrets: Vec<(String, SecretString)>,
     /// Canonical ids of the composites being executed, outermost first.
     composite_stack: Vec<String>,
 }
 
 impl ExecutionCursor<'_> {
-    fn refresh_redactor(&mut self, resolved: Option<&ResolvedSecrets>) {
-        if let Some(res) = resolved {
-            self.redactor =
-                res.build_redactor_with_internals(self.internal_secrets_for_redaction.iter());
-        } else if !self.internal_secrets_for_redaction.is_empty() {
-            let pairs: Vec<(&str, &SecretString)> = self
-                .internal_secrets_for_redaction
+    /// Adds the secrets a step resolved to the run's redactor.
+    fn redact_resolved(&mut self, resolved: &ResolvedSecrets) {
+        self.redact_secrets(resolved.secret_values());
+    }
+
+    /// Adds one of Bruk's internal credentials to the run's redactor.
+    fn redact_internal(&mut self, secret: &SecretString) {
+        self.redact_secrets([("internal", secret)]);
+    }
+
+    /// Adds the values the run hasn't seen yet and rebuilds the redactor when there are any. A
+    /// value seen before keeps the label it came with first.
+    fn redact_secrets<'s>(
+        &mut self,
+        secrets: impl IntoIterator<Item = (&'s str, &'s SecretString)>,
+    ) {
+        let known = self.run_secrets.len();
+        for (label, value) in secrets {
+            let raw = value.expose_secret();
+            if !self
+                .run_secrets
                 .iter()
-                .map(|s| ("internal", s))
-                .collect();
-            self.redactor = SecretRedactor::from_secrets(pairs);
+                .any(|(_, seen)| seen.expose_secret() == raw)
+            {
+                self.run_secrets.push((label.to_owned(), value.clone()));
+            }
+        }
+        if self.run_secrets.len() > known {
+            self.redactor = SecretRedactor::from_secrets(
+                self.run_secrets
+                    .iter()
+                    .map(|(label, value)| (label.as_str(), value)),
+            );
         }
     }
 
@@ -667,9 +695,7 @@ impl ExecutionCursor<'_> {
             if let GitHubAuth::PersonalToken(tok) = auth
                 && !tok.trim().is_empty()
             {
-                self.internal_secrets_for_redaction
-                    .push(SecretString::from(tok.clone()));
-                self.refresh_redactor(None);
+                self.redact_internal(&SecretString::from(tok.clone()));
             }
             return Ok(Some(auth.clone()));
         }
@@ -687,8 +713,7 @@ impl ExecutionCursor<'_> {
                 match resolver.resolve_internal(pat_id, self.control.cancellation_token()) {
                     Ok(secret) => {
                         let tok = secret.expose_secret().to_owned();
-                        self.internal_secrets_for_redaction.push(secret);
-                        self.refresh_redactor(None);
+                        self.redact_internal(&secret);
                         Ok(Some(GitHubAuth::PersonalToken(tok)))
                     }
                     Err(failure) => {
@@ -744,6 +769,7 @@ fn preflight_workflow_secrets(cursor: &mut ExecutionCursor<'_>) -> Result<(), Ru
             msgs.join("; ")
         )));
     }
+    cursor.redact_resolved(&resolved);
 
     // Preflight GitHub PAT if any GitHub step exists under PersonalToken auth mode.
     if req.needs_github_pat
@@ -751,9 +777,7 @@ fn preflight_workflow_secrets(cursor: &mut ExecutionCursor<'_>) -> Result<(), Ru
         && let Some(pat_id) = cursor.request.github_pat_secret_id.as_ref()
     {
         match resolver.resolve_internal(pat_id, cursor.control.cancellation_token()) {
-            Ok(secret) => {
-                cursor.internal_secrets_for_redaction.push(secret);
-            }
+            Ok(secret) => cursor.redact_internal(&secret),
             Err(failure) => {
                 let problem = failure.to_problem(Some(cursor.request.project_id));
                 let msg = problem.title();
@@ -769,8 +793,6 @@ fn preflight_workflow_secrets(cursor: &mut ExecutionCursor<'_>) -> Result<(), Ru
             }
         }
     }
-
-    cursor.refresh_redactor(Some(&resolved));
     Ok(())
 }
 
@@ -881,7 +903,7 @@ fn execute_agent_step(
             &mut cursor.secrets_cache,
             cursor.control.cancellation_token(),
         );
-        cursor.refresh_redactor(Some(&res));
+        cursor.redact_resolved(&res);
         Some(res)
     } else {
         None
@@ -1187,7 +1209,7 @@ fn execute_shell_step(
                     step.name
                 )));
             }
-            cursor.refresh_redactor(Some(&resolved));
+            cursor.redact_resolved(&resolved);
             (
                 resolved.agent_and_steps_env(),
                 resolved.strip_from_child_env.clone(),
@@ -2630,7 +2652,11 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use factory_workflows::definitions::WorkflowTriggersDef;
+    use factory_secrets::{
+        EnvScope, Exposure, MemoryStore, SecretKind, SecretRecord, SecretSource, SecretState,
+        SecretStore, SecretsMetadataSnapshot,
+    };
+    use factory_workflows::definitions::{ApprovalGateStepDef, WorkflowTriggersDef};
 
     #[test]
     fn gate_decision_made_before_wait_starts_is_not_lost() {
@@ -2782,6 +2808,14 @@ mod tests {
     }
 
     fn run_to_end(req: WorkflowRunRequest) -> Vec<RunnerEvent> {
+        run_with(req, |_, _| {})
+    }
+
+    /// Runs `req` to the end, showing each event to `on_event` as it arrives.
+    fn run_with(
+        req: WorkflowRunRequest,
+        mut on_event: impl FnMut(&RunControlHandle, &RunnerEvent),
+    ) -> Vec<RunnerEvent> {
         let (control, rx) = spawn_workflow_run(req);
         let mut events = Vec::new();
         loop {
@@ -2793,6 +2827,7 @@ mod tests {
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
+            on_event(&control, &event);
             let done = matches!(event, RunnerEvent::RunFinished { .. });
             events.push(event);
             if done {
@@ -2800,6 +2835,152 @@ mod tests {
             }
         }
         events
+    }
+
+    fn run_error(events: &[RunnerEvent]) -> Option<String> {
+        events.iter().find_map(|e| match e {
+            RunnerEvent::RunFinished { error, .. } => error.clone(),
+            _ => None,
+        })
+    }
+
+    /// A resolver with one "Agent and steps" secret for project 1, `API_KEY`, and the store
+    /// that holds its value.
+    fn api_key_resolver(value: &str) -> (Arc<MemoryStore>, Arc<SecretResolver>) {
+        let store = Arc::new(MemoryStore::new());
+        store
+            .set(
+                "db1:api-key",
+                "API_KEY",
+                &SecretString::from(value.to_owned()),
+            )
+            .unwrap();
+        let snapshot = SecretsMetadataSnapshot {
+            db_instance_id: "db1".to_owned(),
+            records: vec![SecretRecord {
+                id: "api-key".to_owned(),
+                name: "API_KEY".to_owned(),
+                kind: SecretKind::Env {
+                    scope: EnvScope::Project(1),
+                    exposure: Exposure::AgentAndSteps,
+                },
+                source: SecretSource::Keychain,
+                state: SecretState::Ready,
+                description: String::new(),
+                preview: None,
+                created_at: 0,
+                updated_at: 0,
+                last_used_at: None,
+            }],
+            ..Default::default()
+        };
+        let resolver = SecretResolver::new(Arc::clone(&store) as Arc<dyn SecretStore>, snapshot);
+        (store, Arc::new(resolver))
+    }
+
+    fn shell_step(id: &str, command: &str) -> WorkflowNodeDef {
+        WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            command: command.to_owned(),
+        })
+    }
+
+    #[test]
+    fn a_github_step_keeps_the_secrets_earlier_steps_resolved_redacted() {
+        const API_KEY: &str = "sk_live_api_key_0123456789";
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let bin = temp.path().join("bin");
+        // A failing tool that prints a secret it was never given.
+        write_fake_cli(
+            &bin,
+            "gh",
+            &format!("#!/bin/sh\necho \"rejected {API_KEY}\" >&2\nexit 1\n"),
+        );
+        let (_store, resolver) = api_key_resolver(API_KEY);
+
+        let mut req = tool_only_request(
+            &repo,
+            vec![
+                shell_step("check", "test -n \"$API_KEY\""),
+                WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
+                    id: "comment".to_owned(),
+                    name: "Comment".to_owned(),
+                    body: "Working on it".to_owned(),
+                }),
+            ],
+            temp.path().join("rt"),
+        );
+        req.github_repo = Some("acme/repo".to_owned());
+        req.issue_number = Some(7);
+        req.github_auth = Some(GitHubAuth::PersonalToken(
+            "ghp_run_token_0123456789".to_owned(),
+        ));
+        req.secret_resolver = Some(resolver);
+        req.path_env = Some(bin.into_os_string());
+        let events = run_to_end(req);
+
+        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+        let error = run_error(&events);
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("rejected [secret:API_KEY]")),
+            "{error:?}"
+        );
+        let shown = format!("{events:?}");
+        assert!(!shown.contains(API_KEY), "{shown}");
+    }
+
+    #[test]
+    fn a_secrets_old_value_stays_redacted_after_it_changes_during_an_approval_wait() {
+        const OLD: &str = "sk_live_old_value_0123456789";
+        const NEW: &str = "sk_live_new_value_9876543210";
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let (store, resolver) = api_key_resolver(OLD);
+
+        let mut req = tool_only_request(
+            &repo,
+            vec![
+                shell_step("save", "printf '%s' \"$API_KEY\" > key.txt"),
+                WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
+                    id: "review".to_owned(),
+                    name: "Review".to_owned(),
+                    prompt: "Go on?".to_owned(),
+                }),
+                shell_step(
+                    "show",
+                    "echo \"now $API_KEY\"; echo \"was $(cat key.txt)\" >&2; exit 1",
+                ),
+            ],
+            temp.path().join("rt"),
+        );
+        req.secret_resolver = Some(resolver);
+        let events = run_with(req, |control, event| {
+            if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
+                // The user changes the secret while the run waits for them.
+                store
+                    .set(
+                        "db1:api-key",
+                        "API_KEY",
+                        &SecretString::from(NEW.to_owned()),
+                    )
+                    .unwrap();
+                assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+            }
+        });
+
+        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+        let shown = format!("{events:?}");
+        assert!(
+            shown.contains("now [secret:API_KEY]") && shown.contains("was [secret:API_KEY]"),
+            "{shown}"
+        );
+        assert!(!shown.contains(OLD) && !shown.contains(NEW), "{shown}");
     }
 
     #[test]

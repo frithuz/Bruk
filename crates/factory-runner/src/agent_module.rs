@@ -949,7 +949,7 @@ pub(crate) fn execute_module_step(
                 &mut cursor.secrets_cache,
                 cursor.control.cancellation_token(),
             );
-            cursor.refresh_redactor(Some(&resolved));
+            cursor.redact_resolved(&resolved);
             resolved
         });
     };

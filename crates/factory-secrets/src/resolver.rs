@@ -64,15 +64,18 @@ pub struct ResolvedSecrets {
 }
 
 impl ResolvedSecrets {
-    /// Builds a [`SecretRedactor`] containing every resolved secret value (never plain vars or host env).
-    pub fn build_redactor(&self) -> SecretRedactor {
-        let pairs: Vec<(&str, &SecretString)> = self
-            .values
+    /// Every resolved secret value under its name (never plain vars or host env): what a
+    /// redactor for this execution has to cover.
+    pub fn secret_values(&self) -> impl Iterator<Item = (&str, &SecretString)> {
+        self.values
             .iter()
             .filter(|(_, rv)| matches!(rv.origin, ValueOrigin::Secret { .. }))
             .map(|(name, rv)| (name.as_str(), &rv.value))
-            .collect();
-        SecretRedactor::from_secrets(pairs)
+    }
+
+    /// Builds a [`SecretRedactor`] containing every resolved secret value (never plain vars or host env).
+    pub fn build_redactor(&self) -> SecretRedactor {
+        SecretRedactor::from_secrets(self.secret_values())
     }
 
     /// Builds a redactor combining resolved Env secrets with extra Internal secrets.
@@ -80,16 +83,8 @@ impl ResolvedSecrets {
         &'a self,
         internals: impl IntoIterator<Item = &'a SecretString>,
     ) -> SecretRedactor {
-        let mut pairs: Vec<(&str, &SecretString)> = self
-            .values
-            .iter()
-            .filter(|(_, rv)| matches!(rv.origin, ValueOrigin::Secret { .. }))
-            .map(|(name, rv)| (name.as_str(), &rv.value))
-            .collect();
-        for secret in internals {
-            pairs.push(("internal", secret));
-        }
-        SecretRedactor::from_secrets(pairs)
+        let internals = internals.into_iter().map(|secret| ("internal", secret));
+        SecretRedactor::from_secrets(self.secret_values().chain(internals))
     }
 
     /// The environment the agent and workflow shell steps get: plain project variables and
