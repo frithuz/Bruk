@@ -30,7 +30,8 @@ use factory_chat::{
     chat_branch_merge_evidence, chat_worktree_branch, delete_merged_branch, fetch_base_branch,
     format_bytes, inspect_chat_git_status, is_model_image_type, open_chat_pull_request,
     open_dir_in_terminal, open_url_in_browser, plan_chat_attachments, remove_chat_worktree,
-    spawn_chat_turn, worktree_has_uncommitted_changes,
+    spawn_chat_turn, verify_chat_worktree, worktree_has_submodules,
+    worktree_has_uncommitted_changes,
 };
 use factory_config::{
     AgentBadge, AgentsMovedDetail, AlwaysAllowScope, AnsweredInboxItem, AppPreferences,
@@ -5140,6 +5141,7 @@ pub fn delete_chat(id: &str) {
     if let Some(control) = control {
         control.stop();
     }
+    let mut cleanup = None;
     state().update(|s| {
         let Some(chat) = s.chat_sessions.remove(id) else {
             return;
@@ -5156,8 +5158,6 @@ pub fn delete_chat(id: &str) {
         {
             let _ = db.delete_chat_session(id);
         }
-        // Remove the worktree through git (so the repository forgets it), then the chat's
-        // folder; off the main thread, since a big checkout takes a moment.
         let worktree = chat
             .worktree
             .clone()
@@ -5167,14 +5167,12 @@ pub fn delete_chat(id: &str) {
             .project(chat.project_id)
             .map(|project| project.root_path.clone());
         let chat_dir = s.home.as_ref().map(|home| home.chat_dir(id));
-        std::thread::spawn(move || {
-            if let (Some(worktree), Some(root)) = (worktree.as_ref(), project_root.as_ref()) {
-                let _ = remove_chat_worktree(root, &worktree.path);
-            }
-            if let Some(dir) = chat_dir {
-                let _ = std::fs::remove_dir_all(dir);
-            }
-        });
+        cleanup = Some((
+            chat.display_title(),
+            worktree.map(|worktree| worktree.path),
+            project_root,
+            chat_dir,
+        ));
         if s.chat_selected.get(&chat.project_id).map(String::as_str) == Some(id) {
             s.chat_selected.remove(&chat.project_id);
         }
@@ -5196,6 +5194,61 @@ pub fn delete_chat(id: &str) {
         });
         s.refresh_dashboard_dataset();
     });
+    let Some((title, worktree, project_root, chat_dir)) = cleanup else {
+        return;
+    };
+    let id = id.to_owned();
+    // Off the main thread, since a big checkout takes a moment.
+    let removal = spawn_blocking_task(move || {
+        remove_deleted_chat_files(
+            project_root.as_deref(),
+            worktree.as_deref(),
+            chat_dir.as_deref(),
+        )
+    });
+    Owner::detached().run(|| {
+        spawn(async move {
+            if let Err(reason) = removal.await {
+                log::warn!(
+                    target: "bruk::chat",
+                    "chat.deleted.worktree_kept chat_id={id} err={reason}"
+                );
+                state().update(|s| {
+                    s.status_message = Some(format!(
+                        "Deleted chat '{title}' but kept its worktree: {reason}."
+                    ));
+                });
+            }
+        });
+    });
+}
+
+/// Removes a deleted chat's worktree through git (so the repository forgets it), then the
+/// chat's folder. When the worktree has to stay (it has submodules, or git and the fallback
+/// both failed), the chat's folder, which holds it, stays too, and the error says why.
+fn remove_deleted_chat_files(
+    project_root: Option<&Path>,
+    worktree: Option<&Path>,
+    chat_dir: Option<&Path>,
+) -> Result<(), String> {
+    if let Some(path) = worktree {
+        match project_root {
+            Some(root) => remove_chat_worktree(root, path)?,
+            // With its project gone there's no repository to remove it through, and it goes
+            // with the chat's folder, which mustn't take submodules along.
+            None if path.exists() && worktree_has_submodules(path) => {
+                return Err(format!(
+                    "{} has submodules, and removing it would lose any of their commits that aren't pushed",
+                    path.display()
+                ));
+            }
+            None => {}
+        }
+    }
+    if let Some(dir) = chat_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    Ok(())
 }
 
 /// Puts a chat away: it leaves the chat list for its Archived section and takes no messages
@@ -5264,6 +5317,7 @@ struct WorktreePruneCandidate {
     worktree: ChatWorktree,
 }
 
+#[derive(Debug)]
 enum WorktreePruneOutcome {
     /// The branch merged; the worktree is gone and the branch was cleaned up.
     Pruned {
@@ -5272,6 +5326,10 @@ enum WorktreePruneOutcome {
     },
     /// The branch merged but the worktree has uncommitted changes, so it stays.
     MergedButDirty,
+    /// The branch merged, but the chat's worktree record no longer points at its own checkout
+    /// of the branch (the folder is gone, or holds another branch or checkout), so neither the
+    /// folder nor the branch was touched. Says why.
+    NotOwned(String),
     NotMerged,
     /// Neither the worktree nor its branch exist (a first turn that never ran).
     NothingToPrune,
@@ -5283,6 +5341,8 @@ enum WorktreePruneOutcome {
 struct WorktreePruneReport {
     archived: Vec<String>,
     dirty: Vec<String>,
+    /// Chat titles, with why their worktree record wasn't trusted.
+    not_owned: Vec<(String, String)>,
     failed: Vec<(String, String)>,
     not_merged: usize,
     local_branches_deleted: usize,
@@ -5455,6 +5515,10 @@ pub fn prune_merged_worktrees() {
                             let Some(chat) = s.chat_sessions.get_mut(&candidate.chat_id) else {
                                 continue;
                             };
+                            // The worktree record stays: the archived chat shows it, and without
+                            // it a Worktree chat's next turn would run in the project checkout.
+                            // Its next message starts a new worktree, and until then the
+                            // ownership check keeps prune away from the stale record.
                             chat.archived_at.get_or_insert(now);
                             s.persist_chat(&candidate.chat_id);
                             s.chat_git_status.remove(&candidate.chat_id);
@@ -5464,6 +5528,15 @@ pub fn prune_merged_worktrees() {
                         }
                         WorktreePruneOutcome::MergedButDirty => {
                             report.dirty.push(candidate.title);
+                        }
+                        WorktreePruneOutcome::NotOwned(reason) => {
+                            log::info!(
+                                target: "bruk::chat",
+                                "chat.worktree.prune_skipped chat_id={} branch={} reason={reason:?}",
+                                candidate.chat_id,
+                                candidate.worktree.branch
+                            );
+                            report.not_owned.push((candidate.title, reason));
                         }
                         WorktreePruneOutcome::NotMerged => report.not_merged += 1,
                         WorktreePruneOutcome::NothingToPrune => {}
@@ -5491,36 +5564,32 @@ fn prune_chat_worktree_if_merged(
     ssh_auth_sock: Option<&str>,
 ) -> WorktreePruneOutcome {
     let path = &candidate.worktree.path;
-    let evidence = match chat_branch_merge_evidence(
-        project_root,
-        &candidate.worktree.branch,
-        default_branch,
-        github,
-    ) {
+    let branch = &candidate.worktree.branch;
+    let evidence = match chat_branch_merge_evidence(project_root, branch, default_branch, github) {
         Ok(Some(evidence)) => evidence,
         Ok(None) => return WorktreePruneOutcome::NotMerged,
-        // A worktree planned for a first turn that never ran has no branch yet.
+        // A worktree planned for a first turn that never ran has no branch yet, and a pruned
+        // chat's record names a folder and branch that are both gone.
         Err(_) if !path.exists() => return WorktreePruneOutcome::NothingToPrune,
         Err(err) => return WorktreePruneOutcome::Failed(err),
     };
-    if path.is_dir() {
-        match worktree_has_uncommitted_changes(path) {
-            Ok(false) => {}
-            Ok(true) => return WorktreePruneOutcome::MergedButDirty,
-            Err(err) => return WorktreePruneOutcome::Failed(err),
-        }
+    // Only the chat's own checkout of its branch is removed, and only then is the branch
+    // deleted: a record whose folder is gone, or now holds something else, says nothing about
+    // whose the branch is now.
+    if let Err(reason) = verify_chat_worktree(project_root, path, branch) {
+        return WorktreePruneOutcome::NotOwned(reason);
+    }
+    match worktree_has_uncommitted_changes(path) {
+        Ok(false) => {}
+        Ok(true) => return WorktreePruneOutcome::MergedButDirty,
+        Err(err) => return WorktreePruneOutcome::Failed(err),
     }
     if let Err(err) = remove_chat_worktree(project_root, path) {
         return WorktreePruneOutcome::Failed(err);
     }
     WorktreePruneOutcome::Pruned {
         evidence: evidence.describe(),
-        branch: delete_merged_branch(
-            project_root,
-            &candidate.worktree.branch,
-            default_branch,
-            ssh_auth_sock,
-        ),
+        branch: delete_merged_branch(project_root, branch, default_branch, ssh_auth_sock),
     }
 }
 
@@ -5606,6 +5675,9 @@ impl WorktreePruneReport {
                 plural(self.dirty.len(), "merged worktree", "merged worktrees"),
                 quoted(&self.dirty)
             ));
+        }
+        for (title, reason) in &self.not_owned {
+            parts.push(format!("Left '{title}' and its branch alone: {reason}."));
         }
         for (title, err) in &self.failed {
             parts.push(format!("Couldn't prune '{title}': {err}."));
@@ -13507,5 +13579,145 @@ mod tests {
                 .iter()
                 .all(|w| w.origin == Some(DefinitionOrigin::BuiltIn) && w.recent_runs.is_empty())
         );
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn prune_touches_only_a_chats_own_checkout_of_its_merged_branch() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        for (key, value) in [
+            ("user.name", "Test User"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&repo, &["config", key, value]);
+        }
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git(&repo, &["add", "README.md"]);
+        git(&repo, &["commit", "-m", "initial commit"]);
+        // A chat whose own commit was fast-forwarded into main.
+        let merged_chat = |name: &str| {
+            let path = temp.path().join(name);
+            let branch = format!("agent/{name}");
+            git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    &branch,
+                    &path.to_string_lossy(),
+                    "HEAD",
+                ],
+            );
+            std::fs::write(path.join(format!("{name}.txt")), "work\n").unwrap();
+            git(&path, &["add", "."]);
+            git(&path, &["commit", "-m", "Chat work"]);
+            git(&repo, &["merge", "--ff-only", &branch]);
+            WorktreePruneCandidate {
+                chat_id: name.to_owned(),
+                title: name.to_owned(),
+                worktree: ChatWorktree { path, branch },
+            }
+        };
+        let prune = |candidate: &WorktreePruneCandidate| {
+            prune_chat_worktree_if_merged(&repo, "main", candidate, None, None)
+        };
+        let branch_exists = |branch: &str| {
+            std::process::Command::new("git")
+                .args([
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+
+        // Its folder is gone: the merged branch stays.
+        let gone = merged_chat("chat-gone");
+        git(
+            &repo,
+            &["worktree", "remove", &gone.worktree.path.to_string_lossy()],
+        );
+        let outcome = prune(&gone);
+        assert!(
+            matches!(&outcome, WorktreePruneOutcome::NotOwned(reason) if reason.contains("is gone")),
+            "{outcome:?}"
+        );
+        assert!(branch_exists("agent/chat-gone"));
+
+        // Its folder now has another branch checked out: the folder and both branches stay.
+        let switched = merged_chat("chat-switched");
+        git(
+            &switched.worktree.path,
+            &["switch", "-c", "agent/elsewhere"],
+        );
+        let outcome = prune(&switched);
+        assert!(
+            matches!(&outcome, WorktreePruneOutcome::NotOwned(reason) if reason.contains("agent/elsewhere checked out")),
+            "{outcome:?}"
+        );
+        assert!(switched.worktree.path.is_dir());
+        assert!(branch_exists("agent/chat-switched"));
+        assert!(branch_exists("agent/elsewhere"));
+
+        // Its own clean checkout of the merged branch is pruned, branch and all.
+        let own = merged_chat("chat-own");
+        let outcome = prune(&own);
+        assert!(
+            matches!(&outcome, WorktreePruneOutcome::Pruned { .. }),
+            "{outcome:?}"
+        );
+        assert!(!own.worktree.path.exists());
+        assert!(!branch_exists("agent/chat-own"));
+
+        let mut report = WorktreePruneReport::default();
+        report.not_owned.push((
+            "Fix login".to_owned(),
+            "its worktree has agent/elsewhere checked out, not agent/chat-fix".to_owned(),
+        ));
+        assert_eq!(
+            report.summary("api"),
+            "No merged chat worktrees to prune in api. Left 'Fix login' and its branch alone: \
+             its worktree has agent/elsewhere checked out, not agent/chat-fix."
+        );
+    }
+
+    #[test]
+    fn a_deleted_chats_folder_stays_while_its_worktree_has_to() {
+        let temp = TempDir::new().unwrap();
+        let chat_dir = temp.path().join("chat");
+        let worktree = chat_dir.join("worktree");
+        std::fs::create_dir_all(worktree.join("sub")).unwrap();
+        // Without its project, and with submodules declared but no repository to ask.
+        std::fs::write(worktree.join(".gitmodules"), "[submodule \"sub\"]\n").unwrap();
+        let err = remove_deleted_chat_files(None, Some(&worktree), Some(&chat_dir)).unwrap_err();
+        assert!(err.contains("has submodules"), "{err}");
+        assert!(worktree.join(".gitmodules").is_file());
+
+        std::fs::remove_file(worktree.join(".gitmodules")).unwrap();
+        remove_deleted_chat_files(None, Some(&worktree), Some(&chat_dir)).unwrap();
+        assert!(!chat_dir.exists());
     }
 }

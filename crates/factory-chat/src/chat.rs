@@ -1653,8 +1653,23 @@ fn ensure_chat_worktree(setup: &ChatWorktreeSetup) -> Result<Option<String>, Str
 
 /// Removes a chat's worktree folder and git's record of it. The branch, and any commits on it,
 /// stay.
+///
+/// A worktree with submodules checked out is left in place. Their repositories live in the
+/// worktree's git folder (or, in the old layout, in the submodule folders), which goes with the
+/// worktree, so their unpushed commits would be lost. `git worktree remove --force` doesn't
+/// stop for that, and neither does deleting the folder.
 pub fn remove_chat_worktree(project_root: &Path, path: &Path) -> Result<(), String> {
     if path.exists() {
+        if worktree_has_submodules(path) {
+            log::warn!(
+                "chat.worktree.remove_refused reason=submodules path={}",
+                path.display()
+            );
+            return Err(format!(
+                "{} has submodules, and removing it would lose any of their commits that aren't pushed",
+                path.display()
+            ));
+        }
         let path_arg = path.to_string_lossy().into_owned();
         if git_in(project_root, &["worktree", "remove", "--force", &path_arg]).is_ok() {
             log::info!("chat.worktree.removed path={}", path.display());
@@ -1671,6 +1686,25 @@ pub fn remove_chat_worktree(project_root: &Path, path: &Path) -> Result<(), Stri
     }
     let _ = git_in(project_root, &["worktree", "prune"]);
     Ok(())
+}
+
+/// Whether the worktree at `path` has submodules checked out: git keeps their repositories in
+/// the worktree's `modules` folder, or a submodule in its index has a `.git` of its own. When git
+/// can't read the worktree, a `.gitmodules` file counts, since nothing else can tell.
+pub fn worktree_has_submodules(path: &Path) -> bool {
+    let modules = git_in(path, &["rev-parse", "--git-path", "modules"]);
+    let index = git_in(path, &["ls-files", "--stage", "-z"]);
+    match (modules, index) {
+        (Ok(modules), Ok(index)) => {
+            path.join(modules).is_dir()
+                || index
+                    .split('\0')
+                    .filter_map(|entry| entry.strip_prefix("160000 "))
+                    .filter_map(|entry| entry.split_once('\t'))
+                    .any(|(_, name)| path.join(name).join(".git").exists())
+        }
+        _ => path.join(".gitmodules").exists(),
+    }
 }
 
 /// Runs git in `dir`, returning its output, or its last error lines.

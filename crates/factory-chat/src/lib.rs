@@ -13,7 +13,7 @@ pub use chat::{
     ChatSessionSummary, ChatTokenBreakdown, ChatToolStatus, ChatTurnControl, ChatTurnError,
     ChatTurnRequest, ChatUsageDelta, ChatWorkspace, ChatWorktree, ChatWorktreeSetup, TokenScope,
     UNTITLED_CHAT_TITLE, UsageCount, chat_title_from_message, chat_worktree_branch,
-    execute_chat_turn_blocking, remove_chat_worktree, spawn_chat_turn,
+    execute_chat_turn_blocking, remove_chat_worktree, spawn_chat_turn, worktree_has_submodules,
 };
 pub use chat_attachment::{
     CHAT_ATTACHMENT_MAX_BYTES, CHAT_ATTACHMENTS_DIR, ChatAttachment, ChatAttachmentUpload,
@@ -25,5 +25,5 @@ pub use chat_git::{
     MergedBranchCleanup, RemoteBranchCleanup, apply_chat_worktree_to_checkout,
     chat_branch_merge_evidence, commit_chat_changes, delete_merged_branch, fetch_base_branch,
     inspect_chat_git_status, open_chat_pull_request, open_dir_in_terminal, open_url_in_browser,
-    worktree_has_uncommitted_changes,
+    verify_chat_worktree, worktree_has_uncommitted_changes,
 };

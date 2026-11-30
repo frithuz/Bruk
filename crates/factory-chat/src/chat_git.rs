@@ -581,10 +581,11 @@ pub fn fetch_base_branch(
 /// Whether the work on `branch` has reached `base_branch` (locally or on `origin`), and how.
 /// `Ok(None)` when it hasn't, or when the branch has no commits of its own yet.
 ///
-/// Checks, in order: the branch is in the base's history (only once it has commits of its own,
-/// so a fresh branch isn't taken for merged); every commit was rebased onto the base; its whole
-/// change was squashed into one base commit; GitHub has a merged pull request from it at its
-/// current commit. Commits added after a merge keep the branch unmerged.
+/// Checks, in order: the branch is in the base's history (only once a commit was made on it, so
+/// a fresh branch, or one only fast-forwarded to the base, isn't taken for merged); every commit
+/// was rebased onto the base; its whole change was squashed into one base commit; GitHub has a
+/// pull request from it merged into the base that includes its current commit. Commits added
+/// after a merge keep the branch unmerged.
 pub fn chat_branch_merge_evidence(
     project_root: &Path,
     branch: &str,
@@ -616,8 +617,9 @@ pub fn chat_branch_merge_evidence(
         let in_history =
             git_output(project_root, &["merge-base", "--is-ancestor", &tip, base]).is_ok();
         if in_history {
-            // A branch nobody committed to yet also sits in the base's history.
-            if branch_has_own_commits(project_root, &branch_ref, &tip) {
+            // A branch nobody committed to also sits in the base's history: a fresh one, or
+            // one that was only fast-forwarded (or reset) to the base's commits.
+            if branch_has_own_commits(project_root, &branch_ref) {
                 return Ok(Some(BranchMergeEvidence::InHistory { base: base.clone() }));
             }
             continue;
@@ -635,8 +637,9 @@ pub fn chat_branch_merge_evidence(
     }
 
     if let Some(github) = github
+        && !base_branch.is_empty()
         && branch_was_pushed(project_root, branch)
-        && let Some(url) = merged_pull_request_url(project_root, branch, &tip, github)
+        && let Some(url) = merged_pull_request_url(project_root, branch, &base_branch, &tip, github)
     {
         return Ok(Some(BranchMergeEvidence::PullRequest { url }));
     }
@@ -872,18 +875,102 @@ pub fn worktree_has_uncommitted_changes(dir: &Path) -> Result<bool, String> {
         .map(|out| !out.trim().is_empty())
 }
 
-/// Whether the branch moved since it was created, going by its reflog. Without a reflog
-/// (expired, or disabled) the answer is "no", so the branch isn't taken for merged.
-fn branch_has_own_commits(project_root: &Path, branch_ref: &str, tip: &str) -> bool {
-    git_output(project_root, &["reflog", "show", "--format=%H", branch_ref])
-        .ok()
-        .and_then(|log| {
-            log.lines()
-                .map(str::trim)
-                .rfind(|l| !l.is_empty())
-                .map(str::to_owned)
-        })
-        .is_some_and(|created_at| created_at != tip)
+/// Checks that `path` is still a chat's own checkout of `branch`: the top folder of a linked
+/// worktree of the project's repository, with `branch` checked out. Run before removing a chat's
+/// worktree and deleting its branch, so a stale record (a folder that's gone, or that now holds
+/// another branch, a detached `HEAD` or another checkout) can't take other work with it. The
+/// error says what's wrong, as in "Left 'chat' alone: {error}".
+pub fn verify_chat_worktree(project_root: &Path, path: &Path, branch: &str) -> Result<(), String> {
+    if !path.is_dir() {
+        return Err(format!("its worktree folder {} is gone", path.display()));
+    }
+    if canonical_or_raw(path) == canonical_or_raw(project_root) {
+        return Err(format!(
+            "its worktree folder {} is the project checkout",
+            path.display()
+        ));
+    }
+    let [top, git_dir, common_dir] =
+        git_rev_parse_paths(path, ["--show-toplevel", "--git-dir", "--git-common-dir"])
+            .map_err(|err| format!("couldn't read its worktree: {err}"))?;
+    if top != canonical_or_raw(path) {
+        return Err(format!(
+            "its worktree folder {} is inside another checkout, not a worktree of its own",
+            path.display()
+        ));
+    }
+    if git_dir == common_dir {
+        return Err(format!(
+            "its worktree folder {} is a repository's main checkout, not a worktree",
+            path.display()
+        ));
+    }
+    let [project_common_dir] = git_rev_parse_paths(project_root, ["--git-common-dir"])
+        .map_err(|err| format!("couldn't read the project's repository: {err}"))?;
+    if common_dir != project_common_dir {
+        return Err(format!(
+            "its worktree folder {} belongs to another repository",
+            path.display()
+        ));
+    }
+    let expected = format!("refs/heads/{branch}");
+    match git_output(path, &["symbolic-ref", "--quiet", "HEAD"]) {
+        Ok(head) if head == expected => Ok(()),
+        Ok(head) => Err(format!(
+            "its worktree has {} checked out, not {branch}",
+            head.strip_prefix("refs/heads/").unwrap_or(&head)
+        )),
+        Err(_) => Err(format!("its worktree's HEAD is detached, not on {branch}")),
+    }
+}
+
+/// The paths `git rev-parse` prints for `options` in `dir`, made absolute and canonical.
+fn git_rev_parse_paths<const N: usize>(
+    dir: &Path,
+    options: [&str; N],
+) -> Result<[PathBuf; N], String> {
+    let mut args = vec!["rev-parse"];
+    args.extend(options);
+    let out = git_output(dir, &args)?;
+    let paths: Vec<PathBuf> = out
+        .lines()
+        .map(|line| canonical_or_raw(&dir.join(line.trim())))
+        .collect();
+    paths
+        .try_into()
+        .map_err(|_| format!("git rev-parse printed {out:?}"))
+}
+
+/// Whether a commit was ever made on the branch, going by its reflog. A commit, amend,
+/// cherry-pick, revert, `git am` or merge commit counts. Being fast-forwarded, reset or rebased
+/// doesn't, since that only brings in commits made elsewhere, and a branch fast-forwarded to the
+/// base would otherwise look merged. Without a reflog (expired, or disabled) the answer is "no",
+/// so the branch isn't taken for merged.
+fn branch_has_own_commits(project_root: &Path, branch_ref: &str) -> bool {
+    git_output(
+        project_root,
+        &["reflog", "show", "--format=%gs", branch_ref],
+    )
+    .is_ok_and(|log| log.lines().any(reflog_entry_made_a_commit))
+}
+
+/// Whether a reflog entry, going by its subject ("commit: Add x", "merge main: Fast-forward",
+/// "reset: moving to main", …), recorded a commit made on the branch.
+fn reflog_entry_made_a_commit(subject: &str) -> bool {
+    let (action, detail) = subject
+        .split_once(':')
+        .map_or((subject.trim(), ""), |(action, detail)| {
+            (action.trim(), detail.trim())
+        });
+    // "commit", "commit (amend)", "commit (merge)", "commit (initial)".
+    if action == "commit" || action.starts_with("commit (") {
+        return true;
+    }
+    // `git merge` and `git pull` either fast-forward or make a merge commit.
+    if action.starts_with("merge ") || action == "pull" || action.starts_with("pull ") {
+        return detail.contains("Merge made by");
+    }
+    matches!(action, "cherry-pick" | "revert" | "am")
 }
 
 /// Whether the branch's net change since it left `base` matches one commit on `base`: builds
@@ -931,13 +1018,17 @@ struct MergedPullRequest {
     url: String,
     #[serde(default)]
     head_ref_oid: String,
+    #[serde(default)]
+    base_ref_name: String,
 }
 
-/// The URL of a merged pull request from `branch` that includes the local `tip`, if GitHub
-/// has one. Any failure (no `gh`, not a GitHub repository, offline) counts as "none".
+/// The URL of a pull request from `branch` merged into `base_branch` that includes the local
+/// `tip`, if GitHub has one. A pull request merged into another branch doesn't count. Any
+/// failure (no `gh`, not a GitHub repository, offline) counts as "none".
 fn merged_pull_request_url(
     project_root: &Path,
     branch: &str,
+    base_branch: &str,
     tip: &str,
     github: &GitHubPullRequestLookup,
 ) -> Option<String> {
@@ -949,12 +1040,14 @@ fn merged_pull_request_url(
             "list",
             "--head",
             branch,
+            "--base",
+            base_branch,
             "--state",
             "merged",
             "--limit",
             "10",
             "--json",
-            "url,headRefOid",
+            "url,headRefOid,baseRefName",
         ])
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(Stdio::null());
@@ -980,7 +1073,8 @@ fn merged_pull_request_url(
     let prs: Vec<MergedPullRequest> = serde_json::from_slice(&output.stdout).ok()?;
     prs.into_iter()
         .find(|pr| {
-            !pr.head_ref_oid.is_empty()
+            pr.base_ref_name == base_branch
+                && !pr.head_ref_oid.is_empty()
                 && (pr.head_ref_oid == tip
                     || git_output(
                         project_root,
@@ -1766,6 +1860,65 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_only_fast_forwarded_to_the_base_is_not_merged() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        let worktree = temp.path().join("wt");
+        init_git_repo(&repo);
+        add_worktree(&repo, &worktree, "agent/chat-synced");
+        // Brought up to date with the base, by merge or by reset, with no work of its own.
+        commit_file(&repo, "other.txt", "other\n", "Unrelated work");
+        git_output(&worktree, &["merge", "--ff-only", "main"]).unwrap();
+        commit_file(&repo, "more.txt", "more\n", "More unrelated work");
+        git_output(&worktree, &["reset", "--hard", "main"]).unwrap();
+        assert_eq!(merge_state(&repo, "agent/chat-synced"), None);
+
+        // Its own commit, once fast-forwarded into the base, is merged.
+        commit_file(&worktree, "mine.txt", "mine\n", "Chat work");
+        assert_eq!(merge_state(&repo, "agent/chat-synced"), None);
+        git_output(&repo, &["merge", "--ff-only", "agent/chat-synced"]).unwrap();
+        assert_eq!(
+            merge_state(&repo, "agent/chat-synced"),
+            Some(BranchMergeEvidence::InHistory {
+                base: "main".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn tells_commits_made_on_a_branch_from_commits_brought_in() {
+        for subject in [
+            "commit: Add x",
+            "commit: fix: a subject with a colon",
+            "commit:",
+            "commit (amend): Add x",
+            "commit (merge): Merge branch 'main'",
+            "commit (initial): Start",
+            "cherry-pick: Add x",
+            "revert: Revert \"Add x\"",
+            "am: Add x",
+            "merge main: Merge made by the 'ort' strategy.",
+            "pull origin main: Merge made by the 'ort' strategy.",
+            "pull git@github.com:acme/repo.git main: Merge made by the 'ort' strategy.",
+        ] {
+            assert!(reflog_entry_made_a_commit(subject), "{subject}");
+        }
+        for subject in [
+            "",
+            "branch: Created from HEAD",
+            "branch: Reset to main",
+            "merge main: Fast-forward",
+            "pull: Fast-forward",
+            "pull -q . main: Fast-forward",
+            "reset: moving to origin/main",
+            "rebase (finish): refs/heads/agent/chat-x onto 0123abcd",
+            "pull --rebase (finish): refs/heads/agent/chat-x onto 0123abcd",
+        ] {
+            assert!(!reflog_entry_made_a_commit(subject), "{subject}");
+        }
+    }
+
+    #[test]
     fn detects_merge_commits_and_fast_forwards() {
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo");
@@ -1871,11 +2024,13 @@ mod tests {
         let bin_dir = temp.path().join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
         let gh_bin = bin_dir.join("gh");
-        let write_gh = |oid: &str| {
+        let gh_args = bin_dir.join("gh.args");
+        let write_gh = |oid: &str, base: &str| {
             fs::write(
                 &gh_bin,
                 format!(
-                    "#!/bin/sh\necho '[{{\"url\":\"https://github.com/acme/repo/pull/9\",\"headRefOid\":\"{oid}\"}}]'\n"
+                    "#!/bin/sh\necho \"$*\" > '{}'\necho '[{{\"url\":\"https://github.com/acme/repo/pull/9\",\"headRefOid\":\"{oid}\",\"baseRefName\":\"{base}\"}}]'\n",
+                    gh_args.display()
                 ),
             )
             .unwrap();
@@ -1887,13 +2042,27 @@ mod tests {
             path_env: None,
         };
 
-        write_gh(&tip);
+        write_gh(&tip, "main");
         assert_eq!(
             chat_branch_merge_evidence(&repo, "agent/chat-pr", "main", Some(&lookup)).unwrap(),
             Some(BranchMergeEvidence::PullRequest {
                 url: "https://github.com/acme/repo/pull/9".to_owned()
             })
         );
+        let args = fs::read_to_string(&gh_args).unwrap();
+        assert!(
+            args.contains("--head agent/chat-pr --base main ")
+                && args.contains("url,headRefOid,baseRefName"),
+            "{args}"
+        );
+
+        // A pull request merged into another branch didn't reach the base.
+        write_gh(&tip, "release");
+        assert_eq!(
+            chat_branch_merge_evidence(&repo, "agent/chat-pr", "main", Some(&lookup)).unwrap(),
+            None
+        );
+        write_gh(&tip, "main");
 
         // The pull request merged an older commit; newer work is still unmerged.
         commit_file(&worktree, "later.txt", "later\n", "Later work");
@@ -1913,6 +2082,112 @@ mod tests {
         assert!(!worktree_has_uncommitted_changes(&worktree).unwrap());
         fs::write(worktree.join("scratch.txt"), "notes\n").unwrap();
         assert!(worktree_has_uncommitted_changes(&worktree).unwrap());
+    }
+
+    #[test]
+    fn trusts_only_a_worktree_of_the_project_with_the_chat_branch_checked_out() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_git_repo(&repo);
+        let worktree = temp.path().join("wt");
+        add_worktree(&repo, &worktree, "agent/chat-own");
+        assert_eq!(
+            verify_chat_worktree(&repo, &worktree, "agent/chat-own"),
+            Ok(())
+        );
+
+        // Switched to another branch, or detached.
+        git_output(&worktree, &["switch", "-c", "agent/other"]).unwrap();
+        assert_eq!(
+            verify_chat_worktree(&repo, &worktree, "agent/chat-own"),
+            Err("its worktree has agent/other checked out, not agent/chat-own".to_owned())
+        );
+        git_output(&worktree, &["switch", "--detach", "agent/chat-own"]).unwrap();
+        assert_eq!(
+            verify_chat_worktree(&repo, &worktree, "agent/chat-own"),
+            Err("its worktree's HEAD is detached, not on agent/chat-own".to_owned())
+        );
+
+        // The project checkout, or a folder in it, even with the branch checked out.
+        git_output(&repo, &["switch", "agent/chat-own"]).unwrap();
+        let err = verify_chat_worktree(&repo, &repo, "agent/chat-own").unwrap_err();
+        assert!(err.contains("is the project checkout"), "{err}");
+        let err = verify_chat_worktree(&worktree, &repo, "agent/chat-own").unwrap_err();
+        assert!(err.contains("main checkout"), "{err}");
+        let inside = repo.join("docs");
+        fs::create_dir_all(&inside).unwrap();
+        let err = verify_chat_worktree(&repo, &inside, "agent/chat-own").unwrap_err();
+        assert!(err.contains("inside another checkout"), "{err}");
+
+        // Another repository's worktree, on a branch of the same name.
+        let other = temp.path().join("other");
+        init_git_repo(&other);
+        let other_worktree = temp.path().join("other-wt");
+        add_worktree(&other, &other_worktree, "agent/chat-own");
+        let err = verify_chat_worktree(&repo, &other_worktree, "agent/chat-own").unwrap_err();
+        assert!(err.contains("another repository"), "{err}");
+
+        // Gone.
+        let gone = temp.path().join("gone");
+        assert_eq!(
+            verify_chat_worktree(&repo, &gone, "agent/chat-own"),
+            Err(format!("its worktree folder {} is gone", gone.display()))
+        );
+    }
+
+    #[test]
+    fn keeps_a_worktree_with_submodules_and_their_unpushed_commits() {
+        use crate::chat::{remove_chat_worktree, worktree_has_submodules};
+
+        let temp = TempDir::new().unwrap();
+        let sub = temp.path().join("sub");
+        init_git_repo(&sub);
+        let repo = temp.path().join("repo");
+        init_git_repo(&repo);
+        let plain = temp.path().join("plain");
+        add_worktree(&repo, &plain, "agent/chat-plain");
+        assert!(!worktree_has_submodules(&plain));
+
+        let file_transport = ["-c", "protocol.file.allow=always"];
+        let sub_url = sub.to_string_lossy().into_owned();
+        let mut add = file_transport.to_vec();
+        add.extend(["submodule", "add", "--quiet", &sub_url, "sub"]);
+        git_output(&repo, &add).unwrap();
+        git_output(&repo, &["commit", "-m", "Add sub"]).unwrap();
+
+        let worktree = temp.path().join("wt");
+        add_worktree(&repo, &worktree, "agent/chat-sub");
+        // Declared, but not checked out here: nothing of its own to lose.
+        assert!(!worktree_has_submodules(&worktree));
+        let mut update = file_transport.to_vec();
+        update.extend(["submodule", "update", "--quiet", "--init"]);
+        git_output(&worktree, &update).unwrap();
+        assert!(worktree_has_submodules(&worktree));
+        let checkout = worktree.join("sub");
+        for (key, value) in [
+            ("user.name", "Test User"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git_output(&checkout, &["config", key, value]).unwrap();
+        }
+        let unpushed = commit_file(&checkout, "s.txt", "s\n", "Unpushed submodule work");
+
+        let err = remove_chat_worktree(&repo, &worktree).unwrap_err();
+        assert!(err.contains("has submodules"), "{err}");
+        assert_eq!(
+            git_output(&checkout, &["rev-parse", "HEAD"]).unwrap(),
+            unpushed
+        );
+        assert!(
+            git_output(&repo, &["worktree", "list"])
+                .unwrap()
+                .contains("agent/chat-sub")
+        );
+
+        // One without goes as before.
+        remove_chat_worktree(&repo, &plain).unwrap();
+        assert!(!plain.exists());
     }
 
     fn bare_origin_for(repo: &Path, temp: &Path) -> PathBuf {
