@@ -770,6 +770,13 @@ fn output_tab_view(
         }
     }
 
+    if !run.execution_state.is_terminal()
+        && let Some(gate) =
+            store::active_run_mcp_gate().filter(|gate| gate.step_index == step_index)
+    {
+        stream_col = stream_col.child(mcp_gate_card(&gate));
+    }
+
     if step.status == RunStepStatus::NeedsApproval && !run.execution_state.is_terminal() {
         stream_col = stream_col.child(
             view()
@@ -825,6 +832,104 @@ fn output_tab_view(
     );
 
     stack
+}
+
+/// Under a step that waits because its agent couldn't start MCP servers the step needs: what
+/// happened, and starting the step again without them or stopping the run.
+fn mcp_gate_card(gate: &store::RunMcpGate) -> impl IntoElement {
+    let names = gate
+        .servers
+        .iter()
+        .map(|server| format!("'{server}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let agent = gate.provider.label();
+    let (message, start_label) = if gate.servers.len() == 1 {
+        (
+            format!(
+                "{agent} couldn't start MCP server {names}, which this step needs. Start the step again without it, or stop the run."
+            ),
+            "Start Without It",
+        )
+    } else {
+        (
+            format!(
+                "{agent} couldn't start MCP servers {names}, which this step needs. Start the step again without them, or stop the run."
+            ),
+            "Start Without Them",
+        )
+    };
+    view()
+        .test_id("wf-mcp-gate")
+        .gap(px(8.0))
+        .px(px(11.0))
+        .py(px(9.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(palette::pill_error_border())
+        .bg(palette::pill_error_bg())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(icons::alert_circle(palette::pill_error_text()))
+                .child(
+                    text("Waiting for you")
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::pill_error_text()),
+                ),
+        )
+        .child(
+            text(message)
+                .selectable(true)
+                .text_size(px(12.5))
+                .text_color(palette::text_primary()),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    button()
+                        .test_id("wf-mcp-start-without")
+                        .accessibility_label(start_label)
+                        .on_press(store::start_run_step_without_mcp_servers)
+                        .px(px(14.0))
+                        .py(px(7.0))
+                        .rounded(px(7.5))
+                        .bg(palette::nav_active_bg())
+                        .active(|s| s.opacity(0.85))
+                        .child(
+                            text(start_label)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::nav_active_fg()),
+                        ),
+                )
+                .child(
+                    button()
+                        .test_id("wf-mcp-stop-run")
+                        .accessibility_label("Stop Run")
+                        .on_press(store::stop_workflow_run)
+                        .px(px(14.0))
+                        .py(px(7.0))
+                        .rounded(px(7.5))
+                        .border_1()
+                        .border_color(palette::border_color())
+                        .bg(palette::control_bg())
+                        .hover(|s| s.bg(palette::subtle_surface_bg()))
+                        .active(|s| s.opacity(0.85))
+                        .child(
+                            text("Stop Run")
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette::text_primary()),
+                        ),
+                ),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]

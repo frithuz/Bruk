@@ -20,10 +20,10 @@ use factory_module_api::{
     AgentProviderId, CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId,
     ModuleManifest, ProgressReport, ProgressSink,
     agent::{
-        AgentCapabilities, AgentDescriptor, AgentError, AgentProvider, AgentSession,
+        AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthEvent, AuthEventSink, AuthMethod, AuthMethodKind,
-        AuthStatus, DownloadPreview, InstallRequest, InstallStatus, SessionStartRequest,
-        SignInRequest,
+        AuthStatus, DownloadPreview, InstallRequest, InstallStatus, PromptOutcome, PromptRequest,
+        SessionStartRequest, SignInRequest, StopReason,
     },
     services::SettingsScope,
     settings::{
@@ -73,6 +73,8 @@ struct FakeState {
     /// A held status call is waiting.
     holding: bool,
     release_status: bool,
+    /// The MCP servers each session was opened with, by name.
+    session_servers: Vec<Vec<String>>,
 }
 
 #[derive(Clone, Default)]
@@ -204,7 +206,8 @@ impl AgentProvider for FakeAgent {
                 AgentCapabilities::new()
                     .with_sign_out(true)
                     .with_version_pinning(true)
-                    .with_rollback(true),
+                    .with_rollback(true)
+                    .with_mcp_stdio(true),
             )
             .with_caveat(Notice::new(
                 "private-login",
@@ -407,16 +410,59 @@ impl AgentProvider for FakeAgent {
         Ok(self.auth())
     }
 
+    /// A session that answers every prompt with one reply, unless it's given the MCP server
+    /// `broken`, which keeps it from starting, as Antigravity does.
     fn open_session(
         &self,
         _ctx: &ModuleContext,
-        _request: SessionStartRequest,
-        _callbacks: Arc<dyn AgentSessionCallbacks>,
+        request: SessionStartRequest,
+        callbacks: Arc<dyn AgentSessionCallbacks>,
         _cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
-        Err(AgentError::Unsupported {
-            operation: "sessions in UI tests".to_owned(),
-        })
+        let servers: Vec<String> = request
+            .mcp_servers
+            .iter()
+            .map(|server| server.name.clone())
+            .collect();
+        let broken = servers.iter().any(|name| name == "broken");
+        self.0.state().session_servers.push(servers);
+        if broken {
+            return Err(AgentError::McpServerFailed {
+                server_name: "broken".to_owned(),
+                message: "MCP load failed for broken".to_owned(),
+                blocks_session: true,
+            });
+        }
+        Ok(Arc::new(FakeChatSession { callbacks }))
+    }
+}
+
+struct FakeChatSession {
+    callbacks: Arc<dyn AgentSessionCallbacks>,
+}
+
+impl AgentSession for FakeChatSession {
+    fn session_id(&self) -> &str {
+        "fake-chat"
+    }
+
+    fn prompt(
+        &self,
+        _request: PromptRequest,
+        _cancel: &CancelToken,
+    ) -> Result<PromptOutcome, AgentError> {
+        self.callbacks
+            .on_event(AgentEvent::message("Hello without broken."));
+        self.callbacks.on_event(AgentEvent::MessageBoundary);
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    }
+
+    fn cancel(&self) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    fn close(&self) -> Result<(), AgentError> {
+        Ok(())
     }
 }
 
@@ -927,4 +973,83 @@ exit 1
     // Back on the CLI, the CLI is probed again.
     flip_switch(&mut app, "Claude will run through the Claude CLI.");
     wait_until(&mut app, "probing the CLI again", || runs.exists());
+}
+
+#[test]
+fn a_chat_starts_without_a_server_that_keeps_its_session_from_starting() {
+    let fake = Fake::installed("1.2.0");
+    fake.state().account = Some("me@example.com".to_owned());
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("mcp-module-chat");
+    std::fs::create_dir_all(repo_dir.join(".agents")).unwrap();
+    std::fs::write(
+        repo_dir.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"broken":{"command":"nope"},"ok":{"command":"sh"}}}"#,
+    )
+    .unwrap();
+
+    let mut app = start_with_db(db_path);
+    app.press_key("mod+,").unwrap();
+    flip_switch(&mut app, "Claude will run through its agent module.");
+    app.press_key("mod+w").unwrap();
+
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "mcp-module-chat")
+        .unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'mcp-module-chat'")
+        .unwrap();
+
+    app.press("id:sidebar-chats-1").unwrap();
+    app.wait_for("Chat with an agent in mcp-module-chat")
+        .unwrap();
+    app.type_text("id:chat-composer-input", "Look something up")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+
+    // The session didn't start: a red banner names the server and offers to start without it.
+    app.wait_for_within("id:chat-mcp-start-without", WAIT)
+        .unwrap();
+    assert!(app.screen().shows("MCP server missing — stopped"));
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("MCP server 'broken'") && t.contains("MCP load failed")),
+        "{:?}",
+        app.screen().texts()
+    );
+    assert!(!app.screen().shows("Hello without broken."));
+    // The message shows in the transcript, and as the chat's title and preview.
+    let shown = app.screen().count("text:Look something up").unwrap();
+
+    // Start Without It leaves the server out and sends the message again.
+    press_until(
+        &mut app,
+        "id:chat-mcp-start-without",
+        "Hello without broken.",
+    );
+    assert!(
+        app.screen()
+            .shows("This chat starts without MCP server 'broken' from now on.")
+    );
+    assert!(!app.screen().matches("id:chat-mcp-start-without").unwrap());
+    assert_eq!(
+        app.screen().count("text:Look something up").unwrap(),
+        shown,
+        "the message is sent again, not written again"
+    );
+    assert_eq!(
+        fake.state().session_servers,
+        [
+            vec!["broken".to_owned(), "ok".to_owned()],
+            vec!["ok".to_owned()]
+        ]
+    );
 }

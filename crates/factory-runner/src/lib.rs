@@ -362,6 +362,22 @@ pub enum RunnerEvent {
         provider: ProviderKind,
         servers: Vec<(String, McpOrigin)>,
     },
+    /// The agent of a step running through its module couldn't start MCP servers the step
+    /// needs, and the step waits for the user: [`RunControlHandle::resolve_gate`] with
+    /// `GateDecision::Approve` ("Start without it") starts the step again without them, anything
+    /// else ends it, and Stop ends the run.
+    McpServersBlocked {
+        gate_id: String,
+        step_index: usize,
+        step_title: String,
+        provider: ProviderKind,
+        /// The servers, by name.
+        servers: Vec<String>,
+    },
+    /// A step that waited for the user carries on.
+    StepResumed {
+        step_index: usize,
+    },
     StepFinished {
         step_index: usize,
         status: RunStepStatus,
@@ -908,6 +924,7 @@ fn execute_agent_step(
             resolved_secrets: resolved_secrets_opt.as_ref(),
             project_id: Some(cursor.request.project_id),
             module_providers: cursor.request.agent_modules.providers(),
+            left_out: &[],
         },
     )?;
     if cursor.request.agent_modules.uses_module(bundle.provider) {
@@ -916,7 +933,7 @@ fn execute_agent_step(
             step,
             ctx,
             bundle,
-            resolved_secrets_opt.as_ref(),
+            resolved_secrets_opt,
             &steering,
             step_index,
             started,
@@ -3067,6 +3084,18 @@ pub fn apply_runner_event_to_view_data(
         | RunnerEvent::SecretProblem { .. }
         | RunnerEvent::McpServerFailed { .. }
         | RunnerEvent::McpServersReady { .. } => {}
+        RunnerEvent::McpServersBlocked { step_index, .. } => {
+            view.execution_state = RunExecutionState::Paused;
+            if let Some(step) = view.steps.get_mut(*step_index) {
+                step.status = RunStepStatus::Paused;
+            }
+        }
+        RunnerEvent::StepResumed { step_index } => {
+            view.execution_state = RunExecutionState::Running;
+            if let Some(step) = view.steps.get_mut(*step_index) {
+                step.status = RunStepStatus::Running;
+            }
+        }
         RunnerEvent::DiffUpdated { diffs } => {
             view.diffs = diffs.clone();
         }

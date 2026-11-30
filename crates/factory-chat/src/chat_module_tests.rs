@@ -121,10 +121,14 @@ impl Turn<'_> {
 
 type Script = dyn Fn(&Turn<'_>) -> Result<PromptOutcome, AgentError> + Send + Sync;
 
+/// Whether a session opens: `Some` is why it doesn't.
+type OpenCheck = dyn Fn(&SessionStartRequest) -> Option<AgentError> + Send + Sync;
+
 struct FakeClaude {
     capabilities: AgentCapabilities,
     script: Arc<Script>,
     rec: Arc<Recorded>,
+    open_check: Option<Arc<OpenCheck>>,
 }
 
 impl AgentProvider for FakeClaude {
@@ -152,7 +156,11 @@ impl AgentProvider for FakeClaude {
             .resume_session_id
             .clone()
             .unwrap_or_else(|| format!("fake-{n}"));
+        let refused = self.open_check.as_ref().and_then(|check| check(&request));
         lock(&self.rec.starts).push(request);
+        if let Some(err) = refused {
+            return Err(err);
+        }
         Ok(Arc::new(FakeSession {
             id,
             callbacks,
@@ -243,12 +251,23 @@ fn fake_host(
     capabilities: AgentCapabilities,
     script: Arc<Script>,
 ) -> (Arc<ModuleHost>, Arc<Recorded>) {
+    fake_host_opening(dir, capabilities, script, None)
+}
+
+/// [`fake_host`], with sessions that don't open when `open_check` says why.
+fn fake_host_opening(
+    dir: &Path,
+    capabilities: AgentCapabilities,
+    script: Arc<Script>,
+    open_check: Option<Arc<OpenCheck>>,
+) -> (Arc<ModuleHost>, Arc<Recorded>) {
     let rec = Arc::new(Recorded::default());
     let module = FakeModule {
         agent: Arc::new(FakeClaude {
             capabilities,
             script,
             rec: Arc::clone(&rec),
+            open_check,
         }),
     };
     let host = ModuleHost::start(
@@ -293,6 +312,7 @@ fn request(temp: &Path, agent_modules: AgentModules) -> ChatTurnRequest {
         antigravity_binary: None,
         antigravity_default_model: None,
         agent_modules,
+        mcp_left_out: Vec::new(),
     }
 }
 
@@ -871,26 +891,186 @@ fn a_server_the_agent_fails_to_start_is_reported_and_the_reply_goes_on() {
         .map(|server| server.name.clone())
         .collect();
     assert_eq!(names, ["docs", "ok"]);
-    let failed: Vec<&ChatEvent> = events
+    let failed: Vec<(Option<&str>, &str, bool)> = events
         .iter()
-        .filter(|event| matches!(event, ChatEvent::McpServerFailed { .. }))
+        .filter_map(|event| match event {
+            ChatEvent::McpServerFailed(problem) => Some((
+                problem.server.as_deref(),
+                problem.reason.as_str(),
+                problem.blocking,
+            )),
+            _ => None,
+        })
         .collect();
     assert_eq!(
         failed,
-        [&ChatEvent::McpServerFailed {
-            server: "docs".to_owned(),
-            reason: "failed to start: exited with 1".to_owned(),
-        }]
+        [(Some("docs"), "failed to start: exited with 1", false)]
     );
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, ChatEvent::McpProblem(_)))
-    );
+    let mut chat = session();
+    apply(&mut chat, &events);
+    assert!(chat.entries.iter().any(|entry| matches!(
+        entry,
+        ChatEntry::McpProblem {
+            start_failure: true,
+            ..
+        }
+    )));
     let ready = events.iter().find_map(|event| match event {
         ChatEvent::McpServersReady(servers) => Some(servers.clone()),
         _ => None,
     });
     let ready: Vec<String> = ready.unwrap().into_iter().map(|(name, _)| name).collect();
     assert_eq!(ready, ["ok"]);
+}
+
+/// The servers a session started with, by name.
+fn server_names(start: &SessionStartRequest) -> Vec<String> {
+    start
+        .mcp_servers
+        .iter()
+        .map(|server| server.name.clone())
+        .collect()
+}
+
+fn write_mcp(req: &ChatTurnRequest, json: &str) {
+    fs::create_dir_all(req.working_dir.join(".agents")).unwrap();
+    fs::write(req.working_dir.join(".agents/mcp_config.json"), json).unwrap();
+}
+
+#[test]
+fn a_server_that_keeps_the_session_from_starting_fails_the_turn_until_left_out() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Here it is."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    // As Antigravity does: one server that doesn't start keeps the whole session from starting.
+    let check: Arc<OpenCheck> = Arc::new(|request: &SessionStartRequest| {
+        request
+            .mcp_servers
+            .iter()
+            .any(|server| server.name == "broken")
+            .then(|| AgentError::McpServerFailed {
+                server_name: "broken".into(),
+                message: "MCP load failed for broken".into(),
+                blocks_session: true,
+            })
+    });
+    let (host, rec) = fake_host_opening(temp.path(), caps(), script, Some(check));
+    let mut req = request(temp.path(), modules(&host));
+    write_mcp(
+        &req,
+        r#"{"mcpServers":{"broken":{"command":"nope"},"ok":{"command":"sh"}}}"#,
+    );
+
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Failed);
+    let (_, error) = finished(&events);
+    let error = error.unwrap();
+    assert!(error.contains("'broken'"), "{error}");
+    assert!(error.contains("MCP load failed"), "{error}");
+    assert!(lock(&rec.prompts).is_empty());
+    let mut chat = session();
+    apply(&mut chat, &events);
+    let banners: Vec<(bool, bool)> = chat
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            ChatEntry::McpProblem {
+                problem,
+                start_failure,
+            } => Some((problem.blocking, *start_failure)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        banners,
+        [(true, true)],
+        "a red banner the chat can start without"
+    );
+
+    // Start without it: the chat leaves it out from then on.
+    req.mcp_left_out = vec!["broken".to_owned()];
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    let starts = lock(&rec.starts).clone();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(server_names(&starts[1]), ["ok"]);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::McpServerFailed(_)))
+    );
+}
+
+#[test]
+fn a_server_the_agent_reports_ready_clears_its_errors_at_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::McpServerStatus {
+            server_name: "docs".to_owned(),
+            state: McpServerState::Ready,
+            message: None,
+        });
+        // Finishes once the chat has passed the news on.
+        turn.wait_for_release(Duration::from_secs(20));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let req = request(temp.path(), modules(&host));
+    write_mcp(&req, r#"{"mcpServers":{"docs":{"command":"sh"}}}"#);
+    let started = Instant::now();
+    let mut ready_while_running = Vec::new();
+    let (_, events) = run_spawned(req, |_, event| {
+        if let ChatEvent::McpServersReady(servers) = event
+            && !rec.release.load(Ordering::SeqCst)
+        {
+            ready_while_running.push(servers.clone());
+            rec.release.store(true, Ordering::SeqCst);
+        }
+    });
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(finished(&events), (ChatSessionStatus::Idle, None));
+    let names: Vec<&str> = ready_while_running
+        .iter()
+        .flatten()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(names, ["docs"]);
+}
+
+#[test]
+fn servers_the_agent_cant_reach_are_reported_without_holding_up_the_others() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Fine."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    // An agent that starts stdio and HTTP servers but not SSE ones, as Codex does.
+    let (host, rec) = fake_host(temp.path(), caps().with_mcp_http(true), script);
+    let req = request(temp.path(), modules(&host));
+    write_mcp(
+        &req,
+        r#"{"mcpServers":{"old":{"type":"sse","url":"https://mcp.example.com/sse"},"ok":{"command":"sh"}}}"#,
+    );
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    assert_eq!(server_names(&rec.start()), ["ok"]);
+    let failed: Vec<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            ChatEvent::McpServerFailed(problem) if !problem.blocking => Some(problem.title()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        failed,
+        ["MCP server 'old' (.agents/mcp_config.json) uses SSE, which Claude doesn't support"]
+    );
+    assert!(
+        !notices(&events)
+            .iter()
+            .any(|notice| notice.contains("can't start")),
+        "the host has nothing left to warn about"
+    );
 }

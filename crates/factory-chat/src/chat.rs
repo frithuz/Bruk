@@ -176,7 +176,13 @@ pub enum ChatEntry {
         tone: ChatNoticeTone,
     },
     /// An MCP server that didn't reach the agent, shown as a banner with a way to fix it.
-    McpProblem { problem: McpProblem },
+    McpProblem {
+        problem: McpProblem,
+        /// The agent couldn't start the server (rather than Bruk finding a problem with it
+        /// before starting the agent), so the chat can start without it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        start_failure: bool,
+    },
     /// A secret or secret manager failure surfaced as a banner with a direct fix action.
     SecretProblem { problem: SecretProblem },
 }
@@ -600,6 +606,10 @@ pub struct ChatSession {
     /// removed once its branch merged. Archived chats don't take new messages.
     #[serde(default)]
     pub archived_at: Option<i64>,
+    /// MCP servers the user chose to start the chat's turns without ("Start without it"),
+    /// even when its agent names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_left_out: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -658,6 +668,7 @@ impl ChatSession {
             turn_session_total: None,
             turn_start: 0,
             archived_at: None,
+            mcp_left_out: Vec::new(),
             created_at: now,
             updated_at: now,
         }
@@ -840,6 +851,13 @@ impl ChatSession {
             ChatEvent::McpProblem(problem) => {
                 self.entries.push(ChatEntry::McpProblem {
                     problem: problem.clone(),
+                    start_failure: false,
+                });
+            }
+            ChatEvent::McpServerFailed(problem) => {
+                self.entries.push(ChatEntry::McpProblem {
+                    problem: problem.clone(),
+                    start_failure: true,
                 });
             }
             ChatEvent::SecretProblem(problem) => {
@@ -847,7 +865,7 @@ impl ChatSession {
                     problem: problem.clone(),
                 });
             }
-            ChatEvent::McpServerFailed { .. } | ChatEvent::McpServersReady(_) => return delta,
+            ChatEvent::McpServersReady(_) => return delta,
             ChatEvent::ContextUsage(usage) => {
                 // Not activity: the chat keeps its place in the list.
                 self.context = Some(usage.clone());
@@ -1186,16 +1204,13 @@ pub enum ChatEvent {
         tokens: ChatTokenBreakdown,
         scope: TokenScope,
     },
-    /// An MCP server didn't reach the agent for this turn.
+    /// An MCP server didn't reach the agent for this turn (found before the agent started).
     McpProblem(McpProblem),
     /// A secret or secret manager failed to resolve for this turn.
     SecretProblem(SecretProblem),
-    /// The agent failed to start an MCP server it was given (also sent as an `McpProblem`),
-    /// for the server's last error in the project's MCP view.
-    McpServerFailed {
-        server: String,
-        reason: String,
-    },
+    /// The agent couldn't start an MCP server it was given: the problem for the transcript and
+    /// the Inbox (its reason redacted), and the server's last error in the project's MCP view.
+    McpServerFailed(McpProblem),
     /// MCP servers that started for this turn, so earlier notifications about them can clear.
     McpServersReady(Vec<(String, McpOrigin)>),
     /// The turn ended: `Idle` when it succeeded.
@@ -2085,6 +2100,8 @@ pub struct ChatTurnRequest {
     /// The agents whose chat turns go through their agent module rather than their CLI, and the
     /// module host that runs them.
     pub agent_modules: AgentModules,
+    /// MCP servers the chat starts without ([`ChatSession::mcp_left_out`]).
+    pub mcp_left_out: Vec<String>,
 }
 
 impl ChatTurnRequest {
@@ -2372,6 +2389,7 @@ pub(crate) fn compile_chat_context(
             resolved_secrets: resolved,
             project_id: Some(request.project_id),
             module_providers: request.agent_modules.providers(),
+            left_out: &request.mcp_left_out,
         },
     )?;
     for problem in &bundle.secret_problems {
@@ -3409,15 +3427,14 @@ fn push_context_group(
 pub(crate) fn report_mcp_failure(
     tx: &mpsc::Sender<ChatEvent>,
     redactor: &SecretRedactor,
-    problem: McpProblem,
+    mut problem: McpProblem,
 ) {
-    if let Some(server) = problem.server.clone() {
-        let _ = tx.send(ChatEvent::McpServerFailed {
-            server,
-            reason: redactor.redact(&problem.reason),
-        });
-    }
-    let _ = tx.send(ChatEvent::McpProblem(problem));
+    problem.reason = redactor.redact(&problem.reason);
+    let _ = tx.send(if problem.server.is_some() {
+        ChatEvent::McpServerFailed(problem)
+    } else {
+        ChatEvent::McpProblem(problem)
+    });
 }
 
 /// `path` with the home folder written as `~`.
@@ -4664,6 +4681,7 @@ mod tests {
                 .then(|| binary.to_path_buf()),
             antigravity_default_model: None,
             agent_modules: AgentModules::none(),
+            mcp_left_out: Vec::new(),
         }
     }
 
@@ -4701,16 +4719,38 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"done","tot
         execute_chat_turn_blocking(&req, &ChatTurnControl::new(), &tx);
         drop(tx);
         let events: Vec<ChatEvent> = rx.into_iter().collect();
-        let failed: Vec<&ChatEvent> = events
+        let failed: Vec<(Option<&str>, &str)> = events
             .iter()
-            .filter(|e| matches!(e, ChatEvent::McpServerFailed { .. }))
+            .filter_map(|e| match e {
+                ChatEvent::McpServerFailed(problem) => {
+                    Some((problem.server.as_deref(), problem.reason.as_str()))
+                }
+                _ => None,
+            })
             .collect();
-        assert_eq!(
-            failed,
-            [&ChatEvent::McpServerFailed {
-                server: "docs".to_owned(),
-                reason: "failed to start or connect".to_owned(),
-            }]
+        assert_eq!(failed, [(Some("docs"), "failed to start or connect")]);
+        let mut chat = ChatSession::new(
+            "c",
+            1,
+            "p",
+            ProviderKind::Claude,
+            None,
+            None,
+            ProjectSandboxMode::default(),
+            0,
+        );
+        for event in &events {
+            chat.apply_event(event, 0);
+        }
+        assert!(
+            chat.entries.iter().any(|entry| matches!(
+                entry,
+                ChatEntry::McpProblem {
+                    start_failure: true,
+                    ..
+                }
+            )),
+            "the chat can start without it"
         );
         let ready = events
             .iter()

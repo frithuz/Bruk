@@ -2222,16 +2222,42 @@ fn chat_entry_view(row: ReadSignal<ChatEntryRow>) -> AnyElement {
         ChatEntry::Tool { .. } => tool_call_row(row).into_element(),
         ChatEntry::Reasoning { .. } => reasoning_row(row).into_element(),
         ChatEntry::Notice { .. } => notice_row(row).into_element(),
-        ChatEntry::McpProblem { problem } => view()
-            .ml(px(34.0))
-            .child(factory_ui_common::mcp::mcp_problem_banner(problem, None))
-            .into_element(),
+        ChatEntry::McpProblem { problem, .. } => {
+            let (chat_id, index) = (first.chat_id.clone(), first.index);
+            view()
+                .ml(px(34.0))
+                .child(dynamic(move || {
+                    let action = store::chat_mcp_offer(&chat_id, index)
+                        .map(|offer| mcp_offer_action(&offer, chat_id.clone(), index));
+                    factory_ui_common::mcp::mcp_problem_banner_with(problem.clone(), None, action)
+                }))
+                .into_element()
+        }
         ChatEntry::SecretProblem { problem } => view()
             .ml(px(34.0))
             .child(factory_ui_common::secrets::secret_problem_banner(
                 problem, None,
             ))
             .into_element(),
+    }
+}
+
+/// Start Without It for a server that stopped the chat's latest turn (it sends the message again),
+/// Leave It Out for one the reply went on without.
+fn mcp_offer_action(
+    offer: &store::ChatMcpOffer,
+    chat_id: String,
+    index: usize,
+) -> factory_ui_common::mcp::McpBannerAction {
+    let (label, test_id) = if offer.retry {
+        ("Start Without It", "chat-mcp-start-without")
+    } else {
+        ("Leave It Out", "chat-mcp-leave-out")
+    };
+    factory_ui_common::mcp::McpBannerAction {
+        label,
+        test_id,
+        on_press: std::rc::Rc::new(move || store::start_chat_without_mcp_server(&chat_id, index)),
     }
 }
 

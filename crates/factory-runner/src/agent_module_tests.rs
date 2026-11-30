@@ -36,7 +36,10 @@ use factory_workflows::{
     workflow_run::{RunExecutionState, RunStepStatus, StepTranscriptEntry, ToolStatusTone},
 };
 
-use crate::{AgentModules, RunControlHandle, RunnerEvent, WorkflowRunRequest, spawn_workflow_run};
+use crate::{
+    AgentModules, GateDecision, RunControlHandle, RunnerEvent, WorkflowRunRequest,
+    apply_runner_event_to_view_data, spawn_workflow_run,
+};
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -124,10 +127,14 @@ impl Turn<'_> {
 
 type Script = dyn Fn(&Turn<'_>) -> Result<PromptOutcome, AgentError> + Send + Sync;
 
+/// Whether a session opens: `Some` is why it doesn't.
+type OpenCheck = dyn Fn(&SessionStartRequest) -> Option<AgentError> + Send + Sync;
+
 struct FakeClaude {
     capabilities: AgentCapabilities,
     script: Arc<Script>,
     rec: Arc<Recorded>,
+    open_check: Option<Arc<OpenCheck>>,
 }
 
 impl AgentProvider for FakeClaude {
@@ -150,7 +157,11 @@ impl AgentProvider for FakeClaude {
         callbacks: Arc<dyn AgentSessionCallbacks>,
         _cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        let refused = self.open_check.as_ref().and_then(|check| check(&request));
         lock(&self.rec.starts).push(request);
+        if let Some(err) = refused {
+            return Err(err);
+        }
         Ok(Arc::new(FakeSession {
             callbacks,
             script: Arc::clone(&self.script),
@@ -236,12 +247,23 @@ fn fake_host(
     capabilities: AgentCapabilities,
     script: Arc<Script>,
 ) -> (Arc<ModuleHost>, Arc<Recorded>) {
+    fake_host_opening(dir, capabilities, script, None)
+}
+
+/// [`fake_host`], with sessions that don't open when `open_check` says why.
+fn fake_host_opening(
+    dir: &Path,
+    capabilities: AgentCapabilities,
+    script: Arc<Script>,
+    open_check: Option<Arc<OpenCheck>>,
+) -> (Arc<ModuleHost>, Arc<Recorded>) {
     let rec = Arc::new(Recorded::default());
     let module = FakeModule {
         agent: Arc::new(FakeClaude {
             capabilities,
             script,
             rec: Arc::clone(&rec),
+            open_check,
         }),
     };
     let host = ModuleHost::start(
@@ -730,9 +752,15 @@ fn the_steps_mcp_servers_reach_the_module_and_a_failing_required_one_stops_the_s
     );
     req.project_env
         .insert("PROJ_TOKEN".to_owned(), "tok-123".to_owned());
-    let events = run_with(req, |_, _| {});
+    // The step waits for the user, who doesn't start it without the server.
+    let events = run_with(req, |control, event| {
+        if matches!(event, RunnerEvent::McpServersBlocked { .. }) {
+            control.resolve_gate(GateDecision::RequestChanges { note: None });
+        }
+    });
 
     let starts = lock(&rec.starts).clone();
+    assert_eq!(starts.len(), 1, "it didn't start again");
     let servers: Vec<&str> = starts[0]
         .mcp_servers
         .iter()
@@ -783,6 +811,345 @@ fn the_steps_mcp_servers_reach_the_module_and_a_failing_required_one_stops_the_s
             .any(|event| matches!(event, RunnerEvent::McpServersReady { .. }))
     );
     assert_eq!(step_finished(&events, 0).0, RunStepStatus::Failed);
+}
+
+/// The servers a session started with, by name.
+fn server_names(start: &SessionStartRequest) -> Vec<String> {
+    start
+        .mcp_servers
+        .iter()
+        .map(|server| server.name.clone())
+        .collect()
+}
+
+fn mcp_problems(events: &[RunnerEvent]) -> Vec<factory_types::McpProblem> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::McpProblem { problem, .. } => Some(problem.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn blocked(events: &[RunnerEvent]) -> Vec<(usize, Vec<String>)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::McpServersBlocked {
+                step_index,
+                servers,
+                ..
+            } => Some((*step_index, servers.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_step_waits_when_a_server_it_needs_fails_and_starts_again_without_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".agents")).unwrap();
+    fs::write(
+        repo.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"proj":{"command":"sh"},"other":{"command":"sh"}}}"#,
+    )
+    .unwrap();
+    // As Claude does: the session goes on, and the server's failure is a notice.
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        if lock(&turn.rec.prompts).len() == 1 {
+            turn.send(AgentEvent::McpServerStatus {
+                server_name: "proj".into(),
+                state: McpServerState::Failed,
+                message: Some("exited with 1".into()),
+            });
+            turn.wait_for_stop(Duration::from_secs(10));
+            return Ok(PromptOutcome::new(StopReason::Cancelled));
+        }
+        turn.send(AgentEvent::message("Done without proj."));
+        Ok(PromptOutcome::new(StopReason::EndTurn)
+            .with_usage(UsageReport::new(UsageScope::Turn).with_input_tokens(10)))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &["proj", "other"])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let mut view = factory_workflows::workflow_run::WorkflowRunViewData::empty("repo", "Work");
+    let mut paused = None;
+    let events = run_with(req, |control, event| {
+        apply_runner_event_to_view_data(&mut view, event, 500);
+        if matches!(event, RunnerEvent::McpServersBlocked { .. }) {
+            paused = Some((view.execution_state, view.steps[0].status));
+            control.resolve_gate(GateDecision::Approve { note: None });
+        }
+    });
+
+    assert_eq!(blocked(&events), [(0, vec!["proj".to_owned()])]);
+    assert_eq!(
+        paused,
+        Some((RunExecutionState::Paused, RunStepStatus::Paused)),
+        "the run shows it's waiting"
+    );
+    let starts = lock(&rec.starts).clone();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(server_names(&starts[0]), ["other", "proj"]);
+    assert_eq!(
+        server_names(&starts[1]),
+        ["other"],
+        "started again without it"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, RunnerEvent::StepResumed { step_index: 0 }))
+    );
+    assert!(
+        notices(&events, 0)
+            .iter()
+            .any(|notice| notice == "Starting the step again without MCP server 'proj'."),
+        "{:?}",
+        notices(&events, 0)
+    );
+    let problems = mcp_problems(&events);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].blocking);
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+    assert_eq!(step_finished(&events, 0).0, RunStepStatus::Done);
+    assert_eq!(step_finished(&events, 0).1, 10, "both sessions count");
+    assert_eq!(view.execution_state, RunExecutionState::Succeeded);
+    // The server that did start clears its errors; the one left out keeps its error.
+    let ready: Vec<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::McpServersReady { servers, .. } => Some(servers.clone()),
+            _ => None,
+        })
+        .flatten()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(ready, ["other"]);
+}
+
+#[test]
+fn a_session_a_server_keeps_from_starting_waits_then_starts_without_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".agents")).unwrap();
+    fs::write(
+        repo.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"broken":{"command":"nope"},"ok":{"command":"sh"}}}"#,
+    )
+    .unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Worked."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    // As Antigravity does: one server that doesn't start keeps the whole session from starting.
+    let check: Arc<OpenCheck> = Arc::new(|request: &SessionStartRequest| {
+        request
+            .mcp_servers
+            .iter()
+            .any(|server| server.name == "broken")
+            .then(|| AgentError::McpServerFailed {
+                server_name: "broken".into(),
+                message: "failed to construct executor: MCP load failed for broken".into(),
+                blocks_session: true,
+            })
+    });
+    let (host, rec) = fake_host_opening(temp.path(), caps(), script, Some(check));
+    let req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |control, event| {
+        if matches!(event, RunnerEvent::McpServersBlocked { .. }) {
+            control.resolve_gate(GateDecision::Approve { note: None });
+        }
+    });
+
+    assert_eq!(blocked(&events), [(0, vec!["broken".to_owned()])]);
+    let problems = mcp_problems(&events);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].blocking,
+        "the step didn't name it, but nothing ran without it"
+    );
+    assert!(
+        problems[0].reason.contains("MCP load failed"),
+        "{problems:?}"
+    );
+    let starts = lock(&rec.starts).clone();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(server_names(&starts[1]), ["ok"]);
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+}
+
+#[test]
+fn stop_while_a_step_waits_for_a_server_stops_the_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".agents")).unwrap();
+    fs::write(
+        repo.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"broken":{"command":"nope"}}}"#,
+    )
+    .unwrap();
+    let script: Arc<Script> = Arc::new(|_: &Turn<'_>| Ok(PromptOutcome::new(StopReason::EndTurn)));
+    let check: Arc<OpenCheck> = Arc::new(|_: &SessionStartRequest| {
+        Some(AgentError::McpServerFailed {
+            server_name: "broken".into(),
+            message: "MCP load failed for broken".into(),
+            blocks_session: true,
+        })
+    });
+    let (host, rec) = fake_host_opening(temp.path(), caps(), script, Some(check));
+    let req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |control, event| {
+        if matches!(event, RunnerEvent::McpServersBlocked { .. }) {
+            control.stop();
+        }
+    });
+    assert_eq!(lock(&rec.starts).len(), 1);
+    assert_eq!(run_finished(&events).0, RunExecutionState::Stopped);
+    assert_eq!(step_finished(&events, 0).0, RunStepStatus::Stopped);
+}
+
+#[test]
+fn a_server_the_agent_reports_ready_clears_its_errors_at_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".agents")).unwrap();
+    fs::write(
+        repo.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"docs":{"command":"sh"}}}"#,
+    )
+    .unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::McpServerStatus {
+            server_name: "docs".into(),
+            state: McpServerState::Ready,
+            message: None,
+        });
+        turn.send(AgentEvent::McpServerStatus {
+            server_name: "theirs".into(),
+            state: McpServerState::Ready,
+            message: None,
+        });
+        // Finishes once the step has passed the news on.
+        turn.wait_for_release(Duration::from_secs(20));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let started = Instant::now();
+    let mut ready_while_running = Vec::new();
+    let events = run_with(req, |_, event| {
+        if let RunnerEvent::McpServersReady { provider, servers } = event
+            && !rec.release.load(Ordering::SeqCst)
+        {
+            ready_while_running.push((*provider, servers.clone()));
+            rec.release.store(true, Ordering::SeqCst);
+        }
+    });
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(ready_while_running.len(), 1);
+    assert_eq!(ready_while_running[0].0, ProviderKind::Claude);
+    let names: Vec<&str> = ready_while_running[0]
+        .1
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(names, ["docs"], "only the servers Bruk gave it");
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+}
+
+#[test]
+fn servers_the_agent_cant_reach_are_problems_that_dont_hold_up_the_others() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".agents")).unwrap();
+    fs::write(
+        repo.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"old":{"type":"sse","url":"https://mcp.example.com/sse"},"ok":{"command":"sh"}}}"#,
+    )
+    .unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Fine."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    // An agent that starts stdio and HTTP servers but not SSE ones, as Codex does.
+    let (host, rec) = fake_host(temp.path(), caps().with_mcp_http(true), script);
+    let req = module_request(
+        &repo,
+        vec![
+            agent_step("any", None, "Go", &[]),
+            agent_step("needs", None, "Go", &["old", "ok"]),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |control, event| {
+        if matches!(event, RunnerEvent::McpServersBlocked { .. }) {
+            control.resolve_gate(GateDecision::Approve { note: None });
+        }
+    });
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+
+    let starts = lock(&rec.starts).clone();
+    assert_eq!(
+        starts.len(),
+        2,
+        "the step that needs it waited before starting"
+    );
+    assert_eq!(server_names(&starts[0]), ["ok"]);
+    assert_eq!(server_names(&starts[1]), ["ok"]);
+    let problems = mcp_problems(&events);
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert_eq!(
+        problems[0].title(),
+        "MCP server 'old' (.agents/mcp_config.json) uses SSE, which Claude doesn't support"
+    );
+    assert!(!problems[0].blocking, "the first step didn't need it");
+    assert!(problems[1].blocking, "the second one did");
+    assert_eq!(blocked(&events), [(1, vec!["old".to_owned()])]);
+    let failed: Vec<(usize, String)> = events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::McpServerFailed { server, reason, .. } => {
+                Some((0, format!("{server}: {reason}")))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failed.len(), 2, "each step records the server's last error");
+    assert_eq!(failed[0].1, "old: uses SSE, which Claude doesn't support");
+    assert!(
+        !notices(&events, 0)
+            .iter()
+            .any(|notice| notice.contains("can't start")),
+        "the host has nothing left to warn about"
+    );
 }
 
 #[test]

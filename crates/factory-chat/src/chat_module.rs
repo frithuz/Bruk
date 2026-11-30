@@ -16,7 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use factory_config::mcp::{McpFailureTracker, McpRuntimeFailure, ResolvedMcpSet, load_project_mcp};
+use factory_config::mcp::{
+    McpFailureTracker, McpProblem, McpRuntimeFailure, ResolvedMcpSet, load_project_mcp,
+    runtime_problem, start_failure_reason,
+};
 use factory_module_api::{
     AgentProviderId, CancelToken,
     agent::{
@@ -26,7 +29,7 @@ use factory_module_api::{
 };
 use factory_modules::{
     HostError, HostSession, SessionEnvironment, SessionEventSink, SessionRequest, TurnOutcome,
-    sandbox_mode,
+    sandbox_mode, unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretRedactor};
 use factory_types::{SSH_AUTH_SOCK_ENV, current_unix_seconds};
@@ -182,7 +185,8 @@ struct RunningTool {
 struct TurnTranscript<'a> {
     tx: &'a mpsc::Sender<ChatEvent>,
     redactor: &'a SecretRedactor,
-    mcp: &'a ResolvedMcpSet,
+    /// The servers the turn's session gets.
+    mcp: ResolvedMcpSet,
     /// The chat's model, for context readings that don't name theirs.
     model: Option<String>,
     /// The reply block shown so far.
@@ -192,14 +196,14 @@ struct TurnTranscript<'a> {
     tools: Vec<RunningTool>,
     mcp_failures: McpFailureTracker,
     /// Servers the chat needs that the agent couldn't start.
-    mcp_blocking: Vec<String>,
+    mcp_blocking: Vec<McpProblem>,
 }
 
 impl<'a> TurnTranscript<'a> {
     fn new(
         tx: &'a mpsc::Sender<ChatEvent>,
         redactor: &'a SecretRedactor,
-        mcp: &'a ResolvedMcpSet,
+        mcp: ResolvedMcpSet,
         model: Option<String>,
     ) -> Self {
         Self {
@@ -300,7 +304,20 @@ impl<'a> TurnTranscript<'a> {
                 server_name,
                 state: McpServerState::Failed,
                 message,
-            } => self.mcp_failure(server_name, message),
+            } => {
+                let reason = start_failure_reason(message.as_deref());
+                self.mcp_failure(server_name, reason, false);
+            }
+            AgentEvent::McpServerStatus {
+                server_name,
+                state: McpServerState::Ready,
+                ..
+            } => {
+                // Its last error clears now rather than once the reply is over.
+                if let Some(server) = self.mcp_failures.ready(&self.mcp, &server_name) {
+                    self.send(ChatEvent::McpServersReady(vec![server]));
+                }
+            }
             AgentEvent::Warning { message } => {
                 self.close_blocks();
                 self.send(ChatEvent::Notice { text: message });
@@ -387,23 +404,42 @@ impl<'a> TurnTranscript<'a> {
     }
 
     /// Records a server the agent failed to start: a problem for the chat (and the server's
-    /// last error), the first time it's reported.
-    fn mcp_failure(&mut self, server: String, message: Option<String>) {
-        let reason = message
-            .map(|message| message.trim().to_owned())
-            .filter(|message| !message.is_empty())
-            .map_or_else(
-                || "failed to start or connect".to_owned(),
-                |message| format!("failed to start: {message}"),
-            );
+    /// last error), the first time it's reported. It stops the turn when the chat's agent needs
+    /// it or when the session couldn't start without it (`blocks_session`).
+    fn mcp_failure(&mut self, server: String, reason: String, blocks_session: bool) {
         let failure = McpRuntimeFailure { server, reason };
-        if let Some(problem) = self.mcp_failures.record(self.mcp, &failure) {
-            if problem.blocking {
-                self.mcp_blocking.push(problem.title());
+        match self.mcp_failures.record(&self.mcp, &failure) {
+            Some(mut problem) => {
+                problem.blocking |= blocks_session;
+                if problem.blocking {
+                    self.mcp_blocking.push(problem.clone());
+                }
+                self.close_blocks();
+                report_mcp_failure(self.tx, self.redactor, problem);
             }
-            self.close_blocks();
-            report_mcp_failure(self.tx, self.redactor, problem);
+            // Reported already, without stopping the session; now it keeps it from starting.
+            None if blocks_session => {
+                if let Some(mut problem) = runtime_problem(&self.mcp, &failure)
+                    && !self.mcp_blocking.iter().any(|p| p.server == problem.server)
+                {
+                    problem.blocking = true;
+                    self.mcp_blocking.push(problem);
+                }
+            }
+            None => {}
         }
+    }
+
+    /// Why the turn stopped for its MCP servers, when it did.
+    fn mcp_blocking_reason(&self) -> Option<String> {
+        if self.mcp_blocking.is_empty() {
+            return None;
+        }
+        let titles: Vec<String> = self.mcp_blocking.iter().map(McpProblem::title).collect();
+        Some(self.redactor.redact(&format!(
+            "This agent can't run without its MCP servers: {}",
+            titles.join("; ")
+        )))
     }
 }
 
@@ -467,7 +503,7 @@ pub(crate) fn run_module_turn(
     ) else {
         return Ok(failed(&format!("No agent module for {label} is loaded.")));
     };
-    let capabilities = agent.descriptor.capabilities;
+    let capabilities = agent.descriptor.capabilities.clone();
 
     // The project's MCP file, read from the chat's working directory every turn, so the
     // branch's servers apply; the host fills in their `${VAR}`s from the session's environment.
@@ -486,6 +522,18 @@ pub(crate) fn run_module_turn(
         Some(resolved) => resolved.build_redactor_with_internals(std::iter::empty()),
         None => SecretRedactor::empty(),
     });
+    let mut transcript =
+        TurnTranscript::new(tx, &redactor, bundle.mcp.clone(), bundle.model.clone());
+    // Servers the agent can't reach over their transport (Codex and SSE) are the chat's
+    // problems now, and stay out of its session so they don't hold up the others.
+    for failure in unreachable_mcp_servers(&agent.descriptor, &transcript.mcp) {
+        let server = failure.server.clone();
+        transcript.mcp_failure(failure.server, failure.reason, false);
+        transcript.mcp.leave_out(&[server]);
+    }
+    if let Some(reason) = transcript.mcp_blocking_reason() {
+        return Ok(failed(&reason));
+    }
 
     let mut resume = request.resumable_session_id();
     if resume.is_some() && !capabilities.supports_session_load {
@@ -501,7 +549,7 @@ pub(crate) fn run_module_turn(
     )
     .with_isolated_worktree(request.worktree.is_some())
     .with_repo_instructions(bundle.include_repo_instructions)
-    .with_mcp_servers(bundle.mcp.clone())
+    .with_mcp_servers(transcript.mcp.clone())
     .with_environment(session_environment(request, resolved.as_ref()))
     .with_redactor(Arc::clone(&redactor))
     .with_project_id(request.project_id)
@@ -526,7 +574,6 @@ pub(crate) fn run_module_turn(
         session_request = session_request.with_additional_dir(attachments_dir);
     }
 
-    let mut transcript = TurnTranscript::new(tx, &redactor, &bundle.mcp, bundle.model.clone());
     let (signals, rx) = mpsc::channel::<Signal>();
     let events = signals.clone();
     let sink: Arc<dyn SessionEventSink> = Arc::new(move |event: AgentEvent| {
@@ -555,16 +602,29 @@ pub(crate) fn run_module_turn(
             if let HostError::Agent(AgentError::McpServerFailed {
                 server_name,
                 message,
-                ..
+                blocks_session,
             }) = &err
             {
-                transcript.mcp_failure(server_name.clone(), Some(message.clone()));
+                transcript.mcp_failure(
+                    server_name.clone(),
+                    start_failure_reason(Some(message)),
+                    *blocks_session,
+                );
+            }
+            if let Some(reason) = transcript.mcp_blocking_reason() {
+                return Ok(failed(&reason));
             }
             return Ok(failed(
                 &redactor.redact(&format!("Couldn't start {label}: {err}")),
             ));
         }
     };
+    if let Some(reason) = transcript.mcp_blocking_reason() {
+        // A server the chat needs failed while the session opened: don't let the agent start.
+        transcript.close_blocks();
+        session.close();
+        return Ok(failed(&reason));
+    }
     if let Some(text) = request.session_left_behind() {
         let _ = tx.send(ChatEvent::Notice { text });
     }
@@ -664,10 +724,14 @@ pub(crate) fn run_module_turn(
             if let HostError::Agent(AgentError::McpServerFailed {
                 server_name,
                 message,
-                ..
+                blocks_session,
             }) = &err
             {
-                transcript.mcp_failure(server_name.clone(), Some(message.clone()));
+                transcript.mcp_failure(
+                    server_name.clone(),
+                    start_failure_reason(Some(message)),
+                    *blocks_session,
+                );
             }
             let failure = match err {
                 _ if stopped => None,
@@ -704,13 +768,10 @@ pub(crate) fn run_module_turn(
     if stopped {
         return Ok((ChatSessionStatus::Stopped, None));
     }
-    if !transcript.mcp_blocking.is_empty() {
-        return Ok(failed(&redactor.redact(&format!(
-            "This agent lost MCP servers it needs: {}",
-            transcript.mcp_blocking.join("; ")
-        ))));
+    if let Some(reason) = transcript.mcp_blocking_reason() {
+        return Ok(failed(&reason));
     }
-    let servers = transcript.mcp_failures.healthy(&bundle.mcp);
+    let servers = transcript.mcp_failures.healthy(&transcript.mcp);
     if !servers.is_empty() {
         let _ = tx.send(ChatEvent::McpServersReady(servers));
     }
