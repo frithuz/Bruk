@@ -844,8 +844,12 @@ done
         assert!(!app.screen().shows("Managed Git Worktree"));
 
         // 1. Expand "Launch & CLI" and configure CLI flags.
-        app.press("id:prefs-codex-spawn-section-cli-flags").unwrap();
-        app.wait_for("Managed Git Worktree").unwrap();
+        expand_section(
+            &mut app,
+            "id:prefs-codex-spawn-section-cli-flags",
+            "Launch & CLI",
+            "Managed Git Worktree",
+        );
 
         app.press("id:prefs-codex-spawn-cli-sandbox-workspace-write")
             .unwrap();
