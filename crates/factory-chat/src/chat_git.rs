@@ -18,7 +18,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use factory_github::github_intake::{GitHubAuth, resolve_gh_binary};
+use factory_github::github_intake::{GitHubAuth, disable_gh_debug_output, resolve_gh_binary};
 use factory_secrets::SecretRedactor;
 use factory_types::{
     DiffFileChange, DiffLine, DiffLineKind, SSH_AUTH_SOCK_ENV, parse_unified_diff,
@@ -356,6 +356,7 @@ pub fn open_chat_pull_request(
     };
 
     let mut pr_cmd = Command::new(gh_bin);
+    disable_gh_debug_output(&mut pr_cmd);
     pr_cmd.current_dir(&request.working_dir).args([
         "pr",
         "create",
@@ -386,7 +387,12 @@ pub fn open_chat_pull_request(
         .output()
         .map_err(|err| ChatGitError::CommandFailed(format!("couldn't run gh pr create: {err}")))?;
     if !pr_out.status.success() {
-        let stderr = String::from_utf8_lossy(&pr_out.stderr);
+        let redactor = request
+            .github_auth
+            .as_ref()
+            .map(GitHubAuth::redactor)
+            .unwrap_or_default();
+        let stderr = redactor.redact(&String::from_utf8_lossy(&pr_out.stderr));
         return Err(ChatGitError::CommandFailed(
             last_lines(&stderr, 4).unwrap_or_else(|| "gh pr create failed".to_owned()),
         ));
@@ -876,6 +882,7 @@ fn merged_pull_request_url(
     github: &GitHubPullRequestLookup,
 ) -> Option<String> {
     let mut cmd = Command::new(&github.gh_binary);
+    disable_gh_debug_output(&mut cmd);
     cmd.current_dir(project_root)
         .args([
             "pr",
@@ -899,10 +906,14 @@ fn merged_pull_request_url(
     }
     let output = cmd.output().ok()?;
     if !output.status.success() {
+        let stderr = github
+            .github_auth
+            .redactor()
+            .redact(&String::from_utf8_lossy(&output.stderr));
         log::debug!(
             target: "bruk::chat",
             "chat.git.pr_lookup_failed branch={branch} err={}",
-            last_lines(&String::from_utf8_lossy(&output.stderr), 2).unwrap_or_default()
+            last_lines(&stderr, 2).unwrap_or_default()
         );
         return None;
     }
@@ -1618,6 +1629,57 @@ mod tests {
         // Confirm branch was pushed to bare origin.
         let remote_heads = git_output(&bare, &["branch", "--list"]).unwrap();
         assert!(remote_heads.contains("agent/chat-pr"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_pull_request_never_shows_the_personal_token() {
+        let temp = TempDir::new().unwrap();
+        let bare = temp.path().join("origin.git");
+        fs::create_dir_all(&bare).unwrap();
+        git_output(&bare, &["init", "--bare"]).unwrap();
+
+        let repo = temp.path().join("repo");
+        init_git_repo(&repo);
+        git_output(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]).unwrap();
+        git_output(&repo, &["push", "-u", "origin", "main"]).unwrap();
+
+        let worktree = temp.path().join("wt");
+        add_worktree(&repo, &worktree, "agent/chat-pr-fail");
+        fs::write(worktree.join("README.md"), "hello\npr\n").unwrap();
+        commit_chat_changes(&worktree, "Add PR line", None).unwrap();
+
+        let bin_dir = temp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let gh_bin = bin_dir.join("gh");
+        fs::write(
+            &gh_bin,
+            "#!/bin/sh\necho \"HTTP 403: token $GH_TOKEN can't create pull requests\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&gh_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let token = "ghp_leaky_secret_1234567890";
+        let err = open_chat_pull_request(&ChatPullRequestRequest {
+            working_dir: worktree,
+            branch: "agent/chat-pr-fail".to_owned(),
+            base_branch: Some("main".to_owned()),
+            title: "Add PR line".to_owned(),
+            body: "Summary from chat".to_owned(),
+            draft: false,
+            github_auth: Some(GitHubAuth::PersonalToken(token.to_owned())),
+            gh_binary: Some(gh_bin),
+            ssh_auth_sock: None,
+            path_env: None,
+        })
+        .unwrap_err()
+        .to_string();
+
+        assert!(!err.contains(token), "{err}");
+        assert!(
+            err.contains("token [secret:GH_TOKEN] can't create"),
+            "{err}"
+        );
     }
 
     fn commit_file(dir: &Path, name: &str, contents: &str, message: &str) -> String {

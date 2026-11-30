@@ -1084,6 +1084,7 @@ dependencies = [
 name = "factory-github"
 version = "0.0.0"
 dependencies = [
+ "factory-secrets",
  "factory-types",
  "log",
  "serde",

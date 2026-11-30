@@ -26,8 +26,8 @@ use factory_config::{
     mcp::{McpOrigin, McpProblem, load_project_mcp},
 };
 use factory_github::github_intake::{
-    GitHubAuth, add_github_issue_label, comment_on_github_issue, remove_github_issue_label,
-    resolve_gh_binary,
+    GitHubAuth, add_github_issue_label, comment_on_github_issue, disable_gh_debug_output,
+    remove_github_issue_label, resolve_gh_binary,
 };
 use factory_module_api::CancelToken;
 use factory_secrets::{
@@ -1870,6 +1870,7 @@ fn execute_open_pr(
     {
         Ok((gh_bin, branch)) => {
             let mut cmd = Command::new(gh_bin);
+            disable_gh_debug_output(&mut cmd);
             cmd.current_dir(cursor.working_dir)
                 .stdin(Stdio::null())
                 .env("GH_PROMPT_DISABLED", "1")

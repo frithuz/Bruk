@@ -8,6 +8,7 @@ publish.workspace = true
 doctest = false
 
 [dependencies]
+factory-secrets.workspace = true
 factory-types.workspace = true
 log.workspace = true
 serde.workspace = true

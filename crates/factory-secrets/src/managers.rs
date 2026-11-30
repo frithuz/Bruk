@@ -596,6 +596,26 @@ fn classify_op_stderr(manager_id: &str, stderr: &str, single_ref: Option<&str>) 
         .to_owned();
     let lower = stderr.to_ascii_lowercase();
 
+    // Not-found first: `op` quotes the vault, item or field name the user chose, and a name
+    // such as "Blocked", "Service Account Keys" or "Stripe 401" would otherwise match the
+    // rate-limit, auth or locked keywords below and send the user to fix the wrong thing.
+    if lower.contains("isn't a vault")
+        || lower.contains("isn't an item")
+        || lower.contains("isn't a field")
+        || lower.contains("does not have a field")
+        || lower.contains("could not find")
+        || lower.contains("not found")
+        || lower.contains("no item")
+        || lower.contains("404")
+    {
+        return SecretFailure::ReferenceNotFound {
+            secret_id: String::new(),
+            name: single_ref.unwrap_or("").to_owned(),
+            manager: manager_id.to_owned(),
+            detail: first_line,
+        };
+    }
+
     if lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests")
     {
         return SecretFailure::ManagerAuthFailed {
@@ -625,22 +645,6 @@ fn classify_op_stderr(manager_id: &str, stderr: &str, single_ref: Option<&str>) 
         || lower.contains("authorization prompt")
     {
         return SecretFailure::ManagerLocked {
-            manager: manager_id.to_owned(),
-            detail: first_line,
-        };
-    }
-    if lower.contains("isn't a vault")
-        || lower.contains("isn't an item")
-        || lower.contains("isn't a field")
-        || lower.contains("does not have a field")
-        || lower.contains("could not find")
-        || lower.contains("not found")
-        || lower.contains("no item")
-        || lower.contains("404")
-    {
-        return SecretFailure::ReferenceNotFound {
-            secret_id: String::new(),
-            name: single_ref.unwrap_or("").to_owned(),
             manager: manager_id.to_owned(),
             detail: first_line,
         };
@@ -1218,6 +1222,50 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn op_not_found_errors_win_over_names_that_look_like_auth_or_lock_errors() {
+        let not_found = [
+            r#"[ERROR] 2026/11/30 14:02:11 "Blocked" isn't a vault in this account. Specify the vault with its ID or name."#,
+            r#"[ERROR] 2026/11/30 14:02:11 "Service Account Keys" isn't an item in the "Eng" vault. Specify the item with its UUID, name, or domain."#,
+            r#"[ERROR] 2026/11/30 14:02:11 "Stripe 401" isn't an item in the "Rate 429" vault."#,
+            r#"[ERROR] 2026/11/30 14:02:11 item "Sign in token" does not have a field "Unauthorized""#,
+            "[ERROR] 2026/11/30 14:02:11 could not find item Locked Box in vault Eng",
+        ];
+        for stderr in not_found {
+            match classify_op_stderr("op", stderr, Some("op://Eng/Item/field")) {
+                SecretFailure::ReferenceNotFound {
+                    name,
+                    manager,
+                    detail,
+                    ..
+                } => {
+                    assert_eq!(name, "op://Eng/Item/field");
+                    assert_eq!(manager, "op");
+                    assert_eq!(detail, stderr);
+                }
+                other => panic!("{stderr:?} classified as {other:?}"),
+            }
+        }
+
+        // Without a not-found message, the other groups still classify as before.
+        assert!(matches!(
+            classify_op_stderr("op", "[ERROR] (429) Too Many Requests", None),
+            SecretFailure::ManagerAuthFailed { detail, .. } if detail.starts_with("1Password rate limit reached")
+        ));
+        assert!(matches!(
+            classify_op_stderr("op", "[ERROR] (401) Unauthorized: invalid service account token", None),
+            SecretFailure::ManagerAuthFailed { detail, .. } if !detail.contains("rate limit")
+        ));
+        assert!(matches!(
+            classify_op_stderr(
+                "op",
+                "[ERROR] You are not currently signed in. Please run `op signin --help`",
+                None
+            ),
+            SecretFailure::ManagerLocked { .. }
+        ));
+    }
+
     fn write_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
         let path = dir.join(name);
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();

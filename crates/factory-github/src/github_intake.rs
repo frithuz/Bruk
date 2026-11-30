@@ -17,12 +17,19 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use factory_secrets::SecretRedactor;
+
 /// Default executable filename searched on `PATH`.
 #[cfg(windows)]
 pub const GH_BINARY_NAME: &str = "gh.exe";
 /// Default executable filename searched on `PATH`.
 #[cfg(not(windows))]
 pub const GH_BINARY_NAME: &str = "gh";
+
+/// Environment variables that turn on `gh`'s verbose output. `GH_DEBUG=api` writes the HTTP
+/// traffic, request headers included, to stderr, and `gh` falls back to the older `DEBUG` when
+/// `GH_DEBUG` is unset, so both are kept away from every `gh` Bruk spawns.
+pub const GH_DEBUG_ENV_VARS: [&str; 2] = ["GH_DEBUG", "DEBUG"];
 
 /// Label added to GitHub issues while an agent run is active.
 pub const AGENT_WORKING_LABEL: &str = "agent-working";
@@ -38,6 +45,19 @@ pub enum GitHubAuth {
     GitHubCli,
     /// Authenticate a single invocation with a per-project personal access token via `GH_TOKEN`.
     PersonalToken(String),
+}
+
+impl GitHubAuth {
+    /// A redactor for whatever this auth hands to `gh`: the personal access token, or nothing
+    /// for the user's own `gh` login, whose token Bruk never sees.
+    pub fn redactor(&self) -> SecretRedactor {
+        match self {
+            Self::GitHubCli => SecretRedactor::empty(),
+            Self::PersonalToken(token) => {
+                SecretRedactor::from_raw_pairs([("GH_TOKEN".to_owned(), token.clone())])
+            }
+        }
+    }
 }
 
 /// Errors returned while resolving `gh`, syncing GitHub issues, or updating an issue.
@@ -870,8 +890,18 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Keeps `gh`'s verbose output off for `cmd`, whatever the user's environment says, so its
+/// stderr never carries request headers or tokens.
+pub fn disable_gh_debug_output(cmd: &mut Command) -> &mut Command {
+    for var in GH_DEBUG_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
 fn build_gh_command(binary: &Path, auth: &GitHubAuth) -> Result<Command, GitHubIntakeError> {
     let mut cmd = Command::new(binary);
+    disable_gh_debug_output(&mut cmd);
     cmd.env("GH_PROMPT_DISABLED", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -891,14 +921,22 @@ fn build_gh_command(binary: &Path, auth: &GitHubAuth) -> Result<Command, GitHubI
     Ok(cmd)
 }
 
-fn classify_gh_failure(command: &str, stderr: &str, stdout: &str) -> GitHubIntakeError {
+/// Turns a failed `gh` run into an error. The output is redacted first, since the error is
+/// both logged and shown to the user.
+fn classify_gh_failure(
+    command: &str,
+    stderr: &str,
+    stdout: &str,
+    redactor: &SecretRedactor,
+) -> GitHubIntakeError {
     let raw = if !stderr.trim().is_empty() {
-        stderr.trim()
+        stderr
     } else if !stdout.trim().is_empty() {
-        stdout.trim()
+        stdout
     } else {
         "command exited with a non-zero status"
     };
+    let raw = redactor.redact(raw);
     let compact = raw
         .lines()
         .map(str::trim)
@@ -1131,6 +1169,7 @@ pub fn fetch_github_open_issues_with_filter(
             "gh issue list",
             &String::from_utf8_lossy(&output.stderr),
             &String::from_utf8_lossy(&output.stdout),
+            &auth.redactor(),
         );
         log::warn!(
             "github.issues.fetch_failed repo={normalized_repo} elapsed_ms={} err={err}",
@@ -1188,6 +1227,7 @@ pub fn add_github_issue_label(
             "gh issue edit",
             &String::from_utf8_lossy(&output.stderr),
             &String::from_utf8_lossy(&output.stdout),
+            &auth.redactor(),
         );
         log::warn!(
             "github.label.add_failed repo={normalized_repo} issue=#{issue_number} label={:?} err={err}",
@@ -1235,6 +1275,7 @@ pub fn remove_github_issue_label(
             "gh issue edit",
             &String::from_utf8_lossy(&output.stderr),
             &String::from_utf8_lossy(&output.stdout),
+            &auth.redactor(),
         );
         log::warn!(
             "github.label.remove_failed repo={normalized_repo} issue=#{issue_number} label={:?} err={err}",
@@ -1282,6 +1323,7 @@ pub fn comment_on_github_issue(
             "gh issue comment",
             &String::from_utf8_lossy(&output.stderr),
             &String::from_utf8_lossy(&output.stdout),
+            &auth.redactor(),
         );
         log::warn!("github.comment.failed repo={normalized_repo} issue=#{issue_number} err={err}");
         return Err(err);
@@ -1597,5 +1639,57 @@ exit 0
             "origin · git@github.com:octocat/hello-world.git"
         );
         assert_eq!(detected.github_repo.as_deref(), Some("octocat/hello-world"));
+    }
+
+    #[test]
+    fn gh_commands_never_inherit_debug_output() {
+        let cmd = build_gh_command(
+            Path::new("gh"),
+            &GitHubAuth::PersonalToken("ghp_token_1234567890".to_owned()),
+        )
+        .unwrap();
+        let envs: Vec<_> = cmd.get_envs().collect();
+        for var in GH_DEBUG_ENV_VARS {
+            assert!(
+                envs.contains(&(OsStr::new(var), None)),
+                "{var} is not removed: {envs:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_gh_commands_redact_the_personal_token() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let bin_dir = temp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let gh_path = bin_dir.join("gh");
+        fs::write(
+            &gh_path,
+            "#!/bin/sh\necho \"HTTP 403: token $GH_TOKEN can't do that\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&gh_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let token = "ghp_leaky_secret_1234567890";
+        let auth = GitHubAuth::PersonalToken(token.to_owned());
+        let path_env = Some(bin_dir.as_os_str());
+        let errors = [
+            fetch_github_open_issues("acme/demo", &auth, path_env).unwrap_err(),
+            add_github_issue_label("acme/demo", 7, "bug", &auth, path_env).unwrap_err(),
+            remove_github_issue_label("acme/demo", 7, "bug", &auth, path_env).unwrap_err(),
+            comment_on_github_issue("acme/demo", 7, "hi", &auth, path_env).unwrap_err(),
+        ];
+        for err in errors {
+            let message = err.to_string();
+            assert!(!message.contains(token), "{message}");
+            assert!(
+                message.contains("token [secret:GH_TOKEN] can't do that"),
+                "{message}"
+            );
+        }
     }
 }
