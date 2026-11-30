@@ -41,4 +41,4 @@ nodes:
     name: Review and open PR
     uses: review-and-open-pr
     with:
-      summary: "{{ inputs.prompt }}"
+      summary: "{{ inputs.run.title }}"

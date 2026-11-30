@@ -250,6 +250,18 @@ pub struct ProjectWorkQueue {
     unmatched_details: BTreeMap<u32, (String, String)>,
     #[serde(default)]
     skipped_issue_numbers: Vec<u32>,
+    /// Issues people queued themselves from Unmatched. Syncs keep them queued even when they
+    /// don't pass the intake filters or come from an author the project doesn't trust.
+    #[serde(default)]
+    manually_queued_issue_numbers: Vec<u32>,
+    /// Whether only issues opened by the repository's owner, members and collaborators are
+    /// queued. Anyone else's issues wait in Unmatched, where people can still queue them.
+    #[serde(default = "trusted_authors_only_by_default")]
+    pub trusted_authors_only: bool,
+}
+
+fn trusted_authors_only_by_default() -> bool {
+    true
 }
 
 impl ProjectWorkQueue {
@@ -273,6 +285,8 @@ impl ProjectWorkQueue {
             issue_snapshots: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
             skipped_issue_numbers: Vec::new(),
+            manually_queued_issue_numbers: Vec::new(),
+            trusted_authors_only: true,
         }
     }
 
@@ -503,6 +517,8 @@ impl ProjectWorkQueue {
             issue_snapshots: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
             skipped_issue_numbers: Vec::new(),
+            manually_queued_issue_numbers: Vec::new(),
+            trusted_authors_only: true,
             sync_backlog: vec![
                 WorkQueueItem {
                     issue_number: 340,
@@ -636,6 +652,8 @@ impl ProjectWorkQueue {
             issue_snapshots: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
             skipped_issue_numbers: Vec::new(),
+            manually_queued_issue_numbers: Vec::new(),
+            trusted_authors_only: true,
         }
     }
 
@@ -733,6 +751,8 @@ impl ProjectWorkQueue {
             issue_snapshots: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
             skipped_issue_numbers: Vec::new(),
+            manually_queued_issue_numbers: Vec::new(),
+            trusted_authors_only: true,
         }
     }
 
@@ -802,6 +822,8 @@ impl ProjectWorkQueue {
             issue_snapshots: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
             skipped_issue_numbers: Vec::new(),
+            manually_queued_issue_numbers: Vec::new(),
+            trusted_authors_only: true,
         }
     }
 
@@ -956,12 +978,19 @@ impl ProjectWorkQueue {
     /// Evaluates project-level intake filters against `issue`.
     ///
     /// Returns `None` when `issue` passes all filters (or when `server_filtered` already satisfied
-    /// server-side clauses), or `Some(reason)` describing the first failing clause.
+    /// server-side clauses), or `Some(reason)` describing why it doesn't: an author the project
+    /// doesn't trust, or the first failing clause.
     fn first_intake_filter_failure(
         &self,
         issue: &GitHubIssue,
         server_filtered: bool,
     ) -> Option<String> {
+        if self.trusted_authors_only && !issue.author_is_trusted() {
+            return Some(match issue.author.as_deref() {
+                Some(author) => format!("Opened by @{author}, who isn't a member or collaborator"),
+                None => "Opened by someone who isn't a member or collaborator".to_owned(),
+            });
+        }
         for clause in self.effective_intake_filter_clauses() {
             match clause.matches_locally(issue) {
                 Some(true) => {}
@@ -994,6 +1023,7 @@ impl ProjectWorkQueue {
             url: String::new(),
             state: "OPEN".to_owned(),
             updated_at: None,
+            author_association: None,
         };
         self.match_workflow_for_issue(&synthetic)
     }
@@ -1069,16 +1099,20 @@ impl ProjectWorkQueue {
             .unwrap_or_else(|| "issue".to_owned())
     }
 
-    /// Applies a live [`GitHubSyncSnapshot`] (including server-side `--search` results) to this queue.
+    /// Applies a live [`GitHubSyncSnapshot`] (including GitHub search results) to this queue. An
+    /// incomplete snapshot removes nothing from Ready for agents, since an issue it lacks may only
+    /// be past where the sync stopped reading.
     pub fn apply_github_snapshot(&mut self, snapshot: &GitHubSyncSnapshot) -> GitHubIntakeDiff {
         self.apply_github_issues_internal(
             &snapshot.repo,
             &snapshot.open_issues,
             snapshot.server_filtered,
+            snapshot.complete,
         )
     }
 
-    /// Applies a live open-issues slice from GitHub to this work queue.
+    /// Applies a live open-issues slice from GitHub to this work queue, taking it to be every
+    /// open issue.
     ///
     /// Preserves in-flight items (`InProgress`, `NeedsYou`, `DoneThisWeek`), ad-hoc items,
     /// manual workflow overrides, and explicitly skipped issue numbers while reconciling
@@ -1088,7 +1122,7 @@ impl ProjectWorkQueue {
         repo_slug: &str,
         issues: &[GitHubIssue],
     ) -> GitHubIntakeDiff {
-        self.apply_github_issues_internal(repo_slug, issues, false)
+        self.apply_github_issues_internal(repo_slug, issues, false, true)
     }
 
     fn apply_github_issues_internal(
@@ -1096,6 +1130,7 @@ impl ProjectWorkQueue {
         repo_slug: &str,
         issues: &[GitHubIssue],
         server_filtered: bool,
+        complete: bool,
     ) -> GitHubIntakeDiff {
         let slug = repo_slug.trim();
         if !slug.is_empty() {
@@ -1103,15 +1138,20 @@ impl ProjectWorkQueue {
         }
         self.tracker_name = "GitHub Issues".to_owned();
 
-        let open_numbers: BTreeSet<u32> = issues.iter().map(|i| i.number).collect();
-
         // Remove ReadyForAgents tracker items that were closed remotely on GitHub (or no longer
-        // match a server-side search filter), keeping ad-hoc and already-active work.
-        self.items.retain(|item| {
-            item.stage != WorkQueueStage::ReadyForAgents
-                || item.label == "ad-hoc"
-                || open_numbers.contains(&item.issue_number)
-        });
+        // match a server-side search filter), keeping ad-hoc and already-active work. Only a
+        // complete list shows that: an issue missing from a truncated one may still be open.
+        if complete {
+            let open_numbers: BTreeSet<u32> = issues.iter().map(|i| i.number).collect();
+            self.items.retain(|item| {
+                item.stage != WorkQueueStage::ReadyForAgents
+                    || item.label == "ad-hoc"
+                    || open_numbers.contains(&item.issue_number)
+            });
+        }
+        let items = &self.items;
+        self.manually_queued_issue_numbers
+            .retain(|num| items.iter().any(|item| item.issue_number == *num));
 
         let mut next_unmatched = Vec::new();
         let mut newly_queued = Vec::new();
@@ -1138,7 +1178,8 @@ impl ProjectWorkQueue {
                     .starts_with("manual override")
                     || self.items[existing_idx]
                         .description
-                        .starts_with("Manually queued");
+                        .starts_with("Manually queued")
+                    || self.manually_queued_issue_numbers.contains(&issue.number);
 
                 self.items[existing_idx].title = issue.title.clone();
                 if !is_manual || !issue.body.trim().is_empty() {
@@ -1421,6 +1462,8 @@ impl ProjectWorkQueue {
         }
 
         let removed = self.items.remove(idx);
+        self.manually_queued_issue_numbers
+            .retain(|num| *num != removed.issue_number);
         if !self.skipped_issue_numbers.contains(&removed.issue_number) {
             self.skipped_issue_numbers.push(removed.issue_number);
         }
@@ -1588,6 +1631,13 @@ impl ProjectWorkQueue {
         let unmatched = self.unmatched_issues.remove(idx);
         self.skipped_issue_numbers
             .retain(|num| *num != unmatched.issue_number);
+        if !self
+            .manually_queued_issue_numbers
+            .contains(&unmatched.issue_number)
+        {
+            self.manually_queued_issue_numbers
+                .push(unmatched.issue_number);
+        }
         let synthetic_issue = self
             .issue_snapshots
             .get(&unmatched.issue_number)
@@ -1605,6 +1655,7 @@ impl ProjectWorkQueue {
                 url: String::new(),
                 state: "OPEN".to_owned(),
                 updated_at: None,
+                author_association: None,
             });
         let primary_label = self.pick_primary_badge(&synthetic_issue);
         let (workflow_name, matched_rule) = self
@@ -1766,6 +1817,7 @@ impl ProjectWorkQueue {
                             url: item.issue_url.clone(),
                             state: "OPEN".to_owned(),
                             updated_at: None,
+                            author_association: None,
                         }
                     });
                 if let Some(rule) = rules_snapshot
@@ -1972,6 +2024,7 @@ mod tests {
                 url: "https://github.com/acme/my-app/issues/10".to_owned(),
                 state: "OPEN".to_owned(),
                 updated_at: None,
+                author_association: Some("MEMBER".to_owned()),
             },
             GitHubIssue {
                 number: 11,
@@ -1986,6 +2039,7 @@ mod tests {
                 url: "https://github.com/acme/my-app/issues/11".to_owned(),
                 state: "OPEN".to_owned(),
                 updated_at: None,
+                author_association: Some("MEMBER".to_owned()),
             },
             GitHubIssue {
                 number: 12,
@@ -2000,6 +2054,7 @@ mod tests {
                 url: "https://github.com/acme/my-app/issues/12".to_owned(),
                 state: "OPEN".to_owned(),
                 updated_at: None,
+                author_association: Some("MEMBER".to_owned()),
             },
         ];
 
@@ -2069,6 +2124,7 @@ mod tests {
                 url: "https://github.com/acme/my-app/issues/201".to_owned(),
                 state: "OPEN".to_owned(),
                 updated_at: None,
+                author_association: Some("MEMBER".to_owned()),
             },
             GitHubIssue {
                 number: 202,
@@ -2083,6 +2139,7 @@ mod tests {
                 url: "https://github.com/acme/my-app/issues/202".to_owned(),
                 state: "OPEN".to_owned(),
                 updated_at: None,
+                author_association: Some("MEMBER".to_owned()),
             },
             GitHubIssue {
                 number: 203,
@@ -2097,6 +2154,7 @@ mod tests {
                 url: "https://github.com/acme/my-app/issues/203".to_owned(),
                 state: "OPEN".to_owned(),
                 updated_at: None,
+                author_association: Some("MEMBER".to_owned()),
             },
             GitHubIssue {
                 number: 204,
@@ -2111,6 +2169,7 @@ mod tests {
                 url: "https://github.com/acme/my-app/issues/204".to_owned(),
                 state: "OPEN".to_owned(),
                 updated_at: None,
+                author_association: Some("MEMBER".to_owned()),
             },
         ];
 
@@ -2130,5 +2189,121 @@ mod tests {
             queue.unmatched_issues[0].reason,
             "Has excluded label blocked"
         );
+    }
+
+    /// An open issue of acme/my-app labeled agent-ready, opened by `author` with `association`.
+    fn ready_issue(number: u32, author: &str, association: Option<&str>) -> GitHubIssue {
+        GitHubIssue {
+            number,
+            title: format!("Issue {number}"),
+            body: String::new(),
+            labels: vec!["agent-ready".to_owned()],
+            assignees: Vec::new(),
+            author: Some(author.to_owned()),
+            milestone: None,
+            comments_count: 0,
+            created_at: None,
+            url: format!("https://github.com/acme/my-app/issues/{number}"),
+            state: "OPEN".to_owned(),
+            updated_at: None,
+            author_association: association.map(str::to_owned),
+        }
+    }
+
+    fn snapshot(issues: Vec<GitHubIssue>, complete: bool) -> GitHubSyncSnapshot {
+        GitHubSyncSnapshot {
+            repo: "acme/my-app".to_owned(),
+            open_issues: issues,
+            synced_at_unix: 0,
+            search_query: "label:agent-ready".to_owned(),
+            server_filtered: true,
+            complete,
+        }
+    }
+
+    #[test]
+    fn an_incomplete_sync_removes_nothing_from_ready_for_agents() {
+        let mut queue = ProjectWorkQueue::empty("my-app");
+        queue.update_intake_rules(
+            vec![GitHubFilterClause::new(
+                GitHubFilterQualifier::Label,
+                "agent-ready",
+            )],
+            Vec::new(),
+            "Fix issue".to_owned(),
+        );
+        let first = vec![
+            ready_issue(1, "alice", Some("MEMBER")),
+            ready_issue(2, "alice", Some("MEMBER")),
+        ];
+        queue.apply_github_snapshot(&snapshot(first, true));
+        assert_eq!(queue.stage_count(WorkQueueStage::ReadyForAgents), 2);
+
+        // #2 is missing from a sync that stopped early, so it may still be open: it stays.
+        let diff = queue.apply_github_snapshot(&snapshot(
+            vec![ready_issue(1, "alice", Some("MEMBER"))],
+            false,
+        ));
+        assert_eq!(diff.ready_count, 2);
+        assert!(queue.item(2).is_some());
+
+        // A complete sync without #2 means it was closed or stopped matching.
+        let diff = queue.apply_github_snapshot(&snapshot(
+            vec![ready_issue(1, "alice", Some("MEMBER"))],
+            true,
+        ));
+        assert_eq!(diff.ready_count, 1);
+        assert!(queue.item(2).is_none());
+    }
+
+    #[test]
+    fn issues_from_untrusted_authors_wait_in_unmatched_unless_the_project_allows_anyone() {
+        let mut queue = ProjectWorkQueue::empty("my-app");
+        assert!(queue.trusted_authors_only, "on by default");
+        queue.update_intake_rules(Vec::new(), Vec::new(), "Fix issue".to_owned());
+        let issues = vec![
+            ready_issue(1, "owner", Some("OWNER")),
+            ready_issue(2, "collab", Some("COLLABORATOR")),
+            ready_issue(3, "drive-by", Some("CONTRIBUTOR")),
+            ready_issue(4, "stranger", Some("NONE")),
+            ready_issue(5, "unknown", None),
+        ];
+
+        let diff = queue.apply_github_issues("acme/my-app", &issues);
+        assert_eq!(diff.newly_queued, vec![1, 2]);
+        let unmatched: Vec<(u32, &str)> = queue
+            .unmatched_issues
+            .iter()
+            .map(|issue| (issue.issue_number, issue.reason.as_str()))
+            .collect();
+        assert_eq!(
+            unmatched,
+            [
+                (3, "Opened by @drive-by, who isn't a member or collaborator"),
+                (4, "Opened by @stranger, who isn't a member or collaborator"),
+                (5, "Opened by @unknown, who isn't a member or collaborator"),
+            ]
+        );
+
+        // People can still queue one themselves, and it stays queued through later syncs.
+        queue.queue_unmatched_issue(4).unwrap();
+        queue.apply_github_issues("acme/my-app", &issues);
+        assert_eq!(
+            queue.item(4).map(|item| item.stage),
+            Some(WorkQueueStage::ReadyForAgents)
+        );
+
+        // A queued issue whose author turns out not to be trusted goes back to Unmatched.
+        let mut demoted = issues.clone();
+        demoted[1].author_association = Some("CONTRIBUTOR".to_owned());
+        queue.apply_github_issues("acme/my-app", &demoted);
+        assert!(queue.item(2).is_none());
+        assert!(queue.unmatched_issues.iter().any(|i| i.issue_number == 2));
+
+        // With the check off, everyone's issues are queued.
+        queue.trusted_authors_only = false;
+        let diff = queue.apply_github_issues("acme/my-app", &demoted);
+        assert_eq!(diff.newly_queued, vec![2, 3, 5]);
+        assert!(queue.unmatched_issues.is_empty());
     }
 }

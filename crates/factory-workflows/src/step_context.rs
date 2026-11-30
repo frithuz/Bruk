@@ -111,10 +111,11 @@ impl<'a> TemplateRef<'a> {
     }
 }
 
-/// Whether the run input `key` holds text from outside the workflow: the run's prompt, which
-/// carries the issue's text when the run is for an issue, or anything about the issue.
+/// Whether the run input `key` holds text from outside the workflow: the run's prompt and the
+/// task's title (`run.title`), which carry the issue's title when the run is for an issue, or
+/// anything about the issue.
 pub fn is_untrusted_run_input(key: &str) -> bool {
-    key == "prompt" || key == "issue" || key.starts_with("issue.")
+    key == "prompt" || key == "run.title" || key == "issue" || key.starts_with("issue.")
 }
 
 /// The trimmed expressions between `{{` and `}}` in `template`, in order, as

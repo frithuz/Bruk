@@ -254,6 +254,8 @@ mod tests {
             ("echo {{ inputs.issue.number }}", "inputs.issue.number"),
             ("echo {{ issue.number }}", "issue.number"),
             ("echo {{ issue.title }}", "issue.title"),
+            ("echo {{ inputs.run.title }}", "inputs.run.title"),
+            ("echo {{ run.title }}", "run.title"),
             ("echo {{ steps.plan.output }}", "steps.plan.output"),
             ("echo {{steps.run_tests.stderr}}", "steps.run_tests.stderr"),
             (

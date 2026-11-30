@@ -202,6 +202,7 @@ fn issues_and_intake_tab() -> impl IntoElement {
                 draft_rule_label,
                 draft_rule_workflow,
             ))
+            .child(trusted_authors_card())
             .child(auto_start_card())
             .child(update_issue_fieldset())
             .child(settings_messages_strip()),
@@ -1445,6 +1446,48 @@ fn intake_rule_row(order: usize, rule: &ProjectIntakeRule, show_remove: bool) ->
                     },
                 )),
         )
+}
+
+fn trusted_authors_card() -> impl IntoElement {
+    dynamic(|| {
+        let checked = store::active_project_settings().trusted_authors_only;
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(16.0))
+            .px(px(16.0))
+            .py(px(13.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::card_bg())
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap(px(2.0))
+                    .child(
+                        text("Only queue issues from members and collaborators")
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::text_primary()),
+                    )
+                    .child(
+                        text(
+                            "Anyone can open an issue. Issues from others wait in Unmatched, where you can still queue them yourself.",
+                        )
+                        .text_size(px(11.5))
+                        .text_color(palette::text_muted()),
+                    ),
+            )
+            .child(macos_checkbox(
+                "ps-trusted-authors-checkbox",
+                "Only queue issues from members and collaborators",
+                checked,
+                store::toggle_project_trusted_authors_only,
+            ))
+    })
 }
 
 fn auto_start_card() -> impl IntoElement {

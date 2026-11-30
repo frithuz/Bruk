@@ -195,6 +195,10 @@ pub struct ProjectSettings {
     #[serde(default)]
     pub intake_filters: Vec<GitHubFilterClause>,
     pub intake_rules: Vec<ProjectIntakeRule>,
+    /// Whether only issues opened by the repository's owner, members and collaborators are
+    /// queued. On unless turned off, settings saved before it existed included.
+    #[serde(default = "trusted_authors_only_by_default")]
+    pub trusted_authors_only: bool,
     pub max_concurrent_runs: u32,
     pub auto_start_matching_work: bool,
     pub add_working_label: bool,
@@ -244,6 +248,10 @@ pub struct ProjectSettings {
 
     next_rule_id: u64,
     next_env_id: u64,
+}
+
+fn trusted_authors_only_by_default() -> bool {
+    true
 }
 
 /// Reads a saved default provider, falling back to Claude for one Bruk no longer offers (such
@@ -299,6 +307,7 @@ impl ProjectSettings {
             source_error: None,
             intake_filters: Vec::new(),
             intake_rules: Vec::new(),
+            trusted_authors_only: true,
             max_concurrent_runs: 2,
             auto_start_matching_work: false,
             add_working_label: true,
@@ -407,6 +416,7 @@ impl ProjectSettings {
                     workflow_name: "Triage new issues".to_owned(),
                 },
             ],
+            trusted_authors_only: true,
             max_concurrent_runs: 2,
             auto_start_matching_work: true,
             add_working_label: true,
@@ -1042,6 +1052,22 @@ mod tests {
         let saved = serde_json::to_value(&loaded).unwrap();
         assert!(saved.get("mcp_servers").is_none());
         assert!(saved.get("approved_mcp_fingerprint").is_none());
+    }
+
+    #[test]
+    fn settings_saved_before_the_trusted_author_check_load_with_it_on() {
+        let mut json =
+            serde_json::to_value(ProjectSettings::empty("api", "/tmp/api", "main")).unwrap();
+        json.as_object_mut().unwrap().remove("trusted_authors_only");
+
+        let loaded: ProjectSettings = serde_json::from_value(json).unwrap();
+        assert!(loaded.trusted_authors_only);
+
+        let mut anyone = ProjectSettings::empty("api", "/tmp/api", "main");
+        anyone.trusted_authors_only = false;
+        let round_trip: ProjectSettings =
+            serde_json::from_str(&serde_json::to_string(&anyone).unwrap()).unwrap();
+        assert!(!round_trip.trusted_authors_only);
     }
 
     #[test]
