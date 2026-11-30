@@ -232,10 +232,10 @@ impl AgentProvider for CodexAgent {
         }
         if login::PrivateLogin::read(&home.path)
             .map_err(storage_error)?
-            .is_linked()
+            .is_user_login()
         {
-            // Codex caches the account at startup. Restart after unlinking, before authenticate
-            // can write a new key through the user's link.
+            // Codex caches the account at startup. Restart after removing the user's login,
+            // before authenticate can write a new key through their link.
             drop(conn);
             login::prepare_private_sign_in(&home.path).map_err(storage_error)?;
             conn = self.connect(ctx, &home, None, cancel)?;
@@ -256,17 +256,23 @@ impl AgentProvider for CodexAgent {
     fn sign_out(&self, ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
         let cancel = CancelToken::new();
         let home = LockedHome::open(ctx, &cancel)?;
-        // A linked login must be removable even if the adapter cannot currently start.
-        if login::unlink_user_login(&home.path).map_err(storage_error)? {
-            let methods = self
+        // The user's own login, linked or in a file that replaced the link, is only removed, which
+        // works even if the adapter cannot currently start. Codex's logout would revoke it.
+        let mut logged_out = None;
+        login::sign_out(&home.path, self.user_auth_file.as_deref(), || {
+            let conn = self.connect(ctx, &home, None, &cancel)?;
+            conn.logout(&cancel)?;
+            logged_out = Some(conn);
+            Ok(())
+        })?;
+        let methods = match logged_out {
+            Some(conn) => self.methods(&conn),
+            None => self
                 .connect(ctx, &home, None, &cancel)
                 .map(|conn| self.methods(&conn))
-                .unwrap_or_else(|_| vec![login::user_login_method()]);
-            return Ok(AuthStatus::signed_out(methods));
-        }
-        let conn = self.connect(ctx, &home, None, &cancel)?;
-        conn.logout(&cancel)?;
-        Ok(AuthStatus::signed_out(self.methods(&conn)))
+                .unwrap_or_else(|_| vec![login::user_login_method()]),
+        };
+        Ok(AuthStatus::signed_out(methods))
     }
 
     fn open_session(

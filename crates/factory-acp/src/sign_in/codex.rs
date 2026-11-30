@@ -15,10 +15,13 @@
 //!   stops the login and frees the port.
 //! - **An API key** goes in `authenticate`'s `_meta["api-key"].apiKey` ([`sign_in_options`]).
 //! - **The user's own login**: when `~/.codex/auth.json` exists, Bruk links it into its private
-//!   `CODEX_HOME`, never copying it ([`link_user_login`]). Codex's `logout` also revokes the
-//!   tokens with OpenAI, which would sign the user out of their own Codex, so signing out of a
-//!   linked login only removes the link ([`sign_out`]) and Bruk doesn't link it again until it's
-//!   chosen with [`USER_LOGIN`]. Before Codex signs in inside the private home, the link goes
+//!   `CODEX_HOME`, never copying it ([`link_user_login`]), and records that the private home's
+//!   login came from there. Codex's `logout` also revokes the tokens with OpenAI, which would sign
+//!   the user out of their own Codex, so signing out of the user's login only removes it from the
+//!   private home ([`sign_out`]) and Bruk doesn't link it again until it's chosen with
+//!   [`USER_LOGIN`]. That holds after Codex has saved refreshed tokens by renaming a new file over
+//!   the link ([`PrivateLogin::ReplacedLink`]), and for any file holding the user's tokens
+//!   ([`holds_user_login`]). Before Codex signs in inside the private home, the link goes
 //!   ([`prepare_private_sign_in`]): a new login would otherwise be written through it into the
 //!   user's file. Codex reads the login when it starts, so start a new connection after linking
 //!   or unlinking.
@@ -57,6 +60,10 @@ pub const AUTH_FILE: &str = "auth.json";
 
 /// Left in the private home when the user signs out of a linked login, so it isn't linked again.
 const UNLINKED_MARKER: &str = ".bruk-user-login-unlinked";
+
+/// Left in the private home once Bruk has linked the user's login there, so a file that later
+/// takes the link's place is still known to be theirs. Only a sign-in of Bruk's own removes it.
+const SOURCE_MARKER: &str = ".bruk-user-login-linked";
 
 /// How Bruk draws one of Codex's methods (or [`USER_LOGIN`]); `None` for one it doesn't offer.
 pub fn method_kind(method_id: &str) -> Option<AuthMethodKind> {
@@ -174,6 +181,9 @@ pub enum PrivateLogin {
     None,
     /// A link to the user's own login at `target`.
     Linked { target: PathBuf },
+    /// The user's own login in a file that took the link's place: Codex may save refreshed tokens
+    /// by renaming a new file over the link. It's still theirs, so signing out only removes it.
+    ReplacedLink,
     /// Bruk's own login, signed in inside the private home.
     Own,
 }
@@ -186,36 +196,81 @@ impl PrivateLogin {
             Ok(meta) if meta.file_type().is_symlink() => Ok(Self::Linked {
                 target: fs::read_link(&path)?,
             }),
+            Ok(_) if codex_home.join(SOURCE_MARKER).try_exists()? => Ok(Self::ReplacedLink),
             Ok(_) => Ok(Self::Own),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::None),
             Err(err) => Err(err),
         }
     }
 
-    pub fn is_linked(&self) -> bool {
-        matches!(self, Self::Linked { .. })
+    /// Whether this is the user's own login: the link, or a file that replaced it.
+    pub fn is_user_login(&self) -> bool {
+        matches!(self, Self::Linked { .. } | Self::ReplacedLink)
     }
+}
+
+/// Whether `codex_home`'s login is the user's own, which signing out must only remove: the link,
+/// a file that replaced it, or a file holding the same login as `user_auth_file` that Bruk has no
+/// record of linking (a version before it kept that record could leave one).
+pub fn holds_user_login(codex_home: &Path, user_auth_file: Option<&Path>) -> io::Result<bool> {
+    Ok(match PrivateLogin::read(codex_home)? {
+        PrivateLogin::Own => {
+            user_auth_file.is_some_and(|file| same_login(&codex_home.join(AUTH_FILE), file))
+        }
+        login => login.is_user_login(),
+    })
+}
+
+/// Whether `file` holds the login in the user's `user_auth_file`: the same bytes, or the same
+/// refresh token, which a refresh can keep while it renews the other tokens.
+fn same_login(file: &Path, user_auth_file: &Path) -> bool {
+    let (Ok(ours), Ok(theirs)) = (fs::read(file), fs::read(user_auth_file)) else {
+        return false;
+    };
+    if ours == theirs {
+        return true;
+    }
+    let refresh_token = |bytes: &[u8]| {
+        serde_json::from_slice::<Value>(bytes)
+            .ok()?
+            .pointer("/tokens/refresh_token")?
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+    };
+    refresh_token(&ours).is_some_and(|token| refresh_token(&theirs) == Some(token))
 }
 
 /// Links the user's login (`user_auth_file`) into `codex_home`, as Bruk does before starting
 /// Codex: unless the private home has a login of its own, or the user signed out of the link
-/// here. A link whose target has gone is removed. Never copies the file: with a link there's one
-/// set of tokens, which Codex refreshes in the user's own file.
+/// here. A link whose target has gone is removed, and so is a file that replaced it. Never copies
+/// the file: with a link there's one set of tokens, which Codex refreshes in the user's own file.
 pub fn link_user_login(codex_home: &Path, user_auth_file: &Path) -> io::Result<PrivateLogin> {
-    let current = PrivateLogin::read(codex_home)?;
+    let mut current = PrivateLogin::read(codex_home)?;
+    if current == PrivateLogin::Own && same_login(&codex_home.join(AUTH_FILE), user_auth_file) {
+        // The user's login in a file Bruk has no record of linking: theirs, not Bruk's own.
+        record_source(codex_home)?;
+        current = PrivateLogin::ReplacedLink;
+    }
     if current == PrivateLogin::Own || codex_home.join(UNLINKED_MARKER).exists() {
         return Ok(current);
     }
     if !user_auth_file.is_file() {
-        if current.is_linked() {
+        if current.is_user_login() {
             fs::remove_file(codex_home.join(AUTH_FILE))?;
         }
         return Ok(PrivateLogin::None);
     }
-    if matches!(&current, PrivateLogin::Linked { target } if target == user_auth_file) {
-        return Ok(current);
+    match &current {
+        // A link made before Bruk recorded where its login came from gets the record now.
+        PrivateLogin::Linked { target } if target == user_auth_file => {
+            record_source(codex_home)?;
+            Ok(current)
+        }
+        // Linking again would drop the file, whose tokens may be newer than the user's.
+        PrivateLogin::ReplacedLink => Ok(current),
+        _ => replace_with_link(codex_home, user_auth_file),
     }
-    replace_with_link(codex_home, user_auth_file)
 }
 
 /// Links the user's login because they chose [`USER_LOGIN`], also after they signed out of the
@@ -233,28 +288,41 @@ pub fn use_user_login(codex_home: &Path, user_auth_file: &Path) -> io::Result<Pr
             format!("there's no Codex login in {}", user_auth_file.display()),
         ));
     }
-    match fs::remove_file(codex_home.join(UNLINKED_MARKER)) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-        _ => {}
-    }
+    remove_if_present(&codex_home.join(UNLINKED_MARKER))?;
     replace_with_link(codex_home, user_auth_file)
 }
 
 fn replace_with_link(codex_home: &Path, user_auth_file: &Path) -> io::Result<PrivateLogin> {
     fs::create_dir_all(codex_home)?;
     let staged = codex_home.join(".auth.json.bruk-link");
-    match fs::remove_file(&staged) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-        _ => {}
-    }
+    remove_if_present(&staged)?;
     symlink(user_auth_file, &staged)?;
-    if let Err(err) = fs::rename(&staged, codex_home.join(AUTH_FILE)) {
+    // Record where the login comes from first, so the link is never in place without the record.
+    let linked =
+        record_source(codex_home).and_then(|()| fs::rename(&staged, codex_home.join(AUTH_FILE)));
+    if let Err(err) = linked {
         let _ = fs::remove_file(&staged);
         return Err(err);
     }
     Ok(PrivateLogin::Linked {
         target: user_auth_file.to_owned(),
     })
+}
+
+/// Records that the private home's login is the user's, for [`PrivateLogin::ReplacedLink`].
+fn record_source(codex_home: &Path) -> io::Result<()> {
+    let marker = codex_home.join(SOURCE_MARKER);
+    if marker.try_exists()? {
+        return Ok(());
+    }
+    fs::write(marker, b"")
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(unix)]
@@ -270,10 +338,11 @@ fn symlink(_target: &Path, _link: &Path) -> io::Result<()> {
     ))
 }
 
-/// Removes the link to the user's login, and remembers not to link it again until it's chosen
-/// with [`USER_LOGIN`]. Says whether there was a link. Leaves a login of Bruk's own alone.
-pub fn unlink_user_login(codex_home: &Path) -> io::Result<bool> {
-    if !PrivateLogin::read(codex_home)?.is_linked() {
+/// Removes the user's login from the private home ([`holds_user_login`], with `user_auth_file`
+/// to compare against) without revoking it, and remembers not to link it again until it's chosen
+/// with [`USER_LOGIN`]. Says whether there was one. Leaves a login of Bruk's own alone.
+pub fn unlink_user_login(codex_home: &Path, user_auth_file: Option<&Path>) -> io::Result<bool> {
+    if !holds_user_login(codex_home, user_auth_file)? {
         return Ok(false);
     }
     fs::write(codex_home.join(UNLINKED_MARKER), b"")?;
@@ -283,32 +352,36 @@ pub fn unlink_user_login(codex_home: &Path) -> io::Result<bool> {
 
 /// Gets the private home ready for signing in with one of Codex's own methods: removes a link to
 /// the user's login, so the new login lands in the private home rather than being written through
-/// the link into the user's file.
+/// the link into the user's file, and forgets that the private home's login was the user's.
 pub fn prepare_private_sign_in(codex_home: &Path) -> io::Result<()> {
     fs::create_dir_all(codex_home)?;
-    if !unlink_user_login(codex_home)? {
+    if !unlink_user_login(codex_home, None)? {
         // A private keyring login has no auth.json. Remember the choice even when
         // the user has no CLI login yet, so a later one cannot shadow it.
         fs::write(codex_home.join(UNLINKED_MARKER), b"")?;
     }
-    Ok(())
+    // The login signed in from here is Bruk's own.
+    remove_if_present(&codex_home.join(SOURCE_MARKER))
 }
 
 /// How [`sign_out`] signed out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum SignedOut {
-    /// The link to the user's login was removed. They're still signed in to their own Codex.
+    /// The user's login was removed from the private home, without `logout`: the link, or a file
+    /// holding their tokens. They're still signed in to their own Codex.
     Unlinked,
     /// Bruk's own login was signed out with ACP `logout`.
     LoggedOut,
 }
 
-/// Signs out. A linked login only loses its link, and `logout` isn't called: Codex's `logout`
-/// also revokes the tokens with OpenAI, which would sign the user out of their own Codex. Any other
-/// login is signed out with `logout` (usually `|| connection.logout(&cancel)`).
+/// Signs out. The user's own login ([`holds_user_login`], compared against `user_auth_file`) is
+/// only removed from the private home, and `logout` isn't called: Codex's `logout` also revokes
+/// the tokens with OpenAI, which would sign the user out of their own Codex. Any other login is
+/// signed out with `logout` (usually `|| connection.logout(&cancel)`).
 pub fn sign_out(
     codex_home: &Path,
+    user_auth_file: Option<&Path>,
     logout: impl FnOnce() -> Result<(), AgentError>,
 ) -> Result<SignedOut, AgentError> {
     let io = |err: io::Error| {
@@ -317,22 +390,21 @@ pub fn sign_out(
             codex_home.display()
         ))
     };
-    if PrivateLogin::read(codex_home).map_err(io)?.is_linked() {
-        unlink_user_login(codex_home).map_err(io)?;
+    if unlink_user_login(codex_home, user_auth_file).map_err(io)? {
         return Ok(SignedOut::Unlinked);
     }
     logout()?;
     Ok(SignedOut::LoggedOut)
 }
 
-/// The status for Bruk: a login linked from the user's own Codex says so, so the settings page
-/// can tell them that signing out here only unlinks it.
+/// The status for Bruk: the user's own login, linked from their Codex, says so, so the settings
+/// page can tell them that signing out here only unlinks it.
 pub fn auth_status(
     status: &AcpAuthStatus,
     login: &PrivateLogin,
     methods: Vec<AuthMethod>,
 ) -> AuthStatus {
-    let status = super::stored(status.to_auth_status(methods), false, login.is_linked());
+    let status = super::stored(status.to_auth_status(methods), false, login.is_user_login());
     match status {
         AuthStatus::SignedIn {
             method_id: None,
@@ -423,7 +495,7 @@ mod tests {
         let (_dir, user, private) = homes();
         link_user_login(&private, &user).unwrap();
         let logged_out = Cell::new(false);
-        let signed_out = sign_out(&private, || {
+        let signed_out = sign_out(&private, Some(&user), || {
             logged_out.set(true);
             Ok(())
         })
@@ -439,24 +511,125 @@ mod tests {
             PrivateLogin::None
         );
         assert!(
-            use_user_login(&private, &user).unwrap().is_linked(),
+            use_user_login(&private, &user).unwrap().is_user_login(),
             "choosing the user's login links it again"
         );
-        assert!(link_user_login(&private, &user).unwrap().is_linked());
+        assert!(link_user_login(&private, &user).unwrap().is_user_login());
     }
 
     #[test]
     fn bruks_own_login_is_signed_out_with_logout() {
-        let (_dir, _user, private) = homes();
+        let (_dir, user, private) = homes();
         fs::write(private.join(AUTH_FILE), "{}").unwrap();
         let logged_out = Cell::new(false);
-        let signed_out = sign_out(&private, || {
+        let signed_out = sign_out(&private, Some(&user), || {
             logged_out.set(true);
             Ok(())
         })
         .unwrap();
         assert_eq!(signed_out, SignedOut::LoggedOut);
         assert!(logged_out.get());
+    }
+
+    /// Codex saving refreshed tokens the way an atomic write does: a new file renamed over the link.
+    #[cfg(unix)]
+    fn replace_link_with_refreshed_copy(private: &Path) {
+        let staged = private.join("auth.json.tmp");
+        fs::write(&staged, r#"{"tokens":"user, refreshed"}"#).unwrap();
+        fs::rename(&staged, private.join(AUTH_FILE)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_link_is_still_the_users_login_and_is_never_logged_out() {
+        let (_dir, user, private) = homes();
+        link_user_login(&private, &user).unwrap();
+        replace_link_with_refreshed_copy(&private);
+        assert_eq!(
+            PrivateLogin::read(&private).unwrap(),
+            PrivateLogin::ReplacedLink
+        );
+        // Starting Codex again keeps the file, whose tokens may be newer than the user's.
+        assert_eq!(
+            link_user_login(&private, &user).unwrap(),
+            PrivateLogin::ReplacedLink
+        );
+        assert_eq!(
+            fs::read_to_string(private.join(AUTH_FILE)).unwrap(),
+            r#"{"tokens":"user, refreshed"}"#
+        );
+
+        let logged_out = Cell::new(false);
+        let signed_out = sign_out(&private, Some(&user), || {
+            logged_out.set(true);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(signed_out, SignedOut::Unlinked);
+        assert!(!logged_out.get(), "logout would revoke the user's tokens");
+        assert_eq!(fs::read_to_string(&user).unwrap(), r#"{"tokens":"user"}"#);
+        assert_eq!(PrivateLogin::read(&private).unwrap(), PrivateLogin::None);
+        assert_eq!(
+            link_user_login(&private, &user).unwrap(),
+            PrivateLogin::None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_link_goes_with_the_users_login() {
+        let (_dir, user, private) = homes();
+        link_user_login(&private, &user).unwrap();
+        replace_link_with_refreshed_copy(&private);
+        fs::remove_file(&user).unwrap();
+        assert_eq!(
+            link_user_login(&private, &user).unwrap(),
+            PrivateLogin::None
+        );
+        assert!(fs::symlink_metadata(private.join(AUTH_FILE)).is_err());
+    }
+
+    #[test]
+    fn a_file_with_the_users_tokens_is_theirs_even_without_a_record_of_the_link() {
+        let (_dir, user, private) = homes();
+        let login = |access: &str, refresh: &str| {
+            json!({"tokens": {"access_token": access, "refresh_token": refresh}}).to_string()
+        };
+        fs::write(&user, login("a1", "r1")).unwrap();
+        let file = private.join(AUTH_FILE);
+
+        // A copy, or a refresh that kept the refresh token: the user's.
+        for theirs in [login("a1", "r1"), login("a2", "r1")] {
+            fs::write(&file, theirs).unwrap();
+            assert_eq!(PrivateLogin::read(&private).unwrap(), PrivateLogin::Own);
+            assert!(holds_user_login(&private, Some(&user)).unwrap());
+            assert!(!holds_user_login(&private, None).unwrap());
+            let signed_out = sign_out(&private, Some(&user), || {
+                panic!("logout would revoke the user's tokens")
+            })
+            .unwrap();
+            assert_eq!(signed_out, SignedOut::Unlinked);
+            assert_eq!(fs::read_to_string(&user).unwrap(), login("a1", "r1"));
+            assert!(!file.exists());
+        }
+
+        // Starting Codex records it as the user's, so it stays theirs after the tokens diverge.
+        fs::write(&file, login("a1", "r1")).unwrap();
+        assert_eq!(
+            link_user_login(&private, &user).unwrap(),
+            PrivateLogin::ReplacedLink
+        );
+        fs::write(&file, login("a3", "r3")).unwrap();
+        assert!(holds_user_login(&private, Some(&user)).unwrap());
+
+        // Bruk's own login to the same account has tokens of its own, and gets logout.
+        prepare_private_sign_in(&private).unwrap();
+        fs::write(&file, login("b1", "rb")).unwrap();
+        assert!(!holds_user_login(&private, Some(&user)).unwrap());
+        assert_eq!(
+            sign_out(&private, Some(&user), || Ok(())).unwrap(),
+            SignedOut::LoggedOut
+        );
     }
 
     #[test]
@@ -486,6 +659,10 @@ mod tests {
                 shared_machine_wide: false,
                 linked_login: true,
             }
+        );
+        assert_eq!(
+            auth_status(&signed_in, &PrivateLogin::ReplacedLink, Vec::new()),
+            auth_status(&signed_in, &linked, Vec::new())
         );
         assert_eq!(
             auth_status(&signed_in, &PrivateLogin::Own, Vec::new()),

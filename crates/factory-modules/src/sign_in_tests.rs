@@ -178,7 +178,9 @@ impl AgentProvider for Provider {
     fn sign_out(&self, _ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
         let cancel = CancelToken::new();
         if self.agent == Agent::Codex {
-            codex::sign_out(&self.codex_home, || self.connect(&cancel)?.logout(&cancel))?;
+            codex::sign_out(&self.codex_home, Some(&self.user_auth_file), || {
+                self.connect(&cancel)?.logout(&cancel)
+            })?;
         } else {
             self.connect(&cancel)?.logout(&cancel)?;
         }
@@ -568,7 +570,7 @@ fn signing_out_of_a_linked_codex_login_only_unlinks_it() {
     assert!(
         codex::PrivateLogin::read(&fixture.codex_home())
             .unwrap()
-            .is_linked()
+            .is_user_login()
     );
 
     fixture.host.sign_out("codex").unwrap();
@@ -586,6 +588,15 @@ fn signing_out_of_a_linked_codex_login_only_unlinks_it() {
     );
 
     // Bruk's own login, signed in inside the private home, is signed out with logout.
+    fixture
+        .host
+        .sign_in(
+            "codex",
+            SignInRequest::new(codex::API_KEY).with_secret_input("sk-test-0123456789"),
+            &RecordingAuthEvents::new(),
+            &CancelToken::new(),
+        )
+        .unwrap();
     std::fs::write(fixture.codex_home().join(codex::AUTH_FILE), "{}").unwrap();
     fixture.host.sign_out("codex").unwrap();
     assert_eq!(fixture.fake.received("logout").len(), 1);

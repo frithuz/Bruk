@@ -387,6 +387,49 @@ fn linked_sign_out_and_private_sign_in_leave_the_users_login_intact() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn signing_out_after_codex_replaces_the_link_never_revokes_the_users_tokens() {
+    let f = Fixture::new();
+    fs::write(&f.user_file, "CLI login fixture").unwrap();
+    let cancel = CancelToken::new();
+    let private = f.home.join("auth.json");
+    let connect = || {
+        f.agent
+            .open_session(
+                &f.ctx,
+                f.request(),
+                Arc::new(RecordingSessionCallbacks::new()),
+                &cancel,
+            )
+            .unwrap()
+            .close()
+            .unwrap()
+    };
+    connect();
+    assert_eq!(fs::read_link(&private).unwrap(), f.user_file);
+
+    // Codex saves refreshed tokens to a copy and renames it over the link.
+    let staged = f.home.join("auth.json.tmp");
+    fs::write(&staged, "CLI login fixture, refreshed").unwrap();
+    fs::rename(&staged, &private).unwrap();
+    connect();
+    assert!(!private.is_symlink());
+
+    f.agent.sign_out(&f.ctx).unwrap();
+    assert!(
+        f.fake.received("logout").is_empty(),
+        "logout would revoke the user's own tokens"
+    );
+    assert_eq!(
+        fs::read_to_string(&f.user_file).unwrap(),
+        "CLI login fixture"
+    );
+    assert!(fs::symlink_metadata(&private).is_err());
+    connect();
+    assert!(fs::symlink_metadata(&private).is_err());
+}
+
 #[test]
 fn the_settings_page_says_workspace_write_commands_cant_reach_the_network() {
     let descriptor = Fixture::new().agent.descriptor();
