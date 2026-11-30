@@ -304,6 +304,15 @@ fn the_descriptor_says_what_antigravity_does_and_doesnt() {
             .contains("~/.gemini/antigravity/bin/")
     );
     assert!(descriptor.caveats[3].body.contains("keychain"));
+    // Commands are left to the project's policy, which denies them unless it says to ask.
+    assert!(
+        descriptor.caveats[0]
+            .body
+            .contains("Commands outside the sandbox")
+            && descriptor.caveats[0].body.contains("Ask me"),
+        "{}",
+        descriptor.caveats[0].body
+    );
 }
 
 #[test]
@@ -463,6 +472,42 @@ fn each_sandbox_mode_runs_in_the_mode_that_asks_about_what_bruk_decides() {
         !f.config_set()
             .contains(&("mode".to_owned(), json!("auto_edit")))
     );
+}
+
+#[test]
+fn every_command_antigravity_asks_to_run_is_a_sandbox_escape() {
+    let fake = FakeAcpAgent::new().on_prompt(|turn| {
+        let options = json!([
+            { "optionId": "allow_always", "name": "Allow always", "kind": "allow_always" },
+            { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+            { "optionId": "deny", "name": "Deny", "kind": "reject_once" },
+        ]);
+        turn.request_permission(
+            json!({
+                "toolCallId": "c1", "title": "npm test", "kind": "execute",
+                "rawInput": { "command": "npm test" },
+            }),
+            options.clone(),
+        );
+        turn.request_permission(
+            json!({ "toolCallId": "e1", "title": "Edit README.md", "kind": "edit" }),
+            options,
+        );
+        FakeTurnEnd::end_turn()
+    });
+    let f = Fixture::with(fake);
+    f.install(VERSION);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
+    session
+        .prompt(PromptRequest::text("go"), &CancelToken::new())
+        .unwrap();
+    let requests = callbacks.permission_requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    // It has no command sandbox, so the project's sandbox-escape policy decides each command.
+    assert!(requests[0].escapes_sandbox);
+    assert!(!requests[1].escapes_sandbox);
+    session.close().unwrap();
 }
 
 #[test]

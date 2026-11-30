@@ -275,6 +275,8 @@ impl AgentProvider for FakeAgent {
                     .with_version_pinning(true)
                     .with_rollback(true)
                     .with_mcp_stdio(true)
+                    // Claude and Codex run commands in a sandbox of their own; Antigravity doesn't.
+                    .with_command_sandbox(id != "antigravity")
                     .with_session_load(true)
                     .with_cost_reporting(true)
                     .with_context_window(true)

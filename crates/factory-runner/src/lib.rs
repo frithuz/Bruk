@@ -900,6 +900,7 @@ fn execute_agent_step(
             resolved_secrets: resolved_secrets_opt.as_ref(),
             project_id: Some(cursor.request.project_id),
             left_out: &[],
+            sandbox: None,
         },
     )?;
     agent_module::execute_module_step(

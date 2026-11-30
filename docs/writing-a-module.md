@@ -257,6 +257,9 @@ A few capabilities change what Bruk does:
 - `enforces_read_only`: leave it off unless the agent itself keeps a read-only session from
   changing files. When it's off, Bruk checks the workspace after a read-only step and reverts what
   changed.
+- `supports_command_sandbox`: set it only when the agent runs commands in a sandbox of its own.
+  When it's off, Bruk counts every command the agent asks to run as a sandbox escape, which the
+  project's policy denies in workspace-write sessions unless it asks.
 - `supports_cancel`: when it's off, Stop ends the agent's process instead of asking it to stop.
 - `refusal_cancels_turn`: set it when refusing a permission request ends the whole turn with
   `StopReason::Cancelled`, because the agent offers no other way to refuse (Codex). Bruk then tells
@@ -570,7 +573,7 @@ the result in the `SessionStartRequest`. `SettingsSchema::validate` checks a sch
 directory and any extra readable folders, whether that directory is a worktree Bruk made, the
 `SandboxMode`, the Bruk agent's instructions, the model and reasoning effort, the MCP servers to
 start (already chosen and with every `${VAR}` filled in, so treat them as secret: their `Debug`
-output hides values), the Bruk agent's tool lists (`tool_policy`, see below), and the session's
+output hides values; a read-only session only gets the ones the Bruk agent or step names), the Bruk agent's tool lists (`tool_policy`, see below), and the session's
 `SessionEnvToken`.
 
 The session reports through the `AgentSessionCallbacks` it is given, which it keeps until it is
@@ -602,10 +605,14 @@ so fill in the ones that apply:
   `other` tool call with the host in its input.
 - `escapes_sandbox` when approving runs the command outside the agent's sandbox altogether rather
   than inside it with more access. A Codex `workspace-write` escalation runs completely
-  unsandboxed once approved.
+  unsandboxed once approved. An agent with no command sandbox at all (Antigravity) marks every
+  command, so the project's sandbox-escape policy decides each one. Bruk does the same for any
+  agent whose module leaves `supports_command_sandbox` off, and warns at the start of a
+  workspace-write session when that policy denies them.
 - `tool_name` when the agent says which tool it's using, as Claude names it (`Bash`, `Edit`,
   `mcp__linear__create_issue`). Claude's adapter puts it in `toolCall._meta.claudeCode.toolName`.
-  Leave it out of network requests.
+  Leave it out of network requests. In a read-only session Bruk refuses an MCP tool whose server
+  the session didn't start, which it can only tell when the tool is named.
 
 ```rust
 // Claude's sandbox asking to reach a host.
@@ -768,7 +775,7 @@ policy sees what it has to decide, and the agent's own sandbox stops the rest:
 | Bruk mode | Claude (`sandbox::claude`) | Codex (`sandbox::codex`) | Antigravity (`sandbox::antigravity`) |
 |---|---|---|---|
 | Read-only | `default`, with `Edit`, `Write` and `NotebookEdit` denied and the command sandbox keeping the workspace read-only | `read-only` | `default`; Bruk reverts whatever changes anyway |
-| Workspace write | `acceptEdits` with the command sandbox on, `default` without it | `workspace-write` | `default`, so every edit asks and Bruk keeps them inside the working directory |
+| Workspace write | `acceptEdits` with the command sandbox on, `default` without it | `workspace-write` | `default`, so every edit asks and Bruk keeps them inside the working directory, and every command is a sandbox escape |
 | Full access | `default` with the command sandbox off; Bruk allows each request once | `agent-full-access` | `yolo` |
 
 - **Claude.** Write `sandbox::claude::config_settings()` to `<CLAUDE_CONFIG_DIR>/settings.json`:
@@ -785,7 +792,9 @@ policy sees what it has to decide, and the agent's own sandbox stops the rest:
   only asks to run a command outside its sandbox, with none at all once approved. Declare
   `refusal_cancels_turn`, since refusing ends the whole turn.
 - **Antigravity.** It has no read-only mode or command sandbox, and not every write asks, so leave
-  `enforces_read_only` off and let Bruk check read-only steps.
+  `enforces_read_only` off and let Bruk check read-only steps. `antigravity::refine_permission`
+  marks every `execute` request `escapes_sandbox`, so the project's sandbox-escape policy decides
+  each command: denied unless the project asks.
 
 #### Repository instructions
 

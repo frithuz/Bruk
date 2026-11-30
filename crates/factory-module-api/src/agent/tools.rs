@@ -39,6 +39,19 @@ pub fn claude_mcp_server_name(server: &str) -> String {
         .collect()
 }
 
+/// Whether `tool` (a Claude tool name) is an MCP server's tool: `mcp__<server>__<tool>`.
+pub fn is_mcp_tool(tool: &str) -> bool {
+    tool.starts_with(MCP_PREFIX)
+}
+
+/// Whether `tool` (a Claude tool name) is one of the MCP server `server`'s tools, with the
+/// server's name as written or as Claude writes it ([`claude_mcp_server_name`]).
+pub fn is_mcp_tool_of(tool: &str, server: &str) -> bool {
+    server_prefixes(server)
+        .iter()
+        .any(|prefix| tool.starts_with(prefix.as_str()))
+}
+
 /// One rule from a tool list. See [`ToolPolicy`] for how rules are written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolRule {
@@ -432,6 +445,18 @@ mod tests {
         assert_eq!(ToolRule::parse("  "), None);
         assert_eq!(ToolRule::parse("Bash(git"), None);
         assert_eq!(ToolRule::parse("(x)"), None);
+    }
+
+    #[test]
+    fn mcp_tools_are_told_apart_by_server() {
+        assert!(is_mcp_tool("mcp__linear__get_issue"));
+        assert!(!is_mcp_tool("Bash") && !is_mcp_tool("mcp_linear"));
+        assert!(is_mcp_tool_of("mcp__linear__get_issue", "linear"));
+        assert!(!is_mcp_tool_of("mcp__linear_dev__get_issue", "linear"));
+        assert!(!is_mcp_tool_of("mcp__linear", "linear"));
+        // As Claude writes the server's name.
+        assert!(is_mcp_tool_of("mcp__my_db__query", "my.db"));
+        assert!(is_mcp_tool_of("mcp__my-db__query", "my-db"));
     }
 
     #[test]

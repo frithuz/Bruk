@@ -15,7 +15,7 @@ use std::{
 };
 
 use factory_config::{
-    SandboxNetworkPolicy,
+    SandboxNetworkPolicy, SandboxRequestAnswer,
     mcp::{McpRuntimeFailure, ResolvedMcpSet, acp_session_servers},
 };
 use factory_module_api::{
@@ -413,6 +413,10 @@ pub(crate) struct HostCallbacks {
     /// The agent reports costs itself ([`supports_cost_reporting`](factory_module_api::agent::AgentCapabilities::supports_cost_reporting)),
     /// so a turn without one isn't for want of a price.
     reports_cost: bool,
+    /// The agent runs commands in a sandbox of its own
+    /// ([`supports_command_sandbox`](factory_module_api::agent::AgentCapabilities::supports_command_sandbox)).
+    /// Without one, every command it asks to run is a sandbox escape, whatever its module says.
+    command_sandbox: bool,
     state: Mutex<CallbackState>,
 }
 
@@ -531,6 +535,12 @@ impl AgentSessionCallbacks for HostCallbacks {
     }
 
     fn request_permission(&self, request: PermissionRequest) -> PermissionDecision {
+        // An agent without a command sandbox runs every approved command with no sandbox at all.
+        let request = if !self.command_sandbox && request.kind == ToolKind::Execute {
+            request.with_escapes_sandbox(true)
+        } else {
+            request
+        };
         match policy::rule(&request, &self.policy) {
             Ruling::Answer(decision, reason) => {
                 if let Some(reason) = reason {
@@ -986,6 +996,16 @@ impl HostSession {
     }
 }
 
+/// The names, each in backticks, joined as `x`, `x and y` or `x, y and z`.
+fn listed(names: &[String]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    match quoted.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// The servers of `set` that `agent` can't start because it can't reach MCP servers over their
 /// transport (Codex and SSE), each with why, as a fragment that reads after the server's name
 /// (`uses SSE, which Codex doesn't support`). The runner and chats report them before opening
@@ -1037,7 +1057,12 @@ impl ModuleHost {
     /// - for a read-only session with an agent that doesn't enforce read-only, notes the
     ///   workspace's state so it can be checked after each turn;
     /// - fills in the MCP servers' `${VAR}`s from the session's environment and leaves out
-    ///   servers the agent can't start, with a warning.
+    ///   servers the agent can't start, with a warning;
+    /// - for a read-only session, leaves out the servers neither the agent nor the step names,
+    ///   with a warning (BRUK-93);
+    /// - for a workspace-write session with an agent that has no command sandbox, warns when the
+    ///   project's policy denies sandbox escapes, since every command the agent asks to run counts
+    ///   as one (BRUK-93).
     ///
     /// `cancel` covers starting up; each prompt gets its own token.
     pub fn open_session(
@@ -1082,6 +1107,41 @@ impl ModuleHost {
             None
         };
 
+        // A read-only session only starts the servers its agent or step names.
+        let mut mcp = request.mcp_servers.clone();
+        if request.sandbox_mode == SandboxMode::ReadOnly {
+            mcp.keep_named_only();
+        }
+        let mut warnings = Vec::new();
+        if !mcp.unnamed_left_out.is_empty() {
+            warnings.push(format!(
+                "Read-only steps and chats only start the MCP servers their agent or step names under `mcp:`, so this session starts without {}.",
+                listed(&mcp.unnamed_left_out)
+            ));
+        }
+        let mut servers: Vec<McpServerConfig> = Vec::new();
+        for server in acp_session_servers(&mcp, &request.environment.agent_env()) {
+            if capabilities.supports_mcp(&server.transport) {
+                servers.push(server);
+            } else {
+                warnings.push(format!(
+                    "{} can't start {} MCP servers, so this session starts without `{}`.",
+                    descriptor.name,
+                    server.transport.kind_name(),
+                    server.name
+                ));
+            }
+        }
+        if request.sandbox_mode == SandboxMode::WorkspaceWrite
+            && !capabilities.supports_command_sandbox
+            && request.network_policy.sandbox_escapes == SandboxRequestAnswer::Deny
+        {
+            warnings.push(format!(
+                "{} has no command sandbox, so Bruk counts every command it asks to run as one outside the sandbox, and this project denies those: it can't run commands in this session. To be asked instead, set Commands outside the sandbox to Ask me in Project Settings › Agents & limits.",
+                descriptor.name
+            ));
+        }
+
         let redactor = request
             .redactor
             .clone()
@@ -1091,7 +1151,8 @@ impl ModuleHost {
             sink,
             policy: PolicyContext::new(request.sandbox_mode, &request.working_dir)
                 .with_network_policy(request.network_policy.clone())
-                .with_tool_policy(request.tool_policy.clone()),
+                .with_tool_policy(request.tool_policy.clone())
+                .with_mcp_servers(servers.iter().map(|server| server.name.clone())),
             label: label.clone(),
             agent_name: descriptor.name.clone(),
             session_key: NEXT_SESSION_KEY.fetch_add(1, Ordering::SeqCst),
@@ -1104,6 +1165,7 @@ impl ModuleHost {
             closing: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             reports_cost: capabilities.supports_cost_reporting,
+            command_sandbox: capabilities.supports_command_sandbox,
             state: Mutex::new(CallbackState {
                 redactor: EventRedactor::new(redactor),
                 refusals: Vec::new(),
@@ -1113,18 +1175,8 @@ impl ModuleHost {
             }),
         });
 
-        let mut servers: Vec<McpServerConfig> = Vec::new();
-        for server in acp_session_servers(&request.mcp_servers, &request.environment.agent_env()) {
-            if capabilities.supports_mcp(&server.transport) {
-                servers.push(server);
-            } else {
-                callbacks.emit(AgentEvent::warning(format!(
-                    "{} can't start {} MCP servers, so this session starts without `{}`.",
-                    descriptor.name,
-                    server.transport.kind_name(),
-                    server.name
-                )));
-            }
+        for warning in warnings {
+            callbacks.emit(AgentEvent::warning(warning));
         }
 
         let env_lease = self
@@ -1177,7 +1229,7 @@ impl ModuleHost {
             "{label} session.opened mode={:?} isolated={} mcp={}",
             request.sandbox_mode,
             request.is_isolated_worktree,
-            request.mcp_servers.servers.len()
+            mcp.servers.len()
         );
 
         let inner = Arc::new(SessionInner {

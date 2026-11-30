@@ -765,6 +765,54 @@ fn permission_requests_follow_the_sessions_mode() {
 }
 
 #[test]
+fn every_command_of_an_agent_without_a_command_sandbox_is_a_sandbox_escape() {
+    // The module doesn't mark the command itself; the host does, from its capabilities.
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        let decision = turn
+            .callbacks
+            .request_permission(permission(ToolKind::Execute));
+        let text = if decision == PermissionDecision::selected("once") {
+            "ran"
+        } else {
+            "refused"
+        };
+        turn.callbacks.on_event(AgentEvent::message(text));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let run = |capabilities: AgentCapabilities| {
+        let f = host_with(FakeAgent::new("fake", capabilities, Arc::clone(&script)));
+        let (session, events) = open(&f, request(&f, SandboxMode::WorkspaceWrite));
+        let outcome = session
+            .prompt(PromptRequest::text("go"), &CancelToken::new())
+            .unwrap();
+        let warnings: Vec<String> = lock(&events)
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Warning { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        (outcome, warnings)
+    };
+
+    let (unsandboxed, warnings) = run(AgentCapabilities::new());
+    assert_eq!(unsandboxed.message_text, "refused");
+    assert_eq!(
+        unsandboxed.refusals[0].reason,
+        "running outside the agent's sandbox isn't allowed in a workspace write step"
+    );
+    assert!(
+        warnings[0].starts_with("Fake has no command sandbox"),
+        "{warnings:?}"
+    );
+
+    let (sandboxed, warnings) = run(AgentCapabilities::new().with_command_sandbox(true));
+    assert_eq!(sandboxed.message_text, "ran");
+    assert!(sandboxed.refusals.is_empty());
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
 fn a_refusal_that_ends_the_turn_is_followed_by_a_recovery_prompt() {
     let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
         if turn.number <= 2 {

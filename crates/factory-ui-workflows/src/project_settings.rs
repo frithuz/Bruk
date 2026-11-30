@@ -2971,7 +2971,7 @@ fn sandbox_network_card(
         .child(card_divider())
         .child(setting_row(
             "Commands outside the sandbox",
-            "When a workspace-write agent asks to run a command without its sandbox (Codex does for blocked network access and writes outside the workspace). Allowing one runs it with no sandbox at all.",
+            "When a workspace-write agent asks to run a command without its sandbox (Codex does for blocked network access and writes outside the workspace, and every Antigravity command counts, since it has no sandbox). Allowing one runs it with no sandbox at all.",
             answer_picker(
                 policy.sandbox_escapes,
                 ["ps-sandbox-escapes-deny", "ps-sandbox-escapes-ask"],

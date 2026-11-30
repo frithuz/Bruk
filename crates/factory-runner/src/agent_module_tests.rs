@@ -244,6 +244,8 @@ impl Module for FakeModule {
 fn caps() -> AgentCapabilities {
     AgentCapabilities::new()
         .with_cancel(true)
+        // Claude runs its commands in a sandbox of its own.
+        .with_command_sandbox(true)
         .with_enforced_read_only(true)
         .with_mcp_stdio(true)
 }

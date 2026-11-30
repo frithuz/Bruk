@@ -1,7 +1,9 @@
 //! Bruk's sandbox modes end to end (BRUK-13): the host's permission policy answering the fake ACP
 //! agent made to behave like Claude, Codex and Antigravity, each run in the mode
 //! `factory_acp::sandbox` maps the step's mode to. And the project's network policy (BRUK-89):
-//! trusted hosts, and the questions the host puts to people about the rest.
+//! trusted hosts, and the questions the host puts to people about the rest. And the gaps BRUK-93
+//! closed: Antigravity's commands as sandbox escapes, MCP servers in read-only sessions, and
+//! Codex's network access left to the project's policy.
 
 use std::{
     path::{Path, PathBuf},
@@ -10,7 +12,11 @@ use std::{
     time::Duration,
 };
 
-use factory_config::{SandboxNetworkPolicy, SandboxRequestAnswer};
+use factory_config::{
+    SandboxNetworkPolicy, SandboxRequestAnswer,
+    mcp::{McpServerDef, McpTransport, ResolvedMcpServer, ResolvedMcpSet},
+};
+use factory_types::{McpOrigin, ProjectMcpFile};
 
 use factory_acp::{
     client::{AcpAdapter, AcpConnection, ClientOptions, SessionOpen, SessionOptions},
@@ -93,7 +99,9 @@ impl Agent {
 
     /// What each agent's module declares.
     fn capabilities(self) -> AgentCapabilities {
-        let capabilities = AgentCapabilities::new().with_cancel(true);
+        let capabilities = AgentCapabilities::new()
+            .with_cancel(true)
+            .with_mcp_stdio(true);
         match self {
             Self::Claude => capabilities
                 .with_command_sandbox(true)
@@ -130,7 +138,7 @@ impl AcpAdapter for Adapter {
         match self.0 {
             Agent::Claude => tools::claude::name_tool(raw, CLAUDE.refine_permission(request)),
             Agent::Codex => codex::refine_permission(request),
-            Agent::Antigravity => request,
+            Agent::Antigravity => antigravity::refine_permission(request),
         }
     }
 
@@ -747,7 +755,7 @@ fn antigravity_read_only_turns_are_reverted_even_when_a_write_didnt_ask() {
 }
 
 #[test]
-fn antigravity_edits_ask_in_workspace_write_so_only_those_inside_are_allowed() {
+fn antigravity_edits_ask_in_workspace_write_and_its_commands_are_sandbox_escapes() {
     let workspace = Arc::new(Mutex::new(PathBuf::new()));
     let dir = Arc::clone(&workspace);
     let f = fixture(Agent::Antigravity, move |turn| {
@@ -785,20 +793,78 @@ fn antigravity_edits_ask_in_workspace_write_so_only_those_inside_are_allowed() {
     });
     *lock(&workspace) = f.workspace.clone();
 
-    // Antigravity has no command sandbox: its approved commands run unsandboxed, as its
-    // settings page says.
-    let write = f.turn(SandboxMode::WorkspaceWrite, "go");
+    // Antigravity has no command sandbox, so every command is a sandbox escape, which the
+    // default policy refuses without asking; the session says so when it starts.
+    let (write, questions, events) =
+        f.turn_asking(f.request(SandboxMode::WorkspaceWrite), "go", |_, _, _| {
+            panic!("nobody should be asked under the default policy")
+        });
     assert_eq!(
         answers(&write),
-        ["edit=allow", "outside=deny", "command=allow"]
+        ["edit=allow", "outside=deny", "command=deny"]
+    );
+    assert!(questions.shown().is_empty());
+    assert_eq!(write.refusals.len(), 2);
+    assert_eq!(write.refusals[1].kind, ToolKind::Execute);
+    assert_eq!(
+        write.refusals[1].reason,
+        "running outside the agent's sandbox isn't allowed in a workspace write step"
     );
     assert_eq!(write.read_only_check, None);
+    let warned: Vec<String> = warnings(&events)
+        .into_iter()
+        .filter(|w| !w.starts_with("Bruk refused"))
+        .collect();
+    assert_eq!(
+        warned,
+        [
+            "Antigravity has no command sandbox, so Bruk counts every command it asks to run as one outside the sandbox, and this project denies those: it can't run commands in this session. To be asked instead, set Commands outside the sandbox to Ask me in Project Settings › Agents & limits."
+        ]
+    );
 
+    // A project that asks has people decide each command, warned that it runs with no sandbox,
+    // and allows it once at most, never "allow always".
+    let request = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_network_policy(network_policy(
+            SandboxRequestAnswer::Deny,
+            SandboxRequestAnswer::Ask,
+            &[],
+        ));
+    let (asked, questions, events) =
+        f.turn_asking(request, "go", |_, _, _| Some(PermissionAnswer::AllowOnce));
+    assert_eq!(
+        answers(&asked),
+        ["edit=allow", "outside=deny", "command=allow"]
+    );
+    let [question] = &questions.shown()[..] else {
+        panic!("{:?}", questions.shown());
+    };
+    assert!(question.escapes_sandbox);
+    assert_eq!(question.kind, ToolKind::Execute);
+    assert_eq!(question.command.as_deref(), Some("npm test"));
+    assert_eq!(
+        question.question(),
+        "Allow Antigravity to run a command outside its sandbox?"
+    );
+    assert!(question.warning().unwrap().contains("no sandbox at all"));
+    assert!(
+        !warnings(&events)
+            .iter()
+            .any(|w| w.contains("no command sandbox")),
+        "{events:?}"
+    );
+
+    // Full access allows everything once, and neither it nor read-only warns about commands.
     let full = f.turn(SandboxMode::FullAccess, "go");
     assert_eq!(
         answers(&full),
         ["edit=allow", "outside=allow", "command=allow"]
     );
+    for mode in [SandboxMode::ReadOnly, SandboxMode::FullAccess] {
+        let (_session, events) = f.open(f.request(mode));
+        assert!(warnings(&lock(&events)).is_empty(), "{mode:?}");
+    }
 }
 
 // --- The project's network policy and questions (BRUK-89) ---------------------------------------
@@ -1378,8 +1444,14 @@ fn agents_that_dont_name_their_tools_are_held_to_the_lists_by_kind_and_say_what_
         FakeTurnEnd::end_turn()
     });
     let planner = ToolPolicy::new(["Read", "Glob", "Grep"], Vec::<String>::new());
+    // A project that asks about sandbox escapes, so the only warning is about the lists.
     let (session, events) = f.open(
         f.request(SandboxMode::WorkspaceWrite)
+            .with_network_policy(network_policy(
+                SandboxRequestAnswer::Deny,
+                SandboxRequestAnswer::Ask,
+                &[],
+            ))
             .with_tool_policy(planner.clone()),
     );
     let warned = warnings(&lock(&events));
@@ -1416,4 +1488,180 @@ fn agents_that_dont_name_their_tools_are_held_to_the_lists_by_kind_and_say_what_
     // Without tool lists there's nothing to say.
     let (_session, events) = f.open(f.request(SandboxMode::WorkspaceWrite));
     assert!(warnings(&lock(&events)).is_empty());
+}
+
+#[test]
+fn codex_commands_that_need_the_network_are_left_to_the_projects_sandbox_escape_policy() {
+    // Codex's own `network_access` setting no longer reaches it, so a command that needs the
+    // network asks to leave the sandbox, and the project's sandbox-escape policy decides.
+    let workspace = Arc::new(Mutex::new(PathBuf::new()));
+    let f = fixture(Agent::Codex, codex_turn(Arc::clone(&workspace)));
+    *lock(&workspace) = f.workspace.clone();
+
+    let (denied, questions, _) = f.turn_asking(
+        f.request(SandboxMode::WorkspaceWrite),
+        "fetch",
+        |_, _, _| panic!("nobody should be asked under the default policy"),
+    );
+    assert!(questions.shown().is_empty());
+    assert_eq!(denied.refusals[0].kind, ToolKind::Execute);
+    assert_eq!(
+        denied.refusals[0].reason,
+        "running outside the agent's sandbox isn't allowed in a workspace write step"
+    );
+    assert_eq!(denied.message_text, "Carrying on without it.");
+
+    // Asking about other hosts doesn't help: Codex's requests name no host.
+    let hosts_only = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_network_policy(network_policy(
+            SandboxRequestAnswer::Ask,
+            SandboxRequestAnswer::Deny,
+            &["example.com"],
+        ));
+    let (still_denied, questions, _) = f.turn_asking(hosts_only, "fetch", |_, _, _| {
+        panic!("nobody should be asked about a sandbox escape the project denies")
+    });
+    assert!(questions.shown().is_empty());
+    assert_eq!(still_denied.refusals.len(), 1);
+
+    // Asking about sandbox escapes puts the command to people.
+    let escapes = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_network_policy(network_policy(
+            SandboxRequestAnswer::Deny,
+            SandboxRequestAnswer::Ask,
+            &[],
+        ));
+    let (allowed, questions, _) = f.turn_asking(escapes, "fetch", |_, _, _| {
+        Some(PermissionAnswer::AllowOnce)
+    });
+    assert_eq!(questions.shown().len(), 1);
+    assert_eq!(allowed.message_text, "Done.");
+    assert!(allowed.refusals.is_empty());
+}
+
+// --- MCP servers in read-only sessions (BRUK-93) ---------------------------------------------
+
+/// The step's servers: `(name, named)`, where `named` says the agent's or the step's `mcp:` list
+/// names it.
+fn mcp_set(servers: &[(&str, bool)]) -> ResolvedMcpSet {
+    ResolvedMcpSet {
+        servers: servers
+            .iter()
+            .map(|(name, named)| ResolvedMcpServer {
+                def: McpServerDef {
+                    name: (*name).to_owned(),
+                    transport: McpTransport::Stdio {
+                        command: format!("{name}-mcp"),
+                        args: vec![],
+                        env: Default::default(),
+                    },
+                    disabled: false,
+                },
+                origin: McpOrigin::Project(ProjectMcpFile::AgentsMcpConfig),
+                required: *named,
+            })
+            .collect(),
+        ..ResolvedMcpSet::default()
+    }
+}
+
+/// The MCP servers each `session/new` passed, by name.
+fn started_servers(fake: &FakeAcpAgent) -> Vec<Vec<String>> {
+    fake.received("session/new")
+        .iter()
+        .map(|new| {
+            new["mcpServers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|server| server["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn read_only_sessions_start_only_the_mcp_servers_their_agent_or_step_names() {
+    for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
+        let f = fixture(agent, |_turn| FakeTurnEnd::end_turn());
+        // `linear` is in the agent's or step's `mcp:` list; `github` is only in the project's file.
+        let servers = mcp_set(&[("linear", true), ("github", false)]);
+        let (_read_only, events) = f.open(
+            f.request(SandboxMode::ReadOnly)
+                .with_mcp_servers(servers.clone()),
+        );
+        let read_only_warnings = warnings(&lock(&events));
+        let (_write, events) = f.open(
+            f.request(SandboxMode::WorkspaceWrite)
+                .with_mcp_servers(servers),
+        );
+        let write_warnings = warnings(&lock(&events));
+        // Without an `mcp:` list nothing is named, so a read-only session starts no server.
+        let (_unnamed, _) = f.open(
+            f.request(SandboxMode::ReadOnly)
+                .with_mcp_servers(mcp_set(&[("linear", false), ("github", false)])),
+        );
+
+        assert_eq!(
+            started_servers(&f.fake),
+            [vec!["linear"], vec!["linear", "github"], vec![]],
+            "{agent:?}"
+        );
+        assert_eq!(
+            read_only_warnings,
+            [
+                "Read-only steps and chats only start the MCP servers their agent or step names under `mcp:`, so this session starts without `github`."
+            ],
+            "{agent:?}"
+        );
+        assert!(
+            !write_warnings.iter().any(|w| w.contains("MCP")),
+            "{agent:?}: {write_warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn claude_calls_to_mcp_servers_a_read_only_session_didnt_start_are_refused() {
+    let f = fixture(Agent::Claude, |turn| {
+        let claude = [("allow-once", "allow_once"), ("reject", "reject_once")];
+        let linear = ask(
+            turn,
+            claude_tool("t1", "mcp__linear__get_issue", "other", json!({})),
+            &claude,
+        );
+        let github = ask(
+            turn,
+            claude_tool("t2", "mcp__github__create_pr", "other", json!({})),
+            &claude,
+        );
+        turn.message(&format!("linear={linear} github={github}"));
+        FakeTurnEnd::end_turn()
+    });
+    let servers = mcp_set(&[("linear", true), ("github", false)]);
+    let prompt = |mode: SandboxMode| {
+        let (session, _) = f.open(f.request(mode).with_mcp_servers(servers.clone()));
+        session
+            .prompt(PromptRequest::text("go"), &CancelToken::new())
+            .unwrap()
+    };
+
+    // In case Claude reaches a server the session didn't start, its tools are refused by name.
+    let read_only = prompt(SandboxMode::ReadOnly);
+    assert_eq!(answers(&read_only), ["linear=allow-once", "github=reject"]);
+    let [refusal] = &read_only.refusals[..] else {
+        panic!("{:?}", read_only.refusals);
+    };
+    assert!(
+        refusal.reason.starts_with(
+            "`mcp__github__create_pr` belongs to an MCP server this read-only step didn't start"
+        ),
+        "{}",
+        refusal.reason
+    );
+
+    let write = prompt(SandboxMode::WorkspaceWrite);
+    assert_eq!(answers(&write), ["linear=allow-once", "github=allow-once"]);
 }

@@ -175,8 +175,8 @@ fn caveats() -> [Notice; 4] {
         Notice::new(
             "unsandboxed-commands",
             NoticeTone::Warning,
-            "Approved commands run without a sandbox",
-            "Antigravity has no command sandbox. A command Bruk lets it run, in Workspace write or Full access, runs with your full access to this Mac, not only to the working folder.",
+            "Commands count as leaving the sandbox",
+            "Antigravity has no command sandbox, so in Workspace write every command it asks to run counts as one outside the sandbox, and the project's Commands outside the sandbox setting decides it. That setting denies them unless you change it, so Antigravity can't run commands there until you set it to Ask me in Project Settings › Agents & limits. A command you allow, and any command in Full access, runs with your full access to this Mac, not only to the working folder.",
         ),
         Notice::new(
             "read-only",
@@ -209,7 +209,8 @@ impl AgentProvider for AntigravityAgent {
             .with_mcp_http(true)
             .with_mcp_sse(true)
             // No command sandbox, no read-only mode, and not every write asks: the host checks
-            // read-only steps and refuses their edits and commands.
+            // read-only steps and refuses their edits and commands, and every command is a
+            // sandbox escape, which the project's policy decides in workspace-write steps.
             .with_command_sandbox(false)
             .with_enforced_read_only(false)
             .with_sign_out(true)

@@ -1424,6 +1424,8 @@ pub(crate) fn compile_chat_context(
             resolved_secrets: resolved,
             project_id: Some(request.project_id),
             left_out: &request.mcp_left_out,
+            // The chat's access wins over the agent definition's.
+            sandbox: Some(request.sandbox),
         },
     )?;
     for problem in &bundle.secret_problems {

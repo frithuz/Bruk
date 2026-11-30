@@ -469,6 +469,9 @@ pub struct ResolvedMcpSet {
     pub problems: Vec<McpProblem>,
     /// The project's MCP file, if it has one.
     pub project_file: Option<ProjectMcpFile>,
+    /// Servers left out because the step or chat is read-only and neither its agent nor its step
+    /// names them ([`ResolvedMcpSet::keep_named_only`]), for the session to say so.
+    pub unnamed_left_out: Vec<String>,
 }
 
 impl ResolvedMcpSet {
@@ -503,6 +506,26 @@ impl ResolvedMcpSet {
                 .as_ref()
                 .is_none_or(|server| !names.contains(server))
         });
+    }
+
+    /// Leaves out every server neither the agent nor the step names, and the problems about them,
+    /// noting their names in [`Self::unnamed_left_out`]. A read-only step or chat only starts the
+    /// servers its agent or step names (BRUK-93): MCP tools can change things, and not every agent
+    /// asks before calling one, so the server not starting is the only refusal that holds for
+    /// every agent. Without an `mcp:` list, no server is named.
+    pub fn keep_named_only(&mut self) {
+        let unnamed: Vec<String> = self
+            .servers
+            .iter()
+            .filter(|server| !server.required)
+            .map(|server| server.def.name.clone())
+            .collect();
+        self.leave_out(&unnamed);
+        for name in unnamed {
+            if !self.unnamed_left_out.contains(&name) {
+                self.unnamed_left_out.push(name);
+            }
+        }
     }
 
     /// Short description for a step's inspector (`MCP: linear, playwright`).
@@ -1156,6 +1179,36 @@ mod tests {
         let set = resolve_mcp_servers(&ProjectMcpState::Absent, &["a".into()]);
         assert!(set.has_blocking_problem());
         assert_eq!(set.problems[0].fix, McpFix::None);
+    }
+
+    #[test]
+    fn keeping_named_servers_only_leaves_out_the_rest_and_says_which() {
+        let project = loaded(
+            ProjectMcpFile::AgentsMcpConfig,
+            vec![stdio("a", "x"), stdio("b", "x")],
+        );
+        // Without an `mcp:` list nothing is named, so nothing is kept.
+        let mut set = resolve_mcp_servers(&project, &[]);
+        set.problems.push(McpProblem {
+            server: Some("a".to_owned()),
+            origin: None,
+            reason: "needs a variable".to_owned(),
+            fix: McpFix::None,
+            blocking: false,
+        });
+        set.keep_named_only();
+        assert!(set.servers.is_empty());
+        assert!(set.problems.is_empty(), "{:?}", set.problems);
+        assert_eq!(set.unnamed_left_out, ["a", "b"]);
+        assert_eq!(set.summary(), "MCP: none");
+        set.keep_named_only();
+        assert_eq!(set.unnamed_left_out, ["a", "b"], "the names are noted once");
+
+        // Named servers stay.
+        let mut set = resolve_mcp_servers(&project, &["b".into()]);
+        set.keep_named_only();
+        assert_eq!(names(&set), ["b"]);
+        assert!(set.unnamed_left_out.is_empty());
     }
 
     #[test]

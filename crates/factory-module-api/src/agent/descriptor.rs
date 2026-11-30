@@ -72,7 +72,11 @@ pub struct AgentCapabilities {
     pub supports_mcp_stdio: bool,
     pub supports_mcp_http: bool,
     pub supports_mcp_sse: bool,
-    /// The agent runs commands in a sandbox of its own.
+    /// The agent runs commands in a sandbox of its own. Without one, the host counts every
+    /// command the agent asks to run as a sandbox escape
+    /// ([`PermissionRequest::escapes_sandbox`](super::PermissionRequest::escapes_sandbox)), which
+    /// the project's policy decides in a workspace-write session, and warns when a session starts
+    /// under a policy that denies them.
     pub supports_command_sandbox: bool,
     /// The agent keeps a [`SandboxMode::ReadOnly`](super::SandboxMode::ReadOnly) session from
     /// changing files. When it doesn't, the host checks the workspace after a read-only step and

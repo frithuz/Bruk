@@ -388,6 +388,27 @@ fn linked_sign_out_and_private_sign_in_leave_the_users_login_intact() {
 }
 
 #[test]
+fn the_settings_page_says_workspace_write_commands_cant_reach_the_network() {
+    let descriptor = Fixture::new().agent.descriptor();
+    let network = descriptor
+        .caveats
+        .iter()
+        .find(|caveat| caveat.id == "network")
+        .expect("a caveat about network access");
+    // The project's sandbox-escape policy decides, and Codex's own settings no longer apply.
+    assert!(
+        network.body.contains("Commands outside the sandbox"),
+        "{}",
+        network.body
+    );
+    assert!(
+        network.body.contains("network_access") && network.body.contains("writable_roots"),
+        "{}",
+        network.body
+    );
+}
+
+#[test]
 fn steering_and_refusals_reach_the_running_turn() {
     use factory_module_api::agent::{PermissionOptionKind, StopReason};
     use std::time::Duration;

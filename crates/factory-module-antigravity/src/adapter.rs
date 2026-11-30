@@ -14,7 +14,8 @@ use factory_acp::{
 };
 use factory_module_api::{
     agent::{
-        AgentError, AgentEvent, AuthEvent, McpServerState, SessionConfigOption, SessionStartRequest,
+        AgentError, AgentEvent, AuthEvent, McpServerState, PermissionRequest, SessionConfigOption,
+        SessionStartRequest,
     },
     services::LogLevel,
 };
@@ -135,6 +136,12 @@ impl AcpAdapter for AntigravityAdapter {
 
     fn session_mode(&self, request: &SessionStartRequest) -> Option<String> {
         Some(sandbox::session_mode(request.sandbox_mode).to_owned())
+    }
+
+    // It has no command sandbox, so every command it asks to run is a sandbox escape, which the
+    // project's sandbox-escape policy decides in workspace-write steps.
+    fn refine_permission(&self, _: &Value, request: PermissionRequest) -> PermissionRequest {
+        sandbox::refine_permission(request)
     }
 
     // `auto_edit` approves every edit, wherever it is, without asking the host. Bruk never uses it,

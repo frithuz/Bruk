@@ -4,7 +4,7 @@
 //!
 //! | Mode | Allowed | Asked about | Refused |
 //! |---|---|---|---|
-//! | Read-only | reads, searches, fetches, other tools | — | edits, deletes, moves, commands, network access (`network_host`), sandbox escapes |
+//! | Read-only | reads, searches, fetches, other tools, the tools of the MCP servers the session started | — | edits, deletes, moves, commands, network access (`network_host`), sandbox escapes, the tools of other MCP servers |
 //! | Workspace write | the above, edits inside the working directory, sandboxed commands, the project's trusted hosts | other hosts and sandbox escapes, when the project's policy says to ask | edits elsewhere or to unnamed files, other hosts and sandbox escapes when it doesn't |
 //! | Full access | everything | — | — |
 //!
@@ -15,6 +15,11 @@
 //! Every mode refuses [`ToolKind::SwitchMode`]: the step's mode decides what the agent may do,
 //! so the agent can't switch itself into another one.
 //!
+//! A read-only session only starts the MCP servers its agent or step names (BRUK-93), since not
+//! every agent asks before calling an MCP tool. When the agent does ask, and names the tool
+//! ([`PermissionRequest::tool_name`], as Claude does), a read-only session also refuses the tools
+//! of any server it didn't start, in case the agent reached one some other way.
+//!
 //! Every mode, full access included, also refuses what the agent's tool lists rule out
 //! ([`ToolPolicy`]): a tool a deny rule names, or one the allow list leaves out. A request is
 //! matched by [`PermissionRequest::tool_name`] when the module fills it in, and by its kind
@@ -24,7 +29,11 @@
 //! The policy is the same for every agent. Each agent module runs its agent in the mode that
 //! asks about what the policy decides, and fills in [`PermissionRequest::network_host`] and
 //! [`PermissionRequest::escapes_sandbox`] from the agent's own input; `factory_acp::sandbox` has
-//! that mapping for Claude, Codex and Antigravity. The policy reads only a request's
+//! that mapping for Claude, Codex and Antigravity. The host also marks every command of an agent
+//! with no command sandbox of its own
+//! ([`supports_command_sandbox`](factory_module_api::agent::AgentCapabilities::supports_command_sandbox)
+//! off) as a sandbox escape before the policy sees it, since an approved one runs with no sandbox
+//! at all (BRUK-93). The policy reads only a request's
 //! structured fields, never its `raw_input`, and never chooses an option that lasts beyond the
 //! request: it allows with [`PermissionOptionKind::AllowOnce`] and refuses with
 //! [`PermissionOptionKind::RejectOnce`] (or no answer, when the agent offers no such option). A
@@ -39,7 +48,7 @@ use std::{
 use factory_config::{SandboxNetworkPolicy, SandboxRequestAnswer};
 use factory_module_api::agent::{
     PermissionDecision, PermissionOptionKind, PermissionRequest, SandboxMode, ToolCheck, ToolKind,
-    ToolPolicy,
+    ToolPolicy, is_mcp_tool, is_mcp_tool_of,
 };
 
 /// What the policy needs to know about the session.
@@ -50,6 +59,8 @@ pub struct PolicyContext {
     working_dir: PathBuf,
     network: SandboxNetworkPolicy,
     tools: ToolPolicy,
+    /// The MCP servers the session started, by name.
+    mcp_servers: Vec<String>,
 }
 
 impl PolicyContext {
@@ -63,7 +74,23 @@ impl PolicyContext {
             working_dir,
             network: SandboxNetworkPolicy::default(),
             tools: ToolPolicy::default(),
+            mcp_servers: Vec::new(),
         }
+    }
+
+    /// The MCP servers the session started, whose tools a read-only session may call.
+    #[must_use]
+    pub fn with_mcp_servers<I, S>(mut self, servers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.mcp_servers = servers.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn mcp_servers(&self) -> &[String] {
+        &self.mcp_servers
     }
 
     /// The agent's tool lists.
@@ -139,6 +166,9 @@ pub fn evaluate(request: &PermissionRequest, ctx: &PolicyContext) -> Verdict {
     match mode {
         SandboxMode::FullAccess => Verdict::Allow,
         SandboxMode::ReadOnly => {
+            if let Some(reason) = unstarted_mcp_server(request, &ctx.mcp_servers) {
+                return Verdict::Refuse(reason);
+            }
             if request.kind.changes_things() {
                 return Verdict::Refuse(format!(
                     "{} isn't allowed in a read-only step",
@@ -199,6 +229,21 @@ fn tool_list_refusal(request: &PermissionRequest, tools: &ToolPolicy) -> Option<
         ToolCheck::Denied(rule) => Some(format!("the agent's tool list denies `{rule}`")),
         ToolCheck::NotAllowed => Some(format!("the agent's tool list doesn't allow {what}")),
     }
+}
+
+/// Why a read-only session refuses `request`, when it calls a tool of an MCP server the session
+/// didn't start. Only requests that name their tool can be told apart.
+fn unstarted_mcp_server(request: &PermissionRequest, started: &[String]) -> Option<String> {
+    let tool = request
+        .tool_name
+        .as_deref()
+        .filter(|tool| is_mcp_tool(tool))?;
+    if started.iter().any(|server| is_mcp_tool_of(tool, server)) {
+        return None;
+    }
+    Some(format!(
+        "`{tool}` belongs to an MCP server this read-only step didn't start: read-only steps and chats only use the servers their agent or step names under `mcp:`"
+    ))
 }
 
 /// Network requests and sandbox escapes in a read-only session: refused, never asked about.
@@ -669,7 +714,9 @@ mod tests {
             SandboxMode::WorkspaceWrite,
             SandboxMode::FullAccess,
         ] {
-            let ctx = ctx(mode, dir.path()).with_tool_policy(tools.clone());
+            let ctx = ctx(mode, dir.path())
+                .with_tool_policy(tools.clone())
+                .with_mcp_servers(["linear", "github"]);
             // By the tool's name.
             let fetch = request(ToolKind::Fetch).with_tool_name("WebFetch");
             let (decision, reason) = decide(&fetch, &ctx);
@@ -736,6 +783,38 @@ mod tests {
         // Thinking and other unnamed calls aren't any tool the lists name.
         assert!(allowed(&decide(&request(ToolKind::Think), &ctx).0));
         assert!(allowed(&decide(&request(ToolKind::Other), &ctx).0));
+    }
+
+    #[test]
+    fn read_only_refuses_the_tools_of_mcp_servers_the_session_didnt_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let read_only =
+            ctx(SandboxMode::ReadOnly, dir.path()).with_mcp_servers(["linear", "my.db"]);
+        let call = |tool: &str| request(ToolKind::Other).with_tool_name(tool);
+        assert!(allowed(
+            &decide(&call("mcp__linear__get_issue"), &read_only).0
+        ));
+        assert!(allowed(&decide(&call("mcp__my_db__query"), &read_only).0));
+        let (decision, reason) = decide(&call("mcp__github__create_pr"), &read_only);
+        assert!(refused(&decision));
+        assert_eq!(
+            reason.as_deref(),
+            Some(
+                "`mcp__github__create_pr` belongs to an MCP server this read-only step didn't start: read-only steps and chats only use the servers their agent or step names under `mcp:`"
+            )
+        );
+        // Tools that aren't MCP tools, and calls that don't name their tool, aren't affected.
+        assert!(allowed(&decide(&call("Read"), &read_only).0));
+        assert!(allowed(&decide(&request(ToolKind::Other), &read_only).0));
+
+        // Workspace write and full access leave MCP tools to the tool lists.
+        for mode in [SandboxMode::WorkspaceWrite, SandboxMode::FullAccess] {
+            let ctx = ctx(mode, dir.path());
+            assert!(
+                allowed(&decide(&call("mcp__github__create_pr"), &ctx).0),
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]

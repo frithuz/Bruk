@@ -139,6 +139,10 @@ pub struct StepMcpScope<'a> {
     /// Servers the user chose to start without (a chat's "Start without it"): left out as if
     /// the file didn't have them, even when the agent names them.
     pub left_out: &'a [String],
+    /// The sandbox mode the session runs in whatever the agent definition says (a chat's own
+    /// access setting), or `None` for the agent's mode, or else the default. A read-only session
+    /// only gets the servers its agent or step names.
+    pub sandbox: Option<ProjectSandboxMode>,
 }
 
 impl StepMcpScope<'static> {
@@ -152,6 +156,7 @@ impl StepMcpScope<'static> {
             resolved_secrets: None,
             project_id: None,
             left_out: &[],
+            sandbox: None,
         }
     }
 }
@@ -207,9 +212,9 @@ pub fn compile_step_context(
         .as_ref()
         .and_then(|a| a.reasoning_effort.clone());
 
-    let sandbox = resolved_agent
-        .as_ref()
-        .and_then(|a| a.sandbox)
+    let sandbox = mcp_scope
+        .sandbox
+        .or_else(|| resolved_agent.as_ref().and_then(|a| a.sandbox))
         .unwrap_or(default_sandbox);
 
     let tools = resolved_agent
@@ -318,6 +323,11 @@ pub fn compile_step_context(
     }
     let mut mcp = resolve_mcp_servers(mcp_scope.project, &allowlist);
     mcp.leave_out(mcp_scope.left_out);
+    // A read-only step or chat only gets the servers its agent or step names: MCP tools can
+    // change things, and not every agent asks before calling one (BRUK-93).
+    if sandbox == ProjectSandboxMode::ReadOnly {
+        mcp.keep_named_only();
+    }
     // A server whose every tool the agent's tool lists rule out doesn't start, whatever the agent:
     // that's how agents that don't name their MCP tools are kept from them (BRUK-92).
     let policy = ToolPolicy::from(&tools);
@@ -463,6 +473,7 @@ mod tests {
             resolved_secrets: None,
             project_id: None,
             left_out: &[],
+            sandbox: None,
         }
     }
 
@@ -612,6 +623,84 @@ Work.
         // The allow list names one of `web`'s tools and none of `proj`'s.
         assert_eq!(names("reader"), ["web"]);
         assert_eq!(names("no-web"), ["proj"]);
+    }
+
+    #[test]
+    fn read_only_steps_and_chats_get_only_the_servers_their_agent_or_step_names() {
+        let temp = TempDir::new().unwrap();
+        let repo = mcp_repo(&temp);
+        fs::create_dir_all(repo.join(BRUK_CONFIG_DIR).join("agents")).unwrap();
+        fs::write(
+            repo.join(BRUK_CONFIG_DIR).join("agents/looker.md"),
+            "---\nid: looker\nsandbox: read_only\n---\nLook.\n",
+        )
+        .unwrap();
+        let catalog = BrukCatalog::load_for_project(&repo);
+        let project = factory_config::mcp::load_project_mcp(&repo);
+        let env = mcp_env();
+        let compile = |step: &AgentTaskStepDef,
+                       default: ProjectSandboxMode,
+                       chat: Option<ProjectSandboxMode>| {
+            let bundle = compile_step_context(
+                &catalog,
+                step,
+                &TemplateContext::default(),
+                ProviderKind::Antigravity,
+                default,
+                None,
+                StepMcpScope {
+                    sandbox: chat,
+                    ..scope(&project, &env)
+                },
+            )
+            .unwrap();
+            let names: Vec<String> = bundle
+                .mcp
+                .servers
+                .iter()
+                .map(|server| server.def.name.clone())
+                .collect();
+            (bundle.sandbox, names, bundle.mcp.unnamed_left_out)
+        };
+        let step = agent_step(ProviderKind::Antigravity);
+
+        // Workspace write gets every server.
+        let (_, names, left_out) = compile(&step, ProjectSandboxMode::WorkspaceWrite, None);
+        assert_eq!(names, ["proj", "web"]);
+        assert!(left_out.is_empty());
+        // Read-only gets none without an `mcp:` list...
+        let (sandbox, names, left_out) = compile(&step, ProjectSandboxMode::ReadOnly, None);
+        assert_eq!(sandbox, ProjectSandboxMode::ReadOnly);
+        assert!(names.is_empty(), "{names:?}");
+        assert_eq!(left_out, ["proj", "web"]);
+        // ...and the ones it names with one.
+        let mut naming = step.clone();
+        naming.mcp = vec!["web".to_owned()];
+        let (_, names, left_out) = compile(&naming, ProjectSandboxMode::ReadOnly, None);
+        assert_eq!(names, ["web"]);
+        assert!(left_out.is_empty());
+
+        // An agent that runs read-only gets none either.
+        let mut looker = step.clone();
+        looker.agent = Some("looker".to_owned());
+        let (sandbox, names, _) = compile(&looker, ProjectSandboxMode::WorkspaceWrite, None);
+        assert_eq!(sandbox, ProjectSandboxMode::ReadOnly);
+        assert!(names.is_empty(), "{names:?}");
+        // A chat's own access wins over the agent's, either way.
+        let (sandbox, names, _) = compile(
+            &looker,
+            ProjectSandboxMode::WorkspaceWrite,
+            Some(ProjectSandboxMode::WorkspaceWrite),
+        );
+        assert_eq!(sandbox, ProjectSandboxMode::WorkspaceWrite);
+        assert_eq!(names, ["proj", "web"]);
+        let (sandbox, names, _) = compile(
+            &step,
+            ProjectSandboxMode::ReadOnly,
+            Some(ProjectSandboxMode::ReadOnly),
+        );
+        assert_eq!(sandbox, ProjectSandboxMode::ReadOnly);
+        assert!(names.is_empty(), "{names:?}");
     }
 
     #[test]

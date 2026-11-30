@@ -28,6 +28,10 @@
 //! - **Read-only.** It has no read-only mode and not every write asks, so the host refuses its
 //!   edits and commands in read-only steps, checks the workspace afterwards, and puts back what
 //!   changed.
+//! - **Commands.** It has no command sandbox, so every command it asks to run is a sandbox escape
+//!   ([`factory_acp::sandbox::antigravity::refine_permission`]): in a workspace-write step the
+//!   project's sandbox-escape policy refuses it or asks people about it, and the settings page
+//!   says so.
 //! - **Sign-in** is the client's default: `authenticate`, whose Google sign-in URL on stderr Bruk
 //!   opens. The login lives in the login keychain, machine-wide, whatever `GEMINI_HOME` says.
 //! - **Logs.** Its Python `SyntaxWarning`s at every start are left out.

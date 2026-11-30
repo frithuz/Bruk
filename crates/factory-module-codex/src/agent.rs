@@ -128,6 +128,8 @@ impl AgentProvider for CodexAgent {
                 "Sandboxed commands can read $CODEX_HOME/auth.json, including your Codex credentials when you use a linked login."))
             .with_caveat(Notice::new("escalation", NoticeTone::Warning, "Approving an escalation",
                 "Approving a command that requests access outside the sandbox lets it run with the sandbox fully disabled."))
+            .with_caveat(Notice::new("network", NoticeTone::Info, "No network access in Workspace write",
+                "Commands in workspace-write sessions can't reach the network from inside Codex's sandbox. One that needs it asks to run outside the sandbox, which the project's Commands outside the sandbox setting decides: denied unless you set it to Ask me in Project Settings › Agents & limits. Codex's own network_access and writable_roots settings no longer apply."))
     }
 
     fn settings_schema(&self, ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
