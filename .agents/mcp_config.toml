@@ -1,0 +1,3 @@
+# Codex equivalent of the planner entry in mcp_config.json.
+[mcp_servers.planner]
+url = "https://plan.frithuz.dev/api/mcp"
