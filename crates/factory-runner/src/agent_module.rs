@@ -3,8 +3,10 @@
 //! When an agent's "Use the new agent module" switch is on, its steps don't start its CLI: the
 //! runner opens one session per step through the module host ([`ModuleHost::open_session`]) and
 //! sees only the module API. The host redacts every event with the run's redactor, answers
-//! permission requests from the step's sandbox mode, and prompts the agent again after a refusal
-//! ends its turn; the runner turns what comes back into the step's transcript, usage and outcome.
+//! permission requests from the step's sandbox mode and the project's network policy, and prompts
+//! the agent again after a refusal ends its turn; the runner turns what comes back into the
+//! step's transcript, usage and outcome. Requests the network policy leaves to people go to the
+//! Inbox ([`RunnerEvent::PermissionRequested`]) while the step's turn waits for the answer.
 
 use std::{
     sync::{Arc, mpsc},
@@ -23,8 +25,9 @@ use factory_module_api::{
     },
 };
 use factory_modules::{
-    HostError, HostSession, ModuleHost, SessionEnvironment, SessionEventSink, SessionRequest,
-    TurnOutcome, sandbox_mode, unreachable_mcp_servers,
+    HostError, HostSession, ModuleHost, PermissionPrompt, PermissionPrompter, PromptSettled,
+    SessionEnvironment, SessionEventSink, SessionRequest, TurnOutcome, sandbox_mode,
+    unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretsCache};
 use factory_types::ProviderKind;
@@ -73,6 +76,47 @@ fn session_environment(
         env = env.with_ssh_auth_sock(sock.clone());
     }
     env
+}
+
+/// Sends a step's permission questions to the Inbox (through the run's events), and says in the
+/// transcript that the step waits for one.
+struct StepPrompter {
+    tx: mpsc::Sender<RunnerEvent>,
+    step_index: usize,
+    step_title: String,
+    provider: ProviderKind,
+}
+
+impl PermissionPrompter for StepPrompter {
+    fn show(&self, prompt: &PermissionPrompt) {
+        let mut notice = format!(
+            "{} It waits in the Inbox until you answer, and is denied if nobody does within {}.",
+            prompt.question(),
+            prompt.timeout_label()
+        );
+        if let Some(warning) = prompt.warning() {
+            notice.push(' ');
+            notice.push_str(&warning);
+        }
+        let _ = self.tx.send(RunnerEvent::TranscriptAppended {
+            step_index: self.step_index,
+            entry: StepTranscriptEntry::Notice { message: notice },
+        });
+        let _ = self.tx.send(RunnerEvent::PermissionRequested {
+            step_index: self.step_index,
+            step_title: self.step_title.clone(),
+            provider: self.provider,
+            prompt: prompt.clone(),
+        });
+    }
+
+    fn settled(&self, prompt_id: &str, how: PromptSettled) {
+        let _ = self.tx.send(RunnerEvent::PermissionSettled {
+            step_index: self.step_index,
+            prompt_id: prompt_id.to_owned(),
+            how,
+        });
+    }
 }
 
 /// What the step thread hears while the agent works.
@@ -481,14 +525,22 @@ enum SessionEnd {
     Turn(Option<Result<TurnOutcome, HostError>>),
 }
 
-/// The step's session as the host takes it, with the servers `mcp` leaves it.
+/// The step's session as the host takes it, with the servers `mcp` leaves it, and its permission
+/// questions going to the Inbox.
 fn session_request(
     cursor: &ExecutionCursor<'_>,
     provider_id: &AgentProviderId,
     bundle: &StepContextBundle,
-    mcp: &ResolvedMcpSet,
+    transcript: &StepTranscript<'_>,
     resolved: Option<&ResolvedSecrets>,
 ) -> SessionRequest {
+    let mcp = &transcript.mcp;
+    let prompter = StepPrompter {
+        tx: cursor.tx.clone(),
+        step_index: transcript.step_index,
+        step_title: transcript.step_name.to_owned(),
+        provider: transcript.provider,
+    };
     let mut request = SessionRequest::new(
         provider_id.clone(),
         cursor.working_dir,
@@ -499,7 +551,9 @@ fn session_request(
     .with_mcp_servers(mcp.clone())
     .with_environment(session_environment(cursor.request, resolved))
     .with_redactor(Arc::new(cursor.redactor.clone()))
-    .with_project_id(cursor.request.project_id);
+    .with_project_id(cursor.request.project_id)
+    .with_network_policy(cursor.request.sandbox_network.clone())
+    .with_permission_prompter(Arc::new(prompter));
     if !bundle.system_instructions.trim().is_empty() {
         request = request.with_system_instructions(bundle.system_instructions.clone());
     }
@@ -805,7 +859,7 @@ pub(crate) fn execute_module_step(
                 cursor,
                 &provider_id,
                 &bundle,
-                &transcript.mcp,
+                &transcript,
                 resolved.as_ref(),
             );
             run_session(

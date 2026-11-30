@@ -39,9 +39,10 @@ use factory_config::{
     AgentBadge, AlwaysAllowScope, AnsweredInboxItem, AppPreferences, AttentionRequest,
     AttentionRequestBody, AttentionRequestKind, BrukHome, CliAccount, DefaultLandingView,
     FontPreference, HomeEnvironment, HomeError, HomeResolution, InboxFilter, InboxState,
-    InitRepositoryOptions, PreferencesTab, ProjectSettings, ProjectSettingsTab, ReviewDetail,
-    SecretProblemDetail, clone_repository, display_with_tilde, init_local_repository,
-    parse_clone_source, project_dir_name, resolve_new_repository_destination, validate_branch_name,
+    InitRepositoryOptions, PermissionDetail, PermissionRiskTag, PreferencesTab, ProjectSettings,
+    ProjectSettingsTab, ReviewDetail, SandboxRequestAnswer, SecretProblemDetail, clone_repository,
+    display_with_tilde, init_local_repository, parse_clone_source, project_dir_name,
+    resolve_new_repository_destination, validate_branch_name,
 };
 use factory_github::{
     AGENT_WORKING_LABEL, GitHubAuth, GitHubFilterClause, IntakeRule, ProjectWorkQueue,
@@ -62,8 +63,8 @@ use factory_providers::{
     resolve_codex_binary, run_antigravity_login, run_claude_auth_login, run_codex_login,
 };
 use factory_runner::{
-    GateDecision, RunControlHandle, RunnerEvent, WorkflowRunRequest,
-    apply_runner_event_to_view_data, spawn_workflow_run,
+    GateDecision, PermissionAnswer, PermissionPrompt, RunControlHandle, RunnerEvent,
+    WorkflowRunRequest, apply_runner_event_to_view_data, spawn_workflow_run,
 };
 use factory_secrets::{
     CancellationToken, ChatSecretsCache, CommandManagerConfig, EnvScope, Exposure, InternalPurpose,
@@ -101,6 +102,10 @@ struct RunnerRegistry {
     active_runs: BTreeMap<String, RunControlHandle>,
     /// Gates that runs wait at for the user, by gate id.
     gates_by_id: BTreeMap<String, PendingGate>,
+    /// Questions runs' agents wait on in the Inbox (a host to reach, a command to run outside
+    /// the sandbox), by prompt id, with the id of the run each belongs to. Answered through the
+    /// module host.
+    live_permissions: BTreeMap<String, String>,
     /// The work queue item (project name, issue number) each run started from the queue is for,
     /// by run id. Kept here rather than in the app state so a state rebuild doesn't lose it.
     queue_items: BTreeMap<String, (String, u32)>,
@@ -4038,6 +4043,10 @@ impl AppState {
             secrets_cache: Some(secrets_cache),
             agent_modules: self.agent_modules(),
             mcp_left_out: session.mcp_left_out.clone(),
+            sandbox_network: settings
+                .as_ref()
+                .map(|settings| settings.sandbox_network.clone())
+                .unwrap_or_default(),
         })
     }
 
@@ -4296,6 +4305,52 @@ pub fn chat_counts_for_project(id: ProjectId) -> (usize, usize) {
 
 pub fn active_chat_id() -> Option<String> {
     state().with(|s| s.active_chat_id().cloned())
+}
+
+/// Allows a question of the chat `chat_id`'s running turn, once.
+pub fn allow_chat_permission_once(chat_id: &str, prompt_id: &str) {
+    answer_chat_permission(chat_id, prompt_id, PermissionAnswer::AllowOnce);
+}
+
+/// Denies a question of the chat `chat_id`'s running turn.
+pub fn deny_chat_permission(chat_id: &str, prompt_id: &str) {
+    answer_chat_permission(chat_id, prompt_id, PermissionAnswer::Deny);
+}
+
+/// The questions the active chat's running turn waits on, oldest first.
+pub fn active_chat_permission_prompts() -> Vec<PermissionPrompt> {
+    state().with(|s| {
+        s.active_chat_id()
+            .and_then(|id| s.chat_sessions.get(id))
+            .map(|chat| chat.permission_prompts.clone())
+            .unwrap_or_default()
+    })
+}
+
+/// Answers a question the chat `chat_id`'s running turn waits on: Allow Once or Deny. A question
+/// the host no longer waits for (it timed out, or the turn ended) is taken down instead.
+pub fn answer_chat_permission(chat_id: &str, prompt_id: &str, answer: PermissionAnswer) {
+    let waiting = state().with(|s| {
+        s.chat_sessions
+            .get(chat_id)
+            .is_some_and(|chat| chat.permission_prompts.iter().any(|p| p.id == prompt_id))
+    });
+    if !waiting {
+        return;
+    }
+    let taken = module_host().is_some_and(|host| host.answer_permission(prompt_id, answer));
+    log::info!(
+        target: "bruk::chat",
+        "chat.permission_answer chat_id={chat_id} id={prompt_id} answer={answer:?} taken={taken}"
+    );
+    if !taken {
+        state().update(|s| {
+            if let Some(chat) = s.chat_sessions.get_mut(chat_id) {
+                chat.permission_prompts.retain(|p| p.id != prompt_id);
+            }
+            s.status_message = Some("That question no longer waits for an answer.".to_owned());
+        });
+    }
 }
 
 pub fn active_chat_meta() -> Option<ActiveChatMeta> {
@@ -6890,6 +6945,9 @@ pub fn inbox_editing_command() -> bool {
 }
 
 pub fn toggle_inbox_editing_command() {
+    if refuse_more_than_once() {
+        return;
+    }
     state().update(|s| {
         if let Some(req) = s
             .inbox_selected_id
@@ -6920,6 +6978,9 @@ pub fn inbox_always_allow_open() -> bool {
 }
 
 pub fn toggle_inbox_always_allow_open() {
+    if refuse_more_than_once() {
+        return;
+    }
     state().update(|s| {
         s.inbox_always_allow_open = !s.inbox_always_allow_open;
     });
@@ -6959,7 +7020,73 @@ pub fn inbox_feedback() -> Option<String> {
     state().with(|s| s.inbox_feedback.clone())
 }
 
+/// Whether `id` is a question a run's agent waits on, answered through the module host, rather
+/// than a sample item.
+fn live_permission(id: &str) -> bool {
+    runner_registry()
+        .lock()
+        .is_ok_and(|reg| reg.live_permissions.contains_key(id))
+}
+
+/// For a question that can only be allowed once or denied (a network host or a sandbox escape):
+/// says so and returns true, so "for this run", "always" and editing the command never apply.
+fn refuse_more_than_once() -> bool {
+    let once_only = state().with(|s| {
+        s.inbox_selected_id
+            .as_deref()
+            .is_some_and(|id| s.inbox.is_once_only(id))
+    });
+    if once_only {
+        state().update(|s| {
+            s.inbox_feedback = Some(
+                "Bruk only allows a network host or a command outside the sandbox once, as the agent asked for it: Allow Once or Deny.".to_owned(),
+            );
+        });
+    }
+    once_only
+}
+
+/// Answers the run's question `id` through the module host, and records how it went. An answer
+/// the host no longer waits for (answered already, timed out, or its step ended) is recorded as
+/// such and lets nothing through.
+fn answer_inbox_permission(id: &str, answer: PermissionAnswer) {
+    let taken = module_host().is_some_and(|host| host.answer_permission(id, answer));
+    if let Ok(mut reg) = runner_registry().lock() {
+        reg.live_permissions.remove(id);
+    }
+    log::info!(
+        target: "bruk::inbox",
+        "inbox.permission_answer id={id} answer={answer:?} taken={taken}"
+    );
+    let mut closed_id = None;
+    state().update(|s| {
+        let outcome = match (taken, answer) {
+            (true, PermissionAnswer::AllowOnce) => "Allowed once",
+            (true, PermissionAnswer::Deny) => "Denied",
+            (false, _) => "No longer waiting",
+        };
+        if let Some(answered) = s.inbox.settle(id, outcome, None) {
+            closed_id = Some(answered.id.clone());
+            let feedback = if taken {
+                format!("{} \u{2014} {}", answered.outcome, answered.title)
+            } else {
+                "That question no longer waits for an answer: it was answered, timed out, or its step ended.".to_owned()
+            };
+            s.inbox_feedback = Some(feedback.clone());
+            s.status_message = Some(feedback);
+            s.sync_inbox_selection_and_drafts();
+        }
+    });
+    if let Some(id) = closed_id {
+        nsh_core::element::close_notification(id);
+    }
+}
+
 pub fn inbox_quick_allow(id: &str) {
+    if live_permission(id) {
+        answer_inbox_permission(id, PermissionAnswer::AllowOnce);
+        return;
+    }
     let target = id.to_owned();
     let mut closed_id = None;
     state().update(|s| {
@@ -6976,6 +7103,10 @@ pub fn inbox_quick_allow(id: &str) {
 }
 
 pub fn inbox_quick_deny(id: &str) {
+    if live_permission(id) {
+        answer_inbox_permission(id, PermissionAnswer::Deny);
+        return;
+    }
     let target = id.to_owned();
     let mut closed_id = None;
     state().update(|s| {
@@ -6992,6 +7123,12 @@ pub fn inbox_quick_deny(id: &str) {
 }
 
 pub fn inbox_allow_once() {
+    if let Some(id) = state().with(|s| s.inbox_selected_id.clone())
+        && live_permission(&id)
+    {
+        answer_inbox_permission(&id, PermissionAnswer::AllowOnce);
+        return;
+    }
     let mut closed_id = None;
     state().update(|s| {
         let Some(id) = s.inbox_selected_id.clone() else {
@@ -7016,6 +7153,9 @@ pub fn inbox_allow_once() {
 }
 
 pub fn inbox_allow_for_run() {
+    if refuse_more_than_once() {
+        return;
+    }
     let mut closed_id = None;
     state().update(|s| {
         let Some(id) = s.inbox_selected_id.clone() else {
@@ -7040,6 +7180,9 @@ pub fn inbox_allow_for_run() {
 }
 
 pub fn inbox_always_allow(scope: AlwaysAllowScope) {
+    if refuse_more_than_once() {
+        return;
+    }
     let mut closed_id = None;
     state().update(|s| {
         let Some(id) = s.inbox_selected_id.clone() else {
@@ -7059,6 +7202,12 @@ pub fn inbox_always_allow(scope: AlwaysAllowScope) {
 }
 
 pub fn inbox_deny_selected() {
+    if let Some(id) = state().with(|s| s.inbox_selected_id.clone())
+        && live_permission(&id)
+    {
+        answer_inbox_permission(&id, PermissionAnswer::Deny);
+        return;
+    }
     let mut closed_id = None;
     state().update(|s| {
         let Some(id) = s.inbox_selected_id.clone() else {
@@ -10656,6 +10805,133 @@ impl AppState {
     }
 }
 
+/// Where a run's permission question comes from, for its Inbox item.
+struct PermissionContext<'a> {
+    project_name: &'a str,
+    workflow_name: &'a str,
+    run_number: u32,
+    step_title: &'a str,
+    provider: ProviderKind,
+}
+
+/// A run's permission question (a host to reach, a command to run outside the sandbox) as an
+/// Inbox item: what the agent asks for, in full, with a warning when allowing it drops the
+/// sandbox, and only Allow Once and Deny.
+fn permission_attention_request(
+    ctx: &PermissionContext<'_>,
+    prompt: &PermissionPrompt,
+) -> AttentionRequest {
+    let question = prompt.question();
+    let wait = prompt.timeout_label();
+    let target = prompt
+        .command
+        .clone()
+        .or_else(|| prompt.network_host.clone())
+        .unwrap_or_else(|| prompt.title.clone());
+    let mut risk_tags = Vec::new();
+    if let Some(host) = &prompt.network_host {
+        risk_tags.push(PermissionRiskTag {
+            label: format!("Network access to {host}"),
+            is_warning: false,
+            has_globe: true,
+        });
+    }
+    if prompt.escapes_sandbox {
+        risk_tags.push(PermissionRiskTag {
+            label: "Runs with no sandbox".to_owned(),
+            is_warning: true,
+            has_globe: false,
+        });
+    }
+    let mut why = format!(
+        "{} asked to {} in step '{}'.",
+        prompt.agent,
+        prompt.action(),
+        ctx.step_title
+    );
+    if let Some(warning) = prompt.warning() {
+        why.push_str("\n\n");
+        why.push_str(&warning);
+    }
+    AttentionRequest {
+        id: prompt.id.clone(),
+        kind: AttentionRequestKind::Permission,
+        agent: match ctx.provider {
+            ProviderKind::Codex => AgentBadge::Codex,
+            _ => AgentBadge::Claude,
+        },
+        project_name: ctx.project_name.to_owned(),
+        workflow_name: ctx.workflow_name.to_owned(),
+        context_label: ctx.workflow_name.to_owned(),
+        run_number: ctx.run_number,
+        machine_name: "This Mac".to_owned(),
+        inbox_title: question.clone(),
+        inbox_subtitle: format!("Step '{}' \u{b7} {target}", ctx.step_title),
+        menubar_title: format!("{} \u{b7} {question}", ctx.project_name),
+        menubar_subtitle: format!("{} #{}", ctx.workflow_name, ctx.run_number),
+        waiting_minutes: 0,
+        past_reminder_threshold: false,
+        status_pill: format!("Step '{}' is waiting", ctx.step_title),
+        why_text: why,
+        deadline_badge: Some(format!("Denied in {wait}")),
+        timeout_footer: format!(
+            "Bruk denies it if nobody answers within {wait}. Allow Once lets this one request through; Bruk never allows network hosts or commands outside the sandbox for longer."
+        ),
+        note_placeholder: String::new(),
+        body: AttentionRequestBody::Permission(PermissionDetail {
+            machine_name: "This Mac".to_owned(),
+            working_dir: display_with_tilde(&prompt.working_dir),
+            command: target,
+            risk_tags,
+            is_low_risk: false,
+            always_allow_workflow: String::new(),
+            always_allow_pattern: String::new(),
+            always_allow_note: String::new(),
+            network_host: prompt.network_host.clone(),
+            warning: prompt.warning(),
+            once_only: true,
+        }),
+    }
+}
+
+impl AppState {
+    /// Files a run's permission question in the Inbox and returns the notification to post for
+    /// it.
+    fn file_permission_prompt(
+        &mut self,
+        ctx: &PermissionContext<'_>,
+        prompt: &PermissionPrompt,
+    ) -> Option<nsh_core::notifications::Notification> {
+        if self.inbox.pending.iter().any(|r| r.id == prompt.id) {
+            return None;
+        }
+        let req = permission_attention_request(ctx, prompt);
+        let body = req.inbox_subtitle.clone();
+        self.inbox.pending.insert(0, req);
+        if self.inbox_selected_id.is_none() {
+            self.inbox_selected_id = self.inbox.default_selected_id();
+        }
+        self.sync_inbox_selection_and_drafts();
+        log::info!(
+            target: "bruk::inbox",
+            "inbox.permission_filed id={} project={:?} run_number={} network={} escapes_sandbox={}",
+            prompt.id,
+            ctx.project_name,
+            ctx.run_number,
+            prompt.network_host.is_some(),
+            prompt.escapes_sandbox
+        );
+        if self.inbox.notifications_snoozed_minutes.is_some() {
+            return None;
+        }
+        Some(nsh_core::notifications::Notification::new(
+            prompt.id.clone(),
+            format!("{}: {}", ctx.project_name, prompt.question()),
+            body,
+        ))
+    }
+}
+
 fn mcp_problem_id(problem: &factory_config::mcp::McpProblem) -> String {
     factory_config::mcp::fingerprint(problem.dedupe_key().as_bytes())[..16].to_owned()
 }
@@ -11421,6 +11697,73 @@ pub fn set_project_sandbox_mode(mode: ProjectSandboxMode) {
     state().update(|s| {
         s.ensure_project_settings_mut().sandbox_mode = mode;
         s.persist_active_project_settings();
+    });
+}
+
+/// How workspace-write steps and chats answer a host the project doesn't trust.
+pub fn set_project_network_requests(answer: SandboxRequestAnswer) {
+    state().update(|s| {
+        s.ensure_project_settings_mut()
+            .sandbox_network
+            .network_requests = answer;
+        s.persist_active_project_settings();
+    });
+}
+
+/// How workspace-write steps and chats answer a command the agent asks to run outside its
+/// sandbox.
+pub fn set_project_sandbox_escapes(answer: SandboxRequestAnswer) {
+    state().update(|s| {
+        s.ensure_project_settings_mut()
+            .sandbox_network
+            .sandbox_escapes = answer;
+        s.persist_active_project_settings();
+    });
+}
+
+/// Makes a question wait longer (`longer`) or shorter for an answer.
+pub fn step_project_permission_timeout(longer: bool) {
+    state().update(|s| {
+        s.ensure_project_settings_mut()
+            .sandbox_network
+            .step_prompt_timeout(longer);
+        s.persist_active_project_settings();
+    });
+}
+
+/// Trusts a host for the project's workspace-write steps and chats. False, with the reason in
+/// the settings' error strip, when it isn't a host name or is trusted already.
+pub fn add_project_trusted_host(entry: &str) -> bool {
+    let mut added = false;
+    state().update(|s| {
+        match s
+            .ensure_project_settings_mut()
+            .sandbox_network
+            .add_trusted_host(entry)
+        {
+            Ok(host) => {
+                s.project_settings_error = None;
+                s.project_settings_feedback = Some(format!("Trusted {host}."));
+                s.persist_active_project_settings();
+                added = true;
+            }
+            Err(err) => s.project_settings_error = Some(err.to_string()),
+        }
+    });
+    added
+}
+
+pub fn remove_project_trusted_host(entry: &str) {
+    let entry = entry.to_owned();
+    state().update(|s| {
+        if s.ensure_project_settings_mut()
+            .sandbox_network
+            .remove_trusted_host(&entry)
+        {
+            s.project_settings_error = None;
+            s.project_settings_feedback = Some(format!("Stopped trusting {entry}."));
+            s.persist_active_project_settings();
+        }
     });
 }
 
@@ -12844,6 +13187,7 @@ fn spawn_real_workflow_run(
                 runtime_root,
                 budget_limit_cents: settings.per_run_budget_cents,
                 agent_modules: s.agent_modules(),
+                sandbox_network: settings.sandbox_network.clone(),
             },
             started_at,
         ))
@@ -13039,6 +13383,44 @@ fn spawn_real_workflow_run(
                         state().update(|s| {
                             s.run_mcp_gates.insert(run_id.clone(), gate);
                         });
+                    }
+                    RunnerEvent::PermissionRequested {
+                        step_title,
+                        provider,
+                        prompt,
+                        ..
+                    } => {
+                        if let Ok(mut reg) = runner_registry().lock() {
+                            reg.live_permissions
+                                .insert(prompt.id.clone(), run_id.clone());
+                        }
+                        let mut notification = None;
+                        state().update(|s| {
+                            notification = s.file_permission_prompt(
+                                &PermissionContext {
+                                    project_name: &proj_name,
+                                    workflow_name: &wf_name,
+                                    run_number,
+                                    step_title,
+                                    provider: *provider,
+                                },
+                                prompt,
+                            );
+                        });
+                        post_mcp_notifications(notification.into_iter().collect());
+                    }
+                    RunnerEvent::PermissionSettled { prompt_id, how, .. } => {
+                        if let Ok(mut reg) = runner_registry().lock() {
+                            reg.live_permissions.remove(prompt_id);
+                        }
+                        let mut closed = Vec::new();
+                        state().update(|s| {
+                            if let Some(answered) = s.inbox.settle(prompt_id, how.label(), None) {
+                                closed.push(answered.id);
+                                s.sync_inbox_selection_and_drafts();
+                            }
+                        });
+                        close_notifications(closed);
                     }
                     RunnerEvent::StepResumed { .. } | RunnerEvent::RunFinished { .. }
                         if state().with(|s| s.run_mcp_gates.contains_key(&run_id)) =>
@@ -13259,9 +13641,33 @@ fn spawn_real_workflow_run(
                 }
 
                 if is_finished {
+                    let mut questions = Vec::new();
                     if let Ok(mut reg) = runner_registry().lock() {
                         reg.active_runs.remove(&run_id);
                         reg.gates_by_id.retain(|_, gate| gate.run_id != run_id);
+                        reg.live_permissions.retain(|id, owner| {
+                            let keep = *owner != run_id;
+                            if !keep {
+                                questions.push(id.clone());
+                            }
+                            keep
+                        });
+                    }
+                    // A question whose settling didn't arrive before the run's end doesn't wait
+                    // any more either.
+                    if !questions.is_empty() {
+                        let mut closed = Vec::new();
+                        state().update(|s| {
+                            for id in &questions {
+                                if let Some(answered) =
+                                    s.inbox.settle(id, "No longer needed: the run ended", None)
+                                {
+                                    closed.push(answered.id);
+                                }
+                            }
+                            s.sync_inbox_selection_and_drafts();
+                        });
+                        close_notifications(closed);
                     }
                     break;
                 }
@@ -14604,6 +15010,116 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    fn question(
+        network_host: Option<&str>,
+        command: Option<&str>,
+        escapes: bool,
+    ) -> PermissionPrompt {
+        PermissionPrompt {
+            id: "perm-abc-1".to_owned(),
+            agent: "Codex".to_owned(),
+            tool_call_id: "t1".to_owned(),
+            title: "Run a command".to_owned(),
+            kind: factory_module_api::agent::ToolKind::Execute,
+            network_host: network_host.map(str::to_owned),
+            command: command.map(str::to_owned),
+            escapes_sandbox: escapes,
+            working_dir: std::path::PathBuf::from("/w/repo"),
+            timeout: std::time::Duration::from_secs(600),
+        }
+    }
+
+    fn context() -> PermissionContext<'static> {
+        PermissionContext {
+            project_name: "api",
+            workflow_name: "Fix issue",
+            run_number: 4,
+            step_title: "Implement",
+            provider: ProviderKind::Codex,
+        }
+    }
+
+    #[test]
+    fn a_runs_sandbox_escape_is_an_inbox_item_that_warns_and_only_allows_once() {
+        let req = permission_attention_request(
+            &context(),
+            &question(None, Some("curl https://example.com"), true),
+        );
+        assert_eq!(req.id, "perm-abc-1");
+        assert_eq!(req.kind, AttentionRequestKind::Permission);
+        assert_eq!(req.agent, AgentBadge::Codex);
+        assert_eq!(
+            req.inbox_title,
+            "Allow Codex to run a command outside its sandbox?"
+        );
+        assert_eq!(
+            req.inbox_subtitle,
+            "Step 'Implement' \u{b7} curl https://example.com"
+        );
+        assert_eq!(req.deadline_badge.as_deref(), Some("Denied in 10 minutes"));
+        assert!(
+            req.why_text.contains("no sandbox at all"),
+            "{}",
+            req.why_text
+        );
+        assert!(!req.allows_menubar_quick_answer());
+        let AttentionRequestBody::Permission(detail) = &req.body else {
+            panic!("{:?}", req.body);
+        };
+        assert!(detail.once_only);
+        assert!(!detail.is_low_risk);
+        assert_eq!(detail.command, "curl https://example.com");
+        assert!(
+            detail
+                .warning
+                .as_deref()
+                .unwrap()
+                .contains("no sandbox at all")
+        );
+        assert!(detail.risk_tags.iter().any(|tag| tag.is_warning));
+        assert!(detail.always_allow_pattern.is_empty());
+
+        let mut inbox = InboxState::empty();
+        inbox.pending.push(req);
+        assert!(inbox.is_once_only("perm-abc-1"));
+        assert!(!inbox.is_once_only("perm-other"));
+        let settled = inbox
+            .settle("perm-abc-1", "Denied: nobody answered in time", None)
+            .unwrap();
+        assert_eq!(settled.outcome, "Denied: nobody answered in time");
+        assert!(inbox.pending.is_empty());
+        assert!(!inbox.is_once_only("perm-abc-1"));
+    }
+
+    #[test]
+    fn a_runs_network_request_names_its_host() {
+        let req = permission_attention_request(
+            &PermissionContext {
+                provider: ProviderKind::Claude,
+                ..context()
+            },
+            &PermissionPrompt {
+                agent: "Claude".to_owned(),
+                kind: factory_module_api::agent::ToolKind::Other,
+                ..question(Some("registry.npmjs.org"), None, false)
+            },
+        );
+        assert_eq!(req.agent, AgentBadge::Claude);
+        assert_eq!(req.inbox_title, "Allow Claude to reach registry.npmjs.org?");
+        let AttentionRequestBody::Permission(detail) = &req.body else {
+            panic!("{:?}", req.body);
+        };
+        assert_eq!(detail.network_host.as_deref(), Some("registry.npmjs.org"));
+        assert_eq!(detail.command, "registry.npmjs.org");
+        assert_eq!(detail.warning, None);
+        assert!(
+            detail
+                .risk_tags
+                .iter()
+                .all(|tag| !tag.is_warning && tag.has_globe)
+        );
+    }
 
     #[test]
     fn the_run_header_approves_only_its_runs_review_gate() {

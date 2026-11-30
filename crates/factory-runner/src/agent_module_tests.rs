@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use factory_config::{SandboxNetworkPolicy, SandboxRequestAnswer};
 use factory_module_api::{
     AgentProviderId, CancelToken, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest,
     agent::{
@@ -25,7 +26,7 @@ use factory_module_api::{
         UsageReport, UsageScope,
     },
 };
-use factory_modules::{ModuleHost, ModuleHostConfig};
+use factory_modules::{ModuleHost, ModuleHostConfig, PermissionAnswer, PromptSettled};
 use factory_providers::{claude_settings::ClaudeSpawnSettings, codex_settings::CodexSpawnSettings};
 use factory_types::{IssueSourceAuthMode, ProjectSandboxMode, ProviderKind};
 use factory_workflows::{
@@ -363,6 +364,7 @@ fn module_request(
         runtime_root: Some(runtime_root),
         budget_limit_cents: 500,
         agent_modules,
+        sandbox_network: SandboxNetworkPolicy::default(),
     }
 }
 
@@ -1327,4 +1329,152 @@ fn a_switched_on_agent_without_its_module_fails_instead_of_using_the_cli() {
     assert!(error.unwrap().contains("module host isn't running"));
     assert!(!marker.exists(), "the CLI ran");
     assert_eq!(step_finished(&events, 0).0, RunStepStatus::Failed);
+}
+
+#[test]
+fn a_steps_network_and_sandbox_questions_wait_for_answers_from_the_inbox() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let options = |request: PermissionRequest| {
+        request
+            .with_option(PermissionOption::new(
+                "always",
+                "Always",
+                PermissionOptionKind::AllowAlways,
+            ))
+            .with_option(PermissionOption::new(
+                "once",
+                "Allow",
+                PermissionOptionKind::AllowOnce,
+            ))
+            .with_option(PermissionOption::new(
+                "reject",
+                "Reject",
+                PermissionOptionKind::RejectOnce,
+            ))
+    };
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        for request in [
+            PermissionRequest::new("net", "Network access", ToolKind::Other)
+                .with_network_host("api.example.com"),
+            PermissionRequest::new("esc", "curl", ToolKind::Execute)
+                .with_command("curl https://example.com")
+                .with_escapes_sandbox(true),
+        ] {
+            let decision = turn.callbacks.request_permission(options(request));
+            lock(&turn.rec.decisions).push(decision);
+        }
+        turn.send(AgentEvent::message("Done."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = module_request(
+        &repo,
+        vec![agent_step("fetch", None, "Fetch it", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    req.sandbox_network = SandboxNetworkPolicy {
+        network_requests: SandboxRequestAnswer::Ask,
+        sandbox_escapes: SandboxRequestAnswer::Ask,
+        ..SandboxNetworkPolicy::default()
+    };
+    let mut view = factory_workflows::workflow_run::WorkflowRunViewData::empty("repo", "Work");
+    let mut callouts = Vec::new();
+    let events = run_with(req, |_, event| {
+        apply_runner_event_to_view_data(&mut view, event, 500);
+        if let RunnerEvent::PermissionRequested { prompt, .. } = event {
+            callouts.push(view.steps[0].next_callout.clone());
+            // As the Inbox does: the network request allowed once, the escape denied.
+            let answer = if prompt.escapes_sandbox {
+                PermissionAnswer::Deny
+            } else {
+                PermissionAnswer::AllowOnce
+            };
+            assert!(host.answer_permission(&prompt.id, answer));
+            assert!(!host.answer_permission(&prompt.id, PermissionAnswer::AllowOnce));
+        }
+    });
+
+    let (status, error, ..) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    // Allowed with the agent's "allow once", never "always".
+    assert_eq!(
+        *lock(&rec.decisions),
+        [
+            PermissionDecision::selected("once"),
+            PermissionDecision::selected("reject")
+        ]
+    );
+
+    let asked: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::PermissionRequested {
+                step_index,
+                step_title,
+                provider,
+                prompt,
+            } => Some((*step_index, step_title.clone(), *provider, prompt.clone())),
+            _ => None,
+        })
+        .collect();
+    let [(0, title, ProviderKind::Claude, network), (0, _, _, escape)] = &asked[..] else {
+        panic!("{asked:#?}");
+    };
+    assert_eq!(title, "Step fetch");
+    assert_eq!(network.network_host.as_deref(), Some("api.example.com"));
+    assert!(escape.escapes_sandbox);
+    assert_eq!(escape.command.as_deref(), Some("curl https://example.com"));
+    let settled: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::PermissionSettled { prompt_id, how, .. } => {
+                Some((prompt_id.clone(), *how))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        settled,
+        [
+            (network.id.clone(), PromptSettled::Allowed),
+            (escape.id.clone(), PromptSettled::Denied)
+        ]
+    );
+
+    // The step says what it waits for, and the callout goes once it's answered.
+    assert!(callouts.iter().all(|callout| {
+        callout
+            .as_ref()
+            .is_some_and(|(title, _)| title == "Waiting for your answer")
+    }));
+    assert_eq!(view.steps[0].next_callout, None);
+    let notes = notices(&events, 0);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("Allow Claude to reach api.example.com?")
+                && n.contains("waits in the Inbox")),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("outside its sandbox") && n.contains("no sandbox at all")),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "Allowed once: Claude may reach api.example.com."),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("Bruk refused") && n.contains("the user denied running")),
+        "{notes:?}"
+    );
 }

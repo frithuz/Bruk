@@ -582,9 +582,10 @@ ends). Tool calls, usage and the other events never flush, so they can be sent a
 Before the agent does something that needs permission, call
 `AgentSessionCallbacks::request_permission` with a `PermissionRequest` (what kind of tool, the
 command, the files and diffs, and the options the agent offers) and pass Bruk's
-`PermissionDecision` back to the agent. Bruk decides from the session's `SandboxMode`, or asks the
-user, and never chooses an "always" option on its own. A module never answers a permission
-request itself.
+`PermissionDecision` back to the agent. Bruk decides from the session's `SandboxMode` and the
+project's network policy, or asks the user (the call blocks meanwhile, so make it off the thread
+that reads the agent's messages), and never chooses an "always" option. A module never answers a
+permission request itself.
 
 Bruk decides from the request's fields, never from `raw_input`, whose shape is each agent's own,
 so fill in the ones that apply:
@@ -872,14 +873,21 @@ modules from outside Bruk:
   chunks joined together. Text sent outside a turn, like a reopened session's replayed history,
   is closed off once the session has opened and before each turn, so it shows right away and is
   never stored as part of a turn's reply.
-- **Permission policy.** Bruk answers every permission request from the session's `SandboxMode`,
-  and only ever with an "allow once" or "reject once" option:
+- **Permission policy.** Bruk answers every permission request from the session's `SandboxMode`
+  and the project's network policy, and only ever with an "allow once" or "reject once" option:
 
-  | Mode | Allowed | Refused |
-  |---|---|---|
-  | Read-only | reads, searches, fetches, other tools | edits, deletes, moves, commands, `network_host` requests, `escapes_sandbox` requests |
-  | Workspace write | the above, edits inside the working directory, sandboxed commands | edits elsewhere (or that name no file), `network_host` and `escapes_sandbox` requests |
-  | Full access | everything | — |
+  | Mode | Allowed | Asked about | Refused |
+  |---|---|---|---|
+  | Read-only | reads, searches, fetches, other tools | — | edits, deletes, moves, commands, `network_host` requests, `escapes_sandbox` requests |
+  | Workspace write | the above, edits inside the working directory, sandboxed commands, `network_host` requests for the project's trusted hosts | other `network_host` requests and `escapes_sandbox` requests, when the project says to ask | edits elsewhere (or that name no file), and those requests when it doesn't (the default) |
+  | Full access | everything | — | — |
+
+  A question goes to the Inbox for a workflow step and into the chat for a chat turn, and
+  `request_permission` blocks until someone answers it, its wait runs out (it's then refused), or
+  the turn is stopped (it's then cancelled). People can only allow it once or deny it: Bruk never
+  offers or picks the agent's "always" options, and doesn't ask about a request whose agent offers
+  only those. Each question has an id of its own, and an answer for one that no longer waits is
+  ignored. A module's part is only to fill in `network_host` and `escapes_sandbox`.
 
   Every mode refuses `ToolKind::SwitchMode`. Each refusal shows in the transcript as a `Warning`
   event. For agents with `refusal_cancels_turn`, a turn that a refusal ended (rather than

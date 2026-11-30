@@ -4,8 +4,10 @@
 //!
 //! The host answers every permission request the same way, whatever the agent: a read-only step
 //! refuses edits, commands, network access and sandbox escapes; a workspace-write step also allows
-//! edits inside the working directory and sandboxed commands; full access allows everything; every
-//! mode refuses mode switches; and an "always" option is never chosen. What differs from agent to
+//! edits inside the working directory, sandboxed commands and the project's trusted hosts, and
+//! refuses other hosts and sandbox escapes or asks people about them, as the project's network
+//! policy says (BRUK-89); full access allows everything; every mode refuses mode switches; and an
+//! "always" option is never chosen. What differs from agent to
 //! agent is what the agent asks about before acting. So each agent runs in the mode that asks
 //! about what the policy has to decide, and the agent's own sandbox stops what it doesn't ask
 //! about:

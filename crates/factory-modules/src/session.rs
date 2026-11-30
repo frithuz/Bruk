@@ -4,16 +4,20 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
 };
 
-use factory_config::mcp::{McpRuntimeFailure, ResolvedMcpSet, acp_session_servers};
+use factory_config::{
+    SandboxNetworkPolicy,
+    mcp::{McpRuntimeFailure, ResolvedMcpSet, acp_session_servers},
+};
 use factory_module_api::{
     AgentProviderId, CancelToken,
     agent::{
@@ -28,16 +32,23 @@ use factory_secrets::SecretRedactor;
 
 use crate::{
     HostError, ModuleHost, SessionEnvironment,
+    approval::{
+        PermissionAnswer, PermissionBroker, PermissionPrompt, PermissionPrompter, PromptSettled,
+        wait_label,
+    },
     environment::SessionEnvLease,
     host::{LoadedAgent, guard},
     lock,
     log::RedactorLease,
-    policy::{self, PolicyContext},
+    policy::{self, PolicyContext, Ruling},
     pricing,
     process::ProcessTracker,
     redaction::EventRedactor,
     workspace::{self, ReadOnlyCheck, WorkspaceSnapshot},
 };
+
+/// Hands out each session's key in the host's broker of questions.
+static NEXT_SESSION_KEY: AtomicU64 = AtomicU64::new(1);
 
 /// How many times in a row the host prompts an agent again after a refusal ended its turn
 /// ([`AgentCapabilities::refusal_cancels_turn`](factory_module_api::agent::AgentCapabilities::refusal_cancels_turn))
@@ -96,6 +107,25 @@ pub struct SessionRequest {
     pub timeout_secs: Option<u64>,
     /// People saw the agent's warning about running in their own checkout and went ahead.
     pub user_checkout_confirmed: bool,
+    /// How a workspace-write session answers network requests and sandbox escapes: the
+    /// project's policy. The default refuses them all without asking.
+    pub network_policy: SandboxNetworkPolicy,
+    /// Where to ask people about the requests the network policy leaves to them. Without one,
+    /// those requests are refused.
+    pub permission_prompter: Option<PromptChannel>,
+    /// How long a question waits for an answer before it's denied: the network policy's wait
+    /// unless set otherwise.
+    pub permission_timeout: Duration,
+}
+
+/// The [`PermissionPrompter`] a session asks people through.
+#[derive(Clone)]
+pub struct PromptChannel(pub Arc<dyn PermissionPrompter>);
+
+impl fmt::Debug for PromptChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PromptChannel")
+    }
 }
 
 impl SessionRequest {
@@ -123,6 +153,9 @@ impl SessionRequest {
             replay_history: false,
             timeout_secs: None,
             user_checkout_confirmed: false,
+            network_policy: SandboxNetworkPolicy::default(),
+            permission_prompter: None,
+            permission_timeout: SandboxNetworkPolicy::default().prompt_timeout(),
         }
     }
 
@@ -217,6 +250,28 @@ impl SessionRequest {
     #[must_use]
     pub fn with_user_checkout_confirmed(mut self, confirmed: bool) -> Self {
         self.user_checkout_confirmed = confirmed;
+        self
+    }
+
+    /// The project's network policy, and the wait it sets for questions.
+    #[must_use]
+    pub fn with_network_policy(mut self, policy: SandboxNetworkPolicy) -> Self {
+        self.permission_timeout = policy.prompt_timeout();
+        self.network_policy = policy;
+        self
+    }
+
+    /// Asks people through `prompter` about the requests the network policy leaves to them.
+    #[must_use]
+    pub fn with_permission_prompter(mut self, prompter: Arc<dyn PermissionPrompter>) -> Self {
+        self.permission_prompter = Some(PromptChannel(prompter));
+        self
+    }
+
+    /// How long a question waits before it's denied, instead of the network policy's wait.
+    #[must_use]
+    pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
+        self.permission_timeout = timeout;
         self
     }
 }
@@ -328,6 +383,17 @@ pub(crate) struct HostCallbacks {
     sink: Arc<dyn SessionEventSink>,
     policy: PolicyContext,
     label: String,
+    /// The agent's name, for questions.
+    agent_name: String,
+    /// Tells this session's questions apart from other sessions' in the host's broker.
+    session_key: u64,
+    permissions: Arc<PermissionBroker>,
+    prompter: Option<Arc<dyn PermissionPrompter>>,
+    permission_timeout: Duration,
+    /// Set once the session closes: no new questions.
+    closing: AtomicBool,
+    /// Set by Stop until the next turn: no new questions for a turn that is stopping.
+    stopping: AtomicBool,
     /// The agent reports costs itself ([`supports_cost_reporting`](factory_module_api::agent::AgentCapabilities::supports_cost_reporting)),
     /// so a turn without one isn't for want of a price.
     reports_cost: bool,
@@ -403,6 +469,7 @@ impl HostCallbacks {
     /// Starts a turn: closes off whatever arrived since the last one, so the turn's reply text
     /// is only its own.
     fn begin_turn(&self) {
+        self.stopping.store(false, Ordering::SeqCst);
         let mut state = lock(&self.state);
         state.refusals.clear();
         state.turn_usage = None;
@@ -448,29 +515,151 @@ impl AgentSessionCallbacks for HostCallbacks {
     }
 
     fn request_permission(&self, request: PermissionRequest) -> PermissionDecision {
-        let (decision, reason) = policy::decide(&request, &self.policy);
-        if let Some(reason) = reason {
-            let mut state = lock(&self.state);
-            let title = state.redactor.text(&request.title);
-            log::info!(
-                target: "bruk::modules",
-                "{} permission=refused kind={:?} mode={:?} reason={reason}",
-                self.label,
-                request.kind,
-                self.policy.sandbox_mode()
-            );
-            self.emit_locked(
-                &mut state,
-                AgentEvent::warning(format!("Bruk refused \u{201c}{title}\u{201d}: {reason}.")),
-            );
-            state.refusals.push(Refusal {
-                tool_call_id: request.tool_call_id.clone(),
-                title,
-                kind: request.kind,
-                reason,
-            });
+        match policy::rule(&request, &self.policy) {
+            Ruling::Answer(decision, reason) => {
+                if let Some(reason) = reason {
+                    self.refused(&request, reason);
+                }
+                decision
+            }
+            Ruling::Ask { subject } => self.ask(&request, &subject),
         }
-        decision
+    }
+}
+
+impl HostCallbacks {
+    /// Records a refusal: logged, shown in the transcript, and kept for the turn's follow-up
+    /// prompt.
+    fn refused(&self, request: &PermissionRequest, reason: String) {
+        let mut state = lock(&self.state);
+        let title = state.redactor.text(&request.title);
+        // A reason can quote the command, which can hold a secret.
+        let reason = state.redactor.text(&reason);
+        log::info!(
+            target: "bruk::modules",
+            "{} permission=refused kind={:?} mode={:?} reason={reason}",
+            self.label,
+            request.kind,
+            self.policy.sandbox_mode()
+        );
+        self.emit_locked(
+            &mut state,
+            AgentEvent::warning(format!("Bruk refused \u{201c}{title}\u{201d}: {reason}.")),
+        );
+        state.refusals.push(Refusal {
+            tool_call_id: request.tool_call_id.clone(),
+            title,
+            kind: request.kind,
+            reason,
+        });
+    }
+
+    /// Asks people whether `request` may go ahead once, and waits for the answer. Allowed, it
+    /// gets the agent's "allow once" option; denied, timed out or with nobody to ask, it's
+    /// refused; withdrawn (Stop, or the session closing), it's cancelled.
+    fn ask(&self, request: &PermissionRequest, subject: &str) -> PermissionDecision {
+        let Some(prompter) = self.prompter.as_ref() else {
+            self.refused(
+                request,
+                format!(
+                    "{subject} needs someone to allow it, and there's nobody Bruk can ask here"
+                ),
+            );
+            return policy::refuse(request);
+        };
+        if self.stops_asking() {
+            return PermissionDecision::Cancelled;
+        }
+        let id = self.permissions.open(self.session_key);
+        // Stop or the session closing may have come between that check and opening it.
+        if self.stops_asking() {
+            self.permissions.withdraw_session(self.session_key);
+        }
+        let prompt = {
+            let state = lock(&self.state);
+            PermissionPrompt {
+                id: id.clone(),
+                agent: self.agent_name.clone(),
+                tool_call_id: request.tool_call_id.clone(),
+                title: state.redactor.text(&request.title),
+                kind: request.kind,
+                network_host: request
+                    .network_host
+                    .as_deref()
+                    .map(|host| state.redactor.text(host)),
+                command: request
+                    .command
+                    .as_deref()
+                    .map(|command| state.redactor.text(command)),
+                escapes_sandbox: request.escapes_sandbox,
+                working_dir: self.policy.working_dir().to_path_buf(),
+                timeout: self.permission_timeout,
+            }
+        };
+        log::info!(
+            target: "bruk::modules",
+            "{} permission=asking id={id} kind={:?} network={} escapes_sandbox={} timeout_ms={}",
+            self.label,
+            request.kind,
+            request.network_host.is_some(),
+            request.escapes_sandbox,
+            self.permission_timeout.as_millis()
+        );
+        prompter.show(&prompt);
+        let settled = self.permissions.wait(&id, self.permission_timeout);
+        prompter.settled(&id, settled);
+        log::info!(
+            target: "bruk::modules",
+            "{} permission=asked id={id} settled={settled:?}",
+            self.label
+        );
+        match settled {
+            PromptSettled::Allowed => {
+                let (decision, reason) = policy::allow_once(request);
+                match reason {
+                    Some(reason) => self.refused(request, reason),
+                    None => self.emit(AgentEvent::warning(format!(
+                        "Allowed once: {} may {}.",
+                        prompt.agent,
+                        prompt.action()
+                    ))),
+                }
+                decision
+            }
+            PromptSettled::Denied => {
+                self.refused(request, format!("the user denied {subject}"));
+                policy::refuse(request)
+            }
+            PromptSettled::TimedOut => {
+                self.refused(
+                    request,
+                    format!(
+                        "nobody allowed {subject} within {}, so Bruk denied it",
+                        wait_label(self.permission_timeout)
+                    ),
+                );
+                policy::refuse(request)
+            }
+            PromptSettled::Withdrawn => PermissionDecision::Cancelled,
+        }
+    }
+
+    /// Whether the turn is stopping or the session closing, so nobody is asked anything.
+    fn stops_asking(&self) -> bool {
+        self.closing.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Withdraws the session's questions, and keeps new ones from being asked until the next
+    /// turn: Stop.
+    fn stop_questions(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.permissions.withdraw_session(self.session_key);
+    }
+
+    /// Withdraws the session's questions for good: the session is closing.
+    fn close_questions(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        self.permissions.withdraw_session(self.session_key);
     }
 }
 
@@ -508,7 +697,7 @@ fn recovery_prompt(refusals: &[Refusal], mode: SandboxMode) -> String {
         .map(|refusal| format!("\u{201c}{}\u{201d} ({})", refusal.title, refusal.reason))
         .collect();
     format!(
-        "Bruk refused {}. This is a {} step, so that isn't allowed here. Carry on with the task without it, or finish and say what you couldn't do.",
+        "Bruk refused {} in this {} step. Carry on with the task without it, or finish and say what you couldn't do.",
         refused.join("; "),
         mode.label().to_ascii_lowercase()
     )
@@ -533,6 +722,8 @@ impl SessionInner {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        // A question still waiting has nobody to answer to now.
+        self.callbacks.close_questions();
         if let Err(err) = guard("closing a session", || self.session.close())
             .map_err(AgentError::from)
             .and_then(|result| result)
@@ -725,6 +916,8 @@ impl HostSession {
     pub fn cancel(&self) -> Result<(), HostError> {
         let inner = &self.inner;
         inner.stop_requested.store(true, Ordering::SeqCst);
+        // Nobody needs to answer a question of a turn that is stopping.
+        inner.callbacks.stop_questions();
         if !inner.agent.descriptor.capabilities.supports_cancel {
             inner.processes.terminate_session(&inner.token);
             return Ok(());
@@ -804,6 +997,19 @@ pub fn unreachable_mcp_servers(
 }
 
 impl ModuleHost {
+    /// Answers the permission question `prompt_id`
+    /// ([`PermissionPrompt::id`](crate::PermissionPrompt::id)), and returns whether it was still
+    /// waiting. An answer for a question that was answered already, timed out, was withdrawn or
+    /// was never asked changes nothing, so a stale Inbox item can't decide another question.
+    pub fn answer_permission(&self, prompt_id: &str, answer: PermissionAnswer) -> bool {
+        let taken = self.shared.permissions.answer(prompt_id, answer);
+        log::info!(
+            target: "bruk::modules",
+            "permission.answer id={prompt_id} answer={answer:?} taken={taken}"
+        );
+        taken
+    }
+
     /// Opens a session with `request.provider`, sending its events to `sink` once redacted.
     ///
     /// Before the agent starts, the host:
@@ -866,8 +1072,19 @@ impl ModuleHost {
         let redactor_lease = self.shared.redactors.register(Arc::clone(&redactor));
         let callbacks = Arc::new(HostCallbacks {
             sink,
-            policy: PolicyContext::new(request.sandbox_mode, &request.working_dir),
+            policy: PolicyContext::new(request.sandbox_mode, &request.working_dir)
+                .with_network_policy(request.network_policy.clone()),
             label: label.clone(),
+            agent_name: descriptor.name.clone(),
+            session_key: NEXT_SESSION_KEY.fetch_add(1, Ordering::SeqCst),
+            permissions: Arc::clone(&self.shared.permissions),
+            prompter: request
+                .permission_prompter
+                .as_ref()
+                .map(|channel| Arc::clone(&channel.0)),
+            permission_timeout: request.permission_timeout,
+            closing: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
             reports_cost: capabilities.supports_cost_reporting,
             state: Mutex::new(CallbackState {
                 redactor: EventRedactor::new(redactor),

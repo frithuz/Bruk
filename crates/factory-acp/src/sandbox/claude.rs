@@ -51,7 +51,8 @@ pub struct ClaudeSandbox {
 impl ClaudeSandbox {
     /// `command_sandbox`: Claude's command sandbox works on this machine. Without it,
     /// workspace-write sessions run in `default`, and every command counts as escaping the sandbox,
-    /// so the host refuses commands until Bruk can ask people about them (BRUK-89).
+    /// so the host refuses each one, or asks people about it when the project's network policy
+    /// says to (BRUK-89).
     pub const fn new(command_sandbox: bool) -> Self {
         Self { command_sandbox }
     }

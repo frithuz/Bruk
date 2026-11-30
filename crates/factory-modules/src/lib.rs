@@ -21,7 +21,9 @@
 //!   - logging under `bruk::module::<module id>`, and notifications, with secrets removed.
 //! - **Sessions.** [`ModuleHost::open_session`] prepares the workspace, redacts every event
 //!   (flushing streamed text only at its boundaries), answers permission requests from the
-//!   session's sandbox mode, prompts again after a refusal ends a turn, checks read-only turns
+//!   session's sandbox mode and the project's network policy, asking people about the network
+//!   requests and sandbox escapes that policy leaves to them ([`PermissionPrompter`],
+//!   [`ModuleHost::answer_permission`]), prompts again after a refusal ends a turn, checks read-only turns
 //!   of agents that don't enforce read-only themselves, and estimates the cost of turns the agent
 //!   reports only tokens for from Bruk's price list ([`pricing`]).
 //! - **Signing in.** [`ModuleHost::sign_in`] runs each sign-in on a thread of its own, with a
@@ -38,6 +40,7 @@
 //!
 //! [`MINIMAL_ENV_VARS`]: factory_module_api::services::MINIMAL_ENV_VARS
 
+mod approval;
 mod builtin;
 mod environment;
 mod error;
@@ -67,6 +70,7 @@ mod workspace;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+pub use approval::{PermissionAnswer, PermissionPrompt, PermissionPrompter, PromptSettled};
 pub use builtin::builtin_modules;
 pub use environment::SessionEnvironment;
 pub use error::HostError;
@@ -75,8 +79,8 @@ pub use notification::{NotificationSink, SetupItem};
 pub use process::{INTERNAL_ENV_PREFIXES, INTERNAL_ENV_VARS};
 pub use routing::{AgentModules, sandbox_mode};
 pub use session::{
-    HostSession, MAX_REFUSAL_RECOVERIES, Refusal, SessionEventSink, SessionRequest, TurnOutcome,
-    unreachable_mcp_servers,
+    HostSession, MAX_REFUSAL_RECOVERIES, PromptChannel, Refusal, SessionEventSink, SessionRequest,
+    TurnOutcome, unreachable_mcp_servers,
 };
 pub use settings::{MemorySettings, SettingsBackend, SqliteSettings};
 pub use sign_in::{BrowserOpener, SignInProgress};

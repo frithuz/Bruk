@@ -11,7 +11,7 @@ use factory_github::github_intake::{
 };
 use factory_types::{ProviderKind, SecretId, format_dollars_cents};
 
-use crate::mcp::McpServerDef;
+use crate::{mcp::McpServerDef, sandbox_policy::SandboxNetworkPolicy};
 
 /// Left-rail navigation sections inside the Project Settings window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -229,6 +229,9 @@ pub struct ProjectSettings {
     pub pause_on_budget_limit: bool,
     pub require_approval_for_ci: bool,
     pub sandbox_mode: ProjectSandboxMode,
+    /// How workspace-write steps and chats answer network requests and sandbox escapes.
+    #[serde(default)]
+    pub sandbox_network: SandboxNetworkPolicy,
     pub preferred_runner: String,
 
     // MCP servers come only from the repository's file. Settings saved before then can also
@@ -322,6 +325,7 @@ impl ProjectSettings {
             pause_on_budget_limit: true,
             require_approval_for_ci: true,
             sandbox_mode: ProjectSandboxMode::WorkspaceWrite,
+            sandbox_network: SandboxNetworkPolicy::default(),
             preferred_runner: "Any available machine".to_owned(),
 
             legacy_mcp_servers: Vec::new(),
@@ -490,6 +494,7 @@ impl ProjectSettings {
             pause_on_budget_limit: true,
             require_approval_for_ci: true,
             sandbox_mode: ProjectSandboxMode::WorkspaceWrite,
+            sandbox_network: SandboxNetworkPolicy::default(),
             preferred_runner: "Auto".to_owned(),
 
             legacy_mcp_servers: Vec::new(),

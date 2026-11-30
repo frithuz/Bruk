@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use factory_config::{SandboxNetworkPolicy, SandboxRequestAnswer};
 use factory_module_api::{
     AgentProviderId, CancelToken, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest,
     agent::{
@@ -23,7 +24,9 @@ use factory_module_api::{
         UsageReport, UsageScope,
     },
 };
-use factory_modules::{AgentModules, ModuleHost, ModuleHostConfig};
+use factory_modules::{
+    AgentModules, ModuleHost, ModuleHostConfig, PermissionAnswer, PermissionPrompt, PromptSettled,
+};
 use factory_providers::{claude_settings::ClaudeSpawnSettings, codex_settings::CodexSpawnSettings};
 use factory_types::{ProjectSandboxMode, ProviderKind};
 use factory_workflows::definitions::BrukCatalog;
@@ -313,6 +316,7 @@ fn request(temp: &Path, agent_modules: AgentModules) -> ChatTurnRequest {
         antigravity_default_model: None,
         agent_modules,
         mcp_left_out: Vec::new(),
+        sandbox_network: SandboxNetworkPolicy::default(),
     }
 }
 
@@ -1073,4 +1077,173 @@ fn servers_the_agent_cant_reach_are_reported_without_holding_up_the_others() {
             .any(|notice| notice.contains("can't start")),
         "the host has nothing left to warn about"
     );
+}
+
+fn network_request(host: &str) -> PermissionRequest {
+    PermissionRequest::new(format!("net-{host}"), "Network access", ToolKind::Other)
+        .with_network_host(host)
+        .with_option(PermissionOption::new(
+            "always",
+            "Always",
+            PermissionOptionKind::AllowAlways,
+        ))
+        .with_option(PermissionOption::new(
+            "once",
+            "Allow",
+            PermissionOptionKind::AllowOnce,
+        ))
+        .with_option(PermissionOption::new(
+            "reject",
+            "Reject",
+            PermissionOptionKind::RejectOnce,
+        ))
+}
+
+fn temp_dir() -> std::path::PathBuf {
+    std::env::temp_dir()
+}
+
+fn asking_policy() -> SandboxNetworkPolicy {
+    SandboxNetworkPolicy {
+        network_requests: SandboxRequestAnswer::Ask,
+        sandbox_escapes: SandboxRequestAnswer::Ask,
+        ..SandboxNetworkPolicy::default()
+    }
+}
+
+#[test]
+fn a_chat_turn_shows_its_questions_and_waits_for_allow_once_or_deny() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        for host in ["api.example.com", "evil.example"] {
+            let decision = turn.callbacks.request_permission(network_request(host));
+            lock(&turn.rec.decisions).push(decision);
+        }
+        turn.send(AgentEvent::message("Fetched."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut request = request(temp.path(), modules(&host));
+    request.sandbox_network = asking_policy();
+
+    let mut chat = session();
+    let mut waiting = Vec::new();
+    let (_, events) = run_spawned(request, |_, event| {
+        chat.apply_event(event, 101);
+        if let ChatEvent::PermissionRequested(prompt) = event {
+            waiting.push(chat.permission_prompts.clone());
+            let answer = if prompt.network_host.as_deref() == Some("api.example.com") {
+                PermissionAnswer::AllowOnce
+            } else {
+                PermissionAnswer::Deny
+            };
+            assert!(host.answer_permission(&prompt.id, answer));
+        }
+    });
+
+    assert_eq!(
+        *lock(&rec.decisions),
+        [
+            PermissionDecision::selected("once"),
+            PermissionDecision::selected("reject")
+        ]
+    );
+    // Each question showed while it waited, and none is left once answered.
+    assert_eq!(waiting.len(), 2);
+    assert!(waiting.iter().all(|prompts| prompts.len() == 1));
+    assert_eq!(
+        waiting[0][0].question(),
+        "Allow Claude to reach api.example.com?"
+    );
+    assert!(chat.permission_prompts.is_empty());
+    let settled: Vec<PromptSettled> = events
+        .iter()
+        .filter_map(|event| match event {
+            ChatEvent::PermissionSettled { how, .. } => Some(*how),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(settled, [PromptSettled::Allowed, PromptSettled::Denied]);
+    let notices: Vec<String> = chat
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            ChatEntry::Notice { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notices.contains(&"Allowed once: Claude may reach api.example.com.".to_owned()),
+        "{notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("the user denied network access to evil.example")),
+        "{notices:?}"
+    );
+    assert_eq!(chat.status, ChatSessionStatus::Idle);
+}
+
+#[test]
+fn stopping_a_chat_turn_takes_down_its_question() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        let decision = turn
+            .callbacks
+            .request_permission(network_request("api.example.com"));
+        lock(&turn.rec.decisions).push(decision);
+        turn.wait_for_stop(Duration::from_secs(10));
+        Ok(PromptOutcome::new(StopReason::Cancelled))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut request = request(temp.path(), modules(&host));
+    request.sandbox_network = asking_policy();
+
+    let mut chat = session();
+    let mut asked = None;
+    let (_, _) = run_spawned(request, |control, event| {
+        chat.apply_event(event, 101);
+        if let ChatEvent::PermissionRequested(prompt) = event {
+            asked = Some(prompt.id.clone());
+            control.stop();
+        }
+    });
+    assert_eq!(*lock(&rec.decisions), [PermissionDecision::Cancelled]);
+    assert!(chat.permission_prompts.is_empty());
+    assert_eq!(chat.status, ChatSessionStatus::Stopped);
+    assert!(!host.answer_permission(&asked.unwrap(), PermissionAnswer::AllowOnce));
+}
+
+#[test]
+fn a_chats_questions_are_not_saved_with_it() {
+    let mut chat = session();
+    chat.apply_event(&ChatEvent::TurnStarted, 101);
+    let prompt = PermissionPrompt {
+        id: "perm-1".to_owned(),
+        agent: "Claude".to_owned(),
+        tool_call_id: "net".to_owned(),
+        title: "Network access".to_owned(),
+        kind: ToolKind::Other,
+        network_host: Some("api.example.com".to_owned()),
+        command: None,
+        escapes_sandbox: false,
+        working_dir: temp_dir(),
+        timeout: Duration::from_secs(600),
+    };
+    chat.apply_event(&ChatEvent::PermissionRequested(prompt.clone()), 102);
+    assert_eq!(chat.permission_prompts, std::slice::from_ref(&prompt));
+    // The same question twice is shown once.
+    chat.apply_event(&ChatEvent::PermissionRequested(prompt), 102);
+    assert_eq!(chat.permission_prompts.len(), 1);
+    let saved: ChatSession = serde_json::from_str(&serde_json::to_string(&chat).unwrap()).unwrap();
+    assert!(saved.permission_prompts.is_empty());
+    chat.apply_event(
+        &ChatEvent::TurnFinished {
+            status: ChatSessionStatus::Idle,
+            error: None,
+        },
+        103,
+    );
+    assert!(chat.permission_prompts.is_empty());
 }

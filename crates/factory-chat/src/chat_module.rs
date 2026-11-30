@@ -6,8 +6,10 @@
 //! it, so the agent prefers `session/resume` where it has it), sends the message, and closes the
 //! session once the reply ends, so the agent runs for one turn at a time as its CLI did. The host
 //! redacts every event with the turn's redactor, answers permission requests from the chat's
-//! access mode, and prompts again after a refusal ends the turn; this turns what comes back into
-//! the chat's events: its transcript, tokens and cost, and how full the context window is.
+//! access mode and the project's network policy, and prompts again after a refusal ends the turn;
+//! this turns what comes back into the chat's events: its transcript, tokens and cost, and how
+//! full the context window is. A request the network policy leaves to the user goes to the chat
+//! as a question ([`ChatEvent::PermissionRequested`]) while the turn waits for the answer.
 //!
 //! [`ModuleHost::open_session`]: factory_modules::ModuleHost::open_session
 
@@ -28,8 +30,9 @@ use factory_module_api::{
     },
 };
 use factory_modules::{
-    HostError, HostSession, SessionEnvironment, SessionEventSink, SessionRequest, TurnOutcome,
-    sandbox_mode, unreachable_mcp_servers,
+    HostError, HostSession, PermissionPrompt, PermissionPrompter, PromptSettled,
+    SessionEnvironment, SessionEventSink, SessionRequest, TurnOutcome, sandbox_mode,
+    unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretRedactor};
 use factory_types::{SSH_AUTH_SOCK_ENV, current_unix_seconds};
@@ -59,6 +62,24 @@ fn failed(reason: &str) -> (ChatSessionStatus, Option<String>) {
         ChatSessionStatus::Failed,
         Some(truncate_chars(reason, ERROR_MAX_CHARS)),
     )
+}
+
+/// Puts the turn's permission questions in the chat, where the user answers them.
+struct ChatPrompter {
+    tx: mpsc::Sender<ChatEvent>,
+}
+
+impl PermissionPrompter for ChatPrompter {
+    fn show(&self, prompt: &PermissionPrompt) {
+        let _ = self.tx.send(ChatEvent::PermissionRequested(prompt.clone()));
+    }
+
+    fn settled(&self, prompt_id: &str, how: PromptSettled) {
+        let _ = self.tx.send(ChatEvent::PermissionSettled {
+            prompt_id: prompt_id.to_owned(),
+            how,
+        });
+    }
 }
 
 /// What the turn thread hears while the agent works.
@@ -553,7 +574,9 @@ pub(crate) fn run_module_turn(
     .with_environment(session_environment(request, resolved.as_ref()))
     .with_redactor(Arc::clone(&redactor))
     .with_project_id(request.project_id)
-    .with_replay_history(false);
+    .with_replay_history(false)
+    .with_network_policy(request.sandbox_network.clone())
+    .with_permission_prompter(Arc::new(ChatPrompter { tx: tx.clone() }));
     if !bundle.system_instructions.trim().is_empty() {
         session_request =
             session_request.with_system_instructions(bundle.system_instructions.clone());

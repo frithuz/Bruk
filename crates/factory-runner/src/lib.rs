@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use factory_config::{
+    SandboxNetworkPolicy,
     inbox::ReviewFileStat,
     mcp::{
         ANTIGRAVITY_LOG_FILE, McpFailureTracker, McpOrigin, McpProblem, antigravity_log_failures,
@@ -65,7 +66,7 @@ mod agent_module;
 #[cfg(test)]
 mod agent_module_tests;
 
-pub use factory_modules::AgentModules;
+pub use factory_modules::{AgentModules, PermissionAnswer, PermissionPrompt, PromptSettled};
 
 /// Errors produced by workflow runner setup or execution.
 #[derive(Debug, Error)]
@@ -141,6 +142,9 @@ pub struct WorkflowRunRequest {
     pub budget_limit_cents: u64,
     /// The agents whose steps run through their agent module rather than their CLI.
     pub agent_modules: AgentModules,
+    /// How workspace-write steps through an agent module answer network requests and sandbox
+    /// escapes: the project's policy.
+    pub sandbox_network: SandboxNetworkPolicy,
 }
 
 /// Decision supplied by the operator to unblock a suspended approval gate.
@@ -384,6 +388,24 @@ pub enum RunnerEvent {
     /// A step that waited for the user carries on.
     StepResumed {
         step_index: usize,
+    },
+    /// The agent of a step running through its module asks for something the project's network
+    /// policy leaves to people (a host to reach, a command to run outside its sandbox), and the
+    /// step's turn waits until they answer through
+    /// [`ModuleHost::answer_permission`](factory_modules::ModuleHost::answer_permission) with
+    /// `prompt.id`, or until the prompt's wait runs out. People can only allow it once.
+    PermissionRequested {
+        step_index: usize,
+        step_title: String,
+        provider: ProviderKind,
+        prompt: PermissionPrompt,
+    },
+    /// A [`RunnerEvent::PermissionRequested`] question no longer waits: answered, denied when
+    /// nobody answered in time, or withdrawn because the turn stopped.
+    PermissionSettled {
+        step_index: usize,
+        prompt_id: String,
+        how: PromptSettled,
     },
     StepFinished {
         step_index: usize,
@@ -2934,6 +2956,9 @@ pub fn parse_antigravity_json_line(line: &str) -> Option<ParsedStreamEvent> {
     }
 }
 
+/// The step callout shown while the step's agent waits for a permission answer.
+const PERMISSION_CALLOUT: &str = "Waiting for your answer";
+
 /// Applies a [`RunnerEvent`] directly onto a [`WorkflowRunViewData`] model for live UI rendering.
 pub fn apply_runner_event_to_view_data(
     view: &mut WorkflowRunViewData,
@@ -3101,6 +3126,26 @@ pub fn apply_runner_event_to_view_data(
             view.execution_state = RunExecutionState::Running;
             if let Some(step) = view.steps.get_mut(*step_index) {
                 step.status = RunStepStatus::Running;
+            }
+        }
+        RunnerEvent::PermissionRequested {
+            step_index, prompt, ..
+        } => {
+            if let Some(step) = view.steps.get_mut(*step_index) {
+                step.next_callout = Some((
+                    PERMISSION_CALLOUT.to_owned(),
+                    format!("{} Answer it in the Inbox.", prompt.question()),
+                ));
+            }
+        }
+        RunnerEvent::PermissionSettled { step_index, .. } => {
+            if let Some(step) = view.steps.get_mut(*step_index)
+                && step
+                    .next_callout
+                    .as_ref()
+                    .is_some_and(|(title, _)| title == PERMISSION_CALLOUT)
+            {
+                step.next_callout = None;
             }
         }
         RunnerEvent::DiffUpdated { diffs } => {
@@ -3481,6 +3526,7 @@ echo '{"type":"result","total_cost_usd":0.05,"usage":{"input_tokens":400,"output
             runtime_root: Some(runtime_root.clone()),
             budget_limit_cents: 500,
             agent_modules: AgentModules::none(),
+            sandbox_network: SandboxNetworkPolicy::default(),
         };
 
         let (control, rx) = spawn_workflow_run(req);
@@ -3827,6 +3873,7 @@ echo '{{"type":"result","total_cost_usd":0.01,"usage":{{"input_tokens":1,"output
             runtime_root: Some(runtime_root),
             budget_limit_cents: 500,
             agent_modules: AgentModules::none(),
+            sandbox_network: SandboxNetworkPolicy::default(),
         }
     }
 

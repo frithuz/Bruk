@@ -22,8 +22,9 @@ use factory_module_api::{
     agent::{
         AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthEvent, AuthEventSink, AuthMethod, AuthMethodKind,
-        AuthStatus, DownloadPreview, InstallRequest, InstallStatus, PromptOutcome, PromptRequest,
-        SessionStartRequest, SignInRequest, StopReason,
+        AuthStatus, DownloadPreview, InstallRequest, InstallStatus, PermissionDecision,
+        PermissionOption, PermissionOptionKind, PermissionRequest, PromptContent, PromptOutcome,
+        PromptRequest, SessionStartRequest, SignInRequest, StopReason, ToolKind,
     },
     services::SettingsScope,
     settings::{
@@ -446,13 +447,46 @@ impl AgentSession for FakeChatSession {
         "fake-chat"
     }
 
+    /// Replies with one message; told to fetch, its sandbox first asks to reach
+    /// `api.example.com`, and the reply says how Bruk answered.
     fn prompt(
         &self,
-        _request: PromptRequest,
+        request: PromptRequest,
         _cancel: &CancelToken,
     ) -> Result<PromptOutcome, AgentError> {
-        self.callbacks
-            .on_event(AgentEvent::message("Hello without broken."));
+        let fetch = request
+            .content
+            .iter()
+            .any(|part| matches!(part, PromptContent::Text { text } if text.contains("fetch")));
+        let reply = if fetch {
+            let decision = self.callbacks.request_permission(
+                PermissionRequest::new("net", "Network access", ToolKind::Other)
+                    .with_network_host("api.example.com")
+                    .with_option(PermissionOption::new(
+                        "always",
+                        "Always",
+                        PermissionOptionKind::AllowAlways,
+                    ))
+                    .with_option(PermissionOption::new(
+                        "once",
+                        "Yes",
+                        PermissionOptionKind::AllowOnce,
+                    ))
+                    .with_option(PermissionOption::new(
+                        "no",
+                        "No",
+                        PermissionOptionKind::RejectOnce,
+                    )),
+            );
+            if decision == PermissionDecision::selected("once") {
+                "Fetched it once."
+            } else {
+                "Couldn't fetch it."
+            }
+        } else {
+            "Hello without broken."
+        };
+        self.callbacks.on_event(AgentEvent::message(reply));
         self.callbacks.on_event(AgentEvent::MessageBoundary);
         Ok(PromptOutcome::new(StopReason::EndTurn))
     }
@@ -1052,4 +1086,85 @@ fn a_chat_starts_without_a_server_that_keeps_its_session_from_starting() {
             vec!["ok".to_owned()]
         ]
     );
+}
+
+#[test]
+fn a_chat_asks_before_reaching_a_host_the_project_doesnt_trust() {
+    let fake = Fake::installed("1.2.0");
+    fake.state().account = Some("me@example.com".to_owned());
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("network-chat");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let mut app = start_with_db(db_path);
+    app.press_key("mod+,").unwrap();
+    flip_switch(&mut app, "Claude will run through its agent module.");
+    app.press_key("mod+w").unwrap();
+
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "network-chat").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'network-chat'").unwrap();
+
+    // The project asks about hosts it doesn't trust, and trusts one.
+    app.press_key("mod+shift+,").unwrap();
+    press_until(
+        &mut app,
+        "id:ps-tab-agents-limits",
+        "Network & sandbox escapes",
+    );
+    assert!(app.screen().shows("No trusted hosts yet."));
+    app.press("id:ps-network-requests-ask").unwrap();
+    app.type_text("id:ps-trusted-host-input", "https://nope.example.com")
+        .unwrap();
+    app.press("id:ps-trusted-host-add").unwrap();
+    app.wait_for("id:ps-trusted-host-input").unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("isn't a host name")),
+        "{:?}",
+        app.screen().texts()
+    );
+    // The rejected entry stays for fixing; replace it.
+    app.clear("id:ps-trusted-host-input").unwrap();
+    app.type_text("id:ps-trusted-host-input", "registry.npmjs.org")
+        .unwrap();
+    press_until(
+        &mut app,
+        "id:ps-trusted-host-add",
+        "Trusted registry.npmjs.org.",
+    );
+
+    app.press("id:sidebar-chats-1").unwrap();
+    app.wait_for("Chat with an agent in network-chat").unwrap();
+    app.type_text("id:chat-composer-input", "Please fetch the data")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+
+    // The question shows in the turn, with only Allow Once and Deny.
+    app.wait_for_within("id:chat-permission-prompt", WAIT)
+        .unwrap();
+    assert!(app.screen().shows("Allow Claude to reach api.example.com?"));
+    assert!(app.screen().shows("api.example.com"));
+    assert!(app.screen().shows("Claude is waiting for your answer…"));
+    assert!(!app.screen().matches("id:chat-permission-warning").unwrap());
+    assert!(!app.screen().shows("Always"));
+    press_until(
+        &mut app,
+        "id:chat-permission-allow-once",
+        "Fetched it once.",
+    );
+    assert!(
+        app.screen()
+            .shows("Allowed once: Claude may reach api.example.com.")
+    );
+    assert!(!app.screen().matches("id:chat-permission-prompt").unwrap());
 }

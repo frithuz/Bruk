@@ -1,0 +1,381 @@
+//! Asking people about the permission requests Bruk's policy leaves to them (BRUK-89): a
+//! workspace-write session's network requests and sandbox escapes, when the project's network
+//! policy says to ask.
+//!
+//! The host gives each question an id of its own and shows it through the session's
+//! [`PermissionPrompter`]: the runner puts it in the Inbox, a chat shows it in the running turn.
+//! The answer comes back through [`ModuleHost::answer_permission`](crate::ModuleHost::answer_permission)
+//! with that id, and only while the question still waits, so an answer left over from another
+//! question (in the Inbox, say) can never decide this one. A question nobody answers within the
+//! session's wait is denied, and one whose turn is stopped or ends is withdrawn.
+//!
+//! People are only ever asked to allow a request once: the prompt carries no options, the host
+//! answers with the agent's "allow once" option, and requests whose agent offers only "allow
+//! always" aren't asked about at all.
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use factory_module_api::agent::ToolKind;
+
+use crate::lock;
+
+/// A question for people: may the agent go ahead with this, once?
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionPrompt {
+    /// The question's own id: answer it with this.
+    pub id: String,
+    /// The agent's name (`Claude`).
+    pub agent: String,
+    /// The tool call it is about.
+    pub tool_call_id: String,
+    /// Redacted.
+    pub title: String,
+    pub kind: ToolKind,
+    /// The host the agent's sandbox asks to reach (Claude's network requests).
+    pub network_host: Option<String>,
+    /// The command line, redacted, when it's a command.
+    pub command: Option<String>,
+    /// Allowing it runs the command outside the agent's sandbox altogether (a Codex escalation
+    /// runs with no sandbox at all), so it can change any file and reach any host the user can.
+    pub escapes_sandbox: bool,
+    /// Where the session works.
+    pub working_dir: PathBuf,
+    /// How long the question waits before it's denied.
+    pub timeout: Duration,
+}
+
+impl PermissionPrompt {
+    /// What the agent asks to do, to follow "Allow …": `reach registry.npmjs.org`,
+    /// `run “curl https://example.com” outside its sandbox`.
+    pub fn action(&self) -> String {
+        let what = self.command.as_deref().unwrap_or(&self.title);
+        match (&self.network_host, self.escapes_sandbox) {
+            (Some(host), false) => format!("reach {host}"),
+            (Some(host), true) => {
+                format!("reach {host} and run \u{201c}{what}\u{201d} outside its sandbox")
+            }
+            (None, true) => format!("run \u{201c}{what}\u{201d} outside its sandbox"),
+            (None, false) => format!("go ahead with \u{201c}{what}\u{201d}"),
+        }
+    }
+
+    /// The question itself: "Allow Claude to reach registry.npmjs.org?"
+    pub fn question(&self) -> String {
+        match (&self.network_host, self.escapes_sandbox) {
+            (Some(host), false) => format!("Allow {} to reach {host}?", self.agent),
+            (_, true) => format!("Allow {} to run a command outside its sandbox?", self.agent),
+            (None, false) => format!("Allow {} to go ahead?", self.agent),
+        }
+    }
+
+    /// What to warn people about before they allow it: a sandbox escape runs with no sandbox
+    /// at all, not merely with the access it asked for.
+    pub fn warning(&self) -> Option<String> {
+        self.escapes_sandbox.then(|| {
+            "Allowing this runs the command with no sandbox at all, not just with network access: it can change any file and reach any host your account can."
+                .to_owned()
+        })
+    }
+
+    /// How long it waits, for people: "10 minutes".
+    pub fn timeout_label(&self) -> String {
+        wait_label(self.timeout)
+    }
+}
+
+/// An answer to a [`PermissionPrompt`]. There is no "allow always".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PermissionAnswer {
+    AllowOnce,
+    Deny,
+}
+
+/// How a [`PermissionPrompt`] stopped waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PromptSettled {
+    /// Someone allowed it once.
+    Allowed,
+    /// Someone denied it.
+    Denied,
+    /// Nobody answered in time, so it was denied.
+    TimedOut,
+    /// The turn was stopped or ended first; the agent was told no.
+    Withdrawn,
+}
+
+impl PromptSettled {
+    /// How the Inbox and chats record it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Allowed => "Allowed once",
+            Self::Denied => "Denied",
+            Self::TimedOut => "Denied: nobody answered in time",
+            Self::Withdrawn => "No longer needed: the turn ended",
+        }
+    }
+}
+
+/// Where a session's questions go: the runner's step (the Inbox) or the chat's turn. Both
+/// methods are called on the thread that waits for the answer; keep them short.
+pub trait PermissionPrompter: Send + Sync {
+    /// Shows `prompt`. The answer comes through
+    /// [`ModuleHost::answer_permission`](crate::ModuleHost::answer_permission) with
+    /// `prompt.id`, which already accepts it.
+    fn show(&self, prompt: &PermissionPrompt);
+
+    /// The prompt `prompt_id` doesn't wait any more: take it down.
+    fn settled(&self, prompt_id: &str, how: PromptSettled);
+}
+
+/// Formats a wait for people: "10 minutes", "1 minute", "30 seconds".
+pub(crate) fn wait_label(wait: Duration) -> String {
+    let secs = wait.as_secs();
+    let plural = |n: u64, unit: &str| {
+        if n == 1 {
+            format!("1 {unit}")
+        } else {
+            format!("{n} {unit}s")
+        }
+    };
+    if secs >= 60 && secs.is_multiple_of(60) {
+        plural(secs / 60, "minute")
+    } else if secs >= 1 {
+        plural(secs, "second")
+    } else {
+        format!("{} ms", wait.as_millis())
+    }
+}
+
+enum Outcome {
+    Waiting,
+    Answered(PermissionAnswer),
+    Withdrawn,
+}
+
+struct Waiting {
+    session: u64,
+    outcome: Outcome,
+}
+
+/// The questions waiting for an answer, across every session of the host.
+pub(crate) struct PermissionBroker {
+    /// Makes ids unique to this host, so one from another run of Bruk never matches.
+    nonce: String,
+    next: AtomicU64,
+    waiting: Mutex<HashMap<String, Waiting>>,
+    changed: Condvar,
+}
+
+impl PermissionBroker {
+    pub(crate) fn new() -> Arc<Self> {
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        Arc::new(Self {
+            nonce: nonce[..12].to_owned(),
+            next: AtomicU64::new(0),
+            waiting: Mutex::new(HashMap::new()),
+            changed: Condvar::new(),
+        })
+    }
+
+    /// Opens a question for `session` and returns its id. Answers count from now on, so open
+    /// it before showing it.
+    pub(crate) fn open(&self, session: u64) -> String {
+        let n = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        let id = format!("perm-{}-{n}", self.nonce);
+        lock(&self.waiting).insert(
+            id.clone(),
+            Waiting {
+                session,
+                outcome: Outcome::Waiting,
+            },
+        );
+        id
+    }
+
+    /// Answers the question `id`, if it still waits for one. False for a question that was
+    /// answered, timed out, withdrawn or never asked.
+    pub(crate) fn answer(&self, id: &str, answer: PermissionAnswer) -> bool {
+        let mut waiting = lock(&self.waiting);
+        match waiting.get_mut(id) {
+            Some(question) if matches!(question.outcome, Outcome::Waiting) => {
+                question.outcome = Outcome::Answered(answer);
+                self.changed.notify_all();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Withdraws every question of `session` still waiting (Stop, or the session closing).
+    pub(crate) fn withdraw_session(&self, session: u64) {
+        let mut waiting = lock(&self.waiting);
+        let mut any = false;
+        for question in waiting.values_mut() {
+            if question.session == session && matches!(question.outcome, Outcome::Waiting) {
+                question.outcome = Outcome::Withdrawn;
+                any = true;
+            }
+        }
+        if any {
+            self.changed.notify_all();
+        }
+    }
+
+    /// Waits up to `timeout` for the question `id` to be answered or withdrawn, then closes it:
+    /// later answers to it are refused.
+    pub(crate) fn wait(&self, id: &str, timeout: Duration) -> PromptSettled {
+        let deadline = Instant::now() + timeout;
+        let mut waiting = lock(&self.waiting);
+        let settled = loop {
+            match waiting.get(id).map(|question| &question.outcome) {
+                Some(Outcome::Answered(PermissionAnswer::AllowOnce)) => {
+                    break PromptSettled::Allowed;
+                }
+                Some(Outcome::Answered(PermissionAnswer::Deny)) => break PromptSettled::Denied,
+                Some(Outcome::Withdrawn) | None => break PromptSettled::Withdrawn,
+                Some(Outcome::Waiting) => {}
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break PromptSettled::TimedOut;
+            }
+            waiting = self
+                .changed
+                .wait_timeout(waiting, deadline - now)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        };
+        waiting.remove(id);
+        settled
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting_count(&self) -> usize {
+        lock(&self.waiting).len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn an_answer_counts_only_for_its_own_question_while_it_waits() {
+        let broker = PermissionBroker::new();
+        let first = broker.open(1);
+        let second = broker.open(1);
+        assert_ne!(first, second);
+        assert!(!broker.answer("perm-elsewhere-1", PermissionAnswer::AllowOnce));
+
+        assert!(broker.answer(&second, PermissionAnswer::Deny));
+        // Taken: a second answer, or a different one, changes nothing.
+        assert!(!broker.answer(&second, PermissionAnswer::AllowOnce));
+        assert_eq!(
+            broker.wait(&second, Duration::from_secs(5)),
+            PromptSettled::Denied
+        );
+        // Closed: answering it later is stale.
+        assert!(!broker.answer(&second, PermissionAnswer::AllowOnce));
+
+        let waiter = {
+            let broker = Arc::clone(&broker);
+            let first = first.clone();
+            thread::spawn(move || broker.wait(&first, Duration::from_secs(5)))
+        };
+        thread::sleep(Duration::from_millis(30));
+        assert!(broker.answer(&first, PermissionAnswer::AllowOnce));
+        assert_eq!(waiter.join().unwrap(), PromptSettled::Allowed);
+        assert_eq!(broker.waiting_count(), 0);
+    }
+
+    #[test]
+    fn a_question_nobody_answers_times_out_and_later_answers_are_stale() {
+        let broker = PermissionBroker::new();
+        let id = broker.open(7);
+        let started = Instant::now();
+        assert_eq!(
+            broker.wait(&id, Duration::from_millis(80)),
+            PromptSettled::TimedOut
+        );
+        assert!(started.elapsed() >= Duration::from_millis(80));
+        assert!(!broker.answer(&id, PermissionAnswer::AllowOnce));
+        assert_eq!(broker.waiting_count(), 0);
+    }
+
+    #[test]
+    fn withdrawing_a_session_settles_only_its_questions() {
+        let broker = PermissionBroker::new();
+        let mine = broker.open(1);
+        let other = broker.open(2);
+        broker.withdraw_session(1);
+        assert_eq!(
+            broker.wait(&mine, Duration::from_secs(5)),
+            PromptSettled::Withdrawn
+        );
+        assert!(!broker.answer(&mine, PermissionAnswer::AllowOnce));
+        assert!(broker.answer(&other, PermissionAnswer::AllowOnce));
+        assert_eq!(
+            broker.wait(&other, Duration::from_secs(5)),
+            PromptSettled::Allowed
+        );
+    }
+
+    #[test]
+    fn ids_differ_from_host_to_host() {
+        let (a, b) = (PermissionBroker::new(), PermissionBroker::new());
+        let id = a.open(1);
+        assert!(!b.answer(&id, PermissionAnswer::AllowOnce));
+        assert!(a.answer(&id, PermissionAnswer::AllowOnce));
+    }
+
+    #[test]
+    fn prompts_say_what_allowing_does() {
+        let mut prompt = PermissionPrompt {
+            id: "perm-1".into(),
+            agent: "Codex".into(),
+            tool_call_id: "t1".into(),
+            title: "curl".into(),
+            kind: ToolKind::Execute,
+            network_host: None,
+            command: Some("curl https://example.com".into()),
+            escapes_sandbox: true,
+            working_dir: PathBuf::from("/w"),
+            timeout: Duration::from_secs(600),
+        };
+        assert_eq!(
+            prompt.question(),
+            "Allow Codex to run a command outside its sandbox?"
+        );
+        assert_eq!(
+            prompt.action(),
+            "run \u{201c}curl https://example.com\u{201d} outside its sandbox"
+        );
+        assert!(prompt.warning().unwrap().contains("no sandbox at all"));
+        assert_eq!(prompt.timeout_label(), "10 minutes");
+
+        prompt.agent = "Claude".into();
+        prompt.kind = ToolKind::Other;
+        prompt.command = None;
+        prompt.escapes_sandbox = false;
+        prompt.network_host = Some("registry.npmjs.org".into());
+        assert_eq!(
+            prompt.question(),
+            "Allow Claude to reach registry.npmjs.org?"
+        );
+        assert_eq!(prompt.action(), "reach registry.npmjs.org");
+        assert_eq!(prompt.warning(), None);
+        assert_eq!(wait_label(Duration::from_secs(60)), "1 minute");
+        assert_eq!(wait_label(Duration::from_secs(90)), "90 seconds");
+        assert_eq!(wait_label(Duration::from_millis(250)), "250 ms");
+    }
+}
