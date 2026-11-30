@@ -94,6 +94,7 @@ tasks:
         -p factory-acp
         -p factory-module-claude
         -p factory-module-codex
+        -p factory-module-antigravity
         -p factory-modules
         -p factory-machines
         -p factory-github
