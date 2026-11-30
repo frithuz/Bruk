@@ -573,6 +573,59 @@ fn sessions_get_redacted_events_and_expanded_mcp_servers() {
 }
 
 #[test]
+fn servers_an_agent_cant_reach_are_named_with_why() {
+    let server = |name: &str, transport| ResolvedMcpServer {
+        def: McpServerDef {
+            name: name.into(),
+            transport,
+            disabled: false,
+        },
+        origin: McpOrigin::Project(ProjectMcpFile::AgentsMcpConfig),
+        required: false,
+    };
+    let remote = |sse| McpTransport::Http {
+        url: "https://mcp.example".into(),
+        headers: Default::default(),
+        sse,
+    };
+    let set = ResolvedMcpSet {
+        servers: vec![
+            server(
+                "local",
+                McpTransport::Stdio {
+                    command: "x".into(),
+                    args: vec![],
+                    env: Default::default(),
+                },
+            ),
+            server("http", remote(false)),
+            server("old", remote(true)),
+        ],
+        ..ResolvedMcpSet::default()
+    };
+    // Codex starts stdio and HTTP servers, not SSE ones.
+    let codex = AgentDescriptor::new(AgentProviderId::from_static("codex"), "Codex", "Cx")
+        .with_capabilities(
+            AgentCapabilities::new()
+                .with_mcp_stdio(true)
+                .with_mcp_http(true),
+        );
+    let out = crate::unreachable_mcp_servers(&codex, &set);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].server, "old");
+    assert_eq!(out[0].reason, "uses SSE, which Codex doesn't support");
+
+    let all = AgentDescriptor::new(AgentProviderId::from_static("claude"), "Claude", "Cl")
+        .with_capabilities(
+            AgentCapabilities::new()
+                .with_mcp_stdio(true)
+                .with_mcp_http(true)
+                .with_mcp_sse(true),
+        );
+    assert!(crate::unreachable_mcp_servers(&all, &set).is_empty());
+}
+
+#[test]
 fn settings_fill_what_the_request_leaves_unset() {
     let f = host_with(FakeAgent::new(
         "fake",

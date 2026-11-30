@@ -203,6 +203,9 @@ pub struct StepMcpScope<'a> {
     /// gets its servers in its session, with every `${VAR}` filled in from its environment by
     /// the module host, whichever agent it is; nothing goes through a CLI's own MCP options.
     pub module_providers: &'a [ProviderKind],
+    /// Servers the user chose to start without (a chat's "Start without it"): left out as if
+    /// the file didn't have them, even when the agent names them.
+    pub left_out: &'a [String],
 }
 
 impl StepMcpScope<'static> {
@@ -216,6 +219,7 @@ impl StepMcpScope<'static> {
             resolved_secrets: None,
             project_id: None,
             module_providers: &[],
+            left_out: &[],
         }
     }
 }
@@ -425,6 +429,7 @@ pub fn compile_step_context(
         }
     }
     let mut mcp = resolve_mcp_servers(mcp_scope.project, &allowlist);
+    mcp.leave_out(mcp_scope.left_out);
     let lookup = |key: &str| {
         mcp_scope
             .env
@@ -1492,6 +1497,7 @@ mod tests {
             resolved_secrets: None,
             project_id: None,
             module_providers: &[],
+            left_out: &[],
         }
     }
 

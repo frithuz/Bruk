@@ -268,7 +268,10 @@ A few capabilities change what Bruk does:
   they can be priced: `input_tokens` without the cached tokens, and `output_tokens` without the
   reasoning ones.
 - `supports_mcp_stdio`, `supports_mcp_http`, `supports_mcp_sse`: Bruk only passes the agent MCP
-  servers it can start.
+  servers it can start. Each one it can't (an SSE server for Codex) is a problem of the step or
+  chat before the session opens (`uses SSE, which Codex doesn't support`), with the server's last
+  error in Project Settings › MCP servers; only that server is left out, and a step or agent that
+  names it stops and offers to start without it.
 - `side_effects.git_exclude_paths`: files the agent writes into the workspace, which Bruk adds to a
   worktree's `.git/info/exclude` so they don't show up as changes.
 
@@ -611,7 +614,8 @@ everything it started.
 Errors are `AgentError`s, and Bruk acts on the variant: `NotInstalled` and `AuthRequired` offer the
 fix, `QuotaExceeded` says when to try again, and `McpServerFailed` with `blocks_session` offers to
 start again without that server. An MCP server that fails without stopping the session is an
-`McpServerStatus` event with `McpServerState::Failed` instead.
+`McpServerStatus` event with `McpServerState::Failed` instead; report `McpServerState::Ready`
+once a server starts, which clears the last error Bruk shows for it straight away.
 
 #### Sessions over ACP
 
@@ -918,7 +922,10 @@ diffs in the step's transcript, and counts the turn's `UsageReport`, follow-up p
 refusal included, as the step's tokens and cost, keeping `cost_is_estimate` (a cost the host
 estimated from its price list is one too). Report a server
 that fails to start with `McpServerStatus` (or `AgentError::McpServerFailed`): a server the
-step names stops the step.
+step names, or one with `blocks_session`, stops the step's turn (or keeps it from being
+prompted), and the step waits for the user, who can start it again in a new session without
+that server (Start Without It) or stop the run. The tokens of every session the step opened
+count toward it.
 
 Chats work the same way, one session per message: a new session for a chat's first message, and
 after that the chat's own session reopened with `resume_session_id` and `replay_history: false`,
@@ -936,3 +943,5 @@ tokens, cost and `cost_is_estimate` from the turn's usage, so report them when
 `supports_context_window` and `supports_cost_reporting` say you do. Message and thought boundaries
 decide where the chat's transcript starts a new reply or reasoning block. Tool call ids need only
 be unique within a turn: the chat matches a call's updates within the turn that started it.
+An MCP server that stops a chat's turn fails it with a banner offering Start Without It, which
+leaves the server out of that chat's later sessions and sends the message again.

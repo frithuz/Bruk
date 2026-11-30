@@ -3,7 +3,7 @@
 //! redaction and permission policy on the way.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use factory_config::mcp::{ResolvedMcpSet, acp_session_servers};
+use factory_config::mcp::{McpRuntimeFailure, ResolvedMcpSet, acp_session_servers};
 use factory_module_api::{
     AgentProviderId, CancelToken,
     agent::{
@@ -774,6 +774,33 @@ impl HostSession {
     pub fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::SeqCst)
     }
+}
+
+/// The servers of `set` that `agent` can't start because it can't reach MCP servers over their
+/// transport (Codex and SSE), each with why, as a fragment that reads after the server's name
+/// (`uses SSE, which Codex doesn't support`). The runner and chats report them before opening
+/// the session and leave them out of it, so a server that isn't needed doesn't hold up the
+/// others; [`ModuleHost::open_session`] would leave them out too, with only a warning.
+pub fn unreachable_mcp_servers(
+    agent: &AgentDescriptor,
+    set: &ResolvedMcpSet,
+) -> Vec<McpRuntimeFailure> {
+    acp_session_servers(set, &BTreeMap::new())
+        .into_iter()
+        .filter(|server| !agent.capabilities.supports_mcp(&server.transport))
+        .map(|server| McpRuntimeFailure {
+            reason: format!(
+                "uses {}, which {} doesn't support",
+                match server.transport.kind_name() {
+                    "http" => "HTTP",
+                    "sse" => "SSE",
+                    other => other,
+                },
+                agent.name
+            ),
+            server: server.name,
+        })
+        .collect()
 }
 
 impl ModuleHost {

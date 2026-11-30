@@ -514,6 +514,21 @@ impl ResolvedMcpSet {
         self.servers.iter().find(|s| s.def.name == name)
     }
 
+    /// Leaves out the servers named in `names` and the problems about them, as if the file
+    /// didn't have them, even when the agent or step names them: servers the user chose to
+    /// start without.
+    pub fn leave_out(&mut self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        self.servers.retain(|s| !names.contains(&s.def.name));
+        self.problems.retain(|p| {
+            p.server
+                .as_ref()
+                .is_none_or(|server| !names.contains(server))
+        });
+    }
+
     /// Short description for a step's inspector (`MCP: linear, playwright`).
     pub fn summary(&self) -> String {
         if self.servers.is_empty() {
@@ -1277,6 +1292,15 @@ pub fn antigravity_log_failures(log: &str) -> Vec<McpRuntimeFailure> {
     out
 }
 
+/// What an agent's report of a server it couldn't start says, as a fragment that reads after
+/// the server's name: `failed to start: …`, or `failed to start or connect` without a reason.
+pub fn start_failure_reason(message: Option<&str>) -> String {
+    match message.map(str::trim).filter(|message| !message.is_empty()) {
+        Some(message) => format!("failed to start: {message}"),
+        None => "failed to start or connect".to_owned(),
+    }
+}
+
 /// Turns a provider's report into a problem for the set the step was given. `None` for servers
 /// Bruk didn't hand over (the provider's own), so they don't raise notifications.
 pub fn runtime_problem(set: &ResolvedMcpSet, failure: &McpRuntimeFailure) -> Option<McpProblem> {
@@ -1306,6 +1330,15 @@ impl McpFailureTracker {
     ) -> Option<McpProblem> {
         let problem = runtime_problem(set, failure)?;
         self.seen.insert(failure.server.clone()).then_some(problem)
+    }
+
+    /// A server of `set` the agent reported ready: it no longer counts as failed, and it comes
+    /// back so the errors reported for it before can clear. `None` for servers Bruk didn't hand
+    /// over.
+    pub fn ready(&mut self, set: &ResolvedMcpSet, name: &str) -> Option<(String, McpOrigin)> {
+        let server = set.server(name)?;
+        self.seen.remove(name);
+        Some((server.def.name.clone(), server.origin))
     }
 
     /// The servers of `set` that no failure was recorded for: they reached the agent.
@@ -1810,5 +1843,56 @@ mod tests {
             problem.fix,
             McpFix::EditProjectFile(ProjectMcpFile::AgentsMcpConfig)
         );
+    }
+
+    #[test]
+    fn a_server_reported_ready_is_no_longer_failed() {
+        let project = loaded(ProjectMcpFile::AgentsMcpConfig, vec![stdio("p", "x")]);
+        let set = resolve_mcp_servers(&project, &[]);
+        let mut tracker = McpFailureTracker::default();
+        let failure = McpRuntimeFailure {
+            server: "p".into(),
+            reason: "failed".into(),
+        };
+        assert!(tracker.record(&set, &failure).is_some());
+        assert!(tracker.healthy(&set).is_empty());
+        assert_eq!(
+            tracker.ready(&set, "p"),
+            Some((
+                "p".to_owned(),
+                McpOrigin::Project(ProjectMcpFile::AgentsMcpConfig)
+            ))
+        );
+        assert_eq!(tracker.healthy(&set).len(), 1);
+        assert!(tracker.ready(&set, "theirs").is_none());
+        // Failing again after that is news.
+        assert!(tracker.record(&set, &failure).is_some());
+    }
+
+    #[test]
+    fn servers_left_out_go_with_their_problems_even_when_named() {
+        let project = loaded(
+            ProjectMcpFile::AgentsMcpConfig,
+            vec![stdio("p", "x"), stdio("q", "x")],
+        );
+        let mut set = resolve_mcp_servers(&project, &["p".into(), "gone".into()]);
+        assert_eq!(set.problems.len(), 1, "{:?}", set.problems);
+        set.leave_out(&["p".to_owned(), "gone".to_owned()]);
+        assert!(set.servers.is_empty());
+        assert!(set.problems.is_empty());
+        assert!(!set.has_blocking_problem());
+    }
+
+    #[test]
+    fn start_failures_read_after_the_servers_name() {
+        assert_eq!(
+            start_failure_reason(Some(" exited with 1 ")),
+            "failed to start: exited with 1"
+        );
+        assert_eq!(
+            start_failure_reason(Some("  ")),
+            "failed to start or connect"
+        );
+        assert_eq!(start_failure_reason(None), "failed to start or connect");
     }
 }

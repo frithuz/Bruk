@@ -2,6 +2,8 @@
 //! the servers in the project's MCP file (read-only), and the banner shown when a server
 //! doesn't reach an agent.
 
+use std::rc::Rc;
+
 use factory_config::display_with_tilde;
 use factory_config::mcp::{McpProblem, McpServerDef, ProjectMcpFile, ProjectMcpState};
 use factory_types::current_unix_seconds;
@@ -13,9 +15,26 @@ use factory_ui_kit::{icons, palette};
 
 // --- Problem banner ---------------------------------------------------------------------
 
+/// A button an MCP problem banner shows before its fix's: Start without it, Leave it out.
+#[derive(Clone)]
+pub struct McpBannerAction {
+    pub label: &'static str,
+    pub test_id: &'static str,
+    pub on_press: Rc<dyn Fn()>,
+}
+
 /// A banner for an MCP server that didn't reach the agent: what went wrong and a button that
 /// takes the user to the fix. Red when it stopped the step or turn, amber otherwise.
 pub fn mcp_problem_banner(problem: McpProblem, project_name: Option<String>) -> View {
+    mcp_problem_banner_with(problem, project_name, None)
+}
+
+/// [`mcp_problem_banner`] with `action` beside the fix.
+pub fn mcp_problem_banner_with(
+    problem: McpProblem,
+    project_name: Option<String>,
+    action: Option<McpBannerAction>,
+) -> View {
     let blocking = problem.blocking;
     let (bg, border, fg) = if blocking {
         (
@@ -64,31 +83,45 @@ pub fn mcp_problem_banner(problem: McpProblem, project_name: Option<String>) -> 
                         .text_color(palette::text_primary()),
                 ),
         );
+    if let Some(action) = action {
+        let on_press = action.on_press;
+        row = row.child(banner_button(action.test_id, action.label, move || {
+            on_press()
+        }));
+    }
     if let Some(label) = problem.fix.button_label() {
         let fix = problem.fix.clone();
-        row = row.child(
-            button()
-                .test_id("mcp-problem-fix")
-                .accessibility_label(label)
-                .on_press(move || store::apply_mcp_fix(project_name.as_deref(), &fix))
-                .flex_shrink_0()
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::control_bg())
-                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                .active(|s| s.opacity(0.8))
-                .child(
-                    text(label)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_primary()),
-                ),
-        );
+        row = row.child(banner_button("mcp-problem-fix", label, move || {
+            store::apply_mcp_fix(project_name.as_deref(), &fix)
+        }));
     }
     row
+}
+
+fn banner_button(
+    test_id: &'static str,
+    label: &'static str,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .test_id(test_id)
+        .accessibility_label(label)
+        .on_press(on_press)
+        .flex_shrink_0()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::control_bg())
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .active(|s| s.opacity(0.8))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::text_primary()),
+        )
 }
 
 // --- Project Settings › MCP servers -------------------------------------------------------

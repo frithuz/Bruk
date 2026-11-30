@@ -76,6 +76,7 @@ pub use process::{INTERNAL_ENV_PREFIXES, INTERNAL_ENV_VARS};
 pub use routing::{AgentModules, sandbox_mode};
 pub use session::{
     HostSession, MAX_REFUSAL_RECOVERIES, Refusal, SessionEventSink, SessionRequest, TurnOutcome,
+    unreachable_mcp_servers,
 };
 pub use settings::{MemorySettings, SettingsBackend, SqliteSettings};
 pub use sign_in::{BrowserOpener, SignInProgress};

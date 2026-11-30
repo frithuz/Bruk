@@ -25,15 +25,15 @@ use std::{
 };
 
 use factory_chat::{
-    CHAT_ATTACHMENT_MAX_BYTES, ChatContextUsage, ChatEntry, ChatEvent, ChatGitStatus,
-    ChatPullRequestRequest, ChatSession, ChatSessionStatus, ChatSessionSummary, ChatTokenBreakdown,
-    ChatTurnControl, ChatTurnRequest, ChatUsageDelta, ChatWorkspace, ChatWorktree,
-    ChatWorktreeSetup, GitHubPullRequestLookup, MergedBranchCleanup, RemoteBranchCleanup,
-    apply_chat_worktree_to_checkout, attachment_mime_type, chat_branch_merge_evidence,
-    chat_worktree_branch, delete_merged_branch, fetch_base_branch, format_bytes,
-    inspect_chat_git_status, is_model_image_type, open_chat_pull_request, open_dir_in_terminal,
-    open_url_in_browser, plan_chat_attachments, query_chat_context, remove_chat_worktree,
-    spawn_chat_turn, worktree_has_uncommitted_changes,
+    CHAT_ATTACHMENT_MAX_BYTES, ChatAttachmentUpload, ChatContextUsage, ChatEntry, ChatEvent,
+    ChatGitStatus, ChatNoticeTone, ChatPullRequestRequest, ChatSession, ChatSessionStatus,
+    ChatSessionSummary, ChatTokenBreakdown, ChatTurnControl, ChatTurnRequest, ChatUsageDelta,
+    ChatWorkspace, ChatWorktree, ChatWorktreeSetup, GitHubPullRequestLookup, MergedBranchCleanup,
+    RemoteBranchCleanup, apply_chat_worktree_to_checkout, attachment_mime_type,
+    chat_branch_merge_evidence, chat_worktree_branch, delete_merged_branch, fetch_base_branch,
+    format_bytes, inspect_chat_git_status, is_model_image_type, open_chat_pull_request,
+    open_dir_in_terminal, open_url_in_browser, plan_chat_attachments, query_chat_context,
+    remove_chat_worktree, spawn_chat_turn, worktree_has_uncommitted_changes,
 };
 use factory_config::{
     AgentBadge, AlwaysAllowScope, AnsweredInboxItem, AppPreferences, AttentionRequest,
@@ -334,6 +334,9 @@ struct AppState {
     /// The last error each agent reported for an MCP server it failed to start, by project
     /// name, for Project Settings › MCP servers. Kept until that agent starts the server.
     mcp_server_errors: BTreeMap<String, Vec<McpServerError>>,
+    /// Steps waiting for the user because their agent couldn't start MCP servers they need,
+    /// by run id.
+    run_mcp_gates: BTreeMap<String, RunMcpGate>,
     chat_sessions: BTreeMap<String, ChatSession>,
     /// The open chat of each project; none means its composer starts a new chat.
     chat_selected: BTreeMap<ProjectId, String>,
@@ -1231,6 +1234,7 @@ impl AppState {
             project_settings_feedback: None,
             project_settings_error: None,
             mcp_server_errors: BTreeMap::new(),
+            run_mcp_gates: BTreeMap::new(),
             chat_sessions,
             chat_selected: BTreeMap::new(),
             chat_new_provider: None,
@@ -3991,7 +3995,164 @@ impl AppState {
             secret_resolver,
             secrets_cache: Some(secrets_cache),
             agent_modules: self.agent_modules(),
+            mcp_left_out: session.mcp_left_out.clone(),
         })
+    }
+
+    /// Sends the chat's last message again (Start without it), with its attachments as they
+    /// were, without recording it a second time. Fails, recording nothing, while the chat is
+    /// replying, archived or being pruned.
+    fn retry_last_chat_turn(&mut self, chat_id: &str, now: i64) -> Result<ChatTurnRequest, String> {
+        if self.chats_pruning.contains(chat_id) {
+            return Err(
+                "Bruk is checking whether this chat's branch merged. Try again in a moment."
+                    .to_owned(),
+            );
+        }
+        let session = self
+            .chat_sessions
+            .get_mut(chat_id)
+            .ok_or_else(|| "That chat no longer exists".to_owned())?;
+        if session.is_running() {
+            return Err(
+                "Wait for the reply, or stop it, before sending another message".to_owned(),
+            );
+        }
+        if session.is_archived() {
+            return Err("This chat is archived. Unarchive it to keep chatting.".to_owned());
+        }
+        let (text, attachments) = session
+            .entries
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                ChatEntry::User {
+                    text, attachments, ..
+                } => Some((text.clone(), attachments.clone())),
+                _ => None,
+            })
+            .ok_or_else(|| "This chat has no message to send again".to_owned())?;
+        session.apply_event(&ChatEvent::TurnStarted, now);
+        self.persist_chat(chat_id);
+        match self.chat_turn_request(chat_id, &text) {
+            Ok(mut request) => {
+                // They're in the chat's folder already.
+                request.attachments = attachments
+                    .into_iter()
+                    .map(|attachment| ChatAttachmentUpload {
+                        source: attachment.path.clone(),
+                        attachment,
+                    })
+                    .collect();
+                Ok(request)
+            }
+            Err(message) => {
+                if let Some(session) = self.chat_sessions.get_mut(chat_id) {
+                    session.apply_event(
+                        &ChatEvent::TurnFinished {
+                            status: ChatSessionStatus::Failed,
+                            error: Some(message.clone()),
+                        },
+                        now,
+                    );
+                }
+                self.persist_chat(chat_id);
+                Err(message)
+            }
+        }
+    }
+
+    /// What the chat's MCP banner at `index` offers, if anything: a server the agent couldn't
+    /// start in the chat's latest turn, which the chat doesn't leave out yet, while no reply
+    /// runs.
+    fn chat_mcp_offer(&self, chat_id: &str, index: usize) -> Option<ChatMcpOffer> {
+        let chat = self.chat_sessions.get(chat_id)?;
+        if chat.is_running() || chat.is_archived() {
+            return None;
+        }
+        // Antigravity's CLI reads the MCP file itself, so it can't be given fewer servers.
+        if chat.provider == ProviderKind::Antigravity
+            && !self.preferences.uses_agent_module(chat.provider)
+        {
+            return None;
+        }
+        let ChatEntry::McpProblem {
+            problem,
+            start_failure: true,
+        } = chat.entries.get(index)?
+        else {
+            return None;
+        };
+        let server = problem.server.clone()?;
+        if chat.mcp_left_out.contains(&server) {
+            return None;
+        }
+        // An earlier turn's server may have started since.
+        if chat.entries[index + 1..]
+            .iter()
+            .any(|entry| matches!(entry, ChatEntry::User { .. }))
+        {
+            return None;
+        }
+        Some(ChatMcpOffer {
+            server,
+            retry: problem.blocking && chat.status == ChatSessionStatus::Failed,
+        })
+    }
+}
+
+/// What a chat's banner for an MCP server the agent couldn't start offers: leaving the server
+/// out of the chat's turns, and sending the failed message again when the server stopped it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMcpOffer {
+    pub server: String,
+    /// The server stopped the chat's latest turn: Start without it sends the message again.
+    /// Otherwise the reply went on without it, and Leave it out keeps later turns from waiting
+    /// for it.
+    pub retry: bool,
+}
+
+/// What the banner at `index` of the chat's transcript offers, if anything.
+pub fn chat_mcp_offer(chat_id: &str, index: usize) -> Option<ChatMcpOffer> {
+    state().with(|s| s.chat_mcp_offer(chat_id, index))
+}
+
+/// Leaves the server of the chat's MCP banner at `index` out of the chat's turns from now on,
+/// and sends the failed message again when the server stopped it.
+pub fn start_chat_without_mcp_server(chat_id: &str, index: usize) {
+    let now = current_unix_seconds();
+    let mut retry = None;
+    state().update(|s| {
+        let Some(offer) = s.chat_mcp_offer(chat_id, index) else {
+            return;
+        };
+        let Some(chat) = s.chat_sessions.get_mut(chat_id) else {
+            return;
+        };
+        chat.mcp_left_out.push(offer.server.clone());
+        chat.entries.push(ChatEntry::Notice {
+            text: format!(
+                "This chat starts without MCP server '{}' from now on.",
+                offer.server
+            ),
+            tone: ChatNoticeTone::Info,
+        });
+        s.persist_chat(chat_id);
+        log::info!(
+            target: "bruk::chat",
+            "chat.mcp_left_out chat_id={chat_id} server={:?} retry={}",
+            offer.server,
+            offer.retry
+        );
+        if offer.retry {
+            match s.retry_last_chat_turn(chat_id, now) {
+                Ok(request) => retry = Some(request),
+                Err(message) => s.status_message = Some(message),
+            }
+        }
+    });
+    if let Some(request) = retry {
+        start_chat_turn(chat_id.to_owned(), request);
     }
 }
 
@@ -4570,17 +4731,31 @@ fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                                     mcp_notifications.push(n);
                                 }
                             }
-                            ChatEvent::McpServerFailed { server, reason } => {
-                                s.record_mcp_server_error(
-                                    &project_name,
-                                    McpServerError {
-                                        server: server.clone(),
+                            ChatEvent::McpServerFailed(problem) => {
+                                if let Some(n) = s.file_mcp_problem(
+                                    McpProblemContext {
+                                        project_name: &project_name,
+                                        context_label: format!("Chat · {title}"),
+                                        where_label: format!("Chat '{title}'"),
+                                        run_number: 0,
                                         provider,
-                                        reason: reason.clone(),
-                                        context: format!("Chat '{title}'"),
-                                        at: now,
                                     },
-                                );
+                                    problem,
+                                ) {
+                                    mcp_notifications.push(n);
+                                }
+                                if let Some(server) = &problem.server {
+                                    s.record_mcp_server_error(
+                                        &project_name,
+                                        McpServerError {
+                                            server: server.clone(),
+                                            provider,
+                                            reason: problem.reason.clone(),
+                                            context: format!("Chat '{title}'"),
+                                            at: now,
+                                        },
+                                    );
+                                }
                             }
                             ChatEvent::McpServersReady(servers) => {
                                 mcp_cleared.extend(s.clear_ready_mcp_servers(
@@ -12430,6 +12605,56 @@ fn nodes_require_agent(
     })
 }
 
+/// A step of a run waiting for the user because its agent couldn't start MCP servers the step
+/// needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunMcpGate {
+    pub gate_id: String,
+    pub step_index: usize,
+    pub provider: ProviderKind,
+    /// The servers, by name.
+    pub servers: Vec<String>,
+}
+
+/// The open run's step waiting for the user over its MCP servers, if one is.
+pub fn active_run_mcp_gate() -> Option<RunMcpGate> {
+    state().with(|s| {
+        let run_id = s.workflow_run_slots.get(&s.active_workflow_run_key)?;
+        s.run_mcp_gates.get(run_id).cloned()
+    })
+}
+
+/// Starts the open run's waiting step again without the MCP servers its agent couldn't start.
+pub fn start_run_step_without_mcp_servers() {
+    let mut gate = None;
+    state().update(|s| {
+        let Some(run_id) = s
+            .workflow_run_slots
+            .get(&s.active_workflow_run_key)
+            .cloned()
+        else {
+            return;
+        };
+        gate = s.run_mcp_gates.remove(&run_id);
+        if let Some(gate) = &gate {
+            log::info!(
+                target: "bruk::workflow",
+                "workflow.run.start_without_mcp run_id={run_id} step_index={} servers={:?}",
+                gate.step_index,
+                gate.servers
+            );
+            s.status_message = Some(format!(
+                "Starting step {} again without {}",
+                gate.step_index + 1,
+                gate.servers.join(", ")
+            ));
+        }
+    });
+    if let Some(gate) = gate {
+        resolve_runner_gate_by_id(&gate.gate_id, GateDecision::Approve { note: None });
+    }
+}
+
 fn resolve_runner_gate_by_id(gate_id: &str, decision: GateDecision) {
     let entry = runner_registry()
         .lock()
@@ -12734,6 +12959,37 @@ fn spawn_real_workflow_run(
                             );
                         });
                         post_mcp_notifications(notification.into_iter().collect());
+                    }
+                    _ => {}
+                }
+                match &event {
+                    RunnerEvent::McpServersBlocked {
+                        gate_id,
+                        step_index,
+                        provider,
+                        servers,
+                        ..
+                    } => {
+                        if let Ok(mut reg) = runner_registry().lock() {
+                            reg.gates_by_id
+                                .insert(gate_id.clone(), (control_for_gates.clone(), run_id.clone()));
+                        }
+                        let gate = RunMcpGate {
+                            gate_id: gate_id.clone(),
+                            step_index: *step_index,
+                            provider: *provider,
+                            servers: servers.clone(),
+                        };
+                        state().update(|s| {
+                            s.run_mcp_gates.insert(run_id.clone(), gate);
+                        });
+                    }
+                    RunnerEvent::StepResumed { .. } | RunnerEvent::RunFinished { .. }
+                        if state().with(|s| s.run_mcp_gates.contains_key(&run_id)) =>
+                    {
+                        state().update(|s| {
+                            s.run_mcp_gates.remove(&run_id);
+                        });
                     }
                     _ => {}
                 }
@@ -14386,6 +14642,78 @@ mod tests {
         assert_eq!(reasons(&s, "web").len(), 1);
         s.clear_ready_mcp_servers("web", ProviderKind::Claude, &[("docs".to_owned(), origin)]);
         assert!(reasons(&s, "web").is_empty());
+    }
+
+    #[test]
+    fn a_chats_mcp_banner_offers_to_start_without_a_server_its_agent_couldnt_start() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let mut s = AppState::from_database_result_with_path(
+            ProjectDatabase::open(&db_path),
+            Some(BrukHome::with_database_path(&db_path)),
+            ClaudePathLookup::ExplicitPath(OsString::new()),
+            Arc::new(MemoryStore::new()),
+            Vec::new(),
+        );
+        let problem = |blocking| factory_config::mcp::McpProblem {
+            server: Some("docs".to_owned()),
+            origin: None,
+            reason: "failed to start: boom".to_owned(),
+            fix: factory_config::mcp::McpFix::None,
+            blocking,
+        };
+        let mut chat = ChatSession::new(
+            "chat-1",
+            1,
+            "web",
+            ProviderKind::Claude,
+            None,
+            None,
+            ProjectSandboxMode::default(),
+            0,
+        );
+        chat.push_user_message("Look it up", 1);
+        chat.apply_event(&ChatEvent::TurnStarted, 1);
+        chat.apply_event(&ChatEvent::McpServerFailed(problem(true)), 1);
+        chat.apply_event(&ChatEvent::McpProblem(problem(false)), 1);
+        chat.apply_event(
+            &ChatEvent::TurnFinished {
+                status: ChatSessionStatus::Failed,
+                error: Some("needs docs".to_owned()),
+            },
+            1,
+        );
+        s.chat_sessions.insert("chat-1".to_owned(), chat);
+        let offer = |s: &AppState, index| s.chat_mcp_offer("chat-1", index);
+
+        // The server stopped the turn: Start Without It sends the message again.
+        assert_eq!(
+            offer(&s, 1),
+            Some(ChatMcpOffer {
+                server: "docs".to_owned(),
+                retry: true,
+            })
+        );
+        // Bruk found that problem before the agent started, so there's nothing to offer.
+        assert_eq!(offer(&s, 2), None);
+
+        // A reply that went on without it can leave it out of later turns.
+        let chat = s.chat_sessions.get_mut("chat-1").unwrap();
+        chat.status = ChatSessionStatus::Idle;
+        assert_eq!(offer(&s, 1).map(|o| o.retry), Some(false));
+
+        // Not once it's left out, nor while a reply runs, nor for an earlier turn.
+        let chat = s.chat_sessions.get_mut("chat-1").unwrap();
+        chat.mcp_left_out.push("docs".to_owned());
+        assert_eq!(offer(&s, 1), None);
+        let chat = s.chat_sessions.get_mut("chat-1").unwrap();
+        chat.mcp_left_out.clear();
+        chat.status = ChatSessionStatus::Running;
+        assert_eq!(offer(&s, 1), None);
+        let chat = s.chat_sessions.get_mut("chat-1").unwrap();
+        chat.status = ChatSessionStatus::Idle;
+        chat.push_user_message("Next", 2);
+        assert_eq!(offer(&s, 1), None);
     }
 
     #[test]
