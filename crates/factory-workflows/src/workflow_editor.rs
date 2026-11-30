@@ -14,6 +14,7 @@ use crate::{
         OpenPullRequestStepDef, SetIssueStatusStepDef, ShellCommandStepDef, WorkflowDef,
         WorkflowNodeDef, WorkflowTriggersDef,
     },
+    shell_safety::{ShellStepProblem, shell_step_problems, shell_step_problems_with_catalog},
     workflows_overview::{
         WorkflowOverviewEntry, WorkflowStepGroup, WorkflowStepPreview, WorkflowTriggerKind,
     },
@@ -1195,6 +1196,11 @@ impl WorkflowEditorDocument {
                 }
             }
         }
+        issues.extend(
+            shell_step_problems(&self.to_workflow_def().nodes)
+                .iter()
+                .map(shell_step_issue),
+        );
 
         let is_valid = issues.is_empty();
         let summary = if is_valid {
@@ -1577,6 +1583,14 @@ impl WorkflowEditorDocument {
                 }
             }
         }
+        // `validate` already read the shell steps on their own; add what the composites they use
+        // pass on.
+        for problem in shell_step_problems_with_catalog(&self.to_workflow_def().nodes, catalog) {
+            let issue = shell_step_issue(&problem);
+            if !report.issues.contains(&issue) {
+                report.issues.push(issue);
+            }
+        }
         report.is_valid = report.issues.is_empty();
         if !report.is_valid {
             report.summary = format!(
@@ -1586,6 +1600,16 @@ impl WorkflowEditorDocument {
             );
         }
         report
+    }
+}
+
+/// A shell step problem as a sentence in the validation report.
+fn shell_step_issue(problem: &ShellStepProblem) -> String {
+    let message = problem.to_string();
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}.", first.to_uppercase(), chars.as_str()),
+        None => message,
     }
 }
 
@@ -1860,6 +1884,9 @@ fn merge_editor_step(step: &EditorStep, loaded: &LoadedWorkflow) -> WorkflowNode
         {
             new.with = old.with.clone();
         }
+        (WorkflowNodeDef::ShellCommand(new), WorkflowNodeDef::ShellCommand(old)) => {
+            new.env = old.env.clone();
+        }
         (WorkflowNodeDef::SetIssueStatus(new), WorkflowNodeDef::SetIssueStatus(old)) => {
             new.remove_labels = old.remove_labels.clone();
         }
@@ -1956,6 +1983,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             id: step.id.clone(),
             name: step.name.clone(),
             command: step.detail.clone(),
+            env: BTreeMap::new(),
         }),
         StepTypeKind::ApprovalGate => WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
             id: step.id.clone(),
@@ -2020,6 +2048,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             id: step.id.clone(),
             name: step.name.clone(),
             command: step.detail.clone(),
+            env: BTreeMap::new(),
         }),
     }
 }
@@ -2139,6 +2168,92 @@ mod tests {
         assert_eq!(plan.prompt, "Plan it.");
         assert_eq!(plan.provider, original_plan.provider);
         assert_eq!(plan.model, original_plan.model);
+    }
+
+    fn shell_workflow(nodes: Vec<WorkflowNodeDef>) -> WorkflowDef {
+        WorkflowDef {
+            id: "shell".to_owned(),
+            name: "Shell".to_owned(),
+            description: String::new(),
+            draft: false,
+            triggers: WorkflowTriggersDef::default(),
+            inputs: BTreeMap::new(),
+            nodes,
+            origin: DefinitionOrigin::BuiltIn,
+        }
+    }
+
+    #[test]
+    fn editing_a_shell_command_keeps_its_env() {
+        let catalog = BrukCatalog::builtin_only();
+        let env = BTreeMap::from([("PROMPT".to_owned(), "{{ inputs.prompt }}".to_owned())]);
+        let original = shell_workflow(vec![WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+            id: "run".to_owned(),
+            name: "Run".to_owned(),
+            command: "printf '%s' \"$PROMPT\"".to_owned(),
+            env: env.clone(),
+        })]);
+        let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+
+        doc.update_step_detail("run", "printf '%s\\n' \"$PROMPT\"");
+
+        let WorkflowNodeDef::ShellCommand(step) = &doc.to_workflow_def().nodes[0] else {
+            panic!("run should stay a shell step");
+        };
+        assert_eq!(step.command, "printf '%s\\n' \"$PROMPT\"");
+        assert_eq!(step.env, env);
+    }
+
+    #[test]
+    fn validation_reports_shell_steps_that_take_untrusted_text() {
+        let catalog = BrukCatalog::builtin_only();
+        let original = shell_workflow(vec![WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+            id: "run".to_owned(),
+            name: "Run".to_owned(),
+            command: "cargo test".to_owned(),
+            env: BTreeMap::new(),
+        })]);
+        let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+        assert!(doc.validate().is_valid, "{:?}", doc.validate().issues);
+
+        doc.update_step_detail("run", "git commit -m '{{ inputs.prompt }}'");
+
+        let report = doc.validate();
+        assert!(!report.is_valid);
+        assert_eq!(
+            report.issues,
+            [
+                "Shell step 'run' puts untrusted text into its command with '{{ inputs.prompt }}': \
+              pass it through the step's env: and use the quoted variable (\"$NAME\") in the \
+              command instead."
+            ]
+        );
+        assert_eq!(doc.validate_with_catalog(&catalog).issues, report.issues);
+    }
+
+    #[test]
+    fn validation_with_the_catalog_follows_what_composites_are_given() {
+        let catalog = BrukCatalog::builtin_only();
+        let original = shell_workflow(vec![WorkflowNodeDef::Composite(CompositeStepDef {
+            id: "fix".to_owned(),
+            name: "Fix".to_owned(),
+            uses: "fix-until-tests-pass".to_owned(),
+            with: BTreeMap::from([
+                ("plan".to_owned(), "Fix it".to_owned()),
+                ("test_command".to_owned(), "{{ inputs.prompt }}".to_owned()),
+            ]),
+        })]);
+        let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+
+        assert!(doc.validate().is_valid, "{:?}", doc.validate().issues);
+        let report = doc.validate_with_catalog(&catalog);
+        assert!(!report.is_valid);
+        assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
+        assert!(
+            report.issues[0].starts_with("Shell step 'fix → run_tests' puts untrusted text"),
+            "{:?}",
+            report.issues
+        );
     }
 
     #[test]

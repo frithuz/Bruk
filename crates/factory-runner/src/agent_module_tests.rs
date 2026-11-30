@@ -1666,6 +1666,7 @@ fn a_loop_retries_its_agent_step_in_the_runs_worktree_until_the_check_passes() {
                         name: "Verify status".to_owned(),
                         command: "grep -q fixed status.txt || { echo 'still broken' >&2; exit 1; }"
                             .to_owned(),
+                        env: BTreeMap::new(),
                     }),
                 ],
             }),

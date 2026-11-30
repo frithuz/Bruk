@@ -44,6 +44,7 @@ use factory_workflows::{
         OpenPullRequestStepDef, SetIssueStatusStepDef, ShellCommandStepDef, WorkflowDef,
         WorkflowNodeDef,
     },
+    shell_safety::shell_step_problems_with_catalog,
     step_context::{
         StepContextBundle, StepMcpScope, TemplateContext, compile_step_context,
         default_step_runtime_dir,
@@ -82,6 +83,8 @@ pub enum RunnerError {
     Worktree(String),
     #[error("this workflow can't run: its composites use themselves ({0})")]
     CompositeCycle(String),
+    #[error("this workflow can't run: {0}")]
+    UnsafeShellStep(factory_workflows::ShellStepProblem),
     /// An agent step that ran through the agent's module failed.
     #[error("{0}")]
     AgentModule(String),
@@ -470,14 +473,22 @@ pub fn execute_workflow_blocking(
     });
     let _ = fs::create_dir_all(&runtime_root);
 
-    // A workflow whose composites use themselves fails before anything is set up, and a run that
-    // should be isolated but can't get its worktree fails before any step runs, rather than going
-    // ahead in the user's own checkout.
-    let checkout =
-        match find_composite_cycle(&request.workflow.nodes, &request.catalog, &mut Vec::new()) {
-            Some(chain) => Err(RunnerError::CompositeCycle(chain)),
-            None => prepare_checkout(&request, &runtime_root).map_err(RunnerError::Worktree),
-        };
+    // A workflow whose composites use themselves, or whose shell steps would run untrusted text,
+    // fails before anything is set up, and a run that should be isolated but can't get its
+    // worktree fails before any step runs, rather than going ahead in the user's own checkout.
+    let checkout = if let Some(chain) =
+        find_composite_cycle(&request.workflow.nodes, &request.catalog, &mut Vec::new())
+    {
+        Err(RunnerError::CompositeCycle(chain))
+    } else if let Some(problem) =
+        shell_step_problems_with_catalog(&request.workflow.nodes, &request.catalog)
+            .into_iter()
+            .next()
+    {
+        Err(RunnerError::UnsafeShellStep(problem))
+    } else {
+        prepare_checkout(&request, &runtime_root).map_err(RunnerError::Worktree)
+    };
     let (working_dir, branch_name, is_isolated_worktree) = match &checkout {
         Ok(prepared) => prepared.clone(),
         Err(_) => (request.project_root.clone(), String::new(), false),
@@ -1158,6 +1169,12 @@ fn execute_shell_step(
     cursor.next_step_index += 1;
     let started = Instant::now();
     let rendered_cmd = ctx.render(&step.command);
+    // Untrusted text reaches the command only as data, through variables it reads.
+    let step_env: BTreeMap<&str, String> = step
+        .env
+        .iter()
+        .map(|(name, value)| (name.as_str(), ctx.render(value)))
+        .collect();
 
     let _ = cursor.tx.send(RunnerEvent::StepStarted {
         step_index,
@@ -1226,6 +1243,7 @@ fn execute_shell_step(
         cmd.env_remove(key);
     }
     cmd.envs(&shell_env)
+        .envs(&step_env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2884,6 +2902,7 @@ mod tests {
             id: id.to_owned(),
             name: id.to_owned(),
             command: command.to_owned(),
+            env: BTreeMap::new(),
         })
     }
 
@@ -3032,6 +3051,7 @@ mod tests {
                     id: "fix".to_owned(),
                     name: "Fix".to_owned(),
                     command: "echo fixed > status.txt".to_owned(),
+                    env: BTreeMap::new(),
                 }),
                 WorkflowNodeDef::OpenPullRequest(OpenPullRequestStepDef {
                     id: "pr".to_owned(),
@@ -3145,6 +3165,7 @@ mod tests {
             id: "touch".to_owned(),
             name: "Touch".to_owned(),
             command: "echo touched > marker.txt".to_owned(),
+            env: BTreeMap::new(),
         })]
     }
 
@@ -3240,5 +3261,97 @@ mod tests {
             "{error:?}"
         );
         assert!(!repo.join("marker.txt").exists());
+    }
+
+    #[test]
+    fn a_shell_step_gets_untrusted_text_through_env_as_data() {
+        const PROMPT: &str =
+            "x'; touch pwned; echo \"$(touch pwned2)\" `touch pwned3` {{ inputs.prompt }}";
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let runtime_root = temp.path().join("rt");
+        let mut req = tool_only_request(
+            &repo,
+            vec![WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+                id: "save".to_owned(),
+                name: "Save".to_owned(),
+                command: "printf '%s|%s' \"$PROMPT\" \"$ATTEMPT\" > prompt.txt".to_owned(),
+                env: BTreeMap::from([
+                    ("PROMPT".to_owned(), "{{ inputs.prompt }}".to_owned()),
+                    (
+                        "ATTEMPT".to_owned(),
+                        "attempt {{ loop.attempt }}".to_owned(),
+                    ),
+                ]),
+            })],
+            runtime_root.clone(),
+        );
+        req.inputs.insert("prompt".to_owned(), PROMPT.to_owned());
+
+        let events = run_to_end(req);
+
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&events)
+        );
+        let worktree = runtime_root.join("worktree");
+        assert_eq!(
+            fs::read_to_string(worktree.join("prompt.txt")).unwrap(),
+            format!("{PROMPT}|attempt ")
+        );
+        for planted in ["pwned", "pwned2", "pwned3"] {
+            assert!(!worktree.join(planted).exists(), "{planted} was created");
+        }
+    }
+
+    #[test]
+    fn a_run_whose_commands_would_take_untrusted_text_fails_before_any_step() {
+        let direct = vec![
+            touch_marker_step().remove(0),
+            shell_step("leak", "git commit -m '{{ inputs.prompt }}'"),
+        ];
+        let through_composite = vec![
+            touch_marker_step().remove(0),
+            WorkflowNodeDef::Composite(CompositeStepDef {
+                id: "fix".to_owned(),
+                name: "Fix".to_owned(),
+                uses: "fix-until-tests-pass".to_owned(),
+                with: BTreeMap::from([
+                    ("plan".to_owned(), "Fix it".to_owned()),
+                    ("test_command".to_owned(), "{{ inputs.prompt }}".to_owned()),
+                ]),
+            }),
+        ];
+        for (nodes, step) in [(direct, "'leak'"), (through_composite, "'fix → run_tests'")] {
+            let temp = TempDir::new().unwrap();
+            let repo = temp.path().join("repo");
+            init_repo_with_commit(&repo);
+            let runtime_root = temp.path().join("rt");
+            let mut req = tool_only_request(&repo, nodes, runtime_root.clone());
+            req.inputs
+                .insert("prompt".to_owned(), "x; touch pwned".to_owned());
+
+            let events = run_to_end(req);
+
+            assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+            let error = run_error(&events);
+            assert!(
+                error.as_deref().is_some_and(|e| e.contains("can't run")
+                    && e.contains(step)
+                    && e.contains("untrusted text")),
+                "{error:?}"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, RunnerEvent::StepStarted { .. })),
+                "no step may start"
+            );
+            assert!(!repo.join("marker.txt").exists());
+            assert!(!runtime_root.join("worktree").exists());
+        }
     }
 }

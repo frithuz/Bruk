@@ -55,38 +55,116 @@ impl TemplateContext {
     /// and `loop.previous.*`). Unknown keys expand to an empty string so prompts stay clean.
     pub fn render(&self, template: &str) -> String {
         let mut out = String::with_capacity(template.len());
-        let mut rest = template;
-        while let Some(start) = rest.find("{{") {
-            out.push_str(&rest[..start]);
-            let after_open = &rest[start + 2..];
-            let Some(end) = after_open.find("}}") else {
-                out.push_str(&rest[start..]);
-                return out;
-            };
-            let expr = after_open[..end].trim();
-            if let Some(value) = self.lookup(expr) {
-                out.push_str(&value);
+        for piece in TemplatePieces::new(template) {
+            match piece {
+                TemplatePiece::Text(text) => out.push_str(text),
+                TemplatePiece::Expression(expr) => {
+                    if let Some(value) = self.lookup(expr) {
+                        out.push_str(&value);
+                    }
+                }
             }
-            rest = &after_open[end + 2..];
         }
-        out.push_str(rest);
         out
     }
 
     fn lookup(&self, expr: &str) -> Option<String> {
+        match TemplateRef::parse(expr) {
+            TemplateRef::Input(key) => self.inputs.get(key).cloned(),
+            TemplateRef::StepOutput(key) => self.step_outputs.get(key).cloned(),
+            TemplateRef::LoopAttempt => self.loop_attempt.map(|n| n.to_string()),
+            TemplateRef::LoopPrevious(key) => self.loop_previous.get(key).cloned(),
+        }
+    }
+}
+
+/// What a `{{ }}` expression reads, as [`TemplateContext::render`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateRef<'a> {
+    /// A run or composite input: `inputs.<key>`, or a bare `<key>`.
+    Input(&'a str),
+    /// `steps.<step>.<field>`.
+    StepOutput(&'a str),
+    /// `loop.attempt`.
+    LoopAttempt,
+    /// `loop.previous.<step>.<field>`.
+    LoopPrevious(&'a str),
+}
+
+impl<'a> TemplateRef<'a> {
+    /// Reads `expr`, the trimmed text between `{{` and `}}`. Anything that isn't a step, a loop or
+    /// an `inputs.` reference looks up the input with that whole name.
+    pub fn parse(expr: &'a str) -> Self {
         if let Some(key) = expr.strip_prefix("inputs.") {
-            return self.inputs.get(key.trim()).cloned();
+            return Self::Input(key.trim());
         }
         if let Some(key) = expr.strip_prefix("steps.") {
-            return self.step_outputs.get(key.trim()).cloned();
+            return Self::StepOutput(key.trim());
         }
         if expr == "loop.attempt" {
-            return self.loop_attempt.map(|n| n.to_string());
+            return Self::LoopAttempt;
         }
         if let Some(key) = expr.strip_prefix("loop.previous.") {
-            return self.loop_previous.get(key.trim()).cloned();
+            return Self::LoopPrevious(key.trim());
         }
-        self.inputs.get(expr).cloned()
+        Self::Input(expr)
+    }
+}
+
+/// Whether the run input `key` holds text from outside the workflow: the run's prompt, which
+/// carries the issue's text when the run is for an issue, or anything about the issue.
+pub fn is_untrusted_run_input(key: &str) -> bool {
+    key == "prompt" || key == "issue" || key.starts_with("issue.")
+}
+
+/// The trimmed expressions between `{{` and `}}` in `template`, in order, as
+/// [`TemplateContext::render`] finds them.
+pub fn template_expressions(template: &str) -> impl Iterator<Item = &str> {
+    TemplatePieces::new(template).filter_map(|piece| match piece {
+        TemplatePiece::Expression(expr) => Some(expr),
+        TemplatePiece::Text(_) => None,
+    })
+}
+
+/// A run of literal text, or the trimmed expression of one `{{ }}`.
+enum TemplatePiece<'a> {
+    Text(&'a str),
+    Expression(&'a str),
+}
+
+/// Splits a template into [`TemplatePiece`]s. A `{{` with no `}}` after it is literal text.
+struct TemplatePieces<'a> {
+    rest: &'a str,
+}
+
+impl<'a> TemplatePieces<'a> {
+    fn new(template: &'a str) -> Self {
+        Self { rest: template }
+    }
+}
+
+impl<'a> Iterator for TemplatePieces<'a> {
+    type Item = TemplatePiece<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let text_len = match self.rest.find("{{") {
+            Some(0) => match self.rest[2..].find("}}") {
+                Some(end) => {
+                    let expr = self.rest[2..2 + end].trim();
+                    self.rest = &self.rest[2 + end + 2..];
+                    return Some(TemplatePiece::Expression(expr));
+                }
+                None => self.rest.len(),
+            },
+            Some(start) => start,
+            None => self.rest.len(),
+        };
+        let (text, rest) = self.rest.split_at(text_len);
+        self.rest = rest;
+        Some(TemplatePiece::Text(text))
     }
 }
 
@@ -412,6 +490,52 @@ mod tests {
 
     use super::*;
     use crate::definitions::BRUK_CONFIG_DIR;
+
+    #[test]
+    fn render_substitutes_each_kind_of_expression_and_leaves_unclosed_braces() {
+        let ctx = TemplateContext {
+            inputs: BTreeMap::from([
+                ("prompt".to_owned(), "Fix it".to_owned()),
+                ("issue.number".to_owned(), "42".to_owned()),
+            ]),
+            step_outputs: BTreeMap::from([("plan.output".to_owned(), "Plan".to_owned())]),
+            loop_attempt: Some(2),
+            loop_previous: BTreeMap::from([("run.stderr".to_owned(), "boom".to_owned())]),
+        };
+        assert_eq!(
+            ctx.render(
+                "{{ inputs.prompt }}|{{prompt}}|{{ inputs. prompt }}|{{ issue.number }}|{{ steps.plan.output }}|{{ loop.attempt }}|{{ loop.previous.run.stderr }}|{{ missing }}|{{ inputs.prompt"
+            ),
+            "Fix it|Fix it|Fix it|42|Plan|2|boom||{{ inputs.prompt"
+        );
+        assert_eq!(ctx.render("no expressions"), "no expressions");
+        assert_eq!(ctx.render(""), "");
+    }
+
+    #[test]
+    fn template_expressions_are_what_render_substitutes() {
+        let found: Vec<&str> =
+            template_expressions("a {{ inputs.prompt }} b {{steps.x.output}}{{ }} {{ open")
+                .collect();
+        assert_eq!(found, ["inputs.prompt", "steps.x.output", ""]);
+        assert_eq!(
+            TemplateRef::parse("inputs. issue.number"),
+            TemplateRef::Input("issue.number")
+        );
+        assert_eq!(
+            TemplateRef::parse("issue.number"),
+            TemplateRef::Input("issue.number")
+        );
+        assert_eq!(
+            TemplateRef::parse("steps.a.output"),
+            TemplateRef::StepOutput("a.output")
+        );
+        assert_eq!(TemplateRef::parse("loop.attempt"), TemplateRef::LoopAttempt);
+        assert_eq!(
+            TemplateRef::parse("loop.previous.a.stdout"),
+            TemplateRef::LoopPrevious("a.stdout")
+        );
+    }
 
     #[test]
     fn compiles_minimal_step_context_excluding_unrelated_agents_and_skills() {

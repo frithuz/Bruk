@@ -30,6 +30,10 @@ use factory_types::{
     ProjectSandboxMode, ProviderKind,
 };
 
+use crate::shell_safety::{
+    ShellStepProblem, shell_step_problems, shell_step_problems_with_catalog,
+};
+
 /// Relative root directory for project-checked-in Bruk definitions.
 pub const BRUK_CONFIG_DIR: &str = ".agents/bruk";
 /// Relative directory for project workflows inside [`BRUK_CONFIG_DIR`].
@@ -125,6 +129,8 @@ pub enum CatalogError {
     AgentExtendsCycle(String),
     #[error("agent '{agent}' extends missing base agent '{base}'")]
     AgentExtendsNotFound { agent: String, base: String },
+    #[error(transparent)]
+    ShellStep(#[from] ShellStepProblem),
 }
 
 /// Which layer supplied a definition.
@@ -640,11 +646,18 @@ pub struct AgentTaskStepDef {
 }
 
 /// Deterministic shell command step run inside the workflow checkout.
+///
+/// `command` runs with `/bin/sh -c` after rendering, so it may only take text the workflow's
+/// author wrote (see [`crate::shell_safety`]). Anything else reaches the command through `env`:
+/// each value is rendered and set as that variable in the command's environment, where the
+/// command reads it as data (`"$PROMPT"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellCommandStepDef {
     pub id: String,
     pub name: String,
     pub command: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 /// Human review / approval gate that suspends the run and posts to Inbox.
@@ -829,6 +842,7 @@ impl CompositeDef {
             parsed.id = parsed.id.trim().to_owned();
         }
         validate_identifier(&parsed.id)?;
+        check_shell_steps(&parsed.nodes)?;
         if parsed.name.trim().is_empty() {
             parsed.name = title_case_slug(&parsed.id);
         }
@@ -882,6 +896,7 @@ impl WorkflowDef {
             parsed.id = parsed.id.trim().to_owned();
         }
         validate_identifier(&parsed.id)?;
+        check_shell_steps(&parsed.nodes)?;
         if parsed.name.trim().is_empty() {
             parsed.name = title_case_slug(&parsed.id);
         }
@@ -1620,6 +1635,7 @@ impl BrukCatalog {
                 &mut visited_composites,
                 &mut diagnostics,
             );
+            self.push_shell_step_problems(&subject, &composite.nodes, &mut diagnostics);
         }
 
         for workflow in self.effective_workflows() {
@@ -1638,9 +1654,27 @@ impl BrukCatalog {
                 &mut visited_composites,
                 &mut diagnostics,
             );
+            self.push_shell_step_problems(&subject, &workflow.nodes, &mut diagnostics);
         }
 
         diagnostics
+    }
+
+    /// Reports the shell steps `nodes` run that can't run safely, following the composites they
+    /// use, as errors about `subject`.
+    fn push_shell_step_problems(
+        &self,
+        subject: &str,
+        nodes: &[WorkflowNodeDef],
+        diagnostics: &mut Vec<CatalogDiagnostic>,
+    ) {
+        for problem in shell_step_problems_with_catalog(nodes, self) {
+            diagnostics.push(CatalogDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                subject: subject.to_owned(),
+                message: problem.to_string(),
+            });
+        }
     }
 
     fn validate_nodes(
@@ -1761,6 +1795,8 @@ impl BrukCatalog {
         workflow: &WorkflowDef,
     ) -> Result<PathBuf, CatalogError> {
         validate_identifier(&workflow.id)?;
+        // A file the catalog would refuse to load isn't written.
+        check_shell_steps(&workflow.nodes)?;
         let dir = project_root
             .as_ref()
             .join(BRUK_CONFIG_DIR)
@@ -1834,6 +1870,15 @@ impl BrukCatalog {
             source,
         })?;
         Ok(file_path)
+    }
+}
+
+/// Refuses a workflow or composite whose shell steps, read on their own, can't run safely: a
+/// command that takes untrusted text, or an `env:` name the shell can't read.
+fn check_shell_steps(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
+    match shell_step_problems(nodes).into_iter().next() {
+        Some(problem) => Err(problem.into()),
+        None => Ok(()),
     }
 }
 
@@ -2208,6 +2253,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::shell_safety::ShellStepProblem;
 
     #[test]
     fn builtin_catalog_loads_and_validates_cleanly() {
@@ -2427,6 +2473,7 @@ mod tests {
                     id: "clippy".to_owned(),
                     name: "Clippy".to_owned(),
                     command: "cargo clippy --workspace --all-targets -- -D warnings".to_owned(),
+                    env: BTreeMap::new(),
                 }),
                 WorkflowNodeDef::AgentTask(AgentTaskStepDef {
                     id: "review".to_owned(),
@@ -2554,5 +2601,164 @@ mod tests {
         let yaml = saved.to_yaml().unwrap();
         assert!(yaml.contains("playwright"));
         assert!(!yaml.contains("mcp_sources"));
+    }
+
+    #[test]
+    fn workflows_and_composites_whose_commands_take_untrusted_text_do_not_load() {
+        let workflow = WorkflowDef::parse_yaml(
+            "wf",
+            "id: wf\nname: Wf\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: echo {{ inputs.prompt }}\n",
+            DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        );
+        assert!(
+            matches!(
+                &workflow,
+                Err(CatalogError::ShellStep(ShellStepProblem::UntrustedCommandText { step, expression, .. }))
+                    if step == "run" && expression == "inputs.prompt"
+            ),
+            "{workflow:?}"
+        );
+        let composite = CompositeDef::parse_yaml(
+            "comp",
+            "id: comp\nname: Comp\nnodes:\n  - kind: loop\n    id: again\n    name: Again\n    steps:\n      - kind: shell_command\n        id: run\n        name: Run\n        command: \"{{ steps.plan.output }}\"\n",
+            DefinitionOrigin::BuiltIn,
+            "comp.yaml",
+        );
+        assert!(
+            matches!(
+                &composite,
+                Err(CatalogError::ShellStep(ShellStepProblem::UntrustedCommandText { step, .. }))
+                    if step == "run"
+            ),
+            "{composite:?}"
+        );
+        let bad_env = WorkflowDef::parse_yaml(
+            "wf",
+            "id: wf\nname: Wf\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n    env:\n      BAD-NAME: x\n",
+            DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        );
+        assert!(
+            matches!(
+                &bad_env,
+                Err(CatalogError::ShellStep(ShellStepProblem::InvalidEnvName { name, .. }))
+                    if name == "BAD-NAME"
+            ),
+            "{bad_env:?}"
+        );
+
+        // A project file like that is reported, and the rest of the catalog loads.
+        let temp = TempDir::new().unwrap();
+        let workflows = temp
+            .path()
+            .join(BRUK_CONFIG_DIR)
+            .join(BRUK_WORKFLOWS_SUBDIR);
+        fs::create_dir_all(&workflows).unwrap();
+        fs::write(
+            workflows.join("leaky.yaml"),
+            "id: leaky\nname: Leaky\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: git commit -m \"{{ issue.title }}\"\n",
+        )
+        .unwrap();
+        let catalog = BrukCatalog::load_for_project(temp.path());
+        assert!(catalog.resolve_workflow("leaky").is_none());
+        assert!(catalog.resolve_workflow("fix-issue").is_some());
+        assert!(
+            catalog
+                .load_diagnostics
+                .iter()
+                .any(|d| d.severity == DiagnosticSeverity::Error
+                    && d.subject.ends_with("leaky.yaml")
+                    && d.message.contains("'{{ issue.title }}'")),
+            "{:?}",
+            catalog.load_diagnostics
+        );
+    }
+
+    #[test]
+    fn shell_step_env_survives_yaml() {
+        let raw = "id: wf\nname: Wf\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: printf '%s' \"$PROMPT\"\n    env:\n      PROMPT: \"{{ inputs.prompt }}\"\n      MODE: ci\n  - kind: shell_command\n    id: plain\n    name: Plain\n    command: \"true\"\n";
+        let workflow =
+            WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+        let WorkflowNodeDef::ShellCommand(step) = &workflow.nodes[0] else {
+            panic!("expected a shell step, got {:?}", workflow.nodes[0]);
+        };
+        assert_eq!(
+            step.env,
+            BTreeMap::from([
+                ("MODE".to_owned(), "ci".to_owned()),
+                ("PROMPT".to_owned(), "{{ inputs.prompt }}".to_owned()),
+            ])
+        );
+
+        let yaml = workflow.to_yaml().unwrap();
+        assert_eq!(yaml.matches("env:").count(), 1, "{yaml}");
+        let reparsed =
+            WorkflowDef::parse_yaml("wf", &yaml, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+        assert_eq!(reparsed, workflow);
+    }
+
+    #[test]
+    fn a_workflow_whose_commands_take_untrusted_text_is_not_saved() {
+        let temp = TempDir::new().unwrap();
+        let workflow = WorkflowDef {
+            id: "leaky".to_owned(),
+            name: "Leaky".to_owned(),
+            description: String::new(),
+            draft: false,
+            triggers: WorkflowTriggersDef::default(),
+            inputs: BTreeMap::new(),
+            nodes: vec![WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+                id: "run".to_owned(),
+                name: "Run".to_owned(),
+                command: "echo {{ steps.plan.output }}".to_owned(),
+                env: BTreeMap::new(),
+            })],
+            origin: DefinitionOrigin::BuiltIn,
+        };
+
+        let saved = BrukCatalog::save_project_workflow(temp.path(), &workflow);
+
+        assert!(
+            matches!(saved, Err(CatalogError::ShellStep(_))),
+            "{saved:?}"
+        );
+        assert!(
+            !temp
+                .path()
+                .join(BRUK_CONFIG_DIR)
+                .join(BRUK_WORKFLOWS_SUBDIR)
+                .join("leaky.yaml")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn validate_reports_untrusted_text_passed_to_a_composite_command() {
+        let temp = TempDir::new().unwrap();
+        let workflows = temp
+            .path()
+            .join(BRUK_CONFIG_DIR)
+            .join(BRUK_WORKFLOWS_SUBDIR);
+        fs::create_dir_all(&workflows).unwrap();
+        fs::write(
+            workflows.join("relay.yaml"),
+            "id: relay\nname: Relay\nnodes:\n  - kind: composite\n    id: fix\n    name: Fix\n    uses: fix-until-tests-pass\n    with:\n      plan: Fix it\n      test_command: \"{{ inputs.prompt }}\"\n",
+        )
+        .unwrap();
+
+        // Each file is fine on its own, so it loads; together they aren't.
+        let catalog = BrukCatalog::load_for_project(temp.path());
+        assert!(catalog.resolve_workflow("relay").is_some());
+        let diagnostics = catalog.validate();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.severity == DiagnosticSeverity::Error
+                    && d.subject == "project/relay"
+                    && d.message.contains("'fix → run_tests'")
+                    && d.message.contains("'{{ inputs.prompt }}'")),
+            "{diagnostics:?}"
+        );
     }
 }
