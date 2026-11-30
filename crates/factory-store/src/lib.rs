@@ -5515,7 +5515,12 @@ fn prune_chat_worktree_if_merged(
     }
     WorktreePruneOutcome::Pruned {
         evidence: evidence.describe(),
-        branch: delete_merged_branch(project_root, &candidate.worktree.branch, ssh_auth_sock),
+        branch: delete_merged_branch(
+            project_root,
+            &candidate.worktree.branch,
+            default_branch,
+            ssh_auth_sock,
+        ),
     }
 }
 
@@ -5527,7 +5532,9 @@ impl WorktreePruneReport {
             Err(err) => self.branch_failures.push((branch.to_owned(), err)),
         }
         match cleanup.remote {
-            RemoteBranchCleanup::NotOnRemote => {}
+            // A skip after a failed local delete is already counted above, and a branch
+            // whose upstream is another branch has no copy of its own to report.
+            RemoteBranchCleanup::NotOnRemote | RemoteBranchCleanup::Skipped(_) => {}
             RemoteBranchCleanup::Deleted { .. } => self.remote_branches_deleted += 1,
             RemoteBranchCleanup::Diverged { remote, branch } => {
                 self.remote_branches_kept.push(format!("{remote}/{branch}"));

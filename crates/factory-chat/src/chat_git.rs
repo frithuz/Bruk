@@ -646,9 +646,14 @@ pub fn chat_branch_merge_evidence(
 /// What happened to a merged branch's copy on its remote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteBranchCleanup {
-    /// The repository has no such remote, or the remote has no such branch (never pushed, or
-    /// already deleted, as GitHub does after a merge).
+    /// The branch has no remote (its upstream is a local branch, or the repository has no such
+    /// remote), or the remote has no such branch (never pushed, or already deleted, as GitHub
+    /// does after a merge).
     NotOnRemote,
+    /// The remote was left alone without looking at it, for the reason given: the branch's
+    /// upstream is another branch (such as the base branch), or the local branch couldn't be
+    /// deleted.
+    Skipped(String),
     /// The remote branch was at the local branch's commit and is deleted.
     Deleted {
         remote: String,
@@ -670,13 +675,19 @@ pub struct MergedBranchCleanup {
     pub remote: RemoteBranchCleanup,
 }
 
-/// Deletes a branch already known to be merged: locally (forced, since a squash-merged
-/// branch isn't merged as far as `git branch -d` can tell), and on its remote when the
-/// remote branch is still at the same commit as the local one. A remote branch with other
-/// commits is kept. The remote is the branch's upstream (or `origin`).
+/// Deletes a branch already known to be merged into `base_branch`: locally (forced, since a
+/// squash-merged branch isn't merged as far as `git branch -d` can tell), and then on its
+/// remote when the remote branch is still at the same commit as the local one. A remote branch
+/// with other commits is kept.
+///
+/// The remote is the branch's upstream remote (or `origin` when it has none), and only a
+/// remote branch with the same name as the local one is ever deleted, never the base branch.
+/// A branch whose upstream is local (`.`) or another branch has nothing on the remote to
+/// delete, and the remote isn't touched at all unless the local branch was deleted.
 pub fn delete_merged_branch(
     project_root: &Path,
     branch: &str,
+    base_branch: &str,
     ssh_auth_sock: Option<&str>,
 ) -> MergedBranchCleanup {
     let branch_ref = format!("refs/heads/{branch}");
@@ -695,87 +706,136 @@ pub fn delete_merged_branch(
         };
     };
     // Read the upstream before `git branch -D` drops the branch's config.
-    let remote = git_output(
-        project_root,
-        &["config", "--get", &format!("branch.{branch}.remote")],
-    )
-    .ok()
-    .filter(|r| !r.is_empty() && r != ".")
-    .unwrap_or_else(|| "origin".to_owned());
-    let remote_ref = git_output(
-        project_root,
-        &["config", "--get", &format!("branch.{branch}.merge")],
-    )
-    .ok()
-    .filter(|r| r.starts_with("refs/heads/"))
-    .unwrap_or_else(|| branch_ref.clone());
-    let remote_branch = remote_ref.trim_start_matches("refs/heads/").to_owned();
-    let has_remote = git_output(project_root, &["remote"])
-        .is_ok_and(|out| out.lines().any(|r| r.trim() == remote));
-    let remote_tip = if has_remote {
-        Some(
-            git_remote_command(
-                project_root,
-                &["ls-remote", &remote, &remote_ref],
-                ssh_auth_sock,
-            )
-            .map(|out| {
-                out.lines()
-                    .filter_map(|line| line.split_once('\t'))
-                    .find(|(_, name)| name.trim() == remote_ref)
-                    .map(|(sha, _)| sha.trim().to_owned())
-            }),
-        )
-    } else {
-        None
-    };
+    let remote = merged_branch_remote(project_root, branch, base_branch);
 
     let local = git_output(project_root, &["branch", "-D", branch]).map(|_| true);
     if local.is_ok() {
         log::info!(target: "bruk::chat", "chat.git.branch_deleted branch={branch} tip={tip}");
     }
 
-    let remote_outcome = match remote_tip {
-        None | Some(Ok(None)) => {
+    let remote_outcome = match (&local, remote) {
+        (Err(_), _) => {
+            RemoteBranchCleanup::Skipped("the local branch couldn't be deleted".to_owned())
+        }
+        (Ok(_), Err(reason)) => RemoteBranchCleanup::Skipped(reason),
+        (Ok(_), Ok(None)) => RemoteBranchCleanup::NotOnRemote,
+        (Ok(_), Ok(Some(remote))) => {
+            delete_remote_branch_at(project_root, &remote, branch, &tip, ssh_auth_sock)
+        }
+    };
+    MergedBranchCleanup {
+        local,
+        remote: remote_outcome,
+    }
+}
+
+/// The remote whose same-named copy of `branch` [`delete_merged_branch`] may delete:
+/// `Ok(None)` when the branch has no remote (its upstream is local, or the remote doesn't
+/// exist), and `Err` with the reason when its upstream is the base branch or a branch with
+/// another name, which must be left alone.
+fn merged_branch_remote(
+    project_root: &Path,
+    branch: &str,
+    base_branch: &str,
+) -> Result<Option<String>, String> {
+    let config = |key: &str| {
+        git_output(
+            project_root,
+            &["config", "--get", &format!("branch.{branch}.{key}")],
+        )
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    };
+    // A branch pushed without `-u` has no upstream, but its copy would be on `origin`.
+    let remote = config("remote").unwrap_or_else(|| "origin".to_owned());
+    if remote == "." {
+        return Ok(None);
+    }
+    let remote_branch = match config("merge") {
+        Some(merge) => merge
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&merge)
+            .to_owned(),
+        None => branch.to_owned(),
+    };
+    let base = base_branch.trim();
+    let resolved_base = resolve_base_branch(project_root, Some(base), "");
+    if [base, resolved_base.as_str()]
+        .iter()
+        .any(|base| !base.is_empty() && *base == remote_branch)
+    {
+        return Err(format!(
+            "its upstream {remote}/{remote_branch} is the base branch"
+        ));
+    }
+    if remote_branch != branch {
+        return Err(format!(
+            "its upstream is {remote}/{remote_branch}, not {remote}/{branch}"
+        ));
+    }
+    let has_remote = git_output(project_root, &["remote"])
+        .is_ok_and(|out| out.lines().any(|r| r.trim() == remote));
+    Ok(has_remote.then_some(remote))
+}
+
+/// Deletes `branch` on `remote` when it's there at `tip`.
+fn delete_remote_branch_at(
+    project_root: &Path,
+    remote: &str,
+    branch: &str,
+    tip: &str,
+    ssh_auth_sock: Option<&str>,
+) -> RemoteBranchCleanup {
+    let remote_ref = format!("refs/heads/{branch}");
+    let remote_tip = git_remote_command(
+        project_root,
+        &["ls-remote", remote, &remote_ref],
+        ssh_auth_sock,
+    )
+    .map(|out| {
+        out.lines()
+            .filter_map(|line| line.split_once('\t'))
+            .find(|(_, name)| name.trim() == remote_ref)
+            .map(|(sha, _)| sha.trim().to_owned())
+    });
+    match remote_tip {
+        Err(err) => RemoteBranchCleanup::Failed(err),
+        Ok(None) => {
             // Forget a stale remote-tracking ref of a branch the remote already deleted.
             let _ = git_output(
                 project_root,
                 &[
                     "update-ref",
                     "-d",
-                    &format!("refs/remotes/{remote}/{remote_branch}"),
+                    &format!("refs/remotes/{remote}/{branch}"),
                 ],
             );
             RemoteBranchCleanup::NotOnRemote
         }
-        Some(Err(err)) => RemoteBranchCleanup::Failed(err),
-        Some(Ok(Some(sha))) if sha != tip => RemoteBranchCleanup::Diverged {
-            remote,
-            branch: remote_branch,
+        Ok(Some(sha)) if sha != tip => RemoteBranchCleanup::Diverged {
+            remote: remote.to_owned(),
+            branch: branch.to_owned(),
         },
-        Some(Ok(Some(_))) => {
+        Ok(Some(_)) => {
             match git_remote_command(
                 project_root,
-                &["push", "--quiet", &remote, "--delete", &remote_ref],
+                &["push", "--quiet", remote, "--delete", &remote_ref],
                 ssh_auth_sock,
             ) {
                 Ok(_) => {
                     log::info!(
                         target: "bruk::chat",
-                        "chat.git.remote_branch_deleted remote={remote} branch={remote_branch}"
+                        "chat.git.remote_branch_deleted remote={remote} branch={branch}"
                     );
                     RemoteBranchCleanup::Deleted {
-                        remote,
-                        branch: remote_branch,
+                        remote: remote.to_owned(),
+                        branch: branch.to_owned(),
                     }
                 }
                 Err(err) => RemoteBranchCleanup::Failed(err),
             }
         }
-    };
-    MergedBranchCleanup {
-        local,
-        remote: remote_outcome,
     }
 }
 
@@ -1881,7 +1941,7 @@ mod tests {
         .unwrap();
         git_output(&repo, &["worktree", "remove", &worktree.to_string_lossy()]).unwrap();
 
-        let cleanup = delete_merged_branch(&repo, "agent/chat-even", None);
+        let cleanup = delete_merged_branch(&repo, "agent/chat-even", "main", None);
         assert_eq!(cleanup.local, Ok(true));
         assert_eq!(
             cleanup.remote,
@@ -1913,7 +1973,7 @@ mod tests {
         commit_file(&ahead, "a.txt", "a\nmore\n", "Unpushed work");
         git_output(&repo, &["worktree", "remove", &ahead.to_string_lossy()]).unwrap();
 
-        let cleanup = delete_merged_branch(&repo, "agent/chat-ahead", None);
+        let cleanup = delete_merged_branch(&repo, "agent/chat-ahead", "main", None);
         assert_eq!(cleanup.local, Ok(true));
         assert_eq!(
             cleanup.remote,
@@ -1932,12 +1992,145 @@ mod tests {
             &["worktree", "remove", &local_only.to_string_lossy()],
         )
         .unwrap();
-        let cleanup = delete_merged_branch(&repo, "agent/chat-local", None);
+        let cleanup = delete_merged_branch(&repo, "agent/chat-local", "main", None);
         assert_eq!(cleanup.local, Ok(true));
         assert_eq!(cleanup.remote, RemoteBranchCleanup::NotOnRemote);
 
         // Already gone.
-        let cleanup = delete_merged_branch(&repo, "agent/chat-local", None);
+        let cleanup = delete_merged_branch(&repo, "agent/chat-local", "main", None);
         assert_eq!(cleanup.local, Ok(false));
+    }
+
+    /// Gives `branch` a commit, fast-forwards `main` to it and pushes `main`, so
+    /// `origin/main` is at the branch's tip, then removes the worktree.
+    fn fast_forward_main_to(repo: &Path, worktree: &Path, branch: &str) {
+        add_worktree(repo, worktree, branch);
+        commit_file(worktree, "ff.txt", "ff\n", "Chat work");
+        git_output(repo, &["merge", "--ff-only", branch]).unwrap();
+        git_output(repo, &["push", "origin", "main"]).unwrap();
+        git_output(repo, &["worktree", "remove", &worktree.to_string_lossy()]).unwrap();
+    }
+
+    #[test]
+    fn never_deletes_origin_main_for_a_branch_tracking_the_local_main() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_git_repo(&repo);
+        let bare = bare_origin_for(&repo, temp.path());
+        fast_forward_main_to(&repo, &temp.path().join("wt"), "agent/chat-dot");
+        // What `branch.autoSetupMerge=always` gives a branch made from the local `main`.
+        git_output(
+            &repo,
+            &["branch", "--set-upstream-to=main", "agent/chat-dot"],
+        )
+        .unwrap();
+        assert_eq!(
+            git_output(&repo, &["config", "branch.agent/chat-dot.remote"]).unwrap(),
+            "."
+        );
+        let main_tip = git_output(&bare, &["rev-parse", "refs/heads/main"]).unwrap();
+
+        let cleanup = delete_merged_branch(&repo, "agent/chat-dot", "main", None);
+        assert_eq!(cleanup.local, Ok(true));
+        assert_eq!(cleanup.remote, RemoteBranchCleanup::NotOnRemote);
+        assert_eq!(
+            git_output(&bare, &["rev-parse", "refs/heads/main"]).unwrap(),
+            main_tip
+        );
+        assert!(git_ref_exists(&repo, "refs/remotes/origin/main"));
+    }
+
+    #[test]
+    fn leaves_alone_an_upstream_that_is_the_base_or_another_branch() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_git_repo(&repo);
+        let bare = bare_origin_for(&repo, temp.path());
+
+        // What `branch.autoSetupMerge=inherit` gives a branch made from `main`.
+        fast_forward_main_to(&repo, &temp.path().join("wt"), "agent/chat-inherit");
+        git_output(
+            &repo,
+            &[
+                "branch",
+                "--set-upstream-to=origin/main",
+                "agent/chat-inherit",
+            ],
+        )
+        .unwrap();
+        let cleanup = delete_merged_branch(&repo, "agent/chat-inherit", "main", None);
+        assert_eq!(cleanup.local, Ok(true));
+        assert_eq!(
+            cleanup.remote,
+            RemoteBranchCleanup::Skipped("its upstream origin/main is the base branch".to_owned())
+        );
+        assert!(git_ref_exists(&bare, "refs/heads/main"));
+        assert!(git_ref_exists(&repo, "refs/remotes/origin/main"));
+
+        // An upstream with another name, even at the same commit, isn't this branch's copy.
+        let other = temp.path().join("other");
+        add_worktree(&repo, &other, "agent/chat-other");
+        commit_file(&other, "o.txt", "o\n", "Other work");
+        git_output(
+            &other,
+            &["push", "-u", "origin", "agent/chat-other:agent/shared"],
+        )
+        .unwrap();
+        git_output(&repo, &["worktree", "remove", &other.to_string_lossy()]).unwrap();
+        let cleanup = delete_merged_branch(&repo, "agent/chat-other", "main", None);
+        assert_eq!(cleanup.local, Ok(true));
+        assert_eq!(
+            cleanup.remote,
+            RemoteBranchCleanup::Skipped(
+                "its upstream is origin/agent/shared, not origin/agent/chat-other".to_owned()
+            )
+        );
+        assert!(git_ref_exists(&bare, "refs/heads/agent/shared"));
+    }
+
+    #[test]
+    fn never_deletes_the_base_branch_on_the_remote() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_git_repo(&repo);
+        let bare = bare_origin_for(&repo, temp.path());
+        let worktree = temp.path().join("wt");
+        add_worktree(&repo, &worktree, "release");
+        commit_file(&worktree, "r.txt", "r\n", "Release work");
+        git_output(&worktree, &["push", "-u", "origin", "release"]).unwrap();
+        git_output(&repo, &["worktree", "remove", &worktree.to_string_lossy()]).unwrap();
+
+        let cleanup = delete_merged_branch(&repo, "release", "release", None);
+        assert_eq!(cleanup.local, Ok(true));
+        assert_eq!(
+            cleanup.remote,
+            RemoteBranchCleanup::Skipped(
+                "its upstream origin/release is the base branch".to_owned()
+            )
+        );
+        assert!(git_ref_exists(&bare, "refs/heads/release"));
+    }
+
+    #[test]
+    fn keeps_the_remote_branch_when_the_local_one_cannot_be_deleted() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_git_repo(&repo);
+        let bare = bare_origin_for(&repo, temp.path());
+        let worktree = temp.path().join("wt");
+        add_worktree(&repo, &worktree, "agent/chat-busy");
+        commit_file(&worktree, "b.txt", "b\n", "Busy work");
+        git_output(&worktree, &["push", "-u", "origin", "agent/chat-busy"]).unwrap();
+
+        // Still checked out in its worktree, so `git branch -D` refuses.
+        let cleanup = delete_merged_branch(&repo, "agent/chat-busy", "main", None);
+        assert!(cleanup.local.is_err(), "{:?}", cleanup.local);
+        assert_eq!(
+            cleanup.remote,
+            RemoteBranchCleanup::Skipped("the local branch couldn't be deleted".to_owned())
+        );
+        assert!(git_ref_exists(&repo, "refs/heads/agent/chat-busy"));
+        assert!(git_ref_exists(&bare, "refs/heads/agent/chat-busy"));
+        assert!(git_ref_exists(&repo, "refs/remotes/origin/agent/chat-busy"));
     }
 }
