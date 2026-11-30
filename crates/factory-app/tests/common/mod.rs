@@ -47,6 +47,31 @@ pub fn select_provider(app: &mut Headless, row: &str, pane: &str) {
     app.wait_for(pane).unwrap();
 }
 
+/// Waits for an account's refreshes to settle, then expands the collapsed spawn-settings section
+/// `name` by pressing `header` until `shows` is on screen.
+///
+/// Adding a CLI account starts its account, usage and model refreshes on background threads, and
+/// each one that lands rebuilds the provider's detail pane, section headers included. A press sent
+/// to a header that a refresh just swapped out is dropped (see `select_provider`). The header
+/// toggles, so it is pressed again only while its label still says the section is collapsed.
+pub fn expand_section(app: &mut Headless, header: &str, name: &str, shows: &str) {
+    let collapsed = format!("label:{name} section (collapsed)");
+    app.wait_for(&collapsed).unwrap();
+    app.idle(std::time::Duration::from_millis(750)).unwrap();
+    for _ in 0..5 {
+        if app.screen().matches(&collapsed) == Ok(true) {
+            app.press(header).unwrap();
+        }
+        if app
+            .wait_for_within(shows, std::time::Duration::from_secs(1))
+            .is_ok()
+        {
+            return;
+        }
+    }
+    app.wait_for(shows).unwrap();
+}
+
 pub fn enable_demo_mode_in_db(db_path: &std::path::Path) {
     let db = factory_core::ProjectDatabase::open(db_path).unwrap();
     let mut prefs = db
