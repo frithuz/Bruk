@@ -285,7 +285,13 @@ pub fn unlink_user_login(codex_home: &Path) -> io::Result<bool> {
 /// the user's login, so the new login lands in the private home rather than being written through
 /// the link into the user's file.
 pub fn prepare_private_sign_in(codex_home: &Path) -> io::Result<()> {
-    unlink_user_login(codex_home).map(drop)
+    fs::create_dir_all(codex_home)?;
+    if !unlink_user_login(codex_home)? {
+        // A private keyring login has no auth.json. Remember the choice even when
+        // the user has no CLI login yet, so a later one cannot shadow it.
+        fs::write(codex_home.join(UNLINKED_MARKER), b"")?;
+    }
+    Ok(())
 }
 
 /// How [`sign_out`] signed out.

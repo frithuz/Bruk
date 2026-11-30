@@ -122,7 +122,7 @@ struct State {
 }
 
 impl State {
-    fn set_options(&mut self, options: &[Value]) {
+    fn set_options(&mut self, options: &[Value], adapter: &dyn super::AcpAdapter) {
         self.options.clear();
         self.boolean_options.clear();
         for option in options {
@@ -131,7 +131,8 @@ impl State {
             else {
                 continue;
             };
-            let (option, boolean) = config_option(&option);
+            let (mut option, boolean) = config_option(&option);
+            adapter.refine_config_option(&mut option);
             if boolean {
                 self.boolean_options.insert(option.id.clone());
             }
@@ -305,7 +306,7 @@ impl SessionCore {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                state.set_options(&options);
+                state.set_options(&options, self.shared.adapter.as_ref());
                 vec![AgentEvent::ConfigOptionsUpdated {
                     options: state.options.clone(),
                 }]
@@ -653,7 +654,7 @@ fn apply_setting(
         })
         .map_err(|err| connection.agent_error(err, method, &core.mcp_servers, true))?;
     if let Some(options) = answer.get("configOptions").and_then(Value::as_array) {
-        lock(&core.state).set_options(options);
+        lock(&core.state).set_options(options, core.shared.adapter.as_ref());
     }
     Ok(())
 }
@@ -880,7 +881,7 @@ impl AcpConnection {
         {
             let mut state = lock(&core.state);
             if let Some(options) = answer.get("configOptions").and_then(Value::as_array) {
-                state.set_options(options);
+                state.set_options(options, adapter.as_ref());
             }
             if let Some(modes) = answer
                 .get("modes")

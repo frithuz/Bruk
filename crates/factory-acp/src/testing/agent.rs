@@ -170,6 +170,7 @@ struct Config {
     require_auth: bool,
     auth: HashMap<String, AuthBehavior>,
     push_status_on_initialize: bool,
+    deferred_auth_status: bool,
     legacy_status: Option<Value>,
     failing_mcp_server: Option<String>,
     notice_mcp_server: Option<String>,
@@ -275,6 +276,7 @@ impl FakeAcpAgent {
                     require_auth: false,
                     auth: HashMap::new(),
                     push_status_on_initialize: false,
+                    deferred_auth_status: false,
                     legacy_status: None,
                     failing_mcp_server: None,
                     notice_mcp_server: None,
@@ -338,6 +340,14 @@ impl FakeAcpAgent {
     #[must_use]
     pub fn pushing_status_on_initialize(self) -> Self {
         self.configure(|config| config.push_status_on_initialize = true)
+    }
+
+    /// Answers auth/status with an initial unknown state, then pushes the account
+    /// state, as Codex does while the app-server reads the account.
+    #[must_use]
+    pub fn with_deferred_auth_status(self) -> Self {
+        self.with_capabilities(json!({ "auth": { "status": {} } }))
+            .configure(|config| config.deferred_auth_status = true)
     }
 
     /// Also pushes this legacy `_auth/status_update` after `initialize`.
@@ -958,6 +968,10 @@ impl Proc {
                 }
             }
             "authenticate" => self.authenticate(&config, id, &params),
+            "auth/status" if config.deferred_auth_status => {
+                self.respond(id, json!({ "state": "unknown" }));
+                self.push_status();
+            }
             "auth/status" => {
                 let state = if self.world().authenticated {
                     "authenticated"

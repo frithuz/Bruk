@@ -1,0 +1,393 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+};
+
+use factory_acp::{
+    install::{InstalledVersion, VersionStore},
+    sign_in::codex as login,
+    testing::{FakeAcpAgent, FakeTurnEnd},
+    toolchain::Tool,
+};
+use factory_module_api::{
+    CancelToken, HostInfo, ModuleContext,
+    agent::{
+        AgentEvent, AgentProvider, McpServerConfig, McpServerState, McpServerTransport,
+        PromptRequest, SandboxMode, SessionStartRequest, SignInRequest,
+    },
+    services::{ProcessEnvMode, SessionEnvToken},
+    testing::{RecordingSessionCallbacks, TestHost},
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use crate::{CodexAgent, CodexModule, home::LockedHome, settings};
+
+const ENTRY: &str = "node_modules/@agentclientprotocol/codex-acp/dist/index.js";
+
+fn install(store: &VersionStore, ctx: &ModuleContext, version: &str, command: &str) {
+    let staged = store.stage(ctx, version).unwrap();
+    let file = staged.path().join(command);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, "").unwrap();
+    store
+        .commit(ctx, staged, InstalledVersion::new(version, command))
+        .unwrap();
+}
+
+struct Fixture {
+    _dir: TempDir,
+    ctx: ModuleContext,
+    fake: FakeAcpAgent,
+    agent: CodexAgent,
+    workspace: PathBuf,
+    home: PathBuf,
+    user_file: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let host = TestHost::for_module(&CodexModule::new(), dir.path())
+            .with_host_info(HostInfo::new("test").with_os("macos"));
+        let ctx = host.context();
+        let select = |id: &str, values: &[&str]| {
+            json!({"id": id, "name": id, "type": "select", "currentValue": values[0],
+            "options": values.iter().map(|v| json!({"name":v,"value":v})).collect::<Vec<_>>()})
+        };
+        let fake = FakeAcpAgent::new().with_config_options(json!([
+            select("mode", &["agent","read-only","workspace-write","agent-full-access"]),
+            select("model", &["default","small"]),
+            select("reasoning_effort", &["low","ultra"]),
+            select("fast-mode", &["off","on"]),
+        ])).with_auth_methods(json!([
+            {"id":"api-key", "name":"API key"}, {"id":"chat-gpt-device-code","name":"Device code"},
+            {"id":"chat-gpt","name":"Browser"}
+        ])).pushing_status_on_initialize().on_prompt(|turn| {
+            turn.update(json!({"sessionUpdate":"tool_call","toolCallId":"startup","title":"mcp__docs__startup","status":"failed",
+                "content":[{"type":"content","content":{"type":"text","text":"The docs server timed out"}}]}));
+            turn.update(json!({"sessionUpdate":"tool_call_update","toolCallId":"startup","content":[]}));
+            turn.update(json!({"sessionUpdate":"usage_update","used":800,"size":4096}));
+            FakeTurnEnd::end_turn().with_usage(json!({"inputTokens":600,"cachedReadTokens":400,"outputTokens":30,"totalTokens":1030}))
+        });
+        let ctx = ModuleContext::new(
+            ctx.module_id().clone(),
+            ctx.host().clone(),
+            fake.services(ctx.services().clone()),
+        );
+        let user_file = dir.path().join("user/auth.json");
+        fs::create_dir(user_file.parent().unwrap()).unwrap();
+        let agent = CodexAgent {
+            user_auth_file: Some(user_file.clone()),
+            ..CodexAgent::new()
+        };
+        install(agent.installer.store(), &ctx, "2.12.1", ENTRY);
+        install(
+            agent.installer.toolchain().store(Tool::Node),
+            &ctx,
+            "26.13.1",
+            "bin/node",
+        );
+        let workspace = dir.path().join("work \"tree\"");
+        fs::create_dir(&workspace).unwrap();
+        let home = ctx.storage().data_dir().unwrap().join("codex-home");
+        Self {
+            _dir: dir,
+            ctx,
+            fake,
+            agent,
+            workspace,
+            home,
+            user_file,
+        }
+    }
+
+    fn request(&self) -> SessionStartRequest {
+        SessionStartRequest::new(
+            &self.workspace,
+            SandboxMode::WorkspaceWrite,
+            SessionEnvToken::new("chat"),
+        )
+    }
+    fn config(&self) -> toml::Table {
+        toml::from_str(&fs::read_to_string(self.home.join("config.toml")).unwrap()).unwrap()
+    }
+}
+
+#[test]
+fn new_resume_and_load_apply_the_session_policy() {
+    let f = Fixture::new();
+    f.agent.settings_schema(&f.ctx).unwrap().validate().unwrap();
+    fs::write(f.workspace.join("AGENTS.md"), "Repository instructions.").unwrap();
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let cancel = CancelToken::new();
+    let mut id = None;
+    for method in ["session/new", "session/resume", "session/load"] {
+        let replay = method == "session/load";
+        let mut request = f
+            .request()
+            .with_system_instructions("Step instructions.")
+            .with_repo_instructions(!replay)
+            .with_model("small")
+            .with_reasoning_effort("ultra")
+            .with_replay_history(replay)
+            .with_config_override("fast-mode", "on")
+            .with_config_override("mode", "agent")
+            .with_config_override(settings::EXCLUDE, json!(["HIDDEN_*"]))
+            .with_mcp_server(McpServerConfig::new(
+                "docs",
+                McpServerTransport::Http {
+                    url: "https://example.test".into(),
+                    headers: Default::default(),
+                },
+            ));
+        request.resume_session_id = id.clone();
+        let session = f
+            .agent
+            .open_session(&f.ctx, request, callbacks.clone(), &cancel)
+            .unwrap();
+        id = Some(session.session_id().into());
+        let params = &f.fake.received(method)[0];
+        assert_eq!(params["mcpServers"][0]["name"], "docs");
+        let prompt = params["systemPrompt"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(prompt.contains("Step instructions."));
+        assert_eq!(prompt.contains("Repository instructions."), !replay);
+        let options = session.config_options();
+        for (name, expected) in [
+            ("mode", "workspace-write"),
+            ("model", "small"),
+            ("reasoning_effort", "ultra"),
+            ("fast-mode", "on"),
+        ] {
+            let opt = options.iter().find(|o| o.id == name).unwrap();
+            assert_eq!(opt.current_value, expected);
+            if name == "mode" {
+                assert!(opt.choices.iter().all(|c| c.value != "agent"));
+            }
+        }
+        session
+            .prompt(PromptRequest::text("Hello"), &cancel)
+            .unwrap();
+        session.close().unwrap();
+    }
+    assert_eq!(f.fake.received("session/set_config_option").len(), 12);
+    let init = &f.fake.received("initialize")[0];
+    assert_eq!(init["clientInfo"]["name"], "bruk");
+    assert!(init["clientCapabilities"]["elicitation"]["url"].is_object());
+    let spec = f
+        .fake
+        .spawned()
+        .into_iter()
+        .find(|s| s.args.first().is_some_and(|s| s.ends_with(ENTRY)))
+        .unwrap();
+    assert!(spec.program.ends_with("bin/node"));
+    assert_eq!(
+        spec.env_mode,
+        ProcessEnvMode::Session(SessionEnvToken::new("chat"))
+    );
+    assert_eq!(
+        Path::new(&spec.env["CODEX_HOME"]),
+        f.home.canonicalize().unwrap()
+    );
+    assert_eq!(
+        spec.current_dir.as_deref(),
+        Some(Path::new(&spec.env["CODEX_HOME"]))
+    );
+    assert_eq!(spec.env["INITIAL_AGENT_MODE"], "read-only");
+    assert_eq!(spec.env["DISABLE_MCP_CONFIG_FILTERING"], "true");
+    assert!(spec.removes_var("APP_SERVER_LOGS") && spec.removes_var("CODEX_PATH"));
+    assert!(!spec.removes_var("HOME") && !spec.env.contains_key("HOME"));
+    let config: Value = serde_json::from_str(&spec.env["CODEX_CONFIG"]).unwrap();
+    assert_eq!(
+        config,
+        json!({"developer_instructions":"","skills":{"bundled":{"enabled":false},"include_instructions":false},
+        "shell_environment_policy":{"exclude":["HIDDEN_*","CODEX_CONFIG"]}})
+    );
+    let events = callbacks.events();
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::McpServerStatus{server_name,state:McpServerState::Failed,message} if server_name=="docs" && message.as_deref()==Some("The docs server timed out"))));
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ToolCallStarted(_) | AgentEvent::ToolCallUpdated(_)
+    )));
+    assert!(
+        events.iter().any(
+            |e| matches!(e,AgentEvent::Usage(u) if u.input_tokens==600 && u.output_tokens==30)
+        )
+    );
+}
+
+#[test]
+fn concurrent_worktrees_keep_their_canonical_untrusted_entries() {
+    let f = Fixture::new();
+    fs::create_dir_all(&f.home).unwrap();
+    fs::write(
+        f.home.join("config.toml"),
+        "[mcp_servers.old]\ncommand = 'obsolete'\n",
+    )
+    .unwrap();
+    let dirs: Vec<_> = (0..8)
+        .map(|i| f.workspace.join(format!("tree.{i}")))
+        .collect();
+    thread::scope(|scope| {
+        for dir in &dirs {
+            fs::create_dir(dir).unwrap();
+            let ctx = f.ctx.clone();
+            let request = SessionStartRequest::new(
+                dir.join("..").join(dir.file_name().unwrap()),
+                SandboxMode::ReadOnly,
+                SessionEnvToken::new("run"),
+            )
+            .with_project_root(&f.workspace);
+            scope.spawn(move || {
+                let home = LockedHome::open(&ctx, &CancelToken::new()).unwrap();
+                home.write_config(Some(&request), "macos").unwrap();
+            });
+        }
+    });
+    let config = f.config();
+    assert!(!config.contains_key("mcp_servers"));
+    assert_eq!(
+        config["cli_auth_credentials_store"].as_str(),
+        Some("keyring")
+    );
+    for flag in [
+        "apps",
+        "plugins",
+        "remote_plugin",
+        "plugin_sharing",
+        "hooks",
+    ] {
+        assert_eq!(config["features"][flag].as_bool(), Some(false));
+    }
+    for dir in dirs.iter().chain([&f.workspace]) {
+        let path = dir.canonicalize().unwrap();
+        assert_eq!(
+            config["projects"][path.to_str().unwrap()]["trust_level"].as_str(),
+            Some("untrusted")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_sign_out_and_private_sign_in_leave_the_users_login_intact() {
+    let f = Fixture::new();
+    fs::write(&f.user_file, "CLI login fixture").unwrap();
+    let cancel = CancelToken::new();
+    let linked = f.home.join("auth.json");
+    let connect = || {
+        f.agent
+            .open_session(
+                &f.ctx,
+                f.request(),
+                Arc::new(RecordingSessionCallbacks::new()),
+                &cancel,
+            )
+            .unwrap()
+            .close()
+            .unwrap()
+    };
+    connect();
+    assert_eq!(fs::read_link(&linked).unwrap(), f.user_file);
+    assert_eq!(
+        f.config()["cli_auth_credentials_store"].as_str(),
+        Some("file")
+    );
+    f.agent.sign_out(&f.ctx).unwrap();
+    connect();
+    assert!(!linked.is_symlink());
+    assert!(f.fake.received("logout").is_empty());
+
+    f.agent
+        .sign_in(
+            &f.ctx,
+            SignInRequest::new(login::USER_LOGIN),
+            &|_| {},
+            &cancel,
+        )
+        .unwrap();
+    assert!(linked.is_symlink());
+    f.agent
+        .sign_in(
+            &f.ctx,
+            SignInRequest::new(login::API_KEY).with_secret_input("fixture-key"),
+            &|_| {},
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(
+        f.fake.received("authenticate")[0]["_meta"]["api-key"]["apiKey"],
+        "fixture-key"
+    );
+    assert!(!linked.is_symlink());
+    assert_eq!(
+        f.config()["cli_auth_credentials_store"].as_str(),
+        Some("keyring")
+    );
+    connect();
+    assert!(!linked.is_symlink());
+    f.agent.sign_out(&f.ctx).unwrap();
+    assert_eq!(f.fake.received("logout").len(), 1);
+    assert_eq!(
+        fs::read_to_string(&f.user_file).unwrap(),
+        "CLI login fixture"
+    );
+}
+
+#[test]
+fn steering_and_refusals_reach_the_running_turn() {
+    use factory_module_api::agent::{PermissionOptionKind, StopReason};
+    use std::time::Duration;
+    let f = Fixture::new();
+    let wait = Duration::from_secs(5);
+    let (started, ready) = std::sync::mpsc::channel();
+    let fake = f.fake.clone().on_prompt(move |turn| {
+        started.send(()).unwrap();
+        let note = turn.wait_for_steering(wait).unwrap();
+        turn.message(&note);
+        let decision = turn.request_permission(
+            json!({"toolCallId": "exec1", "title":"Run outside sandbox","kind":"execute"}),
+            json!([
+                {"optionId":"accept_execpolicy_amendment","name":"Always","kind":"allow_once"},
+                {"optionId":"allow_once","name":"Once","kind":"allow_once"},
+                {"optionId":"cancel","name":"Cancel","kind":"reject_once"}
+            ]),
+        );
+        assert_eq!(decision.as_deref(), Some("cancel"));
+        FakeTurnEnd::cancelled()
+    });
+    let caps = f.agent.descriptor().capabilities;
+    assert!(caps.supports_steering && caps.refusal_cancels_turn);
+    assert!(!caps.supports_cost_reporting && !caps.supports_mcp_sse);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let cancel = CancelToken::new();
+    let session = f
+        .agent
+        .open_session(&f.ctx, f.request(), callbacks.clone(), &cancel)
+        .unwrap();
+    thread::scope(|scope| {
+        let turn = scope.spawn(|| session.prompt(PromptRequest::text("Start"), &cancel));
+        ready.recv_timeout(wait).unwrap();
+        session.steer("Check the build first").unwrap();
+        assert_eq!(
+            turn.join().unwrap().unwrap().stop_reason,
+            StopReason::Cancelled
+        );
+    });
+    assert_eq!(
+        fake.received("_session/steering")[0]["_meta"]["steering"]["idleBehavior"],
+        "promptRequired"
+    );
+    assert_eq!(callbacks.message_text(), "Check the build first");
+    let requests = callbacks.permission_requests();
+    assert!(requests[0].escapes_sandbox);
+    assert_eq!(
+        requests[0].options[0].kind,
+        PermissionOptionKind::AllowAlways
+    );
+    session.close().unwrap();
+}

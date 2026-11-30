@@ -243,6 +243,10 @@ pub trait AcpAdapter: Send + Sync {
         None
     }
 
+    /// Adjusts a config option before the session exposes it (for example, omit modes
+    /// that bypass the host's permission policy).
+    fn refine_config_option(&self, _option: &mut SessionConfigOption) {}
+
     /// The config options to set after every open, besides the mode. The default sets the model,
     /// the reasoning effort and every [`config_overrides`](SessionStartRequest::config_overrides)
     /// entry the agent offers an option for; see [`default_config_settings`].

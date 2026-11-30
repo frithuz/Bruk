@@ -1136,6 +1136,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory-module-codex"
+version = "0.0.0"
+dependencies = [
+ "factory-acp",
+ "factory-module-api",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "factory-modules"
 version = "0.0.0"
 dependencies = [
@@ -1146,6 +1157,7 @@ dependencies = [
  "factory-flags",
  "factory-module-api",
  "factory-module-claude",
+ "factory-module-codex",
  "factory-secrets",
  "factory-types",
  "log",
