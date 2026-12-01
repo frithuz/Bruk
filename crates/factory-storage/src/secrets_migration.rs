@@ -32,7 +32,7 @@ use factory_config::{
 };
 use factory_types::{ProjectId, current_unix_seconds};
 
-use crate::storage::{ProjectDatabase, StorageError};
+use crate::storage::{ProjectDatabase, StorageError, TwoStoreSecrets};
 
 use factory_secrets::{
     EnvScope, Exposure, InternalPurpose, SecretKind, SecretRecord, SecretSource, SecretState,

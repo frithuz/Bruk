@@ -8,7 +8,7 @@ pub mod redactor;
 pub mod resolver;
 pub mod store;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use factory_types::ProjectId;
 use serde::{Deserialize, Serialize};
@@ -378,6 +378,21 @@ impl SecretsSettings {
             .map(|m| m.name.clone())
             .unwrap_or_else(|| manager_id.to_owned())
     }
+
+    /// The secrets these settings refer to: the 1Password service account token and every
+    /// command manager's auth variables.
+    pub fn referenced_secret_ids(&self) -> BTreeSet<SecretId> {
+        self.one_password
+            .service_account_secret_id
+            .iter()
+            .cloned()
+            .chain(
+                self.command_managers
+                    .iter()
+                    .flat_map(|manager| manager.auth_env.values().cloned()),
+            )
+            .collect()
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -536,6 +551,46 @@ mod tests {
         assert!(validate_secret_value("line1\nline2").is_ok());
         assert!(validate_secret_value("").is_err());
         assert!(validate_secret_value("   \n\t ").is_err());
+    }
+
+    #[test]
+    fn settings_refer_to_the_service_account_token_and_command_manager_auth_secrets() {
+        assert!(
+            SecretsSettings::default()
+                .referenced_secret_ids()
+                .is_empty()
+        );
+
+        let mut settings = SecretsSettings::default();
+        settings.one_password.service_account_secret_id = Some("op-token".to_owned());
+        let manager = |id: &str, auth: &[(&str, &str)]| CommandManagerConfig {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            program: id.to_owned(),
+            args: vec!["{ref}".to_owned()],
+            timeout_secs: 30,
+            auth_env: auth
+                .iter()
+                .map(|(name, secret)| ((*name).to_owned(), (*secret).to_owned()))
+                .collect(),
+            not_found_pattern: None,
+            enabled: true,
+        };
+        settings.command_managers = vec![
+            manager("bws", &[("BWS_ACCESS_TOKEN", "bws-token")]),
+            manager(
+                "vault",
+                &[("VAULT_TOKEN", "vault-token"), ("VAULT_NS", "vault-ns")],
+            ),
+            manager("pass", &[]),
+        ];
+        assert_eq!(
+            settings.referenced_secret_ids(),
+            ["bws-token", "op-token", "vault-ns", "vault-token"]
+                .map(str::to_owned)
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        );
     }
 
     #[test]

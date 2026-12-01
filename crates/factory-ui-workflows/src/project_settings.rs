@@ -570,10 +570,11 @@ fn github_source_rows(
                     move || {
                         let save_token = move || {
                             let raw = draft_token.get_untracked();
-                            if store::set_project_github_token(&raw) {
-                                draft_token.set(String::new());
-                                token_editor_open.set(false);
-                            }
+                            // Once the Keychain is done, the editor may be gone.
+                            store::set_project_github_token(&raw, move || {
+                                draft_token.try_set(String::new());
+                                token_editor_open.try_set(false);
+                            });
                         };
                         let existing_pats = store::github_pat_secrets();
                         let current_pat_id = store::active_project_settings().github_pat_id;
@@ -2254,10 +2255,10 @@ fn environment_tab() -> impl IntoElement {
                                         "Save",
                                         move || {
                                             let val = draft_replace_value.get_untracked();
-                                            if store::replace_secret_value(&save_id, &val) {
-                                                draft_replace_value.set(String::new());
-                                                replacing_secret_id.set(None);
-                                            }
+                                            store::replace_secret_value(&save_id, &val, move || {
+                                                draft_replace_value.try_set(String::new());
+                                                replacing_secret_id.try_set(None);
+                                            });
                                         },
                                     )),
                             );
@@ -2299,20 +2300,24 @@ fn environment_tab() -> impl IntoElement {
                         let value = draft_value.get_untracked();
                         let secret = draft_secret.get_untracked();
                         let mgr = draft_manager.get_untracked();
-                        let ok = if secret {
-                            if mgr == "keychain" {
-                                store::create_project_keychain_secret(&key, &value)
-                            } else {
-                                store::create_project_manager_secret(&key, &mgr, &value)
-                            }
-                        } else {
-                            store::add_project_env_var(&key, &value, false)
+                        // Once the Keychain is done, the form may be gone.
+                        let saved = move || {
+                            draft_key.try_set(String::new());
+                            draft_value.try_set(String::new());
+                            draft_secret.try_set(false);
+                            add_var_open.try_set(false);
                         };
-                        if ok {
-                            draft_key.set(String::new());
-                            draft_value.set(String::new());
-                            draft_secret.set(false);
-                            add_var_open.set(false);
+                        if secret && mgr == "keychain" {
+                            store::create_project_keychain_secret(&key, &value, saved);
+                        } else {
+                            let added = if secret {
+                                store::create_project_manager_secret(&key, &mgr, &value)
+                            } else {
+                                store::add_project_env_var(&key, &value)
+                            };
+                            if added {
+                                saved();
+                            }
                         }
                     };
 

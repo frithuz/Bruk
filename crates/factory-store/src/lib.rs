@@ -71,9 +71,9 @@ use factory_secrets::{
 };
 use factory_storage::{
     DashboardDataset, DashboardGranularity, DashboardQuery, DashboardSnapshot,
-    PersistedWorkflowRun, ProjectDatabase, StorageError, delete_legacy_database_files,
-    find_legacy_database_files, mcp_only_secrets_notice_body, migrate_plaintext_secrets,
-    take_mcp_only_secrets_for_notice,
+    PersistedWorkflowRun, ProjectDatabase, StorageError, TwoStoreSecrets,
+    delete_legacy_database_files, find_legacy_database_files, mcp_only_secrets_notice_body,
+    migrate_plaintext_secrets, take_mcp_only_secrets_for_notice,
 };
 use factory_types::{
     AppearanceMode, AppearanceSettings, ExitField, ExitOperator, IssueSourceAuthMode,
@@ -401,6 +401,8 @@ struct AppState {
     secrets_feedback: Option<String>,
     secrets_error: Option<String>,
     secrets_test_in_progress: bool,
+    /// Keychain saves running on worker threads, by what they save (`run_keychain_save`).
+    keychain_saves: BTreeSet<String>,
     secrets_test_result: Option<Result<String, String>>,
     secrets_prefill_name: Option<String>,
     secrets_prefill_scope: Option<EnvScope>,
@@ -1245,6 +1247,7 @@ impl AppState {
             secrets_feedback: None,
             secrets_error,
             secrets_test_in_progress: false,
+            keychain_saves: BTreeSet::new(),
             secrets_test_result: None,
             secrets_prefill_name: None,
             secrets_prefill_scope: None,
@@ -1885,33 +1888,140 @@ pub fn shutdown_module_host() {
 /// Retries outstanding secret deletion tombstones on a background thread so Keychain I/O
 /// never blocks application boot.
 fn sweep_secret_tombstones_async() {
-    let job = state().with_untracked(|s| {
+    let Some((db, secret_store)) = tombstone_sweep_job() else {
+        return;
+    };
+    let boot_span = factory_logging::boot_log::span("boot.async.sweep_secret_tombstones");
+    run_keychain_task(
+        move || sweep_tombstones(&db, secret_store.as_ref()),
+        move |swept| boot_span.finish(format!("swept={swept}")),
+    );
+}
+
+/// Deletes the Keychain items of deleted secrets on a worker thread.
+fn sweep_secret_tombstones_in_background() {
+    if let Some((db, secret_store)) = tombstone_sweep_job() {
+        run_keychain_task(move || sweep_tombstones(&db, secret_store.as_ref()), |_| {});
+    }
+}
+
+/// The shared database and the secret store, for Keychain work on a worker thread.
+type KeychainJob = (Arc<Mutex<ProjectDatabase>>, Arc<dyn SecretStore>);
+
+/// What a tombstone sweep needs, unless there's nothing it may sweep now: Demo Mode keeps off
+/// the Keychain, and a database path change waits to be confirmed first.
+fn tombstone_sweep_job() -> Option<KeychainJob> {
+    state().with_untracked(|s| {
         if s.demo_mode || s.db_path_change_pending.is_some() {
             return None;
         }
         s.db.as_ref()
             .map(|db| (Arc::clone(db), Arc::clone(&s.secret_store)))
-    });
-    let Some((db, secret_store)) = job else {
-        return;
-    };
-    let boot_span = factory_logging::boot_log::span("boot.async.sweep_secret_tombstones");
+    })
+}
+
+/// Deletes the Keychain items of deleted secrets, locking the database only between Keychain
+/// calls, so a slow Keychain or one waiting on the user at a prompt never keeps the app from it.
+fn sweep_tombstones(db: &Mutex<ProjectDatabase>, store: &dyn SecretStore) -> usize {
+    db.sweep_secret_tombstones(store, false)
+        .unwrap_or_else(|err| {
+            log::warn!(target: "bruk::secrets", "secrets.sweep_tombstones_failed err={err}");
+            0
+        })
+}
+
+/// Runs Keychain work on a worker thread, so a slow Keychain or one waiting on the user at a
+/// prompt never stalls the UI, then hands its result to `done` on the UI thread.
+fn run_keychain_task<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    done: impl FnOnce(T) + 'static,
+) {
     Owner::detached().run(|| {
         spawn(async move {
-            let swept = spawn_blocking_task(move || {
-                db.lock()
-                    .ok()
-                    .and_then(|guard| {
-                        guard
-                            .sweep_secret_tombstones(secret_store.as_ref(), false)
-                            .ok()
-                    })
-                    .unwrap_or(0)
-            })
-            .await;
-            boot_span.finish(format!("swept={swept}"));
+            let result = spawn_blocking_task(work).await;
+            done(result);
         });
     });
+}
+
+/// Runs a Keychain save with [`run_keychain_task`]. `save` names it: while it runs, a save of the
+/// same name isn't started, so pressing Save again while the first waits on the Keychain doesn't
+/// save twice. `finish` applies the result on the UI thread and says whether it saved; then
+/// `on_saved` runs, possibly after the view that asked is gone.
+fn run_keychain_save<T: Send + 'static>(
+    save: String,
+    work: impl FnOnce() -> T + Send + 'static,
+    finish: impl FnOnce(&mut AppState, T) -> bool + 'static,
+    on_saved: impl FnOnce() + 'static,
+) {
+    let mut started = false;
+    state().update(|s| started = s.keychain_saves.insert(save.clone()));
+    if !started {
+        return;
+    }
+    run_keychain_task(work, move |result| {
+        let mut saved = false;
+        state().update(|s| {
+            s.keychain_saves.remove(&save);
+            saved = finish(s, result);
+        });
+        if saved {
+            on_saved();
+        }
+    });
+}
+
+/// A Keychain secret to save a value in: an existing one, or a new one.
+enum KeychainTarget {
+    Replace(SecretId),
+    Create(SecretRecord),
+}
+
+impl KeychainTarget {
+    fn save(
+        self,
+        db: &Mutex<ProjectDatabase>,
+        store: &dyn SecretStore,
+        value: &SecretString,
+        project_name: Option<&str>,
+    ) -> Result<SecretRecord, StorageError> {
+        match self {
+            Self::Replace(id) => db.replace_keychain_secret(store, &id, value, project_name),
+            Self::Create(record) => db.create_keychain_secret(store, record, value, project_name),
+        }
+    }
+}
+
+/// Deletes secrets nothing refers to any more, with their Keychain items, on a worker thread.
+/// Demo Mode keeps off the real ones.
+fn delete_secrets_in_background(ids: Vec<SecretId>) {
+    if ids.is_empty() {
+        return;
+    }
+    let job = state().with_untracked(|s| {
+        if s.demo_mode {
+            return None;
+        }
+        s.db.as_ref()
+            .map(|db| (Arc::clone(db), Arc::clone(&s.secret_store)))
+    });
+    let Some((db, store)) = job else {
+        return;
+    };
+    run_keychain_task(
+        move || {
+            for id in ids {
+                match db.delete_secret(store.as_ref(), &id) {
+                    Ok(_) => log::info!(target: "bruk::secrets", "secrets.deleted id={id}"),
+                    Err(err) => log::warn!(
+                        target: "bruk::secrets",
+                        "secrets.delete_failed secret_id={id} err={err}"
+                    ),
+                }
+            }
+        },
+        |()| state().update(AppState::refresh_secrets_state),
+    );
 }
 
 /// Checks each added agent through its module on a background thread once the module host has
@@ -3129,8 +3239,10 @@ pub fn open_or_register_project_path(path: &Path) -> bool {
     }
 }
 
-/// Deletes a tracked project from SQLite and removes it from the reactive state.
+/// Deletes a tracked project from SQLite and removes it from the reactive state; its secrets'
+/// Keychain items are deleted on a worker thread.
 pub fn remove_project(id: ProjectId) {
+    let mut sweep = false;
     state().update(|s| {
         let project_name = s.factory.project(id).map(|p| p.name.clone());
         let managed_clone = s
@@ -3153,11 +3265,7 @@ pub fn remove_project(id: ProjectId) {
                 s.status_message = Some(message);
                 return;
             }
-            if s.db_path_change_pending.is_none()
-                && let Err(err) = db.sweep_secret_tombstones(s.secret_store.as_ref(), false)
-            {
-                log::warn!(target: "bruk::secrets", "secrets.sweep_tombstones_failed err={err}");
-            }
+            sweep = true;
         }
         s.refresh_secrets_state();
 
@@ -3205,6 +3313,10 @@ pub fn remove_project(id: ProjectId) {
             });
         }
     });
+    // The Keychain items of the project's secrets go on a worker thread.
+    if sweep {
+        sweep_secret_tombstones_in_background();
+    }
 }
 
 // --- Chats ------------------------------------------------------------------------------
@@ -9150,7 +9262,11 @@ pub fn step_log_retention_days(delta: i32) {
     });
 }
 
+/// Restores default preferences. Outside Demo Mode, the secrets only preferences referred to (the
+/// 1Password service account token, command managers' auth variables) are deleted with their
+/// Keychain items on a worker thread.
 pub fn reset_preferences_to_defaults() {
+    let mut unreferenced: Vec<SecretId> = Vec::new();
     state().update(|s| {
         if s.demo_mode {
             let mut sample = AppPreferences::sample();
@@ -9158,13 +9274,18 @@ pub fn reset_preferences_to_defaults() {
             s.preferences = sample;
             s.saved_real_preferences = Some(AppPreferences::empty());
         } else {
+            let referenced = s.preferences.secrets.referenced_secret_ids();
             s.preferences = AppPreferences::empty();
+            let still_referenced = s.preferences.secrets.referenced_secret_ids();
+            unreferenced = referenced.difference(&still_referenced).cloned().collect();
         }
         s.selected_provider_id = default_selected_provider_id(&s.preferences);
         s.preferences_error = None;
         s.preferences_feedback = Some("Restored default preferences.".to_owned());
         s.persist_preferences();
     });
+    // Only once the preferences no longer refer to them.
+    delete_secrets_in_background(unreferenced);
     apply_appearance_settings(&AppearanceSettings::default());
     check_agents_async();
 }
@@ -9302,98 +9423,112 @@ pub fn set_project_itsaplan_agent_member(member: &str) {
     });
 }
 
-pub fn set_project_github_token(raw_token: &str) -> bool {
-    let mut ok = false;
+/// Saves a GitHub personal access token for the selected project. Outside Demo Mode it goes in
+/// the Keychain on a worker thread, and the project uses it once it's saved; `on_saved` runs
+/// then.
+pub fn set_project_github_token(raw_token: &str, on_saved: impl FnOnce() + 'static) {
+    let mut job = None;
+    let mut saved_now = false;
     state().update(|s| {
-        let demo = s.demo_mode;
         let project_name = s.selected_project_name();
-        match s.ensure_project_settings_mut().set_github_token(raw_token) {
-            Ok(()) => {
-                if !demo {
-                    let saved = s.db.as_ref().and_then(|db_arc| {
-                        db_arc.lock().ok().map(|db| {
-                            let existing_pat_id = s
-                                .project_settings
-                                .get(&project_name)
-                                .and_then(|ps| ps.github_pat_id.clone());
-                            let secret = SecretString::from(raw_token.trim().to_owned());
-                            if let Some(pat_id) = existing_pat_id {
-                                db.replace_keychain_secret(
-                                    s.secret_store.as_ref(),
-                                    &pat_id,
-                                    &secret,
-                                    None,
-                                )
-                            } else {
-                                let base_name = if project_name.trim().is_empty() {
-                                    "GitHub PAT".to_owned()
-                                } else {
-                                    format!("{project_name} GitHub PAT")
-                                };
-                                let existing_names: BTreeSet<String> = s
-                                    .secrets
-                                    .iter()
-                                    .filter(|r| {
-                                        matches!(
-                                            r.kind,
-                                            SecretKind::Internal {
-                                                purpose: InternalPurpose::GitHubPat
-                                            }
-                                        )
-                                    })
-                                    .map(|r| r.name.to_ascii_lowercase())
-                                    .collect();
-                                let mut name = base_name.clone();
-                                let mut n = 2usize;
-                                while existing_names.contains(&name.to_ascii_lowercase()) {
-                                    name = format!("{base_name} ({n})");
-                                    n += 1;
-                                }
-                                let record = SecretRecord::new_keychain(
-                                    name,
-                                    SecretKind::Internal {
-                                        purpose: InternalPurpose::GitHubPat,
-                                    },
-                                    current_unix_seconds(),
-                                );
-                                db.create_keychain_secret(
-                                    s.secret_store.as_ref(),
-                                    record,
-                                    &secret,
-                                    None,
-                                )
+        // The project's settings change only once the token is saved.
+        let mut checked = s.ensure_project_settings_mut().clone();
+        if let Err(err) = checked.set_github_token(raw_token) {
+            s.project_settings_error = Some(err.to_string());
+            return;
+        }
+        if s.demo_mode {
+            *s.ensure_project_settings_mut() = checked;
+            s.project_settings_error = None;
+            s.project_settings_feedback =
+                Some("Saved personal access token in Keychain for this project.".to_owned());
+            s.persist_active_project_settings();
+            s.refresh_secrets_state();
+            saved_now = true;
+            return;
+        }
+        let Some(db) = s.db.clone() else {
+            s.project_settings_error =
+                Some("Could not save GitHub token in Keychain: database unavailable.".to_owned());
+            return;
+        };
+        let target = match checked.github_pat_id.clone() {
+            Some(pat_id) => KeychainTarget::Replace(pat_id),
+            None => {
+                let base_name = if project_name.trim().is_empty() {
+                    "GitHub PAT".to_owned()
+                } else {
+                    format!("{project_name} GitHub PAT")
+                };
+                let existing_names: BTreeSet<String> = s
+                    .secrets
+                    .iter()
+                    .filter(|r| {
+                        matches!(
+                            r.kind,
+                            SecretKind::Internal {
+                                purpose: InternalPurpose::GitHubPat
                             }
-                        })
-                    });
-                    if let Some(res) = saved {
-                        match res {
-                            Ok(rec) => {
-                                let settings = s.ensure_project_settings_mut();
-                                settings.github_pat_id = Some(rec.id);
-                                settings.source_connected = false;
-                                settings.source_error = None;
-                            }
-                            Err(err) => {
-                                s.project_settings_error =
-                                    Some(format!("Could not save GitHub token in Keychain: {err}"));
-                                return;
-                            }
-                        }
-                    }
+                        )
+                    })
+                    .map(|r| r.name.to_ascii_lowercase())
+                    .collect();
+                let mut name = base_name.clone();
+                let mut n = 2usize;
+                while existing_names.contains(&name.to_ascii_lowercase()) {
+                    name = format!("{base_name} ({n})");
+                    n += 1;
                 }
+                KeychainTarget::Create(SecretRecord::new_keychain(
+                    name,
+                    SecretKind::Internal {
+                        purpose: InternalPurpose::GitHubPat,
+                    },
+                    current_unix_seconds(),
+                ))
+            }
+        };
+        job = Some((db, Arc::clone(&s.secret_store), target, project_name));
+    });
+    if saved_now {
+        on_saved();
+        return;
+    }
+    let Some((db, store, target, project_name)) = job else {
+        return;
+    };
+    let secret = SecretString::from(raw_token.trim().to_owned());
+    let token = SecretString::from(raw_token.to_owned());
+    run_keychain_save(
+        format!("project-github-token:{project_name}"),
+        move || target.save(&db, store.as_ref(), &secret, None),
+        move |s, res| match res {
+            Ok(rec) => {
+                s.refresh_secrets_state();
+                // A project removed meanwhile keeps nothing; the token stays saved for others.
+                let Some(settings) = s.project_settings.get_mut(&project_name) else {
+                    return false;
+                };
+                if settings.set_github_token(token.expose_secret()).is_err() {
+                    return false;
+                }
+                settings.github_pat_id = Some(rec.id);
+                settings.source_connected = false;
+                settings.source_error = None;
                 s.project_settings_error = None;
                 s.project_settings_feedback =
                     Some("Saved personal access token in Keychain for this project.".to_owned());
-                s.persist_active_project_settings();
-                s.refresh_secrets_state();
-                ok = true;
+                s.persist_project_settings_by_name(&project_name);
+                true
             }
             Err(err) => {
-                s.project_settings_error = Some(err.to_string());
+                s.project_settings_error =
+                    Some(format!("Could not save GitHub token in Keychain: {err}"));
+                false
             }
-        }
-    });
-    ok
+        },
+        on_saved,
+    );
 }
 
 /// Selects a reusable named App-level GitHub PAT for the active project.
@@ -9710,10 +9845,9 @@ pub fn toggle_project_auto_reload_workflows() {
     });
 }
 
-pub fn add_project_env_var(key: &str, value: &str, is_secret: bool) -> bool {
-    if is_secret {
-        return create_project_keychain_secret(key, value);
-    }
+/// Adds a plain environment variable to the selected project; secrets go through
+/// [`create_project_keychain_secret`] or [`create_project_manager_secret`].
+pub fn add_project_env_var(key: &str, value: &str) -> bool {
     let mut added = false;
     state().update(|s| {
         match s
@@ -12282,17 +12416,27 @@ pub fn var_resolves_to_inherited_app_secret(var_name: &str) -> bool {
     })
 }
 
-/// Saves an app secret ("Agent and steps") in the Keychain.
-pub fn create_app_keychain_secret(name: &str, raw_value: &str, sharing: Sharing) -> bool {
-    let mut ok = false;
+/// Saves an app secret ("Agent and steps") in the Keychain on a worker thread, then runs
+/// `on_saved` once it's saved.
+pub fn create_app_keychain_secret(
+    name: &str,
+    raw_value: &str,
+    sharing: Sharing,
+    on_saved: impl FnOnce() + 'static,
+) {
+    let trimmed = name.trim().to_owned();
+    let mut job = None;
     state().update(|s| {
         if s.demo_mode {
             s.secrets_error = Some("Disable Demo Mode to add real Keychain secrets.".to_owned());
             return;
         }
-        let trimmed = name.trim();
+        let Some(db) = s.db.clone() else {
+            s.secrets_error = Some("Database unavailable.".to_owned());
+            return;
+        };
         let record = SecretRecord::new_keychain(
-            trimmed,
+            trimmed.as_str(),
             SecretKind::Env {
                 scope: EnvScope::App {
                     shared_with: sharing,
@@ -12301,17 +12445,17 @@ pub fn create_app_keychain_secret(name: &str, raw_value: &str, sharing: Sharing)
             },
             current_unix_seconds(),
         );
-        let secret = SecretString::from(raw_value.to_owned());
-        let Some(db_arc) = s.db.as_ref() else {
-            s.secrets_error = Some("Database unavailable.".to_owned());
-            return;
-        };
-        let res = db_arc
-            .lock()
-            .ok()
-            .map(|db| db.create_keychain_secret(s.secret_store.as_ref(), record, &secret, None));
-        match res {
-            Some(Ok(saved)) => {
+        job = Some((db, Arc::clone(&s.secret_store), record));
+    });
+    let Some((db, store, record)) = job else {
+        return;
+    };
+    let secret = SecretString::from(raw_value.to_owned());
+    run_keychain_save(
+        format!("app-secret:{}", trimmed.to_ascii_lowercase()),
+        move || db.create_keychain_secret(store.as_ref(), record, &secret, None),
+        move |s, res| match res {
+            Ok(saved) => {
                 let cleared = s.inbox.clear_secret_problems(|p| {
                     p.secret_name
                         .as_deref()
@@ -12329,22 +12473,20 @@ pub fn create_app_keychain_secret(name: &str, raw_value: &str, sharing: Sharing)
                     saved.name
                 );
                 s.refresh_secrets_state();
-                ok = true;
+                true
             }
-            Some(Err(err)) => {
+            Err(err) => {
                 log::warn!(
                     target: "bruk::secrets",
                     "secrets.create_failed name={trimmed:?} scope=app source=keychain err={err}"
                 );
                 s.secrets_feedback = None;
                 s.secrets_error = Some(err.to_string());
+                false
             }
-            None => {
-                s.secrets_error = Some("Could not lock database.".to_owned());
-            }
-        }
-    });
-    ok
+        },
+        on_saved,
+    );
 }
 
 /// Saves an app secret ("Agent and steps") that reads its value from a secret manager.
@@ -12406,9 +12548,15 @@ pub fn create_app_manager_secret(
     ok
 }
 
-/// Saves a secret ("Agent and steps") of the selected project in the Keychain.
-pub fn create_project_keychain_secret(name: &str, raw_value: &str) -> bool {
-    let mut ok = false;
+/// Saves a secret ("Agent and steps") of the selected project in the Keychain on a worker
+/// thread, then runs `on_saved` once it's saved.
+pub fn create_project_keychain_secret(
+    name: &str,
+    raw_value: &str,
+    on_saved: impl FnOnce() + 'static,
+) {
+    let trimmed = name.trim().to_owned();
+    let mut job = None;
     state().update(|s| {
         if s.demo_mode {
             s.project_settings_error =
@@ -12420,24 +12568,30 @@ pub fn create_project_keychain_secret(name: &str, raw_value: &str) -> bool {
             s.project_settings_error = Some("No persisted project selected.".to_owned());
             return;
         };
+        let Some(db) = s.db.clone() else {
+            s.project_settings_error = Some("Database unavailable.".to_owned());
+            return;
+        };
         let record = SecretRecord::new_keychain(
-            name.trim(),
+            trimmed.as_str(),
             SecretKind::Env {
                 scope: EnvScope::Project(pid),
                 exposure: Exposure::AgentAndSteps,
             },
             current_unix_seconds(),
         );
-        let secret = SecretString::from(raw_value.to_owned());
-        let Some(db_arc) = s.db.as_ref() else {
-            s.project_settings_error = Some("Database unavailable.".to_owned());
-            return;
-        };
-        let res = db_arc.lock().ok().map(|db| {
-            db.create_keychain_secret(s.secret_store.as_ref(), record, &secret, Some(&pname))
-        });
-        match res {
-            Some(Ok(saved)) => {
+        job = Some((db, Arc::clone(&s.secret_store), record, pid, pname));
+    });
+    let Some((db, store, record, pid, pname)) = job else {
+        return;
+    };
+    let secret = SecretString::from(raw_value.to_owned());
+    let label_project = pname.clone();
+    run_keychain_save(
+        format!("project-secret:{pid}:{}", trimmed.to_ascii_lowercase()),
+        move || db.create_keychain_secret(store.as_ref(), record, &secret, Some(&label_project)),
+        move |s, res| match res {
+            Ok(saved) => {
                 let cleared = s.inbox.clear_secret_problems(|p| {
                     p.secret_name
                         .as_deref()
@@ -12455,23 +12609,20 @@ pub fn create_project_keychain_secret(name: &str, raw_value: &str) -> bool {
                     saved.name
                 );
                 s.refresh_secrets_state();
-                ok = true;
+                true
             }
-            Some(Err(err)) => {
+            Err(err) => {
                 log::warn!(
                     target: "bruk::secrets",
-                    "secrets.create_failed name={:?} scope=project project={pname:?} source=keychain err={err}",
-                    name.trim()
+                    "secrets.create_failed name={trimmed:?} scope=project project={pname:?} source=keychain err={err}"
                 );
                 s.project_settings_feedback = None;
                 s.project_settings_error = Some(err.to_string());
+                false
             }
-            None => {
-                s.project_settings_error = Some("Could not lock database.".to_owned());
-            }
-        }
-    });
-    ok
+        },
+        on_saved,
+    );
 }
 
 /// Saves a secret ("Agent and steps") of the selected project that reads its value from a
@@ -12534,57 +12685,67 @@ pub fn create_project_manager_secret(name: &str, manager_id: &str, reference: &s
     ok
 }
 
-pub fn create_github_pat_secret(name: &str, raw_token: &str) -> Option<SecretId> {
-    let mut created = None;
+/// Saves a named GitHub personal access token in the Keychain on a worker thread, then runs
+/// `on_saved` once it's saved.
+pub fn create_github_pat_secret(name: &str, raw_token: &str, on_saved: impl FnOnce() + 'static) {
+    let trimmed = name.trim().to_owned();
+    let mut job = None;
     state().update(|s| {
         if s.demo_mode {
             s.secrets_error = Some("Disable Demo Mode to save real GitHub tokens.".to_owned());
             return;
         }
-        let trimmed = name.trim();
+        let Some(db) = s.db.clone() else {
+            s.secrets_error = Some("Database unavailable.".to_owned());
+            return;
+        };
         let record = SecretRecord::new_keychain(
-            trimmed,
+            trimmed.as_str(),
             SecretKind::Internal {
                 purpose: InternalPurpose::GitHubPat,
             },
             current_unix_seconds(),
         );
-        let secret = SecretString::from(raw_token.trim().to_owned());
-        let Some(db_arc) = s.db.as_ref() else {
-            s.secrets_error = Some("Database unavailable.".to_owned());
-            return;
-        };
-        let res = db_arc
-            .lock()
-            .ok()
-            .map(|db| db.create_keychain_secret(s.secret_store.as_ref(), record, &secret, None));
-        match res {
-            Some(Ok(saved)) => {
-                created = Some(saved.id.clone());
+        job = Some((db, Arc::clone(&s.secret_store), record));
+    });
+    let Some((db, store, record)) = job else {
+        return;
+    };
+    let secret = SecretString::from(raw_token.trim().to_owned());
+    run_keychain_save(
+        format!("github-pat:{}", trimmed.to_ascii_lowercase()),
+        move || db.create_keychain_secret(store.as_ref(), record, &secret, None),
+        |s, res| match res {
+            Ok(saved) => {
                 s.secrets_error = None;
                 s.secrets_feedback =
                     Some(format!("Saved GitHub PAT '{}' in Keychain.", saved.name));
                 s.refresh_secrets_state();
+                true
             }
-            Some(Err(err)) => {
+            Err(err) => {
                 s.secrets_feedback = None;
                 s.secrets_error = Some(err.to_string());
+                false
             }
-            None => {
-                s.secrets_error = Some("Could not lock database.".to_owned());
-            }
-        }
-    });
-    created
+        },
+        on_saved,
+    );
 }
 
-pub fn replace_secret_value(id: &str, new_value: &str) -> bool {
-    let mut ok = false;
+/// Replaces a Keychain secret's value on a worker thread, then runs `on_saved` once it's saved.
+pub fn replace_secret_value(id: &str, new_value: &str, on_saved: impl FnOnce() + 'static) {
+    let id = id.to_owned();
+    let mut job = None;
     state().update(|s| {
         if s.demo_mode {
             s.secrets_error = Some("Disable Demo Mode to modify Keychain secrets.".to_owned());
             return;
         }
+        let Some(db) = s.db.clone() else {
+            s.secrets_error = Some("Database unavailable.".to_owned());
+            return;
+        };
         let proj_name = s
             .secrets
             .iter()
@@ -12592,16 +12753,18 @@ pub fn replace_secret_value(id: &str, new_value: &str) -> bool {
             .and_then(|r| r.project_id())
             .and_then(|pid| s.factory.project(pid))
             .map(|p| p.name.clone());
-        let secret = SecretString::from(new_value.to_owned());
-        let Some(db_arc) = s.db.as_ref() else {
-            s.secrets_error = Some("Database unavailable.".to_owned());
-            return;
-        };
-        let res = db_arc.lock().ok().map(|db| {
-            db.replace_keychain_secret(s.secret_store.as_ref(), id, &secret, proj_name.as_deref())
-        });
-        match res {
-            Some(Ok(saved)) => {
+        job = Some((db, Arc::clone(&s.secret_store), proj_name));
+    });
+    let Some((db, store, proj_name)) = job else {
+        return;
+    };
+    let secret = SecretString::from(new_value.to_owned());
+    let save = format!("replace-secret:{id}");
+    run_keychain_save(
+        save,
+        move || db.replace_keychain_secret(store.as_ref(), &id, &secret, proj_name.as_deref()),
+        |s, res| match res {
+            Ok(saved) => {
                 let cleared = s
                     .inbox
                     .clear_secret_problems(|p| p.secret_id.as_deref() == Some(&saved.id));
@@ -12613,24 +12776,24 @@ pub fn replace_secret_value(id: &str, new_value: &str) -> bool {
                 s.project_settings_feedback =
                     Some(format!("Updated '{}' in Keychain.", saved.name));
                 s.refresh_secrets_state();
-                ok = true;
+                true
             }
-            Some(Err(err)) => {
+            Err(err) => {
                 s.secrets_feedback = None;
                 s.secrets_error = Some(err.to_string());
                 s.project_settings_error = Some(err.to_string());
+                false
             }
-            None => {
-                s.secrets_error = Some("Could not lock database.".to_owned());
-            }
-        }
-    });
-    ok
+        },
+        on_saved,
+    );
 }
 
 /// Switches a secret saved as "MCP servers only" (no longer delivered) to "Agent and steps", so
-/// the agent and workflow shell steps get it, and MCP servers' `${VAR}`s with it.
+/// the agent and workflow shell steps get it, and MCP servers' `${VAR}`s with it. Its Keychain
+/// item is relabelled on a worker thread.
 pub fn switch_secret_to_agent_and_steps(id: &str) {
+    let mut job = None;
     state().update(|s| {
         if s.demo_mode {
             return;
@@ -12649,13 +12812,17 @@ pub fn switch_secret_to_agent_and_steps(id: &str) {
             .project_id()
             .and_then(|pid| s.factory.project(pid))
             .map(|p| p.name.clone());
-        let outcome = s.db.as_ref().and_then(|db_arc| {
-            db_arc.lock().ok().map(|db| {
-                db.update_secret_metadata(s.secret_store.as_ref(), record, proj_name.as_deref())
-            })
-        });
-        if let Some(res) = outcome {
-            match res {
+        job =
+            s.db.clone()
+                .map(|db| (db, Arc::clone(&s.secret_store), record, proj_name));
+    });
+    let Some((db, store, record, proj_name)) = job else {
+        return;
+    };
+    run_keychain_task(
+        move || db.update_secret_metadata(store.as_ref(), record, proj_name.as_deref()),
+        |res| {
+            state().update(|s| match res {
                 Ok(saved) => {
                     log::info!(
                         target: "bruk::secrets",
@@ -12677,12 +12844,15 @@ pub fn switch_secret_to_agent_and_steps(id: &str) {
                     s.secrets_error = Some(err.to_string());
                     s.project_settings_error = Some(err.to_string());
                 }
-            }
-        }
-    });
+            })
+        },
+    );
 }
 
+/// Changes which projects an app secret is shared with; its Keychain item is relabelled on a
+/// worker thread.
 pub fn update_app_secret_sharing(id: &str, sharing: Sharing) {
+    let mut job = None;
     state().update(|s| {
         if s.demo_mode {
             return;
@@ -12701,14 +12871,17 @@ pub fn update_app_secret_sharing(id: &str, sharing: Sharing) {
         } else {
             return;
         }
-        let outcome = s.db.as_ref().and_then(|db_arc| {
-            db_arc
-                .lock()
-                .ok()
-                .map(|db| db.update_secret_metadata(s.secret_store.as_ref(), record, None))
-        });
-        if let Some(res) = outcome {
-            match res {
+        job =
+            s.db.clone()
+                .map(|db| (db, Arc::clone(&s.secret_store), record));
+    });
+    let Some((db, store, record)) = job else {
+        return;
+    };
+    run_keychain_task(
+        move || db.update_secret_metadata(store.as_ref(), record, None),
+        |res| {
+            state().update(|s| match res {
                 Ok(saved) => {
                     s.secrets_error = None;
                     s.secrets_feedback = Some(format!("Updated sharing for '{}'.", saved.name));
@@ -12717,36 +12890,41 @@ pub fn update_app_secret_sharing(id: &str, sharing: Sharing) {
                 Err(err) => {
                     s.secrets_error = Some(err.to_string());
                 }
-            }
-        }
-    });
+            })
+        },
+    );
 }
 
+/// Deletes a secret, and its Keychain item on a worker thread.
 pub fn delete_secret_by_id(id: &str) {
-    state().update(|s| {
+    let id = id.to_owned();
+    let job = state().with_untracked(|s| {
         if s.demo_mode {
-            return;
+            return None;
         }
         let name = s
             .secrets
             .iter()
             .find(|r| r.id == id)
             .map(|r| r.name.clone())
-            .unwrap_or_else(|| id.to_owned());
-        let outcome = s.db.as_ref().and_then(|db_arc| {
-            db_arc
-                .lock()
-                .ok()
-                .map(|db| db.delete_secret(s.secret_store.as_ref(), id))
-        });
-        if let Some(res) = outcome {
-            match res {
+            .unwrap_or_else(|| id.clone());
+        s.db.clone()
+            .map(|db| (db, Arc::clone(&s.secret_store), name))
+    });
+    let Some((db, store, name)) = job else {
+        return;
+    };
+    let deleting = id.clone();
+    run_keychain_task(
+        move || db.delete_secret(store.as_ref(), &deleting),
+        move |res| {
+            state().update(|s| match res {
                 Ok(_) => {
                     // Unlink from any project GitHub PAT reference.
                     let affected_projects: Vec<String> = s
                         .project_settings
                         .iter()
-                        .filter(|(_, ps)| ps.github_pat_id.as_deref() == Some(id))
+                        .filter(|(_, ps)| ps.github_pat_id.as_deref() == Some(id.as_str()))
                         .map(|(k, _)| k.clone())
                         .collect();
                     for pname in affected_projects {
@@ -12774,9 +12952,9 @@ pub fn delete_secret_by_id(id: &str) {
                     s.secrets_error = Some(err.to_string());
                     s.project_settings_error = Some(err.to_string());
                 }
-            }
-        }
-    });
+            })
+        },
+    );
 }
 
 pub fn toggle_project_exclude_app_secret(secret_id: &str) {
@@ -12808,23 +12986,42 @@ fn migrate_secrets_after_path_change(db: &ProjectDatabase, store: &dyn SecretSto
     }
 }
 
+/// Finishes a confirmed database path change on a worker thread: runs the plaintext secrets
+/// migration held back meanwhile, then, for a database that was moved, the Keychain deletions
+/// held back with it.
+fn finish_database_path_change_in_background(sweep: bool) {
+    let job = state().with_untracked(|s| {
+        s.db.as_ref()
+            .map(|db| (Arc::clone(db), Arc::clone(&s.secret_store)))
+    });
+    let Some((db, store)) = job else {
+        return;
+    };
+    run_keychain_task(
+        move || {
+            match db.lock() {
+                Ok(guard) => migrate_secrets_after_path_change(&guard, store.as_ref()),
+                Err(_) => log::error!(
+                    target: "bruk::secrets",
+                    "secrets.migration_failed err=could not lock database"
+                ),
+            }
+            if sweep {
+                sweep_tombstones(&db, store.as_ref());
+            }
+        },
+        |()| state().update(AppState::refresh_secrets_state),
+    );
+}
+
+/// Records that this database was moved, keeping its Keychain items, then finishes the secrets
+/// migration and Keychain cleanup held back meanwhile on a worker thread.
 pub fn confirm_database_moved() {
+    let mut confirmed = false;
     state().update(|s| {
-        let outcome = s.db.as_ref().and_then(|db_arc| {
-            db_arc.lock().ok().map(|db| {
-                let res = db.confirm_database_moved();
-                if res.is_ok() {
-                    migrate_secrets_after_path_change(&db, s.secret_store.as_ref());
-                    if let Err(err) = db.sweep_secret_tombstones(s.secret_store.as_ref(), false) {
-                        log::warn!(
-                            target: "bruk::secrets",
-                            "secrets.sweep_tombstones_failed err={err}"
-                        );
-                    }
-                }
-                res
-            })
-        });
+        let outcome =
+            s.db.as_ref()
+                .and_then(|db_arc| db_arc.lock().ok().map(|db| db.confirm_database_moved()));
         if let Some(res) = outcome {
             match res {
                 Ok(()) => {
@@ -12839,6 +13036,7 @@ pub fn confirm_database_moved() {
                     close_notifications(cleared);
                     s.sync_inbox_selection_and_drafts();
                     s.refresh_secrets_state();
+                    confirmed = true;
                 }
                 Err(err) => {
                     log::error!(
@@ -12850,19 +13048,20 @@ pub fn confirm_database_moved() {
             }
         }
     });
+    if confirmed {
+        finish_database_path_change_in_background(true);
+    }
 }
 
+/// Gives this cloned database a Keychain namespace of its own, then finishes the secrets
+/// migration held back meanwhile on a worker thread.
 pub fn confirm_database_cloned() {
+    let mut confirmed = false;
     state().update(|s| {
-        let outcome = s.db.as_ref().and_then(|db_arc| {
-            db_arc.lock().ok().map(|db| {
-                let res = db.confirm_database_cloned();
-                if res.is_ok() {
-                    migrate_secrets_after_path_change(&db, s.secret_store.as_ref());
-                }
-                res
-            })
-        });
+        let outcome = s
+            .db
+            .as_ref()
+            .and_then(|db_arc| db_arc.lock().ok().map(|db| db.confirm_database_cloned()));
         if let Some(res) = outcome {
             match res {
                 Ok(_) => {
@@ -12879,6 +13078,7 @@ pub fn confirm_database_cloned() {
                     close_notifications(cleared);
                     s.sync_inbox_selection_and_drafts();
                     s.refresh_secrets_state();
+                    confirmed = true;
                 }
                 Err(err) => {
                     log::error!(
@@ -12890,6 +13090,9 @@ pub fn confirm_database_cloned() {
             }
         }
     });
+    if confirmed {
+        finish_database_path_change_in_background(false);
+    }
 }
 
 pub fn delete_legacy_databases_now() {
@@ -12967,58 +13170,62 @@ pub fn set_one_password_desktop_account(account: &str) {
     });
 }
 
-pub fn set_one_password_service_account_token(raw_token: &str) -> bool {
-    let mut ok = false;
+/// Saves the 1Password service account token in the Keychain on a worker thread, then runs
+/// `on_saved` once it's saved.
+pub fn set_one_password_service_account_token(raw_token: &str, on_saved: impl FnOnce() + 'static) {
+    let mut job = None;
     state().update(|s| {
         if s.demo_mode {
             s.secrets_error = Some("Disable Demo Mode to save a 1Password token.".to_owned());
             return;
         }
-        let secret = SecretString::from(raw_token.trim().to_owned());
-        let Some(db_arc) = s.db.as_ref() else {
+        let Some(db) = s.db.clone() else {
             s.secrets_error = Some("Database unavailable.".to_owned());
             return;
         };
-        let existing_id = s
+        let target = match s
             .preferences
             .secrets
             .one_password
             .service_account_secret_id
-            .clone();
-        let res = db_arc.lock().ok().map(|db| {
-            if let Some(id) = existing_id.as_deref() {
-                db.replace_keychain_secret(s.secret_store.as_ref(), id, &secret, None)
-            } else {
-                let record = SecretRecord::new_keychain(
-                    "1Password Service Account Token",
-                    SecretKind::Internal {
-                        purpose: InternalPurpose::ManagerAuth {
-                            manager: ONE_PASSWORD_MANAGER_ID.to_owned(),
-                        },
+            .clone()
+        {
+            Some(id) => KeychainTarget::Replace(id),
+            None => KeychainTarget::Create(SecretRecord::new_keychain(
+                "1Password Service Account Token",
+                SecretKind::Internal {
+                    purpose: InternalPurpose::ManagerAuth {
+                        manager: ONE_PASSWORD_MANAGER_ID.to_owned(),
                     },
-                    current_unix_seconds(),
-                );
-                db.create_keychain_secret(s.secret_store.as_ref(), record, &secret, None)
-            }
-        });
-        match res {
-            Some(Ok(saved)) => {
+                },
+                current_unix_seconds(),
+            )),
+        };
+        job = Some((db, Arc::clone(&s.secret_store), target));
+    });
+    let Some((db, store, target)) = job else {
+        return;
+    };
+    let secret = SecretString::from(raw_token.trim().to_owned());
+    run_keychain_save(
+        "one-password-service-account-token".to_owned(),
+        move || target.save(&db, store.as_ref(), &secret, None),
+        |s, res| match res {
+            Ok(saved) => {
                 s.preferences.secrets.one_password.service_account_secret_id = Some(saved.id);
                 s.secrets_error = None;
                 s.secrets_feedback =
                     Some("Saved 1Password service account token in Keychain.".to_owned());
                 s.persist_preferences();
-                ok = true;
+                true
             }
-            Some(Err(err)) => {
+            Err(err) => {
                 s.secrets_error = Some(err.to_string());
+                false
             }
-            None => {
-                s.secrets_error = Some("Could not lock database.".to_owned());
-            }
-        }
-    });
-    ok
+        },
+        on_saved,
+    );
 }
 
 pub fn test_one_password_connection_async() {
@@ -13144,9 +13351,12 @@ pub fn upsert_command_manager(config: CommandManagerConfig) -> bool {
     ok
 }
 
+/// Removes a command manager; the secrets its auth variables read, and their Keychain items, are
+/// deleted on a worker thread.
 pub fn remove_command_manager(id: &str) {
+    let mut removed_auth: Vec<SecretId> = Vec::new();
     state().update(|s| {
-        let removed_auth: Vec<SecretId> = s
+        removed_auth = s
             .preferences
             .secrets
             .command_managers
@@ -13158,23 +13368,11 @@ pub fn remove_command_manager(id: &str) {
             .secrets
             .command_managers
             .retain(|m| m.id != id);
-        if !s.demo_mode
-            && let Some(db_arc) = s.db.as_ref()
-            && let Ok(db) = db_arc.lock()
-        {
-            for secret_id in removed_auth {
-                if let Err(err) = db.delete_secret(s.secret_store.as_ref(), &secret_id) {
-                    log::warn!(
-                        target: "bruk::secrets",
-                        "secrets.delete_failed secret_id={secret_id} err={err}"
-                    );
-                }
-            }
-        }
         s.secrets_error = None;
         s.secrets_feedback = Some(format!("Removed command manager '{id}'."));
         s.persist_preferences();
     });
+    delete_secrets_in_background(removed_auth);
 }
 
 pub fn available_secret_managers() -> Vec<(ManagerId, String)> {

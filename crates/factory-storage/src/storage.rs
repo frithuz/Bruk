@@ -5,6 +5,7 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
@@ -1352,47 +1353,6 @@ impl ProjectDatabase {
         Ok(affected > 0)
     }
 
-    /// Two-store consistent **Create** for a Keychain-backed secret (§5):
-    /// 1. Insert SQLite row as `needs_value` (verifying cross-store uniqueness)
-    /// 2. Write Keychain item + read back & verify exact byte equality
-    /// 3. Mark SQLite row `ready` (+ `preview` if char len >= 12)
-    ///
-    /// On Keychain error, rolls back the `needs_value` row.
-    pub fn create_keychain_secret(
-        &self,
-        store: &dyn SecretStore,
-        mut record: SecretRecord,
-        value: &SecretString,
-        project_name: Option<&str>,
-    ) -> Result<SecretRecord, StorageError> {
-        validate_secret_value(value.expose_secret()).map_err(StorageError::Secret)?;
-        record.source = SecretSource::Keychain;
-        record.state = SecretState::NeedsValue;
-        record.preview = None;
-        record.validate().map_err(StorageError::Secret)?;
-
-        let instance_id = self.ensure_db_instance_id()?;
-        self.insert_secret_row(&record)?;
-
-        let account_key = keychain_account_key(&instance_id, &record.id);
-        let label = keychain_item_label(&record, project_name);
-        if let Err(err) = write_and_verify(store, &account_key, &label, value) {
-            if let Err(rollback) = self.delete_secret_row_only(&record.id) {
-                log::warn!(
-                    "db.secret_rollback_failed secret_id={} err={rollback}",
-                    record.id
-                );
-            }
-            return Err(StorageError::Secret(err.to_string()));
-        }
-
-        record.state = SecretState::Ready;
-        record.preview = compute_preview(value.expose_secret());
-        record.updated_at = current_unix_seconds();
-        self.update_secret_row(&record)?;
-        Ok(record)
-    }
-
     /// Creates a manager-backed secret (1Password or generic Command Manager).
     pub fn create_manager_secret(
         &self,
@@ -1405,102 +1365,44 @@ impl ProjectDatabase {
         Ok(record)
     }
 
-    /// Two-store consistent **Replace** for an existing Keychain secret (§5):
-    /// Writes and verifies the Keychain item FIRST without flipping a working `ready` secret to
-    /// `needs_value`. If the user cancels or Keychain fails, the existing secret stays intact.
-    pub fn replace_keychain_secret(
+    /// In one SQLite transaction, deletes the `secrets` row and, when `account_key` is given,
+    /// inserts `(id, account_key)` into `secret_tombstones`. Returns whether a row was deleted.
+    fn delete_secret_row_with_tombstone(
         &self,
-        store: &dyn SecretStore,
         id: &str,
-        new_value: &SecretString,
-        project_name: Option<&str>,
-    ) -> Result<SecretRecord, StorageError> {
-        validate_secret_value(new_value.expose_secret()).map_err(StorageError::Secret)?;
-        let mut record = self
-            .get_secret(id)?
-            .ok_or_else(|| StorageError::Secret(format!("secret '{id}' not found")))?;
-        let instance_id = self.ensure_db_instance_id()?;
-        let account_key = keychain_account_key(&instance_id, &record.id);
-        let label = keychain_item_label(&record, project_name);
-
-        // Write & verify Keychain FIRST; SQLite row remains untouched on failure!
-        write_and_verify(store, &account_key, &label, new_value)
-            .map_err(|err| StorageError::Secret(err.to_string()))?;
-
-        record.source = SecretSource::Keychain;
-        record.state = SecretState::Ready;
-        record.preview = compute_preview(new_value.expose_secret());
-        record.updated_at = current_unix_seconds();
-        self.update_secret_row(&record)?;
-        Ok(record)
-    }
-
-    /// Updates metadata (name, sharing, exposure, description, manager source) and best-effort
-    /// updates the Keychain `kSecAttrLabel` if Keychain-backed.
-    pub fn update_secret_metadata(
-        &self,
-        store: &dyn SecretStore,
-        mut record: SecretRecord,
-        project_name: Option<&str>,
-    ) -> Result<SecretRecord, StorageError> {
-        record.updated_at = current_unix_seconds();
-        self.update_secret_row(&record)?;
-        if matches!(record.source, SecretSource::Keychain) {
-            let instance_id = self.ensure_db_instance_id()?;
-            let account_key = keychain_account_key(&instance_id, &record.id);
-            let label = keychain_item_label(&record, project_name);
-            let _ = store.update_label(&account_key, &label);
-        }
-        Ok(record)
-    }
-
-    /// Two-store consistent **Delete** (§5):
-    /// In one SQLite transaction, deletes the `secrets` row and inserts `(id, account_key)` into
-    /// `secret_tombstones` (even when `state == 'needs_value'`), then deletes the Keychain item
-    /// and clears the tombstone.
-    pub fn delete_secret(&self, store: &dyn SecretStore, id: &str) -> Result<bool, StorageError> {
-        let Some(record) = self.get_secret(id)? else {
-            return Ok(false);
-        };
-        let instance_id = self.ensure_db_instance_id()?;
-        let needs_tombstone = matches!(record.source, SecretSource::Keychain);
-        let account_key = keychain_account_key(&instance_id, &record.id);
-
+        account_key: Option<&str>,
+    ) -> Result<bool, StorageError> {
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let tx_res = (|| -> Result<bool, StorageError> {
             let affected = self
                 .conn
                 .execute("DELETE FROM secrets WHERE id = ?1", params![id])?;
-            if affected > 0 && needs_tombstone {
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO secret_tombstones (id, account_key) VALUES (?1, ?2)",
-                    params![id, account_key],
-                )?;
+            if affected > 0
+                && let Some(account_key) = account_key
+            {
+                self.add_tombstone(id, account_key)?;
             }
             Ok(affected > 0)
         })();
-
-        let deleted = match tx_res {
-            Ok(d) => {
+        match tx_res {
+            Ok(deleted) => {
                 self.conn.execute_batch("COMMIT")?;
-                d
+                Ok(deleted)
             }
             Err(err) => {
                 let _ = self.conn.execute_batch("ROLLBACK");
-                return Err(err);
+                Err(err)
             }
-        };
-
-        // A tombstone left behind is retried by the next launch sweep.
-        if deleted
-            && needs_tombstone
-            && store.delete(&account_key).is_ok()
-            && let Err(err) = self.delete_tombstone(id)
-        {
-            log::warn!("db.delete_tombstone_failed secret_id={id} err={err}");
         }
+    }
 
-        Ok(deleted)
+    /// Records that the Keychain item `account_key` of secret `id` is to be deleted.
+    fn add_tombstone(&self, id: &str, account_key: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO secret_tombstones (id, account_key) VALUES (?1, ?2)",
+            params![id, account_key],
+        )?;
+        Ok(())
     }
 
     /// Lists outstanding Keychain deletion tombstones `(secret_id, account_key)`.
@@ -1521,41 +1423,6 @@ impl ProjectDatabase {
         self.conn
             .execute("DELETE FROM secret_tombstones WHERE id = ?1", params![id])?;
         Ok(())
-    }
-
-    /// Launch sweep retrying outstanding tombstones (§5).
-    /// Skips when no tombstones exist, when store is unavailable/locked, when `store.is_memory()`
-    /// (unless `allow_memory`), or when a database path change has not yet been confirmed.
-    pub fn sweep_secret_tombstones(
-        &self,
-        store: &dyn SecretStore,
-        allow_memory: bool,
-    ) -> Result<usize, StorageError> {
-        let tombstones = self.list_tombstones()?;
-        if tombstones.is_empty() {
-            return Ok(0);
-        }
-        if !store.status().is_available() || (!allow_memory && store.is_memory()) {
-            return Ok(0);
-        }
-        if self.check_database_path_change()?.is_some() {
-            return Ok(0);
-        }
-        let mut swept = 0usize;
-        let total = tombstones.len();
-        for (id, account_key) in tombstones {
-            match store.delete(&account_key) {
-                Ok(()) => {
-                    self.delete_tombstone(&id)?;
-                    swept += 1;
-                }
-                Err(err) => {
-                    log::warn!("db.sweep_tombstone_failed secret_id={id} err={err}");
-                }
-            }
-        }
-        log::info!("db.sweep_tombstones total={total} swept={swept}");
-        Ok(swept)
     }
 
     /// Flushes batched `last_used_at` timestamp updates into SQLite.
@@ -1880,6 +1747,250 @@ impl ProjectDatabase {
              VACUUM;",
         )?;
         Ok(())
+    }
+}
+
+/// Two-store secret operations, which keep a secret's SQLite row and its Keychain item consistent
+/// (§5). They run on a [`ProjectDatabase`] used directly, or on one shared behind a [`Mutex`]:
+/// then the lock is held for each SQLite step only and released before the Keychain is touched, so
+/// a slow Keychain, or one waiting on the user at a prompt, never keeps the rest of Bruk from the
+/// database.
+pub trait TwoStoreSecrets {
+    /// Runs one SQLite step of a two-store operation with the database to itself.
+    fn sqlite_step<T>(
+        &self,
+        step: impl FnOnce(&ProjectDatabase) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError>;
+
+    /// Two-store consistent **Create** for a Keychain-backed secret (§5):
+    /// 1. Insert SQLite row as `needs_value` (verifying cross-store uniqueness)
+    /// 2. Write Keychain item + read back & verify exact byte equality
+    /// 3. Mark SQLite row `ready` (+ `preview` if char len >= 12)
+    ///
+    /// On Keychain error, rolls back the `needs_value` row. A row deleted while its Keychain
+    /// item was written has the item deleted again, and the create fails.
+    fn create_keychain_secret(
+        &self,
+        store: &dyn SecretStore,
+        mut record: SecretRecord,
+        value: &SecretString,
+        project_name: Option<&str>,
+    ) -> Result<SecretRecord, StorageError> {
+        validate_secret_value(value.expose_secret()).map_err(StorageError::Secret)?;
+        record.source = SecretSource::Keychain;
+        record.state = SecretState::NeedsValue;
+        record.preview = None;
+        record.validate().map_err(StorageError::Secret)?;
+
+        let instance_id = self.sqlite_step(|db| {
+            let instance_id = db.ensure_db_instance_id()?;
+            db.insert_secret_row(&record)?;
+            Ok(instance_id)
+        })?;
+
+        let account_key = keychain_account_key(&instance_id, &record.id);
+        let label = keychain_item_label(&record, project_name);
+        if let Err(err) = write_and_verify(store, &account_key, &label, value) {
+            if let Err(rollback) = self.sqlite_step(|db| db.delete_secret_row_only(&record.id)) {
+                log::warn!(
+                    "db.secret_rollback_failed secret_id={} err={rollback}",
+                    record.id
+                );
+            }
+            return Err(StorageError::Secret(err.to_string()));
+        }
+
+        record.state = SecretState::Ready;
+        record.preview = compute_preview(value.expose_secret());
+        record.updated_at = current_unix_seconds();
+        let saved = self.sqlite_step(|db| {
+            if db.get_secret(&record.id)?.is_none() {
+                db.add_tombstone(&record.id, &account_key)?;
+                return Ok(false);
+            }
+            db.update_secret_row(&record)?;
+            Ok(true)
+        })?;
+        if !saved {
+            delete_tombstoned_item(self, store, &record.id, &account_key);
+            return Err(StorageError::Secret(format!(
+                "secret '{}' was deleted before its value was saved",
+                record.name
+            )));
+        }
+        Ok(record)
+    }
+
+    /// Two-store consistent **Replace** for an existing Keychain secret (§5):
+    /// Writes and verifies the Keychain item FIRST without flipping a working `ready` secret to
+    /// `needs_value`. If the user cancels or Keychain fails, the existing secret stays intact. A
+    /// secret deleted while its new value was written has the item deleted again, and the
+    /// replace fails.
+    fn replace_keychain_secret(
+        &self,
+        store: &dyn SecretStore,
+        id: &str,
+        new_value: &SecretString,
+        project_name: Option<&str>,
+    ) -> Result<SecretRecord, StorageError> {
+        validate_secret_value(new_value.expose_secret()).map_err(StorageError::Secret)?;
+        let (record, instance_id) = self.sqlite_step(|db| {
+            let record = db
+                .get_secret(id)?
+                .ok_or_else(|| StorageError::Secret(format!("secret '{id}' not found")))?;
+            Ok((record, db.ensure_db_instance_id()?))
+        })?;
+        let account_key = keychain_account_key(&instance_id, &record.id);
+        let label = keychain_item_label(&record, project_name);
+
+        // Write & verify Keychain FIRST; SQLite row remains untouched on failure!
+        write_and_verify(store, &account_key, &label, new_value)
+            .map_err(|err| StorageError::Secret(err.to_string()))?;
+
+        let preview = compute_preview(new_value.expose_secret());
+        let saved = self.sqlite_step(|db| {
+            // The row as it is now, which may have changed while the Keychain was written.
+            let Some(mut record) = db.get_secret(id)? else {
+                db.add_tombstone(id, &account_key)?;
+                return Ok(None);
+            };
+            record.source = SecretSource::Keychain;
+            record.state = SecretState::Ready;
+            record.preview = preview;
+            record.updated_at = current_unix_seconds();
+            db.update_secret_row(&record)?;
+            Ok(Some(record))
+        })?;
+        match saved {
+            Some(record) => Ok(record),
+            None => {
+                delete_tombstoned_item(self, store, id, &account_key);
+                Err(StorageError::Secret(format!("secret '{id}' not found")))
+            }
+        }
+    }
+
+    /// Updates metadata (name, sharing, exposure, description, manager source) and best-effort
+    /// updates the Keychain `kSecAttrLabel` if Keychain-backed.
+    fn update_secret_metadata(
+        &self,
+        store: &dyn SecretStore,
+        mut record: SecretRecord,
+        project_name: Option<&str>,
+    ) -> Result<SecretRecord, StorageError> {
+        record.updated_at = current_unix_seconds();
+        let instance_id = self.sqlite_step(|db| {
+            db.update_secret_row(&record)?;
+            if matches!(record.source, SecretSource::Keychain) {
+                db.ensure_db_instance_id().map(Some)
+            } else {
+                Ok(None)
+            }
+        })?;
+        if let Some(instance_id) = instance_id {
+            let account_key = keychain_account_key(&instance_id, &record.id);
+            let label = keychain_item_label(&record, project_name);
+            let _ = store.update_label(&account_key, &label);
+        }
+        Ok(record)
+    }
+
+    /// Two-store consistent **Delete** (§5):
+    /// In one SQLite transaction, deletes the `secrets` row and inserts `(id, account_key)` into
+    /// `secret_tombstones` (even when `state == 'needs_value'`), then deletes the Keychain item
+    /// and clears the tombstone.
+    fn delete_secret(&self, store: &dyn SecretStore, id: &str) -> Result<bool, StorageError> {
+        let removed = self.sqlite_step(|db| {
+            let Some(record) = db.get_secret(id)? else {
+                return Ok(None);
+            };
+            let instance_id = db.ensure_db_instance_id()?;
+            let account_key = matches!(record.source, SecretSource::Keychain)
+                .then(|| keychain_account_key(&instance_id, &record.id));
+            let deleted = db.delete_secret_row_with_tombstone(id, account_key.as_deref())?;
+            Ok(Some((deleted, account_key)))
+        })?;
+        let Some((deleted, account_key)) = removed else {
+            return Ok(false);
+        };
+        if deleted && let Some(account_key) = account_key {
+            delete_tombstoned_item(self, store, id, &account_key);
+        }
+        Ok(deleted)
+    }
+
+    /// Launch sweep retrying outstanding tombstones (§5).
+    /// Skips when no tombstones exist, when store is unavailable/locked, when `store.is_memory()`
+    /// (unless `allow_memory`), or when a database path change has not yet been confirmed.
+    fn sweep_secret_tombstones(
+        &self,
+        store: &dyn SecretStore,
+        allow_memory: bool,
+    ) -> Result<usize, StorageError> {
+        let tombstones = self.sqlite_step(|db| db.list_tombstones())?;
+        if tombstones.is_empty() {
+            return Ok(0);
+        }
+        if !store.status().is_available() || (!allow_memory && store.is_memory()) {
+            return Ok(0);
+        }
+        if self
+            .sqlite_step(|db| db.check_database_path_change())?
+            .is_some()
+        {
+            return Ok(0);
+        }
+        let mut swept = 0usize;
+        let total = tombstones.len();
+        for (id, account_key) in tombstones {
+            match store.delete(&account_key) {
+                Ok(()) => {
+                    self.sqlite_step(|db| db.delete_tombstone(&id))?;
+                    swept += 1;
+                }
+                Err(err) => {
+                    log::warn!("db.sweep_tombstone_failed secret_id={id} err={err}");
+                }
+            }
+        }
+        log::info!("db.sweep_tombstones total={total} swept={swept}");
+        Ok(swept)
+    }
+}
+
+impl TwoStoreSecrets for ProjectDatabase {
+    fn sqlite_step<T>(
+        &self,
+        step: impl FnOnce(&ProjectDatabase) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        step(self)
+    }
+}
+
+impl TwoStoreSecrets for Mutex<ProjectDatabase> {
+    fn sqlite_step<T>(
+        &self,
+        step: impl FnOnce(&ProjectDatabase) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let db = self
+            .lock()
+            .map_err(|_| StorageError::Secret("Could not lock database.".to_owned()))?;
+        step(&db)
+    }
+}
+
+/// Deletes the Keychain item of a secret whose row is gone and clears its tombstone. A tombstone
+/// the Keychain doesn't let it clear is retried by the next launch sweep.
+fn delete_tombstoned_item<D: TwoStoreSecrets + ?Sized>(
+    db: &D,
+    store: &dyn SecretStore,
+    id: &str,
+    account_key: &str,
+) {
+    if store.delete(account_key).is_ok()
+        && let Err(err) = db.sqlite_step(|db| db.delete_tombstone(id))
+    {
+        log::warn!("db.delete_tombstone_failed secret_id={id} err={err}");
     }
 }
 
@@ -2425,6 +2536,239 @@ mod tests {
         );
         assert_eq!(reopened.sweep_secret_tombstones(&store, true).unwrap(), 1);
         assert!(store.is_empty());
+    }
+
+    /// What [`LockProbeStore`] runs just before its next write.
+    type BeforeSet = Box<dyn FnOnce(&dyn SecretStore) + Send>;
+
+    /// A secret store that notes each call made while the shared database it's given is locked,
+    /// and can run something just before its next write, as another thread might.
+    struct LockProbeStore {
+        inner: factory_secrets::MemoryStore,
+        db: std::sync::Arc<Mutex<ProjectDatabase>>,
+        locked_calls: Mutex<Vec<&'static str>>,
+        before_next_set: Mutex<Option<BeforeSet>>,
+    }
+
+    impl LockProbeStore {
+        fn new(db: std::sync::Arc<Mutex<ProjectDatabase>>) -> Self {
+            Self {
+                inner: factory_secrets::MemoryStore::new(),
+                db,
+                locked_calls: Mutex::new(Vec::new()),
+                before_next_set: Mutex::new(None),
+            }
+        }
+
+        fn probe(&self, call: &'static str) {
+            if self.db.try_lock().is_err() {
+                self.locked_calls.lock().unwrap().push(call);
+            }
+        }
+
+        fn take_locked_calls(&self) -> Vec<&'static str> {
+            std::mem::take(&mut *self.locked_calls.lock().unwrap())
+        }
+
+        fn before_next_set(&self, run: impl FnOnce(&dyn SecretStore) + Send + 'static) {
+            *self.before_next_set.lock().unwrap() = Some(Box::new(run));
+        }
+    }
+
+    impl SecretStore for LockProbeStore {
+        fn status(&self) -> factory_secrets::StoreStatus {
+            self.probe("status");
+            self.inner.status()
+        }
+
+        fn get(
+            &self,
+            account_key: &str,
+        ) -> Result<Option<SecretString>, factory_secrets::SecretError> {
+            self.probe("get");
+            self.inner.get(account_key)
+        }
+
+        fn set(
+            &self,
+            account_key: &str,
+            label: &str,
+            value: &SecretString,
+        ) -> Result<(), factory_secrets::SecretError> {
+            self.probe("set");
+            let before = self.before_next_set.lock().unwrap().take();
+            if let Some(run) = before {
+                run(self);
+            }
+            self.inner.set(account_key, label, value)
+        }
+
+        fn update_label(
+            &self,
+            account_key: &str,
+            label: &str,
+        ) -> Result<(), factory_secrets::SecretError> {
+            self.probe("update_label");
+            self.inner.update_label(account_key, label)
+        }
+
+        fn delete(&self, account_key: &str) -> Result<(), factory_secrets::SecretError> {
+            self.probe("delete");
+            self.inner.delete(account_key)
+        }
+
+        fn is_memory(&self) -> bool {
+            true
+        }
+    }
+
+    fn app_env_secret(name: &str) -> SecretRecord {
+        SecretRecord::new_keychain(
+            name,
+            SecretKind::Env {
+                scope: EnvScope::App {
+                    shared_with: Sharing::AllProjects,
+                },
+                exposure: factory_secrets::Exposure::AgentAndSteps,
+            },
+            100,
+        )
+    }
+
+    #[test]
+    fn a_shared_database_is_unlocked_whenever_the_keychain_is_used() {
+        let temp = TempDir::new().unwrap();
+        let db = std::sync::Arc::new(Mutex::new(
+            ProjectDatabase::open(temp.path().join("bruk.db")).unwrap(),
+        ));
+        let project = db
+            .lock()
+            .unwrap()
+            .register_project("api", "/work/api", "main", "")
+            .unwrap();
+        let instance_id = db.lock().unwrap().ensure_db_instance_id().unwrap();
+        let store = LockProbeStore::new(std::sync::Arc::clone(&db));
+
+        // Used directly while locked, the database keeps the lock through Keychain calls.
+        let held = db
+            .lock()
+            .unwrap()
+            .create_keychain_secret(
+                &store,
+                app_env_secret("HELD_TOKEN"),
+                &SecretString::from("held-value-0000"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.take_locked_calls(), vec!["set", "get"]);
+        db.lock().unwrap().delete_secret(&store, &held.id).unwrap();
+        assert_eq!(store.take_locked_calls(), vec!["delete"]);
+
+        // Shared, it's locked only for each SQLite step.
+        let created = db
+            .create_keychain_secret(
+                &store,
+                app_env_secret("API_TOKEN"),
+                &SecretString::from("first-value-1234"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(created.state, SecretState::Ready);
+        let key = keychain_account_key(&instance_id, &created.id);
+        let replaced = db
+            .replace_keychain_secret(
+                &store,
+                &created.id,
+                &SecretString::from("second-value-5678"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(replaced.preview.as_deref(), Some("…5678"));
+        assert_eq!(
+            store.inner.get(&key).unwrap().unwrap().expose_secret(),
+            "second-value-5678"
+        );
+        let mut renamed = replaced;
+        renamed.name = "API_KEY".to_owned();
+        db.update_secret_metadata(&store, renamed, None).unwrap();
+        assert!(
+            store
+                .inner
+                .label_of(&key)
+                .is_some_and(|label| label.contains("API_KEY"))
+        );
+        assert!(db.delete_secret(&store, &created.id).unwrap());
+        assert!(store.inner.is_empty());
+
+        // A removed project's secrets are swept from the Keychain the same way.
+        db.create_keychain_secret(
+            &store,
+            SecretRecord::new_keychain(
+                "DEPLOY_KEY",
+                SecretKind::Env {
+                    scope: EnvScope::Project(project.id),
+                    exposure: factory_secrets::Exposure::AgentAndSteps,
+                },
+                100,
+            ),
+            &SecretString::from("deploy-value-0001"),
+            Some("api"),
+        )
+        .unwrap();
+        db.lock().unwrap().delete_project(project.id).unwrap();
+        assert_eq!(db.lock().unwrap().list_tombstones().unwrap().len(), 1);
+        assert_eq!(db.sweep_secret_tombstones(&store, true).unwrap(), 1);
+        assert!(store.inner.is_empty());
+        assert!(db.lock().unwrap().list_tombstones().unwrap().is_empty());
+
+        assert_eq!(store.take_locked_calls(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_secret_deleted_while_its_value_is_written_leaves_no_keychain_item() {
+        let temp = TempDir::new().unwrap();
+        let db = std::sync::Arc::new(Mutex::new(
+            ProjectDatabase::open(temp.path().join("bruk.db")).unwrap(),
+        ));
+        let store = LockProbeStore::new(std::sync::Arc::clone(&db));
+        let delete_first = |id: String| {
+            let db = std::sync::Arc::clone(&db);
+            move |store: &dyn SecretStore| assert!(db.delete_secret(store, &id).unwrap())
+        };
+
+        // Deleted while it's first saved.
+        let record = app_env_secret("NEW_TOKEN");
+        store.before_next_set(delete_first(record.id.clone()));
+        let err = db
+            .create_keychain_secret(&store, record, &SecretString::from("new-value-1234"), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("was deleted"), "{err}");
+        assert!(store.inner.is_empty());
+
+        // Deleted while its value is replaced.
+        let saved = db
+            .create_keychain_secret(
+                &store,
+                app_env_secret("OLD_TOKEN"),
+                &SecretString::from("old-value-1234"),
+                None,
+            )
+            .unwrap();
+        store.before_next_set(delete_first(saved.id.clone()));
+        let err = db
+            .replace_keychain_secret(
+                &store,
+                &saved.id,
+                &SecretString::from("next-value-5678"),
+                None,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+        assert!(store.inner.is_empty());
+
+        let db = db.lock().unwrap();
+        assert!(db.list_secrets().unwrap().is_empty());
+        assert!(db.list_tombstones().unwrap().is_empty());
     }
 
     #[test]

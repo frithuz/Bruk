@@ -16,4 +16,6 @@ pub use secrets_migration::{
     PathChangeResolution, delete_legacy_database_files, find_legacy_database_files,
     mcp_only_secrets_notice_body, migrate_plaintext_secrets, take_mcp_only_secrets_for_notice,
 };
-pub use storage::{PersistedChatUsage, PersistedWorkflowRun, ProjectDatabase, StorageError};
+pub use storage::{
+    PersistedChatUsage, PersistedWorkflowRun, ProjectDatabase, StorageError, TwoStoreSecrets,
+};

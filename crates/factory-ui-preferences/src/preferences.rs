@@ -3012,6 +3012,7 @@ fn advanced_tab() -> impl IntoElement {
                             .child(preferences_feedback_caption())
                             .child(
                                 button()
+                                    .test_id("prefs-reset-defaults")
                                     .on_press(store::reset_preferences_to_defaults)
                                     .px(px(12.0))
                                     .py(px(6.0))

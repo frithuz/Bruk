@@ -390,15 +390,16 @@ fn app_env_secrets_card(
             } else {
                 Sharing::NoProjects
             };
-            let ok = if mgr == "keychain" {
-                store::create_app_keychain_secret(&name, &val, sharing)
-            } else {
-                store::create_app_manager_secret(&name, &mgr, &val, sharing)
+            // Once the Keychain is done, the form may be gone.
+            let saved = move || {
+                draft_name.try_set(String::new());
+                draft_value.try_set(String::new());
+                add_open.try_set(false);
             };
-            if ok {
-                draft_name.set(String::new());
-                draft_value.set(String::new());
-                add_open.set(false);
+            if mgr == "keychain" {
+                store::create_app_keychain_secret(&name, &val, sharing, saved);
+            } else if store::create_app_manager_secret(&name, &mgr, &val, sharing) {
+                saved();
             }
         };
 
@@ -795,10 +796,10 @@ fn app_secret_row(
                     "Save",
                     move || {
                         let val = draft_replace_value.get_untracked();
-                        if store::replace_secret_value(&save_id, &val) {
-                            draft_replace_value.set(String::new());
-                            replacing_id.set(None);
-                        }
+                        store::replace_secret_value(&save_id, &val, move || {
+                            draft_replace_value.try_set(String::new());
+                            replacing_id.try_set(None);
+                        });
                     },
                 )),
         );
@@ -971,10 +972,10 @@ fn internal_credentials_card(
                             "Save",
                             move || {
                                 let val = draft_replace_value.get_untracked();
-                                if store::replace_secret_value(&save_id, &val) {
-                                    draft_replace_value.set(String::new());
-                                    replacing_id.set(None);
-                                }
+                                store::replace_secret_value(&save_id, &val, move || {
+                                    draft_replace_value.try_set(String::new());
+                                    replacing_id.try_set(None);
+                                });
                             },
                         )),
                 );
@@ -1048,11 +1049,11 @@ fn internal_credentials_card(
                             move || {
                                 let name = draft_pat_name.get_untracked();
                                 let val = draft_pat_value.get_untracked();
-                                if store::create_github_pat_secret(&name, &val).is_some() {
-                                    draft_pat_name.set(String::new());
-                                    draft_pat_value.set(String::new());
-                                    add_pat_open.set(false);
-                                }
+                                store::create_github_pat_secret(&name, &val, move || {
+                                    draft_pat_name.try_set(String::new());
+                                    draft_pat_value.try_set(String::new());
+                                    add_pat_open.try_set(false);
+                                });
                             },
                         )),
                 ),
@@ -1264,10 +1265,10 @@ fn secret_managers_card(
                         "Save",
                         move || {
                             let val = draft_op_token.get_untracked();
-                            if store::set_one_password_service_account_token(&val) {
-                                draft_op_token.set(String::new());
-                                op_token_open.set(false);
-                            }
+                            store::set_one_password_service_account_token(&val, move || {
+                                draft_op_token.try_set(String::new());
+                                op_token_open.try_set(false);
+                            });
                         },
                     )),
             );
