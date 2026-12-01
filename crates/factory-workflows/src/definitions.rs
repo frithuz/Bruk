@@ -21,7 +21,7 @@ use std::{
     process::Command,
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use thiserror::Error;
 
 use factory_config::mcp::ProjectMcpState;
@@ -355,7 +355,10 @@ impl From<&AgentToolsPolicy> for factory_module_api::agent::ToolPolicy {
 }
 
 /// YAML frontmatter of `agents/<id>.md`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+///
+/// Keys it doesn't know load and are kept in `unknown` to be reported, not refused: other tools
+/// read these files too, and may have keys of their own.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct AgentFrontmatter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
@@ -373,8 +376,8 @@ struct AgentFrontmatter {
     reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sandbox: Option<ProjectSandboxMode>,
-    #[serde(default, skip_serializing_if = "AgentToolsPolicy::is_empty")]
-    tools: AgentToolsPolicy,
+    #[serde(default, skip_serializing_if = "AgentToolsFrontmatter::is_empty")]
+    tools: AgentToolsFrontmatter,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     skills: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -384,6 +387,30 @@ struct AgentFrontmatter {
     /// MCP servers this agent needs; when set, it gets only these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     mcp: Vec<String>,
+    /// From before the project's MCP file became the only MCP source; still read, and ignored.
+    #[serde(default, rename = "mcp_sources", skip_serializing)]
+    _mcp_sources: IgnoredAny,
+    /// Keys Bruk doesn't read.
+    #[serde(flatten, skip_serializing)]
+    unknown: BTreeMap<String, IgnoredAny>,
+}
+
+/// `tools:` in an agent's frontmatter: an [`AgentToolsPolicy`], and the keys under it Bruk
+/// doesn't read.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct AgentToolsFrontmatter {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    allow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deny: Vec<String>,
+    #[serde(flatten, skip_serializing)]
+    unknown: BTreeMap<String, IgnoredAny>,
+}
+
+impl AgentToolsFrontmatter {
+    fn is_empty(&self) -> bool {
+        self.allow.is_empty() && self.deny.is_empty()
+    }
 }
 
 /// Raw agent definition parsed from `agents/<id>.md`.
@@ -422,6 +449,19 @@ impl AgentDef {
         origin: DefinitionOrigin,
         source_path: &str,
     ) -> Result<Self, CatalogError> {
+        Self::parse_markdown_and_unknown_keys(fallback_id, raw, origin, source_path)
+            .map(|(agent, _)| agent)
+    }
+
+    /// [`Self::parse_markdown`], and the frontmatter keys Bruk doesn't read (`tools.<key>` for
+    /// one under `tools:`), which do nothing. They're returned to be reported rather than refused,
+    /// since other tools read these files too.
+    fn parse_markdown_and_unknown_keys(
+        fallback_id: &str,
+        raw: &str,
+        origin: DefinitionOrigin,
+        source_path: &str,
+    ) -> Result<(Self, Vec<String>), CatalogError> {
         let (yaml, body) = split_frontmatter(raw, source_path)?;
         let fm: AgentFrontmatter = if yaml.trim().is_empty() {
             AgentFrontmatter::default()
@@ -442,8 +482,18 @@ impl AgentDef {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| title_case_slug(&id));
+        let unknown_keys = fm
+            .unknown
+            .into_keys()
+            .chain(
+                fm.tools
+                    .unknown
+                    .into_keys()
+                    .map(|key| format!("tools.{key}")),
+            )
+            .collect();
 
-        Ok(Self {
+        let agent = Self {
             id,
             name,
             description: fm.description.trim().to_owned(),
@@ -461,14 +511,18 @@ impl AgentDef {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
             sandbox: fm.sandbox,
-            tools: fm.tools,
+            tools: AgentToolsPolicy {
+                allow: fm.tools.allow,
+                deny: fm.tools.deny,
+            },
             skills: dedup_strings(fm.skills),
             subagents: dedup_strings(fm.subagents),
             include_repo_instructions: fm.include_repo_instructions,
             mcp: dedup_strings(fm.mcp),
             instructions: body.trim().to_owned(),
             origin,
-        })
+        };
+        Ok((agent, unknown_keys))
     }
 
     /// Serializes this agent definition back to Markdown with YAML frontmatter.
@@ -482,11 +536,16 @@ impl AgentDef {
             model: self.model.clone(),
             reasoning_effort: self.reasoning_effort.clone(),
             sandbox: self.sandbox,
-            tools: self.tools.clone(),
+            tools: AgentToolsFrontmatter {
+                allow: self.tools.allow.clone(),
+                deny: self.tools.deny.clone(),
+                ..AgentToolsFrontmatter::default()
+            },
             skills: self.skills.clone(),
             subagents: self.subagents.clone(),
             include_repo_instructions: self.include_repo_instructions,
             mcp: self.mcp.clone(),
+            ..AgentFrontmatter::default()
         };
         let yaml = serde_saphyr::to_string(&fm)
             .map_err(|err| CatalogError::YamlSerialize(err.to_string()))?;
@@ -592,6 +651,7 @@ impl SkillDef {
 
 /// Workflow trigger configuration persisted in `workflows/<id>.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkflowTriggersDef {
     #[serde(default = "default_true")]
     pub work_queue: bool,
@@ -613,6 +673,7 @@ impl Default for WorkflowTriggersDef {
 
 /// Typed input parameter declaration on a workflow or composite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InputParamDef {
     #[serde(default = "default_input_type")]
     pub r#type: String,
@@ -626,6 +687,7 @@ pub struct InputParamDef {
 
 /// Exit condition evaluated after each loop iteration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LoopExitConditionDef {
     pub step: String,
     pub field: ExitField,
@@ -635,6 +697,7 @@ pub struct LoopExitConditionDef {
 
 /// Agent invocation step, run by the agent's module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentTaskStepDef {
     pub id: String,
     pub name: String,
@@ -664,6 +727,7 @@ pub struct AgentTaskStepDef {
 /// each value is rendered and set as that variable in the command's environment, where the
 /// command reads it as data (`"$PROMPT"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShellCommandStepDef {
     pub id: String,
     pub name: String,
@@ -674,6 +738,7 @@ pub struct ShellCommandStepDef {
 
 /// Human review / approval gate that suspends the run and posts to Inbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalGateStepDef {
     pub id: String,
     pub name: String,
@@ -683,6 +748,7 @@ pub struct ApprovalGateStepDef {
 
 /// Invocation of a reusable composite subgraph.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompositeStepDef {
     pub id: String,
     pub name: String,
@@ -693,6 +759,7 @@ pub struct CompositeStepDef {
 
 /// Repeat container wrapping one or more child steps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LoopNodeDef {
     pub id: String,
     pub name: String,
@@ -730,6 +797,7 @@ fn default_exhausted_action() -> LoopExhaustedAction {
 
 /// Posts a comment back to the linked GitHub issue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommentOnIssueStepDef {
     pub id: String,
     pub name: String,
@@ -739,6 +807,7 @@ pub struct CommentOnIssueStepDef {
 
 /// Updates labels / status on the linked issue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetIssueStatusStepDef {
     pub id: String,
     pub name: String,
@@ -750,6 +819,7 @@ pub struct SetIssueStatusStepDef {
 
 /// Opens a pull request via `gh pr create`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpenPullRequestStepDef {
     pub id: String,
     pub name: String,
@@ -763,6 +833,7 @@ pub struct OpenPullRequestStepDef {
 
 /// Conditional guard step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConditionStepDef {
     pub id: String,
     pub name: String,
@@ -816,20 +887,56 @@ impl WorkflowNodeDef {
 }
 
 /// Reusable multi-step subgraph loaded from `composites/<id>.yaml`.
+///
+/// It's read as a [`CompositeFile`], which refuses keys it doesn't know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "CompositeFile")]
 pub struct CompositeDef {
     pub id: String,
     pub name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub description: String,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, InputParamDef>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub outputs: BTreeMap<String, String>,
-    #[serde(default)]
     pub nodes: Vec<WorkflowNodeDef>,
     #[serde(skip)]
     pub origin: DefinitionOrigin,
+}
+
+/// The keys a composite file may have: [`CompositeDef`]'s, so a misspelt one fails to load
+/// instead of doing nothing.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompositeFile {
+    id: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    inputs: BTreeMap<String, InputParamDef>,
+    #[serde(default)]
+    outputs: BTreeMap<String, String>,
+    #[serde(default)]
+    nodes: Vec<WorkflowNodeDef>,
+    /// From before the project's MCP file became the only MCP source; still read, and ignored.
+    #[serde(default, rename = "mcp_sources")]
+    _mcp_sources: IgnoredAny,
+}
+
+impl From<CompositeFile> for CompositeDef {
+    fn from(file: CompositeFile) -> Self {
+        Self {
+            id: file.id,
+            name: file.name,
+            description: file.description,
+            inputs: file.inputs,
+            outputs: file.outputs,
+            nodes: file.nodes,
+            origin: DefinitionOrigin::default(),
+        }
+    }
 }
 
 impl CompositeDef {
@@ -869,22 +976,59 @@ impl CompositeDef {
 }
 
 /// Top-level workflow loaded from `workflows/<id>.yaml`.
+///
+/// It's read as a [`WorkflowFile`], which refuses keys it doesn't know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "WorkflowFile")]
 pub struct WorkflowDef {
     pub id: String,
     pub name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub description: String,
-    #[serde(default)]
     pub draft: bool,
-    #[serde(default)]
     pub triggers: WorkflowTriggersDef,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, InputParamDef>,
-    #[serde(default)]
     pub nodes: Vec<WorkflowNodeDef>,
     #[serde(skip)]
     pub origin: DefinitionOrigin,
+}
+
+/// The keys a workflow file may have: [`WorkflowDef`]'s, so a misspelt one fails to load
+/// instead of doing nothing.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkflowFile {
+    id: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    triggers: WorkflowTriggersDef,
+    #[serde(default)]
+    inputs: BTreeMap<String, InputParamDef>,
+    #[serde(default)]
+    nodes: Vec<WorkflowNodeDef>,
+    /// From before the project's MCP file became the only MCP source; still read, and ignored.
+    #[serde(default, rename = "mcp_sources")]
+    _mcp_sources: IgnoredAny,
+}
+
+impl From<WorkflowFile> for WorkflowDef {
+    fn from(file: WorkflowFile) -> Self {
+        Self {
+            id: file.id,
+            name: file.name,
+            description: file.description,
+            draft: file.draft,
+            triggers: file.triggers,
+            inputs: file.inputs,
+            nodes: file.nodes,
+            origin: DefinitionOrigin::default(),
+        }
+    }
 }
 
 impl WorkflowDef {
@@ -1135,8 +1279,14 @@ impl BrukCatalog {
     fn load_builtins(&mut self) {
         for &(id, raw) in BUILTIN_AGENT_FILES {
             let path = format!("builtin/agents/{id}.md");
-            let agent = AgentDef::parse_markdown(id, raw, DefinitionOrigin::BuiltIn, &path)
-                .expect("embedded builtin agent must be valid");
+            let (agent, unknown_keys) = AgentDef::parse_markdown_and_unknown_keys(
+                id,
+                raw,
+                DefinitionOrigin::BuiltIn,
+                &path,
+            )
+            .expect("embedded builtin agent must be valid");
+            self.push_unknown_agent_keys(&path, &unknown_keys);
             self.insert_agent(agent);
         }
         for &(id, raw) in BUILTIN_SKILL_FILES {
@@ -1170,13 +1320,16 @@ impl BrukCatalog {
             let fallback_id = file_stem_or_empty(&file_path);
             let display = file_path.display().to_string();
             match fs::read_to_string(&file_path) {
-                Ok(raw) => match AgentDef::parse_markdown(
+                Ok(raw) => match AgentDef::parse_markdown_and_unknown_keys(
                     &fallback_id,
                     &raw,
                     make_origin(file_path.clone()),
                     &display,
                 ) {
-                    Ok(agent) => self.insert_agent(agent),
+                    Ok((agent, unknown_keys)) => {
+                        self.push_unknown_agent_keys(&display, &unknown_keys);
+                        self.insert_agent(agent);
+                    }
                     Err(err) => self.load_diagnostics.push(CatalogDiagnostic {
                         severity: DiagnosticSeverity::Error,
                         subject: display,
@@ -1301,6 +1454,30 @@ impl BrukCatalog {
                 ),
             });
         }
+    }
+
+    /// Warns about the frontmatter keys in the agent file `subject` that Bruk doesn't read: they
+    /// do nothing, so each is a misspelt key or one only another tool reads.
+    fn push_unknown_agent_keys(&mut self, subject: &str, keys: &[String]) {
+        if keys.is_empty() {
+            return;
+        }
+        log::warn!("catalog.agent_unknown_keys path={subject} keys={keys:?}");
+        let quoted: Vec<String> = keys.iter().map(|key| format!("'{key}'")).collect();
+        self.load_diagnostics.push(CatalogDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            subject: subject.to_owned(),
+            message: format!(
+                "Bruk doesn't read {} in this agent's frontmatter, so {} nothing. Check for a \
+                 misspelling; a key meant for another tool can stay.",
+                quoted.join(", "),
+                if keys.len() == 1 {
+                    "it does"
+                } else {
+                    "they do"
+                }
+            ),
+        });
     }
 
     fn insert_agent(&mut self, agent: AgentDef) {
@@ -3173,5 +3350,166 @@ mod tests {
         let workflow: WorkflowDef = serde_saphyr::from_str(raw).unwrap();
 
         assert_eq!(invalid_step_ids(&workflow.nodes), ["Loop", "two words", ""]);
+    }
+
+    #[test]
+    fn workflows_and_composites_with_keys_bruk_does_not_read_do_not_load() {
+        // A misspelt key would do nothing, wherever it is in the file, so the file is refused.
+        let workflows = [
+            (
+                "node",
+                "id: wf\nname: Wf\nnode:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
+            ),
+            (
+                "issue_label",
+                "id: wf\nname: Wf\ntriggers:\n  ad_hoc: true\n  issue_label:\n    - bug\n",
+            ),
+            (
+                "requried",
+                "id: wf\nname: Wf\ninputs:\n  target:\n    type: string\n    requried: true\n",
+            ),
+            (
+                "promt",
+                "id: wf\nname: Wf\nnodes:\n  - kind: agent_task\n    id: plan\n    name: Plan\n    promt: Plan the fix\n",
+            ),
+            (
+                "max_attempt",
+                "id: wf\nname: Wf\nnodes:\n  - kind: loop\n    id: again\n    name: Again\n    max_attempt: 3\n",
+            ),
+            (
+                "timeout",
+                "id: wf\nname: Wf\nnodes:\n  - kind: loop\n    id: again\n    name: Again\n    steps:\n      - kind: shell_command\n        id: run\n        name: Run\n        command: \"true\"\n        timeout: 30\n",
+            ),
+            (
+                "message",
+                "id: wf\nname: Wf\nnodes:\n  - kind: loop\n    id: again\n    name: Again\n    fallback:\n      kind: comment_on_issue\n      id: report\n      name: Report\n      message: Gave up\n",
+            ),
+            (
+                "when",
+                "id: wf\nname: Wf\nnodes:\n  - kind: loop\n    id: again\n    name: Again\n    exit_conditions:\n      - step: run\n        field: exit_code\n        operator: equals\n        expected: \"0\"\n        when: always\n",
+            ),
+        ];
+        for (key, raw) in workflows {
+            let workflow = WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml");
+            assert!(
+                matches!(
+                    &workflow,
+                    Err(CatalogError::YamlParse { message, .. })
+                        if message.contains(&format!("unknown field `{key}`"))
+                ),
+                "{key}: {workflow:?}"
+            );
+        }
+        let composites = [
+            ("output", "id: comp\nname: Comp\noutput:\n  result: done\n"),
+            (
+                "titel",
+                "id: comp\nname: Comp\nnodes:\n  - kind: open_pull_request\n    id: pr\n    name: Open PR\n    titel: Fix\n",
+            ),
+        ];
+        for (key, raw) in composites {
+            let composite =
+                CompositeDef::parse_yaml("comp", raw, DefinitionOrigin::BuiltIn, "comp.yaml");
+            assert!(
+                matches!(
+                    &composite,
+                    Err(CatalogError::YamlParse { message, .. })
+                        if message.contains(&format!("unknown field `{key}`"))
+                ),
+                "{key}: {composite:?}"
+            );
+        }
+
+        // `mcp_sources` is from before the project's file became the only MCP source; it still
+        // loads, and does nothing.
+        let composite = CompositeDef::parse_yaml(
+            "comp",
+            "id: comp\nname: Comp\nmcp_sources: project\nnodes: []\n",
+            DefinitionOrigin::BuiltIn,
+            "comp.yaml",
+        )
+        .unwrap();
+        assert!(!composite.to_yaml().unwrap().contains("mcp_sources"));
+
+        // A project file like that is reported, and the rest of the catalog loads.
+        let temp = TempDir::new().unwrap();
+        let workflows = temp
+            .path()
+            .join(BRUK_CONFIG_DIR)
+            .join(BRUK_WORKFLOWS_SUBDIR);
+        fs::create_dir_all(&workflows).unwrap();
+        fs::write(
+            workflows.join("typo.yaml"),
+            "id: typo\nname: Typo\nnodes:\n  - kind: agent_task\n    id: plan\n    name: Plan\n    agnet: planner\n    prompt: Plan the fix\n",
+        )
+        .unwrap();
+        let catalog = BrukCatalog::load_for_project(temp.path());
+        assert!(catalog.resolve_workflow("typo").is_none());
+        assert!(catalog.resolve_workflow("fix-issue").is_some());
+        assert!(
+            catalog
+                .load_diagnostics
+                .iter()
+                .any(|d| d.severity == DiagnosticSeverity::Error
+                    && d.subject.ends_with("typo.yaml")
+                    && d.message.contains("unknown field `agnet`")),
+            "{:?}",
+            catalog.load_diagnostics
+        );
+    }
+
+    #[test]
+    fn agent_frontmatter_keys_bruk_does_not_read_are_reported_and_the_agent_still_loads() {
+        // Other tools read agent files too, so a key Bruk doesn't know is a warning, not a refusal.
+        let temp = TempDir::new().unwrap();
+        let agents = temp.path().join(BRUK_CONFIG_DIR).join(BRUK_AGENTS_SUBDIR);
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(
+            agents.join("auditor.md"),
+            "---\nid: auditor\nmodle: opus\ncolor: red\nmcp_sources: project\ntools:\n  alow:\n    - Bash\n  deny:\n    - Write\n---\nAudit.\n",
+        )
+        .unwrap();
+        fs::write(
+            agents.join("tidy.md"),
+            "---\nid: tidy\nmodel: sonnet\n---\nTidy.\n",
+        )
+        .unwrap();
+
+        let catalog = BrukCatalog::load_for_project(temp.path());
+
+        let auditor = catalog.resolve_agent("auditor").unwrap();
+        assert_eq!(auditor.model, None);
+        assert!(auditor.tools.allow.is_empty());
+        assert_eq!(auditor.tools.deny, ["Write"]);
+        assert_eq!(auditor.instructions, "Audit.");
+        assert_eq!(
+            catalog.resolve_agent("tidy").unwrap().model.as_deref(),
+            Some("sonnet")
+        );
+        // `mcp_sources` is from before the project's file became the only MCP source, so it
+        // isn't reported.
+        let [warning] = catalog.load_diagnostics.as_slice() else {
+            panic!("expected one warning, got {:?}", catalog.load_diagnostics);
+        };
+        assert_eq!(warning.severity, DiagnosticSeverity::Warning);
+        assert!(warning.subject.ends_with("auditor.md"), "{warning:?}");
+        assert!(
+            warning
+                .message
+                .contains("'color', 'modle', 'tools.alow' in this agent's frontmatter"),
+            "{warning:?}"
+        );
+
+        // Saving writes only the keys Bruk reads.
+        let markdown = catalog.raw_agent("auditor").unwrap().to_markdown().unwrap();
+        let (saved, unknown_keys) = AgentDef::parse_markdown_and_unknown_keys(
+            "auditor",
+            &markdown,
+            DefinitionOrigin::BuiltIn,
+            "auditor.md",
+        )
+        .unwrap();
+        assert_eq!(unknown_keys, Vec::<String>::new(), "{markdown}");
+        assert_eq!(saved.tools.deny, ["Write"]);
     }
 }
