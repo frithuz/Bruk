@@ -870,4 +870,34 @@ mod tests {
         );
         assert_eq!(tokens.total(), usage.total_tokens());
     }
+
+    /// An image over the inline limit goes as a link to the file, even to an agent that takes
+    /// images; one at the limit goes inline.
+    #[test]
+    fn only_images_up_to_the_inline_limit_go_inline() {
+        use crate::chat_attachment::INLINE_IMAGE_MAX_BYTES;
+
+        let takes = PromptCapabilities::new()
+            .with_images(true)
+            .with_embedded_resources(true);
+        let path = std::path::PathBuf::from("/chats/chat-1/attachments/shot.png");
+        let image = |size_bytes: u64| ChatAttachment {
+            name: "shot.png".to_owned(),
+            path: path.clone(),
+            mime_type: "image/png".to_owned(),
+            size_bytes,
+        };
+
+        assert_eq!(
+            attachment_content(&image(INLINE_IMAGE_MAX_BYTES), &takes),
+            PromptContent::image(&path, "image/png")
+        );
+        assert_eq!(
+            attachment_content(&image(INLINE_IMAGE_MAX_BYTES + 1), &takes),
+            PromptContent::File {
+                path: path.clone(),
+                mime_type: Some("image/png".to_owned()),
+            }
+        );
+    }
 }

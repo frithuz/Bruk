@@ -204,6 +204,7 @@ struct Config {
     hanging_mcp_server: Option<String>,
     terminal_login: Option<TerminalLogin>,
     stderr_on_start: Vec<String>,
+    refused_options: Vec<String>,
     turn: TurnHandler,
 }
 
@@ -222,6 +223,8 @@ struct World {
     next_session: u64,
     received: Vec<(String, Value)>,
     cancelled_requests: Vec<Value>,
+    /// The stdout of the process that last opened each session, by session id.
+    session_outputs: HashMap<String, Arc<Pipe>>,
 }
 
 struct Inner {
@@ -312,6 +315,7 @@ impl FakeAcpAgent {
                     hanging_mcp_server: None,
                     terminal_login: None,
                     stderr_on_start: Vec::new(),
+                    refused_options: Vec::new(),
                     turn: Arc::new(echo),
                 }),
                 world: Mutex::default(),
@@ -446,6 +450,29 @@ impl FakeAcpAgent {
 
     pub fn is_signed_in(&self) -> bool {
         lock(&self.inner.world).authenticated
+    }
+
+    /// From now on, `session/set_config_option` for `option_id` fails, as an agent that won't
+    /// leave a mode it switched itself into.
+    pub fn refuse_option(&self, option_id: impl Into<String>) {
+        lock(&self.inner.config)
+            .refused_options
+            .push(option_id.into());
+    }
+
+    /// Sends a `session/update` with this `update` object for `session_id` now, from the process
+    /// that last opened the session, as an agent that reports something between turns does (more
+    /// text after a turn's answer, say).
+    pub fn send_update(&self, session_id: &str, update: Value) {
+        let out = lock(&self.inner.world)
+            .session_outputs
+            .get(session_id)
+            .cloned()
+            .expect("no process opened the session");
+        out.json(&json!({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": { "sessionId": session_id, "update": update },
+        }));
     }
 
     /// A context whose process service is this agent, and whose log is [`FakeAcpAgent::log`].
@@ -1054,7 +1081,7 @@ impl Proc {
             }
             "session/new" => self.new_session(&config, id, &params),
             "session/load" | "session/resume" => self.reopen(&config, method, id, &params),
-            "session/set_config_option" => self.set_option(id, &params),
+            "session/set_config_option" => self.set_option(&config, id, &params),
             "session/set_mode" => {
                 let session_id = params["sessionId"].as_str().unwrap_or_default();
                 let mode = params["modeId"].as_str().map(str::to_owned);
@@ -1227,6 +1254,9 @@ impl Proc {
             world.next_session += 1;
             let session_id = format!("sess-{}", world.next_session);
             world.sessions.insert(session_id.clone(), record.clone());
+            world
+                .session_outputs
+                .insert(session_id.clone(), self.out.clone());
             session_id
         };
         self.notice_mcp_server(config, &session_id, &servers);
@@ -1274,7 +1304,11 @@ impl Proc {
                 .cloned()
                 .unwrap_or_default();
             session.mode = None;
-            session.clone()
+            let record = session.clone();
+            world
+                .session_outputs
+                .insert(session_id.clone(), self.out.clone());
+            record
         };
         let servers = Self::server_names(params);
         self.notice_mcp_server(config, &session_id, &servers);
@@ -1306,10 +1340,17 @@ impl Proc {
         self.respond(id, Self::session_answer(config, None, &record));
     }
 
-    fn set_option(&self, id: &Value, params: &Value) {
+    fn set_option(&self, config: &Config, id: &Value, params: &Value) {
         let session_id = params["sessionId"].as_str().unwrap_or_default();
         let option_id = params["configId"].as_str().unwrap_or_default();
         let value = params["value"].clone();
+        if config
+            .refused_options
+            .iter()
+            .any(|refused| refused == option_id)
+        {
+            return self.fail(id, -32603, &format!("{option_id} can't be changed now"));
+        }
         let mut world = self.world();
         let Some(session) = world.sessions.get_mut(session_id) else {
             drop(world);

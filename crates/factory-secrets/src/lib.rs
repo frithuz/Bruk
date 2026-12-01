@@ -603,6 +603,21 @@ mod tests {
         );
     }
 
+    /// Previews count characters, not bytes: eleven 4-byte characters are still too short,
+    /// and a longer value of multibyte characters keeps its last four whole (BRUK-33).
+    #[test]
+    fn secret_preview_counts_characters_not_bytes() {
+        assert_eq!(compute_preview(&"🔑".repeat(11)), None);
+        assert_eq!(
+            compute_preview(&"🔑".repeat(12)),
+            Some("…🔑🔑🔑🔑".to_owned())
+        );
+        assert_eq!(
+            compute_preview("ключ-доступа-7ф9ж"),
+            Some("…7ф9ж".to_owned())
+        );
+    }
+
     #[test]
     fn manager_auth_rejects_manager_source_to_prevent_cycles() {
         let record = SecretRecord {

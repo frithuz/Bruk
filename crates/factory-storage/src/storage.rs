@@ -955,6 +955,13 @@ impl ProjectDatabase {
         Ok(())
     }
 
+    /// Saves application preferences exactly as `json`, for tests of preferences saved by older
+    /// versions.
+    #[cfg(test)]
+    pub(crate) fn save_preferences_json(&self, json: &str) -> Result<(), StorageError> {
+        self.set_app_setting_raw(PREFERENCES_KEY, json)
+    }
+
     /// Saves per-project settings as JSON in SQLite.
     pub fn save_project_settings(
         &self,
@@ -3850,6 +3857,53 @@ mod tests {
 
         assert_eq!(fs::read(&legacy).unwrap(), before);
         assert!(!partial_copy_path(&destination).exists());
+        let copy = ProjectDatabase::open(&destination).unwrap();
+        assert_eq!(copy.list_projects().unwrap()[0].name, "legacy-api");
+    }
+
+    /// The source is opened read-only: a connection that could write would checkpoint the
+    /// source's WAL into it as it closed, and delete the `-wal`.
+    #[test]
+    fn copying_leaves_a_source_with_uncheckpointed_wal_frames_as_it_was() {
+        let temp = TempDir::new().unwrap();
+        let live = temp.path().join("live");
+        let legacy = temp.path().join("old").join("factory.db");
+        let legacy_wal = temp.path().join("old").join("factory.db-wal");
+        fs::create_dir_all(&live).unwrap();
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        {
+            let writer = Connection::open(live.join("factory.db")).unwrap();
+            writer
+                .execute_batch(
+                    "PRAGMA journal_mode = WAL;
+                     CREATE TABLE projects (
+                         id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                         name           TEXT NOT NULL,
+                         root_path      TEXT NOT NULL UNIQUE,
+                         default_branch TEXT NOT NULL DEFAULT 'main',
+                         description    TEXT NOT NULL DEFAULT '',
+                         created_at     INTEGER NOT NULL DEFAULT (unixepoch())
+                     );
+                     INSERT INTO projects (name, root_path) VALUES ('legacy-api', '/work/legacy-api');",
+                )
+                .unwrap();
+            // Taken while the writer is open, so its frames aren't checkpointed yet, and with
+            // no connection open to the copy.
+            fs::copy(live.join("factory.db"), &legacy).unwrap();
+            fs::copy(live.join("factory.db-wal"), &legacy_wal).unwrap();
+        }
+        let before = fs::read(&legacy).unwrap();
+        let wal_before = fs::read(&legacy_wal).unwrap();
+        assert!(!wal_before.is_empty());
+
+        let destination = temp.path().join("Bruk").join("bruk.db");
+        ProjectDatabase::copy_database(&legacy, &destination).unwrap();
+
+        assert!(fs::read(&legacy).unwrap() == before, "the source changed");
+        assert!(
+            fs::read(&legacy_wal).unwrap() == wal_before,
+            "the source's WAL changed"
+        );
         let copy = ProjectDatabase::open(&destination).unwrap();
         assert_eq!(copy.list_projects().unwrap()[0].name, "legacy-api");
     }

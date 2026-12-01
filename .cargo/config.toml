@@ -1,0 +1,11 @@
+# Environment for everything Cargo runs in this workspace: tests, `cargo run`, build scripts.
+[env]
+# Keep git off this machine's global and system config, so tests (and the app and agents
+# they start, which inherit this) don't pick up the developer's identity, commit signing,
+# hooks, credential helpers, `init.defaultBranch` or diff settings. A test that needs a
+# setting makes it in its own repository. `force` wins over values already in the shell.
+#
+# `cargo run` gets this too, so an app started that way commits and pushes without your git
+# setup; `task run` builds with Cargo and starts the binary itself, which keeps it.
+GIT_CONFIG_GLOBAL = { value = "/dev/null", force = true }
+GIT_CONFIG_NOSYSTEM = { value = "1", force = true }

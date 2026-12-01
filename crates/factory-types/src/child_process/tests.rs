@@ -62,6 +62,32 @@ fn kill_stray(pid: u32) {
     }
 }
 
+/// `.cargo/config.toml` keeps git in every test, and in everything a test starts (the app's
+/// own git calls, agents), off this machine's global and system git config.
+#[test]
+fn tests_run_git_without_this_machines_global_or_system_config() {
+    assert_eq!(
+        std::env::var("GIT_CONFIG_GLOBAL").as_deref(),
+        Ok("/dev/null")
+    );
+    assert_eq!(std::env::var("GIT_CONFIG_NOSYSTEM").as_deref(), Ok("1"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let output = ChildCommand::new("git")
+        .args(["config", "--list", "--show-origin"])
+        .current_dir(dir.path())
+        // Not even a repository the temporary folder happens to sit in.
+        .env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap())
+        .run()
+        .unwrap();
+    assert!(output.success(), "{}", output.stderr_text());
+    assert_eq!(
+        output.stdout_text(),
+        "",
+        "git read config from this machine"
+    );
+}
+
 #[test]
 fn run_collects_output_and_the_exit_code() {
     let output = sh("printf out; printf err >&2; exit 3").run().unwrap();
@@ -411,4 +437,37 @@ fn a_login_shell_that_prints_no_path_is_an_error() {
     let shell = fake_shell(dir.path(), "echo 'not a shell' >&2; exit 2");
     let err = query(&shell, PROMPTLY).unwrap_err();
     assert!(err.reason.contains("not a shell"), "{err}");
+}
+
+#[test]
+fn a_child_started_in_a_new_session_leads_it() {
+    let child = ChildCommand::new("/bin/sleep")
+        .arg("30")
+        .new_session()
+        .spawn_piped()
+        .unwrap();
+    let pid = libc::pid_t::try_from(child.pid()).unwrap();
+    // SAFETY: plain syscalls on our own child, which hasn't been reaped.
+    let (session, group) = unsafe { (libc::getsid(pid), libc::getpgid(pid)) };
+    assert_eq!(
+        session, pid,
+        "a session of its own leaves it without a controlling terminal"
+    );
+    assert_eq!(group, pid);
+}
+
+/// A leader that dies on `SIGTERM` stays unreaped until the `SIGKILL` that follows is sent, even
+/// once its handle is dropped, so what in its group ignored `SIGTERM` is still killed. The grace
+/// is left at its default so the handle is surely dropped before the `SIGKILL` is due.
+#[test]
+fn the_group_is_still_killed_when_its_leader_died_on_sigterm_and_was_dropped() {
+    let mut child = sh(r#"/bin/sh -c 'trap "" TERM; echo $$; exec sleep 30' & wait"#)
+        .spawn_piped()
+        .unwrap();
+    let stubborn: u32 = first_line(&mut child).parse().unwrap();
+    child.terminate();
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+    assert!(alive(stubborn), "it ignores SIGTERM");
+    drop(child);
+    assert!(gone(stubborn), "the process that ignored SIGTERM survived");
 }

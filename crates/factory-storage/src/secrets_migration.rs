@@ -899,6 +899,80 @@ mod tests {
         );
     }
 
+    /// Bruk's old app-wide MCP servers (Preferences › Modules) go like a project's: their inline
+    /// tokens leave transcripts, the notice names them, and preferences no longer have them.
+    #[test]
+    fn app_wide_mcp_servers_are_dropped_with_their_tokens_scrubbed_and_named() {
+        let temp = TempDir::new().unwrap();
+        let db = ProjectDatabase::open(temp.path().join("bruk.db")).unwrap();
+        let store = MemoryStore::new();
+        let project = db.register_project("api", "/tmp/api", "main", "").unwrap();
+
+        // Saving no longer writes the old list, so the preferences are saved as an older Bruk
+        // left them.
+        let legacy_servers = vec![McpServerDef {
+            name: "sentry".to_owned(),
+            transport: McpTransport::Stdio {
+                command: "npx".to_owned(),
+                args: vec!["-y".to_owned(), "sentry-mcp".to_owned()],
+                env: [(
+                    "SENTRY_AUTH_TOKEN".to_owned(),
+                    "sntrys_app_inline_token_123456".to_owned(),
+                )]
+                .into_iter()
+                .collect(),
+            },
+            disabled: false,
+        }];
+        let mut prefs_json = serde_json::to_value(AppPreferences::empty()).unwrap();
+        prefs_json["modules"]["mcp_servers"] = serde_json::to_value(&legacy_servers).unwrap();
+        db.save_preferences_json(&prefs_json.to_string()).unwrap();
+        assert_eq!(
+            db.load_preferences()
+                .unwrap()
+                .unwrap()
+                .modules
+                .legacy_mcp_servers,
+            legacy_servers
+        );
+
+        let mut chat = ChatSession::new(
+            "chat-1".to_owned(),
+            project.id,
+            "api".to_owned(),
+            AgentProviderId::from_static("claude"),
+            None,
+            None,
+            ProjectSandboxMode::WorkspaceWrite,
+            100,
+        );
+        chat.entries.push(ChatEntry::Assistant {
+            text: "Using sntrys_app_inline_token_123456 now".to_owned(),
+            streaming: false,
+        });
+        db.save_chat_session(&chat).unwrap();
+
+        let report = migrate_plaintext_secrets(&db, &store, false, true).unwrap();
+        assert!(report.disk_cleanup_completed);
+        assert_eq!(report.removed_mcp_servers, ["sentry"]);
+        assert!(report.rotation_notice_body().contains(": sentry."));
+        assert_eq!(report.scrubbed_records, 1);
+
+        let ChatEntry::Assistant { text, .. } = &db.list_chat_sessions().unwrap()[0].entries[0]
+        else {
+            panic!("expected assistant entry");
+        };
+        assert_eq!(text, "Using [secret:SENTRY_SENTRY_AUTH_TOKEN] now");
+        assert!(
+            db.load_preferences()
+                .unwrap()
+                .unwrap()
+                .modules
+                .legacy_mcp_servers
+                .is_empty()
+        );
+    }
+
     fn project_env_kind(project_id: ProjectId) -> SecretKind {
         SecretKind::Env {
             scope: EnvScope::Project(project_id),

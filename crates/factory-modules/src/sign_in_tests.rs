@@ -717,6 +717,81 @@ fn a_typed_key_is_redacted_and_only_safe_pages_are_opened() {
 }
 
 #[test]
+fn a_typed_key_is_redacted_from_the_signed_in_status() {
+    const KEY: &str = "sk-proj-SECRET0123456789";
+    let script: Arc<Script> = Arc::new(|request, _events, _cancel| {
+        let key = request.secret_input.as_ref().unwrap().expose().to_owned();
+        Ok(AuthStatus::SignedIn {
+            method_id: Some("api-key".into()),
+            account_label: Some(format!("Key {key}")),
+            plan: None,
+            shared_machine_wide: false,
+            linked_login: false,
+        })
+    });
+    let host = start(
+        "scripted",
+        Arc::new(Scripted(script)),
+        Duration::from_secs(1),
+    );
+    let status = host
+        .sign_in(
+            "scripted",
+            SignInRequest::new("api-key").with_secret_input(KEY),
+            &RecordingAuthEvents::new(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    match status {
+        AuthStatus::SignedIn {
+            account_label: Some(label),
+            ..
+        } => {
+            assert!(label.starts_with("Key "), "{label}");
+            assert!(!label.contains(KEY), "{label}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A page Bruk couldn't open the browser for is passed on unopened, with a line saying so, for
+/// the user to open themselves.
+#[test]
+fn a_page_the_browser_couldnt_open_is_passed_on_unopened_with_why() {
+    let script: Arc<Script> = Arc::new(|_request, events, _cancel| {
+        events.emit(AuthEvent::open_url(GOOGLE_URL));
+        Ok(AuthStatus::signed_in())
+    });
+    let host = start(
+        "scripted",
+        Arc::new(Scripted(script)),
+        Duration::from_secs(1),
+    );
+    host.set_browser_opener(Some(Arc::new(|_url: &str| -> Result<(), String> {
+        Err("no default browser".to_owned())
+    })));
+    let events = RecordingAuthEvents::new();
+    host.sign_in(
+        "scripted",
+        SignInRequest::new("browser"),
+        &events,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        events.events(),
+        [
+            AuthEvent::open_url(GOOGLE_URL),
+            AuthEvent::Status {
+                message: "Bruk couldn't open your browser (no default browser). Open the link to \
+                          sign in."
+                    .into()
+            },
+        ]
+    );
+}
+
+#[test]
 fn without_an_opener_pages_are_passed_on_for_the_caller_to_open() {
     let script: Arc<Script> = Arc::new(|_request, events, _cancel| {
         events.emit(AuthEvent::open_url(GOOGLE_URL));

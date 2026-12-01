@@ -1232,6 +1232,32 @@ mod tests {
         assert!(settings.remove_env_var(env_id));
     }
 
+    /// Masks keep whole characters: a token or secret of multibyte characters neither panics
+    /// nor shows part of a character (BRUK-33).
+    #[test]
+    fn token_and_secret_masks_count_characters_not_bytes() {
+        let mut settings =
+            ProjectSettings::for_project("api-gateway", "/workspace/api-gateway", "main");
+
+        settings.set_github_token("ghp_🔑🔑🔑🔑x").unwrap();
+        assert_eq!(settings.github_token_last4.as_deref(), Some("🔑🔑🔑x"));
+        settings.set_github_token("🔑🔑").unwrap();
+        assert_eq!(settings.github_token_last4.as_deref(), Some("🔑🔑"));
+
+        settings.add_env_var("SHORT_SECRET", "🔑🔑", true).unwrap();
+        assert_eq!(
+            settings.env_vars.last().unwrap().display_value(),
+            "••••••••"
+        );
+        settings
+            .add_env_var("LONG_SECRET", "пароль-ab𝄞𝄞", true)
+            .unwrap();
+        assert_eq!(
+            settings.env_vars.last().unwrap().display_value(),
+            "••••••••••••ab𝄞𝄞"
+        );
+    }
+
     #[test]
     fn supports_optional_github_search_filters_and_assignee_or_multi_clause_intake_rules() {
         let mut settings = ProjectSettings::empty("my-service", "/repo/my-service", "main");

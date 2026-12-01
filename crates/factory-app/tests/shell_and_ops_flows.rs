@@ -77,6 +77,62 @@ fn dashboard_landing_page_renders_reference_metrics_and_interactive_controls() {
         .unwrap();
 }
 
+/// Outside Demo Mode the period buttons step back through the weeks Bruk recorded runs in, as
+/// far as the oldest.
+#[test]
+fn dashboard_period_buttons_step_back_to_a_recorded_run_outside_demo_mode() {
+    const RUN: &str = "Release notes #3";
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("billing-api", "/workspace/billing-api", "main", "")
+            .unwrap();
+        let started_at = factory_core::current_unix_seconds() - 8 * 24 * 60 * 60;
+        db.save_workflow_run(&factory_core::PersistedWorkflowRun {
+            id: "run-3".to_owned(),
+            project_id: project.id,
+            project_name: "billing-api".to_owned(),
+            workflow_id: "release-notes".to_owned(),
+            workflow_name: "Release notes".to_owned(),
+            run_number: 3,
+            status: factory_core::RunExecutionState::Succeeded,
+            provider: "Claude".to_owned(),
+            issue_number: None,
+            branch_name: "agent/release-notes".to_owned(),
+            total_tokens: 1_200_000,
+            total_cost_micros: 4_000_000,
+            duration_ms: 600_000,
+            summary: "Wrote the release notes".to_owned(),
+            view: factory_core::WorkflowRunViewData::empty("billing-api", "Release notes"),
+            started_at,
+            finished_at: Some(started_at + 600),
+        })
+        .unwrap();
+    }
+
+    let mut app = start_with_db(db_path);
+    app.wait_for("This week").unwrap();
+    assert!(!app.screen().shows(RUN));
+
+    // Eight days ago was last week, or the week before when today is a Monday.
+    app.press("role:button[Previous period]").unwrap();
+    app.wait_for("Last week").unwrap();
+    if !app.screen().shows(RUN) {
+        app.press("role:button[Previous period]").unwrap();
+        app.wait_for("2 weeks ago").unwrap();
+    }
+    assert!(app.screen().shows(RUN));
+    assert!(app.screen().shows("1 succeeded · 0 failed"));
+    // Nothing was recorded before it.
+    assert!(
+        !app.screen()
+            .enabled("role:button[Previous period]")
+            .unwrap()
+    );
+}
+
 #[test]
 fn inbox_view_updates_sidebar_badges() {
     let temp = TempDir::new().unwrap();

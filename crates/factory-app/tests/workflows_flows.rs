@@ -1085,6 +1085,13 @@ exit 0
             "Couldn't start #102: Could not resolve workflow 'Triage new issues' for 'billing-api'",
         )
         .unwrap();
+        // Nothing runs, so #102 has no run number (the list shows items in Needs setup too).
+        app.press("role:button[List]").unwrap();
+        app.wait_for("id:wq-list-row-102").unwrap();
+        assert!(app.screen().shows("Triage new issues"));
+        assert!(!app.screen().shows("Triage new issues · run #2"));
+        app.press("role:button[Board]").unwrap();
+        app.wait_for("id:wq-card-101").unwrap();
     }
 
     // Confirm `gh` received both the issue search and `issue edit --add-label agent-working`.
@@ -1299,6 +1306,16 @@ fn stopping_queued_work_stops_its_run_and_labels_only_the_github_issue() {
     });
     app.press("id:wq-inspector-stop").unwrap();
     app.wait_for("Stopped 'Release prep' by operator").unwrap();
+
+    // Starting the stopped ad-hoc item again links its run to no issue and labels nothing.
+    std::fs::remove_file(started("release-prep")).unwrap();
+    app.press("id:wq-inspector-start-now").unwrap();
+    app.wait_for("Release prep · run #3").unwrap();
+    wait_until("Release prep's step to start again", || {
+        started("release-prep").exists()
+    });
+    app.press("id:wq-inspector-stop").unwrap();
+    app.wait_for("Stopped 'Release prep' by operator").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert_eq!(
         label_edits(),
@@ -1432,6 +1449,105 @@ fn github_intake_supports_optional_assignee_and_search_filter_rules() {
         .unwrap();
     assert!(app.screen().shows("Outside contributor's fix"));
     assert!(!app.screen().shows("doesn't match the intake rules"));
+}
+
+/// A sync that read only part of GitHub's list says so and takes nothing out of Ready for agents:
+/// an issue missing from the part it read may only be past where reading stopped.
+#[cfg(unix)]
+#[test]
+fn an_incomplete_issue_list_says_so_and_leaves_ready_work_in_place() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    // Fake `gh` CLI answering GitHub's issue search with whatever search.json holds.
+    let search = temp.path().join("search.json");
+    let answer_search = |incomplete_results: bool, numbers: &[u32]| {
+        let items: Vec<_> = [
+            (101, "Retry webhook timeouts", "alice", "MEMBER"),
+            (102, "Audit billing metrics", "bob", "COLLABORATOR"),
+        ]
+        .into_iter()
+        .filter(|(number, ..)| numbers.contains(number))
+        .map(|(number, title, login, association)| {
+            serde_json::json!({
+                "number": number, "title": title, "body": "",
+                "labels": [{"name": "agent-ready"}], "user": {"login": login},
+                "author_association": association, "state": "open",
+                "html_url": format!("https://github.com/acme/billing-api/issues/{number}")
+            })
+        })
+        .collect();
+        // A search that gave up counts every match but returns only some of them.
+        let total_count = if incomplete_results { 2 } else { items.len() };
+        std::fs::write(
+            &search,
+            serde_json::json!({
+                "total_count": total_count,
+                "incomplete_results": incomplete_results,
+                "items": items
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_fake_cli(
+        &bin_dir,
+        "gh",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"api\" ]; then\n  cat '{}'\nfi\nexit 0\n",
+            search.display()
+        ),
+    );
+
+    let mut app = start_with_db_and_path_env(db_path, bin_dir.as_os_str().to_owned());
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "billing-api").unwrap();
+    app.type_text("text:Repository path", "/workspace/billing-api")
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'billing-api'").unwrap();
+
+    // Every open issue labeled agent-ready goes to Fix issue; the first sync reads both.
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("billing-api · Issues & intake").unwrap();
+    app.type_text("id:ps-github-repo", "acme/billing-api")
+        .unwrap();
+    app.press("id:ps-add-filter-btn").unwrap();
+    app.wait_for("id:ps-filter-value").unwrap();
+    app.type_text("id:ps-filter-value", "agent-ready").unwrap();
+    app.press("id:ps-filter-save").unwrap();
+    app.wait_for("Query: label:agent-ready").unwrap();
+    app.type_text("id:ps-fallback-workflow", "Fix issue")
+        .unwrap();
+    answer_search(false, &[101, 102]);
+    app.press("id:ps-github-sync-btn").unwrap();
+    app.wait_for("Synced acme/billing-api — 2 open (2 ready, 2 newly queued, 0 unmatched)")
+        .unwrap();
+
+    // GitHub gives up partway: #102 isn't in what was read, but it stays in Ready for agents.
+    answer_search(true, &[101]);
+    app.press("id:ps-github-sync-btn").unwrap();
+    app.wait_for(
+        "Synced acme/billing-api — 1 open (2 ready, 0 unmatched) · only part of the list was read, so nothing left Ready for agents",
+    )
+    .unwrap();
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("billing-api · GitHub Issues · acme/billing-api")
+        .unwrap();
+    assert!(app.screen().shows("Retry webhook timeouts"));
+    assert!(app.screen().shows("Audit billing metrics"));
+
+    // A complete list without #102 does take it out.
+    answer_search(false, &[101]);
+    app.press("id:wq-header-sync").unwrap();
+    app.wait_for("Synced acme/billing-api — 1 open (1 ready, 0 unmatched)")
+        .unwrap();
+    assert!(app.screen().shows("Retry webhook timeouts"));
+    assert!(!app.screen().shows("Audit billing metrics"));
 }
 
 #[test]
@@ -1632,6 +1748,52 @@ fn real_workflow_run_executes_shell_and_approval_gate_via_inbox_and_persists_to_
     assert_eq!(runs[0].status, factory_core::RunExecutionState::Succeeded);
 }
 
+/// Approving a review gate from the run header answers the gate's Inbox item too, so the Inbox
+/// offers only the gate the run waits at next, and approving there finishes the run.
+#[test]
+fn approving_a_gate_from_the_run_header_answers_its_inbox_item() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("runner-repo");
+
+    std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
+    std::fs::write(
+        repo_dir.join(".agents/bruk/workflows/two-gates.yaml"),
+        "id: two-gates\nname: Two Gates\ndescription: Runs a shell command then waits at two gates\ntriggers:\n  work_queue: false\n  ad_hoc: true\nnodes:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: echo built\n  - kind: approval_gate\n    id: first\n    name: First approval\n    prompt: Approve the build\n  - kind: approval_gate\n    id: second\n    name: Second approval\n    prompt: Approve the release\n",
+    )
+    .unwrap();
+
+    let mut app = start_with_db(db_path);
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "runner-repo").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'runner-repo'").unwrap();
+
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("Two Gates").unwrap();
+    app.press("id:wfo-row-two-gates").unwrap();
+    app.press("id:wfo-inspector-adhoc").unwrap();
+    app.wait_for("id:wfo-adhoc-input").unwrap();
+    app.type_text("id:wfo-adhoc-input", "Ship it").unwrap();
+    app.press("id:wfo-adhoc-start").unwrap();
+
+    // Approve the first gate from the run view.
+    app.wait_for("id:wf-approve-gate-btn").unwrap();
+    app.press("id:wf-approve-gate-btn").unwrap();
+    app.wait_for("Approve the release").unwrap();
+
+    // The Inbox offers the second gate only.
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for("Second approval").unwrap();
+    assert!(!app.screen().shows("First approval"));
+    app.press("id:inbox-approve-review").unwrap();
+    app.wait_for("Completed 'Two Gates' (3 steps)").unwrap();
+}
+
 #[test]
 fn two_runs_of_one_workflow_at_once_keep_their_own_gates_numbers_and_records() {
     let temp = TempDir::new().unwrap();
@@ -1799,4 +1961,30 @@ fn a_runs_worktree_goes_after_it_succeeds_and_stays_after_it_fails_by_default() 
         "a branch with no commits of its own goes: {branches}"
     );
     assert!(branches.contains(&failed.branch_name), "{branches}");
+}
+
+/// The startup sweep deletes run folders nothing touched for longer than Log retention, and
+/// leaves newer ones.
+#[cfg(unix)]
+#[test]
+fn startup_deletes_run_folders_older_than_log_retention_and_keeps_newer_ones() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let runs = temp.path().join("runs");
+    let (old_run, new_run) = (runs.join("old-run"), runs.join("new-run"));
+    for run in [&old_run, &new_run] {
+        std::fs::create_dir_all(run).unwrap();
+        std::fs::write(run.join("step-1.log"), "done\n").unwrap();
+    }
+    // Last touched longer ago than the longest Log retention, a year.
+    let long_ago =
+        std::time::SystemTime::now() - std::time::Duration::from_secs(400 * 24 * 60 * 60);
+    std::fs::File::open(&old_run)
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+
+    let _app = start_with_db(db_path);
+    wait_until("the old run folder to go", || !old_run.exists());
+    assert!(new_run.join("step-1.log").is_file());
 }

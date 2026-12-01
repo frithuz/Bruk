@@ -3369,7 +3369,7 @@ mod tests {
 
     /// A resolver with one "Agent and steps" secret for project 1, `API_KEY`, and the store
     /// that holds its value.
-    fn api_key_resolver(value: &str) -> (Arc<MemoryStore>, Arc<SecretResolver>) {
+    pub(crate) fn api_key_resolver(value: &str) -> (Arc<MemoryStore>, Arc<SecretResolver>) {
         let store = Arc::new(MemoryStore::new());
         store
             .set(
@@ -3401,7 +3401,7 @@ mod tests {
         (store, Arc::new(resolver))
     }
 
-    fn shell_step(id: &str, command: &str) -> WorkflowNodeDef {
+    pub(crate) fn shell_step(id: &str, command: &str) -> WorkflowNodeDef {
         WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
             id: id.to_owned(),
             name: id.to_owned(),
@@ -4373,5 +4373,207 @@ mod tests {
             Some(RunStepStatus::Stopped)
         );
         assert!(gone(sleeper), "gh's background process outlived Stop");
+    }
+
+    fn pr_step() -> WorkflowNodeDef {
+        WorkflowNodeDef::OpenPullRequest(OpenPullRequestStepDef {
+            id: "pr".to_owned(),
+            name: "Open PR".to_owned(),
+            title: "Fix status".to_owned(),
+            body: "Body".to_owned(),
+            draft: None,
+        })
+    }
+
+    /// Runs `nodes` and then a pull request step in `repo`, with git's `hook` in `hooks` hanging
+    /// once it starts, and stops the run as soon as the hook runs. Checks that Stop ended the run
+    /// and the hook promptly, and that `gh` was never called.
+    fn assert_stop_ends_a_hanging_git_hook(
+        root: &Path,
+        repo: &Path,
+        hooks: &Path,
+        hook: &str,
+        mut nodes: Vec<WorkflowNodeDef>,
+    ) {
+        let pid_file = root.join(format!("{hook}.pid"));
+        // `exec`, so the pid written is the process that hangs.
+        write_fake_cli(
+            hooks,
+            hook,
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        );
+        let bin = root.join("bin");
+        let gh_log = root.join("gh.log");
+        write_fake_cli(
+            &bin,
+            "gh",
+            &format!("#!/bin/sh\necho called >> '{}'\n", gh_log.display()),
+        );
+        nodes.push(pr_step());
+        let pr_index = nodes.len() - 1;
+        let mut req = tool_only_request(repo, nodes, root.join("rt"));
+        req.path_env = Some(bin.into_os_string());
+
+        let started = Instant::now();
+        let events = run_with(req, |control, event| {
+            if matches!(event, RunnerEvent::StepStarted { step_index, .. } if *step_index == pr_index)
+            {
+                read_pid(&pid_file);
+                control.stop();
+            }
+        });
+        let hanging = read_pid(&pid_file);
+
+        assert!(started.elapsed() < PROMPTLY, "took {:?}", started.elapsed());
+        assert_eq!(run_status(&events), Some(RunExecutionState::Stopped));
+        assert_eq!(
+            step_finished(&events, pr_index).map(|(status, _)| status),
+            Some(RunStepStatus::Stopped)
+        );
+        assert!(gone(hanging), "git's {hook} hook outlived Stop");
+        assert!(!gh_log.exists(), "gh was called after Stop");
+    }
+
+    #[test]
+    fn stopping_a_run_stops_a_pull_request_push_the_remote_never_answers() {
+        let temp = TempDir::new().unwrap();
+        let (origin, repo) = repo_with_origin(temp.path());
+        assert_stop_ends_a_hanging_git_hook(
+            temp.path(),
+            &repo,
+            &origin.join("hooks"),
+            "pre-receive",
+            Vec::new(),
+        );
+    }
+
+    #[test]
+    fn stopping_a_run_stops_a_pull_request_commit_that_hangs() {
+        let temp = TempDir::new().unwrap();
+        let (_origin, repo) = repo_with_origin(temp.path());
+        // The run's worktree uses the repository's hooks.
+        assert_stop_ends_a_hanging_git_hook(
+            temp.path(),
+            &repo,
+            &repo.join(".git/hooks"),
+            "pre-commit",
+            vec![shell_step("fix", "echo fixed > status.txt")],
+        );
+    }
+
+    unsafe extern "C" {
+        fn getsid(pid: i32) -> i32;
+    }
+
+    /// The session `pid` is in.
+    fn session_of(pid: u32) -> i32 {
+        let pid = i32::try_from(pid).unwrap();
+        // SAFETY: `getsid` takes a plain pid and only reads.
+        let session = unsafe { getsid(pid) };
+        assert!(session > 0, "no session for pid {pid}");
+        session
+    }
+
+    /// Shell lines that write the shell's pid to `<dir>/<name>.pid` and wait (for at most a
+    /// minute) until `<dir>/<name>.go` exists, so a test can look at the process while it runs.
+    fn hold_for_inspection(dir: &Path, name: &str) -> String {
+        format!(
+            "echo $$ > '{}'\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n",
+            dir.join(format!("{name}.pid")).display(),
+            dir.join(format!("{name}.go")).display(),
+        )
+    }
+
+    /// The pid and session of the process [`hold_for_inspection`] holds as `name`, which then
+    /// goes on.
+    fn inspect_held(dir: &Path, name: &str) -> (u32, i32) {
+        let pid = read_pid(&dir.join(format!("{name}.pid")));
+        let session = session_of(pid);
+        fs::write(dir.join(format!("{name}.go")), "").unwrap();
+        (pid, session)
+    }
+
+    /// In a session of its own the command has no controlling terminal, so nothing it starts can
+    /// wait on a prompt on the terminal Bruk was started from.
+    #[test]
+    fn a_shell_steps_command_runs_in_a_session_of_its_own() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let req = tool_only_request(
+            &repo,
+            vec![shell_step("held", &hold_for_inspection(temp.path(), "sh"))],
+            temp.path().join("rt"),
+        );
+
+        let mut held = None;
+        let events = run_with(req, |_, event| {
+            if matches!(event, RunnerEvent::StepStarted { step_index: 0, .. }) {
+                held = Some(inspect_held(temp.path(), "sh"));
+            }
+        });
+
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{events:#?}"
+        );
+        let (pid, session) = held.unwrap();
+        assert_ne!(
+            session,
+            session_of(std::process::id()),
+            "the shell step ran in Bruk's session"
+        );
+        assert_eq!(session, i32::try_from(pid).unwrap());
+    }
+
+    #[test]
+    fn the_pull_request_steps_git_and_gh_run_in_sessions_of_their_own() {
+        let temp = TempDir::new().unwrap();
+        let (_origin, repo) = repo_with_origin(temp.path());
+        // A hook `git push` runs is in git's session.
+        write_fake_cli(
+            &repo.join(".git/hooks"),
+            "pre-push",
+            &format!(
+                "#!/bin/sh\n{}",
+                hold_for_inspection(temp.path(), "pre-push")
+            ),
+        );
+        let bin = temp.path().join("bin");
+        write_fake_cli(
+            &bin,
+            "gh",
+            &format!(
+                "#!/bin/sh\n{}echo https://github.com/acme/repo/pull/9\n",
+                hold_for_inspection(temp.path(), "gh")
+            ),
+        );
+        let mut req = tool_only_request(&repo, vec![pr_step()], temp.path().join("rt"));
+        req.path_env = Some(bin.into_os_string());
+
+        let mut held = Vec::new();
+        let events = run_with(req, |_, event| {
+            if matches!(event, RunnerEvent::StepStarted { step_index: 0, .. }) {
+                held.push(inspect_held(temp.path(), "pre-push"));
+                held.push(inspect_held(temp.path(), "gh"));
+            }
+        });
+
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{events:#?}"
+        );
+        let bruk = session_of(std::process::id());
+        let [(_, push_session), (gh, gh_session)] = held[..] else {
+            panic!("{held:?}");
+        };
+        assert_ne!(push_session, bruk, "git push ran in Bruk's session");
+        assert_ne!(gh_session, bruk, "gh ran in Bruk's session");
+        assert_eq!(gh_session, i32::try_from(gh).unwrap());
     }
 }

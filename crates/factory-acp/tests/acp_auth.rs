@@ -513,6 +513,43 @@ fn sign_in_runs_a_terminal_method_and_reads_the_status_again() {
     assert!(agent.received("authenticate").is_empty());
 }
 
+/// An agent without `auth/status` that pushed a signed-out status before signing in, and pushes
+/// nothing after, reads as signed in: the method worked, and the push from before is stale.
+#[test]
+fn a_sign_in_no_push_follows_reads_as_signed_in_rather_than_the_stale_push() {
+    let agent = claude_like()
+        .pushing_status_on_initialize()
+        .with_terminal_login(TerminalLogin::new(
+            ["--cli", "auth", "login", "--claudeai"],
+            "https://claude.ai/oauth/authorize?code=true",
+        ));
+    let connection = connect(&agent);
+    assert!(!connection.agent_info().auth_status);
+    let before = connection
+        .auth_status(Duration::from_secs(5), &CancelToken::new())
+        .unwrap()
+        .expect("the agent pushed a status");
+    assert_eq!(before.state, AcpAuthState::Unauthenticated);
+
+    let pushes = connection.auth_pushes();
+    // The sign-in waits out what's left of its timeout for a push that never comes.
+    let status = connection
+        .sign_in(
+            claude::SUBSCRIPTION_LOGIN,
+            claude::sign_in_options(Some(Duration::from_secs(3))),
+            &RecordingAuthEvents::new(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(agent.is_signed_in());
+    assert_eq!(
+        connection.auth_pushes(),
+        pushes,
+        "the agent pushed a status after signing in"
+    );
+    assert_eq!(status.state, AcpAuthState::Authenticated, "{status:?}");
+}
+
 #[test]
 fn a_terminal_login_left_waiting_is_stopped_by_the_timeout_and_by_cancel() {
     let agent = claude_like().with_terminal_login(

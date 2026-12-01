@@ -95,6 +95,8 @@ struct FakeState {
     release_turn: bool,
     /// The agent the fake stands in for, by id and name, when it isn't Claude.
     agent: Option<(&'static str, &'static str)>,
+    /// The models the status lists.
+    models: Vec<SelectChoice>,
 }
 
 /// A chat session as the fake opened it.
@@ -405,8 +407,10 @@ impl AgentProvider for FakeAgent {
     }
 
     fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
-        let status =
-            AgentStatus::new(self.0.install_status(), self.auth()).with_warning(Notice::new(
+        let models = self.0.state().models.clone();
+        let status = AgentStatus::new(self.0.install_status(), self.auth())
+            .with_models(models)
+            .with_warning(Notice::new(
                 "quota",
                 NoticeTone::Warning,
                 "A warning from the module",
@@ -1302,6 +1306,87 @@ fn an_agent_is_checked_through_its_module_at_launch() {
     assert_no_cli_wording(&app);
 }
 
+/// Installing, signing in and signing out each have the module check the agent again and save
+/// what it found, not just show what the action itself answered.
+#[test]
+fn installing_and_signing_in_and_out_check_the_agent_again_and_save_it() {
+    let fake = Fake::default();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let mut app = open_module_page(db_path.clone());
+    wait_until(&mut app, "saving the launch check", || {
+        saved_check(&db_path) == Some(AgentModuleCheck::NotInstalled)
+    });
+    let signed_out = AgentModuleCheck::SignedOut {
+        version: "1.2.0".to_owned(),
+    };
+
+    let calls = fake.state().status_calls;
+    press_until(
+        &mut app,
+        "id:prefs-claude-module-install-button",
+        "id:prefs-claude-module-install-progress",
+    );
+    fake.state().finish_install = true;
+    app.wait_for_within("Claude 1.2.0 is installed.", WAIT)
+        .unwrap();
+    wait_until(&mut app, "checking again after installing", || {
+        fake.state().status_calls > calls && saved_check(&db_path) == Some(signed_out.clone())
+    });
+    app.idle(Duration::from_millis(500)).unwrap();
+
+    let calls = fake.state().status_calls;
+    app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
+        .unwrap();
+    app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
+        .unwrap();
+    app.press("id:prefs-claude-module-sign-in-key").unwrap();
+    app.wait_for_within("Signed in to Claude as API key user.", WAIT)
+        .unwrap();
+    wait_until(&mut app, "checking again after signing in", || {
+        fake.state().status_calls > calls && saved_check(&db_path) == Some(ready_as("API key user"))
+    });
+    app.idle(Duration::from_millis(500)).unwrap();
+
+    let calls = fake.state().status_calls;
+    press_until(
+        &mut app,
+        "id:prefs-claude-module-sign-out",
+        "id:prefs-claude-module-sign-out-confirm",
+    );
+    app.press("id:prefs-claude-module-sign-out-confirm")
+        .unwrap();
+    app.wait_for_within("Signed out of Claude.", WAIT).unwrap();
+    wait_until(&mut app, "checking again after signing out", || {
+        fake.state().status_calls > calls && saved_check(&db_path) == Some(signed_out.clone())
+    });
+}
+
+/// The models a module lists in the agent's status, checked at launch, fill the agent's model
+/// picker.
+#[test]
+fn the_models_an_agents_module_lists_are_offered_for_a_new_chat() {
+    let fake = Fake::ready();
+    fake.state().models = vec![SelectChoice::new("fake-model-9", "Fake Model 9")];
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("models-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let mut app = start_with_claude(db_path.clone());
+    wait_until(&mut app, "checking the module at launch", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+    open_chats_for(&mut app, "models-repo", &repo_dir);
+    press_until(&mut app, "id:chat-new-model", "role:option[Fake Model 9]");
+    app.press("role:option[Fake Model 9]").unwrap();
+    app.wait_for_gone("role:option[Fake Model 9]", WAIT)
+        .unwrap();
+    assert!(app.shows("Fake Model 9"));
+}
+
 #[test]
 fn a_chat_starts_without_a_server_that_keeps_its_session_from_starting() {
     let fake = Fake::ready();
@@ -2165,6 +2250,16 @@ fn project_page_prunes_merged_chat_worktrees_and_archives_their_chats() {
     app.wait_for("id:chat-archived-banner").unwrap();
     assert!(app.screen().shows("Committed the work"));
     assert!(!app.screen().matches("id:chat-composer-input").unwrap());
+    // The banner says the branch merged and was cleaned up, as only a pruned record lets it.
+    let cleaned_up = format!(
+        "branch {} merged, so its worktree and branch were cleaned up.",
+        merged_worktree.branch
+    );
+    assert!(
+        app.screen().texts().iter().any(|t| t.contains(&cleaned_up)),
+        "{:?}",
+        app.screen().texts()
+    );
 
     factory_store::flush_chat_saves();
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
@@ -2176,6 +2271,10 @@ fn project_page_prunes_merged_chat_worktrees_and_archives_their_chats() {
         .unwrap();
     drop(db);
     assert!(saved.archived_at.is_some());
+    // Its worktree record is kept, marked pruned.
+    let record = saved.worktree.expect("the pruned worktree record is kept");
+    assert_eq!(record.branch, merged_worktree.branch);
+    assert!(record.pruned);
 
     // Unarchiving brings the composer back.
     app.press("id:chat-unarchive-btn").unwrap();
@@ -2214,6 +2313,75 @@ fn project_page_prunes_merged_chat_worktrees_and_archives_their_chats() {
         git(&repo_dir, &["branch", "--list", &open_worktree.branch]),
         ""
     );
+}
+
+/// A merged chat branch whose worktree has since had another branch checked out isn't pruned:
+/// the folder and both branches stay, and the status message says what was left alone and why.
+#[test]
+fn pruning_leaves_a_chat_worktree_on_another_branch_alone_and_says_why() {
+    let fake = Fake::ready();
+    fake.script(|turn| {
+        std::fs::write(turn.working_dir.join("notes.txt"), "work\n").unwrap();
+        turn.git(&["add", "notes.txt"]);
+        turn.git(&["commit", "-q", "-m", "Add notes"]);
+        turn.reply("Committed the work");
+        turn.usage(used(10, 2));
+        done()
+    });
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("prune-repo");
+    init_repo(&repo_dir);
+
+    let mut app = start_with_claude(db_path.clone());
+    open_chats_for(&mut app, "prune-repo", &repo_dir);
+    app.press("id:chat-new-workspace").unwrap();
+    app.press("role:option[New worktree]").unwrap();
+    app.type_text("id:chat-composer-input", "Add release notes")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    app.wait_for_within("Committed the work", WAIT).unwrap();
+
+    factory_store::flush_chat_saves();
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let chat = db.list_chat_sessions().unwrap().remove(0);
+    drop(db);
+    let worktree = chat.worktree.clone().unwrap();
+
+    // The branch merges, but its worktree has moved on to another branch since.
+    git(
+        &repo_dir,
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "Merge release notes",
+            &worktree.branch,
+        ],
+    );
+    git(&worktree.path, &["switch", "-q", "-c", "agent/elsewhere"]);
+
+    app.press("id:sidebar-project-1").unwrap();
+    app.wait_for("Prune Merged Worktrees").unwrap();
+    app.press("id:workspace-prune-worktrees").unwrap();
+    app.wait_for_within(
+        &format!(
+            "No merged chat worktrees to prune in prune-repo. Left 'Add release notes' and its \
+             branch alone: its worktree has agent/elsewhere checked out, not {}.",
+            worktree.branch
+        ),
+        WAIT,
+    )
+    .unwrap();
+    assert!(worktree.path.is_dir());
+    assert!(!git(&repo_dir, &["branch", "--list", &worktree.branch]).is_empty());
+    assert!(!git(&repo_dir, &["branch", "--list", "agent/elsewhere"]).is_empty());
+    factory_store::flush_chat_saves();
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let saved = db.list_chat_sessions().unwrap().remove(0);
+    assert!(saved.archived_at.is_none());
+    assert!(!saved.worktree.unwrap().pruned);
 }
 
 /// Waits until the chat's Changes drawer has finished reading git status (its Refresh button is

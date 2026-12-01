@@ -864,6 +864,30 @@ mod tests {
         (format!("http://{addr}"), release, handle)
     }
 
+    /// Serves one request: a `302` to `location`, sent after `pause`.
+    fn start_slow_redirect(pause: Duration, location: String) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            thread::sleep(pause);
+            let head = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+        (format!("http://{addr}"), handle)
+    }
+
     fn update_at(url: String, payload_sha256: String, size: u64) -> AvailableUpdate {
         AvailableUpdate {
             version: "0.2.0".to_owned(),
@@ -953,6 +977,36 @@ mod tests {
         );
         drop(release);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn the_time_limit_of_a_manifest_fetch_covers_its_redirects_together() {
+        // Each hop fits in the 1 s limit on its own, the two together don't: the redirect takes
+        // 400 ms, and the manifest it leads to trickles in over 800 ms.
+        let parts = (0..16)
+            .map(|_| (Duration::from_millis(50), b" ".to_vec()))
+            .collect();
+        let (file_base, release, file_server) = start_slow_server(16, parts);
+        let (base, redirect_server) = start_slow_redirect(
+            Duration::from_millis(400),
+            format!("{file_base}/download/latest.json"),
+        );
+        let http = quick_client(Duration::from_secs(2), Duration::from_secs(1));
+
+        let err = http_get_bytes(
+            &http,
+            &format!("{base}/releases/latest/download/latest.json"),
+            MAX_MANIFEST_BYTES,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            "Failed reading response body: the server took too long to send it"
+        );
+        drop(release);
+        redirect_server.join().unwrap();
+        file_server.join().unwrap();
     }
 
     #[test]

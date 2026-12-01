@@ -2397,7 +2397,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::shell_safety::ShellStepProblem;
+    use crate::{shell_safety::ShellStepProblem, step_context::TemplateContext};
 
     #[test]
     fn builtin_catalog_loads_and_validates_cleanly() {
@@ -2418,6 +2418,61 @@ mod tests {
         assert_eq!(planner.sandbox, Some(ProjectSandboxMode::ReadOnly));
         assert!(planner.include_repo_instructions);
         assert_eq!(planner.skills, vec!["minimal-diffs".to_owned()]);
+    }
+
+    /// A run of the built-in Fix issue workflow titles its pull request with the run's title
+    /// (`Issue #N: <title>`, or the typed task), not with its prompt, which for an issue quotes
+    /// the issue's title as data inside a longer instruction.
+    #[test]
+    fn the_builtin_fix_issue_workflow_titles_its_pull_request_with_the_runs_title() {
+        let catalog = BrukCatalog::builtin_only();
+        let workflow = catalog.resolve_workflow("fix-issue").unwrap();
+        let review = workflow
+            .nodes
+            .iter()
+            .find_map(|node| match node {
+                WorkflowNodeDef::Composite(step) if step.uses == "review-and-open-pr" => Some(step),
+                _ => None,
+            })
+            .unwrap();
+        let open_pr_title = catalog
+            .resolve_composite(&review.uses)
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|node| match node {
+                WorkflowNodeDef::OpenPullRequest(step) => Some(step.title.clone()),
+                _ => None,
+            })
+            .unwrap();
+
+        // The run's inputs, then the composite's, as the runner renders them.
+        let run = TemplateContext {
+            inputs: BTreeMap::from([
+                (
+                    "prompt".to_owned(),
+                    "Fix the GitHub issue whose title follows. It describes the task:\n\"App crashes on start\"".to_owned(),
+                ),
+                (
+                    "run.title".to_owned(),
+                    "Issue #7: App crashes on start".to_owned(),
+                ),
+            ]),
+            ..TemplateContext::default()
+        };
+        let composite = TemplateContext {
+            inputs: review
+                .with
+                .iter()
+                .map(|(key, expr)| (key.clone(), run.render(expr)))
+                .collect(),
+            ..TemplateContext::default()
+        };
+
+        assert_eq!(
+            composite.render(&open_pr_title),
+            "Issue #7: App crashes on start"
+        );
     }
 
     #[test]
@@ -2942,6 +2997,41 @@ mod tests {
         );
         assert!(catalog.loaded_modules.is_empty());
         assert!(catalog.resolve_agent("planner").is_ok());
+    }
+
+    /// A source with both `git:` and `path:` is refused too, rather than loading as a path the
+    /// way the old untagged source did.
+    #[test]
+    fn a_definition_pack_with_both_git_and_path_is_refused_by_name() {
+        let temp = TempDir::new().unwrap();
+        let project = temp.path().join("app-repo");
+        let bruk_dir = project.join(BRUK_CONFIG_DIR);
+        let pack_workflows = temp.path().join("acme").join(BRUK_WORKFLOWS_SUBDIR);
+        fs::create_dir_all(&bruk_dir).unwrap();
+        fs::create_dir_all(&pack_workflows).unwrap();
+        fs::write(pack_workflows.join("ship.yaml"), SHIP_WORKFLOW_YAML).unwrap();
+        fs::write(
+            bruk_dir.join(BRUK_MANIFEST_FILE),
+            "schema_version: 1\nmodules:\n  - name: acme\n    source:\n      git: https://example.com/acme/packs.git\n      path: ../acme\n",
+        )
+        .unwrap();
+
+        let catalog = BrukCatalog::load_for_project(&project);
+
+        let manifest_errors: Vec<&str> = catalog
+            .load_diagnostics
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(
+            manifest_errors
+                .iter()
+                .any(|message| message.contains(GIT_MODULE_SOURCE_UNSUPPORTED)),
+            "{manifest_errors:?}"
+        );
+        assert!(catalog.loaded_modules.is_empty());
+        assert!(catalog.resolve_workflow("ship").is_none());
     }
 
     #[test]

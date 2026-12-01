@@ -1240,6 +1240,41 @@ fn an_agent_that_leaves_its_mode_is_put_back_before_the_next_turn() {
     assert_eq!(mode_sets(), 2);
 }
 
+/// The step's mode wins even when the agent won't go back to it: the turn isn't run in the mode
+/// the agent switched itself into.
+#[test]
+fn a_turn_is_refused_when_the_agent_cant_be_put_back_in_its_mode() {
+    let agent = FakeAcpAgent::new().on_prompt(|turn| {
+        turn.switch_mode("auto");
+        turn.message("done");
+        FakeTurnEnd::end_turn()
+    });
+    let connection = connect(&agent);
+    let session = open(
+        &connection,
+        &request(SandboxMode::WorkspaceWrite),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    session
+        .prompt(PromptRequest::text("wander off"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(session.current_mode().as_deref(), Some("auto"));
+
+    agent.refuse_option("mode");
+    let result = session.prompt(PromptRequest::text("carry on"), &CancelToken::new());
+    assert!(
+        matches!(&result, Err(AgentError::Other { message })
+            if message.contains("couldn't be put back in `workspace-write`")),
+        "{result:?}"
+    );
+    assert_eq!(
+        agent.received("session/prompt").len(),
+        1,
+        "the second turn was sent"
+    );
+    assert_eq!(session.current_mode().as_deref(), Some("auto"));
+}
+
 #[test]
 fn agents_with_legacy_modes_get_set_mode() {
     let agent = FakeAcpAgent::new()

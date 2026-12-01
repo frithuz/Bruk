@@ -130,6 +130,11 @@ jobs:
         background: true
         run: python3 scripts/check-module-boundaries.py
 
+      - name: Test CI and release scripts
+        id: script-tests
+        background: true
+        run: python3 -m unittest discover -s scripts/tests -t scripts/tests
+
       - name: Audit workflows with zizmor
         id: zizmor
         background: true

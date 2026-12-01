@@ -69,10 +69,15 @@ pub fn enable_demo_mode_in_db(db_path: &std::path::Path) {
     db.save_preferences(&prefs).unwrap();
 }
 
+/// Starts the app in Demo Mode on `db_path`, with an empty `PATH` so nothing it looks up
+/// (`gh`, agent CLIs) comes from this machine.
 pub fn start_with_demo_db(db_path: PathBuf) -> Headless {
     without_builtin_modules();
     enable_demo_mode_in_db(&db_path);
-    let mut config = EngineConfig::new(factory_app::root_with_db_path(db_path));
+    let mut config = EngineConfig::new(factory_app::root_with_db_path_and_path_env(
+        db_path,
+        OsString::new(),
+    ));
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
     let mut app = Headless::start(config).unwrap();

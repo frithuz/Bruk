@@ -497,6 +497,51 @@ fn an_mcp_file_that_doesnt_parse_shows_a_banner_naming_its_line() {
 }
 
 #[test]
+fn project_settings_refuses_a_branch_prefix_git_cant_name_a_branch_with() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo = temp.path().join("prefix-demo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let saved_prefix = || {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let project = db.list_projects().unwrap().remove(0);
+        db.load_project_settings(project.id)
+            .unwrap()
+            .map(|settings| settings.branch_prefix)
+    };
+
+    let mut app = start_with_db(db_path.clone());
+    app.press("role:button[Register Project]").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "prefix-demo").unwrap();
+    app.type_text("text:Repository path", &repo.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'prefix-demo'").unwrap();
+
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("prefix-demo · Issues & intake").unwrap();
+    app.press("id:ps-tab-general").unwrap();
+    app.wait_for("id:ps-general-prefix").unwrap();
+    // Each edit redraws the field, so a whole prefix goes in as one paste.
+    app.clear("id:ps-general-prefix").unwrap();
+    app.paste("id:ps-general-prefix", &nsh_core::PasteEvent::new("bot-"))
+        .unwrap();
+    assert_eq!(saved_prefix().as_deref(), Some("bot-"));
+
+    // A space can't go in a branch name: the prefix stays as it was, and Project Settings says
+    // why.
+    app.paste("id:ps-general-prefix", &nsh_core::PasteEvent::new(" b/"))
+        .unwrap();
+    app.wait_for(
+        "branch prefix 'bot- b/' doesn't make a valid git branch name, as in 'bot- b/chat-sample'",
+    )
+    .unwrap();
+    assert_eq!(saved_prefix().as_deref(), Some("bot-"));
+}
+
+#[test]
 fn secrets_preferences_and_project_environment_flows() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("bruk.db");

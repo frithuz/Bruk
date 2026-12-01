@@ -64,6 +64,7 @@ GLOBAL_TRIGGER_FILES = frozenset(
     {
         "Cargo.toml",
         "Cargo.lock",
+        ".cargo/config.toml",
         "rust-toolchain.toml",
         "nsh.json",
         "scripts/ci-affected-crates.py",

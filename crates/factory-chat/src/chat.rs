@@ -2176,6 +2176,61 @@ mod tests {
         assert_eq!(chat.message_count(), 3);
     }
 
+    /// A turn that finishes a call it never started, with the id an earlier turn's call had,
+    /// leaves that earlier call as it was.
+    #[test]
+    fn a_tool_finish_never_reaches_back_into_an_earlier_turn() {
+        let mut chat = session();
+        let finished = |success: bool, detail: &str| ChatEvent::ToolFinished {
+            tool_id: Some("s:1".to_owned()),
+            success,
+            detail: detail.to_owned(),
+            output: detail.to_owned(),
+        };
+        let idle = ChatEvent::TurnFinished {
+            status: ChatSessionStatus::Idle,
+            error: None,
+        };
+
+        chat.push_user_message("Build it", 1);
+        chat.apply_event(&ChatEvent::TurnStarted, 1);
+        chat.apply_event(
+            &ChatEvent::ToolStarted {
+                tool_id: Some("s:1".to_owned()),
+                verb: "Run".to_owned(),
+                target: "make".to_owned(),
+                input: String::new(),
+            },
+            2,
+        );
+        chat.apply_event(&finished(true, "built"), 3);
+        chat.apply_event(&idle, 4);
+
+        chat.push_user_message("Test it", 5);
+        chat.apply_event(&ChatEvent::TurnStarted, 5);
+        chat.apply_event(&finished(false, "failed"), 6);
+        chat.apply_event(&idle, 7);
+
+        let tools: Vec<(&str, &str, &str, ChatToolStatus)> = chat
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::Tool {
+                    target,
+                    detail,
+                    output,
+                    status,
+                    ..
+                } => Some((target.as_str(), detail.as_str(), output.as_str(), *status)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            [("make", "built", "built", ChatToolStatus::Succeeded)]
+        );
+    }
+
     #[test]
     fn interrupted_turns_settle_when_reloaded() {
         let mut chat = session();

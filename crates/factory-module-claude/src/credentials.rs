@@ -208,6 +208,19 @@ mod tests {
                 .as_deref(),
             Some("Anthropic API key")
         );
+        // Characters, not bytes, decide whether the key is long enough to show its end.
+        assert_eq!(
+            Credentials::ApiKey(SecretString::new("🔑".repeat(11)))
+                .account_label()
+                .as_deref(),
+            Some("Anthropic API key")
+        );
+        assert_eq!(
+            Credentials::ApiKey(SecretString::new("🔑".repeat(12)))
+                .account_label()
+                .as_deref(),
+            Some("Anthropic API key (\u{2026}🔑🔑🔑🔑)")
+        );
 
         let bedrock = Credentials::Bedrock {
             region: "us-east-1".into(),

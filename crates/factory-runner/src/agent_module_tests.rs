@@ -28,6 +28,7 @@ use factory_module_api::{
 use factory_modules::{
     ModuleHost, ModuleHostConfig, ModuleHostSlot, PermissionAnswer, PromptSettled, STARTING_AGENTS,
 };
+use factory_secrets::SecretStore;
 use factory_types::{
     ExitField, ExitOperator, IssueSourceAuthMode, LoopExhaustedAction, LoopRepeatMode,
     LoopWaitBetween, ProjectSandboxMode,
@@ -42,6 +43,8 @@ use factory_workflows::{
         RunExecutionState, RunStepStatus, StepTranscriptEntry, ToolStatusTone, WorkflowRunViewData,
     },
 };
+
+use secrecy::SecretString;
 
 use crate::{
     AgentModules, GateDecision, RunControlHandle, RunnerEvent, WorkflowRunRequest,
@@ -1857,6 +1860,172 @@ fn every_step_reads_the_mcp_file_from_the_working_directory_again() {
     assert_eq!(starts.len(), 2);
     assert_eq!(server_names(&starts[0]), ["proj"]);
     assert_eq!(server_names(&starts[1]), ["added", "proj"]);
+}
+
+#[test]
+fn an_isolated_run_reads_the_mcp_file_from_its_worktree_not_the_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".agents")).unwrap();
+    let mcp_file = repo.join(".agents/mcp_config.json");
+    fs::write(
+        &mcp_file,
+        r#"{"mcpServers":{"committed":{"command":"sh"}}}"#,
+    )
+    .unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "mcp"]);
+    // An edit in the checkout that the run's branch doesn't have.
+    fs::write(
+        &mcp_file,
+        r#"{"mcpServers":{"uncommitted":{"command":"sh"}}}"#,
+    )
+    .unwrap();
+    let script: Arc<Script> = Arc::new(|_: &Turn<'_>| Ok(PromptOutcome::new(StopReason::EndTurn)));
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let runtime_root = temp.path().join("rt");
+    let mut req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        runtime_root.clone(),
+        modules(&host),
+    );
+    req.use_isolated_worktrees = true;
+
+    let events = run_with(req, |_, _| {});
+
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+    let starts = lock(&rec.starts).clone();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].working_dir, runtime_root.join("worktree"));
+    assert_eq!(server_names(&starts[0]), ["committed"]);
+}
+
+const OLD_API_KEY: &str = "sk_live_old_value_0123456789";
+const NEW_API_KEY: &str = "sk_live_new_value_9876543210";
+
+/// A fake agent that shows what the run's first step saved to `key.txt`: the secret's value
+/// before it changed.
+fn shows_the_saved_key() -> Arc<Script> {
+    Arc::new(|turn: &Turn<'_>| {
+        let dir = lock(&turn.rec.starts).last().unwrap().working_dir.clone();
+        let saved = fs::read_to_string(dir.join("key.txt")).unwrap();
+        turn.send(AgentEvent::message(format!("was {saved}")));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    })
+}
+
+/// Changes the `API_KEY` secret in `store` (from [`crate::tests::api_key_resolver`]) to
+/// [`NEW_API_KEY`], as the user might while the run waits for them.
+fn change_api_key(store: &factory_secrets::MemoryStore) {
+    store
+        .set(
+            "db1:api-key",
+            "API_KEY",
+            &SecretString::from(NEW_API_KEY.to_owned()),
+        )
+        .unwrap();
+}
+
+/// What a run showed has the secret's placeholder for the old value, and neither value.
+fn assert_the_old_key_stays_redacted(events: &[RunnerEvent]) {
+    let shown = format!("{events:?}");
+    assert!(shown.contains("was [secret:API_KEY]"), "{shown}");
+    assert!(
+        !shown.contains(OLD_API_KEY) && !shown.contains(NEW_API_KEY),
+        "{shown}"
+    );
+}
+
+/// An agent step adds the secrets it resolves to the run's redactor rather than replacing it,
+/// so a value that changed while the run waited at an approval gate stays hidden.
+#[test]
+fn an_agent_step_keeps_a_secrets_old_value_redacted_after_it_changes_during_an_approval_wait() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, _rec) = fake_host(temp.path(), caps(), shows_the_saved_key());
+    let (store, resolver) = crate::tests::api_key_resolver(OLD_API_KEY);
+    let mut req = module_request(
+        &repo,
+        vec![
+            crate::tests::shell_step("save", "printf '%s' \"$API_KEY\" > key.txt"),
+            WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
+                id: "review".to_owned(),
+                name: "Review".to_owned(),
+                prompt: "Go on?".to_owned(),
+            }),
+            agent_step("show", None, "Show the key", &[]),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    // The project the resolver's secret belongs to.
+    req.project_id = 1;
+    req.secret_resolver = Some(resolver);
+
+    let events = run_with(req, |control, event| {
+        if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
+            change_api_key(&store);
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+    });
+
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+    assert_the_old_key_stays_redacted(&events);
+}
+
+/// The same when the value changes while a step waits to start without a server that kept its
+/// session from starting: the step resolves its secrets again and adds them.
+#[test]
+fn a_secrets_old_value_stays_redacted_after_it_changes_while_a_step_waits_for_a_server() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".agents")).unwrap();
+    fs::write(
+        repo.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"broken":{"command":"nope"},"ok":{"command":"sh"}}}"#,
+    )
+    .unwrap();
+    let check: Arc<OpenCheck> = Arc::new(|request: &SessionStartRequest| {
+        request
+            .mcp_servers
+            .iter()
+            .any(|server| server.name == "broken")
+            .then(|| AgentError::McpServerFailed {
+                server_name: "broken".into(),
+                message: "MCP load failed for broken".into(),
+                blocks_session: true,
+            })
+    });
+    let (host, rec) = fake_host_opening(temp.path(), caps(), shows_the_saved_key(), Some(check));
+    let (store, resolver) = crate::tests::api_key_resolver(OLD_API_KEY);
+    let mut req = module_request(
+        &repo,
+        vec![
+            crate::tests::shell_step("save", "printf '%s' \"$API_KEY\" > key.txt"),
+            agent_step("show", None, "Show the key", &[]),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    // The project the resolver's secret belongs to.
+    req.project_id = 1;
+    req.secret_resolver = Some(resolver);
+
+    let events = run_with(req, |control, event| {
+        if let RunnerEvent::McpServersBlocked { gate_id, .. } = event {
+            change_api_key(&store);
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+    });
+
+    assert_eq!(blocked(&events), [(1, vec!["broken".to_owned()])]);
+    assert_eq!(lock(&rec.starts).len(), 2);
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+    assert_the_old_key_stays_redacted(&events);
 }
 
 #[test]

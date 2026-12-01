@@ -1905,6 +1905,45 @@ mod tests {
         assert_eq!(paths(&committed), vec!["first.txt"]);
     }
 
+    /// The merge base is where the head that was read forked from the base, wherever `HEAD`
+    /// is by then: merging the base into the branch mid-read moves `HEAD`'s merge base.
+    #[test]
+    fn the_merge_base_is_read_from_the_head_that_was_read() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        let worktree = temp.path().join("wt");
+        init_git_repo(&repo);
+        bare_origin_for(&repo, temp.path());
+        add_worktree(&repo, &worktree, "agent/chat-merged-mid-read");
+        let base = git_output(&repo, &["rev-parse", "main"]).unwrap();
+        commit_file(&worktree, "first.txt", "one\n", "First");
+        let (head, _) = read_head(&worktree);
+        let head = head.unwrap();
+
+        // While the status is still being read, the base moves on, here and on `origin` (as
+        // `trunk`, which has no local branch), and the agent merges it into the chat's branch.
+        commit_file(&repo, "upstream.txt", "up\n", "Upstream");
+        git_output(&repo, &["push", "origin", "main", "main:trunk"]).unwrap();
+        git_output(&repo, &["fetch", "origin"]).unwrap();
+        assert!(!git_ref_exists(&worktree, "refs/heads/trunk"));
+        git_output(&worktree, &["merge", "--no-ff", "-m", "Merge main", "main"]).unwrap();
+        for moved in ["main", "origin/trunk"] {
+            let now = git_output(&worktree, &["merge-base", moved, "HEAD"]).unwrap();
+            assert_ne!(now, base, "the merge moved HEAD's merge base with {moved}");
+        }
+
+        for base_branch in ["main", "trunk"] {
+            let merge_base = resolve_merge_base(&worktree, base_branch, &head).unwrap();
+            assert_eq!(merge_base, base, "{base_branch}");
+            let (ahead, commits, committed) =
+                collect_branch_commits_and_diffs(&worktree, &merge_base, &head);
+            assert_eq!(ahead, 1, "{base_branch}");
+            assert_eq!(commits[0].subject, "First");
+            let paths: Vec<&str> = committed.iter().map(|diff| diff.path.as_str()).collect();
+            assert_eq!(paths, ["first.txt"], "{base_branch}");
+        }
+    }
+
     #[test]
     fn applies_uncommitted_worktree_changes_including_untracked_files_to_checkout() {
         let temp = TempDir::new().unwrap();
@@ -2030,6 +2069,32 @@ mod tests {
             .to_string();
         assert!(err.contains("'clash' already exists"), "{err}");
         assert_eq!(fs::read_to_string(repo.join("clash")).unwrap(), "hello\n");
+    }
+
+    /// A dangling link in the checkout where the chat adds a file is in the way too: copying the
+    /// file over it would write it where the link points.
+    #[test]
+    fn a_dangling_link_in_the_checkout_stops_apply() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        let worktree = temp.path().join("wt");
+        init_git_repo(&repo);
+        add_worktree(&repo, &worktree, "agent/chat-dangling-dest");
+        fs::write(worktree.join("notes.txt"), "notes\n").unwrap();
+        symlink("missing", repo.join("notes.txt")).unwrap();
+
+        let err = apply_chat_worktree_to_checkout(&repo, &worktree, Some("main"), None)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("'notes.txt' already exists"), "{err}");
+        assert_eq!(
+            fs::read_link(repo.join("notes.txt")).unwrap(),
+            Path::new("missing")
+        );
+        assert!(fs::symlink_metadata(repo.join("missing")).is_err());
     }
 
     #[test]
@@ -2738,6 +2803,36 @@ mod tests {
             )
         );
         assert!(git_ref_exists(&bare, "refs/heads/release"));
+    }
+
+    /// With no base branch given, or one that doesn't exist, the base is the one the status
+    /// falls back to (`main`), and that is never deleted on the remote either.
+    #[test]
+    fn never_deletes_the_fallback_base_branch_on_the_remote() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_git_repo(&repo);
+        let bare = bare_origin_for(&repo, temp.path());
+        // A remote whose default branch is another one, which lets a push delete `main`.
+        git_output(&bare, &["branch", "release", "main"]).unwrap();
+        git_output(&bare, &["symbolic-ref", "HEAD", "refs/heads/release"]).unwrap();
+        // So the local `main` can be deleted.
+        git_output(&repo, &["checkout", "--detach"]).unwrap();
+
+        for base in ["", "trunk"] {
+            assert_eq!(resolve_base_branch(&repo, Some(base), ""), "main");
+            let cleanup = delete_merged_branch(&repo, "main", base, None);
+            assert_eq!(cleanup.local, Ok(true), "base {base:?}");
+            assert_eq!(
+                cleanup.remote,
+                RemoteBranchCleanup::Skipped(
+                    "its upstream origin/main is the base branch".to_owned()
+                ),
+                "base {base:?}"
+            );
+            assert!(git_ref_exists(&bare, "refs/heads/main"), "base {base:?}");
+            git_output(&repo, &["branch", "--track", "main", "origin/main"]).unwrap();
+        }
     }
 
     #[test]

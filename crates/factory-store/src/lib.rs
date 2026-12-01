@@ -14795,6 +14795,18 @@ mod tests {
         assert_eq!(run.view.execution_state, RunExecutionState::Stopped);
     }
 
+    /// The engine gives the quit [`QUIT_TIMEOUT`](nsh_core::element::desktop::QUIT_TIMEOUT) in
+    /// all, and saving the runs and closing the sessions and modules happen in it too, so what
+    /// Bruk started has less than that to exit before `SIGKILL`.
+    #[test]
+    fn the_grace_processes_get_at_quit_fits_in_the_engines_quit_time() {
+        let quit_timeout = nsh_core::element::desktop::QUIT_TIMEOUT;
+        assert!(
+            QUIT_GRACE < quit_timeout,
+            "{QUIT_GRACE:?} doesn't fit in the quit's {quit_timeout:?}"
+        );
+    }
+
     #[test]
     fn a_runs_sandbox_escape_is_an_inbox_item_that_warns_and_only_allows_once() {
         let req = permission_attention_request(
@@ -15257,6 +15269,86 @@ mod tests {
         // Runs recorded elsewhere move the next number past what was handed out.
         assert_eq!(reserve_run_number(project, 9), 9);
         assert_eq!(reserve_run_number(project, 1), 10);
+    }
+
+    /// Bruk once numbered ad-hoc runs among the issues and linked each to the issue of its
+    /// number. One saved that way gets a number of its own as Bruk loads, showing the number it
+    /// had, and loses the link.
+    #[test]
+    fn an_ad_hoc_run_saved_among_the_issues_gets_a_number_of_its_own_as_bruk_loads() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("web", temp.path().join("web"), "main", "")
+            .unwrap();
+        let mut saved = ProjectWorkQueue::empty("web");
+        saved.next_ad_hoc_issue_number = 4;
+        saved.items.push(factory_github::WorkQueueItem {
+            issue_number: 3,
+            title: "Cut v2.4".to_owned(),
+            description: "Ad-hoc run launched with workflow 'Release prep'.".to_owned(),
+            label: "ad-hoc".to_owned(),
+            workflow_name: "Release prep".to_owned(),
+            matched_rule: "ad-hoc → Release prep".to_owned(),
+            stage: WorkQueueStage::DoneThisWeek,
+            run_number: Some(2),
+            status_text: "Run #2 succeeded".to_owned(),
+            agent_provider: None,
+            issue_url: "https://github.com/acme/web/issues/3".to_owned(),
+        });
+        db.save_project_work_queue(project.id, &saved).unwrap();
+
+        let queue = state_for(&db_path).queue_for_name("web");
+        let [item] = queue.items.as_slice() else {
+            panic!("{:?}", queue.items);
+        };
+        assert_eq!(item.title, "Cut v2.4");
+        assert!(item.is_ad_hoc(), "{}", item.issue_number);
+        assert_eq!(item.reference(), "Ad-hoc 3");
+        assert_eq!(item.issue_url, "", "no issue to open");
+    }
+
+    /// The count beside Run history is the project's last run number, from the runs the
+    /// database has, wherever they were started from, not what the saved work queue counted.
+    #[test]
+    fn the_run_count_comes_from_the_projects_saved_runs_as_bruk_loads() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("web", temp.path().join("web"), "main", "")
+            .unwrap();
+        // Saved when the queue counted its own starts, runs that never started included.
+        let mut saved = ProjectWorkQueue::empty("web");
+        saved.next_run_number = 43;
+        db.save_project_work_queue(project.id, &saved).unwrap();
+        // Run #5, started from the Workflows view.
+        db.save_workflow_run(&PersistedWorkflowRun {
+            id: "run-1-5".to_owned(),
+            project_id: project.id,
+            project_name: "web".to_owned(),
+            workflow_id: "release-prep".to_owned(),
+            workflow_name: "Release prep".to_owned(),
+            run_number: 5,
+            status: RunExecutionState::Succeeded,
+            provider: "Claude".to_owned(),
+            issue_number: None,
+            branch_name: String::new(),
+            total_tokens: 0,
+            total_cost_micros: 0,
+            duration_ms: 1_000,
+            summary: "Finished 'Release prep'".to_owned(),
+            view: WorkflowRunViewData::empty("web", "Release prep"),
+            started_at: 1_000,
+            finished_at: Some(1_001),
+        })
+        .unwrap();
+
+        assert_eq!(
+            state_for(&db_path).queue_for_name("web").total_run_count(),
+            5
+        );
     }
 
     fn state_for(db_path: &Path) -> AppState {
@@ -16017,6 +16109,85 @@ mod tests {
         std::fs::remove_file(worktree.join(".gitmodules")).unwrap();
         remove_deleted_chat_files(None, Some(&worktree), Some(&chat_dir)).unwrap();
         assert!(!chat_dir.exists());
+    }
+
+    /// With its project still in Bruk, a deleted chat's worktree is removed through the
+    /// project's repository, but never one with submodules: the chat's folder, which holds it,
+    /// stays too, and so do the submodule's commits that aren't pushed.
+    #[test]
+    fn a_deleted_chats_folder_stays_while_its_projects_repository_keeps_its_worktree() {
+        let temp = TempDir::new().unwrap();
+        let committed = |dir: &Path, file: &str| {
+            std::fs::write(dir.join(file), "work\n").unwrap();
+            git(dir, &["add", "."]);
+            git(
+                dir,
+                &[
+                    "-c",
+                    "user.name=Test User",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    file,
+                ],
+            );
+        };
+        let lib = temp.path().join("lib");
+        let repo = temp.path().join("repo");
+        for dir in [&lib, &repo] {
+            std::fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-b", "main"]);
+            committed(dir, "README.md");
+        }
+        let lib_url = lib.to_string_lossy();
+        git(
+            &repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                &lib_url,
+                "lib",
+            ],
+        );
+        committed(&repo, "notes.txt");
+        // The chat's worktree, in its folder, with the submodule checked out and committed to.
+        let chat_dir = temp.path().join("chat");
+        let worktree = chat_dir.join("worktree");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "agent/chat",
+                &worktree.to_string_lossy(),
+                "HEAD",
+            ],
+        );
+        git(
+            &worktree,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+            ],
+        );
+        let sub = worktree.join("lib");
+        committed(&sub, "unpushed.txt");
+        let unpushed = git(&sub, &["rev-parse", "HEAD"]);
+
+        let err =
+            remove_deleted_chat_files(Some(&repo), Some(&worktree), Some(&chat_dir)).unwrap_err();
+        assert!(err.contains("has submodules"), "{err}");
+        assert!(sub.join("unpushed.txt").is_file());
+        assert_eq!(git(&sub, &["rev-parse", "HEAD"]), unpushed);
     }
 
     /// Waits on this thread for `future`, failing the test if it hasn't resolved in five seconds.

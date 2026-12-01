@@ -2,6 +2,11 @@
 //! Antigravity streams a secret in pieces through the module host, with usage, plan and tool-call
 //! updates between them.
 
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
+
 use factory_acp::testing::{FakeTurn, FakeTurnEnd};
 use factory_module_api::{
     CancelToken,
@@ -137,4 +142,80 @@ fn a_replayed_history_shows_redacted_when_the_session_opens_and_is_not_stored_wi
     let turn = lock(&events)[replayed.len()..].to_vec();
     assert_eq!(shown(&turn, false), "Nothing new.", "{turn:?}");
     assert_eq!(turn.last(), Some(&AgentEvent::MessageBoundary));
+}
+
+/// Text the agent sends after a turn's answer is closed off before the next turn: it shows,
+/// redacted and with its own boundary, and isn't stored as part of the next reply.
+#[test]
+fn text_sent_after_a_turns_answer_is_closed_off_before_the_next_turn() {
+    let f = fixture(Agent::Claude, |turn| {
+        let reply = if turn.prompt_text() == "First?" {
+            "First."
+        } else {
+            "Second."
+        };
+        turn.message(reply);
+        FakeTurnEnd::end_turn()
+    });
+    let (session, events) = f.open(request(&f));
+    let first = session
+        .prompt(PromptRequest::text("First?"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(first.message_text, "First.");
+    let after_first = lock(&events).len();
+
+    // The text is held back while a secret could still run on, so wait for the plan update that
+    // follows it to know it has arrived.
+    let id = session.session_id().to_owned();
+    f.fake.send_update(
+        &id,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": format!("Also, your key is {SECRET}") },
+        }),
+    );
+    f.fake.send_update(
+        &id,
+        json!({
+            "sessionUpdate": "plan",
+            "entries": [{ "content": "Wait", "priority": "low", "status": "pending" }],
+        }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !lock(&events)[after_first..]
+        .iter()
+        .any(|event| matches!(event, AgentEvent::PlanUpdated { .. }))
+    {
+        assert!(Instant::now() < deadline, "the late updates never arrived");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let second = session
+        .prompt(PromptRequest::text("Second?"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(second.message_text, "Second.");
+    let since = lock(&events)[after_first..].to_vec();
+    assert_eq!(
+        shown(&since, false),
+        format!("Also, your key is {REDACTED}Second."),
+        "{since:?}"
+    );
+    for event in &since {
+        let json = serde_json::to_string(event).unwrap();
+        assert!(!json.contains("lin_api"), "{json}");
+    }
+    let second_reply = since
+        .iter()
+        .position(
+            |event| matches!(event, AgentEvent::MessageChunk { text } if text.contains("Second.")),
+        )
+        .unwrap();
+    assert_eq!(
+        since[..second_reply]
+            .iter()
+            .filter(|event| **event == AgentEvent::MessageBoundary)
+            .count(),
+        1,
+        "the late text has a boundary of its own: {since:?}"
+    );
 }

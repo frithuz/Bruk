@@ -684,6 +684,76 @@ mod tests {
         assert!(!branch_exists(&repo, &merged.branch));
     }
 
+    /// Whether a run's branch was pushed is asked of its remote without stopping at an ssh
+    /// prompt: ssh runs in batch mode, so it fails at once rather than ask for a passphrase or
+    /// about a host key, and the branch, whose commits may be nowhere else, stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_runs_branch_is_checked_on_its_remote_with_ssh_in_batch_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("GIT_SSH_COMMAND").is_some() {
+            // Git would run the inherited command, not the repository's.
+            eprintln!("skipped: GIT_SSH_COMMAND is set");
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        git_ok(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "ssh://git@example.invalid/acme/demo.git",
+            ],
+        );
+        // The user's own ssh command, named `ssh` so git takes it for OpenSSH. It notes how it
+        // was run and fails, as when the host key isn't trusted.
+        let ssh = temp.path().join("bin").join("ssh");
+        let ssh_log = temp.path().join("ssh.log");
+        fs::create_dir_all(ssh.parent().unwrap()).unwrap();
+        fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\necho 'Host key verification failed.' >&2\nexit 255\n",
+                ssh_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        git_ok(
+            &repo,
+            &["config", "core.sshCommand", &format!("'{}'", ssh.display())],
+        );
+        // Committed, and pushed with `-u` as far as the repository knows.
+        let runs = temp.path().join("runs");
+        let pushed = run_checkout(&runs, &repo, "run-pushed");
+        commit_work(&pushed);
+        let branch_key = |key: &str| format!("branch.{}.{key}", pushed.branch);
+        git_ok(&repo, &["config", &branch_key("remote"), "origin"]);
+        git_ok(
+            &repo,
+            &[
+                "config",
+                &branch_key("merge"),
+                &format!("refs/heads/{}", pushed.branch),
+            ],
+        );
+
+        let outcome = clean_up_run_checkout(&pushed, None);
+        assert!(
+            matches!(&outcome, RunCheckoutCleanup::Removed(RunBranchCleanup::Kept(reason))
+                if reason.contains("its remote couldn't be checked")),
+            "{outcome:?}"
+        );
+        assert!(branch_exists(&repo, &pushed.branch));
+        let args = fs::read_to_string(&ssh_log).unwrap();
+        assert!(args.contains("-o BatchMode=yes "), "{args}");
+        assert!(args.contains("example.invalid"), "{args}");
+    }
+
     #[test]
     fn only_a_runs_own_checkout_of_its_branch_is_removed() {
         let temp = TempDir::new().unwrap();
@@ -738,6 +808,19 @@ mod tests {
         }
         for going in [Running, Paused, NeedsApproval] {
             assert!(!run_worktree_goes(going, true, false));
+        }
+    }
+
+    /// Cleaning up after successful runs says nothing about failed ones, and keeping failed
+    /// worktrees nothing about successful ones.
+    #[test]
+    fn a_run_worktree_goes_by_the_setting_for_how_the_run_ended_alone() {
+        use RunExecutionState::*;
+        assert!(run_worktree_goes(Succeeded, true, false));
+        assert!(!run_worktree_goes(Succeeded, false, true));
+        for ended in [Failed, Stopped] {
+            assert!(run_worktree_goes(ended, true, false));
+            assert!(!run_worktree_goes(ended, false, true));
         }
     }
 

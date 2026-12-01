@@ -300,11 +300,12 @@ task run             # Run the native macOS app via Cargo with unreleased build 
 task test            # Run all unit + headless Native Shell UI tests
 task test:core       # Run non-UI domain, agent module & SQLite tests
 task test:ui         # Run factory-app headless UI tests
+task test:scripts    # Run the tests of the CI and release scripts (scripts/tests)
 task fmt             # Format Rust code
 task lint            # Run Clippy with -D warnings
 task lint:modules    # Check module crates' dependencies (scripts/check-module-boundaries.py)
 task lint:commits    # Check Version-Bump and Changelog trailers (HEAD, or a range after --)
-task ci              # Run fmt:check, lint, lint:modules, lint:commits, test, and build
+task ci              # Run fmt:check, lint, lint:modules, lint:commits, test:scripts, test, and build
 task db:path         # Show the active Bruk folder database path
 task nsh:install     # Install/update the Native Shell CLI (v0.6.1)
 task run:nsh         # Run with Native Shell CLI
@@ -331,6 +332,8 @@ cargo test --workspace
 nsh run --target macos
 nsh package --target macos
 ```
+
+`.cargo/config.toml` sets `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1` for everything Cargo runs, so git in tests, and in the app and agents a test starts, never reads your global or system git config; a test that needs a git setting sets it in its own repository. `cargo run` gets the same, so an app started that way commits and pushes without your identity, signing or credential helpers; `task run` starts the built binary itself and keeps them.
 
 ## System Logging
 
