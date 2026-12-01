@@ -211,9 +211,9 @@ pub fn inspect_chat_git_status(
         return Err(ChatGitError::NotAGitRepository);
     }
 
-    let has_head = git_output(working_dir, &["rev-parse", "--verify", "HEAD"]).is_ok();
-    let branch = git_output(working_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .unwrap_or_else(|_| "HEAD".to_owned());
+    // HEAD is read once and every later read compares against that commit, so a commit made
+    // while this runs can't show both in the uncommitted files and in the commits ahead.
+    let (head, branch) = read_head(working_dir);
 
     let resolved_base = resolve_base_branch(working_dir, base_branch, &branch);
     let has_remote = git_output(working_dir, &["remote"])
@@ -225,14 +225,15 @@ pub fn inspect_chat_git_status(
     )
     .is_ok();
 
-    let (uncommitted_diffs, untracked_paths) = collect_uncommitted_diffs(working_dir, has_head);
+    let (uncommitted_diffs, untracked_paths) =
+        collect_uncommitted_diffs(working_dir, head.as_deref());
 
-    let (commits_ahead, commits, committed_diffs) = if has_head
+    let (commits_ahead, commits, committed_diffs) = if let Some(head) = head.as_deref()
         && !resolved_base.is_empty()
         && resolved_base != branch
-        && let Some(merge_base) = resolve_merge_base(working_dir, &resolved_base)
+        && let Some(merge_base) = resolve_merge_base(working_dir, &resolved_base, head)
     {
-        collect_branch_commits_and_diffs(working_dir, &merge_base)
+        collect_branch_commits_and_diffs(working_dir, &merge_base, head)
     } else {
         (0, Vec::new(), Vec::new())
     };
@@ -1216,16 +1217,31 @@ fn git_ref_exists(working_dir: &Path, reference: &str) -> bool {
     .is_ok()
 }
 
-fn resolve_merge_base(working_dir: &Path, base_branch: &str) -> Option<String> {
+/// The commit `HEAD` points at, `None` before the branch's first commit, and the checked-out
+/// branch's name, `HEAD` when detached or before the first commit. One git call reads both, so
+/// the name always belongs to that commit.
+fn read_head(working_dir: &Path) -> (Option<String>, String) {
+    let Ok(out) = git_output(working_dir, &["rev-parse", "HEAD", "--abbrev-ref", "HEAD"]) else {
+        return (None, "HEAD".to_owned());
+    };
+    let mut lines = out.lines().map(str::trim).filter(|line| !line.is_empty());
+    let sha = lines.next().map(str::to_owned);
+    let branch = lines.next().unwrap_or("HEAD").to_owned();
+    (sha, branch)
+}
+
+/// Where `head` (a commit, or `HEAD`) forked from `base_branch`, or from its `origin` copy
+/// when there's no local branch.
+fn resolve_merge_base(working_dir: &Path, base_branch: &str, head: &str) -> Option<String> {
     if git_ref_exists(working_dir, base_branch)
-        && let Ok(sha) = git_output(working_dir, &["merge-base", base_branch, "HEAD"])
+        && let Ok(sha) = git_output(working_dir, &["merge-base", base_branch, head])
         && !sha.is_empty()
     {
         return Some(sha);
     }
     let remote_ref = format!("origin/{base_branch}");
     if git_ref_exists(working_dir, &remote_ref)
-        && let Ok(sha) = git_output(working_dir, &["merge-base", &remote_ref, "HEAD"])
+        && let Ok(sha) = git_output(working_dir, &["merge-base", &remote_ref, head])
         && !sha.is_empty()
     {
         return Some(sha);
@@ -1233,12 +1249,14 @@ fn resolve_merge_base(working_dir: &Path, base_branch: &str) -> Option<String> {
     None
 }
 
+/// Changes in `working_dir` since `head`, staged or not, plus its new files. With no `head`
+/// (no commit yet) it's whatever is staged plus what isn't.
 fn collect_uncommitted_diffs(
     working_dir: &Path,
-    has_head: bool,
+    head: Option<&str>,
 ) -> (Vec<DiffFileChange>, BTreeSet<String>) {
-    let mut diffs = if has_head {
-        run_git_diff(working_dir, &["diff", "HEAD"])
+    let mut diffs = if let Some(head) = head {
+        run_git_diff(working_dir, &["diff", head])
     } else {
         let mut combined = run_git_diff(working_dir, &["diff", "--cached"]);
         let unstaged = run_git_diff(working_dir, &["diff"]);
@@ -1332,11 +1350,13 @@ fn build_untracked_file_diff(rel_path: &str, full_path: &Path) -> DiffFileChange
     }
 }
 
+/// The commits from `merge_base` up to `head`, how many there are, and their combined diff.
 fn collect_branch_commits_and_diffs(
     working_dir: &Path,
     merge_base: &str,
+    head: &str,
 ) -> (usize, Vec<ChatCommitSummary>, Vec<DiffFileChange>) {
-    let range = format!("{merge_base}..HEAD");
+    let range = format!("{merge_base}..{head}");
     let count = git_output(working_dir, &["rev-list", "--count", &range])
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -1543,12 +1563,13 @@ fn apply_committed_worktree_branch(
     }
 
     // Otherwise cherry-pick the worktree's commits onto the checkout's current HEAD.
-    let merge_base = resolve_merge_base(worktree_dir, &status.base_branch).ok_or_else(|| {
-        ChatGitError::CommandFailed(format!(
-            "Couldn't find merge-base between '{}' and '{}'.",
-            status.base_branch, status.branch
-        ))
-    })?;
+    let merge_base =
+        resolve_merge_base(worktree_dir, &status.base_branch, "HEAD").ok_or_else(|| {
+            ChatGitError::CommandFailed(format!(
+                "Couldn't find merge-base between '{}' and '{}'.",
+                status.base_branch, status.branch
+            ))
+        })?;
     let range = format!("{merge_base}..{}", status.branch);
     if let Err(err) = git_output_with_ssh(project_root, &["cherry-pick", &range], ssh_auth_sock) {
         let _ = git_output(project_root, &["cherry-pick", "--abort"]);
@@ -1711,6 +1732,68 @@ mod tests {
         assert_eq!(status.commits[0].subject, "Add greeting and notes");
         assert_eq!(status.committed_file_count(), 2);
         assert!(status.can_open_pr());
+    }
+
+    #[test]
+    fn reads_head_commit_and_branch_together() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git_output(&repo, &["init", "-b", "main"]).unwrap();
+        assert_eq!(read_head(&repo), (None, "HEAD".to_owned()));
+
+        fs::remove_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+        let sha = git_output(&repo, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(read_head(&repo), (Some(sha.clone()), "main".to_owned()));
+
+        git_output(&repo, &["checkout", "--detach"]).unwrap();
+        assert_eq!(read_head(&repo), (Some(sha), "HEAD".to_owned()));
+    }
+
+    #[test]
+    fn a_commit_made_after_head_was_read_shows_once_as_uncommitted() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        let worktree = temp.path().join("wt");
+        init_git_repo(&repo);
+        add_worktree(&repo, &worktree, "agent/chat-mid-read");
+        let base = git_output(&repo, &["rev-parse", "main"]).unwrap();
+
+        commit_file(
+            &worktree,
+            "first.txt",
+            "one
+",
+            "First",
+        );
+        let (head, branch) = read_head(&worktree);
+        let head = head.unwrap();
+        assert_eq!(branch, "agent/chat-mid-read");
+        // The agent commits again while the status is still being read.
+        commit_file(
+            &worktree,
+            "second.txt",
+            "two
+",
+            "Second",
+        );
+
+        let (uncommitted, untracked) = collect_uncommitted_diffs(&worktree, Some(&head));
+        let merge_base = resolve_merge_base(&worktree, "main", &head).unwrap();
+        assert_eq!(merge_base, base);
+        let (ahead, commits, committed) =
+            collect_branch_commits_and_diffs(&worktree, &merge_base, &head);
+
+        let paths = |diffs: &[DiffFileChange]| -> Vec<String> {
+            diffs.iter().map(|diff| diff.path.clone()).collect()
+        };
+        assert_eq!(paths(&uncommitted), vec!["second.txt"]);
+        assert!(untracked.is_empty());
+        assert_eq!(ahead, 1);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].subject, "First");
+        assert_eq!(paths(&committed), vec!["first.txt"]);
     }
 
     #[test]
