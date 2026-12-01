@@ -143,6 +143,16 @@ struct ActiveRunRecord {
 }
 
 impl ActiveRunRecord {
+    /// Whether the run was started in the Bruk whose database is `db`: one process can hold
+    /// more than one Bruk (tests do), and only a Bruk's own runs are its to stop or wait for.
+    fn started_in(&self, db: Option<&Arc<Mutex<ProjectDatabase>>>) -> bool {
+        match (self.db.as_ref(), db) {
+            (Some(run_db), Some(db)) => Arc::ptr_eq(run_db, db),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     /// The record of run `run_id` when Bruk quits `duration_ms` into it, from what its `view`
     /// shows so far: stopped, and the step it was at with it.
     fn interrupted_by_quit(
@@ -2219,11 +2229,7 @@ fn stop_runs_for_quit() -> usize {
     let mut runs: Vec<(String, ActiveRun)> = Vec::new();
     if let Ok(mut reg) = runner_registry().lock() {
         reg.active_runs.retain(|run_id, run| {
-            let ours = run
-                .record
-                .db
-                .as_ref()
-                .is_some_and(|run_db| Arc::ptr_eq(run_db, &db));
+            let ours = run.record.started_in(Some(&db));
             if ours {
                 runs.push((run_id.clone(), run.clone()));
             }
@@ -2888,10 +2894,83 @@ pub fn demo_mode() -> bool {
     state().with(|s| s.demo_mode)
 }
 
+impl AppState {
+    /// How many of this Bruk's runs are still going, and how many of its chats are replying.
+    fn live_runs_and_chat_turns(&self) -> (usize, usize) {
+        let runs = runner_registry().lock().map_or(0, |reg| {
+            reg.active_runs
+                .values()
+                .filter(|run| run.record.started_in(self.db.as_ref()))
+                .count()
+        });
+        // Chat ids are unique across the Bruks in a process, so this Bruk's turns are those of
+        // its chats, including one deleted while it replies.
+        let turns = chat_registry().lock().map_or(0, |reg| {
+            reg.active
+                .keys()
+                .filter(|id| {
+                    self.chat_sessions.contains_key(*id)
+                        || self.deleted_chat_turns.contains_key(*id)
+                })
+                .count()
+        });
+        (runs, turns)
+    }
+
+    /// Whether switching Demo Mode to `enabled` has to wait, saying so when it does. Switching
+    /// rebuilds the whole state, so what a run still going or a chat still replying reports
+    /// would land in the other mode's state, against its projects and its database.
+    fn refuse_demo_mode_switch(&mut self, enabled: bool) -> bool {
+        let (runs, turns) = self.live_runs_and_chat_turns();
+        if runs == 0 && turns == 0 {
+            return false;
+        }
+        log::info!(
+            target: "bruk::app",
+            "demo_mode.change_refused enabled={enabled} runs={runs} chat_turns={turns}"
+        );
+        self.status_message = Some(demo_mode_switch_waits(enabled, runs, turns));
+        true
+    }
+}
+
+/// Why Demo Mode can't be turned on (`enabled`) or off while `runs` runs are still going and
+/// `turns` chats are replying.
+fn demo_mode_switch_waits(enabled: bool, runs: usize, turns: usize) -> String {
+    let count = |n: usize, one: &str, many: &str| {
+        if n == 1 {
+            format!("a {one}")
+        } else {
+            format!("{n} {many}")
+        }
+    };
+    let busy = match (runs, turns) {
+        (runs, 0) => count(runs, "workflow run", "workflow runs"),
+        (0, turns) => count(turns, "chat reply", "chat replies"),
+        (runs, turns) => format!(
+            "{} and {}",
+            count(runs, "workflow run", "workflow runs"),
+            count(turns, "chat reply", "chat replies")
+        ),
+    };
+    let (are, them) = if runs + turns == 1 {
+        ("is", "it")
+    } else {
+        ("are", "them")
+    };
+    format!(
+        "Demo Mode can't be turned {} while {busy} {are} still going. Stop {them} or let {them} finish, then try again.",
+        if enabled { "on" } else { "off" }
+    )
+}
+
+/// Turns Demo Mode on or off, rebuilding the state for the mode. Refused while any of this
+/// Bruk's runs is still going or any of its chats is replying
+/// ([`AppState::refuse_demo_mode_switch`]).
 pub fn set_demo_mode(enabled: bool) {
     let mut appearance_to_apply = None;
     state().update(|s| {
-        if s.demo_mode == enabled {
+        if s.demo_mode == enabled || s.refuse_demo_mode_switch(enabled) {
             return;
         }
         let db = s.db.clone();
@@ -15125,6 +15204,123 @@ mod tests {
         chat_in(&mut s, &project, "chat-idle", "Hello");
         assert!(s.delete_chat_record("chat-idle", None).is_some());
         assert!(s.deleted_chat_turns.is_empty());
+    }
+
+    #[test]
+    fn demo_mode_waits_for_this_bruks_runs_and_chat_replies() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("web", temp.path().join("web"), "main", "")
+            .unwrap();
+        let mut s = state_for(&db_path);
+        s.status_message = None;
+        assert_eq!(s.live_runs_and_chat_turns(), (0, 0));
+        assert!(!s.refuse_demo_mode_switch(true));
+        assert_eq!(s.status_message, None);
+
+        let run_in = |db: Option<Arc<Mutex<ProjectDatabase>>>| ActiveRun {
+            control: RunControlHandle::new(),
+            record: ActiveRunRecord {
+                db,
+                project_id: project.id,
+                project_name: project.name.clone(),
+                workflow_id: "fix".to_owned(),
+                workflow_name: "Fix".to_owned(),
+                run_number: 1,
+                issue_number: None,
+                default_provider: "Claude".to_owned(),
+                started_at: 1,
+                started: std::time::Instant::now(),
+                tokens: 0,
+            },
+        };
+        let (ours, theirs) = ("run-demo-wait-ours", "run-demo-wait-theirs");
+        let (replying, deleted, elsewhere) = (
+            "chat-demo-wait-replying",
+            "chat-demo-wait-deleted",
+            "chat-demo-wait-elsewhere",
+        );
+
+        // Another Bruk's run and chat reply don't hold this one up.
+        let other_db = ProjectDatabase::open(temp.path().join("other.db")).unwrap();
+        runner_registry().lock().unwrap().active_runs.insert(
+            theirs.to_owned(),
+            run_in(Some(Arc::new(Mutex::new(other_db)))),
+        );
+        chat_registry()
+            .lock()
+            .unwrap()
+            .active
+            .insert(elsewhere.to_owned(), ChatTurnControl::new());
+        assert_eq!(s.live_runs_and_chat_turns(), (0, 0));
+        assert!(!s.refuse_demo_mode_switch(true));
+
+        // A run of its own still going does, and says so.
+        runner_registry()
+            .lock()
+            .unwrap()
+            .active_runs
+            .insert(ours.to_owned(), run_in(s.db.clone()));
+        assert!(s.refuse_demo_mode_switch(true));
+        assert_eq!(
+            s.status_message.as_deref(),
+            Some(
+                "Demo Mode can't be turned on while a workflow run is still going. Stop it or let it finish, then try again."
+            )
+        );
+
+        // So do its chats replying, one deleted while it replies among them.
+        chat_in(&mut s, &project, replying, "Look it up");
+        chat_in(&mut s, &project, deleted, "Never mind");
+        let turn = ChatTurnControl::new();
+        {
+            let mut chats = chat_registry().lock().unwrap();
+            chats
+                .active
+                .insert(replying.to_owned(), ChatTurnControl::new());
+            chats.active.insert(deleted.to_owned(), turn.clone());
+        }
+        assert!(s.delete_chat_record(deleted, Some(&turn)).is_some());
+        assert_eq!(s.live_runs_and_chat_turns(), (1, 2));
+        assert!(s.refuse_demo_mode_switch(false));
+        assert_eq!(
+            s.status_message.as_deref(),
+            Some(
+                "Demo Mode can't be turned off while a workflow run and 2 chat replies are still going. Stop them or let them finish, then try again."
+            )
+        );
+
+        // Once they've all ended, it switches.
+        runner_registry().lock().unwrap().active_runs.remove(ours);
+        {
+            let mut chats = chat_registry().lock().unwrap();
+            chats.active.remove(replying);
+            chats.active.remove(deleted);
+        }
+        s.status_message = None;
+        assert!(!s.refuse_demo_mode_switch(false));
+        assert_eq!(s.status_message, None);
+
+        runner_registry().lock().unwrap().active_runs.remove(theirs);
+        chat_registry().lock().unwrap().active.remove(elsewhere);
+    }
+
+    #[test]
+    fn demo_mode_says_what_it_waits_for() {
+        assert_eq!(
+            demo_mode_switch_waits(true, 2, 0),
+            "Demo Mode can't be turned on while 2 workflow runs are still going. Stop them or let them finish, then try again."
+        );
+        assert_eq!(
+            demo_mode_switch_waits(false, 0, 1),
+            "Demo Mode can't be turned off while a chat reply is still going. Stop it or let it finish, then try again."
+        );
+        assert_eq!(
+            demo_mode_switch_waits(true, 3, 1),
+            "Demo Mode can't be turned on while 3 workflow runs and a chat reply are still going. Stop them or let them finish, then try again."
+        );
     }
 
     #[test]
