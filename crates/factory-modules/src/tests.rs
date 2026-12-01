@@ -474,6 +474,42 @@ fn capabilities_are_enforced_for_built_in_modules_too() {
             )
             .is_err()
     );
+    assert!(ctx.secrets().get("api-key").is_err());
+}
+
+#[test]
+fn modules_keep_their_secrets_in_bruks_secret_store() {
+    struct Keeper {
+        ctx: Mutex<Option<ModuleContext>>,
+    }
+    impl Module for Keeper {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::new(ModuleId::from_static("bruk.keeper"), "Keeper", "1")
+                .with_capability(Capability::Secrets)
+        }
+        fn init(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+            *lock(&self.ctx) = Some(ctx.clone());
+            Ok(())
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let store = Arc::new(factory_secrets::MemoryStore::new());
+    let keeper = Arc::new(Keeper {
+        ctx: Mutex::new(None),
+    });
+    let _host = ModuleHost::start(
+        ModuleHostConfig::new(home.path().join("modules")).with_secret_store(store.clone(), "db-7"),
+        vec![Arc::clone(&keeper) as Arc<dyn Module>],
+    );
+    let ctx = lock(&keeper.ctx).clone().unwrap();
+    let key = factory_module_api::secret::SecretString::new("sk-test-0123456789abcdef");
+    ctx.secrets()
+        .set("api-key", "Keeper API key", &key)
+        .unwrap();
+    assert_eq!(store.keys(), ["db-7:module:bruk.keeper:api-key"]);
+    assert_eq!(ctx.secrets().get("api-key").unwrap(), Some(key));
+    ctx.secrets().delete("api-key").unwrap();
+    assert!(store.is_empty());
 }
 
 // ---------------------------------------------------------------------------------------------

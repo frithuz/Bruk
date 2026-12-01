@@ -40,6 +40,9 @@ pub enum Capability {
     /// macOS notifications and Inbox › Setup items
     /// ([`NotificationService`](crate::services::NotificationService)).
     Notifications,
+    /// Keep secrets of its own, such as an API key typed into its sign-in form, in the Keychain
+    /// ([`SecretsService`](crate::services::SecretsService)).
+    Secrets,
 }
 
 impl Capability {
@@ -77,6 +80,7 @@ impl Capability {
             Self::Settings => "settings",
             Self::AgentEnvironment => "agent_environment",
             Self::Notifications => "notifications",
+            Self::Secrets => "secrets",
         }
     }
 
@@ -102,6 +106,7 @@ impl Capability {
                 (Self::Settings, CapabilityRequest::Settings) => true,
                 (Self::AgentEnvironment, CapabilityRequest::AgentEnvironment) => true,
                 (Self::Notifications, CapabilityRequest::Notifications) => true,
+                (Self::Secrets, CapabilityRequest::Secrets) => true,
                 _ => false,
             })
     }
@@ -118,6 +123,7 @@ pub enum CapabilityRequest<'a> {
     Settings,
     AgentEnvironment,
     Notifications,
+    Secrets,
 }
 
 impl CapabilityRequest<'_> {
@@ -133,6 +139,7 @@ impl CapabilityRequest<'_> {
             Self::Settings => "the `settings` capability".to_owned(),
             Self::AgentEnvironment => "the `agent_environment` capability".to_owned(),
             Self::Notifications => "the `notifications` capability".to_owned(),
+            Self::Secrets => "the `secrets` capability".to_owned(),
         }
     }
 }
@@ -317,7 +324,7 @@ mod tests {
         assert_eq!(json["id"], "bruk.codex");
         assert_eq!(
             json["api_version"],
-            serde_json::json!({ "major": 0, "minor": 1 })
+            serde_json::json!({ "major": 0, "minor": 2 })
         );
         assert_eq!(
             json["capabilities"][0],
@@ -361,6 +368,14 @@ mod tests {
         }));
         assert!(!manifest.grants(CapabilityRequest::Settings));
         assert!(!manifest.grants(CapabilityRequest::AgentEnvironment));
+        assert!(!manifest.grants(CapabilityRequest::Secrets));
+        let keeping = manifest.clone().with_capability(Capability::Secrets);
+        assert!(keeping.grants(CapabilityRequest::Secrets));
+        assert_eq!(Capability::Secrets.name(), "secrets");
+        assert_eq!(
+            serde_json::to_value(Capability::Secrets).unwrap(),
+            serde_json::json!({ "kind": "secrets" })
+        );
 
         let plain = ModuleManifest::new(ModuleId::from_static("a"), "A", "1")
             .with_capability(Capability::process())

@@ -7,8 +7,8 @@
 //!   can check arguments and environment, and can really run chosen programs (a fake ACP agent).
 //! - [`FakeHttpService`]: answers from URL fixtures, simulates checksum failures, records progress.
 //! - [`TempStorageService`]: real folders under a temporary directory, laid out like Bruk's.
-//! - [`MemorySettingsStore`], [`FakeEnvironmentService`], [`MemoryLogService`] and
-//!   [`MemoryNotificationService`].
+//! - [`MemorySettingsStore`], [`FakeEnvironmentService`], [`MemoryLogService`],
+//!   [`MemoryNotificationService`] and [`MemorySecretsService`].
 //!
 //! [`TestHost::for_module`] also enforces the module's declared capabilities the way Bruk does, so
 //! a test fails when the manifest forgets one. [`RecordingSessionCallbacks`] collects a session's
@@ -23,6 +23,7 @@ mod http;
 mod log;
 mod notification;
 mod process;
+mod secrets;
 mod settings;
 mod storage;
 
@@ -38,6 +39,7 @@ pub use http::{FakeHttpService, HttpFixture};
 pub use log::{LogRecord, MemoryLogService};
 pub use notification::MemoryNotificationService;
 pub use process::{FakeProcessService, ProcessCall};
+pub use secrets::MemorySecretsService;
 pub use settings::MemorySettingsStore;
 pub use storage::TempStorageService;
 
@@ -63,6 +65,7 @@ pub struct TestHost {
     environment: Arc<FakeEnvironmentService>,
     log: Arc<MemoryLogService>,
     notifications: Arc<MemoryNotificationService>,
+    secrets: Arc<MemorySecretsService>,
 }
 
 impl TestHost {
@@ -86,6 +89,7 @@ impl TestHost {
             environment,
             log: Arc::new(MemoryLogService::new()),
             notifications: Arc::new(MemoryNotificationService::new()),
+            secrets: Arc::new(MemorySecretsService::new()),
         }
     }
 
@@ -119,7 +123,11 @@ impl TestHost {
             .with_settings(Arc::new(Gated::new(self.settings.clone(), gate.clone())))
             .with_environment(Arc::new(Gated::new(self.environment.clone(), gate.clone())))
             .with_log(Arc::new(Gated::new(self.log.clone(), gate.clone())))
-            .with_notifications(Arc::new(Gated::new(self.notifications.clone(), gate)));
+            .with_notifications(Arc::new(Gated::new(
+                self.notifications.clone(),
+                gate.clone(),
+            )))
+            .with_secrets(Arc::new(Gated::new(self.secrets.clone(), gate)));
         ModuleContext::new(self.module_id.clone(), self.host_info.clone(), services)
     }
 
@@ -211,5 +219,9 @@ impl TestHost {
 
     pub fn notifications(&self) -> &MemoryNotificationService {
         &self.notifications
+    }
+
+    pub fn secrets(&self) -> &MemorySecretsService {
+        &self.secrets
     }
 }

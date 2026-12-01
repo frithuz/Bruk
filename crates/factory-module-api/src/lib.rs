@@ -1,6 +1,6 @@
 //! The module API: what a Bruk module implements, and the services Bruk offers it.
 //!
-//! A module adds behaviour to Bruk through contribution points. Version 0.1 has one,
+//! A module adds behaviour to Bruk through contribution points. Version 0.2 has one,
 //! [`agent::AgentProvider`] (`agent.provider`): an agent Bruk can install, sign in to, configure,
 //! and run sessions with. Bruk's own agents (Claude, Codex, Antigravity) are modules built against
 //! this crate exactly as an external module would be, just compiled into the app.
@@ -9,9 +9,9 @@
 //!
 //! - This is the only Bruk crate a module depends on, and it depends on no other `factory-*`
 //!   crate.
-//! - A module reaches processes, the network, its storage and settings, a session's secrets,
-//!   logging and notifications only through [`HostServices`]. The host checks each call against
-//!   the [`Capability`]s the module's [`ModuleManifest`] asks for.
+//! - A module reaches processes, the network, its storage, settings and own secrets, a session's
+//!   secrets, logging and notifications only through [`HostServices`]. The host checks each call
+//!   against the [`Capability`]s the module's [`ModuleManifest`] asks for.
 //! - The host redacts secrets from everything a module reports and applies Bruk's sandbox policy
 //!   to its permission requests, so no module can skip either.
 //! - Traits are synchronous and object-safe (`Send + Sync`), with no async runtime to match. Long

@@ -8,7 +8,7 @@ use crate::{
     API_VERSION, ApiVersion, ModuleId,
     services::{
         EnvironmentService, HttpService, LogService, NotificationService, ProcessService,
-        SettingsStore, StorageService, Unavailable,
+        SecretsService, SettingsStore, StorageService, Unavailable,
     },
 };
 
@@ -58,6 +58,7 @@ pub struct HostServices {
     environment: Arc<dyn EnvironmentService>,
     log: Arc<dyn LogService>,
     notifications: Arc<dyn NotificationService>,
+    secrets: Arc<dyn SecretsService>,
 }
 
 impl HostServices {
@@ -71,7 +72,8 @@ impl HostServices {
             settings: unavailable.clone(),
             environment: unavailable.clone(),
             log: unavailable.clone(),
-            notifications: unavailable,
+            notifications: unavailable.clone(),
+            secrets: unavailable,
         }
     }
 
@@ -117,6 +119,12 @@ impl HostServices {
         self
     }
 
+    #[must_use]
+    pub fn with_secrets(mut self, service: Arc<dyn SecretsService>) -> Self {
+        self.secrets = service;
+        self
+    }
+
     pub fn process(&self) -> &dyn ProcessService {
         self.process.as_ref()
     }
@@ -143,6 +151,10 @@ impl HostServices {
 
     pub fn notifications(&self) -> &dyn NotificationService {
         self.notifications.as_ref()
+    }
+
+    pub fn secrets(&self) -> &dyn SecretsService {
+        self.secrets.as_ref()
     }
 }
 
@@ -214,5 +226,9 @@ impl ModuleContext {
 
     pub fn notifications(&self) -> &dyn NotificationService {
         self.services.notifications()
+    }
+
+    pub fn secrets(&self) -> &dyn SecretsService {
+        self.services.secrets()
     }
 }

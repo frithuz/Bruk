@@ -10,12 +10,12 @@
 //!
 //! | | Claude | Codex | Antigravity |
 //! |---|---|---|---|
-//! | Methods offered | Claude subscription, Anthropic Console | your Codex login (linked), ChatGPT device code, ChatGPT in the browser, API key | Google login, Gemini Enterprise, Agent Platform |
-//! | How | runs the method's terminal command, which opens the browser itself and waits for the callback | `authenticate`: the device code comes as a URL elicitation; the browser login is opened by the adapter and waits on port 1455; the key goes in `_meta["api-key"]` | `authenticate`, which prints the Google sign-in URL on stderr for Bruk to open |
+//! | Methods offered | Claude subscription, Anthropic Console; and Bruk's own: an API key, Amazon Bedrock, Google Vertex AI | your Codex login (linked), ChatGPT device code, ChatGPT in the browser, API key | Google login, Gemini Enterprise, Agent Platform |
+//! | How | runs the method's terminal command, which opens the browser itself and waits for the callback; Bruk's own start Claude with the key or the cloud settings in its environment | `authenticate`: the device code comes as a URL elicitation; the browser login is opened by the adapter and waits on port 1455; the key goes in `_meta["api-key"]` | `authenticate`, which prints the Google sign-in URL on stderr for Bruk to open |
 //! | URLs | shown only (already opened) | the device page and code shown; the browser login's URL shown only | opened by Bruk, and shown |
 //! | Cancel | stops the command | `$/cancel_request` (frees port 1455), or declines the elicitation | `$/cancel_request` |
-//! | Where the login lives | a keychain item named from Bruk's private config folder: Bruk's own | Bruk's private `CODEX_HOME`, or the user's `~/.codex/auth.json` linked into it | the login keychain, machine-wide, shared with every app that runs the server |
-//! | Signing out | ACP `logout` | a linked login only loses its link; Bruk's own gets ACP `logout` | ACP `logout` |
+//! | Where the login lives | a keychain item named from Bruk's private config folder: Bruk's own; an API key in a Keychain item of Bruk's, cloud logins with the AWS or Google CLI | Bruk's private `CODEX_HOME`, or the user's `~/.codex/auth.json` linked into it | the login keychain, machine-wide, shared with every app that runs the server |
+//! | Signing out | ACP `logout`, and Bruk forgets its own method and key | a linked login only loses its link; Bruk's own gets ACP `logout` | ACP `logout` |
 //!
 //! When a new version of an agent changes how it signs in, re-check its module here against the
 //! spike notes ("Claude ACP adapter", "Codex ACP adapter" and "Antigravity ACP server: observed

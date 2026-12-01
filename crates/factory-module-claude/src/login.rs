@@ -1,15 +1,16 @@
 //! Which way Bruk's Claude login was made.
 //!
-//! The adapter says whether it is signed in, but not with which method, and that decides whether
-//! the costs it reports are estimates: a Claude subscription's are worked out from list prices,
-//! an Anthropic Console account is billed them. The login lives in Bruk's private config folder,
-//! so it is always one Bruk made; Bruk notes the method when signing in, and forgets it when
-//! signing out.
+//! The adapter says whether it is signed in, but not with which of its methods, and that decides
+//! whether the costs it reports are estimates: a Claude subscription's are worked out from list
+//! prices, an Anthropic Console account or API key is billed them. The login lives in Bruk's
+//! private config folder, so it is always one Bruk made; Bruk notes the method when signing in, and
+//! forgets it when signing out. For Bruk's own sign-ins (an API key, Amazon Bedrock, Google Vertex
+//! AI) the method also says what Claude starts with ([`crate::credentials`]).
 
 use std::{fs, path::PathBuf};
 
-use factory_acp::sign_in::claude::CONSOLE_LOGIN;
-use factory_module_api::{ModuleContext, agent::AuthStatus};
+use factory_acp::sign_in::claude::{API_KEY_LOGIN, CONSOLE_LOGIN};
+use factory_module_api::{ModuleContext, ModuleError, agent::AuthStatus};
 use serde_json::{Value, json};
 
 use crate::home::write_atomically;
@@ -34,16 +35,11 @@ pub(crate) fn method(ctx: &ModuleContext) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(crate) fn remember(ctx: &ModuleContext, method_id: &str) {
-    if let Some(path) = path(ctx) {
-        let text = json!({ "method_id": method_id }).to_string();
-        if let Err(err) = write_atomically(&path, text.as_bytes()) {
-            ctx.log().warn(
-                "sign-in",
-                &format!("couldn't note the sign-in method: {err}"),
-            );
-        }
-    }
+/// Notes `method_id` as the method Bruk signed in with.
+pub(crate) fn remember(ctx: &ModuleContext, method_id: &str) -> Result<(), ModuleError> {
+    let path = ctx.storage().data_dir()?.join(LOGIN_FILE);
+    let text = json!({ "method_id": method_id }).to_string();
+    write_atomically(&path, text.as_bytes())
 }
 
 pub(crate) fn forget(ctx: &ModuleContext) {
@@ -73,9 +69,10 @@ pub(crate) fn with_method(status: AuthStatus, method: Option<String>) -> AuthSta
 }
 
 /// Whether costs are worked out from list prices rather than billed: always, unless the login is
-/// known to be an Anthropic Console one. A subscription's are (Claude prices every turn at list
-/// prices), and so are those of a login Bruk doesn't know the method of, so they're never shown
-/// as billed when they might not be.
+/// known to be an Anthropic Console one or an API key, which Anthropic bills at those prices. A
+/// subscription's are (Claude prices every turn at list prices), Amazon's and Google's prices can
+/// differ from Anthropic's, and so are those of a login Bruk doesn't know the method of, so they're
+/// never shown as billed when they might not be.
 pub(crate) fn cost_is_estimate(method: Option<&str>) -> bool {
-    method != Some(CONSOLE_LOGIN)
+    !matches!(method, Some(CONSOLE_LOGIN | API_KEY_LOGIN))
 }

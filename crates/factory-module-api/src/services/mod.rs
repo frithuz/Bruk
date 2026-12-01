@@ -1,14 +1,16 @@
 //! Services the host offers modules, through [`ModuleContext`](crate::ModuleContext).
 //!
 //! Modules reach the machine only through these: they don't start processes, open network
-//! connections, read the Keychain or open Bruk's database themselves. Each service checks the
-//! module's [`Capability`](crate::Capability)s and refuses calls they don't cover.
+//! connections, read the Keychain or open Bruk's database themselves, and keep their own secrets
+//! through [`SecretsService`]. Each service checks the module's [`Capability`](crate::Capability)s
+//! and refuses calls they don't cover.
 
 mod environment;
 mod http;
 mod log;
 mod notification;
 mod process;
+mod secrets;
 mod settings;
 mod storage;
 
@@ -25,10 +27,15 @@ pub use process::{
     MINIMAL_ENV_VARS, PipedProcess, ProcessEnvMode, ProcessError, ProcessExit, ProcessOutput,
     ProcessService, ProcessSpec,
 };
+pub use secrets::{MAX_SECRET_NAME_LEN, SecretsService, check_secret_name};
 pub use settings::{SettingsScope, SettingsStore};
 pub use storage::{StorageError, StorageService};
 
-use crate::{CancelToken, ModuleError, ProgressSink, secret::SecretEnv, settings::SettingsMap};
+use crate::{
+    CancelToken, ModuleError, ProgressSink,
+    secret::{SecretEnv, SecretString},
+    settings::SettingsMap,
+};
 
 /// Stands in for a service the host doesn't offer: every call is refused and log lines are
 /// dropped. [`HostServices::unavailable`](crate::HostServices::unavailable) starts from it.
@@ -130,6 +137,20 @@ impl EnvironmentService for Unavailable {
 
     fn agent_env(&self, _token: &SessionEnvToken) -> Result<SecretEnv, ModuleError> {
         Err(ModuleError::denied(unavailable("environment")))
+    }
+}
+
+impl SecretsService for Unavailable {
+    fn get(&self, _name: &str) -> Result<Option<SecretString>, ModuleError> {
+        Err(ModuleError::denied(unavailable("secrets")))
+    }
+
+    fn set(&self, _name: &str, _label: &str, _value: &SecretString) -> Result<(), ModuleError> {
+        Err(ModuleError::denied(unavailable("secrets")))
+    }
+
+    fn delete(&self, _name: &str) -> Result<(), ModuleError> {
+        Err(ModuleError::denied(unavailable("secrets")))
     }
 }
 

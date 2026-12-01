@@ -21,14 +21,20 @@
 //!   command sandbox on where it works.
 //! - **Sign-in** runs the terminal command the adapter lists (`--cli auth login --claudeai` or
 //!   `--console`), which opens the browser itself; the login is Bruk's own, apart from the
-//!   user's Claude Code. Signing out sends ACP `logout`.
+//!   user's Claude Code. Bruk also signs Claude in with an Anthropic API key (kept in the Keychain,
+//!   as `ANTHROPIC_API_KEY`), Amazon Bedrock or Google Vertex AI (with the region, profile and
+//!   project on its settings page), which the adapter has no methods for: the adapter starts with
+//!   them in its environment, for sessions and status checks alike, and the status checks that
+//!   Claude reports using them (`credentials.rs`). Signing out forgets those and sends ACP
+//!   `logout`.
 //! - **Cost.** Claude reports the session's running cost; each turn gets the change, marked as an
-//!   estimate unless the login is an Anthropic Console one, and the total is kept per session so
-//!   a reopened session's first turn is counted too.
+//!   estimate unless the login is an Anthropic Console one or an API key, and the total is kept
+//!   per session so a reopened session's first turn is counted too.
 
 mod adapter;
 mod agent;
 mod costs;
+mod credentials;
 mod home;
 mod login;
 mod session;
@@ -96,6 +102,7 @@ impl Module for ClaudeModule {
         .with_capability(Capability::process())
         .with_capability(Capability::Storage)
         .with_capability(Capability::Settings)
+        .with_capability(Capability::Secrets)
         .with_capability(Capability::network(NETWORK_HOSTS.iter().copied()))
         .with_agent_provider(AgentProviderId::from_static(PROVIDER_ID))
     }

@@ -5,8 +5,9 @@
 //! `session/new`, `session/load` and `session/resume`, when the adapter offers the option. The
 //! mode isn't here: the step's or chat's sandbox mode decides it.
 //!
-//! Also how long Claude waits for an MCP server to start (`MCP_TIMEOUT`), which the adapter is
-//! started with.
+//! Also how long Claude waits for an MCP server to start (`MCP_TIMEOUT`), and what signing in with
+//! Amazon Bedrock or Google Vertex AI needs (the region, the AWS profile, the Google Cloud project),
+//! which the adapter is started with.
 
 use factory_module_api::{
     ModuleContext,
@@ -18,6 +19,14 @@ use crate::home::DEFAULT_MCP_TIMEOUT_MS;
 
 /// The field holding `MCP_TIMEOUT`, in milliseconds.
 pub(crate) const MCP_TIMEOUT_FIELD: &str = "mcp_timeout_ms";
+
+/// The fields Amazon Bedrock's sign-in reads: `AWS_REGION` and `AWS_PROFILE`.
+pub(crate) const BEDROCK_REGION_FIELD: &str = "bedrock_region";
+pub(crate) const BEDROCK_PROFILE_FIELD: &str = "bedrock_profile";
+
+/// The fields Google Vertex AI's sign-in reads: `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION`.
+pub(crate) const VERTEX_PROJECT_FIELD: &str = "vertex_project";
+pub(crate) const VERTEX_REGION_FIELD: &str = "vertex_region";
 
 /// The range the page accepts for `MCP_TIMEOUT`: a second to five minutes.
 const MCP_TIMEOUT_RANGE: (i64, i64) = (1_000, 300_000);
@@ -52,7 +61,20 @@ fn choices(values: &[(&str, &str)]) -> Vec<SelectChoice> {
         .collect()
 }
 
-/// The page: the session defaults, and where Bruk keeps Claude's own files.
+fn text_field(id: &str, label: &str, placeholder: &str, description: &str) -> Field {
+    Field::new(
+        id,
+        label,
+        FieldKind::Text {
+            placeholder: Some(placeholder.to_owned()),
+            multiline: false,
+        },
+    )
+    .with_description(description)
+}
+
+/// The page: the session defaults, the MCP start timeout, what the Bedrock and Vertex sign-ins
+/// need, and where Bruk keeps Claude's own files.
 pub(crate) fn schema(config_dir: Option<&str>) -> SettingsSchema {
     let defaults = SettingsSection::new("defaults", "Defaults")
         .with_description("Used unless a step or chat chooses otherwise.")
@@ -96,9 +118,43 @@ pub(crate) fn schema(config_dir: Option<&str>) -> SettingsSchema {
         )
         .with_default(DEFAULT_MCP_TIMEOUT_MS),
     );
+    let bedrock = SettingsSection::new("bedrock", "Amazon Bedrock")
+        .with_description(
+            "Used when Claude signs in with Amazon Bedrock. Claude finds your AWS credentials as the AWS CLI does, in ~/.aws.",
+        )
+        .with_item(text_field(
+            BEDROCK_REGION_FIELD,
+            "Region",
+            "us-east-1",
+            "The AWS region Claude sends its requests to (AWS_REGION).",
+        ))
+        .with_item(text_field(
+            BEDROCK_PROFILE_FIELD,
+            "Profile",
+            "default",
+            "The profile in ~/.aws/config to use (AWS_PROFILE). Leave it empty for your default credentials.",
+        ));
+    let vertex = SettingsSection::new("vertex", "Google Vertex AI")
+        .with_description(
+            "Used when Claude signs in with Google Vertex AI. Claude uses your application default credentials, from gcloud auth application-default login.",
+        )
+        .with_item(text_field(
+            VERTEX_PROJECT_FIELD,
+            "Project ID",
+            "my-project",
+            "The Google Cloud project Claude's requests are billed to (ANTHROPIC_VERTEX_PROJECT_ID).",
+        ))
+        .with_item(text_field(
+            VERTEX_REGION_FIELD,
+            "Region",
+            "global",
+            "Where Claude sends its requests, such as global or us-east5 (CLOUD_ML_REGION).",
+        ));
     let mut schema = SettingsSchema::new()
         .with_section(defaults)
-        .with_section(mcp);
+        .with_section(mcp)
+        .with_section(bedrock)
+        .with_section(vertex);
     if let Some(config_dir) = config_dir {
         schema = schema.with_section(
             SettingsSection::new("files", "Claude's files")
@@ -109,6 +165,18 @@ pub(crate) fn schema(config_dir: Option<&str>) -> SettingsSchema {
         );
     }
     schema
+}
+
+/// What the settings page holds in the text field `id`, trimmed; `None` when it's empty.
+pub(crate) fn text(ctx: &ModuleContext, id: &str) -> Option<String> {
+    ctx.settings()
+        .load(SettingsScope::Global)
+        .ok()?
+        .get(id)?
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 /// `MCP_TIMEOUT` from the settings page, or the default when it isn't set or doesn't fit.

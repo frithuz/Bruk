@@ -17,6 +17,7 @@
 //!   - HTTPS with the operating system's certificate checks, each redirect's host checked, and
 //!     downloads verified (size, SHA-256 or SRI) before they're moved into place;
 //!   - settings in `bruk.db` (`module_settings`), per module and scope;
+//!   - each module's own secrets, in the Keychain, redacted once kept or read;
 //!   - session environments behind opaque tokens;
 //!   - logging under `bruk::module::<module id>`, and notifications, with secrets removed.
 //! - **Sessions.** [`ModuleHost::open_session`] prepares the workspace, redacts every event
@@ -59,6 +60,7 @@ mod redaction_tests;
 mod routing;
 #[cfg(test)]
 mod sandbox_tests;
+mod secrets;
 mod session;
 mod settings;
 mod sign_in;

@@ -1928,7 +1928,11 @@ static MODULE_HOST: LazyLock<factory_modules::ModuleHostSlot> =
 /// thread. Work that needs the host waits for it from now on (BRUK-91). A host already running
 /// for another folder is shut down once the new one is up, and gets no new work meanwhile.
 fn start_module_host() {
-    let Some(home) = state().with_untracked(|s| s.home.clone()) else {
+    let Some((home, secret_store, db)) = state().with_untracked(|s| {
+        s.home
+            .clone()
+            .map(|home| (home, Arc::clone(&s.secret_store), s.db.clone()))
+    }) else {
         return;
     };
     let slot = module_host_slot();
@@ -1938,7 +1942,7 @@ fn start_module_host() {
         .name("bruk-module-host".to_owned())
         .spawn(move || {
             let slot = starting;
-            let config = match factory_modules::ModuleHostConfig::for_home(&home) {
+            let mut config = match factory_modules::ModuleHostConfig::for_home(&home) {
                 Ok(config) => config,
                 Err(err) => {
                     log::warn!(target: "bruk::modules", "host.start_failed error={err}");
@@ -1946,6 +1950,19 @@ fn start_module_host() {
                     return;
                 }
             };
+            // Modules keep their own secrets (Claude's API key) where Bruk keeps its own, under
+            // this database's namespace. Without one, they're kept in memory until Bruk quits.
+            match db.map(|db| {
+                db.lock()
+                    .map_err(|_| "the database lock is poisoned".to_owned())
+                    .and_then(|db| db.ensure_db_instance_id().map_err(|err| err.to_string()))
+            }) {
+                Some(Ok(namespace)) => config = config.with_secret_store(secret_store, namespace),
+                Some(Err(err)) => {
+                    log::warn!(target: "bruk::modules", "host.secrets_in_memory error={err}");
+                }
+                None => {}
+            }
             let host = Arc::new(factory_modules::ModuleHost::start(
                 config,
                 agent_pages::modules_to_load(),

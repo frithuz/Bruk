@@ -24,7 +24,7 @@ use factory_module_api::{
     services::{SettingsScope, StorageError},
     settings::{SettingActionOutcome, SettingsMap, SettingsSchema},
 };
-use factory_secrets::SecretRedactor;
+use factory_secrets::{MemoryStore, SecretRedactor, SecretStore};
 
 use crate::{
     HostError,
@@ -36,6 +36,7 @@ use crate::{
     log::{ActiveRedactors, HostLogService},
     notification::{HostNotificationService, NotificationCenter, NotificationSink, SetupItem},
     process::{HostProcessService, ProcessTracker},
+    secrets::HostSecretsService,
     session::SessionInner,
     settings::{MemorySettings, ModuleSettings, SettingsBackend, SqliteSettings},
     sign_in::{self, BrowserOpener, SignInProgress, SignIns},
@@ -53,18 +54,23 @@ pub struct ModuleHostConfig {
     modules_dir: PathBuf,
     app_version: String,
     settings: Arc<dyn SettingsBackend>,
+    secret_store: Arc<dyn SecretStore>,
+    secret_namespace: String,
     transport: Option<Arc<dyn HttpTransport>>,
     sign_in_stop_grace: Duration,
 }
 
 impl ModuleHostConfig {
-    /// Modules keep their files under `modules_dir` (`<Bruk home>/modules`). Settings are kept in
-    /// memory until [`ModuleHostConfig::with_settings`] says otherwise.
+    /// Modules keep their files under `modules_dir` (`<Bruk home>/modules`). Settings and secrets
+    /// are kept in memory until [`ModuleHostConfig::with_settings`] and
+    /// [`ModuleHostConfig::with_secret_store`] say otherwise.
     pub fn new(modules_dir: impl Into<PathBuf>) -> Self {
         Self {
             modules_dir: modules_dir.into(),
             app_version: factory_types::BRUK_APP_VERSION.to_owned(),
             settings: Arc::new(MemorySettings::new()),
+            secret_store: Arc::new(MemoryStore::new()),
+            secret_namespace: "memory".to_owned(),
             transport: None,
             sign_in_stop_grace: sign_in::STOP_GRACE,
         }
@@ -80,6 +86,19 @@ impl ModuleHostConfig {
     #[must_use]
     pub fn with_settings(mut self, settings: Arc<dyn SettingsBackend>) -> Self {
         self.settings = settings;
+        self
+    }
+
+    /// Where modules keep their own secrets: Bruk's secret store (the Keychain), under
+    /// `namespace`, the Bruk database's instance id, so Bruk folders don't share them.
+    #[must_use]
+    pub fn with_secret_store(
+        mut self,
+        store: Arc<dyn SecretStore>,
+        namespace: impl Into<String>,
+    ) -> Self {
+        self.secret_store = store;
+        self.secret_namespace = namespace.into();
         self
     }
 
@@ -115,6 +134,8 @@ pub(crate) struct Shared {
     pub(crate) redactors: Arc<ActiveRedactors>,
     pub(crate) notifications: Arc<NotificationCenter>,
     pub(crate) settings: Arc<dyn SettingsBackend>,
+    secret_store: Arc<dyn SecretStore>,
+    secret_namespace: String,
     /// Permission questions waiting for people, across sessions.
     pub(crate) permissions: Arc<PermissionBroker>,
     transport: Arc<dyn HttpTransport>,
@@ -152,6 +173,12 @@ impl Shared {
             Arc::clone(&self.notifications),
             Arc::clone(&self.redactors),
         );
+        let secrets = HostSecretsService::new(
+            id.clone(),
+            Arc::clone(&self.secret_store),
+            self.secret_namespace.clone(),
+            Arc::clone(&self.redactors),
+        );
         let services = HostServices::unavailable()
             .with_process(Arc::new(Gated::new(Arc::new(process), gate.clone())))
             .with_storage(Arc::new(Gated::new(storage, gate.clone())))
@@ -162,7 +189,8 @@ impl Shared {
                 &id,
                 Arc::clone(&self.redactors),
             )))
-            .with_notifications(Arc::new(Gated::new(Arc::new(notifications), gate)));
+            .with_notifications(Arc::new(Gated::new(Arc::new(notifications), gate.clone())))
+            .with_secrets(Arc::new(Gated::new(Arc::new(secrets), gate)));
         ModuleContext::new(id, self.host_info.clone(), services)
     }
 }
@@ -257,6 +285,8 @@ impl ModuleHost {
             redactors: ActiveRedactors::new(),
             notifications: NotificationCenter::new(),
             settings: config.settings,
+            secret_store: config.secret_store,
+            secret_namespace: config.secret_namespace,
             permissions: PermissionBroker::new(),
             transport,
         });

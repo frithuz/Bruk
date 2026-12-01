@@ -1,7 +1,7 @@
 //! The fake agent: its shared state, its process service, and one agent process.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     io::{BufRead, BufReader, PipeReader, PipeWriter, Read, Write},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -184,6 +184,9 @@ impl FakeTurnEnd {
 
 type TurnHandler = Arc<dyn Fn(&mut FakeTurn) -> FakeTurnEnd + Send + Sync>;
 
+/// What `auth/status` answers in a process started with these variables, if not the usual.
+type StatusForEnv = Arc<dyn Fn(&BTreeMap<String, String>) -> Option<Value> + Send + Sync>;
+
 #[derive(Clone)]
 struct Config {
     capabilities: Value,
@@ -195,6 +198,7 @@ struct Config {
     push_status_on_initialize: bool,
     deferred_auth_status: bool,
     legacy_status: Option<Value>,
+    status_for_env: Option<StatusForEnv>,
     failing_mcp_server: Option<String>,
     notice_mcp_server: Option<String>,
     hanging_mcp_server: Option<String>,
@@ -302,6 +306,7 @@ impl FakeAcpAgent {
                     push_status_on_initialize: false,
                     deferred_auth_status: false,
                     legacy_status: None,
+                    status_for_env: None,
                     failing_mcp_server: None,
                     notice_mcp_server: None,
                     hanging_mcp_server: None,
@@ -374,6 +379,17 @@ impl FakeAcpAgent {
     pub fn with_deferred_auth_status(self) -> Self {
         self.with_capabilities(json!({ "auth": { "status": {} } }))
             .configure(|config| config.deferred_auth_status = true)
+    }
+
+    /// Answers `auth/status` (and pushes it) with what `status` says for the variables the process
+    /// was started with ([`ProcessSpec::env`]), as Claude reports a key or cloud provider in its
+    /// environment. `None` answers as usual, from whether the agent is signed in.
+    #[must_use]
+    pub fn with_status_for_env<F>(self, status: F) -> Self
+    where
+        F: Fn(&BTreeMap<String, String>) -> Option<Value> + Send + Sync + 'static,
+    {
+        self.configure(|config| config.status_for_env = Some(Arc::new(status)))
     }
 
     /// Also pushes this legacy `_auth/status_update` after `initialize`.
@@ -560,7 +576,11 @@ impl FakeAcpAgent {
         self.inner.changed.notify_all();
     }
 
-    fn spawn_agent(&self, cancel: &CancelToken) -> Result<Box<dyn PipedProcess>, ProcessError> {
+    fn spawn_agent(
+        &self,
+        spec: &ProcessSpec,
+        cancel: &CancelToken,
+    ) -> Result<Box<dyn PipedProcess>, ProcessError> {
         let io = |err: std::io::Error| ProcessError::Io {
             message: err.to_string(),
         };
@@ -575,6 +595,7 @@ impl FakeAcpAgent {
             pending: Mutex::default(),
             next_id: AtomicU64::new(1),
             turns: Mutex::default(),
+            env: spec.env.clone(),
         });
         for line in lock(&self.inner.config).stderr_on_start.clone() {
             process.err.text(&line);
@@ -672,7 +693,7 @@ impl ProcessService for FakeAcpAgent {
         let login = lock(&self.inner.config).terminal_login.clone();
         match login {
             Some(login) if login.args == spec.args => self.spawn_login(login, cancel),
-            _ => self.spawn_agent(cancel),
+            _ => self.spawn_agent(&spec, cancel),
         }
     }
 
@@ -851,6 +872,8 @@ struct Proc {
     pending: Mutex<HashMap<u64, mpsc::Sender<Value>>>,
     next_id: AtomicU64,
     turns: Mutex<HashMap<String, Arc<TurnSignals>>>,
+    /// The variables it was started with.
+    env: BTreeMap<String, String>,
 }
 
 fn text_of(blocks: &[Value]) -> String {
@@ -937,13 +960,22 @@ impl Proc {
         }
     }
 
-    fn push_status(&self) {
+    /// What `auth/status` answers now.
+    fn status(&self) -> Value {
+        let configured = self.config().status_for_env;
+        if let Some(status) = configured.and_then(|status| status(&self.env)) {
+            return status;
+        }
         let state = if self.world().authenticated {
             "authenticated"
         } else {
             "unauthenticated"
         };
-        self.notify("auth/status_update", json!({ "state": state }));
+        json!({ "state": state })
+    }
+
+    fn push_status(&self) {
+        self.notify("auth/status_update", self.status());
     }
 
     fn run(self: Arc<Self>, stdin: PipeReader) {
@@ -1014,14 +1046,7 @@ impl Proc {
                 self.respond(id, json!({ "state": "unknown" }));
                 self.push_status();
             }
-            "auth/status" => {
-                let state = if self.world().authenticated {
-                    "authenticated"
-                } else {
-                    "unauthenticated"
-                };
-                self.respond(id, json!({ "state": state }));
-            }
+            "auth/status" => self.respond(id, self.status()),
             "logout" => {
                 self.agent.set_signed_in(false);
                 self.respond(id, json!({}));

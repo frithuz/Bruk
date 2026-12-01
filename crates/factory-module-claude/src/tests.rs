@@ -1,6 +1,7 @@
 //! The module against the fake ACP agent, made to behave like `claude-agent-acp`.
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -11,7 +12,10 @@ use std::{
 use factory_acp::{
     install::InstalledVersion,
     sandbox::claude as sandbox,
-    sign_in::claude::{CONSOLE_LOGIN, INTERACTIVE_LOGIN, SUBSCRIPTION_LOGIN},
+    sign_in::claude::{
+        API_KEY_LOGIN, BEDROCK_LOGIN, CONSOLE_LOGIN, INTERACTIVE_LOGIN, SUBSCRIPTION_LOGIN,
+        VERTEX_LOGIN,
+    },
     testing::{FakeAcpAgent, FakeTurnEnd, TerminalLogin},
 };
 use factory_module_api::{
@@ -186,6 +190,8 @@ fn the_module_loads_with_only_what_it_needs() {
             Capability::Storage,
             // Its settings page holds MCP_TIMEOUT, which the adapter is started with.
             Capability::Settings,
+            // An API key signed in with is kept in the Keychain.
+            Capability::Secrets,
             Capability::network(NETWORK_HOSTS.iter().copied()),
         ]
     );
@@ -224,8 +230,24 @@ fn the_descriptor_says_what_claude_does() {
     let caveats: Vec<_> = descriptor.caveats.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(
         caveats,
-        ["private-login", "sandbox-folders", "ad-hoc-signed"]
+        [
+            "private-login",
+            "sandbox-folders",
+            "ad-hoc-signed",
+            "sign-in-environment",
+            "sign-ins-not-offered"
+        ]
     );
+    // What isn't offered is said on the settings page.
+    let not_offered = &descriptor.caveats[4].body;
+    for named in [
+        "apiKeyHelper",
+        "awsAuthRefresh",
+        "gcpAuthRefresh",
+        "Foundry",
+    ] {
+        assert!(not_offered.contains(named), "{not_offered}");
+    }
     let folders = &descriptor.caveats[1].body;
     for folder in [
         "~/.config/anthropic",
@@ -263,6 +285,20 @@ fn the_settings_page_is_valid_and_sets_session_defaults() {
         .expect("the MCP timeout field");
     assert_eq!(timeout.default, Some(json!(5000)));
     assert!(timeout.session_option_key.is_none());
+
+    // What the Bedrock and Vertex sign-ins need, which the page needn't have to save.
+    for id in [
+        "bedrock_region",
+        "bedrock_profile",
+        "vertex_project",
+        "vertex_region",
+    ] {
+        let field = schema.field(id).unwrap_or_else(|| panic!("no {id} field"));
+        assert!(
+            field.session_option_key.is_none() && !field.required,
+            "{id}"
+        );
+    }
 }
 
 #[test]
@@ -571,7 +607,7 @@ fn console_logins_report_billed_costs() {
     });
     let f = Fixture::on("macos", fake);
     f.install(VERSION);
-    login::remember(&f.ctx(), CONSOLE_LOGIN);
+    login::remember(&f.ctx(), CONSOLE_LOGIN).unwrap();
     let callbacks = Arc::new(RecordingSessionCallbacks::new());
     let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
     session
@@ -594,14 +630,23 @@ fn signing_in_runs_the_login_command_and_only_shows_its_url() {
     let f = Fixture::on("macos", fake);
     f.install(VERSION);
 
-    // Signed out: the subscription and Console logins, not the interactive one.
+    // Signed out: the subscription and Console logins, not the interactive one, then Bruk's own.
     let status = f.agent.status(&f.ctx()).unwrap();
     assert_eq!(status.install.usable_version(), Some(VERSION));
     let AuthStatus::SignedOut { methods } = &status.auth else {
         panic!("{:?}", status.auth);
     };
     let ids: Vec<_> = methods.iter().map(|method| method.id.as_str()).collect();
-    assert_eq!(ids, [SUBSCRIPTION_LOGIN, CONSOLE_LOGIN]);
+    assert_eq!(
+        ids,
+        [
+            SUBSCRIPTION_LOGIN,
+            CONSOLE_LOGIN,
+            API_KEY_LOGIN,
+            BEDROCK_LOGIN,
+            VERTEX_LOGIN
+        ]
+    );
 
     let interactive = f.agent.sign_in(
         &f.ctx(),
@@ -668,7 +713,7 @@ fn signing_out_logs_out_of_bruks_login_only() {
     );
     f.install(VERSION);
     f.fake.set_signed_in(true);
-    login::remember(&f.ctx(), CONSOLE_LOGIN);
+    login::remember(&f.ctx(), CONSOLE_LOGIN).unwrap();
 
     let status = f.agent.sign_out(&f.ctx()).unwrap();
     assert_eq!(f.fake.received("logout").len(), 1);
@@ -676,8 +721,350 @@ fn signing_out_logs_out_of_bruks_login_only() {
     let AuthStatus::SignedOut { methods } = status else {
         panic!("still signed in");
     };
-    assert_eq!(methods.len(), 2);
+    assert_eq!(methods.len(), 5);
     assert_eq!(login::method(&f.ctx()), None);
+}
+
+/// What claude-agent-acp's `auth/status` says when it starts with a key or a cloud provider in its
+/// environment (`claude auth status` reads them from there), and the usual otherwise.
+fn status_from_env(env: &BTreeMap<String, String>) -> Option<Value> {
+    let account = |kind: &str, label: &str| {
+        json!({
+            "state": "authenticated",
+            "accounts": [{ "label": label, "active": true, "_meta": { "claudeCode": { "kind": kind } } }],
+        })
+    };
+    if env.contains_key("ANTHROPIC_API_KEY") {
+        Some(account("api_key", "Anthropic API key"))
+    } else if env.get("CLAUDE_CODE_USE_BEDROCK").map(String::as_str) == Some("1") {
+        Some(account("external", "AWS Bedrock"))
+    } else if env.get("CLAUDE_CODE_USE_VERTEX").map(String::as_str) == Some("1") {
+        Some(account("external", "Google Vertex AI"))
+    } else {
+        None
+    }
+}
+
+const API_KEY: &str = "sk-ant-api03-test-0123456789";
+
+/// A Claude that reports a key or cloud provider it starts with, and bills each turn.
+fn cloud_fixture() -> Fixture {
+    let fake = FakeAcpAgent::new()
+        .with_auth_methods(claude_methods())
+        .with_status_for_env(status_from_env)
+        .with_terminal_login(TerminalLogin::new(
+            ["--cli", "auth", "login", "--claudeai"],
+            CLAUDE_URL,
+        ))
+        .on_prompt(|turn| {
+            turn.add_cost(0.002, 1_000, 1_000_000);
+            FakeTurnEnd::end_turn()
+        });
+    let f = Fixture::on("macos", fake);
+    f.install(VERSION);
+    f
+}
+
+impl Fixture {
+    fn sign_in(&self, request: SignInRequest) -> Result<AuthStatus, ModuleError> {
+        self.agent.sign_in(
+            &self.ctx(),
+            request,
+            &RecordingAuthEvents::new(),
+            &CancelToken::new(),
+        )
+    }
+
+    /// The last adapter started, for a status check or a session.
+    fn last_adapter_spec(&self) -> ProcessSpec {
+        self.fake
+            .spawned()
+            .into_iter()
+            .rfind(|spec| spec.program.ends_with(ADAPTER) && spec.args.is_empty())
+            .expect("the adapter was started")
+    }
+
+    /// Opens a session, runs a turn and closes it, returning the adapter's process and the turn's
+    /// usage.
+    fn run_turn(&self) -> (ProcessSpec, UsageReport) {
+        let callbacks = Arc::new(RecordingSessionCallbacks::new());
+        let session = self.open(self.request(SandboxMode::WorkspaceWrite), &callbacks);
+        let spec = self.last_adapter_spec();
+        session
+            .prompt(PromptRequest::text("hi"), &CancelToken::new())
+            .unwrap();
+        session.close().unwrap();
+        (spec, turn_usage(&callbacks).remove(0))
+    }
+}
+
+fn signed_in_as(status: &AuthStatus) -> (Option<&str>, Option<&str>) {
+    match status {
+        AuthStatus::SignedIn {
+            method_id,
+            account_label,
+            ..
+        } => (method_id.as_deref(), account_label.as_deref()),
+        other => panic!("not signed in: {other:?}"),
+    }
+}
+
+#[test]
+fn an_api_key_is_kept_in_the_keychain_and_claude_starts_with_it() {
+    let f = cloud_fixture();
+    let empty = f.sign_in(SignInRequest::new(API_KEY_LOGIN).with_secret_input("  "));
+    assert!(
+        matches!(empty, Err(ModuleError::InvalidInput { .. })),
+        "{empty:?}"
+    );
+    assert!(f.host.secrets().names().is_empty());
+
+    let events = RecordingAuthEvents::new();
+    let status = f
+        .agent
+        .sign_in(
+            &f.ctx(),
+            SignInRequest::new(API_KEY_LOGIN).with_secret_input(format!(" {API_KEY} ")),
+            &events,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        signed_in_as(&status),
+        (
+            Some(API_KEY_LOGIN),
+            Some("Anthropic API key (\u{2026}6789)")
+        )
+    );
+    // Claude was asked with the key before Bruk kept it, trimmed, in the Keychain.
+    assert_eq!(f.last_adapter_spec().env["ANTHROPIC_API_KEY"], API_KEY);
+    assert_eq!(f.last_adapter_spec().env_mode, ProcessEnvMode::Minimal);
+    assert_eq!(
+        f.host.secrets().value("anthropic-api-key").as_deref(),
+        Some(API_KEY)
+    );
+    assert_eq!(
+        f.host.secrets().label("anthropic-api-key").as_deref(),
+        Some("Claude API key")
+    );
+    assert!(
+        events
+            .events()
+            .iter()
+            .any(|event| matches!(event, AuthEvent::Status { .. }))
+    );
+
+    // The status check starts Claude with the key, and Claude says it uses it.
+    let status = f.agent.status(&f.ctx()).unwrap();
+    assert_eq!(
+        signed_in_as(&status.auth),
+        (
+            Some(API_KEY_LOGIN),
+            Some("Anthropic API key (\u{2026}6789)")
+        )
+    );
+    assert_eq!(f.last_adapter_spec().env["ANTHROPIC_API_KEY"], API_KEY);
+
+    // So do sessions, with a project's cloud provider switched off, and the key's turns are billed.
+    let (spec, usage) = f.run_turn();
+    assert_eq!(spec.env["ANTHROPIC_API_KEY"], API_KEY);
+    assert_eq!(
+        spec.env_mode,
+        ProcessEnvMode::Session(SessionEnvToken::new("run-1/step-1"))
+    );
+    assert!(
+        spec.removes_var("CLAUDE_CODE_USE_BEDROCK") && spec.removes_var("CLAUDE_CODE_USE_VERTEX")
+    );
+    assert_eq!(usage.cost_micros, Some(2_000));
+    assert!(!usage.cost_is_estimate);
+
+    // Signing out deletes the key and logs Claude out.
+    let status = f.agent.sign_out(&f.ctx()).unwrap();
+    assert!(matches!(status, AuthStatus::SignedOut { .. }));
+    assert_eq!(f.host.secrets().value("anthropic-api-key"), None);
+    assert_eq!(login::method(&f.ctx()), None);
+    assert_eq!(f.fake.received("logout").len(), 1);
+    assert!(!f.last_adapter_spec().env.contains_key("ANTHROPIC_API_KEY"));
+    let status = f.agent.status(&f.ctx()).unwrap();
+    assert!(matches!(status.auth, AuthStatus::SignedOut { .. }));
+}
+
+#[test]
+fn a_key_claude_doesnt_use_isnt_kept() {
+    // Claude reports its subscription login whatever it starts with.
+    let fake = FakeAcpAgent::new().with_status_for_env(|_| {
+        Some(json!({
+            "state": "authenticated",
+            "accounts": [{ "label": "Claude Max", "active": true, "_meta": { "claudeCode": { "kind": "account" } } }],
+        }))
+    });
+    let f = Fixture::on("macos", fake);
+    f.install(VERSION);
+    let err = f
+        .sign_in(SignInRequest::new(API_KEY_LOGIN).with_secret_input(API_KEY))
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Claude didn't take the Anthropic API key")
+            && err.to_string().contains("Claude Max"),
+        "{err}"
+    );
+    assert!(f.host.secrets().names().is_empty());
+    assert_eq!(login::method(&f.ctx()), None);
+}
+
+#[test]
+fn a_key_gone_from_the_keychain_leaves_claudes_own_login() {
+    let f = cloud_fixture();
+    f.sign_in(SignInRequest::new(API_KEY_LOGIN).with_secret_input(API_KEY))
+        .unwrap();
+    f.ctx().secrets().delete("anthropic-api-key").unwrap();
+    let status = f.agent.status(&f.ctx()).unwrap();
+    assert!(
+        matches!(status.auth, AuthStatus::SignedOut { .. }),
+        "{:?}",
+        status.auth
+    );
+    assert_eq!(login::method(&f.ctx()), None);
+    assert!(!f.last_adapter_spec().env.contains_key("ANTHROPIC_API_KEY"));
+}
+
+#[test]
+fn signing_in_another_way_deletes_the_kept_key() {
+    let f = cloud_fixture();
+    f.sign_in(SignInRequest::new(API_KEY_LOGIN).with_secret_input(API_KEY))
+        .unwrap();
+    let status = f
+        .sign_in(SignInRequest::new(SUBSCRIPTION_LOGIN).with_timeout_secs(30))
+        .unwrap();
+    assert_eq!(signed_in_as(&status).0, Some(SUBSCRIPTION_LOGIN));
+    assert_eq!(f.host.secrets().value("anthropic-api-key"), None);
+    // The login command ran without the key, so it signed in to the subscription.
+    let login = f
+        .fake
+        .spawned()
+        .into_iter()
+        .find(|spec| spec.args == ["--cli", "auth", "login", "--claudeai"])
+        .expect("the login command ran");
+    assert!(!login.env.contains_key("ANTHROPIC_API_KEY"));
+    let (spec, usage) = f.run_turn();
+    assert!(!spec.env.contains_key("ANTHROPIC_API_KEY"));
+    assert!(usage.cost_is_estimate);
+}
+
+#[test]
+fn bedrock_signs_in_with_the_region_and_profile_on_the_settings_page() {
+    let f = cloud_fixture();
+    let missing = f.sign_in(SignInRequest::new(BEDROCK_LOGIN));
+    assert!(
+        matches!(&missing, Err(ModuleError::InvalidInput { message }) if message.contains("AWS region")),
+        "{missing:?}"
+    );
+
+    // A key kept from before goes once Bedrock takes over.
+    f.host.secrets().insert("anthropic-api-key", API_KEY);
+    let settings = f.host.settings();
+    settings.set_value(SettingsScope::Global, "bedrock_region", " us-east-1 ");
+    settings.set_value(SettingsScope::Global, "bedrock_profile", "work");
+    let status = f.sign_in(SignInRequest::new(BEDROCK_LOGIN)).unwrap();
+    let label = "Amazon Bedrock \u{b7} us-east-1 \u{b7} profile work";
+    assert_eq!(signed_in_as(&status), (Some(BEDROCK_LOGIN), Some(label)));
+    assert_eq!(f.host.secrets().value("anthropic-api-key"), None);
+
+    let status = f.agent.status(&f.ctx()).unwrap();
+    assert_eq!(
+        signed_in_as(&status.auth),
+        (Some(BEDROCK_LOGIN), Some(label))
+    );
+    let (spec, usage) = f.run_turn();
+    assert_eq!(spec.env["CLAUDE_CODE_USE_BEDROCK"], "1");
+    assert_eq!(spec.env["AWS_REGION"], "us-east-1");
+    assert_eq!(spec.env["AWS_PROFILE"], "work");
+    assert!(spec.removes_var("CLAUDE_CODE_USE_VERTEX"));
+    assert!(!spec.env.contains_key("ANTHROPIC_API_KEY"));
+    // Amazon bills it, perhaps not at Anthropic's prices.
+    assert!(usage.cost_is_estimate);
+
+    // Without a region, the status says what's missing and sessions don't start.
+    settings.set_value(SettingsScope::Global, "bedrock_region", "");
+    let status = f.agent.status(&f.ctx()).unwrap();
+    assert!(
+        matches!(&status.auth, AuthStatus::Unknown { reason, methods } if reason.contains("AWS region") && !methods.is_empty()),
+        "{:?}",
+        status.auth
+    );
+    let opened = f.agent.open_session(
+        &f.ctx(),
+        f.request(SandboxMode::WorkspaceWrite),
+        Arc::new(RecordingSessionCallbacks::new()),
+        &CancelToken::new(),
+    );
+    assert!(
+        matches!(&opened, Err(err) if err.to_string().contains("AWS region")),
+        "the session opened"
+    );
+}
+
+#[test]
+fn vertex_signs_in_with_the_project_and_region_on_the_settings_page() {
+    let f = cloud_fixture();
+    let settings = f.host.settings();
+    settings.set_value(SettingsScope::Global, "vertex_project", "acme-ai");
+    let missing = f.sign_in(SignInRequest::new(VERTEX_LOGIN));
+    assert!(
+        matches!(&missing, Err(ModuleError::InvalidInput { message }) if message.contains("region")),
+        "{missing:?}"
+    );
+    settings.set_value(SettingsScope::Global, "vertex_region", "us-east5");
+    let status = f.sign_in(SignInRequest::new(VERTEX_LOGIN)).unwrap();
+    assert_eq!(
+        signed_in_as(&status),
+        (
+            Some(VERTEX_LOGIN),
+            Some("Google Vertex AI \u{b7} acme-ai \u{b7} us-east5")
+        )
+    );
+    let (spec, _) = f.run_turn();
+    assert_eq!(spec.env["CLAUDE_CODE_USE_VERTEX"], "1");
+    assert_eq!(spec.env["ANTHROPIC_VERTEX_PROJECT_ID"], "acme-ai");
+    assert_eq!(spec.env["CLOUD_ML_REGION"], "us-east5");
+    assert!(spec.removes_var("CLAUDE_CODE_USE_BEDROCK"));
+
+    // Signing out forgets it; the settings stay for next time.
+    f.agent.sign_out(&f.ctx()).unwrap();
+    assert_eq!(login::method(&f.ctx()), None);
+    assert!(
+        !f.last_adapter_spec()
+            .env
+            .contains_key("CLAUDE_CODE_USE_VERTEX")
+    );
+    assert_eq!(
+        settings.get(SettingsScope::Global)["vertex_project"],
+        "acme-ai"
+    );
+}
+
+#[test]
+fn a_sign_in_claude_doesnt_report_using_is_unknown() {
+    // This Claude reports only whether it has a login of its own.
+    let f = Fixture::on(
+        "macos",
+        FakeAcpAgent::new().with_auth_methods(claude_methods()),
+    );
+    f.install(VERSION);
+    f.host
+        .settings()
+        .set_value(SettingsScope::Global, "bedrock_region", "us-west-2");
+    login::remember(&f.ctx(), BEDROCK_LOGIN).unwrap();
+    let status = f.agent.status(&f.ctx()).unwrap();
+    let AuthStatus::Unknown { reason, methods } = &status.auth else {
+        panic!("{:?}", status.auth);
+    };
+    assert!(reason.contains("Amazon Bedrock"), "{reason}");
+    assert!(reason.contains("isn't signed in"), "{reason}");
+    assert_eq!(methods.len(), 5);
+    // It stays the method Bruk signed in with, for signing out.
+    assert_eq!(login::method(&f.ctx()).as_deref(), Some(BEDROCK_LOGIN));
 }
 
 #[test]

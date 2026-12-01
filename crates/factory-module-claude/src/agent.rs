@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use factory_acp::{
-    client::{AcpConnection, ClientOptions, SessionOptions},
+    client::{AcpAuthState, AcpAuthStatus, AcpConnection, ClientOptions, SessionOptions},
     install::{AgentLaunch, BinaryAgentInstaller, BinaryAgentSpec},
     registry::RegistryClient,
     sandbox::claude::ClaudeSandbox,
@@ -13,8 +13,8 @@ use factory_module_api::{
     AgentProviderId, CancelToken, ModuleContext, ModuleError, ProgressSink,
     agent::{
         AgentCapabilities, AgentDescriptor, AgentError, AgentProvider, AgentSession,
-        AgentSessionCallbacks, AgentStatus, AuthEventSink, AuthStatus, InstallRequest,
-        InstallStatus, PromptCapabilities, SessionStartRequest, SignInRequest,
+        AgentSessionCallbacks, AgentStatus, AuthEvent, AuthEventSink, AuthMethod, AuthStatus,
+        InstallRequest, InstallStatus, PromptCapabilities, SessionStartRequest, SignInRequest,
     },
     services::{ProcessEnvMode, ProcessSpec},
     settings::{Notice, NoticeTone, SettingsSchema},
@@ -24,6 +24,7 @@ use crate::{
     PROVIDER_ID, REGISTRY_ID,
     adapter::ClaudeAdapter,
     costs::CostLedger,
+    credentials::{self, Credentials},
     home::{ClaudeHome, Scratch},
     login,
     session::ClaudeSession,
@@ -35,6 +36,10 @@ const ESTIMATED_DOWNLOAD_BYTES: u64 = 202 * 1024 * 1024;
 
 /// How long `status` waits for the adapter to say whether it is signed in.
 const AUTH_STATUS_WAIT: Duration = Duration::from_secs(5);
+
+/// How long signing in with a key or cloud provider waits for Claude to say whether it uses it:
+/// the adapter asks `claude auth status`, which it gives up on after 5 seconds.
+const SIGN_IN_CHECK_WAIT: Duration = Duration::from_secs(15);
 
 /// The OS Claude's command sandbox works on (Seatbelt). Elsewhere, workspace-write sessions run in
 /// `default` and every command counts as leaving the sandbox.
@@ -87,17 +92,22 @@ impl ClaudeAgent {
             .with_session_notices(true)
     }
 
-    /// Starts the adapter outside any session, to read or change its login.
-    fn connect(&self, ctx: &ModuleContext, cancel: &CancelToken) -> Result<Running, AgentError> {
+    /// Starts the adapter outside any session, with `credentials`, to read or change its login.
+    fn connect(
+        &self,
+        ctx: &ModuleContext,
+        credentials: &Credentials,
+        cancel: &CancelToken,
+    ) -> Result<Running, AgentError> {
         let launch = self.installer.launch(ctx)?;
         let home = ClaudeHome::prepare(ctx)?;
         let scratch = Scratch::create(ctx)?;
-        let spec = home
-            .apply(
+        let spec = credentials
+            .apply(home.apply(
                 launch.process_spec(),
                 scratch.path(),
                 settings::mcp_timeout_ms(ctx),
-            )
+            ))
             .with_current_dir(home.config_dir())
             .with_env_mode(ProcessEnvMode::Minimal);
         // Not a session: no mode to set, nothing to price.
@@ -111,21 +121,75 @@ impl ClaudeAgent {
         })
     }
 
+    /// The status, read from Claude started as sessions are: with the key or cloud settings of
+    /// the sign-in Bruk made, so it says whether Claude uses them.
     fn auth_status(&self, ctx: &ModuleContext) -> Result<AuthStatus, AgentError> {
         let cancel = CancelToken::new();
-        let running = self.connect(ctx, &cancel)?;
+        let mut method = login::method(ctx);
+        let (credentials, problem) = match Credentials::current(ctx, method.as_deref()) {
+            Ok(Some(credentials)) => (credentials, None),
+            // The key went from the Keychain: what's left is Claude's own login, if any.
+            Ok(None) => {
+                login::forget(ctx);
+                method = None;
+                (Credentials::ClaudeLogin, None)
+            }
+            Err(err) => (Credentials::ClaudeLogin, Some(err.to_string())),
+        };
+        let running = self.connect(ctx, &credentials, &cancel)?;
         let methods = sign_in::methods(running.connection.agent_info());
-        let status = match running.connection.auth_status(AUTH_STATUS_WAIT, &cancel)? {
-            Some(status) => sign_in::auth_status(&status, methods),
-            None => AuthStatus::Unknown {
+        if let Some(reason) = problem {
+            return Ok(AuthStatus::Unknown { reason, methods });
+        }
+        let reported = running.connection.auth_status(AUTH_STATUS_WAIT, &cancel)?;
+        let status = match (reported, method.as_deref()) {
+            (None, _) => AuthStatus::Unknown {
                 reason: "Claude didn't say whether it is signed in".to_owned(),
                 methods,
             },
+            (Some(reported), Some(own)) if credentials::is_own(own) => {
+                own_status(own, &credentials, &reported, methods)
+            }
+            (Some(reported), _) => sign_in::auth_status(&reported, methods),
         };
         if matches!(status, AuthStatus::SignedOut { .. }) {
             login::forget(ctx);
+            method = None;
         }
-        Ok(login::with_method(status, login::method(ctx)))
+        Ok(login::with_method(status, method))
+    }
+
+    /// Signs in with one of Bruk's own methods: checks that Claude, started with the key or cloud
+    /// settings, uses them, then keeps the key in the Keychain and notes the method.
+    fn sign_in_with_own(
+        &self,
+        ctx: &ModuleContext,
+        request: &SignInRequest,
+        events: &dyn AuthEventSink,
+        cancel: &CancelToken,
+    ) -> Result<AuthStatus, ModuleError> {
+        let credentials = Credentials::for_sign_in(ctx, request)?;
+        events.emit(AuthEvent::Status {
+            message: "Checking that Claude takes it\u{2026}".to_owned(),
+        });
+        let running = self.connect(ctx, &credentials, cancel)?;
+        let reported = running.connection.auth_status(SIGN_IN_CHECK_WAIT, cancel)?;
+        let label = method_label(&request.method_id);
+        match reported {
+            Some(reported) if sign_in::reports_login(&request.method_id, &reported) => {}
+            reported => {
+                return Err(ModuleError::other(format!(
+                    "Claude didn't take the {label}: it reports {}.",
+                    describe(reported.as_ref())
+                )));
+            }
+        }
+        match &credentials {
+            Credentials::ApiKey(key) => credentials::keep_api_key(ctx, key)?,
+            _ => drop_api_key(ctx),
+        }
+        login::remember(ctx, &request.method_id)?;
+        Ok(own_signed_in(&request.method_id, &credentials))
     }
 
     /// The adapter's process for a session.
@@ -135,14 +199,84 @@ impl ClaudeAgent {
         home: &ClaudeHome,
         scratch: &Scratch,
         request: &SessionStartRequest,
+        credentials: &Credentials,
     ) -> ProcessSpec {
-        home.apply(
-            launch.process_spec(),
-            scratch.path(),
-            settings::mcp_timeout_ms(ctx),
-        )
-        .with_current_dir(&request.working_dir)
-        .with_env_mode(ProcessEnvMode::Session(request.env_token.clone()))
+        credentials
+            .apply(home.apply(
+                launch.process_spec(),
+                scratch.path(),
+                settings::mcp_timeout_ms(ctx),
+            ))
+            .with_current_dir(&request.working_dir)
+            .with_env_mode(ProcessEnvMode::Session(request.env_token.clone()))
+    }
+}
+
+/// What people call one of Bruk's own methods, after "the".
+fn method_label(method_id: &str) -> &'static str {
+    match method_id {
+        sign_in::API_KEY_LOGIN => "Anthropic API key",
+        sign_in::BEDROCK_LOGIN => "Amazon Bedrock sign-in",
+        sign_in::VERTEX_LOGIN => "Google Vertex AI sign-in",
+        _ => "sign-in",
+    }
+}
+
+/// Deletes a kept API key that another sign-in has replaced. The method noted decides what Claude
+/// starts with, so a key that couldn't be deleted is no longer used, only left behind.
+fn drop_api_key(ctx: &ModuleContext) {
+    if let Err(err) = credentials::forget_api_key(ctx) {
+        ctx.log().warn(
+            "sign-in",
+            &format!("couldn't delete the API key another sign-in replaced: {err}"),
+        );
+    }
+}
+
+/// What Claude said about its login, for messages.
+fn describe(reported: Option<&AcpAuthStatus>) -> String {
+    match reported {
+        None => "nothing about its login".to_owned(),
+        Some(status) if status.state == AcpAuthState::Unknown => {
+            "nothing about its login".to_owned()
+        }
+        Some(status) if !status.is_signed_in() => "that it isn't signed in".to_owned(),
+        Some(status) => match status.account_label() {
+            Some(label) => format!("\u{201c}{label}\u{201d} instead"),
+            None => "another login".to_owned(),
+        },
+    }
+}
+
+/// [`AuthStatus::SignedIn`] for one of Bruk's own sign-ins.
+fn own_signed_in(method_id: &str, credentials: &Credentials) -> AuthStatus {
+    AuthStatus::SignedIn {
+        method_id: Some(method_id.to_owned()),
+        account_label: credentials.account_label(),
+        plan: None,
+        shared_machine_wide: false,
+        linked_login: false,
+    }
+}
+
+/// The status for one of Bruk's own sign-ins: signed in when Claude reports using it, and
+/// otherwise unknown, saying what Claude reports, so it can be signed in again or out.
+fn own_status(
+    method_id: &str,
+    credentials: &Credentials,
+    reported: &AcpAuthStatus,
+    methods: Vec<AuthMethod>,
+) -> AuthStatus {
+    if sign_in::reports_login(method_id, reported) {
+        return own_signed_in(method_id, credentials);
+    }
+    AuthStatus::Unknown {
+        reason: format!(
+            "Bruk signed Claude in with the {}, but Claude reports {}. Sign in again.",
+            method_label(method_id),
+            describe(Some(reported))
+        ),
+        methods,
     }
 }
 
@@ -167,7 +301,7 @@ impl Drop for Running {
 }
 
 /// The descriptor's caveats, shown on the settings page.
-fn caveats() -> [Notice; 3] {
+fn caveats() -> [Notice; 5] {
     [
         Notice::new(
             "private-login",
@@ -186,6 +320,18 @@ fn caveats() -> [Notice; 3] {
             NoticeTone::Info,
             "The adapter is only ad-hoc signed",
             "claude-agent-acp has no Developer ID signature, so Bruk checks every download against the ACP Registry's SHA-256 before installing it. The claude program beside it is signed by Anthropic.",
+        ),
+        Notice::new(
+            "sign-in-environment",
+            NoticeTone::Info,
+            "Claude gets an API key or cloud sign-in in its environment",
+            "Signed in with an API key, Amazon Bedrock or Google Vertex AI, Claude starts with them in its environment (ANTHROPIC_API_KEY, AWS_PROFILE and the like), so commands it runs may be able to read them, as they can a project's secrets. The status checks that Claude picks them up; whether Anthropic, AWS or Google accepts them shows at Claude's first request. A key in a project's secrets still reaches that project's runs, but not the status here.",
+        ),
+        Notice::new(
+            "sign-ins-not-offered",
+            NoticeTone::Info,
+            "Some Claude Code sign-ins aren't offered",
+            "Bruk doesn't run an apiKeyHelper command, or awsAuthRefresh and gcpAuthRefresh, and doesn't offer Microsoft Foundry or a custom gateway. Sign in with the key a helper prints instead, and refresh AWS and Google logins with their own CLIs.",
         ),
     ]
 }
@@ -271,8 +417,10 @@ impl AgentProvider for ClaudeAgent {
         self.installer.rollback_version(ctx)
     }
 
-    /// Runs the method's terminal command (`--cli auth login --claudeai` or `--console`), which
-    /// opens the browser itself, so its URL is only shown.
+    /// Claude's own methods run their terminal command (`--cli auth login --claudeai` or
+    /// `--console`), which opens the browser itself, so its URL is only shown. Bruk's own (an API
+    /// key, Amazon Bedrock, Google Vertex AI) start Claude with the key or cloud settings and check
+    /// that it uses them. Each drops the sign-in made before it, a kept key included.
     fn sign_in(
         &self,
         ctx: &ModuleContext,
@@ -280,7 +428,10 @@ impl AgentProvider for ClaudeAgent {
         events: &dyn AuthEventSink,
         cancel: &CancelToken,
     ) -> Result<AuthStatus, ModuleError> {
-        let running = self.connect(ctx, cancel)?;
+        if credentials::is_own(&request.method_id) {
+            return self.sign_in_with_own(ctx, &request, events, cancel);
+        }
+        let running = self.connect(ctx, &Credentials::ClaudeLogin, cancel)?;
         let methods = sign_in::methods(running.connection.agent_info());
         if !methods.iter().any(|method| method.id == request.method_id) {
             return Err(ModuleError::unsupported(format!(
@@ -296,18 +447,26 @@ impl AgentProvider for ClaudeAgent {
         )?;
         let status = sign_in::auth_status(&status, methods);
         if status.is_signed_in() {
-            login::remember(ctx, &request.method_id);
+            drop_api_key(ctx);
+            if let Err(err) = login::remember(ctx, &request.method_id) {
+                ctx.log().warn(
+                    "sign-in",
+                    &format!("couldn't note the sign-in method: {err}"),
+                );
+            }
         }
         Ok(login::with_method(status, Some(request.method_id)))
     }
 
-    /// ACP `logout`, which deletes Bruk's keychain item and account details. The user's own
-    /// Claude Code login isn't touched.
+    /// Forgets Bruk's own sign-in, deleting the API key from the Keychain, then sends ACP
+    /// `logout`, which deletes Bruk's keychain item and account details. The user's own Claude
+    /// Code login, and their AWS and Google logins, aren't touched.
     fn sign_out(&self, ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
-        let cancel = CancelToken::new();
-        let running = self.connect(ctx, &cancel)?;
-        running.connection.logout(&cancel)?;
+        credentials::forget_api_key(ctx)?;
         login::forget(ctx);
+        let cancel = CancelToken::new();
+        let running = self.connect(ctx, &Credentials::ClaudeLogin, &cancel)?;
+        running.connection.logout(&cancel)?;
         Ok(AuthStatus::signed_out(sign_in::methods(
             running.connection.agent_info(),
         )))
@@ -320,11 +479,19 @@ impl AgentProvider for ClaudeAgent {
         callbacks: Arc<dyn AgentSessionCallbacks>,
         cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        let mut method = login::method(ctx);
+        let credentials = match Credentials::current(ctx, method.as_deref())? {
+            Some(credentials) => credentials,
+            None => {
+                method = None;
+                Credentials::ClaudeLogin
+            }
+        };
         let launch = self.installer.launch(ctx)?;
         let home = ClaudeHome::prepare(ctx)?;
         let scratch = Scratch::create(ctx)?;
-        let spec = Self::session_spec(ctx, &launch, &home, &scratch, &request);
-        let estimate = login::cost_is_estimate(login::method(ctx).as_deref());
+        let spec = Self::session_spec(ctx, &launch, &home, &scratch, &request, &credentials);
+        let estimate = login::cost_is_estimate(method.as_deref());
         let adapter = Arc::new(ClaudeAdapter::new(Self::sandbox(ctx), estimate));
         let connection =
             AcpConnection::spawn(ctx, spec, Self::client_options(ctx), adapter, cancel)?;

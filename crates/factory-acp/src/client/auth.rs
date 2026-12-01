@@ -195,10 +195,15 @@ impl AcpAuthState {
 #[non_exhaustive]
 pub struct AcpAccount {
     pub label: String,
+    /// More about the account (Claude: `"ANTHROPIC_API_KEY"` for a key from the environment).
+    pub description: Option<String>,
     pub email: Option<String>,
     pub name: Option<String>,
     pub organization: Option<String>,
     pub active: Option<bool>,
+    /// What kind of login it is, from the agent's `_meta` (Claude's `_meta.claudeCode.kind`:
+    /// `account`, `api_key`, `external` for a cloud provider, or `gateway`).
+    pub kind: Option<String>,
 }
 
 /// Whether the agent is signed in, and to what.
@@ -207,10 +212,19 @@ pub struct AcpAccount {
 pub struct AcpAuthStatus {
     pub state: AcpAuthState,
     pub accounts: Vec<AcpAccount>,
-    /// From the legacy `_auth/status_update`: `account`, `api_key`, `gateway` or `none` (Codex).
+    /// From the legacy `_auth/status_update` (Codex), or the active account's `_meta`:
+    /// `account`, `api_key`, `external`, `gateway` or `none`.
     pub account_kind: Option<String>,
     pub plan: Option<String>,
     pub email: Option<String>,
+}
+
+/// The `kind` in an account's `_meta`, at its top or under the agent's own key
+/// (`_meta.claudeCode.kind`).
+fn meta_kind(fields: &Map<String, Value>) -> Option<String> {
+    let meta = fields.get("_meta")?.as_object()?;
+    let kind = |fields: &Map<String, Value>| text_field(fields, &["kind"]);
+    kind(meta).or_else(|| meta.values().filter_map(Value::as_object).find_map(kind))
 }
 
 fn text_field(fields: &Map<String, Value>, keys: &[&str]) -> Option<String> {
@@ -235,13 +249,17 @@ impl AcpAuthStatus {
         )
     }
 
-    /// Who is signed in, for display: the email, or the active account's.
-    pub fn account_label(&self) -> Option<String> {
-        let account = self
-            .accounts
+    /// The account in use: the one marked active, or the first.
+    pub fn active_account(&self) -> Option<&AcpAccount> {
+        self.accounts
             .iter()
             .find(|account| account.active == Some(true))
-            .or_else(|| self.accounts.first());
+            .or_else(|| self.accounts.first())
+    }
+
+    /// Who is signed in, for display: the email, or the active account's.
+    pub fn account_label(&self) -> Option<String> {
+        let account = self.active_account();
         self.email.clone().or_else(|| {
             account.map(|account| {
                 account
@@ -294,13 +312,21 @@ impl AcpAuthStatus {
                     let fields = account.as_object()?;
                     Some(AcpAccount {
                         label: text_field(fields, &["label", "name", "email"])?,
+                        description: text_field(fields, &["description"]),
                         email: text_field(fields, &["email"]),
                         name: text_field(fields, &["name"]),
                         organization: text_field(fields, &["organization"]),
                         active: fields.get("active").and_then(Value::as_bool),
+                        kind: meta_kind(fields),
                     })
                 })
                 .collect();
+            if let Some(kind) = self
+                .active_account()
+                .and_then(|account| account.kind.clone())
+            {
+                self.account_kind = Some(kind);
+            }
         }
     }
 
@@ -970,6 +996,36 @@ mod tests {
             status.to_auth_status(methods.clone()),
             AuthStatus::SignedOut { methods }
         );
+    }
+
+    #[test]
+    fn claudes_status_says_what_kind_of_login_it_is() {
+        // claude-agent-acp's `auth/status` with a key in its environment.
+        let mut status = AcpAuthStatus::default();
+        status.merge_standard(&json!({
+            "state": "authenticated",
+            "accounts": [{
+                "label": "Anthropic API key", "description": "ANTHROPIC_API_KEY", "active": true,
+                "_meta": { "claudeCode": { "kind": "api_key", "detail": "ANTHROPIC_API_KEY" } },
+            }],
+        }));
+        let account = status.active_account().unwrap();
+        assert_eq!(account.kind.as_deref(), Some("api_key"));
+        assert_eq!(account.description.as_deref(), Some("ANTHROPIC_API_KEY"));
+        assert_eq!(status.account_kind.as_deref(), Some("api_key"));
+        assert_eq!(status.account_label().as_deref(), Some("Anthropic API key"));
+
+        // An account without a kind leaves the one known alone.
+        status.merge_standard(&json!({
+            "state": "authenticated", "accounts": [{ "label": "AWS Bedrock", "active": true }],
+        }));
+        assert_eq!(status.active_account().unwrap().kind, None);
+        assert_eq!(status.account_kind.as_deref(), Some("api_key"));
+        status.merge_standard(&json!({
+            "state": "authenticated",
+            "accounts": [{ "label": "AWS Bedrock", "_meta": { "kind": "external" } }],
+        }));
+        assert_eq!(status.account_kind.as_deref(), Some("external"));
     }
 
     #[test]

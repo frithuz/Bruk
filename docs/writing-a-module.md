@@ -5,7 +5,7 @@ calls it through them, and in return Bruk gives it host services for everything 
 machine. Bruk's own agents (Claude, Codex and Antigravity) are written as modules this way, each in
 its own crate, and compiled into the app. Modules from outside Bruk will use the same API.
 
-This guide covers version 0.1 of the module API. It has one contribution point, **agent
+This guide covers version 0.2 of the module API. It has one contribution point, **agent
 providers** (`agent.provider`): an agent Bruk can install, sign in to, configure and run sessions
 with. The examples come from the agent modules. For a complete module with tests, see
 [`crates/factory-module-api/tests/example_module.rs`](../crates/factory-module-api/tests/example_module.rs),
@@ -107,6 +107,7 @@ runs, in tests as well.
 | `Capability::Settings` | load and save its own settings | what people chose on the agent's settings page |
 | `Capability::AgentEnvironment` | read a session's variables and secrets | rarely needed; see [Host services](#host-services) |
 | `Capability::Notifications` | post macOS notifications and Inbox › Setup items | "Codex needs Node.js 22 or later" |
+| `Capability::Secrets` | keep secrets of its own in the Keychain | the API key Claude signs in with |
 
 Ask for as little as you can. Modules from outside Bruk will show this list to people before they
 can be turned on.
@@ -148,6 +149,7 @@ they land, secrets are removed from log lines.
 | `ctx.environment()` | `project_plain_vars`, `agent_env` |
 | `ctx.log()` | `log`, `error`, `warn`, `info`, `debug` |
 | `ctx.notifications()` | `notify`, `clear` |
+| `ctx.secrets()` | `get`, `set`, `delete` |
 
 **Processes.** Describe a process with `ProcessSpec` and choose its environment with
 `ProcessEnvMode`. `Minimal` gives the child only `PATH`, `HOME`, `LANG` and `TMPDIR`, plus what
@@ -174,6 +176,22 @@ let child = ctx.process().spawn_piped(agent, cancel)?;
 `EnvironmentService::agent_env` reads the same variables, secrets included, and needs
 `Capability::AgentEnvironment`. Only use it when a value has to be read by the module itself
 rather than reach a child process.
+
+**Secrets.** A secret the module has to keep itself, such as an API key the agent can only read
+from its environment, goes through `ctx.secrets()` rather than a file in `data_dir`. Bruk keeps it
+in the Keychain, apart from every other module's and every other Bruk folder's, under a name of
+the module's choosing (lowercase letters, digits, `.`, `-` and `_`), and removes the value from
+everything the module logs or reports once it has been kept or read. An agent that keeps its own
+login, as Codex does with an API key, needs none of this.
+
+```rust
+// Claude: the key typed into the sign-in form, kept for starting the adapter with.
+ctx.secrets().set("anthropic-api-key", "Claude API key", &key)?;
+let spec = match ctx.secrets().get("anthropic-api-key")? {
+    Some(key) => spec.with_env("ANTHROPIC_API_KEY", key.expose()),
+    None => spec,
+};
+```
 
 **Storage.** `data_dir` is kept until the module is removed; `cache_dir` may be cleared by Bruk at
 any time. Both are created on first use.
@@ -438,7 +456,8 @@ the registry `~/.npmrc` names.
 
 `AuthStatus::SignedOut` lists the `AuthMethod`s the agent offers. `sign_in` gets the chosen
 method, plus what the user typed for an API key (`SignInRequest::secret_input`, a `SecretString`
-whose `Debug` output hides it). Send what people need to see while it runs through the
+whose `Debug` output hides it). Pass the key to the agent, or keep it with `ctx.secrets()` when
+the agent can't keep it itself. Send what people need to see while it runs through the
 `AuthEventSink`: a URL to open, a device code, or a status line. When the `CancelToken` fires or
 `SignInRequest::timeout()` passes, give up and stop whatever the sign-in started: kill the login
 command, cancel the request. Return `AgentError`s as `ModuleError::Agent` (`?` converts them), so
@@ -880,6 +899,7 @@ against the manifest). The fakes behind `host.context()`:
 | `host.http()` | Answers from fixtures per URL, simulates checksum failures (`fail_checksum`), and downloads into the module's real temporary folders with progress. |
 | `host.storage()` | Real folders under the temporary directory, laid out like Bruk's. |
 | `host.settings()` | Settings in memory. |
+| `host.secrets()` | Secrets in memory, with the label each was kept with (`value`, `label`, `insert`). |
 | `host.environment()` | Session environments you set up (`add_session` returns the token). |
 | `host.log()`, `host.notifications()` | Remember what was logged, posted and cleared. |
 
@@ -895,7 +915,8 @@ steering and ends with usage;
 sign-in can succeed at once, wait for `$/cancel_request`, go through a URL elicitation, print its
 URL on stderr (`AuthBehavior::prints_url`, or `prints_url_and_waits` for an abandoned browser),
 fail with an error, or run a fake terminal command (`TerminalLogin::waiting` for one that never
-finishes). Agents from one `FakeAcpAgent` share who is signed in and the sessions they kept,
+finishes), and its `auth/status` can depend on the variables the process starts with
+(`with_status_for_env`, as Claude reports a key in its environment). Agents from one `FakeAcpAgent` share who is signed in and the sessions they kept,
 so a session can be loaded or resumed in a new process:
 
 ```rust

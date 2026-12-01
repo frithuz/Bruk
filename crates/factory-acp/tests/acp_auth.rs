@@ -484,7 +484,17 @@ fn sign_in_runs_a_terminal_method_and_reads_the_status_again() {
         ));
     let connection = connect(&agent);
     let methods = claude::methods(connection.agent_info());
-    assert_eq!(methods.len(), 1);
+    // The adapter's subscription login, then Bruk's own API key, Bedrock and Vertex sign-ins.
+    let ids: Vec<_> = methods.iter().map(|method| method.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            claude::SUBSCRIPTION_LOGIN,
+            claude::API_KEY_LOGIN,
+            claude::BEDROCK_LOGIN,
+            claude::VERTEX_LOGIN
+        ]
+    );
     let events = RecordingAuthEvents::new();
     let status = connection
         .sign_in(

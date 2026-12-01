@@ -5,12 +5,12 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use factory_module_api::{
     CancelToken, Capability, CapabilityRequest, ModuleError, ModuleId, ProgressSink,
-    secret::SecretEnv,
+    secret::{SecretEnv, SecretString},
     services::{
         DownloadOutcome, DownloadRequest, EnvironmentService, HttpError, HttpRequest, HttpResponse,
         HttpService, Notification, NotificationService, PipedProcess, ProcessError, ProcessOutput,
-        ProcessService, ProcessSpec, SessionEnvToken, SettingsScope, SettingsStore, StorageError,
-        StorageService,
+        ProcessService, ProcessSpec, SecretsService, SessionEnvToken, SettingsScope, SettingsStore,
+        StorageError, StorageService,
     },
     settings::SettingsMap,
 };
@@ -176,5 +176,28 @@ impl<T: NotificationService> NotificationService for Gated<T> {
             .check(CapabilityRequest::Notifications)
             .map_err(ModuleError::denied)?;
         self.inner.clear(dedupe_key)
+    }
+}
+
+impl<T: SecretsService> SecretsService for Gated<T> {
+    fn get(&self, name: &str) -> Result<Option<SecretString>, ModuleError> {
+        self.gate
+            .check(CapabilityRequest::Secrets)
+            .map_err(ModuleError::denied)?;
+        self.inner.get(name)
+    }
+
+    fn set(&self, name: &str, label: &str, value: &SecretString) -> Result<(), ModuleError> {
+        self.gate
+            .check(CapabilityRequest::Secrets)
+            .map_err(ModuleError::denied)?;
+        self.inner.set(name, label, value)
+    }
+
+    fn delete(&self, name: &str) -> Result<(), ModuleError> {
+        self.gate
+            .check(CapabilityRequest::Secrets)
+            .map_err(ModuleError::denied)?;
+        self.inner.delete(name)
     }
 }
