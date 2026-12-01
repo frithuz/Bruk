@@ -412,13 +412,43 @@ impl<T> Future for ThreadOneshot<T> {
     }
 }
 
+/// Work a worker thread ran panicked, so it has no answer. The panic hook has logged the panic,
+/// with where it happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkerPanicked;
+
+impl std::fmt::Display for WorkerPanicked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Bruk hit an unexpected error")
+    }
+}
+
+/// Runs `work`, catching a panic in it, so whatever waits on a worker thread always gets an answer
+/// and can clear what it set while it waited (a busy flag, a save in progress).
+fn catch_worker_panic<T>(work: impl FnOnce() -> T) -> Result<T, WorkerPanicked> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(|_| WorkerPanicked)
+}
+
+/// A worker's answer that is a `Result` of its own, with its error, or a panic in the work, as
+/// the text to show.
+fn flatten_worker_result<T, E: std::fmt::Display>(
+    answer: Result<Result<T, E>, WorkerPanicked>,
+) -> Result<T, String> {
+    match answer {
+        Ok(result) => result.map_err(|err| err.to_string()),
+        Err(panicked) => Err(panicked.to_string()),
+    }
+}
+
+/// Runs `work` on a thread of its own. The future resolves with what it returns, or with
+/// [`WorkerPanicked`] if it panicked, so a caller never waits forever on work that panicked.
 fn spawn_blocking_task<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
-) -> ThreadOneshot<T> {
+) -> ThreadOneshot<Result<T, WorkerPanicked>> {
     let state = Arc::new(Mutex::new((None, None::<Waker>)));
     let shared = state.clone();
     std::thread::spawn(move || {
-        let result = work();
+        let result = catch_worker_panic(work);
         let waker = {
             let mut guard = shared.lock().expect("oneshot lock poisoned");
             guard.0 = Some(result);
@@ -2230,7 +2260,10 @@ fn sweep_secret_tombstones_async() {
     let boot_span = factory_logging::boot_log::span("boot.async.sweep_secret_tombstones");
     run_keychain_task(
         move || sweep_tombstones(&db, secret_store.as_ref()),
-        move |swept| boot_span.finish(format!("swept={swept}")),
+        move |swept| match swept {
+            Ok(swept) => boot_span.finish(format!("swept={swept}")),
+            Err(panicked) => boot_span.finish_error(panicked.to_string()),
+        },
     );
 }
 
@@ -2267,10 +2300,11 @@ fn sweep_tombstones(db: &Mutex<ProjectDatabase>, store: &dyn SecretStore) -> usi
 }
 
 /// Runs Keychain work on a worker thread, so a slow Keychain or one waiting on the user at a
-/// prompt never stalls the UI, then hands its result to `done` on the UI thread.
+/// prompt never stalls the UI, then hands its result to `done` on the UI thread, or
+/// [`WorkerPanicked`] if the work panicked.
 fn run_keychain_task<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
-    done: impl FnOnce(T) + 'static,
+    done: impl FnOnce(Result<T, WorkerPanicked>) + 'static,
 ) {
     Owner::detached().run(|| {
         spawn(async move {
@@ -2282,12 +2316,13 @@ fn run_keychain_task<T: Send + 'static>(
 
 /// Runs a Keychain save with [`run_keychain_task`]. `save` names it: while it runs, a save of the
 /// same name isn't started, so pressing Save again while the first waits on the Keychain doesn't
-/// save twice. `finish` applies the result on the UI thread and says whether it saved; then
-/// `on_saved` runs, possibly after the view that asked is gone.
-fn run_keychain_save<T: Send + 'static>(
+/// save twice. `finish` applies the result on the UI thread, with the error, or a panic in the
+/// save, as text, and says whether it saved; then `on_saved` runs, possibly after the view that
+/// asked is gone.
+fn run_keychain_save<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
     save: String,
-    work: impl FnOnce() -> T + Send + 'static,
-    finish: impl FnOnce(&mut AppState, T) -> bool + 'static,
+    work: impl FnOnce() -> Result<T, E> + Send + 'static,
+    finish: impl FnOnce(&mut AppState, Result<T, String>) -> bool + 'static,
     on_saved: impl FnOnce() + 'static,
 ) {
     let mut started = false;
@@ -2295,11 +2330,11 @@ fn run_keychain_save<T: Send + 'static>(
     if !started {
         return;
     }
-    run_keychain_task(work, move |result| {
+    run_keychain_task(work, move |answer| {
         let mut saved = false;
         state().update(|s| {
             s.keychain_saves.remove(&save);
-            saved = finish(s, result);
+            saved = finish(s, flatten_worker_result(answer));
         });
         if saved {
             on_saved();
@@ -2356,7 +2391,7 @@ fn delete_secrets_in_background(ids: Vec<SecretId>) {
                 }
             }
         },
-        |()| state().update(AppState::refresh_secrets_state),
+        |_| state().update(AppState::refresh_secrets_state),
     );
 }
 
@@ -2623,7 +2658,9 @@ pub fn clone_and_register_project() {
     };
     Owner::detached().run(|| {
         spawn(async move {
-            let result = spawn_blocking_task(move || clone_repository(&url, &destination)).await;
+            let result = flatten_worker_result(
+                spawn_blocking_task(move || clone_repository(&url, &destination)).await,
+            );
             state().update(|s| s.clone_in_progress = false);
             match result {
                 Ok(cloned) => {
@@ -2635,8 +2672,7 @@ pub fn clone_and_register_project() {
                         });
                     }
                 }
-                Err(err) => state().update(|s| {
-                    let message = err.to_string();
+                Err(message) => state().update(|s| {
                     s.registration_error = Some(message.clone());
                     s.status_message = Some(message);
                 }),
@@ -2796,8 +2832,9 @@ pub fn create_local_repository_project() {
     };
     Owner::detached().run(|| {
         spawn(async move {
-            let result =
-                spawn_blocking_task(move || init_local_repository(&destination, &options)).await;
+            let result = flatten_worker_result(
+                spawn_blocking_task(move || init_local_repository(&destination, &options)).await,
+            );
             state().update(|s| s.create_in_progress = false);
             match result {
                 Ok(initialized) => {
@@ -2811,8 +2848,7 @@ pub fn create_local_repository_project() {
                         });
                     }
                 }
-                Err(err) => state().update(|s| {
-                    let message = err.to_string();
+                Err(message) => state().update(|s| {
                     s.registration_error = Some(message.clone());
                     s.status_message = Some(message);
                 }),
@@ -5217,7 +5253,7 @@ fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                     Some(batch)
                 })
                 .await;
-                let Some(batch) = batch else {
+                let Ok(Some(batch)) = batch else {
                     break;
                 };
                 let finished = batch
@@ -5500,10 +5536,12 @@ fn spawn_chat_git_read(chat_id: String, job: ChatGitReadJob) {
     Owner::detached().run(|| {
         spawn(async move {
             let (working_dir, default_branch, is_worktree) = job;
-            let result = spawn_blocking_task(move || {
-                inspect_chat_git_status(&working_dir, Some(&default_branch), is_worktree)
-            })
-            .await;
+            let result = flatten_worker_result(
+                spawn_blocking_task(move || {
+                    inspect_chat_git_status(&working_dir, Some(&default_branch), is_worktree)
+                })
+                .await,
+            );
             let mut next = None;
             state().update(|s| {
                 // A newer request came in while this read ran. Its result can mix states from
@@ -5522,7 +5560,7 @@ fn spawn_chat_git_read(chat_id: String, job: ChatGitReadJob) {
                         s.chat_git_status.insert(chat_id.clone(), status);
                     }
                     Err(err) => {
-                        s.chat_git_errors.insert(chat_id.clone(), err.to_string());
+                        s.chat_git_errors.insert(chat_id.clone(), err);
                     }
                 }
             });
@@ -5668,6 +5706,7 @@ pub fn open_active_chat_pr(title: String, body: String, draft: bool) {
                 Ok::<_, String>(res)
             })
             .await;
+            let result = flatten_worker_result(result);
             state().update(|s| {
                 s.chat_git_busy.remove(&chat_id);
                 match result {
@@ -5755,15 +5794,17 @@ pub fn apply_active_chat_to_checkout() {
     };
     Owner::detached().run(|| {
         spawn(async move {
-            let result = spawn_blocking_task(move || {
-                apply_chat_worktree_to_checkout(
-                    &project_root,
-                    &worktree_dir,
-                    Some(&default_branch),
-                    ssh_auth_sock.as_deref(),
-                )
-            })
-            .await;
+            let result = flatten_worker_result(
+                spawn_blocking_task(move || {
+                    apply_chat_worktree_to_checkout(
+                        &project_root,
+                        &worktree_dir,
+                        Some(&default_branch),
+                        ssh_auth_sock.as_deref(),
+                    )
+                })
+                .await,
+            );
             state().update(|s| {
                 s.chat_git_busy.remove(&chat_id);
                 match result {
@@ -5772,8 +5813,7 @@ pub fn apply_active_chat_to_checkout() {
                             .insert(chat_id.clone(), applied.summary.clone());
                         s.status_message = Some(applied.summary);
                     }
-                    Err(err) => {
-                        let msg = err.to_string();
+                    Err(msg) => {
                         s.chat_git_errors.insert(chat_id.clone(), msg.clone());
                         s.status_message = Some(msg);
                     }
@@ -5899,7 +5939,7 @@ pub fn delete_chat(id: &str) {
     };
     Owner::detached().run(|| {
         spawn(async move {
-            if let Err(reason) = removal.await {
+            if let Err(reason) = flatten_worker_result(removal.await) {
                 log::warn!(
                     target: "bruk::chat",
                     "chat.deleted.worktree_kept chat_id={id} err={reason}"
@@ -6143,6 +6183,7 @@ pub fn prune_merged_worktrees() {
     else {
         return;
     };
+    let pruning: Vec<String> = candidates.iter().map(|c| c.chat_id.clone()).collect();
     Owner::detached().run(|| {
         spawn(async move {
             let results = spawn_blocking_task(move || {
@@ -6183,6 +6224,23 @@ pub fn prune_merged_worktrees() {
             .await;
             state().update(|s| {
                 s.worktree_prune_projects.remove(&pid);
+                let results = match results {
+                    Ok(results) => results,
+                    // The chats it was checking can be deleted, archived or sent again.
+                    Err(panicked) => {
+                        for chat_id in &pruning {
+                            s.chats_pruning.remove(chat_id);
+                        }
+                        log::warn!(
+                            target: "bruk::chat",
+                            "chat.worktree.prune_failed project={project_name:?} err={panicked}"
+                        );
+                        s.status_message = Some(format!(
+                            "Couldn't prune merged chat worktrees in {project_name}: {panicked}."
+                        ));
+                        return;
+                    }
+                };
                 let now = current_unix_seconds();
                 let mut report = WorktreePruneReport::default();
                 for (candidate, outcome) in results {
@@ -6552,7 +6610,7 @@ fn spawn_github_working_label_update(project_name: &str, repo: &str, issue_numbe
                 .await;
                 state().update(|s| {
                     s.flush_secret_resolver_updates();
-                    if let Err(err) = result {
+                    if let Err(err) = flatten_worker_result(result) {
                         let verb = if add { "add" } else { "remove" };
                         s.status_message = Some(format!(
                             "Could not {verb} '{AGENT_WORKING_LABEL}' label on #{issue_number}: {err}"
@@ -7020,6 +7078,7 @@ fn sync_github_issues_for_active_project(from_settings: bool) {
                     .map_err(|err| redactor.redact(&err.to_string()))
                 })
                 .await;
+                let result = flatten_worker_result(result);
 
                 let mut auto_started_issues = Vec::new();
                 state().update(|s| {
@@ -8403,7 +8462,8 @@ fn run_update_check(silent: bool) {
 
     Owner::detached().run(|| {
         spawn(async move {
-            let outcome = spawn_blocking_task(factory_updater::check_for_update).await;
+            let outcome =
+                flatten_worker_result(spawn_blocking_task(factory_updater::check_for_update).await);
             state().update(|s| match outcome {
                 Ok(factory_updater::CheckOutcome::Available(update)) => {
                     s.updater_state = factory_updater::UpdaterState::Available(update);
@@ -8546,7 +8606,7 @@ pub fn install_and_restart_update() {
                 )
             })
             .await;
-            match result {
+            match flatten_worker_result(result) {
                 Ok(()) => {
                     log::info!("updater: installed Bruk {version}; restarting");
                     nsh_core::element::desktop::restart();
@@ -8594,7 +8654,7 @@ pub fn stage_update_for_quit() {
                 factory_updater::stage_downloaded_update_for_quit(v, archive_path)
             })
             .await;
-            state().update(|s| match result {
+            state().update(|s| match flatten_worker_result(result) {
                 Ok(()) => {
                     s.updater_state = factory_updater::UpdaterState::StagedOnQuit { version };
                 }
@@ -12151,7 +12211,7 @@ fn spawn_real_workflow_run(
                 })
                 .await;
 
-                let Some(event) = next_event else {
+                let Ok(Some(event)) = next_event else {
                     break;
                 };
 
@@ -12575,7 +12635,8 @@ async fn clean_up_finished_run_worktree(
     let branch = checkout.branch.clone();
     let outcome =
         spawn_blocking_task(move || clean_up_run_checkout(&checkout, ssh_auth_sock.as_deref()))
-            .await;
+            .await
+            .unwrap_or_else(|panicked| RunCheckoutCleanup::Failed(panicked.to_string()));
     match &outcome {
         RunCheckoutCleanup::Failed(_) => log::warn!(
             target: "bruk::workflow",
@@ -12655,6 +12716,17 @@ fn sweep_old_run_folders_async() {
                 })
             })
             .await;
+            let report = match report {
+                Ok(report) => report,
+                Err(panicked) => {
+                    log::warn!(
+                        target: "bruk::workflow",
+                        "workflow.run_dirs.sweep_failed err={panicked}"
+                    );
+                    boot_span.finish_error(panicked.to_string());
+                    return;
+                }
+            };
             for (run_id, reason) in &report.kept {
                 log::info!(
                     target: "bruk::workflow",
@@ -13066,7 +13138,7 @@ pub fn create_app_keychain_secret(
                     "secrets.create_failed name={trimmed:?} scope=app source=keychain err={err}"
                 );
                 s.secrets_feedback = None;
-                s.secrets_error = Some(err.to_string());
+                s.secrets_error = Some(err);
                 false
             }
         },
@@ -13202,7 +13274,7 @@ pub fn create_project_keychain_secret(
                     "secrets.create_failed name={trimmed:?} scope=project project={pname:?} source=keychain err={err}"
                 );
                 s.project_settings_feedback = None;
-                s.project_settings_error = Some(err.to_string());
+                s.project_settings_error = Some(err);
                 false
             }
         },
@@ -13310,7 +13382,7 @@ pub fn create_github_pat_secret(name: &str, raw_token: &str, on_saved: impl FnOn
             }
             Err(err) => {
                 s.secrets_feedback = None;
-                s.secrets_error = Some(err.to_string());
+                s.secrets_error = Some(err);
                 false
             }
         },
@@ -13365,8 +13437,8 @@ pub fn replace_secret_value(id: &str, new_value: &str, on_saved: impl FnOnce() +
             }
             Err(err) => {
                 s.secrets_feedback = None;
-                s.secrets_error = Some(err.to_string());
-                s.project_settings_error = Some(err.to_string());
+                s.secrets_error = Some(err.clone());
+                s.project_settings_error = Some(err);
                 false
             }
         },
@@ -13407,7 +13479,7 @@ pub fn switch_secret_to_agent_and_steps(id: &str) {
     run_keychain_task(
         move || db.update_secret_metadata(store.as_ref(), record, proj_name.as_deref()),
         |res| {
-            state().update(|s| match res {
+            state().update(|s| match flatten_worker_result(res) {
                 Ok(saved) => {
                     log::info!(
                         target: "bruk::secrets",
@@ -13426,8 +13498,8 @@ pub fn switch_secret_to_agent_and_steps(id: &str) {
                     s.refresh_secrets_state();
                 }
                 Err(err) => {
-                    s.secrets_error = Some(err.to_string());
-                    s.project_settings_error = Some(err.to_string());
+                    s.secrets_error = Some(err.clone());
+                    s.project_settings_error = Some(err);
                 }
             })
         },
@@ -13466,14 +13538,14 @@ pub fn update_app_secret_sharing(id: &str, sharing: Sharing) {
     run_keychain_task(
         move || db.update_secret_metadata(store.as_ref(), record, None),
         |res| {
-            state().update(|s| match res {
+            state().update(|s| match flatten_worker_result(res) {
                 Ok(saved) => {
                     s.secrets_error = None;
                     s.secrets_feedback = Some(format!("Updated sharing for '{}'.", saved.name));
                     s.refresh_secrets_state();
                 }
                 Err(err) => {
-                    s.secrets_error = Some(err.to_string());
+                    s.secrets_error = Some(err);
                 }
             })
         },
@@ -13503,7 +13575,7 @@ pub fn delete_secret_by_id(id: &str) {
     run_keychain_task(
         move || db.delete_secret(store.as_ref(), &deleting),
         move |res| {
-            state().update(|s| match res {
+            state().update(|s| match flatten_worker_result(res) {
                 Ok(_) => {
                     // Unlink from any project GitHub PAT reference.
                     let affected_projects: Vec<String> = s
@@ -13534,8 +13606,8 @@ pub fn delete_secret_by_id(id: &str) {
                         target: "bruk::secrets",
                         "secrets.delete_failed id={id} name={name:?} err={err}"
                     );
-                    s.secrets_error = Some(err.to_string());
-                    s.project_settings_error = Some(err.to_string());
+                    s.secrets_error = Some(err.clone());
+                    s.project_settings_error = Some(err);
                 }
             })
         },
@@ -13595,7 +13667,7 @@ fn finish_database_path_change_in_background(sweep: bool) {
                 sweep_tombstones(&db, store.as_ref());
             }
         },
-        |()| state().update(AppState::refresh_secrets_state),
+        |_| state().update(AppState::refresh_secrets_state),
     );
 }
 
@@ -13805,7 +13877,7 @@ pub fn set_one_password_service_account_token(raw_token: &str, on_saved: impl Fn
                 true
             }
             Err(err) => {
-                s.secrets_error = Some(err.to_string());
+                s.secrets_error = Some(err);
                 false
             }
         },
@@ -13859,7 +13931,7 @@ pub fn test_one_password_connection_async() {
             .await;
             state().update(|s| {
                 s.secrets_test_in_progress = false;
-                s.secrets_test_result = Some(outcome);
+                s.secrets_test_result = Some(flatten_worker_result(outcome));
             });
         });
     });
@@ -13899,7 +13971,7 @@ pub fn test_one_password_reference_async(reference: &str) {
             .await;
             state().update(|s| {
                 s.secrets_test_in_progress = false;
-                s.secrets_test_result = Some(outcome);
+                s.secrets_test_result = Some(flatten_worker_result(outcome));
             });
         });
     });
@@ -15045,5 +15117,49 @@ mod tests {
         std::fs::remove_file(worktree.join(".gitmodules")).unwrap();
         remove_deleted_chat_files(None, Some(&worktree), Some(&chat_dir)).unwrap();
         assert!(!chat_dir.exists());
+    }
+
+    /// Waits on this thread for `future`, failing the test if it hasn't resolved in five seconds.
+    fn wait_for<F: Future>(future: F) -> F::Output {
+        struct Unpark(std::thread::Thread);
+        impl std::task::Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+                return output;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "the worker never answered");
+            std::thread::park_timeout(left);
+        }
+    }
+
+    #[test]
+    fn a_worker_that_panics_still_answers_so_what_waits_on_it_can_finish() {
+        assert_eq!(wait_for(spawn_blocking_task(|| 7)), Ok(7));
+        let answer = wait_for(spawn_blocking_task(|| -> u32 {
+            panic!("a bug in the work")
+        }));
+        assert_eq!(answer, Err(WorkerPanicked));
+    }
+
+    #[test]
+    fn a_worker_that_panicked_fails_like_its_work_would() {
+        assert_eq!(flatten_worker_result::<u32, &str>(Ok(Ok(3))), Ok(3));
+        assert_eq!(
+            flatten_worker_result::<u32, &str>(Ok(Err("no remote named origin"))),
+            Err("no remote named origin".to_owned())
+        );
+        assert_eq!(
+            flatten_worker_result::<u32, &str>(Err(WorkerPanicked)),
+            Err("Bruk hit an unexpected error".to_owned())
+        );
     }
 }

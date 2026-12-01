@@ -41,7 +41,7 @@ use factory_types::{ClaudeModelOption, ProviderKind};
 use nsh_core::prelude::*;
 use serde_json::Value;
 
-use crate::{module_host_slot, spawn_blocking_task, state};
+use crate::{WorkerPanicked, catch_worker_panic, module_host_slot, spawn_blocking_task, state};
 
 /// How often a running install or sign-in is read again.
 const FOLLOW_EVERY: Duration = Duration::from_millis(250);
@@ -153,16 +153,28 @@ fn update_page(provider: ProviderKind, f: impl FnOnce(&mut AgentModulePage)) {
     }
 }
 
-/// Runs `work` on a worker thread and `done` with its answer on the UI thread.
+/// Runs `work` on a worker thread and `done` with its answer on the UI thread, or with
+/// [`WorkerPanicked`] if the work panicked, so what the page set while it waited is cleared.
 fn in_background<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
-    done: impl FnOnce(T) + 'static,
+    done: impl FnOnce(Result<T, WorkerPanicked>) + 'static,
 ) {
     Owner::detached().run(|| {
         spawn(async move {
             done(spawn_blocking_task(work).await);
         });
     });
+}
+
+/// What a call into the host whose worker panicked fails with, as a turn whose worker panicked
+/// does.
+fn panicked_call(panicked: WorkerPanicked) -> HostError {
+    HostError::Agent(AgentError::other(panicked.to_string()))
+}
+
+/// A host call's answer from a worker, with a panic in the worker as the error.
+fn host_answer<T>(answer: Result<Result<T, HostError>, WorkerPanicked>) -> Result<T, HostError> {
+    answer.unwrap_or_else(|panicked| Err(panicked_call(panicked)))
 }
 
 /// The host and the agent's id, or why the page can't be shown. While another Bruk folder's
@@ -259,7 +271,18 @@ pub fn load_agent_module_page(provider: ProviderKind) {
             let values = host.settings(slug, SettingsScope::Global);
             (descriptor, schema, values)
         },
-        move |(descriptor, schema, values)| {
+        move |answer| {
+            let (descriptor, schema, values) = match answer {
+                Ok(answer) => answer,
+                Err(panicked) => {
+                    update_page(provider, |page| {
+                        page.loading = false;
+                        page.error =
+                            Some(format!("Bruk couldn't read the settings page: {panicked}"));
+                    });
+                    return;
+                }
+            };
             update_page(provider, |page| {
                 page.loading = false;
                 page.descriptor = descriptor;
@@ -372,8 +395,10 @@ fn check_status(provider: ProviderKind, explicit: bool) {
             };
             (status, efforts)
         },
-        move |(answer, efforts)| {
-            if let Some(status) = answer {
+        move |answer| {
+            let (status, efforts) =
+                answer.unwrap_or_else(|panicked| (Some(Err(panicked_call(panicked))), None));
+            if let Some(status) = status {
                 apply_status(provider, status, efforts);
             }
         },
@@ -542,7 +567,10 @@ fn reload_schema(provider: ProviderKind) {
                 host.settings(slug, SettingsScope::Global),
             )
         },
-        move |(schema, values)| {
+        move |answer| {
+            let (schema, values) = answer.unwrap_or_else(|panicked| {
+                (Err(panicked_call(panicked)), Err(panicked_call(panicked)))
+            });
             update_page(provider, |page| {
                 match schema {
                     Ok(schema) => page.schema = Some(schema),
@@ -615,6 +643,7 @@ pub fn set_agent_module_setting(provider: ProviderKind, field_id: &str, value: O
             })
         },
         move |saved| {
+            let saved = host_answer(saved);
             let ok = saved.is_ok();
             update_page(provider, |page| match saved {
                 Ok(()) => {}
@@ -652,6 +681,7 @@ pub fn run_agent_module_action(provider: ProviderKind, action_id: &str) {
     in_background(
         move || host.invoke_setting_action(slug, &action_id, &values),
         move |outcome| {
+            let outcome = host_answer(outcome);
             update_page(provider, |page| {
                 page.action_running = None;
                 if let Err(err) = &outcome {
@@ -670,7 +700,7 @@ pub fn run_agent_module_action(provider: ProviderKind, action_id: &str) {
 /// What a long call on a worker thread has reported, read from the UI thread while it runs.
 struct Followed<T> {
     progress: Mutex<Option<ProgressReport>>,
-    result: Mutex<Option<T>>,
+    result: Mutex<Option<Result<T, WorkerPanicked>>>,
 }
 
 impl<T> Followed<T> {
@@ -681,7 +711,7 @@ impl<T> Followed<T> {
         })
     }
 
-    fn take_result(&self) -> Option<T> {
+    fn take_result(&self) -> Option<Result<T, WorkerPanicked>> {
         self.result
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -709,18 +739,19 @@ impl<T: Send> ProgressSink for FollowedProgress<T> {
 }
 
 /// Runs `work` on a worker thread, calls `tick` on the UI thread every [`FOLLOW_EVERY`] while
-/// it runs, and `done` with its answer.
+/// it runs, and `done` with its answer, or with [`WorkerPanicked`] if the work panicked, so the
+/// install or sign-in the page shows ends either way.
 fn follow<T: Send + 'static>(
     followed: Arc<Followed<T>>,
     work: impl FnOnce() -> T + Send + 'static,
     tick: impl Fn(&Followed<T>) + 'static,
-    done: impl FnOnce(T) + 'static,
+    done: impl FnOnce(Result<T, WorkerPanicked>) + 'static,
 ) {
     let worker = followed.clone();
     let spawned = std::thread::Builder::new()
         .name("bruk-agent-page".to_owned())
         .spawn(move || {
-            let result = work();
+            let result = catch_worker_panic(work);
             *worker.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
         });
     if let Err(err) = spawned {
@@ -782,6 +813,7 @@ pub fn install_agent_module(provider: ProviderKind, request: InstallRequest) {
             });
         },
         move |result| {
+            let result = host_answer(result);
             INSTALLS
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -858,7 +890,7 @@ pub fn pin_agent_module_version(provider: ProviderKind, version: Option<String>)
     in_background(
         move || host.pin_version(slug, version),
         move |result| {
-            apply_install_change(provider, result);
+            apply_install_change(provider, host_answer(result));
             refresh_agent_module_status(provider);
         },
     );
@@ -873,7 +905,7 @@ pub fn rollback_agent_module_version(provider: ProviderKind) {
     in_background(
         move || host.rollback_version(slug),
         move |result| {
-            apply_install_change(provider, result);
+            apply_install_change(provider, host_answer(result));
             refresh_agent_module_status(provider);
         },
     );
@@ -1011,6 +1043,7 @@ pub fn sign_in_agent_module(provider: ProviderKind, method_id: &str, secret: Opt
             });
         },
         move |result| {
+            let result = host_answer(result);
             open_pages_waiting();
             let mut signed_in = false;
             update_page(provider, |page| {
@@ -1096,6 +1129,7 @@ pub fn sign_out_agent_module(provider: ProviderKind) {
     in_background(
         move || host.sign_out(slug),
         move |result| {
+            let result = host_answer(result);
             update_page(provider, |page| {
                 page.signing_out = false;
                 let name = page.name(provider);
@@ -1181,5 +1215,14 @@ mod tests {
         assert!(!is_openable_sign_in_url("file:///etc/passwd"));
         assert!(!is_openable_sign_in_url("javascript:alert(1)"));
         assert!(!is_openable_sign_in_url("https://"));
+    }
+
+    #[test]
+    fn a_host_call_whose_worker_panicked_fails_without_reading_as_cancelled_or_timed_out() {
+        assert_eq!(host_answer(Ok(Ok(5))), Ok(5));
+        let err = host_answer::<()>(Err(WorkerPanicked)).unwrap_err();
+        assert_eq!(err.to_string(), "Bruk hit an unexpected error");
+        assert!(!err.is_cancelled());
+        assert!(!is_timeout(&err));
     }
 }
