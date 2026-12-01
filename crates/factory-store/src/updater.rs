@@ -1,0 +1,316 @@
+//! Updating Bruk itself: checking for, downloading and installing a new version.
+
+use nsh_core::prelude::*;
+
+use crate::jobs::{flatten_worker_result, run_in_background, run_job, thread_channel};
+use crate::shell::shell;
+use crate::state::core;
+
+pub fn check_bruk_update() {
+    shell().update(|s| {
+        s.status_message = Some(
+            "Bruk 1.0.0 (data schema 8) is available in Software Update — install to resume syncing gpu-01."
+                .to_owned(),
+        );
+    });
+}
+
+pub fn current_app_version() -> String {
+    factory_updater::current_version()
+}
+
+/// The updater's state and whether its banner was dismissed. They are kept in a signal of their
+/// own, so a download's progress, reported several times a second, doesn't draw the rest of the
+/// app again.
+#[derive(Clone, Default)]
+pub(crate) struct Updater {
+    pub(crate) state: factory_updater::UpdaterState,
+    pub(crate) banner_dismissed: bool,
+}
+
+impl Updater {
+    pub(crate) fn banner_visible(&self) -> bool {
+        !self.banner_dismissed
+            && matches!(
+                self.state,
+                factory_updater::UpdaterState::Available(_)
+                    | factory_updater::UpdaterState::Downloading { .. }
+                    | factory_updater::UpdaterState::ReadyToRestart { .. }
+                    | factory_updater::UpdaterState::Installing { .. }
+                    | factory_updater::UpdaterState::StagedOnQuit { .. }
+            )
+    }
+
+    /// Records how much of the download has arrived, while one is running.
+    pub(crate) fn record_progress(&mut self, received: u64, total: Option<u64>) {
+        if let factory_updater::UpdaterState::Downloading {
+            received: cur_received,
+            total: cur_total,
+            ..
+        } = &mut self.state
+        {
+            *cur_received = received;
+            if total.is_some() {
+                *cur_total = total;
+            }
+        }
+    }
+}
+
+fn updater() -> Signal<Updater> {
+    global::<Updater>()
+}
+
+pub fn updater_state() -> factory_updater::UpdaterState {
+    updater().with(|u| u.state.clone())
+}
+
+pub fn updater_banner_visible() -> bool {
+    updater().with(Updater::banner_visible)
+}
+
+pub fn dismiss_updater_banner() {
+    updater().update(|u| {
+        u.banner_dismissed = true;
+    });
+}
+
+/// Checks GitHub Releases in the background on startup when auto-checks are enabled and Bruk
+/// is running from a packaged `.app` bundle. Never runs in dev builds, Demo Mode, or tests.
+pub(crate) fn maybe_check_for_updates_on_launch() {
+    let should_check = core()
+        .with_untracked(|s| !s.demo_mode && s.preferences.general.auto_check_updates)
+        && !updater().with_untracked(|u| u.state.is_busy());
+    if !should_check || !factory_updater::has_packaged_updater_config() {
+        return;
+    }
+    run_update_check(true);
+}
+
+/// Triggers an explicit user-initiated check for updates.
+pub fn check_for_updates() {
+    run_update_check(false);
+}
+
+fn run_update_check(silent: bool) {
+    run_job(
+        updater(),
+        |u| {
+            if u.state.is_busy() {
+                return None;
+            }
+            if !silent {
+                u.state = factory_updater::UpdaterState::Checking;
+                u.banner_dismissed = false;
+            }
+            Some(factory_updater::check_for_update)
+        },
+        move |u, outcome| match flatten_worker_result(outcome) {
+            Ok(factory_updater::CheckOutcome::Available(update)) => {
+                u.state = factory_updater::UpdaterState::Available(update);
+                u.banner_dismissed = false;
+            }
+            Ok(factory_updater::CheckOutcome::UpToDate { current_version }) => {
+                if !silent {
+                    u.state = factory_updater::UpdaterState::UpToDate { current_version };
+                }
+            }
+            Ok(factory_updater::CheckOutcome::Unavailable(reason)) => {
+                if !silent {
+                    u.state = factory_updater::UpdaterState::Unavailable(reason);
+                }
+            }
+            Err(err) => {
+                log::warn!("updater: check failed: {err}");
+                if !silent {
+                    u.state = factory_updater::UpdaterState::Error(err);
+                }
+            }
+        },
+    );
+}
+
+/// Downloads and verifies the currently available release archive on a background thread.
+pub fn download_available_update() {
+    let update = {
+        let mut target = None;
+        updater().update(|u| {
+            if let factory_updater::UpdaterState::Available(avail) = &u.state
+                && avail.can_install
+            {
+                let cloned = avail.clone();
+                u.state = factory_updater::UpdaterState::Downloading {
+                    update: cloned.clone(),
+                    received: 0,
+                    total: cloned.size,
+                };
+                u.banner_dismissed = false;
+                target = Some(cloned);
+            }
+        });
+        target
+    };
+    let Some(update) = update else {
+        return;
+    };
+
+    enum DownloadEvent {
+        Progress { received: u64, total: Option<u64> },
+        Finished(Result<std::path::PathBuf, String>),
+    }
+
+    let (tx, rx) = thread_channel::<DownloadEvent>();
+    let worker_update = update.clone();
+    std::thread::spawn(move || {
+        let progress_tx = tx.clone();
+        let result = factory_updater::download_update(&worker_update, move |received, total| {
+            progress_tx.send(DownloadEvent::Progress { received, total });
+        });
+        tx.send(DownloadEvent::Finished(result));
+        tx.close();
+    });
+
+    Owner::detached().run(|| {
+        spawn(async move {
+            while let Some(event) = rx.next().await {
+                match event {
+                    DownloadEvent::Progress { received, total } => {
+                        updater().update(|u| u.record_progress(received, total));
+                    }
+                    DownloadEvent::Finished(Ok(archive_path)) => {
+                        updater().update(|u| {
+                            u.state = factory_updater::UpdaterState::ReadyToRestart {
+                                version: update.version.clone(),
+                                notes: update.notes.clone(),
+                                archive_path,
+                            };
+                            u.banner_dismissed = false;
+                        });
+                    }
+                    DownloadEvent::Finished(Err(err)) => {
+                        log::error!("updater: download failed: {err}");
+                        updater().update(|u| {
+                            u.state = factory_updater::UpdaterState::Error(err);
+                        });
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// Installs a downloaded update archive over the running `Bruk.app` and restarts the app.
+pub fn install_and_restart_update() {
+    let pending = {
+        let mut target = None;
+        updater().update(|u| {
+            if let factory_updater::UpdaterState::ReadyToRestart {
+                version,
+                archive_path,
+                ..
+            } = &u.state
+            {
+                let version = version.clone();
+                let archive_path = archive_path.clone();
+                u.state = factory_updater::UpdaterState::Installing {
+                    version: version.clone(),
+                };
+                target = Some((version, archive_path));
+            }
+        });
+        target
+    };
+    let Some((version, archive_path)) = pending else {
+        return;
+    };
+
+    run_in_background(
+        move || {
+            factory_updater::install_downloaded_update(
+                &archive_path,
+                nsh_core::restart::remember_program,
+            )
+        },
+        move |result| match flatten_worker_result(result) {
+            Ok(()) => {
+                log::info!("updater: installed Bruk {version}; restarting");
+                nsh_core::element::desktop::restart();
+            }
+            Err(err) => {
+                log::error!("updater: install failed: {err}");
+                updater().update(|u| {
+                    u.state = factory_updater::UpdaterState::Error(err);
+                });
+            }
+        },
+    );
+}
+
+/// Unpacks and verifies the downloaded update now so it swaps in automatically when Bruk quits.
+pub fn stage_update_for_quit() {
+    let pending = {
+        let mut target = None;
+        updater().update(|u| {
+            if let factory_updater::UpdaterState::ReadyToRestart {
+                version,
+                archive_path,
+                ..
+            } = &u.state
+            {
+                let version = version.clone();
+                let archive_path = archive_path.clone();
+                u.state = factory_updater::UpdaterState::Installing {
+                    version: version.clone(),
+                };
+                target = Some((version, archive_path));
+            }
+        });
+        target
+    };
+    let Some((version, archive_path)) = pending else {
+        return;
+    };
+
+    let v = version.clone();
+    run_in_background(
+        move || factory_updater::stage_downloaded_update_for_quit(v, archive_path),
+        move |result| {
+            updater().update(|u| match flatten_worker_result(result) {
+                Ok(()) => {
+                    u.state = factory_updater::UpdaterState::StagedOnQuit { version };
+                }
+                Err(err) => {
+                    log::error!("updater: stage for quit failed: {err}");
+                    u.state = factory_updater::UpdaterState::Error(err);
+                }
+            });
+        },
+    );
+}
+
+/// Restarts the app immediately when an update has already been staged for quit; the `on_app_quit`
+/// hook swaps the bundle in place before the restarted process launches.
+pub fn restart_for_staged_update() {
+    let is_staged = updater()
+        .with_untracked(|u| matches!(u.state, factory_updater::UpdaterState::StagedOnQuit { .. }));
+    if is_staged {
+        nsh_core::element::desktop::restart();
+    }
+}
+
+/// Opens the release download URL in the user's default browser when in-place replacement is
+/// unavailable (e.g. App Translocation or read-only install directory).
+pub fn open_update_download_url() {
+    let url = updater().with_untracked(|u| match &u.state {
+        factory_updater::UpdaterState::Available(update) => Some(update.url.clone()),
+        _ => None,
+    });
+    if let Some(url) = url {
+        let answer = nsh_core::element::open_url(url);
+        Owner::detached().run(|| {
+            spawn(async move {
+                let _ = answer.await;
+            });
+        });
+    }
+}

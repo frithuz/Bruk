@@ -41,7 +41,13 @@ use factory_types::{AgentProviderId, ClaudeModelOption, ProviderLabel};
 use nsh_core::prelude::*;
 use serde_json::Value;
 
-use crate::{WorkerPanicked, catch_worker_panic, module_host_slot, spawn_blocking_task, state};
+use crate::{
+    host::module_host_slot,
+    jobs::{WorkerPanicked, catch_worker_panic, run_in_background},
+    preferences::preferences_window,
+    secrets::secrets,
+    state::core,
+};
 
 /// How often a running install or sign-in is read again.
 const FOLLOW_EVERY: Duration = Duration::from_millis(250);
@@ -153,19 +159,6 @@ fn update_page(provider: &AgentProviderId, f: impl FnOnce(&mut AgentModulePage))
     }
 }
 
-/// Runs `work` on a worker thread and `done` with its answer on the UI thread, or with
-/// [`WorkerPanicked`] if the work panicked, so what the page set while it waited is cleared.
-fn in_background<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-    done: impl FnOnce(Result<T, WorkerPanicked>) + 'static,
-) {
-    Owner::detached().run(|| {
-        spawn(async move {
-            done(spawn_blocking_task(work).await);
-        });
-    });
-}
-
 /// What a call into the host whose worker panicked fails with, as a turn whose worker panicked
 /// does.
 fn panicked_call(panicked: WorkerPanicked) -> HostError {
@@ -266,7 +259,7 @@ pub fn load_agent_module_page(provider: &AgentProviderId) {
     });
     let id = provider.clone();
     let provider = provider.clone();
-    in_background(
+    run_in_background(
         move || {
             let slug = id.as_str();
             let descriptor = host.agent(slug).map(|info| info.descriptor);
@@ -383,7 +376,7 @@ fn check_status(provider: &AgentProviderId, explicit: bool) {
     });
     let id = provider.clone();
     let provider = provider.clone();
-    in_background(
+    run_in_background(
         move || {
             let slug = id.as_str();
             let (answer, answered) = mpsc::channel();
@@ -539,7 +532,7 @@ fn record_check(
 ) {
     let slug = provider.as_str();
     let Offered { models, efforts } = offered;
-    let differs = state().with_untracked(|s| {
+    let differs = core().with_untracked(|s| {
         let prefs = &s.preferences;
         let account = prefs.agent_account_for(provider);
         prefs.agent_modules.last_check(slug) != Some(&check)
@@ -553,17 +546,23 @@ fn record_check(
     if !differs && !explicit {
         return;
     }
-    state().update(|s| {
-        let changed = s.preferences.agent_modules.record_check(slug, check);
-        if let Some(models) = models {
-            s.preferences.set_agent_module_models(provider, models);
-        }
-        if let Some(efforts) = efforts {
-            s.preferences.set_agent_module_efforts(provider, efforts);
-        }
-        if changed || explicit {
-            s.persist_preferences();
-        }
+    batch(|| {
+        core().update(|core| {
+            preferences_window().update(|prefs_window| {
+                secrets().update(|secrets| {
+                    let changed = core.preferences.agent_modules.record_check(slug, check);
+                    if let Some(models) = models {
+                        core.preferences.set_agent_module_models(provider, models);
+                    }
+                    if let Some(efforts) = efforts {
+                        core.preferences.set_agent_module_efforts(provider, efforts);
+                    }
+                    if changed || explicit {
+                        core.persist_preferences(prefs_window, secrets);
+                    }
+                })
+            })
+        })
     });
 }
 
@@ -573,7 +572,7 @@ fn reload_schema(provider: &AgentProviderId) {
     };
     let id = provider.clone();
     let provider = provider.clone();
-    in_background(
+    run_in_background(
         move || {
             (
                 host.settings_schema(id.as_str()),
@@ -646,7 +645,7 @@ pub fn set_agent_module_setting(provider: &AgentProviderId, field_id: &str, valu
         .insert(provider.as_str().to_owned(), values);
     let id = provider.clone();
     let provider = provider.clone();
-    in_background(
+    run_in_background(
         move || {
             let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
             let newest = PENDING_SAVES
@@ -695,7 +694,7 @@ pub fn run_agent_module_action(provider: &AgentProviderId, action_id: &str) {
     });
     let id = provider.clone();
     let provider = provider.clone();
-    in_background(
+    run_in_background(
         move || host.invoke_setting_action(id.as_str(), &action_id, &values),
         move |outcome| {
             let provider = &provider;
@@ -909,7 +908,7 @@ pub fn pin_agent_module_version(provider: &AgentProviderId, version: Option<Stri
     };
     let id = provider.clone();
     let provider = provider.clone();
-    in_background(
+    run_in_background(
         move || host.pin_version(id.as_str(), version),
         move |result| {
             apply_install_change(&provider, host_answer(result));
@@ -925,7 +924,7 @@ pub fn rollback_agent_module_version(provider: &AgentProviderId) {
     };
     let id = provider.clone();
     let provider = provider.clone();
-    in_background(
+    run_in_background(
         move || host.rollback_version(id.as_str()),
         move |result| {
             apply_install_change(&provider, host_answer(result));
@@ -1160,7 +1159,7 @@ pub fn sign_out_agent_module(provider: &AgentProviderId) {
     });
     let id = provider.clone();
     let provider = provider.clone();
-    in_background(
+    run_in_background(
         move || host.sign_out(id.as_str()),
         move |result| {
             let provider = &provider;
@@ -1184,7 +1183,8 @@ pub fn sign_out_agent_module(provider: &AgentProviderId) {
 }
 
 /// Forgets the pages read so far (only `provider`'s, when given), so they're read again from their
-/// modules the next time they're shown: when Preferences opens again. Pages with an install, sign-in or action still running are kept.
+/// modules the next time they're shown: when Preferences opens again. Pages with an install,
+/// sign-in or action still running are kept.
 pub(crate) fn forget_agent_module_pages(provider: Option<&AgentProviderId>) {
     let forgets = |slug: &str, page: &AgentModulePage| {
         let busy = page.install.is_some()

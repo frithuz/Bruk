@@ -1,0 +1,425 @@
+//! The chat composer: the agent, model, effort, sandbox and workspace the next new chat uses.
+
+use factory_chat::ChatWorkspace;
+use factory_config::ProjectSettings;
+use factory_module_api::settings::SelectChoice;
+use factory_types::{AgentProviderId, ProjectSandboxMode, default_provider};
+use factory_workflows::BrukCatalog;
+use nsh_core::prelude::*;
+
+use crate::chats::{Chats, chats};
+use crate::project_settings::{ProjectSettingsState, project_settings};
+use crate::state::{Core, core};
+use crate::workflows_overview::workflows;
+
+impl ProjectSettingsState {
+    fn selected_project_settings(&self, core: &Core) -> Option<&ProjectSettings> {
+        let project = core
+            .selected_project
+            .and_then(|pid| core.factory.project(pid))?;
+        self.project_settings.get(&project.name)
+    }
+}
+
+impl Core {
+    /// Whether new chats can pick `provider`: the user has added it.
+    fn chat_provider_allowed(&self, provider: &AgentProviderId) -> bool {
+        self.preferences.agent_account_for(provider).is_some()
+    }
+}
+
+impl Chats {
+    pub(crate) fn resolved_chat_new_provider(
+        &self,
+        core: &Core,
+        settings_state: &ProjectSettingsState,
+    ) -> AgentProviderId {
+        self.chat_new_provider
+            .clone()
+            .filter(|p| core.chat_provider_allowed(p))
+            .or_else(|| {
+                settings_state
+                    .selected_project_settings(core)
+                    .map(|settings| settings.default_provider.clone())
+                    .filter(|p| core.chat_provider_allowed(p))
+            })
+            .or_else(|| {
+                core.preferences
+                    .agent_accounts()
+                    .first()
+                    .map(|account| account.provider.clone())
+            })
+            .unwrap_or_else(default_provider)
+    }
+
+    pub(crate) fn resolved_chat_new_sandbox(
+        &self,
+        core: &Core,
+        settings_state: &ProjectSettingsState,
+    ) -> ProjectSandboxMode {
+        self.chat_new_sandbox
+            .or_else(|| {
+                settings_state
+                    .selected_project_settings(core)
+                    .map(|settings| settings.sandbox_mode)
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl Core {
+    /// The effort levels `provider`'s settings page offered at its module's last check.
+    fn effort_levels(&self, provider: &AgentProviderId) -> &[SelectChoice] {
+        self.preferences
+            .agent_account_for(provider)
+            .map(|account| account.available_efforts.as_slice())
+            .unwrap_or_default()
+    }
+}
+
+impl Chats {
+    /// The picked effort, while the new chat's agent offers it.
+    pub(crate) fn resolved_chat_new_effort(
+        &self,
+        core: &Core,
+        settings: &ProjectSettingsState,
+    ) -> Option<String> {
+        let levels = core.effort_levels(&self.resolved_chat_new_provider(core, settings));
+        self.chat_new_effort
+            .clone()
+            .filter(|e| levels.iter().any(|level| level.value == *e))
+    }
+
+    /// Effort levels the next new chat's agent offers, as `(value, name)` in its settings page's
+    /// order. Its own `default` level isn't listed: the picker's Default stands for it.
+    pub(crate) fn chat_effort_options(
+        &self,
+        core: &Core,
+        settings: &ProjectSettingsState,
+    ) -> Vec<(String, String)> {
+        core.effort_levels(&self.resolved_chat_new_provider(core, settings))
+            .iter()
+            .filter(|level| level.value != AGENT_DEFAULT_EFFORT)
+            .map(|level| (level.value.clone(), effort_name(level)))
+            .collect()
+    }
+}
+
+impl Core {
+    /// How `level` reads for `provider`: the name its settings page gives it, or the level
+    /// itself tidied up.
+    pub(crate) fn effort_label(&self, provider: &AgentProviderId, level: &str) -> String {
+        self.effort_levels(provider)
+            .iter()
+            .find(|choice| choice.value == level)
+            .map_or_else(|| tidy_effort_level(level), effort_name)
+    }
+}
+
+impl Chats {
+    /// Sets the provider for the next new chat; a model or effort picked for another provider
+    /// is dropped.
+    pub(crate) fn choose_chat_new_provider(
+        &mut self,
+        core: &Core,
+        settings: &ProjectSettingsState,
+        provider: AgentProviderId,
+    ) {
+        if self.resolved_chat_new_provider(core, settings) != provider {
+            self.chat_new_model = None;
+            self.chat_new_effort = None;
+        }
+        self.chat_new_provider = Some(provider);
+    }
+
+    pub(crate) fn reset_chat_composer(&mut self) {
+        self.chat_new_provider = None;
+        self.chat_new_agent = None;
+        self.chat_new_model = None;
+        self.chat_new_effort = None;
+        self.chat_new_sandbox = None;
+        self.chat_new_workspace = None;
+    }
+}
+
+impl Core {
+    /// Whether the selected project can give a chat its own worktree (it is a git checkout).
+    fn chat_worktree_available(&self) -> bool {
+        self.selected_project
+            .and_then(|pid| self.factory.project(pid))
+            .is_some_and(|project| project.root_path.join(".git").exists())
+    }
+}
+
+impl Chats {
+    pub(crate) fn resolved_chat_new_workspace(&self, core: &Core) -> ChatWorkspace {
+        match self.chat_new_workspace {
+            Some(ChatWorkspace::Worktree) if core.chat_worktree_available() => {
+                ChatWorkspace::Worktree
+            }
+            _ => ChatWorkspace::Checkout,
+        }
+    }
+}
+
+/// Providers a chat can talk to: the agents added in Settings, in Settings' order.
+pub fn chat_provider_options() -> Vec<AgentProviderId> {
+    core().with(|s| {
+        s.preferences
+            .agent_accounts()
+            .into_iter()
+            .map(|account| account.provider.clone())
+            .collect()
+    })
+}
+
+/// The selected project's agents as `(reference, name)`.
+pub fn chat_agent_options() -> Vec<(String, String)> {
+    let agents = |catalog: &BrukCatalog| -> Vec<(String, String)> {
+        catalog
+            .effective_agents()
+            .into_iter()
+            .map(|agent| (agent.id.clone(), agent.name.clone()))
+            .collect()
+    };
+    core().with(|core| {
+        workflows().with(
+            |workflows| match workflows.catalogs.get(&core.selected_project_name()) {
+                Some(catalog) => agents(catalog),
+                None => agents(&BrukCatalog::builtin_only()),
+            },
+        )
+    })
+}
+
+pub fn chat_new_provider() -> AgentProviderId {
+    core().with(|core| {
+        chats().with(|chats| {
+            project_settings().with(|settings| chats.resolved_chat_new_provider(core, settings))
+        })
+    })
+}
+
+pub fn set_chat_new_provider(provider: AgentProviderId) {
+    batch(|| {
+        core().with_untracked(|core| {
+            chats().update(|chats| {
+                project_settings().with_untracked(|settings| {
+                    chats.choose_chat_new_provider(core, settings, provider)
+                })
+            })
+        })
+    });
+}
+
+/// Models the next new chat's provider offers, as `(value, name)`: the ones its module listed at
+/// its last check.
+pub fn chat_model_options() -> Vec<(String, String)> {
+    core().with(|core| {
+        chats().with(|chats| {
+            project_settings().with(|settings| {
+                core.preferences
+                    .agent_account_for(&chats.resolved_chat_new_provider(core, settings))
+                    .map(|account| {
+                        account
+                            .available_models
+                            .iter()
+                            .cloned()
+                            .map(|m| {
+                                let name = if m.display_name.trim().is_empty() {
+                                    m.value.clone()
+                                } else {
+                                    m.display_name.clone()
+                                };
+                                (m.value, name)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+        })
+    })
+}
+
+/// What the next new chat uses when no model is picked: its agent's model, the project's
+/// override, or the one the agent's module is set to.
+pub fn chat_default_model_label() -> String {
+    core().with(|core| {
+        chats().with(|chats| {
+            project_settings().with(|settings_state| {
+                workflows().with(|workflows| {
+                    let agent_model = chats
+                        .chat_new_agent
+                        .as_deref()
+                        .and_then(|r| workflows.active_catalog_clone(core).resolve_agent(r).ok())
+                        .and_then(|a| a.model)
+                        .filter(|m| !m.trim().is_empty());
+                    let project_model = settings_state
+                        .selected_project_settings(core)
+                        .map(|settings| settings.model_override.trim().to_owned())
+                        .filter(|m| !m.is_empty());
+                    agent_model
+                        .or(project_model)
+                        .unwrap_or_else(|| "provider default".to_owned())
+                })
+            })
+        })
+    })
+}
+
+pub fn chat_new_model() -> Option<String> {
+    chats().with(|s| s.chat_new_model.clone())
+}
+
+pub fn set_chat_new_model(model: Option<String>) {
+    chats().update(|s| s.chat_new_model = model.filter(|m| !m.trim().is_empty()));
+}
+
+/// Effort levels the next new chat's agent offers, as `(value, name)`: the ones its settings page
+/// offered at its module's last check, in the page's order.
+pub fn chat_effort_options() -> Vec<(String, String)> {
+    core().with(|core| {
+        chats().with(|chats| {
+            project_settings().with(|settings| chats.chat_effort_options(core, settings))
+        })
+    })
+}
+
+/// How an effort level reads for `provider`: the name its settings page gives it (`"Extra
+/// high"`), or the level itself tidied up when the page doesn't list it or names it by its value.
+pub fn effort_label(provider: &AgentProviderId, level: &str) -> String {
+    core().with(|s| s.effort_label(provider, level))
+}
+
+/// The effort level Claude's settings page offers for "Claude decides", which the new chat's
+/// picker leaves out since its own Default entry covers it.
+const AGENT_DEFAULT_EFFORT: &str = "default";
+
+/// An effort level's name: its label on the settings page, unless that is just the value.
+fn effort_name(level: &SelectChoice) -> String {
+    let label = level.label.trim();
+    if label.is_empty() || label == level.value {
+        tidy_effort_level(&level.value)
+    } else {
+        label.to_owned()
+    }
+}
+
+/// "xhigh" and "extra_high" → "Extra high", "low" → "Low".
+fn tidy_effort_level(level: &str) -> String {
+    match level {
+        "xhigh" | "extra_high" => "Extra high".to_owned(),
+        other => {
+            let words = other.replace(['_', '-'], " ");
+            let mut chars = words.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+/// What the next new chat uses when no effort is picked: its agent's, or the provider's.
+pub fn chat_default_effort_label() -> String {
+    core().with(|core| {
+        chats().with(|chats| {
+            workflows().with(|workflows| {
+                chats
+                    .chat_new_agent
+                    .as_deref()
+                    .and_then(|r| workflows.active_catalog_clone(core).resolve_agent(r).ok())
+                    .and_then(|a| a.reasoning_effort)
+                    .filter(|e| !e.trim().is_empty())
+                    .unwrap_or_else(|| "provider default".to_owned())
+            })
+        })
+    })
+}
+
+pub fn chat_new_effort() -> Option<String> {
+    core().with(|core| {
+        chats().with(|chats| {
+            project_settings().with(|settings| chats.resolved_chat_new_effort(core, settings))
+        })
+    })
+}
+
+pub fn set_chat_new_effort(effort: Option<String>) {
+    chats().update(|s| s.chat_new_effort = effort.filter(|e| !e.trim().is_empty()));
+}
+
+pub fn chat_new_agent() -> Option<String> {
+    chats().with(|s| s.chat_new_agent.clone())
+}
+
+/// Picks the agent for the next new chat, adopting the provider and access it declares.
+pub fn set_chat_new_agent(agent: Option<String>) {
+    batch(|| {
+        core().with_untracked(|core| {
+            chats().update(|chats| {
+                project_settings().with_untracked(|settings| {
+                    workflows().with_untracked(|workflows| {
+                        let resolved = agent.as_deref().and_then(|reference| {
+                            workflows
+                                .active_catalog_clone(core)
+                                .resolve_agent(reference)
+                                .ok()
+                        });
+                        if let Some(resolved) = resolved {
+                            if let Some(provider) =
+                                resolved.provider.filter(|p| core.chat_provider_allowed(p))
+                            {
+                                chats.choose_chat_new_provider(core, settings, provider);
+                            }
+                            if let Some(sandbox) = resolved.sandbox {
+                                chats.chat_new_sandbox = Some(sandbox);
+                            }
+                        }
+                        chats.chat_new_agent = agent;
+                    })
+                })
+            })
+        })
+    });
+}
+
+pub fn chat_new_sandbox() -> ProjectSandboxMode {
+    core().with(|core| {
+        chats().with(|chats| {
+            project_settings().with(|settings| chats.resolved_chat_new_sandbox(core, settings))
+        })
+    })
+}
+
+pub fn set_chat_new_sandbox(mode: ProjectSandboxMode) {
+    chats().update(|s| s.chat_new_sandbox = Some(mode));
+}
+
+/// Changes what the open chat's agent may do, from its next message on.
+pub fn set_active_chat_sandbox(mode: ProjectSandboxMode) {
+    core().with_untracked(|core| {
+        chats().update(|chats| {
+            let Some(id) = chats.active_chat_id(core).cloned() else {
+                return;
+            };
+            if let Some(chat) = chats.chat_sessions.get_mut(&id) {
+                chat.sandbox = mode;
+            }
+            chats.persist_chat(core, &id);
+        })
+    });
+}
+
+pub fn chat_new_workspace() -> ChatWorkspace {
+    core().with(|core| chats().with(|chats| chats.resolved_chat_new_workspace(core)))
+}
+
+pub fn set_chat_new_workspace(workspace: ChatWorkspace) {
+    chats().update(|s| s.chat_new_workspace = Some(workspace));
+}
+
+/// Whether the selected project can give a new chat its own worktree.
+pub fn chat_worktree_available() -> bool {
+    core().with(|s| s.chat_worktree_available())
+}

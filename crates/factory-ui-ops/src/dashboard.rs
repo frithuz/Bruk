@@ -24,8 +24,9 @@ pub fn dashboard_view() -> impl IntoElement {
     static FIRST_BUILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let _boot_span =
         factory_logging::boot_log::once_span("boot.ui.dashboard_first_build", &FIRST_BUILD);
-    // Memoize the dashboard inputs so unrelated AppState updates (such as background provider
-    // probes or usage refreshes completing after boot) do not tear down and rebuild the canvas.
+    // Memoize the dashboard inputs so store updates that leave them alone (such as background
+    // provider probes or usage refreshes completing after boot) do not tear down and rebuild the
+    // canvas.
     let dashboard_state = computed(|| {
         (
             store::dashboard_snapshot(),

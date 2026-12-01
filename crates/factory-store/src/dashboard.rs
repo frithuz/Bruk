@@ -1,0 +1,119 @@
+//! The Dashboard: what runs and chats used, by week or month and by project.
+
+use factory_storage::{DashboardDataset, DashboardGranularity, DashboardQuery, DashboardSnapshot};
+use factory_types::Project;
+use nsh_core::prelude::*;
+
+use crate::chats::Chats;
+use crate::state::{Core, core};
+
+/// The Dashboard's dataset and its controls.
+#[derive(Clone, Default)]
+pub(crate) struct Dashboard {
+    pub(crate) dashboard_dataset: DashboardDataset,
+    pub(crate) dashboard_granularity: DashboardGranularity,
+    pub(crate) dashboard_period_offset: i32,
+    pub(crate) dashboard_project_filter: Option<String>,
+    pub(crate) tokens_show_table: bool,
+}
+
+/// The signal that holds [`Dashboard`]: what reads it draws again when it changes, and only then.
+pub(crate) fn dashboard() -> Signal<Dashboard> {
+    global::<Dashboard>()
+}
+
+impl Dashboard {
+    /// Rebuilds the Dashboard from every recorded workflow run and chat turn, reading runs
+    /// without their views. A chat's turns count as a deleted chat's once Bruk no longer has the
+    /// chat, whether or not its deletion has been written yet ([`chat_saves`](crate::chats::saves)).
+    pub(crate) fn refresh_dashboard_dataset(&mut self, core: &Core, chats: &Chats) {
+        if core.using_sample_projects {
+            return;
+        }
+        let (runs, mut chat_usage) = {
+            let Some(db) = core.db.as_ref().and_then(|arc| arc.lock().ok()) else {
+                return;
+            };
+            (
+                db.list_workflow_run_summaries().unwrap_or_default(),
+                db.list_chat_usage_records().unwrap_or_default(),
+            )
+        };
+        for turn in &mut chat_usage {
+            turn.deleted = !chats.chat_sessions.contains_key(&turn.chat_id);
+        }
+        self.dashboard_dataset = DashboardDataset::from_usage(&runs, &chat_usage);
+    }
+}
+
+pub fn dashboard_snapshot() -> DashboardSnapshot {
+    core().with(|core| {
+        dashboard().with(|dashboard| {
+            let query = DashboardQuery {
+                granularity: dashboard.dashboard_granularity,
+                period_offset: dashboard.dashboard_period_offset,
+                project_filter: dashboard.dashboard_project_filter.clone(),
+            };
+            let tracked: &[Project] = if core.using_sample_projects {
+                &[]
+            } else {
+                core.factory.projects()
+            };
+            dashboard.dashboard_dataset.snapshot(&query, tracked)
+        })
+    })
+}
+
+pub fn dashboard_granularity() -> DashboardGranularity {
+    dashboard().with(|s| s.dashboard_granularity)
+}
+
+pub fn set_dashboard_granularity(granularity: DashboardGranularity) {
+    dashboard().update(|s| {
+        if s.dashboard_granularity != granularity {
+            s.dashboard_granularity = granularity;
+            s.dashboard_period_offset = 0;
+        }
+    });
+}
+
+pub fn step_dashboard_period(delta: i32) {
+    dashboard().update(|s| {
+        let (min_offset, max_offset) = s.dashboard_dataset.period_offsets(s.dashboard_granularity);
+        let next = (s.dashboard_period_offset + delta).clamp(min_offset, max_offset);
+        s.dashboard_period_offset = next;
+    });
+}
+
+pub fn dashboard_project_filter() -> Option<String> {
+    dashboard().with(|s| s.dashboard_project_filter.clone())
+}
+
+pub fn set_dashboard_project_filter(filter: Option<String>) {
+    dashboard().update(|s| {
+        s.dashboard_project_filter = filter;
+    });
+}
+
+pub fn dashboard_filter_options() -> Vec<String> {
+    core().with(|core| {
+        dashboard().with(|dashboard| {
+            let tracked: &[Project] = if core.using_sample_projects {
+                &[]
+            } else {
+                core.factory.projects()
+            };
+            dashboard.dashboard_dataset.available_project_names(tracked)
+        })
+    })
+}
+
+pub fn tokens_show_table() -> bool {
+    dashboard().with(|s| s.tokens_show_table)
+}
+
+pub fn toggle_tokens_show_table() {
+    dashboard().update(|s| {
+        s.tokens_show_table = !s.tokens_show_table;
+    });
+}

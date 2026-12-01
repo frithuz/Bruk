@@ -1,0 +1,1085 @@
+//! Project Settings: the issue source, intake rules, branches, agent, environment, budgets and
+//! sandbox of the active project.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use factory_config::{ProjectSettings, ProjectSettingsTab, SandboxRequestAnswer};
+use factory_github::{GitHubFilterClause, IntakeRule, ProjectWorkQueue};
+use factory_secrets::{InternalPurpose, SecretKind, SecretRecord};
+use factory_types::{
+    AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode, current_unix_seconds,
+};
+use nsh_core::element::desktop::main_window;
+use nsh_core::prelude::*;
+use secrecy::{ExposeSecret, SecretString};
+
+use crate::McpServerError;
+use crate::secrets::keychain::{KeychainTarget, run_keychain_save};
+use crate::secrets::secrets;
+use crate::shell::{ActiveView, shell};
+use crate::state::{Core, core};
+use crate::work_queue::{Queues, queues};
+
+/// Each project's settings, the Project Settings page's tab and messages, and the MCP server errors
+/// agents reported.
+#[derive(Clone, Default)]
+pub(crate) struct ProjectSettingsState {
+    pub(crate) project_settings: BTreeMap<String, ProjectSettings>,
+    pub(crate) project_settings_tab: ProjectSettingsTab,
+    pub(crate) project_settings_feedback: Option<String>,
+    pub(crate) project_settings_error: Option<String>,
+    /// The last error each agent reported for an MCP server it failed to start, by project
+    /// name, for Project Settings › MCP servers. Kept until that agent starts the server.
+    pub(crate) mcp_server_errors: BTreeMap<String, Vec<McpServerError>>,
+}
+
+/// The signal that holds [`ProjectSettingsState`]: what reads it draws again when it changes, and only then.
+pub(crate) fn project_settings() -> Signal<ProjectSettingsState> {
+    global::<ProjectSettingsState>()
+}
+
+impl ProjectSettingsState {
+    pub(crate) fn ensure_project_settings_mut(&mut self, core: &Core) -> &mut ProjectSettings {
+        let (name, path, branch) = core.selected_project_meta();
+        let demo = core.demo_mode;
+        self.project_settings
+            .entry(name.clone())
+            .or_insert_with(|| {
+                if demo {
+                    ProjectSettings::for_project(&name, &path, &branch)
+                } else {
+                    ProjectSettings::empty(&name, &path, &branch)
+                }
+            })
+    }
+
+    pub(crate) fn active_project_settings_clone(&self, core: &Core) -> ProjectSettings {
+        let (name, path, branch) = core.selected_project_meta();
+        self.project_settings
+            .get(&name)
+            .cloned()
+            .unwrap_or_else(|| {
+                if core.demo_mode {
+                    ProjectSettings::for_project(&name, &path, &branch)
+                } else {
+                    ProjectSettings::empty(&name, &path, &branch)
+                }
+            })
+    }
+}
+
+impl Queues {
+    fn sync_queue_from_project_settings(
+        &mut self,
+        core: &Core,
+        settings_state: &ProjectSettingsState,
+    ) {
+        let settings = settings_state.active_project_settings_clone(core);
+        let selected = self.work_queue_selected_issue;
+        let queue = self.ensure_queue_mut(core, &settings.project_name);
+        apply_project_settings_to_queue(&settings, queue);
+        // The rules may have sent the selected issue back to Unmatched.
+        if selected.is_some_and(|issue| queue.item(issue).is_none()) {
+            let default_issue = queue.default_selected_issue();
+            self.work_queue_selected_issue = default_issue;
+        }
+    }
+}
+
+impl ProjectSettingsState {
+    /// The GitHub repository project `project_name` takes issues from, or an empty string.
+    pub(crate) fn project_github_repo(&self, project_name: &str) -> String {
+        self.project_settings
+            .get(project_name)
+            .map(|settings| settings.github_repo.trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn persist_project_settings_by_name(&mut self, core: &Core, project_name: &str) {
+        let Some(project_id) = core.project_id_by_name(project_name) else {
+            return;
+        };
+        let Some(settings) = self.project_settings.get(project_name).cloned() else {
+            return;
+        };
+        if let Some(db_arc) = core.db.as_ref()
+            && let Ok(db) = db_arc.lock()
+            && let Err(err) = db.save_project_settings(project_id, &settings)
+        {
+            log::error!(
+                target: "bruk::storage",
+                "db.save_project_settings_failed project_id={project_id} project={project_name:?} err={err}"
+            );
+            self.project_settings_error = Some(format!("Could not save project settings: {err}"));
+        }
+    }
+
+    pub(crate) fn persist_active_project_settings(&mut self, core: &Core) {
+        let name = core.selected_project_name();
+        self.persist_project_settings_by_name(core, &name);
+    }
+}
+
+pub fn open_project_settings() {
+    batch(|| {
+        core().update(|core| {
+            shell().update(|shell| {
+                project_settings().update(|settings| {
+                    if core.selected_project.is_none() {
+                        core.selected_project = core.factory.projects().first().map(|p| p.id);
+                    }
+                    if let Some(pid) = core.selected_project {
+                        shell.expanded_projects.insert(pid);
+                    }
+                    shell.active_view = ActiveView::ProjectSettings;
+                    settings.project_settings_error = None;
+                    settings.project_settings_feedback = None;
+                    shell.status_message = None;
+                })
+            })
+        })
+    });
+    main_window().focus();
+}
+
+pub fn open_project_settings_tab(tab: ProjectSettingsTab) {
+    batch(|| {
+        core().update(|core| {
+            shell().update(|shell| {
+                project_settings().update(|settings| {
+                    if core.selected_project.is_none() {
+                        core.selected_project = core.factory.projects().first().map(|p| p.id);
+                    }
+                    if let Some(pid) = core.selected_project {
+                        shell.expanded_projects.insert(pid);
+                    }
+                    settings.project_settings_tab = tab;
+                    shell.active_view = ActiveView::ProjectSettings;
+                    settings.project_settings_error = None;
+                    settings.project_settings_feedback = None;
+                    shell.status_message = None;
+                })
+            })
+        })
+    });
+    main_window().focus();
+}
+
+pub fn project_settings_tab() -> ProjectSettingsTab {
+    project_settings().with(|s| s.project_settings_tab)
+}
+
+pub fn set_project_settings_tab(tab: ProjectSettingsTab) {
+    project_settings().update(|s| {
+        s.project_settings_tab = tab;
+        s.project_settings_error = None;
+        s.project_settings_feedback = None;
+    });
+}
+
+pub fn active_project_settings() -> ProjectSettings {
+    core().with(|core| {
+        project_settings().with(|settings| settings.active_project_settings_clone(core))
+    })
+}
+
+pub fn project_settings_error() -> Option<String> {
+    project_settings().with(|s| s.project_settings_error.clone())
+}
+
+pub fn project_settings_feedback() -> Option<String> {
+    project_settings().with(|s| s.project_settings_feedback.clone())
+}
+
+pub fn clear_project_settings_messages() {
+    project_settings().update(|s| {
+        s.project_settings_error = None;
+        s.project_settings_feedback = None;
+    });
+}
+
+pub fn set_project_issue_source(source: IssueSourceKind) {
+    batch(|| {
+        core().with_untracked(|core| {
+            queues().update(|queues| {
+                project_settings().update(|settings| {
+                    let result = settings
+                        .ensure_project_settings_mut(core)
+                        .set_issue_source(source);
+                    match result {
+                        Ok(()) => {
+                            settings.project_settings_error = None;
+                            settings.project_settings_feedback = None;
+                            queues.sync_queue_from_project_settings(core, settings);
+                            settings.persist_active_project_settings(core);
+                            queues.persist_active_work_queue(core);
+                        }
+                        Err(err) => {
+                            settings.project_settings_error = Some(err.to_string());
+                        }
+                    }
+                })
+            })
+        })
+    });
+}
+
+pub fn set_project_github_repo(repo: &str) {
+    let repo = repo.to_owned();
+    batch(|| {
+        core().with_untracked(|core| {
+            queues().update(|queues| {
+                project_settings().update(|settings_state| {
+                    let demo = core.demo_mode;
+                    let settings = settings_state.ensure_project_settings_mut(core);
+                    if settings.github_repo != repo {
+                        settings.github_repo = repo;
+                        if !demo {
+                            settings.source_connected = false;
+                            settings.source_error = None;
+                        }
+                    }
+                    settings_state.project_settings_error = None;
+                    queues.sync_queue_from_project_settings(core, settings_state);
+                    settings_state.persist_active_project_settings(core);
+                    queues.persist_active_work_queue(core);
+                })
+            })
+        })
+    });
+}
+
+pub fn set_project_fallback_workflow(workflow: &str) {
+    let workflow = workflow.to_owned();
+    batch(|| {
+        core().with_untracked(|core| {
+            queues().update(|queues| {
+                project_settings().update(|settings| {
+                    settings
+                        .ensure_project_settings_mut(core)
+                        .set_fallback_workflow(&workflow);
+                    settings.project_settings_error = None;
+                    queues.sync_queue_from_project_settings(core, settings);
+                    settings.persist_active_project_settings(core);
+                    queues.persist_active_work_queue(core);
+                })
+            })
+        })
+    });
+}
+
+pub fn set_project_itsaplan_workspace(workspace: &str) {
+    let workspace = workspace.to_owned();
+    core().with_untracked(|core| {
+        project_settings().update(|settings| {
+            settings
+                .ensure_project_settings_mut(core)
+                .itsaplan_workspace = workspace;
+            settings.project_settings_error = None;
+            settings.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn set_project_itsaplan_agent_member(member: &str) {
+    let member = member.to_owned();
+    core().with_untracked(|core| {
+        project_settings().update(|settings| {
+            settings
+                .ensure_project_settings_mut(core)
+                .itsaplan_agent_member = member;
+            settings.project_settings_error = None;
+            settings.persist_active_project_settings(core);
+        })
+    });
+}
+
+/// Saves a GitHub personal access token for the selected project. Outside Demo Mode it goes in
+/// the Keychain on a worker thread, and the project uses it once it's saved; `on_saved` runs
+/// then.
+pub fn set_project_github_token(raw_token: &str, on_saved: impl FnOnce() + 'static) {
+    let mut job = None;
+    let mut saved_now = false;
+    batch(|| {
+        core().with_untracked(|core| {
+            project_settings().update(|settings| {
+                secrets().update(|secrets| {
+                    let project_name = core.selected_project_name();
+                    // The project's settings change only once the token is saved.
+                    let mut checked = settings.ensure_project_settings_mut(core).clone();
+                    if let Err(err) = checked.set_github_token(raw_token) {
+                        settings.project_settings_error = Some(err.to_string());
+                        return;
+                    }
+                    if core.demo_mode {
+                        *settings.ensure_project_settings_mut(core) = checked;
+                        settings.project_settings_error = None;
+                        settings.project_settings_feedback = Some(
+                            "Saved personal access token in Keychain for this project.".to_owned(),
+                        );
+                        settings.persist_active_project_settings(core);
+                        secrets.refresh_secrets_state(core);
+                        saved_now = true;
+                        return;
+                    }
+                    let Some(db) = core.db.clone() else {
+                        settings.project_settings_error = Some(
+                            "Could not save GitHub token in Keychain: database unavailable."
+                                .to_owned(),
+                        );
+                        return;
+                    };
+                    let target = match checked.github_pat_id.clone() {
+                        Some(pat_id) => KeychainTarget::Replace(pat_id),
+                        None => {
+                            let base_name = if project_name.trim().is_empty() {
+                                "GitHub PAT".to_owned()
+                            } else {
+                                format!("{project_name} GitHub PAT")
+                            };
+                            let existing_names: BTreeSet<String> = secrets
+                                .secrets
+                                .iter()
+                                .filter(|r| {
+                                    matches!(
+                                        r.kind,
+                                        SecretKind::Internal {
+                                            purpose: InternalPurpose::GitHubPat
+                                        }
+                                    )
+                                })
+                                .map(|r| r.name.to_ascii_lowercase())
+                                .collect();
+                            let mut name = base_name.clone();
+                            let mut n = 2usize;
+                            while existing_names.contains(&name.to_ascii_lowercase()) {
+                                name = format!("{base_name} ({n})");
+                                n += 1;
+                            }
+                            KeychainTarget::Create(SecretRecord::new_keychain(
+                                name,
+                                SecretKind::Internal {
+                                    purpose: InternalPurpose::GitHubPat,
+                                },
+                                current_unix_seconds(),
+                            ))
+                        }
+                    };
+                    job = Some((db, Arc::clone(&secrets.secret_store), target, project_name));
+                })
+            })
+        })
+    });
+    if saved_now {
+        on_saved();
+        return;
+    }
+    let Some((db, store, target, project_name)) = job else {
+        return;
+    };
+    let secret = SecretString::from(raw_token.trim().to_owned());
+    let token = SecretString::from(raw_token.to_owned());
+    run_keychain_save(
+        format!("project-github-token:{project_name}"),
+        move || target.save(&db, store.as_ref(), &secret, None),
+        move |s, res| match res {
+            Ok(rec) => {
+                s.secrets.refresh_secrets_state(s.core);
+                // A project removed meanwhile keeps nothing; the token stays saved for others.
+                let Some(settings) = s.settings.project_settings.get_mut(&project_name) else {
+                    return false;
+                };
+                if settings.set_github_token(token.expose_secret()).is_err() {
+                    return false;
+                }
+                settings.github_pat_id = Some(rec.id);
+                settings.source_connected = false;
+                settings.source_error = None;
+                s.settings.project_settings_error = None;
+                s.settings.project_settings_feedback =
+                    Some("Saved personal access token in Keychain for this project.".to_owned());
+                s.settings
+                    .persist_project_settings_by_name(s.core, &project_name);
+                true
+            }
+            Err(err) => {
+                s.settings.project_settings_error =
+                    Some(format!("Could not save GitHub token in Keychain: {err}"));
+                false
+            }
+        },
+        on_saved,
+    );
+}
+
+/// Selects a reusable named App-level GitHub PAT for the active project.
+pub fn select_project_github_pat(secret_id: &str) {
+    batch(|| {
+        core().with_untracked(|core| {
+            project_settings().update(|settings_state| {
+                secrets().update(|secrets| {
+                    let last4 = secrets
+                        .secrets
+                        .iter()
+                        .find(|r| r.id == secret_id)
+                        .and_then(|r| r.preview.as_deref())
+                        .map(|p| p.trim_start_matches('…').to_owned());
+                    let settings = settings_state.ensure_project_settings_mut(core);
+                    settings.github_auth_mode = IssueSourceAuthMode::PersonalToken;
+                    settings.github_pat_id = Some(secret_id.to_owned());
+                    settings.github_token_last4 = last4;
+                    settings.source_connected = false;
+                    settings.source_error = None;
+                    settings_state.project_settings_error = None;
+                    settings_state.project_settings_feedback =
+                        Some("Selected GitHub personal access token.".to_owned());
+                    settings_state.persist_active_project_settings(core);
+                    secrets.refresh_secrets_state(core);
+                })
+            })
+        })
+    });
+}
+
+pub fn use_project_github_cli() {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let demo = core.demo_mode;
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.use_github_cli();
+            if !demo {
+                settings.source_connected = false;
+                settings.source_error = None;
+            }
+            settings_state.project_settings_error = None;
+            settings_state.project_settings_feedback =
+                Some("Using GitHub CLI (gh) sign-in.".to_owned());
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn add_project_intake_rule(label: &str, workflow_name: &str) -> bool {
+    let mut added = false;
+    batch(|| {
+        core().with_untracked(|core| {
+            queues().update(|queues| {
+                project_settings().update(|settings| {
+                    match settings
+                        .ensure_project_settings_mut(core)
+                        .add_intake_rule(label, workflow_name)
+                    {
+                        Ok(_) => {
+                            settings.project_settings_error = None;
+                            settings.project_settings_feedback = Some(format!(
+                                "Added rule: has label {} → {}",
+                                label.trim(),
+                                workflow_name.trim()
+                            ));
+                            queues.sync_queue_from_project_settings(core, settings);
+                            settings.persist_active_project_settings(core);
+                            queues.persist_active_work_queue(core);
+                            added = true;
+                        }
+                        Err(err) => {
+                            settings.project_settings_error = Some(err.to_string());
+                        }
+                    }
+                })
+            })
+        })
+    });
+    added
+}
+
+pub fn add_project_intake_filter(clause: GitHubFilterClause) -> bool {
+    let mut added = false;
+    batch(|| {
+        core().with_untracked(|core| {
+            queues().update(|queues| {
+                project_settings().update(|settings| {
+                    let token = clause.to_github_query_token();
+                    match settings
+                        .ensure_project_settings_mut(core)
+                        .add_intake_filter(clause)
+                    {
+                        Ok(()) => {
+                            settings.project_settings_error = None;
+                            settings.project_settings_feedback =
+                                Some(format!("Added search filter: {token}"));
+                            queues.sync_queue_from_project_settings(core, settings);
+                            settings.persist_active_project_settings(core);
+                            queues.persist_active_work_queue(core);
+                            added = true;
+                        }
+                        Err(err) => {
+                            settings.project_settings_error = Some(err.to_string());
+                        }
+                    }
+                })
+            })
+        })
+    });
+    added
+}
+
+pub fn remove_project_intake_filter(index: usize) {
+    batch(|| {
+        core().with_untracked(|core| {
+            queues().update(|queues| {
+                project_settings().update(|settings| {
+                    if settings
+                        .ensure_project_settings_mut(core)
+                        .remove_intake_filter(index)
+                    {
+                        settings.project_settings_error = None;
+                        settings.project_settings_feedback =
+                            Some("Removed search filter.".to_owned());
+                        queues.sync_queue_from_project_settings(core, settings);
+                        settings.persist_active_project_settings(core);
+                        queues.persist_active_work_queue(core);
+                    }
+                })
+            })
+        })
+    });
+}
+
+pub fn add_project_intake_rule_with_clauses(
+    clauses: Vec<GitHubFilterClause>,
+    workflow_name: &str,
+) -> bool {
+    let mut added = false;
+    batch(|| {
+        core().with_untracked(|core| {
+            queues().update(|queues| {
+                project_settings().update(|settings| {
+                    let condition = clauses
+                        .iter()
+                        .filter(|c| !c.is_empty())
+                        .map(GitHubFilterClause::human_summary)
+                        .collect::<Vec<_>>()
+                        .join(" and ");
+                    match settings
+                        .ensure_project_settings_mut(core)
+                        .add_intake_rule_with_clauses(clauses, workflow_name)
+                    {
+                        Ok(_) => {
+                            settings.project_settings_error = None;
+                            settings.project_settings_feedback = Some(format!(
+                                "Added rule: {condition} → {}",
+                                workflow_name.trim()
+                            ));
+                            queues.sync_queue_from_project_settings(core, settings);
+                            settings.persist_active_project_settings(core);
+                            queues.persist_active_work_queue(core);
+                            added = true;
+                        }
+                        Err(err) => {
+                            settings.project_settings_error = Some(err.to_string());
+                        }
+                    }
+                })
+            })
+        })
+    });
+    added
+}
+
+pub fn remove_project_intake_rule(rule_id: u64) {
+    batch(|| {
+        core().with_untracked(|core| {
+            queues().update(|queues| {
+                project_settings().update(|settings| {
+                    if settings
+                        .ensure_project_settings_mut(core)
+                        .remove_intake_rule(rule_id)
+                    {
+                        settings.project_settings_error = None;
+                        settings.project_settings_feedback =
+                            Some("Removed intake rule.".to_owned());
+                        queues.sync_queue_from_project_settings(core, settings);
+                        settings.persist_active_project_settings(core);
+                        queues.persist_active_work_queue(core);
+                    }
+                })
+            })
+        })
+    });
+}
+
+pub fn set_project_max_concurrent_runs_str(value: &str) {
+    batch(|| {
+        core().with_untracked(|core| {
+            queues().update(|queues| {
+                project_settings().update(|settings| {
+                    match settings
+                        .ensure_project_settings_mut(core)
+                        .set_max_concurrent_runs_str(value)
+                    {
+                        Ok(()) => {
+                            settings.project_settings_error = None;
+                            queues.sync_queue_from_project_settings(core, settings);
+                            settings.persist_active_project_settings(core);
+                            queues.persist_active_work_queue(core);
+                        }
+                        Err(err) => {
+                            settings.project_settings_error = Some(err.to_string());
+                        }
+                    }
+                })
+            })
+        })
+    });
+}
+
+pub fn step_project_max_concurrent_runs(delta: i32) {
+    batch(|| {
+        core().with_untracked(|core| {
+            queues().update(|queues| {
+                project_settings().update(|settings| {
+                    settings
+                        .ensure_project_settings_mut(core)
+                        .step_max_concurrent_runs(delta);
+                    settings.project_settings_error = None;
+                    queues.sync_queue_from_project_settings(core, settings);
+                    settings.persist_active_project_settings(core);
+                    queues.persist_active_work_queue(core);
+                })
+            })
+        })
+    });
+}
+
+pub fn toggle_project_auto_start() {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.auto_start_matching_work = !settings.auto_start_matching_work;
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+/// Turns the check that only queues issues from the repository's owner, members and
+/// collaborators on or off. It applies from the next sync.
+pub fn toggle_project_trusted_authors_only() {
+    batch(|| {
+        core().with_untracked(|core| {
+            queues().update(|queues| {
+                project_settings().update(|settings_state| {
+                    let settings = settings_state.ensure_project_settings_mut(core);
+                    settings.trusted_authors_only = !settings.trusted_authors_only;
+                    settings_state.project_settings_error = None;
+                    queues.sync_queue_from_project_settings(core, settings_state);
+                    settings_state.persist_active_project_settings(core);
+                    queues.persist_active_work_queue(core);
+                })
+            })
+        })
+    });
+}
+
+pub fn toggle_project_add_working_label() {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.add_working_label = !settings.add_working_label;
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn toggle_project_comment_summary() {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.comment_with_run_summary = !settings.comment_with_run_summary;
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn toggle_project_link_pr_closes_issue() {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.link_pr_closes_issue = !settings.link_pr_closes_issue;
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn set_project_default_branch(branch: &str) {
+    let branch = branch.to_owned();
+    core().with_untracked(|core| {
+        project_settings().update(|settings| {
+            settings.ensure_project_settings_mut(core).default_branch = branch;
+            settings.persist_active_project_settings(core);
+        })
+    });
+}
+
+/// Changes the project's branch prefix, unless git wouldn't take a branch named with it; then
+/// the prefix stays as it was and Project Settings says why.
+pub fn set_project_branch_prefix(prefix: &str) {
+    core().with_untracked(|core| {
+        project_settings().update(|settings| {
+            match settings
+                .ensure_project_settings_mut(core)
+                .set_branch_prefix(prefix)
+            {
+                Ok(()) => {
+                    settings.project_settings_error = None;
+                    settings.persist_active_project_settings(core);
+                }
+                Err(err) => settings.project_settings_error = Some(err.to_string()),
+            }
+        })
+    });
+}
+
+pub fn toggle_project_isolated_worktrees() {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.use_isolated_worktrees = !settings.use_isolated_worktrees;
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn toggle_project_draft_prs() {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.open_prs_as_draft = !settings.open_prs_as_draft;
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn toggle_project_auto_cleanup_worktrees() {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.auto_cleanup_worktrees = !settings.auto_cleanup_worktrees;
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn toggle_project_archived() {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let archived = {
+                let settings = settings_state.ensure_project_settings_mut(core);
+                settings.archived = !settings.archived;
+                settings.archived
+            };
+            settings_state.project_settings_feedback = Some(if archived {
+                "Project archived. Automatic intake is paused.".to_owned()
+            } else {
+                "Project restored from archive.".to_owned()
+            });
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn set_project_default_provider(provider: AgentProviderId) {
+    core().with_untracked(|core| {
+        project_settings().update(|settings| {
+            settings.ensure_project_settings_mut(core).default_provider = provider;
+            settings.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn set_project_model_override(model: &str) {
+    let model = model.to_owned();
+    core().with_untracked(|core| {
+        project_settings().update(|settings| {
+            settings.ensure_project_settings_mut(core).model_override = model;
+            settings.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn toggle_project_workflow(name: &str) {
+    let name = name.to_owned();
+    core().with_untracked(|core| {
+        project_settings().update(|settings| {
+            settings
+                .ensure_project_settings_mut(core)
+                .toggle_workflow(&name);
+            settings.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn toggle_project_require_review_before_pr() {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.require_review_before_pr = !settings.require_review_before_pr;
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn toggle_project_auto_reload_workflows() {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.auto_reload_workflows = !settings.auto_reload_workflows;
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+/// Adds a plain environment variable to the selected project; secrets go through
+/// [`create_project_keychain_secret`](crate::create_project_keychain_secret) or
+/// [`create_project_manager_secret`](crate::create_project_manager_secret).
+pub fn add_project_env_var(key: &str, value: &str) -> bool {
+    let mut added = false;
+    core().with_untracked(|core| {
+        project_settings().update(|settings| {
+            match settings
+                .ensure_project_settings_mut(core)
+                .add_env_var(key, value, false)
+            {
+                Ok(_) => {
+                    settings.project_settings_error = None;
+                    settings.project_settings_feedback =
+                        Some(format!("Added environment variable {}.", key.trim()));
+                    settings.persist_active_project_settings(core);
+                    added = true;
+                }
+                Err(err) => {
+                    settings.project_settings_error = Some(err.to_string());
+                }
+            }
+        })
+    });
+    added
+}
+
+pub fn remove_project_env_var(id: u64) {
+    core().with_untracked(|core| {
+        project_settings().update(|settings| {
+            if settings
+                .ensure_project_settings_mut(core)
+                .remove_env_var(id)
+            {
+                settings.project_settings_error = None;
+                settings.project_settings_feedback =
+                    Some("Removed environment variable.".to_owned());
+                settings.persist_active_project_settings(core);
+            }
+        })
+    });
+}
+
+pub fn toggle_project_load_dotenv() {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.load_dotenv_local = !settings.load_dotenv_local;
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn toggle_project_inherit_host_path() {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.inherit_host_path = !settings.inherit_host_path;
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn step_project_max_loop_attempts(delta: i32) {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.max_loop_attempts =
+                (settings.max_loop_attempts as i32 + delta).clamp(1, 20) as u32;
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn step_project_step_timeout(delta: i32) {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.step_timeout_minutes =
+                (settings.step_timeout_minutes as i32 + delta).clamp(5, 120) as u32;
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn step_project_per_run_budget(delta_cents: i64) {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            let next = (settings.per_run_budget_cents as i64 + delta_cents).clamp(100, 10_000);
+            settings.per_run_budget_cents = next as u64;
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn step_project_monthly_budget(delta_cents: i64) {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            let next = (settings.monthly_budget_cents as i64 + delta_cents).clamp(1_000, 500_000);
+            settings.monthly_budget_cents = next as u64;
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn toggle_project_pause_on_budget() {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.pause_on_budget_limit = !settings.pause_on_budget_limit;
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn toggle_project_require_approval_for_ci() {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.require_approval_for_ci = !settings.require_approval_for_ci;
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub fn set_project_sandbox_mode(mode: ProjectSandboxMode) {
+    core().with_untracked(|core| {
+        project_settings().update(|settings| {
+            settings.ensure_project_settings_mut(core).sandbox_mode = mode;
+            settings.persist_active_project_settings(core);
+        })
+    });
+}
+
+/// How workspace-write steps and chats answer a host the project doesn't trust.
+pub fn set_project_network_requests(answer: SandboxRequestAnswer) {
+    core().with_untracked(|core| {
+        project_settings().update(|settings| {
+            settings
+                .ensure_project_settings_mut(core)
+                .sandbox_network
+                .network_requests = answer;
+            settings.persist_active_project_settings(core);
+        })
+    });
+}
+
+/// How workspace-write steps and chats answer a command the agent asks to run outside its
+/// sandbox.
+pub fn set_project_sandbox_escapes(answer: SandboxRequestAnswer) {
+    core().with_untracked(|core| {
+        project_settings().update(|settings| {
+            settings
+                .ensure_project_settings_mut(core)
+                .sandbox_network
+                .sandbox_escapes = answer;
+            settings.persist_active_project_settings(core);
+        })
+    });
+}
+
+/// Makes a question wait longer (`longer`) or shorter for an answer.
+pub fn step_project_permission_timeout(longer: bool) {
+    core().with_untracked(|core| {
+        project_settings().update(|settings| {
+            settings
+                .ensure_project_settings_mut(core)
+                .sandbox_network
+                .step_prompt_timeout(longer);
+            settings.persist_active_project_settings(core);
+        })
+    });
+}
+
+/// Trusts a host for the project's workspace-write steps and chats. False, with the reason in
+/// the settings' error strip, when it isn't a host name or is trusted already.
+pub fn add_project_trusted_host(entry: &str) -> bool {
+    let mut added = false;
+    core().with_untracked(|core| {
+        project_settings().update(|settings| {
+            match settings
+                .ensure_project_settings_mut(core)
+                .sandbox_network
+                .add_trusted_host(entry)
+            {
+                Ok(host) => {
+                    settings.project_settings_error = None;
+                    settings.project_settings_feedback = Some(format!("Trusted {host}."));
+                    settings.persist_active_project_settings(core);
+                    added = true;
+                }
+                Err(err) => settings.project_settings_error = Some(err.to_string()),
+            }
+        })
+    });
+    added
+}
+
+pub fn remove_project_trusted_host(entry: &str) {
+    let entry = entry.to_owned();
+    core().with_untracked(|core| {
+        project_settings().update(|settings| {
+            if settings
+                .ensure_project_settings_mut(core)
+                .sandbox_network
+                .remove_trusted_host(&entry)
+            {
+                settings.project_settings_error = None;
+                settings.project_settings_feedback = Some(format!("Stopped trusting {entry}."));
+                settings.persist_active_project_settings(core);
+            }
+        })
+    });
+}
+
+pub fn set_project_preferred_runner(runner: &str) {
+    let runner = runner.to_owned();
+    core().with_untracked(|core| {
+        project_settings().update(|settings| {
+            settings.ensure_project_settings_mut(core).preferred_runner = runner;
+            settings.persist_active_project_settings(core);
+        })
+    });
+}
+
+pub(crate) fn apply_project_settings_to_queue(
+    settings: &ProjectSettings,
+    queue: &mut ProjectWorkQueue,
+) {
+    queue.max_agent_slots = settings.max_concurrent_runs;
+    queue.trusted_authors_only = settings.trusted_authors_only;
+    queue.repo_slug = settings.github_repo.trim().to_owned();
+    queue.tracker_name = settings.issue_source.title().to_owned();
+    let rules: Vec<IntakeRule> = settings
+        .intake_rules
+        .iter()
+        .filter(|rule| !rule.is_fallback())
+        .map(|rule| IntakeRule::with_clauses(rule.effective_clauses(), rule.workflow_name.clone()))
+        .collect();
+    let fallback = settings.fallback_workflow_name();
+    queue.update_intake_rules(settings.intake_filters.clone(), rules, fallback);
+}

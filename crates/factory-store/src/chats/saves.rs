@@ -126,7 +126,7 @@ fn write_chats() {
             }
         };
         let chat_id = next.chat_id.clone();
-        if crate::catch_worker_panic(|| write_one(next)).is_err() {
+        if crate::jobs::catch_worker_panic(|| write_one(next)).is_err() {
             log::error!(target: "bruk::storage", "chat_saves.write_panicked chat_id={chat_id}");
         }
         lock(&saves.queue).writing = false;

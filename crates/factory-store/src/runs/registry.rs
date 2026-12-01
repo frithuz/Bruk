@@ -1,0 +1,286 @@
+//! The runs still going in this process, the gates they wait at, and the run numbers they take.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use factory_config::{
+    AttentionRequest, AttentionRequestBody, AttentionRequestKind, ReviewDetail, ReviewFileStat,
+};
+use factory_runner::{
+    RunControlHandle, RunnerEvent, apply_runner_event_to_view_data, budget_reached_title,
+};
+use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
+use factory_types::{ProjectId, default_provider};
+use factory_workflows::{RunExecutionState, WorkflowRunViewData};
+
+#[derive(Default)]
+pub(crate) struct RunnerRegistry {
+    /// Runs that are still going, by run id. A run's record is saved by whichever takes it out:
+    /// its end, or Bruk quitting during it (`stop_runs_for_quit` in [`crate::quit`]).
+    pub(crate) active_runs: BTreeMap<String, ActiveRun>,
+    /// Gates that runs wait at for the user, by gate id.
+    pub(crate) gates_by_id: BTreeMap<String, PendingGate>,
+    /// Questions runs' agents wait on in the Inbox (a host to reach, a command to run outside
+    /// the sandbox), by prompt id, with the id of the run each belongs to. Answered through the
+    /// module host.
+    pub(crate) live_permissions: BTreeMap<String, String>,
+    /// The work queue item (project name, issue number) each run started from the queue is for,
+    /// by run id. Kept here rather than in the app state so a state rebuild doesn't lose it.
+    pub(crate) queue_items: BTreeMap<String, (String, u32)>,
+    pub(crate) run_seq: u64,
+    /// The next run number to hand out per project, by the project's root path (one process
+    /// can open more than one database, whose project ids overlap). A run's row is only written
+    /// when it finishes, so the database alone would give overlapping runs the same number (and
+    /// branch).
+    next_run_numbers: BTreeMap<std::path::PathBuf, u32>,
+}
+
+/// A run that is still going.
+#[derive(Clone)]
+pub(crate) struct ActiveRun {
+    pub(crate) control: RunControlHandle,
+    pub(crate) record: ActiveRunRecord,
+}
+
+/// What a run's record holds that its view doesn't, kept while the run goes: a run's record is
+/// only written when it ends, so one Bruk quits during gets its record from this
+/// (`stop_runs_for_quit` in [`crate::quit`]).
+#[derive(Clone)]
+pub(crate) struct ActiveRunRecord {
+    /// The database of the Bruk the run was started in.
+    pub(crate) db: Option<Arc<Mutex<ProjectDatabase>>>,
+    pub(crate) project_id: ProjectId,
+    pub(crate) project_name: String,
+    pub(crate) workflow_id: String,
+    pub(crate) workflow_name: String,
+    pub(crate) run_number: u32,
+    pub(crate) issue_number: Option<u32>,
+    /// The provider the record names when the run's view names none.
+    pub(crate) default_provider: String,
+    pub(crate) started_at: i64,
+    pub(crate) started: std::time::Instant,
+    /// The tokens the run's finished steps used.
+    pub(crate) tokens: u64,
+}
+
+impl ActiveRunRecord {
+    /// Whether the run was started in the Bruk whose database is `db`: one process can hold
+    /// more than one Bruk (tests do), and only a Bruk's own runs are its to stop or wait for.
+    pub(crate) fn started_in(&self, db: Option<&Arc<Mutex<ProjectDatabase>>>) -> bool {
+        match (self.db.as_ref(), db) {
+            (Some(run_db), Some(db)) => Arc::ptr_eq(run_db, db),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// The record of run `run_id` when Bruk quits `duration_ms` into it, from what its `view`
+    /// shows so far: stopped, and the step it was at with it.
+    pub(crate) fn interrupted_by_quit(
+        &self,
+        run_id: &str,
+        mut view: WorkflowRunViewData,
+        duration_ms: u64,
+        now: i64,
+    ) -> PersistedWorkflowRun {
+        let summary = format!(
+            "Stopped '{}': Bruk quit before the run finished",
+            self.workflow_name
+        );
+        view.stop();
+        let spent = view.budget_guard.clone();
+        apply_runner_event_to_view_data(
+            &mut view,
+            &RunnerEvent::RunFinished {
+                status: RunExecutionState::Stopped,
+                total_duration_ms: duration_ms,
+                total_tokens: self.tokens,
+                total_cost_micros: spent.spent_micros,
+                cost_is_estimate: spent.cost_is_estimate,
+                estimated_cost_micros: spent.estimated_micros,
+                summary: summary.clone(),
+                error: None,
+            },
+            spent.limit_cents,
+        );
+        let provider = if view.active_provider_name.trim().is_empty() {
+            self.default_provider.clone()
+        } else {
+            view.active_provider_name.clone()
+        };
+        PersistedWorkflowRun {
+            id: run_id.to_owned(),
+            project_id: self.project_id,
+            project_name: self.project_name.clone(),
+            workflow_id: self.workflow_id.clone(),
+            workflow_name: self.workflow_name.clone(),
+            run_number: self.run_number,
+            status: RunExecutionState::Stopped,
+            provider,
+            issue_number: self.issue_number,
+            branch_name: view.branch_name.clone(),
+            total_tokens: self.tokens,
+            total_cost_micros: spent.spent_micros,
+            duration_ms,
+            summary,
+            view,
+            started_at: self.started_at,
+            finished_at: Some(now),
+        }
+    }
+}
+
+impl RunnerRegistry {
+    /// The run number a new run of the project at `project_root` gets: the database's next
+    /// number, or past any number already handed out to a run still going in this session.
+    pub(crate) fn next_run_number(&self, project_root: &Path, next_in_database: u32) -> u32 {
+        self.next_run_numbers
+            .get(project_root)
+            .copied()
+            .unwrap_or(0)
+            .max(next_in_database)
+            .max(1)
+    }
+
+    /// The id of the review gate the run `run_id` waits at, if it waits at one.
+    pub(crate) fn review_gate_of(&self, run_id: &str) -> Option<String> {
+        self.gates_by_id
+            .iter()
+            .find(|(_, gate)| gate.run_id == run_id && gate.kind == GateKind::Review)
+            .map(|(gate_id, _)| gate_id.clone())
+    }
+}
+
+/// A gate a run waits at until the user decides it.
+pub(crate) struct PendingGate {
+    pub(crate) control: RunControlHandle,
+    pub(crate) run_id: String,
+    pub(crate) kind: GateKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GateKind {
+    /// An approval gate step, or the run's budget, which also has an item in the Inbox.
+    Review,
+    /// A step whose agent couldn't start MCP servers the step needs.
+    McpServers,
+}
+
+/// What the Inbox item of a gate a run waits at for approval says: an approval gate step's, or
+/// the run's budget's. Approving it there, or from the run's view, lets the run carry on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReviewGate {
+    pub(crate) gate_id: String,
+    title: String,
+    prompt: String,
+    status_pill: &'static str,
+    /// Why the run waits, beside its branch.
+    paused_at: &'static str,
+    branch_name: String,
+    base_branch: String,
+    files: Vec<ReviewFileStat>,
+}
+
+impl ReviewGate {
+    /// The gate `event` says a run waits at, if it's one.
+    pub(crate) fn from_event(event: &RunnerEvent) -> Option<Self> {
+        match event {
+            RunnerEvent::ApprovalRequested {
+                gate_id,
+                step_title,
+                prompt,
+                branch_name,
+                base_branch,
+                diff_summary,
+                ..
+            } => Some(Self {
+                gate_id: gate_id.clone(),
+                title: step_title.clone(),
+                prompt: prompt.clone(),
+                status_pill: "Waiting for review",
+                paused_at: "Workflow paused at approval gate",
+                branch_name: branch_name.clone(),
+                base_branch: base_branch.clone(),
+                files: diff_summary.clone(),
+            }),
+            RunnerEvent::BudgetReached {
+                gate_id,
+                step_title,
+                spent_micros,
+                limit_cents,
+                cost_is_estimate,
+                branch_name,
+                base_branch,
+                diff_summary,
+                ..
+            } => Some(Self {
+                gate_id: gate_id.clone(),
+                title: budget_reached_title(*spent_micros, *limit_cents, *cost_is_estimate),
+                prompt: format!(
+                    "Step '{step_title}' brought the run's cost to the project's per-run budget. Approve to let the run carry on without asking again, or stop it."
+                ),
+                status_pill: "Waiting at the budget",
+                paused_at: "Run paused at its per-run budget",
+                branch_name: branch_name.clone(),
+                base_branch: base_branch.clone(),
+                files: diff_summary.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The gate's Inbox item, for run `run_number` of `workflow_name` in `project_name`.
+    pub(crate) fn attention_request(
+        self,
+        project_name: &str,
+        workflow_name: &str,
+        run_number: u32,
+    ) -> AttentionRequest {
+        AttentionRequest {
+            id: self.gate_id,
+            kind: AttentionRequestKind::Review,
+            agent: default_provider(),
+            project_name: project_name.to_owned(),
+            workflow_name: workflow_name.to_owned(),
+            context_label: workflow_name.to_owned(),
+            run_number,
+            machine_name: "This Mac".to_owned(),
+            inbox_title: self.title.clone(),
+            inbox_subtitle: self.prompt.clone(),
+            menubar_title: format!("{project_name} · {}", self.title),
+            menubar_subtitle: format!("{workflow_name} #{run_number}"),
+            waiting_minutes: 0,
+            past_reminder_threshold: false,
+            status_pill: self.status_pill.to_owned(),
+            why_text: self.prompt.clone(),
+            deadline_badge: None,
+            timeout_footer: "Waiting for operator decision".to_owned(),
+            note_placeholder: "Optional review note…".to_owned(),
+            body: AttentionRequestBody::Review(ReviewDetail {
+                summary: self.prompt,
+                branch: self.branch_name,
+                base_branch: self.base_branch,
+                tests_summary: self.paused_at.to_owned(),
+                files: self.files,
+            }),
+        }
+    }
+}
+
+/// Hands out the run number for a new run of the project at `project_root`: the database's next
+/// number, or past any number already handed out to a run still going in this session.
+pub(crate) fn reserve_run_number(project_root: &Path, next_in_database: u32) -> u32 {
+    let Ok(mut reg) = runner_registry().lock() else {
+        return next_in_database;
+    };
+    let number = reg.next_run_number(project_root, next_in_database);
+    reg.next_run_numbers
+        .insert(project_root.to_path_buf(), number + 1);
+    number
+}
+
+pub(crate) fn runner_registry() -> &'static Mutex<RunnerRegistry> {
+    static REGISTRY: std::sync::OnceLock<Mutex<RunnerRegistry>> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(RunnerRegistry::default()))
+}

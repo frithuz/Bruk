@@ -1,0 +1,109 @@
+//! The module host that runs the agent modules, and the checks of the agents added in Preferences
+//! when Bruk starts.
+
+use std::sync::{Arc, LazyLock};
+
+use factory_types::AgentProviderId;
+
+use crate::secrets::secrets;
+use crate::state::core;
+
+/// Where the module host for the active Bruk folder is kept, from the moment it starts loading.
+pub(crate) static MODULE_HOST: LazyLock<factory_modules::ModuleHostSlot> =
+    LazyLock::new(factory_modules::ModuleHostSlot::new);
+
+/// Starts the module host for the active Bruk folder, loading Bruk's built-in modules on a worker
+/// thread. Work that needs the host waits for it from now on (BRUK-91). A host already running
+/// for another folder is shut down once the new one is up, and gets no new work meanwhile.
+pub(crate) fn start_module_host() {
+    let Some((home, secret_store, db)) = core().with_untracked(|core| {
+        secrets().with_untracked(|secrets| {
+            core.home
+                .clone()
+                .map(|home| (home, Arc::clone(&secrets.secret_store), core.db.clone()))
+        })
+    }) else {
+        return;
+    };
+    let slot = module_host_slot();
+    let start = slot.begin_start();
+    let starting = slot.clone();
+    let spawned = std::thread::Builder::new()
+        .name("bruk-module-host".to_owned())
+        .spawn(move || {
+            let slot = starting;
+            let mut config = match factory_modules::ModuleHostConfig::for_home(&home) {
+                Ok(config) => config,
+                Err(err) => {
+                    log::warn!(target: "bruk::modules", "host.start_failed error={err}");
+                    slot.failed(start, err.to_string());
+                    return;
+                }
+            };
+            // Modules keep their own secrets (Claude's API key) where Bruk keeps its own, under
+            // this database's namespace. Without one, they're kept in memory until Bruk quits.
+            match db.map(|db| {
+                db.lock()
+                    .map_err(|_| "the database lock is poisoned".to_owned())
+                    .and_then(|db| db.ensure_db_instance_id().map_err(|err| err.to_string()))
+            }) {
+                Some(Ok(namespace)) => config = config.with_secret_store(secret_store, namespace),
+                Some(Err(err)) => {
+                    log::warn!(target: "bruk::modules", "host.secrets_in_memory error={err}");
+                }
+                None => {}
+            }
+            let host = Arc::new(factory_modules::ModuleHost::start(
+                config,
+                crate::agent_pages::modules_to_load(),
+            ));
+            host.set_browser_opener(Some(crate::agent_pages::browser_opener()));
+            crate::agent_pages::remember_agent_names(&host);
+            log::info!(
+                target: "bruk::modules",
+                "host.started modules={} agents={} failed={}",
+                host.modules().len(),
+                host.agents().len(),
+                host.failures().len()
+            );
+            slot.started(start, host);
+        });
+    if let Err(err) = spawned {
+        log::warn!(target: "bruk::modules", "host.start_failed error={err}");
+        slot.failed(
+            start,
+            format!("Bruk couldn't start a thread for them: {err}"),
+        );
+    }
+}
+
+/// Where the module host is kept. The runner, chats and agent settings pages take the host from
+/// it when they reach an agent, waiting while it starts.
+pub fn module_host_slot() -> factory_modules::ModuleHostSlot {
+    MODULE_HOST.clone()
+}
+
+/// The module host that is up, without waiting. While a host for another Bruk folder starts, it
+/// is the old one: only for reaching sessions already open on it, such as to answer their
+/// permission prompts.
+pub fn module_host() -> Option<Arc<factory_modules::ModuleHost>> {
+    MODULE_HOST.current()
+}
+
+/// Checks each added agent through its module on a background thread once the module host has
+/// started, without blocking GUI startup.
+pub(crate) fn check_agents_async() {
+    let added: Vec<AgentProviderId> = core().with_untracked(|s| {
+        if s.demo_mode {
+            return Vec::new();
+        }
+        s.preferences
+            .agent_accounts()
+            .into_iter()
+            .map(|account| account.provider.clone())
+            .collect()
+    });
+    for provider in &added {
+        crate::agent_pages::check_agent_module_on_launch(provider);
+    }
+}

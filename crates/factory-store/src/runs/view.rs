@@ -1,0 +1,512 @@
+//! The run view: the run each workflow shows, its steps and tabs, and pausing, steering, stopping
+//! and approving it.
+
+use std::collections::BTreeMap;
+
+use factory_runner::{
+    GateDecision, RunControlHandle, RunnerEvent, apply_runner_event_to_view_data,
+};
+use factory_types::AgentProviderId;
+use factory_workflows::{
+    DeployWatchEntry, RunDetailTab, RunExecutionState, WorkflowEditorDocument, WorkflowRunViewData,
+};
+use nsh_core::prelude::*;
+
+use crate::inbox::inbox;
+use crate::runs::registry::runner_registry;
+use crate::runs::spawn::resolve_runner_gate_by_id;
+use crate::shell::{ActiveView, Shell, shell};
+use crate::state::{Core, core};
+use crate::workflow_editor::workflow_editors;
+use crate::workflows_overview::workflows;
+
+/// The run views: what each workflow's run view shows, the runs still going in the background, and
+/// the run view's controls.
+#[derive(Clone, Default)]
+pub(crate) struct RunViews {
+    pub(crate) workflow_runs_detail: BTreeMap<(String, String), WorkflowRunViewData>,
+    pub(crate) active_workflow_run_key: (String, String),
+    /// The run each workflow's run view shows (its latest), by (project name, workflow name).
+    pub(crate) workflow_run_slots: BTreeMap<(String, String), String>,
+    /// Views of runs still going whose workflow's run view a newer run of it took over, by run id.
+    pub(crate) background_run_views: BTreeMap<String, WorkflowRunViewData>,
+    pub(crate) workflow_run_selected_step: usize,
+    pub(crate) workflow_run_tab: RunDetailTab,
+    pub(crate) workflow_run_inspector_visible: bool,
+    pub(crate) workflow_run_command_palette_open: bool,
+    pub(crate) deploy_watch_entries: Vec<DeployWatchEntry>,
+    /// Steps waiting for the user because their agent couldn't start MCP servers they need,
+    /// by run id.
+    pub(crate) run_mcp_gates: BTreeMap<String, RunMcpGate>,
+}
+
+/// The signal that holds [`RunViews`]: what reads it draws again when it changes, and only then.
+pub(crate) fn run_views() -> Signal<RunViews> {
+    global::<RunViews>()
+}
+
+impl RunViews {
+    /// Applies one of run `run_id`'s events to its view, and gives the view: its workflow's run
+    /// view (`run_key`) while that shows the run, else its view in the background. The open run
+    /// view's selected step follows the run.
+    pub(crate) fn apply_run_event(
+        &mut self,
+        run_key: &(String, String),
+        run_id: &str,
+        event: &RunnerEvent,
+        budget_limit_cents: u64,
+    ) -> &mut WorkflowRunViewData {
+        let shown = self.workflow_run_slots.get(run_key).map(String::as_str) == Some(run_id);
+        let (project, workflow) = run_key;
+        let view = if shown {
+            self.workflow_runs_detail
+                .entry(run_key.clone())
+                .or_insert_with(|| WorkflowRunViewData::empty(project, workflow))
+        } else {
+            self.background_run_views
+                .entry(run_id.to_owned())
+                .or_insert_with(|| WorkflowRunViewData::empty(project, workflow))
+        };
+        apply_runner_event_to_view_data(view, event, budget_limit_cents);
+        if shown && self.active_workflow_run_key == *run_key {
+            self.workflow_run_selected_step = view.active_step_index;
+        }
+        view
+    }
+
+    pub(crate) fn ensure_workflow_run_mut(
+        &mut self,
+        core: &Core,
+        project_name: &str,
+        workflow_name: &str,
+    ) -> &mut WorkflowRunViewData {
+        let key = (project_name.to_owned(), workflow_name.to_owned());
+        let demo = core.demo_mode;
+        self.workflow_runs_detail.entry(key).or_insert_with(|| {
+            if demo {
+                WorkflowRunViewData::for_workflow(project_name, workflow_name)
+            } else {
+                WorkflowRunViewData::empty(project_name, workflow_name)
+            }
+        })
+    }
+
+    /// The control handle of the run the active run view shows, while that run is still going.
+    fn active_run_control(&self) -> Option<RunControlHandle> {
+        let run_id = self.workflow_run_slots.get(&self.active_workflow_run_key)?;
+        runner_registry()
+            .lock()
+            .ok()?
+            .active_runs
+            .get(run_id)
+            .map(|run| run.control.clone())
+    }
+
+    /// Puts a run that has just started in its workflow's run view. A run of the workflow that is
+    /// still going keeps its own view (and its events keep going there) instead of sharing this
+    /// one. Only a run someone started to watch (`open_run_view`) opens the run view on itself; a
+    /// run started in the background, as the work queue starts them, leaves the run view that is
+    /// open, and its selected step and tab, where they are.
+    pub(crate) fn give_started_run_its_view(
+        &mut self,
+        shell: &mut Shell,
+        run_key: &(String, String),
+        run_id: &str,
+        view: WorkflowRunViewData,
+        open_run_view: bool,
+    ) {
+        if let Some(previous) = self
+            .workflow_run_slots
+            .insert(run_key.clone(), run_id.to_owned())
+            && let Some(previous_view) = self.workflow_runs_detail.remove(run_key)
+            && runner_registry()
+                .lock()
+                .is_ok_and(|reg| reg.active_runs.contains_key(&previous))
+        {
+            self.background_run_views.insert(previous, previous_view);
+        }
+        self.workflow_runs_detail.insert(run_key.clone(), view);
+        if open_run_view {
+            self.active_workflow_run_key = run_key.clone();
+            self.workflow_run_selected_step = 0;
+            self.workflow_run_tab = RunDetailTab::Output;
+            shell.active_view = ActiveView::WorkflowRun;
+        }
+    }
+
+    pub(crate) fn active_workflow_run_clone(&self, core: &Core) -> WorkflowRunViewData {
+        let (ref project, ref workflow) = self.active_workflow_run_key;
+        self.workflow_runs_detail
+            .get(&self.active_workflow_run_key)
+            .cloned()
+            .unwrap_or_else(|| {
+                if core.demo_mode {
+                    WorkflowRunViewData::for_workflow(project, workflow)
+                } else {
+                    WorkflowRunViewData::empty(project, workflow)
+                }
+            })
+    }
+
+    /// The state of the run [`Self::active_workflow_run_clone`] gives, without copying its view.
+    pub(crate) fn active_workflow_run_state(&self, core: &Core) -> RunExecutionState {
+        let (ref project, ref workflow) = self.active_workflow_run_key;
+        match self.workflow_runs_detail.get(&self.active_workflow_run_key) {
+            Some(view) => view.execution_state,
+            None if core.demo_mode => {
+                WorkflowRunViewData::for_workflow(project, workflow).execution_state
+            }
+            // What an empty view has.
+            None => RunExecutionState::Stopped,
+        }
+    }
+}
+
+pub fn active_workflow_run() -> WorkflowRunViewData {
+    core().with(|core| run_views().with(|run_views| run_views.active_workflow_run_clone(core)))
+}
+
+/// The state of the run [`active_workflow_run`] gives, for what needs only that: it doesn't copy
+/// the run's view, steps and diffs and all.
+pub fn active_workflow_run_state() -> RunExecutionState {
+    core().with(|core| run_views().with(|run_views| run_views.active_workflow_run_state(core)))
+}
+
+pub fn active_workflow_run_key() -> (String, String) {
+    run_views().with(|s| s.active_workflow_run_key.clone())
+}
+
+pub fn workflow_run_selected_step() -> usize {
+    run_views().with(|s| s.workflow_run_selected_step)
+}
+
+pub fn select_workflow_run_step(index: usize) {
+    core().with_untracked(|core| {
+        run_views().update(|run_views| {
+            let len = run_views.active_workflow_run_clone(core).steps.len();
+            if len > 0 {
+                run_views.workflow_run_selected_step = index.min(len - 1);
+            }
+        })
+    });
+}
+
+pub fn workflow_run_tab() -> RunDetailTab {
+    run_views().with(|s| s.workflow_run_tab)
+}
+
+pub fn set_workflow_run_tab(tab: RunDetailTab) {
+    run_views().update(|s| {
+        s.workflow_run_tab = tab;
+    });
+}
+
+pub fn workflow_run_inspector_visible() -> bool {
+    run_views().with(|s| s.workflow_run_inspector_visible)
+}
+
+pub fn toggle_workflow_run_inspector() {
+    run_views().update(|s| {
+        s.workflow_run_inspector_visible = !s.workflow_run_inspector_visible;
+    });
+}
+
+pub fn workflow_run_command_palette_open() -> bool {
+    run_views().with(|s| s.workflow_run_command_palette_open)
+}
+
+pub fn toggle_workflow_run_command_palette() {
+    run_views().update(|s| {
+        s.workflow_run_command_palette_open = !s.workflow_run_command_palette_open;
+    });
+}
+
+pub fn set_workflow_run_command_palette_open(open: bool) {
+    run_views().update(|s| {
+        s.workflow_run_command_palette_open = open;
+    });
+}
+
+/// Pauses or resumes the open run's view. The run itself keeps going, so this does nothing
+/// unless the `run-pause` build flag is on.
+pub fn toggle_pause_workflow_run() {
+    if !factory_flags::run_pause() {
+        return;
+    }
+    batch(|| {
+        core().with_untracked(|core| {
+            shell().update(|shell| {
+                run_views().update(|run_views| {
+                    let (project, workflow) = run_views.active_workflow_run_key.clone();
+                    let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
+                    if run.toggle_pause() {
+                        let state_label = if run.execution_state == RunExecutionState::Paused {
+                            "Paused"
+                        } else {
+                            "Resumed"
+                        };
+                        let run_no = run.run_number;
+                        log::info!(
+                            target: "bruk::workflow",
+                            "workflow.run.toggle_pause project={project:?} workflow={workflow:?} run_number={run_no} state={state_label}"
+                        );
+                        shell.status_message = Some(format!("{state_label} run #{run_no} ({workflow})"));
+                    }
+                })
+            })
+        })
+    });
+}
+
+pub fn stop_workflow_run() {
+    let mut control = None;
+    batch(|| {
+        core().with_untracked(|core| {
+            shell().update(|shell| {
+                run_views().update(|run_views| {
+                    control = run_views.active_run_control();
+                    let (project, workflow) = run_views.active_workflow_run_key.clone();
+                    let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
+                    if run.stop() {
+                        let run_no = run.run_number;
+                        log::info!(
+                            target: "bruk::workflow",
+                            "workflow.run.stop_requested project={project:?} workflow={workflow:?} run_number={run_no}"
+                        );
+                        shell.status_message = Some(format!("Stopped run #{run_no} ({workflow})"));
+                    }
+                })
+            })
+        })
+    });
+    if let Some(handle) = control {
+        handle.stop();
+    }
+}
+
+pub fn steer_workflow_run_step(instruction: &str) -> bool {
+    let mut sent = false;
+    let mut control = None;
+    batch(|| {
+        core().with_untracked(|core| {
+            shell().update(|shell| {
+                run_views().update(|run_views| {
+                    let active_control = run_views.active_run_control();
+                    let step_index = run_views.workflow_run_selected_step;
+                    let (project, workflow) = run_views.active_workflow_run_key.clone();
+                    let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
+                    match run.steer_step(step_index, instruction) {
+                        Ok(()) => {
+                            control = active_control;
+                            run_views.workflow_run_tab = RunDetailTab::Output;
+                            shell.status_message = Some(format!(
+                                "Sent steering instruction to step {}",
+                                step_index + 1
+                            ));
+                            sent = true;
+                        }
+                        Err(err) => {
+                            shell.status_message = Some(err.to_string());
+                        }
+                    }
+                })
+            })
+        })
+    });
+    if sent && let Some(handle) = control {
+        handle.push_steering(instruction.to_owned());
+    }
+    sent
+}
+
+/// Turns the shown run's Budget Guard checkbox over, and tells the run if it's still going: it
+/// then waits at its budget, or doesn't, whatever the project's setting.
+pub fn toggle_workflow_run_budget_pause() {
+    let mut change = None;
+    core().with_untracked(|core| run_views().update(|run_views| {
+        let control = run_views.active_run_control();
+        let (project, workflow) = run_views.active_workflow_run_key.clone();
+        let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
+        run.toggle_budget_pause();
+        let pause = run.budget_guard.pause_when_reached;
+        log::info!(
+            target: "bruk::workflow",
+            "workflow.run.budget_pause project={project:?} workflow={workflow:?} run_number={} pause={pause} live={}",
+            run.run_number,
+            control.is_some()
+        );
+        change = control.map(|control| (control, pause));
+    }));
+    if let Some((control, pause)) = change {
+        control.set_budget_pause(pause);
+    }
+}
+
+pub fn approve_workflow_run_review_gate() {
+    let mut gate_id = None;
+    let mut closed_id = None;
+    batch(|| {
+        core().with_untracked(|core| {
+            shell().update(|shell| {
+                run_views().update(|run_views| {
+                    inbox().update(|inbox| {
+                        let run_id = run_views
+                            .workflow_run_slots
+                            .get(&run_views.active_workflow_run_key)
+                            .cloned();
+                        let (project, workflow) = run_views.active_workflow_run_key.clone();
+                        let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
+                        if run.approve_review_gate() {
+                            let run_no = run.run_number;
+                            run_views.workflow_run_selected_step = run.active_step_index;
+                            gate_id = run_id
+                                .and_then(|run_id| runner_registry().lock().ok()?.review_gate_of(&run_id));
+                            log::info!(
+                                target: "bruk::workflow",
+                                "workflow.run.approve_gate project={project:?} workflow={workflow:?} run_number={run_no} gate_id={gate_id:?}"
+                            );
+                            shell.status_message = Some(format!("Approved review gate for run #{run_no}"));
+                            // Answer the gate's Inbox item too: left there, it would decide a later gate.
+                            if let Some(answered) = gate_id
+                                .as_deref()
+                                .and_then(|id| inbox.inbox.approve_review(id, None))
+                            {
+                                closed_id = Some(answered.id);
+                                inbox.sync_inbox_selection_and_drafts();
+                            }
+                        }
+                    })
+                })
+            })
+        })
+    });
+    if let Some(gate_id) = gate_id {
+        resolve_runner_gate_by_id(&gate_id, GateDecision::Approve { note: None });
+    }
+    if let Some(id) = closed_id {
+        nsh_core::element::close_notification(id);
+    }
+}
+
+pub fn edit_active_workflow() {
+    batch(|| {
+        core().with_untracked(|core| {
+            shell().update(|shell| {
+                run_views().with_untracked(|run_views| {
+                    workflows().with_untracked(|workflows| {
+                        workflow_editors().update(|editors| {
+                            let (project, workflow_name) =
+                                run_views.active_workflow_run_key.clone();
+                            let demo = core.demo_mode;
+                            let overview_entry = workflows
+                                .workflows_overview_for_name(core, &project)
+                                .workflows
+                                .into_iter()
+                                .find(|w| w.name.eq_ignore_ascii_case(&workflow_name));
+                            let key =
+                                if let Some(entry) = overview_entry {
+                                    let wf_id = entry.id.clone();
+                                    let key = (project.clone(), wf_id.clone());
+                                    // A real project's workflow opens from its definition, as it does from the Workflows
+                                    // page, so saving writes it back to the file it came from.
+                                    let catalog = if demo {
+                                        None
+                                    } else {
+                                        workflows.catalogs.get(&project)
+                                    };
+                                    editors.workflow_editors.entry(key.clone()).or_insert_with(|| {
+                if let Some(cat) = catalog
+                    && let Some(wf_def) = cat.resolve_workflow(&wf_id)
+                {
+                    WorkflowEditorDocument::from_workflow_def(&project, wf_def, cat)
+                } else {
+                    WorkflowEditorDocument::from_overview_entry_with_demo(&project, &entry, demo)
+                }
+            });
+                                    key
+                                } else {
+                                    let doc = if demo {
+                                        WorkflowEditorDocument::for_workflow_name(
+                                            &project,
+                                            &workflow_name,
+                                        )
+                                    } else {
+                                        WorkflowEditorDocument::empty(&project, &workflow_name)
+                                    };
+                                    let key = (project.clone(), doc.workflow_id.clone());
+                                    editors.workflow_editors.entry(key.clone()).or_insert(doc);
+                                    key
+                                };
+                            editors.active_workflow_editor_key = key;
+                            editors.workflow_editor_return_view = shell.active_view;
+                            editors.workflow_editor_inspector_visible = true;
+                            editors.workflow_editor_history_open = false;
+                            editors.workflow_editor_ad_hoc_open = false;
+                            editors.workflow_editor_validation = None;
+                            shell.active_view = ActiveView::WorkflowEditor;
+                            shell.status_message = None;
+                        })
+                    })
+                })
+            })
+        })
+    });
+}
+
+pub fn deploy_watch_entries() -> Vec<DeployWatchEntry> {
+    run_views().with(|s| s.deploy_watch_entries.clone())
+}
+
+/// A step of a run waiting for the user because its agent couldn't start MCP servers the step
+/// needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunMcpGate {
+    pub gate_id: String,
+    pub step_index: usize,
+    pub provider: AgentProviderId,
+    /// The servers, by name.
+    pub servers: Vec<String>,
+}
+
+/// The open run's step waiting for the user over its MCP servers, if one is.
+pub fn active_run_mcp_gate() -> Option<RunMcpGate> {
+    run_views().with(|s| {
+        let run_id = s.workflow_run_slots.get(&s.active_workflow_run_key)?;
+        s.run_mcp_gates.get(run_id).cloned()
+    })
+}
+
+/// Starts the open run's waiting step again without the MCP servers its agent couldn't start.
+pub fn start_run_step_without_mcp_servers() {
+    let mut gate = None;
+    batch(|| {
+        shell().update(|shell| {
+            run_views().update(|run_views| {
+                let Some(run_id) = run_views
+                    .workflow_run_slots
+                    .get(&run_views.active_workflow_run_key)
+                    .cloned()
+                else {
+                    return;
+                };
+                gate = run_views.run_mcp_gates.remove(&run_id);
+                if let Some(gate) = &gate {
+                    log::info!(
+                        target: "bruk::workflow",
+                        "workflow.run.start_without_mcp run_id={run_id} step_index={} servers={:?}",
+                        gate.step_index,
+                        gate.servers
+                    );
+                    shell.status_message = Some(format!(
+                        "Starting step {} again without {}",
+                        gate.step_index + 1,
+                        gate.servers.join(", ")
+                    ));
+                }
+            })
+        })
+    });
+    if let Some(gate) = gate {
+        resolve_runner_gate_by_id(&gate.gate_id, GateDecision::Approve { note: None });
+    }
+}

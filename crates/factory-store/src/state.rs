@@ -1,0 +1,298 @@
+//! The app state, by domain. Each domain's state is in a signal of its own, so a change to one
+//! draws again only what reads that domain. [`AppState`] holds every domain's state at once: what
+//! Bruk builds as it opens a Bruk folder or switches Demo Mode, and installs in the signals.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use factory_config::{AppPreferences, BrukHome, HomeEnvironment};
+use factory_secrets::{MemoryStore, default_secret_store};
+use factory_storage::ProjectDatabase;
+use factory_types::ProjectId;
+use factory_workflows::FactoryState;
+use nsh_core::prelude::*;
+
+use crate::chats::{Chats, chats};
+use crate::dashboard::{Dashboard, dashboard};
+use crate::host::{check_agents_async, start_module_host};
+use crate::inbox::{Inbox, inbox};
+use crate::machines::{MachinesPage, machines_page};
+use crate::preferences::appearance::apply_appearance_settings;
+use crate::preferences::{PreferencesWindow, preferences_window};
+use crate::project_settings::{ProjectSettingsState, project_settings};
+use crate::projects::{ProjectForms, project_forms};
+use crate::runs::sweep_old_run_folders_async;
+use crate::runs::view::{RunViews, run_views};
+use crate::secrets::keychain::sweep_secret_tombstones_async;
+use crate::secrets::{Secrets, secrets};
+use crate::shell::{Shell, shell};
+use crate::updater::maybe_check_for_updates_on_launch;
+use crate::work_queue::{Queues, queues};
+use crate::workflow_editor::{WorkflowEditors, workflow_editors};
+use crate::workflows_overview::{Workflows, workflows};
+use crate::workspace::{Workspace, workspace};
+
+/// The `PATH` helper CLIs Bruk runs itself (`gh`, `git`) are looked up on.
+#[derive(Debug, Clone, Default)]
+pub enum PathLookup {
+    /// Search the current process's `PATH` environment variable (production default).
+    #[default]
+    SystemPath,
+    /// Search only this explicit `PATH` value (used by isolated tests).
+    ExplicitPath(OsString),
+}
+
+impl PathLookup {
+    pub(crate) fn resolve_path_env(&self) -> Option<OsString> {
+        match self {
+            Self::SystemPath => std::env::var_os("PATH"),
+            Self::ExplicitPath(path) => Some(path.clone()),
+        }
+    }
+}
+
+/// What every domain reads: the projects and runs, the database and the Bruk folder, the
+/// preferences, whether Demo Mode is on, and the selected project.
+#[derive(Clone, Default)]
+pub(crate) struct Core {
+    pub(crate) factory: FactoryState,
+    pub(crate) db: Option<Arc<Mutex<ProjectDatabase>>>,
+    pub(crate) db_path_display: String,
+    pub(crate) home: Option<BrukHome>,
+    pub(crate) demo_mode: bool,
+    pub(crate) using_sample_projects: bool,
+    pub(crate) saved_real_preferences: Option<AppPreferences>,
+    pub(crate) path_lookup: PathLookup,
+    pub(crate) selected_project: Option<ProjectId>,
+    pub(crate) preferences: AppPreferences,
+}
+
+/// The signal that holds [`Core`]: what reads it draws again when it changes, and only then.
+pub(crate) fn core() -> Signal<Core> {
+    global::<Core>()
+}
+
+/// Every domain's state at once: what Bruk builds as it opens a Bruk folder or switches Demo
+/// Mode, and installs in the domains' signals ([`install_state`]).
+pub(crate) struct AppState {
+    pub(crate) core: Core,
+    pub(crate) shell: Shell,
+    pub(crate) forms: ProjectForms,
+    pub(crate) workspace: Workspace,
+    pub(crate) run_views: RunViews,
+    pub(crate) chats: Chats,
+    pub(crate) queues: Queues,
+    pub(crate) dashboard: Dashboard,
+    pub(crate) inbox: Inbox,
+    pub(crate) machines: MachinesPage,
+    pub(crate) prefs_window: PreferencesWindow,
+    pub(crate) settings: ProjectSettingsState,
+    pub(crate) workflows: Workflows,
+    pub(crate) editors: WorkflowEditors,
+    pub(crate) secrets: Secrets,
+}
+
+impl AppState {
+    /// Every domain's state, borrowed to change together.
+    #[cfg(test)]
+    pub(crate) fn as_mut(&mut self) -> AppStateMut<'_> {
+        AppStateMut {
+            core: &mut self.core,
+            shell: &mut self.shell,
+            forms: &mut self.forms,
+            workspace: &mut self.workspace,
+            run_views: &mut self.run_views,
+            chats: &mut self.chats,
+            queues: &mut self.queues,
+            dashboard: &mut self.dashboard,
+            inbox: &mut self.inbox,
+            machines: &mut self.machines,
+            prefs_window: &mut self.prefs_window,
+            settings: &mut self.settings,
+            workflows: &mut self.workflows,
+            editors: &mut self.editors,
+            secrets: &mut self.secrets,
+        }
+    }
+
+    /// Opens the Bruk folder this machine is configured for, with the system's Keychain.
+    fn from_system() -> Self {
+        let _span = factory_logging::boot_log::span("boot.store.default_state");
+        let home_env = {
+            let _s = factory_logging::boot_log::span("boot.store.home_env_system");
+            HomeEnvironment::system()
+        };
+        let secret_store = {
+            let _s = factory_logging::boot_log::span("boot.store.secret_store_init");
+            default_secret_store()
+        };
+        Self::from_environment(home_env, PathLookup::SystemPath, secret_store)
+    }
+}
+
+/// Every domain's state borrowed to change together ([`update_app_state`]), for what changes
+/// many domains at once: registering or removing a project, Demo Mode, a database that moved.
+pub(crate) struct AppStateMut<'a> {
+    pub(crate) core: &'a mut Core,
+    pub(crate) shell: &'a mut Shell,
+    pub(crate) forms: &'a mut ProjectForms,
+    pub(crate) workspace: &'a mut Workspace,
+    pub(crate) run_views: &'a mut RunViews,
+    pub(crate) chats: &'a mut Chats,
+    pub(crate) queues: &'a mut Queues,
+    pub(crate) dashboard: &'a mut Dashboard,
+    pub(crate) inbox: &'a mut Inbox,
+    pub(crate) machines: &'a mut MachinesPage,
+    pub(crate) prefs_window: &'a mut PreferencesWindow,
+    pub(crate) settings: &'a mut ProjectSettingsState,
+    pub(crate) workflows: &'a mut Workflows,
+    pub(crate) editors: &'a mut WorkflowEditors,
+    pub(crate) secrets: &'a mut Secrets,
+}
+
+impl AppStateMut<'_> {
+    /// Puts `next` in place of every domain's state.
+    pub(crate) fn set(&mut self, next: AppState) {
+        *self.core = next.core;
+        *self.shell = next.shell;
+        *self.forms = next.forms;
+        *self.workspace = next.workspace;
+        *self.run_views = next.run_views;
+        *self.chats = next.chats;
+        *self.queues = next.queues;
+        *self.dashboard = next.dashboard;
+        *self.inbox = next.inbox;
+        *self.machines = next.machines;
+        *self.prefs_window = next.prefs_window;
+        *self.settings = next.settings;
+        *self.workflows = next.workflows;
+        *self.editors = next.editors;
+        *self.secrets = next.secrets;
+    }
+}
+
+/// Takes each signal's value to change in turn, the next one inside the last, and runs `$f` on
+/// all of them once every one is taken.
+macro_rules! update_each {
+    ($f:ident; [$($taken:ident)*]) => {
+        $f(&mut AppStateMut { $($taken),* })
+    };
+    (
+        $f:ident; [$($taken:ident)*]
+        $name:ident = $signal:expr $(, $rest:ident = $rest_signal:expr)*
+    ) => {
+        $signal.update(|$name| update_each!($f; [$($taken)* $name] $($rest = $rest_signal),*))
+    };
+}
+
+/// Changes many domains at once: `f` gets every domain's state, and each is written back once it
+/// returns, in one batch, so nothing draws a change half made. Everything that reads any domain
+/// draws again, so this is for what changes many of them; a change to one domain updates that
+/// domain's signal alone.
+pub(crate) fn update_app_state(f: impl FnOnce(&mut AppStateMut<'_>)) {
+    batch(|| {
+        update_each!(f; []
+            core = core(),
+            shell = shell(),
+            forms = project_forms(),
+            workspace = workspace(),
+            run_views = run_views(),
+            chats = chats(),
+            queues = queues(),
+            dashboard = dashboard(),
+            inbox = inbox(),
+            machines = machines_page(),
+            prefs_window = preferences_window(),
+            settings = project_settings(),
+            workflows = workflows(),
+            editors = workflow_editors(),
+            secrets = secrets()
+        )
+    });
+}
+
+/// Puts `loaded` in the domains' signals, in one batch.
+fn set_app_state(loaded: AppState) {
+    batch(|| {
+        core().set(loaded.core);
+        shell().set(loaded.shell);
+        project_forms().set(loaded.forms);
+        workspace().set(loaded.workspace);
+        run_views().set(loaded.run_views);
+        chats().set(loaded.chats);
+        queues().set(loaded.queues);
+        dashboard().set(loaded.dashboard);
+        inbox().set(loaded.inbox);
+        machines_page().set(loaded.machines);
+        preferences_window().set(loaded.prefs_window);
+        project_settings().set(loaded.settings);
+        workflows().set(loaded.workflows);
+        workflow_editors().set(loaded.editors);
+        secrets().set(loaded.secrets);
+    });
+}
+
+/// Initializes the per-surface store from the Bruk folder configured on this machine.
+pub fn init_default() {
+    let init_span = factory_logging::boot_log::span("boot.store.init_default");
+    let loaded = AppState::from_system();
+    let appearance = loaded.core.preferences.appearance.clone();
+    set_app_state(loaded);
+    {
+        let span = factory_logging::boot_log::span("boot.store.apply_appearance");
+        apply_appearance_settings(&appearance);
+        span.finish(format!("mode={:?}", appearance.mode));
+    }
+    sweep_secret_tombstones_async();
+    sweep_old_run_folders_async();
+    // Bruk's own agents are named before the host has loaded them; the host names the rest.
+    crate::agent_pages::remember_builtin_agent_names();
+    // The host starts first, so the checks below wait for it rather than finding none.
+    start_module_host();
+    check_agents_async();
+    maybe_check_for_updates_on_launch();
+    init_span.finish("");
+}
+
+/// Initializes the per-surface store against an explicit SQLite DB path.
+pub fn init_with_database_path(path: &Path) {
+    init_with_database_path_and_path_lookup(path, PathLookup::SystemPath);
+}
+
+/// Initializes the per-surface store against an explicit SQLite DB path and the `PATH` helper CLIs
+/// are looked up on.
+/// Uses an isolated in-memory secret store so tests and custom DB paths never touch the OS
+/// keychain.
+pub fn init_with_database_path_and_path_lookup(path: &Path, path_lookup: PathLookup) {
+    let loaded = AppState::from_database_result_with_path(
+        ProjectDatabase::open(path),
+        Some(BrukHome::with_database_path(path)),
+        path_lookup,
+        Arc::new(MemoryStore::new()),
+        Vec::new(),
+    );
+    install_state(loaded);
+}
+
+/// Initializes the per-surface store by resolving the Bruk folder from an explicit environment
+/// (first-launch setup runs when no folder is configured there).
+pub fn init_with_home_environment(environment: HomeEnvironment, path_lookup: PathLookup) {
+    install_state(AppState::from_environment(
+        Ok(environment),
+        path_lookup,
+        Arc::new(MemoryStore::new()),
+    ));
+}
+
+/// Puts `loaded` in the domains' signals and starts what a newly opened Bruk folder runs.
+pub(crate) fn install_state(loaded: AppState) {
+    let appearance = loaded.core.preferences.appearance.clone();
+    set_app_state(loaded);
+    apply_appearance_settings(&appearance);
+    sweep_secret_tombstones_async();
+    sweep_old_run_folders_async();
+    // The host starts first, so the checks below wait for it rather than finding none.
+    start_module_host();
+    check_agents_async();
+}

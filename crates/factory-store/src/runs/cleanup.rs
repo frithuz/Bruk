@@ -83,7 +83,8 @@ pub(crate) enum RunBranchCleanup {
 }
 
 impl RunCheckoutCleanup {
-    /// For logs: "removed; branch deleted (pushed to origin/…)", "kept: it has uncommitted changes".
+    /// For logs: "removed; branch deleted (pushed to origin/…)", "kept: it has uncommitted
+    /// changes".
     pub(crate) fn describe(&self) -> String {
         match self {
             Self::Removed(branch) => format!("removed; branch {}", branch.describe()),

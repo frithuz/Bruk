@@ -1,0 +1,689 @@
+//! The visual workflow editor: a workflow's steps, loops and triggers, validating and saving it.
+
+use std::collections::BTreeMap;
+
+use factory_types::{
+    ExitField, ExitOperator, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween,
+};
+use factory_workflows::{
+    BRUK_WORKFLOWS_SUBDIR, BrukCatalog, DefinitionOrigin, EditorSelection, StepTypeKind,
+    ValidationReport, WorkflowEditorDocument,
+};
+use nsh_core::prelude::*;
+
+use crate::project_settings::project_settings;
+use crate::runs::spawn::spawn_real_workflow_run;
+use crate::shell::{ActiveView, shell};
+use crate::state::{Core, core};
+use crate::workflows_overview::workflows;
+
+/// The open workflow editors and the editor's panels.
+#[derive(Clone, Default)]
+pub(crate) struct WorkflowEditors {
+    pub(crate) workflow_editors: BTreeMap<(String, String), WorkflowEditorDocument>,
+    pub(crate) active_workflow_editor_key: (String, String),
+    pub(crate) workflow_editor_return_view: ActiveView,
+    pub(crate) workflow_editor_palette_search: String,
+    pub(crate) workflow_editor_inspector_visible: bool,
+    pub(crate) workflow_editor_history_open: bool,
+    pub(crate) workflow_editor_ad_hoc_open: bool,
+    pub(crate) workflow_editor_validation: Option<ValidationReport>,
+}
+
+/// The signal that holds [`WorkflowEditors`]: what reads it draws again when it changes, and only then.
+pub(crate) fn workflow_editors() -> Signal<WorkflowEditors> {
+    global::<WorkflowEditors>()
+}
+
+impl WorkflowEditors {
+    fn ensure_workflow_editor_mut(&mut self, core: &Core) -> &mut WorkflowEditorDocument {
+        let key = self.active_workflow_editor_key.clone();
+        let demo = core.demo_mode;
+        self.workflow_editors.entry(key.clone()).or_insert_with(|| {
+            if demo {
+                WorkflowEditorDocument::for_workflow_name(&key.0, &key.1)
+            } else {
+                WorkflowEditorDocument::empty(&key.0, &key.1)
+            }
+        })
+    }
+
+    fn active_workflow_editor_clone(&self, core: &Core) -> WorkflowEditorDocument {
+        let (ref project, ref wf_id) = self.active_workflow_editor_key;
+        self.workflow_editors
+            .get(&self.active_workflow_editor_key)
+            .cloned()
+            .unwrap_or_else(|| {
+                if core.demo_mode {
+                    WorkflowEditorDocument::for_workflow_name(project, wf_id)
+                } else {
+                    WorkflowEditorDocument::empty(project, wf_id)
+                }
+            })
+    }
+}
+
+pub fn open_workflow_editor_from_overview(workflow_id: &str) {
+    let target_id = workflow_id.to_owned();
+    batch(|| {
+        core().with_untracked(|core| {
+            shell().update(|shell| {
+                workflows().with_untracked(|workflows| {
+                    workflow_editors().update(|editors| {
+                        let project = core.selected_project_name();
+                        let demo = core.demo_mode;
+                        let catalog = if demo {
+                            None
+                        } else {
+                            Some(workflows.active_catalog_clone(core))
+                        };
+                        let entry = workflows
+                            .workflows_overview_for_name(core, &project)
+                            .workflow(&target_id)
+                            .cloned();
+                        let key = (project.clone(), target_id.clone());
+                        editors
+                            .workflow_editors
+                            .entry(key.clone())
+                            .or_insert_with(|| {
+                                if let Some(cat) = catalog.as_ref()
+                                    && let Some(wf_def) = cat.resolve_workflow(&target_id)
+                                {
+                                    WorkflowEditorDocument::from_workflow_def(&project, wf_def, cat)
+                                } else if let Some(entry) = entry {
+                                    WorkflowEditorDocument::from_overview_entry_with_demo(
+                                        &project, &entry, demo,
+                                    )
+                                } else if demo {
+                                    WorkflowEditorDocument::for_workflow_name(&project, &target_id)
+                                } else {
+                                    WorkflowEditorDocument::empty(&project, &target_id)
+                                }
+                            });
+                        editors.active_workflow_editor_key = key;
+                        editors.workflow_editor_return_view = ActiveView::Workflows;
+                        editors.workflow_editor_palette_search.clear();
+                        editors.workflow_editor_inspector_visible = true;
+                        editors.workflow_editor_history_open = false;
+                        editors.workflow_editor_ad_hoc_open = false;
+                        editors.workflow_editor_validation = None;
+                        shell.active_view = ActiveView::WorkflowEditor;
+                        shell.status_message = None;
+                    })
+                })
+            })
+        })
+    });
+}
+
+pub fn open_workflow_editor_for_selected_overview() {
+    let selected = core().with_untracked(|core| {
+        workflows().with_untracked(|workflows| {
+            let name = core.selected_project_name();
+            let overview = workflows.workflows_overview_for_name(core, &name);
+            workflows
+                .workflows_selected_id
+                .clone()
+                .filter(|id| overview.workflow(id).is_some())
+                .or_else(|| overview.default_selected_id())
+        })
+    });
+    if let Some(id) = selected {
+        open_workflow_editor_from_overview(&id);
+    }
+}
+
+pub fn close_workflow_editor() {
+    batch(|| {
+        shell().update(|shell| {
+            workflow_editors().update(|editors| {
+                let target = match editors.workflow_editor_return_view {
+                    ActiveView::WorkflowEditor => ActiveView::Workflows,
+                    other => other,
+                };
+                shell.active_view = target;
+                editors.workflow_editor_history_open = false;
+                editors.workflow_editor_ad_hoc_open = false;
+                editors.workflow_editor_validation = None;
+                shell.status_message = None;
+            })
+        })
+    });
+}
+
+pub fn open_workflows_from_editor() {
+    batch(|| {
+        shell().update(|shell| {
+            workflow_editors().update(|editors| {
+                shell.active_view = ActiveView::Workflows;
+                editors.workflow_editor_history_open = false;
+                editors.workflow_editor_ad_hoc_open = false;
+                editors.workflow_editor_validation = None;
+                shell.status_message = None;
+            })
+        })
+    });
+}
+
+pub fn active_workflow_editor() -> WorkflowEditorDocument {
+    core()
+        .with(|core| workflow_editors().with(|editors| editors.active_workflow_editor_clone(core)))
+}
+
+pub fn workflow_editor_palette_search() -> String {
+    workflow_editors().with(|s| s.workflow_editor_palette_search.clone())
+}
+
+pub fn set_workflow_editor_palette_search(query: &str) {
+    let query = query.to_owned();
+    workflow_editors().update(|s| {
+        s.workflow_editor_palette_search = query;
+    });
+}
+
+pub fn workflow_editor_inspector_visible() -> bool {
+    workflow_editors().with(|s| s.workflow_editor_inspector_visible)
+}
+
+pub fn toggle_workflow_editor_inspector() {
+    workflow_editors().update(|s| {
+        s.workflow_editor_inspector_visible = !s.workflow_editor_inspector_visible;
+    });
+}
+
+pub fn workflow_editor_history_open() -> bool {
+    workflow_editors().with(|s| s.workflow_editor_history_open)
+}
+
+pub fn toggle_workflow_editor_history() {
+    workflow_editors().update(|s| {
+        s.workflow_editor_history_open = !s.workflow_editor_history_open;
+        if s.workflow_editor_history_open {
+            s.workflow_editor_ad_hoc_open = false;
+        }
+    });
+}
+
+pub fn workflow_editor_ad_hoc_open() -> bool {
+    workflow_editors().with(|s| s.workflow_editor_ad_hoc_open)
+}
+
+pub fn set_workflow_editor_ad_hoc_open(open: bool) {
+    workflow_editors().update(|s| {
+        s.workflow_editor_ad_hoc_open = open;
+        if open {
+            s.workflow_editor_history_open = false;
+        }
+    });
+}
+
+pub fn workflow_editor_validation() -> Option<ValidationReport> {
+    workflow_editors().with(|s| s.workflow_editor_validation.clone())
+}
+
+pub fn dismiss_workflow_editor_validation() {
+    workflow_editors().update(|s| {
+        s.workflow_editor_validation = None;
+    });
+}
+
+pub fn select_workflow_editor_node(selection: EditorSelection) {
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors.ensure_workflow_editor_mut(core).selected = selection;
+            editors.workflow_editor_inspector_visible = true;
+        })
+    });
+}
+
+pub fn add_workflow_editor_step(kind: StepTypeKind) {
+    batch(|| {
+        core().with_untracked(|core| {
+            shell().update(|shell| {
+                workflow_editors().update(|editors| {
+                    let doc = editors.ensure_workflow_editor_mut(core);
+                    doc.add_from_palette(kind);
+                    let title = kind.title();
+                    editors.workflow_editor_inspector_visible = true;
+                    editors.workflow_editor_validation = None;
+                    shell.status_message = Some(format!("Added '{title}' step to workflow"));
+                })
+            })
+        })
+    });
+}
+
+pub fn add_workflow_editor_catalog_composite(composite_id: &str) {
+    let comp_id = composite_id.to_owned();
+    batch(|| {
+        core().with_untracked(|core| {
+            shell().update(|shell| {
+                workflows().with_untracked(|workflows| {
+                    workflow_editors().update(|editors| {
+                        let catalog = workflows.active_catalog_clone(core);
+                        if let Some(composite) = catalog.resolve_composite(&comp_id).cloned() {
+                            let name = composite.name.clone();
+                            let doc = editors.ensure_workflow_editor_mut(core);
+                            doc.add_catalog_composite(&composite);
+                            editors.workflow_editor_inspector_visible = true;
+                            editors.workflow_editor_validation = None;
+                            shell.status_message =
+                                Some(format!("Added composite '{name}' to workflow"));
+                        }
+                    })
+                })
+            })
+        })
+    });
+}
+
+pub fn update_workflow_editor_step_agent(step_id: &str, agent_ref: Option<&str>) {
+    let step_id = step_id.to_owned();
+    let agent_owned = agent_ref.map(str::to_owned);
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors
+                .ensure_workflow_editor_mut(core)
+                .update_step_agent(&step_id, agent_owned.as_deref());
+        })
+    });
+}
+
+pub fn update_workflow_editor_step_skills(step_id: &str, raw_skills: &str) {
+    let step_id = step_id.to_owned();
+    let raw = raw_skills.to_owned();
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors
+                .ensure_workflow_editor_mut(core)
+                .update_step_skills(&step_id, &raw);
+        })
+    });
+}
+
+pub fn remove_workflow_editor_step(step_id: &str) {
+    let step_id = step_id.to_owned();
+    batch(|| {
+        core().with_untracked(|core| {
+            shell().update(|shell| {
+                workflow_editors().update(|editors| {
+                    let doc = editors.ensure_workflow_editor_mut(core);
+                    if doc.remove_step(&step_id) {
+                        editors.workflow_editor_validation = None;
+                        shell.status_message = Some("Removed step from workflow".to_owned());
+                    } else {
+                        shell.status_message =
+                            Some("A workflow must keep at least one step.".to_owned());
+                    }
+                })
+            })
+        })
+    });
+}
+
+pub fn set_workflow_editor_loop_name(loop_id: &str, name: &str) {
+    let loop_id = loop_id.to_owned();
+    let name = name.to_owned();
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors
+                .ensure_workflow_editor_mut(core)
+                .set_loop_name(&loop_id, &name);
+        })
+    });
+}
+
+pub fn set_workflow_editor_loop_repeat(loop_id: &str, mode: LoopRepeatMode) {
+    let loop_id = loop_id.to_owned();
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors
+                .ensure_workflow_editor_mut(core)
+                .set_loop_repeat_mode(&loop_id, mode);
+        })
+    });
+}
+
+pub fn set_workflow_editor_loop_max_attempts(loop_id: &str, raw: &str) {
+    let loop_id = loop_id.to_owned();
+    let parsed = raw.trim().parse::<u32>().ok();
+    if let Some(value) = parsed {
+        core().with_untracked(|core| {
+            workflow_editors().update(|editors| {
+                editors
+                    .ensure_workflow_editor_mut(core)
+                    .set_loop_max_attempts(&loop_id, value);
+            })
+        });
+    }
+}
+
+pub fn set_workflow_editor_loop_wait(loop_id: &str, wait: LoopWaitBetween) {
+    let loop_id = loop_id.to_owned();
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors
+                .ensure_workflow_editor_mut(core)
+                .set_loop_wait_between(&loop_id, wait);
+        })
+    });
+}
+
+pub fn toggle_workflow_editor_loop_pass_previous(loop_id: &str) {
+    let loop_id = loop_id.to_owned();
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors
+                .ensure_workflow_editor_mut(core)
+                .toggle_loop_pass_previous(&loop_id);
+        })
+    });
+}
+
+pub fn toggle_workflow_editor_loop_discard_changes(loop_id: &str) {
+    let loop_id = loop_id.to_owned();
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors
+                .ensure_workflow_editor_mut(core)
+                .toggle_loop_discard_changes(&loop_id);
+        })
+    });
+}
+
+pub fn set_workflow_editor_loop_on_exhausted(loop_id: &str, action: LoopExhaustedAction) {
+    let loop_id = loop_id.to_owned();
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors
+                .ensure_workflow_editor_mut(core)
+                .set_loop_on_exhausted(&loop_id, action);
+        })
+    });
+}
+
+pub fn add_workflow_editor_exit_condition(loop_id: &str) {
+    let loop_id = loop_id.to_owned();
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors
+                .ensure_workflow_editor_mut(core)
+                .add_loop_exit_condition(&loop_id);
+        })
+    });
+}
+
+pub fn remove_workflow_editor_exit_condition(loop_id: &str, condition_id: &str) {
+    let loop_id = loop_id.to_owned();
+    let condition_id = condition_id.to_owned();
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors
+                .ensure_workflow_editor_mut(core)
+                .remove_loop_exit_condition(&loop_id, &condition_id);
+        })
+    });
+}
+
+pub fn update_workflow_editor_exit_condition(
+    loop_id: &str,
+    condition_id: &str,
+    step_id: Option<String>,
+    field: Option<ExitField>,
+    operator: Option<ExitOperator>,
+    expected: Option<String>,
+) {
+    let loop_id = loop_id.to_owned();
+    let condition_id = condition_id.to_owned();
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors
+                .ensure_workflow_editor_mut(core)
+                .update_loop_exit_condition(
+                    &loop_id,
+                    &condition_id,
+                    step_id,
+                    field,
+                    operator,
+                    expected,
+                );
+        })
+    });
+}
+
+pub fn update_workflow_editor_step_name(step_id: &str, name: &str) {
+    let step_id = step_id.to_owned();
+    let name = name.to_owned();
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors
+                .ensure_workflow_editor_mut(core)
+                .update_step_name(&step_id, &name);
+        })
+    });
+}
+
+pub fn update_workflow_editor_step_detail(step_id: &str, detail: &str) {
+    let step_id = step_id.to_owned();
+    let detail = detail.to_owned();
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors
+                .ensure_workflow_editor_mut(core)
+                .update_step_detail(&step_id, &detail);
+        })
+    });
+}
+
+pub fn update_workflow_editor_fallback_name(loop_id: &str, name: &str) {
+    let loop_id = loop_id.to_owned();
+    let name = name.to_owned();
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors
+                .ensure_workflow_editor_mut(core)
+                .update_fallback_name(&loop_id, &name);
+        })
+    });
+}
+
+pub fn toggle_workflow_editor_trigger_work_queue() {
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors
+                .ensure_workflow_editor_mut(core)
+                .toggle_trigger_work_queue();
+        })
+    });
+}
+
+pub fn toggle_workflow_editor_trigger_ad_hoc() {
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors
+                .ensure_workflow_editor_mut(core)
+                .toggle_trigger_ad_hoc();
+        })
+    });
+}
+
+pub fn validate_workflow_editor() {
+    batch(|| {
+        core().with_untracked(|core| {
+            shell().update(|shell| {
+                workflows().with_untracked(|workflows| {
+                    workflow_editors().update(|editors| {
+                        let doc = editors.active_workflow_editor_clone(core);
+                        let report = if core.demo_mode {
+                            doc.validate()
+                        } else {
+                            let catalog = workflows.active_catalog_clone(core);
+                            doc.validate_with_catalog(&catalog)
+                        };
+                        let summary = report.summary.clone();
+                        editors.workflow_editor_validation = Some(report);
+                        shell.status_message = Some(summary);
+                    })
+                })
+            })
+        })
+    });
+}
+
+pub fn save_workflow_editor() {
+    batch(|| {
+        core().with_untracked(|core| {
+            shell().update(|shell| {
+                project_settings().update(|settings| {
+                    workflows().update(|workflows| {
+                        workflow_editors().update(|editors| {
+                            let (project, workflow_id) = editors.active_workflow_editor_key.clone();
+                            if !core.demo_mode
+                                && let Some(project_root) = core.project_root_by_name(&project)
+                            {
+                                let wf_def = editors.ensure_workflow_editor_mut(core).to_workflow_def();
+                                let was_copy_on_edit = editors
+                                    .ensure_workflow_editor_mut(core)
+                                    .origin
+                                    .as_ref()
+                                    .is_some_and(DefinitionOrigin::is_read_only);
+                                match BrukCatalog::save_project_workflow(&project_root, &wf_def) {
+                                    Ok(saved_path) => {
+                                        let origin = DefinitionOrigin::Project {
+                                            file_path: saved_path,
+                                        };
+                                        let wf_id = wf_def.id.clone();
+                                        let saved_to =
+                                            origin.display_path(BRUK_WORKFLOWS_SUBDIR, &format!("{wf_id}.yaml"));
+                                        let doc = editors.ensure_workflow_editor_mut(core);
+                                        doc.origin = Some(origin);
+                                        doc.mark_saved();
+                                        let wf_name = doc.workflow_name.clone();
+                                        workflows.reload_catalog_for_project(core, settings, &project);
+                                        workflows.workflows_selected_id = Some(wf_id.clone());
+                                        editors.workflow_editor_validation = None;
+                                        shell.status_message = Some(if was_copy_on_edit {
+                                            format!("Saved project override '{wf_name}' to {saved_to}")
+                                        } else {
+                                            format!("Saved '{wf_name}' to {saved_to}")
+                                        });
+                                    }
+                                    Err(err) => {
+                                        log::error!(
+                                            target: "bruk::workflow",
+                                            "workflow.editor.save_failed project={project:?} workflow_id={workflow_id:?} err={err}"
+                                        );
+                                        shell.status_message = Some(format!("Failed to save workflow: {err}"));
+                                    }
+                                }
+                                return;
+                            }
+                            let (wf_name, step_groups, ad_hoc_allowed) = {
+                                let doc = editors.ensure_workflow_editor_mut(core);
+                                doc.mark_saved();
+                                (
+                                    doc.workflow_name.clone(),
+                                    doc.to_step_groups(),
+                                    doc.trigger.ad_hoc_allowed,
+                                )
+                            };
+                            let overview = workflows.ensure_workflows_overview_mut(core, &project);
+                            if let Some(entry) = overview.workflow_mut(&workflow_id) {
+                                entry.step_groups = step_groups;
+                                entry.ad_hoc_allowed = ad_hoc_allowed;
+                                entry.ad_hoc_label = if ad_hoc_allowed {
+                                    "Allowed".to_owned()
+                                } else {
+                                    "Disabled".to_owned()
+                                };
+                                entry.edited_label = "Just now by you".to_owned();
+                            }
+                            editors.workflow_editor_validation = None;
+                            shell.status_message = Some(format!("Saved workflow '{wf_name}'"));
+                        })
+                    })
+                })
+            })
+        })
+    });
+}
+
+pub(crate) fn slugify_workflow_id(input: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_end_matches('-');
+    if trimmed.is_empty() {
+        "workflow".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub fn launch_editor_ad_hoc_run(summary: &str) -> bool {
+    let prompt = summary.to_owned();
+    let mut launched = false;
+    let mut real_launch: Option<(String, String, String)> = None;
+    batch(|| {
+        core().with_untracked(|core| {
+            shell().update(|shell| {
+                workflows().update(|workflows| {
+                    workflow_editors().update(|editors| {
+                        let (project, workflow_id) = editors.active_workflow_editor_key.clone();
+                        if !core.demo_mode {
+                            if prompt.trim().is_empty() {
+                                shell.status_message = Some(
+                                    "Enter a task or issue reference for the ad-hoc run."
+                                        .to_owned(),
+                                );
+                                return;
+                            }
+                            editors.workflow_editor_ad_hoc_open = false;
+                            real_launch = Some((project, workflow_id, prompt.trim().to_owned()));
+                            launched = true;
+                            return;
+                        }
+                        let wf_name = editors.active_workflow_editor_clone(core).workflow_name;
+                        let overview = workflows.ensure_workflows_overview_mut(core, &project);
+                        match overview.launch_ad_hoc_run(&workflow_id, &prompt) {
+                            Ok(run_no) => {
+                                editors.workflow_editor_ad_hoc_open = false;
+                                shell.status_message =
+                                    Some(format!("Started ad-hoc run #{run_no} ({wf_name})"));
+                                launched = true;
+                            }
+                            Err(_) => {
+                                // If the workflow doesn't exist in overview (e.g. ad-hoc fallback), still accept non-empty prompt.
+                                if prompt.trim().is_empty() {
+                                    shell.status_message = Some(
+                                        "Enter a task or issue reference for the ad-hoc run."
+                                            .to_owned(),
+                                    );
+                                } else {
+                                    editors.workflow_editor_ad_hoc_open = false;
+                                    shell.status_message = Some(format!(
+                                        "Started ad-hoc run ({wf_name}): {}",
+                                        prompt.trim()
+                                    ));
+                                    launched = true;
+                                }
+                            }
+                        }
+                    })
+                })
+            })
+        })
+    });
+    if let Some((project, wf_id, prompt_text)) = real_launch {
+        return spawn_real_workflow_run(&project, &wf_id, &prompt_text, None, true).is_ok();
+    }
+    launched
+}

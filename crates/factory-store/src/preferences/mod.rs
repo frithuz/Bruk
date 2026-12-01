@@ -1,0 +1,466 @@
+//! The Preferences window and the app-wide preferences it edits.
+
+pub(crate) mod appearance;
+pub(crate) mod machines;
+
+use std::collections::BTreeMap;
+
+use factory_config::{
+    AppPreferences, DefaultLandingView, PreferencesTab, ProjectSettings, display_with_tilde,
+};
+use factory_secrets::SecretId;
+use factory_types::{AgentProviderId, AppearanceSettings, ProviderLabel, expand_tilde};
+use nsh_core::prelude::*;
+
+use crate::agent_pages::refresh_agent_module_status;
+use crate::host::{check_agents_async, module_host_slot};
+use crate::preferences::appearance::apply_appearance_settings;
+use crate::secrets::keychain::delete_secrets_in_background;
+use crate::secrets::{Secrets, secrets};
+use crate::state::{Core, core};
+
+/// The Preferences window: whether it is open, its tab, and its messages.
+#[derive(Clone, Default)]
+pub(crate) struct PreferencesWindow {
+    pub(crate) preferences_open: bool,
+    pub(crate) preferences_focused: bool,
+    pub(crate) preferences_tab: PreferencesTab,
+    pub(crate) selected_provider_id: String,
+    pub(crate) selected_prefs_machine_id: Option<u64>,
+    pub(crate) preferences_feedback: Option<String>,
+    pub(crate) preferences_error: Option<String>,
+}
+
+/// The signal that holds [`PreferencesWindow`]: what reads it draws again when it changes, and only then.
+pub(crate) fn preferences_window() -> Signal<PreferencesWindow> {
+    global::<PreferencesWindow>()
+}
+
+impl Core {
+    pub(crate) fn persist_preferences(
+        &mut self,
+        prefs_window: &mut PreferencesWindow,
+        secrets: &mut Secrets,
+    ) {
+        let to_save = if self.demo_mode {
+            let real = self
+                .saved_real_preferences
+                .get_or_insert_with(AppPreferences::empty);
+            real.general = self.preferences.general.clone();
+            real.appearance = self.preferences.appearance.clone();
+            real.machines = self.preferences.machines.clone();
+            real.advanced = self.preferences.advanced.clone();
+            real.secrets = self.preferences.secrets.clone();
+            real.demo_mode = false;
+            let mut persisted = real.clone();
+            persisted.demo_mode = true;
+            persisted
+        } else {
+            self.preferences.clone()
+        };
+
+        if let Some(db_arc) = self.db.as_ref()
+            && let Ok(db) = db_arc.lock()
+            && let Err(err) = db.save_preferences(&to_save)
+        {
+            log::error!(target: "bruk::storage", "db.save_preferences_failed err={err}");
+            prefs_window.preferences_error = Some(format!("Could not save preferences: {err}"));
+        }
+        secrets.refresh_secrets_state(self);
+    }
+}
+
+/// The agent Settings › Providers opens on: the first one added, or none.
+pub(crate) fn default_selected_provider_id(prefs: &AppPreferences) -> String {
+    prefs
+        .agent_accounts()
+        .first()
+        .map(|account| account.id.clone())
+        .unwrap_or_default()
+}
+
+impl Core {
+    /// The agents the user added, and where the module host that runs their workflow steps and
+    /// chat turns is kept. Each step and turn takes the host when its session opens.
+    pub(crate) fn agent_modules(&self) -> factory_runner::AgentModules {
+        factory_runner::AgentModules::new(
+            module_host_slot(),
+            self.preferences
+                .agent_accounts()
+                .into_iter()
+                .map(|account| account.provider.clone()),
+        )
+    }
+
+    /// The extra environment every agent process gets: the project's variables, plus the
+    /// `SSH_AUTH_SOCK` from Preferences when one is set (a project's own value wins).
+    pub(crate) fn agent_env(&self, settings: Option<&ProjectSettings>) -> BTreeMap<String, String> {
+        let mut env: BTreeMap<String, String> = settings
+            .map(|settings| {
+                settings
+                    .env_vars
+                    .iter()
+                    .filter(|var| !var.is_secret && !var.key.trim().is_empty())
+                    .map(|var| (var.key.clone(), var.value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.preferences.advanced.apply_agent_env(&mut env);
+        env
+    }
+}
+
+pub fn preferences_open() -> bool {
+    preferences_window().with(|s| s.preferences_open)
+}
+
+pub fn preferences_focused() -> bool {
+    preferences_window().with(|s| s.preferences_focused)
+}
+
+pub fn set_preferences_focused(focused: bool) {
+    preferences_window().update(|s| {
+        s.preferences_focused = focused;
+    });
+}
+
+pub fn open_preferences() {
+    preferences_window().update(|s| {
+        s.preferences_open = true;
+        s.preferences_focused = true;
+        s.preferences_error = None;
+    });
+}
+
+/// Falls back to the default tab when `tab` is hidden by a build flag.
+fn available_preferences_tab(tab: PreferencesTab) -> PreferencesTab {
+    if tab.is_available() {
+        tab
+    } else {
+        PreferencesTab::default()
+    }
+}
+
+/// Opens Preferences on Settings › Providers, where agents are added.
+pub fn open_providers_preferences() {
+    open_preferences_tab(PreferencesTab::Providers);
+}
+
+pub fn open_preferences_tab(tab: PreferencesTab) {
+    let tab = available_preferences_tab(tab);
+    preferences_window().update(|s| {
+        s.preferences_tab = tab;
+        s.preferences_open = true;
+        s.preferences_focused = true;
+        s.preferences_error = None;
+        s.preferences_feedback = None;
+    });
+}
+
+pub fn close_preferences() {
+    preferences_window().update(|s| {
+        s.preferences_open = false;
+        s.preferences_focused = false;
+        s.preferences_error = None;
+        s.preferences_feedback = None;
+    });
+    // Agent module pages are read again when Preferences opens next.
+    crate::agent_pages::forget_agent_module_pages(None);
+}
+
+pub fn preferences_tab() -> PreferencesTab {
+    preferences_window().with(|s| s.preferences_tab)
+}
+
+pub fn set_preferences_tab(tab: PreferencesTab) {
+    let tab = available_preferences_tab(tab);
+    preferences_window().update(|s| {
+        s.preferences_tab = tab;
+        s.preferences_error = None;
+        s.preferences_feedback = None;
+    });
+}
+
+pub fn preferences() -> AppPreferences {
+    core().with(|s| s.preferences.clone())
+}
+
+pub fn selected_provider_id() -> String {
+    preferences_window().with(|s| s.selected_provider_id.clone())
+}
+
+pub fn select_provider(id: String) {
+    preferences_window().update(|s| {
+        s.selected_provider_id = id;
+        s.preferences_error = None;
+        s.preferences_feedback = None;
+    });
+}
+
+pub fn preferences_error() -> Option<String> {
+    preferences_window().with(|s| s.preferences_error.clone())
+}
+
+pub fn preferences_feedback() -> Option<String> {
+    preferences_window().with(|s| s.preferences_feedback.clone())
+}
+
+pub fn clear_preferences_messages() {
+    preferences_window().update(|s| {
+        s.preferences_error = None;
+        s.preferences_feedback = None;
+    });
+}
+
+/// Adds an agent to Settings › Providers and selects it. Its module is checked off
+/// the UI thread, so its row says whether it needs installing or signing in.
+pub fn add_agent_account(provider: &AgentProviderId) {
+    let mut check_module = false;
+    batch(|| {
+        core().update(|core| {
+            preferences_window().update(|prefs_window| {
+                secrets().update(|secrets| {
+                    let new = core.preferences.agent_account_for(provider).is_none();
+                    prefs_window.selected_provider_id =
+                        core.preferences.add_agent_account(provider);
+                    prefs_window.preferences_error = None;
+                    if new {
+                        prefs_window.preferences_feedback =
+                            Some(format!("Added {}.", provider.label()));
+                        core.persist_preferences(prefs_window, secrets);
+                    }
+                    check_module = !core.demo_mode;
+                })
+            })
+        })
+    });
+    if check_module {
+        refresh_agent_module_status(provider);
+    }
+}
+
+/// Takes an agent off Settings › Providers. What its module installed stays, for when it's
+/// added again.
+pub fn remove_agent_account(provider: &AgentProviderId) {
+    batch(|| {
+        core().update(|core| {
+            preferences_window().update(|prefs_window| {
+                secrets().update(
+                    |secrets| match core.preferences.remove_agent_account(provider) {
+                        Ok(next_selected) => {
+                            prefs_window.selected_provider_id = next_selected.unwrap_or_default();
+                            prefs_window.preferences_error = None;
+                            prefs_window.preferences_feedback =
+                                Some(format!("Removed {}.", provider.label()));
+                            core.persist_preferences(prefs_window, secrets);
+                        }
+                        Err(err) => prefs_window.preferences_error = Some(err.to_string()),
+                    },
+                )
+            })
+        })
+    });
+}
+
+pub fn set_default_landing_view(view: DefaultLandingView) {
+    batch(|| {
+        core().update(|core| {
+            preferences_window().update(|prefs_window| {
+                secrets().update(|secrets| {
+                    core.preferences.general.default_landing_view = view;
+                    core.persist_preferences(prefs_window, secrets);
+                })
+            })
+        })
+    });
+}
+
+/// Sets where new projects are cloned. An empty value, or the Bruk folder's own `projects/`,
+/// is stored as "follow the Bruk folder" so it keeps tracking the folder chosen at setup.
+pub fn set_default_projects_dir(dir: &str) {
+    batch(|| {
+        core().update(|core| {
+            preferences_window().update(|prefs_window| {
+                secrets().update(|secrets| {
+                    let trimmed = dir.trim();
+                    let follows_home = trimmed.is_empty()
+                        || core
+                            .home
+                            .as_ref()
+                            .is_some_and(|home| expand_tilde(trimmed) == home.projects_dir());
+                    core.preferences.general.default_projects_dir = if follows_home {
+                        String::new()
+                    } else {
+                        trimmed.to_owned()
+                    };
+                    core.persist_preferences(prefs_window, secrets);
+                })
+            })
+        })
+    });
+}
+
+/// The folder new projects are cloned into, shortened with `~` for display.
+pub fn default_projects_dir_display() -> String {
+    core().with(|s| {
+        s.projects_dir()
+            .map(|dir| display_with_tilde(&dir))
+            .unwrap_or_default()
+    })
+}
+
+/// The default projects directory, when it exists on disk (used to start folder pickers there).
+pub fn default_projects_dir_path() -> Option<std::path::PathBuf> {
+    core()
+        .with_untracked(|s| s.projects_dir())
+        .filter(|dir| dir.is_dir())
+}
+
+pub fn toggle_general_flag(flag: GeneralFlag) {
+    batch(|| {
+        core().update(|core| {
+            preferences_window().update(|prefs_window| {
+                secrets().update(|secrets| {
+                    match flag {
+                        GeneralFlag::ConfirmBeforeCancel => {
+                            core.preferences.general.confirm_before_cancel =
+                                !core.preferences.general.confirm_before_cancel;
+                        }
+                        GeneralFlag::NotifyHumanGate => {
+                            core.preferences.general.notify_on_human_gate =
+                                !core.preferences.general.notify_on_human_gate;
+                        }
+                        GeneralFlag::NotifyRunFailure => {
+                            core.preferences.general.notify_on_run_failure =
+                                !core.preferences.general.notify_on_run_failure;
+                        }
+                        GeneralFlag::AutoCheckUpdates => {
+                            core.preferences.general.auto_check_updates =
+                                !core.preferences.general.auto_check_updates;
+                        }
+                    }
+                    core.persist_preferences(prefs_window, secrets);
+                })
+            })
+        })
+    });
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum GeneralFlag {
+    ConfirmBeforeCancel,
+    NotifyHumanGate,
+    NotifyRunFailure,
+    AutoCheckUpdates,
+}
+
+pub fn toggle_module(id: &str) {
+    batch(|| {
+        core().update(|core| {
+            preferences_window().update(|prefs_window| {
+                secrets().update(|secrets| {
+                    core.preferences.toggle_module(id);
+                    core.persist_preferences(prefs_window, secrets);
+                })
+            })
+        })
+    });
+}
+
+pub fn toggle_verbose_step_logs() {
+    batch(|| {
+        core().update(|core| {
+            preferences_window().update(|prefs_window| {
+                secrets().update(|secrets| {
+                    core.preferences.advanced.verbose_step_logs =
+                        !core.preferences.advanced.verbose_step_logs;
+                    core.persist_preferences(prefs_window, secrets);
+                })
+            })
+        })
+    });
+}
+
+pub fn toggle_keep_worktrees_on_failure() {
+    batch(|| {
+        core().update(|core| {
+            preferences_window().update(|prefs_window| {
+                secrets().update(|secrets| {
+                    core.preferences.advanced.keep_worktrees_on_failure =
+                        !core.preferences.advanced.keep_worktrees_on_failure;
+                    core.persist_preferences(prefs_window, secrets);
+                })
+            })
+        })
+    });
+}
+
+/// Sets the SSH agent socket handed to agents. Empty clears it so agents inherit the detected one.
+pub fn set_ssh_auth_sock(path: &str) {
+    batch(|| {
+        core().update(|core| {
+            preferences_window().update(|prefs_window| {
+                secrets().update(|secrets| {
+                    core.preferences.advanced.ssh_auth_sock = path.trim().to_owned();
+                    core.persist_preferences(prefs_window, secrets);
+                })
+            })
+        })
+    });
+}
+
+/// The SSH agent socket Bruk inherited from its environment, if any.
+pub fn detected_ssh_auth_sock() -> Option<String> {
+    factory_config::detected_ssh_auth_sock()
+}
+
+pub fn step_log_retention_days(delta: i32) {
+    batch(|| {
+        core().update(|core| {
+            preferences_window().update(|prefs_window| {
+                secrets().update(|secrets| {
+                    let next = (core.preferences.advanced.log_retention_days as i32 + delta)
+                        .clamp(7, 365) as u32;
+                    core.preferences.advanced.log_retention_days = next;
+                    core.persist_preferences(prefs_window, secrets);
+                })
+            })
+        })
+    });
+}
+
+/// Restores default preferences. Outside Demo Mode, the secrets only preferences referred to (the
+/// 1Password service account token, command managers' auth variables) are deleted with their
+/// Keychain items on a worker thread.
+pub fn reset_preferences_to_defaults() {
+    let mut unreferenced: Vec<SecretId> = Vec::new();
+    batch(|| {
+        core().update(|core| {
+            preferences_window().update(|prefs_window| {
+                secrets().update(|secrets| {
+                    if core.demo_mode {
+                        let mut sample = AppPreferences::sample();
+                        sample.demo_mode = true;
+                        core.preferences = sample;
+                        core.saved_real_preferences = Some(AppPreferences::empty());
+                    } else {
+                        let referenced = core.preferences.secrets.referenced_secret_ids();
+                        core.preferences = AppPreferences::empty();
+                        let still_referenced = core.preferences.secrets.referenced_secret_ids();
+                        unreferenced = referenced.difference(&still_referenced).cloned().collect();
+                    }
+                    prefs_window.selected_provider_id =
+                        default_selected_provider_id(&core.preferences);
+                    prefs_window.preferences_error = None;
+                    prefs_window.preferences_feedback =
+                        Some("Restored default preferences.".to_owned());
+                    core.persist_preferences(prefs_window, secrets);
+                })
+            })
+        })
+    });
+    // Only once the preferences no longer refer to them.
+    delete_secrets_in_background(unreferenced);
+    apply_appearance_settings(&AppearanceSettings::default());
+    check_agents_async();
+}

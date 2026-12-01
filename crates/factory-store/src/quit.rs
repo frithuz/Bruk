@@ -1,0 +1,137 @@
+//! Quitting: what Bruk waits for as it goes, and the runs it stops and records on the way out.
+
+use factory_storage::PersistedWorkflowRun;
+use factory_types::current_unix_seconds;
+use factory_workflows::WorkflowRunViewData;
+
+use crate::host::MODULE_HOST;
+use crate::runs::registry::{ActiveRun, runner_registry};
+use crate::runs::view::run_views;
+use crate::state::core;
+
+/// How long what Bruk started gets to exit after `SIGTERM` when Bruk quits or restarts for an
+/// update, before `SIGKILL`: short, so that the quit's work fits in the
+/// [`QUIT_TIMEOUT`](nsh_core::element::desktop::QUIT_TIMEOUT) the engine gives it.
+pub(crate) const QUIT_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How many Bruks in this process are open ([`OpenBruk`]): one, except in tests, which run
+/// several side by side.
+static OPEN_BRUKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts a Bruk as open in this process while it is held. The app holds one from when it
+/// starts until its quit is done, so that [`shut_down_for_quit`] knows whether the processes
+/// still running could be another Bruk's.
+#[must_use = "the Bruk only counts as open while this is held"]
+pub struct OpenBruk(());
+
+impl OpenBruk {
+    pub fn hold() -> Self {
+        OPEN_BRUKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for OpenBruk {
+    fn drop(&mut self) {
+        OPEN_BRUKS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Ends the work still going when Bruk quits, or restarts to install an update, in the time the
+/// quit has. Runs still going stop and are saved as stopped by the quit ([`stop_runs_for_quit`]).
+/// Every open agent session, a run's or a chat's, is asked to stop its turn (`session/cancel`),
+/// then every process Bruk started, agents included, gets `SIGTERM` with its whole process
+/// group, and `SIGKILL` once [`QUIT_GRACE`] has passed. The sessions then close and the modules
+/// shut down, with no agent left to wait for. Chats need nothing saved: a turn cut short is
+/// settled when they next load.
+///
+/// While another Bruk in the same process is still open ([`OpenBruk`]), as in tests that run
+/// several side by side, the processes are left alone: they can be that Bruk's runs and calls,
+/// and this one's runs have already been stopped.
+pub fn shut_down_for_quit() {
+    let saved = stop_runs_for_quit();
+    let cancelled = MODULE_HOST.cancel_all_sessions();
+    let killed = if OPEN_BRUKS.load(std::sync::atomic::Ordering::SeqCst) > 1 {
+        0
+    } else {
+        factory_types::terminate_all_children(QUIT_GRACE)
+    };
+    MODULE_HOST.shutdown();
+    // Chats are written on a thread of their own, which doesn't outlive the app.
+    crate::chats::saves::flush();
+    log::info!(
+        target: "bruk::app",
+        "app.quit runs_saved={saved} sessions_cancelled={cancelled} children_killed={killed}"
+    );
+}
+
+/// Stops the runs of this Bruk that are still going as it quits, and saves each one's record,
+/// stopped, with what its view shows so far: a run's record is otherwise only written when it
+/// ends, so it would be lost. Returns how many it saved.
+///
+/// It takes the runs out of the runs still going first. A run's record is saved by whichever
+/// takes the run out, so the end each run reports once it has stopped (which says it was
+/// stopped by the operator) saves nothing over this one ([`spawn_real_workflow_run`](crate::runs::spawn::spawn_real_workflow_run)).
+fn stop_runs_for_quit() -> usize {
+    let Some(db) = core().with_untracked(|s| s.db.clone()) else {
+        return 0;
+    };
+    // One process can hold more than one Bruk (tests do): only the runs started in this one's
+    // database are its to stop.
+    let mut runs: Vec<(String, ActiveRun)> = Vec::new();
+    if let Ok(mut reg) = runner_registry().lock() {
+        reg.active_runs.retain(|run_id, run| {
+            let ours = run.record.started_in(Some(&db));
+            if ours {
+                runs.push((run_id.clone(), run.clone()));
+            }
+            !ours
+        });
+    }
+    if runs.is_empty() {
+        return 0;
+    }
+    for (_, run) in &runs {
+        run.control.stop();
+    }
+    let now = current_unix_seconds();
+    let records: Vec<PersistedWorkflowRun> = run_views().with_untracked(|s| {
+        runs.iter()
+            .map(|(run_id, run)| {
+                let record = &run.record;
+                let key = (record.project_name.clone(), record.workflow_name.clone());
+                let view = if s.workflow_run_slots.get(&key) == Some(run_id) {
+                    s.workflow_runs_detail.get(&key)
+                } else {
+                    s.background_run_views.get(run_id)
+                };
+                let view = view.cloned().unwrap_or_else(|| {
+                    let mut view =
+                        WorkflowRunViewData::empty(&record.project_name, &record.workflow_name);
+                    view.run_number = record.run_number;
+                    view
+                });
+                let duration_ms =
+                    u64::try_from(record.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                record.interrupted_by_quit(run_id, view, duration_ms, now)
+            })
+            .collect()
+    });
+    let Ok(db) = db.lock() else {
+        return 0;
+    };
+    records
+        .iter()
+        .filter(|record| match db.save_workflow_run(record) {
+            Ok(()) => true,
+            Err(err) => {
+                log::error!(
+                    target: "bruk::storage",
+                    "db.save_workflow_run_failed run_id={} err={err}",
+                    record.id
+                );
+                false
+            }
+        })
+        .count()
+}

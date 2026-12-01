@@ -1,0 +1,111 @@
+//! Workflow runs: the ones still going, their views, starting them, and the run folders they leave.
+
+pub(crate) mod cleanup;
+pub(crate) mod registry;
+pub(crate) mod spawn;
+pub(crate) mod view;
+
+use crate::jobs::run_in_background;
+use crate::project_settings::project_settings;
+use crate::runs::cleanup::{RunFolderSweep, sweep_run_folders};
+use crate::runs::registry::runner_registry;
+use crate::secrets::secrets;
+use crate::state::core;
+
+/// Deletes the run folders in the Bruk folder's `runs/` older than Preferences › Advanced › Log
+/// retention, on a background thread at startup. A folder whose worktree has to stay (see
+/// [`sweep_run_folders`]) stays with it, and so does a run that is still going.
+pub(crate) fn sweep_old_run_folders_async() {
+    let job = core().with_untracked(|core| {
+        project_settings().with_untracked(|settings| {
+            secrets().with_untracked(|secrets| {
+                if core.demo_mode || secrets.db_path_change_pending.is_some() {
+                    return None;
+                }
+                let runs_dir = core.home.as_ref()?.runs_dir();
+                let days = core.preferences.advanced.log_retention_days.max(1);
+                let projects: Vec<(std::path::PathBuf, String)> = core
+                    .factory
+                    .projects()
+                    .iter()
+                    .map(|project| {
+                        let base = settings
+                            .project_settings
+                            .get(&project.name)
+                            .map(|ps| ps.default_branch.trim().to_owned())
+                            .filter(|branch| !branch.is_empty())
+                            .unwrap_or_else(|| project.default_branch.clone());
+                        (project.root_path.clone(), base)
+                    })
+                    .collect();
+                let ssh_auth_sock = Some(core.preferences.advanced.ssh_auth_sock.trim().to_owned())
+                    .filter(|sock| !sock.is_empty());
+                Some((runs_dir, days, projects, core.db.clone(), ssh_auth_sock))
+            })
+        })
+    });
+    let Some((runs_dir, days, projects, db, ssh_auth_sock)) = job else {
+        return;
+    };
+    if !runs_dir.is_dir() {
+        return;
+    }
+    let boot_span = factory_logging::boot_log::span("boot.async.sweep_run_folders");
+    run_in_background(
+        move || {
+            let run_branches = db
+                .as_ref()
+                .and_then(|db| db.lock().ok())
+                .and_then(|db| db.list_workflow_run_summaries().ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|run| (run.id, run.branch_name))
+                .collect();
+            let sweep = RunFolderSweep {
+                runs_dir,
+                retention: std::time::Duration::from_secs(u64::from(days) * 24 * 60 * 60),
+                now: std::time::SystemTime::now(),
+                projects,
+                run_branches,
+                ssh_auth_sock,
+            };
+            // A run waiting at an approval gate is still going.
+            sweep_run_folders(&sweep, |run_id| {
+                runner_registry().lock().is_ok_and(|reg| {
+                    reg.active_runs.contains_key(run_id)
+                        || reg.gates_by_id.values().any(|gate| gate.run_id == run_id)
+                })
+            })
+        },
+        move |report| {
+            let report = match report {
+                Ok(report) => report,
+                Err(panicked) => {
+                    log::warn!(
+                        target: "bruk::workflow",
+                        "workflow.run_dirs.sweep_failed err={panicked}"
+                    );
+                    boot_span.finish_error(panicked.to_string());
+                    return;
+                }
+            };
+            for (run_id, reason) in &report.kept {
+                log::info!(
+                    target: "bruk::workflow",
+                    "workflow.run_dir.kept run_id={run_id} reason={reason:?}"
+                );
+            }
+            log::info!(
+                target: "bruk::workflow",
+                "workflow.run_dirs.swept retention_days={days} removed={} kept={}",
+                report.removed.len(),
+                report.kept.len()
+            );
+            boot_span.finish(format!(
+                "removed={} kept={}",
+                report.removed.len(),
+                report.kept.len()
+            ));
+        },
+    );
+}
