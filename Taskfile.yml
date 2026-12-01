@@ -84,7 +84,7 @@ tasks:
       - cargo test --workspace {{.CLI_ARGS}}
 
   test:core:
-    desc: Run non-UI domain and SQLite storage tests
+    desc: Run non-UI domain, agent module and SQLite storage tests
     cmds:
       - >-
         cargo test
@@ -160,7 +160,7 @@ tasks:
         git-cliff --unreleased --tag "$next_tag"
 
   ci:
-    desc: Run full verification pipeline (fmt:check, lint, test, build)
+    desc: Run full verification pipeline (fmt:check, lint, lint:modules, lint:commits, test, build)
     cmds:
       - task: fmt:check
       - task: lint
