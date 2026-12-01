@@ -1053,6 +1053,170 @@ exit 0
     }
 }
 
+/// Waits up to ten seconds for `ready` to hold.
+#[cfg(unix)]
+fn wait_until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stopping_queued_work_stops_its_run_and_labels_only_the_github_issue() {
+    use std::process::{Command, Stdio};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("billing-api");
+    let bin_dir = temp.path().join("bin");
+    let gh_log = temp.path().join("gh.log");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    for args in [
+        vec!["init".to_owned(), repo_dir.display().to_string()],
+        vec![
+            "-C".to_owned(),
+            repo_dir.display().to_string(),
+            "remote".to_owned(),
+            "add".to_owned(),
+            "origin".to_owned(),
+            "git@github.com:acme/billing-api.git".to_owned(),
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(&args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    // Stand-ins for the builtin Fix issue and Release prep workflows whose one shell step says
+    // it has started, then runs until it's stopped.
+    let workflows = repo_dir.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    let started = |id: &str| temp.path().join(format!("{id}.started"));
+    for (id, name) in [("fix-issue", "Fix issue"), ("release-prep", "Release prep")] {
+        std::fs::write(
+            workflows.join(format!("{id}.yaml")),
+            format!(
+                "id: {id}\nname: {name}\ndescription: Stand-in for the builtin\ntriggers:\n  work_queue: true\n  ad_hoc: true\nnodes:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch '{}'\n      sleep 60\n",
+                started(id).display()
+            ),
+        )
+        .unwrap();
+    }
+
+    let search = temp.path().join("search.json");
+    std::fs::write(
+        &search,
+        serde_json::json!({
+            "total_count": 2,
+            "incomplete_results": false,
+            "items": [
+                {"number": 101, "title": "Retry webhook timeouts", "body": "Add jittered retry.",
+                 "labels": [{"name": "agent-ready"}], "user": {"login": "alice"},
+                 "author_association": "MEMBER", "state": "open",
+                 "html_url": "https://github.com/acme/billing-api/issues/101"},
+                {"number": 102, "title": "Audit billing metrics", "body": "Verify counters.",
+                 "labels": [{"name": "agent-ready"}], "user": {"login": "bob"},
+                 "author_association": "COLLABORATOR", "state": "open",
+                 "html_url": "https://github.com/acme/billing-api/issues/102"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    write_fake_cli(
+        &bin_dir,
+        "gh",
+        &format!(
+            "#!/bin/sh\necho \"ARGS=$*\" >> \"{}\"\nif [ \"$1\" = \"api\" ]; then\n  cat \"{}\"\nfi\nexit 0\n",
+            gh_log.display(),
+            search.display()
+        ),
+    );
+    let label_edits = || -> Vec<String> {
+        std::fs::read_to_string(&gh_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("issue edit"))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let mut app = start_with_db_and_path_env(db_path, bin_dir.as_os_str().to_owned());
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "billing-api").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'billing-api'").unwrap();
+
+    // Every open issue labeled agent-ready goes to Fix issue.
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("billing-api · Issues & intake").unwrap();
+    app.press("id:ps-add-filter-btn").unwrap();
+    app.wait_for("id:ps-filter-value").unwrap();
+    app.type_text("id:ps-filter-value", "agent-ready").unwrap();
+    app.press("id:ps-filter-save").unwrap();
+    app.wait_for("Query: label:agent-ready").unwrap();
+    app.type_text("id:ps-fallback-workflow", "Fix issue")
+        .unwrap();
+    app.press("id:ps-github-sync-btn").unwrap();
+    app.wait_for("Connected · 2 open issues · synced just now")
+        .unwrap();
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("billing-api · GitHub Issues · acme/billing-api")
+        .unwrap();
+
+    // Stop & Re-queue stops #101's run, and the run's end takes the working label off.
+    app.press("id:wq-inspector-start-now").unwrap();
+    app.wait_for("Fix issue · run #1").unwrap();
+    wait_until("Fix issue's step to start", || {
+        started("fix-issue").exists()
+    });
+    app.press("id:wq-inspector-stop").unwrap();
+    app.wait_for("Stopped 'Fix issue' by operator").unwrap();
+    wait_until("the working label to come off #101", || {
+        label_edits().len() == 2
+    });
+
+    // An ad-hoc run has a number of its own, no issue to open and no label to add or take off.
+    app.press("id:wq-header-adhoc").unwrap();
+    app.wait_for("Start an ad-hoc run").unwrap();
+    app.type_text("id:wq-adhoc-title", "Cut the release")
+        .unwrap();
+    app.press("role:button[Start Ad-hoc Run]").unwrap();
+    app.wait_for("Started ad-hoc run #2 (Release prep): Cut the release")
+        .unwrap();
+    assert!(app.screen().shows("Ad-hoc 1"));
+    assert!(!app.screen().shows("Open on GitHub"));
+    wait_until("Release prep's step to start", || {
+        started("release-prep").exists()
+    });
+    app.press("id:wq-inspector-stop").unwrap();
+    app.wait_for("Stopped 'Release prep' by operator").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(
+        label_edits(),
+        [
+            "ARGS=issue edit 101 --repo acme/billing-api --add-label agent-working",
+            "ARGS=issue edit 101 --repo acme/billing-api --remove-label agent-working",
+        ]
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn github_intake_supports_optional_assignee_and_search_filter_rules() {

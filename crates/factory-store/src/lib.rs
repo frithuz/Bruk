@@ -52,7 +52,7 @@ use factory_github::{
     AGENT_WORKING_LABEL, GitHubAuth, GitHubFilterClause, IntakeRule, ProjectWorkQueue,
     QueueRunOutcome, WorkQueueStage, WorkQueueViewMode, add_github_issue_label,
     detect_git_remote_info, fetch_github_open_issues_with_filter, issue_task_prompt,
-    remove_github_issue_label, resolve_gh_binary,
+    remove_github_issue_label, resolve_gh_binary, work_item_name, work_item_reference,
 };
 use factory_machines::{
     CoreUpdatePolicy, MachineAgentKind, MachinePlatform, MachineRecord, MachinesFleet,
@@ -200,6 +200,17 @@ impl ActiveRunRecord {
 }
 
 impl RunnerRegistry {
+    /// The run number a new run of the project at `project_root` gets: the database's next
+    /// number, or past any number already handed out to a run still going in this session.
+    fn next_run_number(&self, project_root: &Path, next_in_database: u32) -> u32 {
+        self.next_run_numbers
+            .get(project_root)
+            .copied()
+            .unwrap_or(0)
+            .max(next_in_database)
+            .max(1)
+    }
+
     /// The id of the review gate the run `run_id` waits at, if it waits at one.
     fn review_gate_of(&self, run_id: &str) -> Option<String> {
         self.gates_by_id
@@ -331,13 +342,7 @@ fn reserve_run_number(project_root: &Path, next_in_database: u32) -> u32 {
     let Ok(mut reg) = runner_registry().lock() else {
         return next_in_database;
     };
-    let number = reg
-        .next_run_numbers
-        .get(project_root)
-        .copied()
-        .unwrap_or(0)
-        .max(next_in_database)
-        .max(1);
+    let number = reg.next_run_number(project_root, next_in_database);
     reg.next_run_numbers
         .insert(project_root.to_path_buf(), number + 1);
     number
@@ -1107,12 +1112,26 @@ impl AppState {
                     let catalog_ms = t_catalog.elapsed().as_secs_f64() * 1000.0;
 
                     let t_queue = std::time::Instant::now();
-                    let loaded_queue = db
+                    let (loaded_queue, next_in_database) = db
                         .as_ref()
                         .and_then(|arc| arc.lock().ok())
-                        .and_then(|guard| guard.load_project_work_queue(project.id).ok().flatten());
+                        .map(|guard| {
+                            (
+                                guard.load_project_work_queue(project.id).ok().flatten(),
+                                guard.next_run_number_for_project(project.id).unwrap_or(1),
+                            )
+                        })
+                        .unwrap_or((None, 1));
                     let mut queue =
                         loaded_queue.unwrap_or_else(|| ProjectWorkQueue::empty(&project.name));
+                    queue.separate_ad_hoc_numbers();
+                    // The runs the project has had, wherever they were started from, are the
+                    // ones the database numbered and any still going.
+                    queue.next_run_number = runner_registry()
+                        .lock()
+                        .map_or(next_in_database.max(1), |reg| {
+                            reg.next_run_number(&project.root_path, next_in_database)
+                        });
                     // Items left In progress by a run that isn't going any more (Bruk quit during
                     // it) go back to Ready for agents instead of holding a slot forever.
                     let running: BTreeSet<u32> = runner_registry()
@@ -1619,8 +1638,22 @@ impl AppState {
 
     fn sync_queue_from_project_settings(&mut self) {
         let settings = self.active_project_settings_clone();
+        let selected = self.work_queue_selected_issue;
         let queue = self.ensure_queue_mut(&settings.project_name);
         apply_project_settings_to_queue(&settings, queue);
+        // The rules may have sent the selected issue back to Unmatched.
+        if selected.is_some_and(|issue| queue.item(issue).is_none()) {
+            let default_issue = queue.default_selected_issue();
+            self.work_queue_selected_issue = default_issue;
+        }
+    }
+
+    /// The GitHub repository project `project_name` takes issues from, or an empty string.
+    fn project_github_repo(&self, project_name: &str) -> String {
+        self.project_settings
+            .get(project_name)
+            .map(|settings| settings.github_repo.trim().to_owned())
+            .unwrap_or_default()
     }
 
     fn project_root_by_name(&self, name: &str) -> Option<std::path::PathBuf> {
@@ -6465,24 +6498,27 @@ fn resolve_github_auth_off_thread(
     }
 }
 
-fn spawn_github_working_label_update(issue_number: u32, add: bool) {
+/// Adds the working label to issue `issue_number` of `repo`, or removes it, signed in to GitHub
+/// as project `project_name` is, when that project asks for the label. The project and repository
+/// are the run's or the item's own, not whichever project is selected.
+fn spawn_github_working_label_update(project_name: &str, repo: &str, issue_number: u32, add: bool) {
+    let repo = repo.trim().to_owned();
     let job = state().with_untracked(|s| {
-        if s.demo_mode {
+        if s.demo_mode || repo.is_empty() {
             return None;
         }
-        let settings = s.active_project_settings_clone();
+        let settings = s.project_settings.get(project_name)?;
         if settings.issue_source != IssueSourceKind::GitHubIssues
             || !settings.source_connected
             || !settings.add_working_label
-            || settings.github_repo.trim().is_empty()
         {
             return None;
         }
         let path_env = s.path_lookup.resolve_path_env();
         Some((
-            settings.github_repo,
+            repo,
             settings.github_auth_mode,
-            settings.github_pat_id,
+            settings.github_pat_id.clone(),
             Arc::clone(&s.secret_resolver),
             path_env,
         ))
@@ -6538,7 +6574,8 @@ pub fn start_work_queue_issue(issue_number: u32) {
             Ok(run_number) => {
                 s.work_queue_selected_issue = Some(issue_number);
                 s.status_message = Some(format!(
-                    "Started issue #{issue_number} as run #{run_number}"
+                    "Started {} as run #{run_number}",
+                    work_item_name(issue_number)
                 ));
                 s.persist_active_work_queue();
                 if !demo {
@@ -6551,23 +6588,29 @@ pub fn start_work_queue_issue(issue_number: u32) {
         }
     });
     if let Some(project_name) = real_run {
-        start_queue_item_run(&project_name, issue_number, true, true);
+        start_queue_item_run(&project_name, issue_number, true);
     }
 }
 
 /// Starts the workflow run for a work queue item the queue has just moved to In progress, and
 /// remembers which run it is so the item moves on when the run ends. A GitHub issue's run is
-/// linked to the issue and gets the working label. When the run can't start, the item is held in
-/// Needs setup with the reason instead of holding a slot with nothing running.
-fn start_queue_item_run(project_name: &str, issue_number: u32, github_issue: bool, announce: bool) {
+/// linked to the issue and gets the working label; an ad-hoc run's isn't. When the run can't
+/// start, the item is held in Needs setup with the reason instead of holding a slot with nothing
+/// running.
+fn start_queue_item_run(project_name: &str, issue_number: u32, announce: bool) {
     let item = state().with_untracked(|s| {
-        s.queue_for_name(project_name)
-            .items
-            .iter()
-            .find(|item| item.issue_number == issue_number)
-            .map(|item| (item.workflow_name.clone(), item.title.clone()))
+        s.work_queues
+            .get(project_name)?
+            .item(issue_number)
+            .map(|item| {
+                (
+                    item.workflow_name.clone(),
+                    item.title.clone(),
+                    !item.is_ad_hoc(),
+                )
+            })
     });
-    let Some((workflow_name, title)) = item else {
+    let Some((workflow_name, title, github_issue)) = item else {
         return;
     };
     let result = spawn_real_workflow_run(
@@ -6586,7 +6629,9 @@ fn start_queue_item_run(project_name: &str, issue_number: u32, github_issue: boo
         reg.queue_items
             .insert(run_id.clone(), (project_name.to_owned(), issue_number));
     }
+    let mut repo = String::new();
     state().update(|s| {
+        repo = s.project_github_repo(project_name);
         let queue = s.ensure_queue_mut(project_name);
         match &result {
             Ok((_, run_number)) => {
@@ -6606,16 +6651,20 @@ fn start_queue_item_run(project_name: &str, issue_number: u32, github_issue: boo
                 }
             }
             Err(reason) => {
-                queue.hold_item_for_setup(issue_number, reason);
+                // Nothing runs, so no run number goes with the item.
+                queue.hold_unstarted_item_for_setup(issue_number, reason);
                 if announce {
-                    s.status_message = Some(format!("Couldn't start #{issue_number}: {reason}"));
+                    s.status_message = Some(format!(
+                        "Couldn't start {}: {reason}",
+                        work_item_reference(issue_number)
+                    ));
                 }
             }
         }
         s.persist_work_queue_by_name(project_name);
     });
     if github_issue && result.is_ok() {
-        spawn_github_working_label_update(issue_number, true);
+        spawn_github_working_label_update(project_name, &repo, issue_number, true);
     }
 }
 
@@ -6630,7 +6679,8 @@ pub fn start_next_queued_issue() {
                 s.active_view = ActiveView::WorkQueue;
                 s.work_queue_selected_issue = Some(issue_number);
                 s.status_message = Some(format!(
-                    "Started next queued issue #{issue_number} as run #{run_number}"
+                    "Started next queued {} as run #{run_number}",
+                    work_item_name(issue_number)
                 ));
                 s.persist_active_work_queue();
                 if !demo {
@@ -6643,7 +6693,7 @@ pub fn start_next_queued_issue() {
         }
     });
     if let Some((project_name, issue_number)) = started_issue {
-        start_queue_item_run(&project_name, issue_number, true, true);
+        start_queue_item_run(&project_name, issue_number, true);
     }
 }
 
@@ -6654,7 +6704,10 @@ pub fn reassign_work_queue_workflow(issue_number: u32, workflow_name: &str) {
         let queue = s.ensure_queue_mut(&name);
         match queue.reassign_workflow(issue_number, &wf) {
             Ok(()) => {
-                s.status_message = Some(format!("Assigned #{issue_number} to workflow '{wf}'"));
+                s.status_message = Some(format!(
+                    "Assigned {} to workflow '{wf}'",
+                    work_item_reference(issue_number)
+                ));
                 s.persist_active_work_queue();
             }
             Err(err) => {
@@ -6672,7 +6725,7 @@ pub fn skip_work_queue_issue(issue_number: u32) {
             Ok(()) => {
                 let next_selected = queue.default_selected_issue();
                 s.work_queue_selected_issue = next_selected;
-                s.status_message = Some(format!("Skipped issue #{issue_number}"));
+                s.status_message = Some(format!("Skipped {}", work_item_name(issue_number)));
                 s.persist_active_work_queue();
             }
             Err(err) => {
@@ -6720,25 +6773,60 @@ pub fn request_changes_work_queue_review(issue_number: u32) {
     });
 }
 
+/// Stops the run of an In progress work queue item and puts the item back in Ready for agents.
+/// The run's end takes the working label off a GitHub issue; an item with no run going has it
+/// taken off here, and an ad-hoc item has no label to take off.
 pub fn stop_work_queue_issue(issue_number: u32) {
-    let mut stopped = false;
+    let mut stopped = None;
     state().update(|s| {
         let name = s.selected_project_name();
+        let repo = s.project_github_repo(&name);
         let queue = s.ensure_queue_mut(&name);
+        let ad_hoc = queue
+            .item(issue_number)
+            .is_some_and(|item| item.is_ad_hoc());
         match queue.stop_in_progress(issue_number) {
             Ok(()) => {
                 s.work_queue_selected_issue = Some(issue_number);
-                s.status_message = Some(format!("Stopped run for #{issue_number} and re-queued"));
+                s.status_message = Some(format!(
+                    "Stopped run for {} and re-queued",
+                    work_item_reference(issue_number)
+                ));
                 s.persist_active_work_queue();
-                stopped = true;
+                stopped = Some((name, repo, ad_hoc));
             }
             Err(err) => {
                 s.status_message = Some(err.to_string());
             }
         }
     });
-    if stopped {
-        spawn_github_working_label_update(issue_number, false);
+    let Some((project_name, repo, ad_hoc)) = stopped else {
+        return;
+    };
+    // The item is back in Ready for agents, so the run is no longer its run: its end leaves the
+    // item alone.
+    let control = runner_registry().lock().ok().and_then(|mut reg| {
+        let run_id = reg
+            .queue_items
+            .iter()
+            .find(|(_, (queue_project, issue))| {
+                *queue_project == project_name && *issue == issue_number
+            })
+            .map(|(run_id, _)| run_id.clone())?;
+        reg.queue_items.remove(&run_id);
+        reg.active_runs.get(&run_id).map(|run| run.control.clone())
+    });
+    log::info!(
+        target: "bruk::work_queue",
+        "work_queue.stop project={project_name:?} item={issue_number} run_going={}",
+        control.is_some()
+    );
+    match control {
+        Some(control) => control.stop(),
+        None if !ad_hoc => {
+            spawn_github_working_label_update(&project_name, &repo, issue_number, false);
+        }
+        None => {}
     }
 }
 
@@ -6749,7 +6837,7 @@ pub fn requeue_work_queue_issue(issue_number: u32) {
         match queue.requeue_issue(issue_number) {
             Ok(()) => {
                 s.work_queue_selected_issue = Some(issue_number);
-                s.status_message = Some(format!("Re-queued issue #{issue_number}"));
+                s.status_message = Some(format!("Re-queued {}", work_item_name(issue_number)));
                 s.persist_active_work_queue();
             }
             Err(err) => {
@@ -6766,7 +6854,10 @@ pub fn queue_unmatched_work_issue(issue_number: u32) {
         match queue.queue_unmatched_issue(issue_number) {
             Ok(()) => {
                 s.work_queue_selected_issue = Some(issue_number);
-                s.status_message = Some(format!("Added issue #{issue_number} to Ready for agents"));
+                s.status_message = Some(format!(
+                    "Added {} to Ready for agents",
+                    work_item_name(issue_number)
+                ));
                 s.persist_active_work_queue();
             }
             Err(err) => {
@@ -7030,7 +7121,7 @@ fn sync_github_issues_for_active_project(from_settings: bool) {
                 });
 
                 for issue_no in auto_started_issues {
-                    start_queue_item_run(&project_name, issue_no, true, false);
+                    start_queue_item_run(&project_name, issue_no, false);
                 }
             });
         });
@@ -7067,7 +7158,7 @@ pub fn launch_ad_hoc_work_run(workflow_name: &str, title: &str) -> bool {
     });
     // An ad-hoc item isn't a GitHub issue, so its run isn't linked to one.
     if let Some((project_name, item_no)) = real_run {
-        start_queue_item_run(&project_name, item_no, false, true);
+        start_queue_item_run(&project_name, item_no, true);
     }
     launched
 }
@@ -11987,6 +12078,8 @@ fn spawn_real_workflow_run(
     let project_root = request.project_root.clone();
     let default_branch = request.default_branch.clone();
     let ssh_auth_sock = request.ssh_auth_sock.clone();
+    // The repository the run's issue is in, which the run's end takes the working label off.
+    let github_repo = request.github_repo.clone().unwrap_or_default();
 
     let record = ActiveRunRecord {
         db,
@@ -12013,6 +12106,8 @@ fn spawn_real_workflow_run(
     }
 
     state().update(|s| {
+        s.ensure_queue_mut(&proj_name)
+            .record_latest_run_number(run_number);
         let mut initial_view = WorkflowRunViewData::empty(&proj_name, &wf_name);
         initial_view.run_number = run_number;
         initial_view.execution_state = RunExecutionState::Running;
@@ -12383,7 +12478,15 @@ fn spawn_real_workflow_run(
                                     },
                                     &resume_problem,
                                 );
-                            } else {
+                            } else if !runner_registry().lock().is_ok_and(|reg| {
+                                reg.queue_items.iter().any(|(other, (queue_project, item))| {
+                                    *other != run_id
+                                        && *queue_project == proj_name
+                                        && *item == issue_no
+                                })
+                            }) {
+                                // A run of the issue started since this one was stopped has the
+                                // label now.
                                 finished_issue_cleanup = Some(issue_no);
                             }
                         }
@@ -12416,7 +12519,7 @@ fn spawn_real_workflow_run(
                 });
 
                 if let Some(issue_no) = finished_issue_cleanup {
-                    spawn_github_working_label_update(issue_no, false);
+                    spawn_github_working_label_update(&proj_name, &github_repo, issue_no, false);
                 }
 
                 if is_finished {
@@ -13911,7 +14014,10 @@ pub fn resume_work_queue_issue(issue_number: u32) {
             item.status_text = "Queued".to_owned();
         }
         s.persist_work_queue_by_name(&pname);
-        s.status_message = Some(format!("Moved #{issue_number} back to Ready for agents."));
+        s.status_message = Some(format!(
+            "Moved {} back to Ready for agents.",
+            work_item_reference(issue_number)
+        ));
     });
 }
 

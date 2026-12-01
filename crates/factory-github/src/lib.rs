@@ -15,4 +15,5 @@ pub use github_intake::{
 pub use work_queue::{
     GitHubIntakeDiff, IntakeRule, ProjectWorkQueue, ProjectWorkflowSummary, QueueRunOutcome,
     UnmatchedIssue, WorkQueueError, WorkQueueItem, WorkQueueStage, WorkQueueViewMode,
+    work_item_name, work_item_reference,
 };

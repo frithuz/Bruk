@@ -4,6 +4,7 @@
 use factory_config::ProjectSettingsTab;
 use factory_github::{
     ProjectWorkQueue, UnmatchedIssue, WorkQueueItem, WorkQueueStage, WorkQueueViewMode,
+    work_item_reference,
 };
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
@@ -591,7 +592,7 @@ fn issue_card(
     let card_test_id = format!("wq-card-{issue_number}");
     let select_body = button()
         .test_id(&card_test_id)
-        .accessibility_label(format!("#{issue_number} {}", item.title))
+        .accessibility_label(format!("{} {}", item.reference(), item.title))
         .on_press(move || {
             workflow_picker_open.set(false);
             store::select_work_queue_issue(issue_number);
@@ -610,7 +611,7 @@ fn issue_card(
                         .gap(px(5.0))
                         .child(icons::issue_open(palette::text_muted()))
                         .child(
-                            text(format!("#{issue_number}"))
+                            text(item.reference())
                                 .text_size(px(11.5))
                                 .tabular_nums()
                                 .text_color(palette::text_muted()),
@@ -880,7 +881,7 @@ fn list_issue_row(
         .child(
             button()
                 .test_id(&list_row_id)
-                .accessibility_label(format!("#{issue_number} {}", item.title))
+                .accessibility_label(format!("{} {}", item.reference(), item.title))
                 .on_press(move || {
                     workflow_picker_open.set(false);
                     store::select_work_queue_issue(issue_number);
@@ -892,8 +893,8 @@ fn list_issue_row(
                 .gap(px(10.0))
                 .child(icons::issue_open(palette::text_muted()))
                 .child(
-                    text(format!("#{issue_number}"))
-                        .w(px(40.0))
+                    text(item.reference())
+                        .min_w(px(40.0))
                         .text_size(px(12.0))
                         .tabular_nums()
                         .text_color(palette::text_muted()),
@@ -1044,8 +1045,8 @@ fn unmatched_issue_row(issue: &UnmatchedIssue, is_last: bool) -> impl IntoElemen
             .items_center()
             .gap(px(8.0))
             .child(
-                text(format!("#{issue_number}"))
-                    .w(px(38.0))
+                text(work_item_reference(issue_number))
+                    .min_w(px(38.0))
                     .text_size(px(11.5))
                     .tabular_nums()
                     .text_color(palette::text_muted()),
@@ -1142,47 +1143,55 @@ fn inspector_content(
         "GitHub"
     };
 
+    // An ad-hoc run has no issue in the tracker to name or open.
+    let heading = if item.is_ad_hoc() {
+        item.reference()
+    } else {
+        format!("{} #{issue_number}", queue.repo_slug)
+    };
+    let mut heading_block = view()
+        .gap(px(5.0))
+        .child(
+            text(heading)
+                .text_size(px(12.0))
+                .tabular_nums()
+                .text_color(palette::text_muted()),
+        )
+        .child(
+            text(item.title.clone())
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_primary()),
+        );
+    if !issue_url.is_empty() {
+        heading_block = heading_block.child(
+            view().flex_row().child(
+                button()
+                    .accessibility_label(tracker_open_label)
+                    .on_press(move || {
+                        store::open_work_queue_issue_url(&issue_url);
+                    })
+                    .hover(|s| s.opacity(0.8))
+                    .child(
+                        view()
+                            .border_b_1()
+                            .border_color(palette::link_blue())
+                            .child(
+                                text(tracker_open_label)
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette::link_blue()),
+                            ),
+                    ),
+            ),
+        );
+    }
+
     let mut panel = view()
         .p(px(18.0))
         .gap(px(14.0))
         // Issue heading block
-        .child(
-            view()
-                .gap(px(5.0))
-                .child(
-                    text(format!("{} #{issue_number}", queue.repo_slug))
-                        .text_size(px(12.0))
-                        .tabular_nums()
-                        .text_color(palette::text_muted()),
-                )
-                .child(
-                    text(item.title.clone())
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    view().flex_row().child(
-                        button()
-                            .accessibility_label(tracker_open_label)
-                            .on_press(move || {
-                                store::open_work_queue_issue_url(&issue_url);
-                            })
-                            .hover(|s| s.opacity(0.8))
-                            .child(
-                                view()
-                                    .border_b_1()
-                                    .border_color(palette::link_blue())
-                                    .child(
-                                        text(tracker_open_label)
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(palette::link_blue()),
-                                    ),
-                            ),
-                    ),
-                ),
-        )
+        .child(heading_block)
         // Description
         .child(
             text(item.description.clone())
