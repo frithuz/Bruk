@@ -322,7 +322,8 @@ impl FakeAcpAgent {
         self.configure(|config| config.modes = Some(modes))
     }
 
-    /// Sessions fail with `-32000` until the agent is signed in.
+    /// Sessions and prompts fail with `-32000` while the agent isn't signed in: until it signs
+    /// in, and after it is signed out, there or elsewhere ([`FakeAcpAgent::set_signed_in`]).
     #[must_use]
     pub fn requiring_auth(self) -> Self {
         self.configure(|config| config.require_auth = true)
@@ -1259,6 +1260,9 @@ impl Proc {
         let session_id = params["sessionId"].as_str().unwrap_or_default().to_owned();
         if !self.world().sessions.contains_key(&session_id) {
             return self.fail(id, -32602, "Unknown session");
+        }
+        if config.require_auth && !self.world().authenticated {
+            return self.fail(id, -32000, "Authentication required");
         }
         let prompt = params["prompt"].as_array().cloned().unwrap_or_default();
         let signals = Arc::new(TurnSignals::default());

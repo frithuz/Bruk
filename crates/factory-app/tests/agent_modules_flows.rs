@@ -68,6 +68,11 @@ struct FakeState {
     rollback: Option<String>,
     account: Option<String>,
     linked_login: bool,
+    /// The login is kept machine-wide and shared with other apps that run the agent
+    /// (Antigravity's).
+    shared_machine_wide: bool,
+    /// Signed in, but the agent can't say so (Antigravity's `antigravity-acp` 1.5.2).
+    unverified: bool,
     finish_install: bool,
     finish_sign_in: bool,
     redetected: u32,
@@ -252,11 +257,15 @@ impl FakeAgent {
     fn auth(&self) -> AuthStatus {
         let state = self.0.state();
         match &state.account {
+            Some(_) if state.unverified => AuthStatus::Unknown {
+                reason: "The agent can't say whether it is still signed in.".to_owned(),
+                methods: methods(),
+            },
             Some(account) => AuthStatus::SignedIn {
                 method_id: None,
                 account_label: Some(account.clone()),
                 plan: Some("Max".to_owned()),
-                shared_machine_wide: false,
+                shared_machine_wide: state.shared_machine_wide,
                 linked_login: state.linked_login,
             },
             None => AuthStatus::signed_out(methods()),
@@ -1033,6 +1042,53 @@ fn signing_in_through_a_module_shows_the_page_the_code_and_cancel() {
     app.press("id:prefs-claude-module-sign-in-key").unwrap();
     app.wait_for_within("Signed in to Claude as API key user.", WAIT)
         .unwrap();
+}
+
+#[test]
+fn a_shared_login_says_who_shares_it_and_one_the_agent_cant_vouch_for_can_still_be_signed_out() {
+    let fake = Fake::ready();
+    fake.state().shared_machine_wide = true;
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let mut app = open_module_page(temp.path().join("factory.db"));
+    app.wait_for_within("Ready", WAIT).unwrap();
+
+    // A login kept machine-wide is shared with the other apps that run the agent, not with the
+    // user's own copy of it.
+    assert!(app.shows("Other apps on this Mac that run the same Claude server share this login."));
+    press_until(
+        &mut app,
+        "id:prefs-claude-module-sign-out",
+        "id:prefs-claude-module-sign-out-confirm",
+    );
+    assert!(app.shows(
+        "Other apps on this Mac that run the same Claude server share this login, so signing out here signs them out too."
+    ));
+    assert!(!app.shows("your own copy"));
+    app.press("role:button[Cancel]").unwrap();
+
+    // The agent can't say whether it is still signed in: the page says so and why, and offers
+    // signing in again as well as signing out.
+    fake.state().unverified = true;
+    press_until(
+        &mut app,
+        CHECK,
+        "Found Claude 1.2.0. The agent can't say whether it is still signed in.",
+    );
+    app.wait_for_within("Sign-in unknown", WAIT).unwrap();
+    app.wait_for_within("id:prefs-claude-module-sign-in-browser", WAIT)
+        .unwrap();
+    press_until(
+        &mut app,
+        "id:prefs-claude-module-sign-out",
+        "id:prefs-claude-module-sign-out-confirm",
+    );
+    assert!(app.shows("Bruk\u{2019}s Claude will need to sign in again before it can run."));
+    app.press("id:prefs-claude-module-sign-out-confirm")
+        .unwrap();
+    app.wait_for_within("Signed out of Claude.", WAIT).unwrap();
+    app.wait_for_within("Not signed in", WAIT).unwrap();
+    assert!(fake.state().account.is_none());
 }
 
 #[test]

@@ -60,8 +60,8 @@ pub enum AuthStatus {
         account_label: Option<String>,
         #[serde(default)]
         plan: Option<String>,
-        /// The login is shared with the user's own copy of the agent (it lives in their keychain
-        /// or home folder), so signing out here signs them out there too.
+        /// The login is kept machine-wide (in the user's keychain or home folder) and shared with
+        /// other apps that run the same agent, so signing out here signs them out too.
         #[serde(default)]
         shared_machine_wide: bool,
         /// The login is the user's own, linked into the agent's private folder rather than

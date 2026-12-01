@@ -210,6 +210,18 @@ impl Fixture {
             .expect("the server was started")
     }
 
+    /// Signs in with Google, as the settings page does.
+    fn sign_in_with_google(&self) -> AuthStatus {
+        self.agent
+            .sign_in(
+                &self.ctx(),
+                SignInRequest::new(GOOGLE_LOGIN),
+                &RecordingAuthEvents::new(),
+                &CancelToken::new(),
+            )
+            .expect("the sign-in works")
+    }
+
     fn config_set(&self) -> Vec<(String, Value)> {
         self.fake
             .received("session/set_config_option")
@@ -783,10 +795,16 @@ fn signing_in_opens_the_google_page_and_sessions_then_start_with_that_method() {
         read_json(f.settings_file()),
         json!({ "auth": { "type": GOOGLE_LOGIN }, "gcp": { "project": "my-project" } })
     );
+    // The server can't say whether the login still works, so a later check can't either, and
+    // offers signing in again.
     let after = f.agent.status(&f.ctx()).unwrap().auth;
     assert!(
-        matches!(&after, AuthStatus::SignedIn { method_id: Some(method), shared_machine_wide: true, .. } if method == GOOGLE_LOGIN),
+        matches!(&after, AuthStatus::Unknown { reason, .. } if reason.contains("sign in again")),
         "{after:?}"
+    );
+    assert_eq!(
+        method_ids(&after),
+        [GOOGLE_LOGIN, ENTERPRISE_LOGIN, AGENT_PLATFORM]
     );
 
     // Signing out logs out (machine-wide) and forgets the method; the project stays.
@@ -801,6 +819,122 @@ fn signing_in_opens_the_google_page_and_sessions_then_start_with_that_method() {
         f.agent.status(&f.ctx()).unwrap().auth,
         AuthStatus::SignedOut { .. }
     ));
+}
+
+#[test]
+fn a_server_that_answers_auth_status_decides_whether_it_is_signed_in() {
+    let f =
+        Fixture::with(FakeAcpAgent::new().with_capabilities(json!({ "auth": { "status": {} } })));
+    f.install(VERSION);
+    f.sign_in_with_google();
+    let status = f.agent.status(&f.ctx()).unwrap().auth;
+    assert!(
+        matches!(&status, AuthStatus::SignedIn { method_id: Some(method), shared_machine_wide: true, .. } if method == GOOGLE_LOGIN),
+        "{status:?}"
+    );
+    assert!(!f.fake.received("auth/status").is_empty());
+
+    // Signed out in another app that runs the server: `settings.json` still names the method,
+    // but the server says.
+    f.fake.set_signed_in(false);
+    let status = f.agent.status(&f.ctx()).unwrap().auth;
+    assert!(matches!(status, AuthStatus::SignedOut { .. }), "{status:?}");
+    assert_eq!(read_json(f.settings_file())["auth"]["type"], GOOGLE_LOGIN);
+}
+
+#[test]
+fn a_session_that_finds_the_login_gone_says_to_sign_in_again_and_the_status_follows() {
+    let f = Fixture::with(FakeAcpAgent::new().requiring_auth());
+    f.install(VERSION);
+    f.host
+        .settings()
+        .set_value(SettingsScope::Global, "gcp_project", "my-project");
+    f.sign_in_with_google();
+    let open = || {
+        f.agent.open_session(
+            &f.ctx(),
+            f.request(SandboxMode::WorkspaceWrite),
+            Arc::new(RecordingSessionCallbacks::new()),
+            &CancelToken::new(),
+        )
+    };
+
+    // Signed out in another app that runs the server (or revoked, or deleted).
+    f.fake.set_signed_in(false);
+    match open() {
+        Err(AgentError::AuthRequired { message }) => {
+            assert!(
+                message.starts_with("Antigravity is no longer signed in"),
+                "{message}"
+            );
+            assert!(
+                message.contains("Sign in again in Settings › Providers › Antigravity."),
+                "{message}"
+            );
+        }
+        Err(other) => panic!("expected a sign-in error, got {other:?}"),
+        Ok(_) => panic!("the session opened without a login"),
+    }
+    // Bruk forgot the method, so the status says signed out and offers the methods again; the
+    // project stays.
+    assert_eq!(
+        read_json(f.settings_file()),
+        json!({ "gcp": { "project": "my-project" } })
+    );
+    let status = f.agent.status(&f.ctx()).unwrap().auth;
+    assert!(matches!(status, AuthStatus::SignedOut { .. }), "{status:?}");
+    assert_eq!(
+        method_ids(&status),
+        [GOOGLE_LOGIN, ENTERPRISE_LOGIN, AGENT_PLATFORM]
+    );
+
+    // Until someone signs in again, sessions say it isn't signed in, and where to sign in.
+    match open() {
+        Err(AgentError::AuthRequired { message }) => {
+            assert!(
+                message.starts_with("Antigravity isn't signed in"),
+                "{message}"
+            );
+            assert!(
+                message.contains("Settings › Providers › Antigravity"),
+                "{message}"
+            );
+        }
+        Err(other) => panic!("expected a sign-in error, got {other:?}"),
+        Ok(_) => panic!("the session opened without a login"),
+    }
+    f.sign_in_with_google();
+    open().expect("the session opens").close().unwrap();
+}
+
+#[test]
+fn a_turn_that_finds_the_login_gone_says_to_sign_in_again_and_the_status_follows() {
+    let f = Fixture::with(FakeAcpAgent::new().requiring_auth());
+    f.install(VERSION);
+    f.sign_in_with_google();
+    let session = f.open(
+        f.request(SandboxMode::WorkspaceWrite),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+
+    f.fake.set_signed_in(false);
+    match session.prompt(PromptRequest::text("go"), &CancelToken::new()) {
+        Err(AgentError::AuthRequired { message }) => {
+            assert!(
+                message.starts_with("Antigravity is no longer signed in"),
+                "{message}"
+            );
+            assert!(
+                message.contains("Sign in again in Settings › Providers › Antigravity."),
+                "{message}"
+            );
+        }
+        other => panic!("expected a sign-in error, got {other:?}"),
+    }
+    assert_eq!(read_json(f.settings_file()).get("auth"), None);
+    let status = f.agent.status(&f.ctx()).unwrap().auth;
+    assert!(matches!(status, AuthStatus::SignedOut { .. }), "{status:?}");
+    session.close().unwrap();
 }
 
 #[test]

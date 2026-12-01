@@ -8,23 +8,32 @@ use factory_module_api::{
     agent::{AgentError, AgentSession, PromptOutcome, PromptRequest, SessionConfigOption},
 };
 
-use crate::adapter::McpFailures;
+use crate::{adapter::McpFailures, login::Login};
 
 /// Fails a turn the server ended with an MCP server's failure in its reply, so the host offers to
-/// start again without that server, and keeps the installed version while the server runs.
+/// start again without that server; notes a login a turn found gone, so the status says signed
+/// out and the error says how to sign in again; and keeps the installed version while the server
+/// runs.
 pub(crate) struct AntigravitySession {
     // Dropped in this order: the session (which stops the server), then the lease on the version
     // it ran.
     inner: Arc<AcpSession>,
     failures: McpFailures,
+    login: Login,
     _launch: AgentLaunch,
 }
 
 impl AntigravitySession {
-    pub(crate) fn new(inner: Arc<AcpSession>, failures: McpFailures, launch: AgentLaunch) -> Self {
+    pub(crate) fn new(
+        inner: Arc<AcpSession>,
+        failures: McpFailures,
+        login: Login,
+        launch: AgentLaunch,
+    ) -> Self {
         Self {
             inner,
             failures,
+            login,
             _launch: launch,
         }
     }
@@ -48,6 +57,8 @@ impl AgentSession for AntigravitySession {
         let outcome = self.inner.prompt(request, cancel);
         match (outcome, self.failures.end_turn()) {
             (Err(err @ AgentError::McpServerFailed { .. }), _) => Err(err),
+            // The session started, so it had a login, and that login is gone now.
+            (Err(AgentError::AuthRequired { message }), _) => Err(self.login.lost(&message)),
             (_, Some(failure)) => Err(failure.into_error()),
             (outcome, None) => outcome,
         }

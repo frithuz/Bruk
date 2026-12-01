@@ -3,9 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use factory_acp::{
-    client::{
-        AcpAuthState, AcpAuthStatus, AcpConnection, ClientOptions, SessionOptions, SignInOptions,
-    },
+    client::{AcpConnection, ClientOptions, SessionOptions, SignInOptions},
     install::{AgentLaunch, BinaryAgentInstaller, BinaryAgentSpec},
     registry::RegistryClient,
     sign_in::antigravity as sign_in,
@@ -26,6 +24,7 @@ use crate::{
     PROVIDER_ID, REGISTRY_ID,
     adapter::{AntigravityAdapter, McpFailures},
     home::GeminiHome,
+    login::{self, Login},
     session::AntigravitySession,
     settings,
 };
@@ -98,9 +97,9 @@ impl AntigravityAgent {
         })
     }
 
-    /// Whether it is signed in. The server has no `auth/status` (1.5.2): it starts a session when
-    /// `settings.json` names a sign-in method, with the login the keychain holds for it. So the
-    /// method there is what Bruk goes by, unless a later server answers `auth/status` itself.
+    /// Whether it is signed in: what the server says, when it answers `auth/status`. Version
+    /// 1.5.2 doesn't, and nothing short of a prompt proves its login ([`login`]): with no method
+    /// in `settings.json` no session starts, so it is signed out, and with one it is unknown.
     fn read_status(
         home: &GeminiHome,
         connection: &AcpConnection,
@@ -114,10 +113,7 @@ impl AntigravityAgent {
             return Ok(with_method(sign_in::auth_status(&status, methods), method));
         }
         Ok(match method {
-            Some(method) => with_method(
-                sign_in::auth_status(&AcpAuthStatus::new(AcpAuthState::Authenticated), methods),
-                Some(method),
-            ),
+            Some(_) => login::unproven(methods),
             None => AuthStatus::signed_out(methods),
         })
     }
@@ -361,8 +357,12 @@ impl AgentProvider for AntigravityAgent {
             adapter,
             cancel,
         )?;
-        let session =
-            connection.open_session(&request, callbacks, SessionOptions::new(), cancel)?;
-        Ok(Arc::new(AntigravitySession::new(session, failures, launch)))
+        let login = Login::new(ctx, &home);
+        let session = connection
+            .open_session(&request, callbacks, SessionOptions::new(), cancel)
+            .map_err(|err| login.opening_failed(err))?;
+        Ok(Arc::new(AntigravitySession::new(
+            session, failures, login, launch,
+        )))
     }
 }

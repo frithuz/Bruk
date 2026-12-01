@@ -639,7 +639,17 @@ fn account_card(
             sign_in_methods(provider, card, status, methods, name, ui)
         }
         AuthStatus::Unknown { reason, methods } => {
-            let card = card.child(muted_row(reason));
+            let mut card = card.child(muted_row(reason));
+            // It may still be signed in (Antigravity can't say), so signing out stays on offer
+            // beside signing in.
+            if capabilities.supports_sign_out && status.install.usable_version().is_some() {
+                card = card.child(card_divider()).child(sign_out_control(
+                    provider,
+                    format!("Bruk\u{2019}s {name} will need to sign in again before it can run."),
+                    page.signing_out,
+                    ui,
+                ));
+            }
             if methods.is_empty() {
                 return card;
             }
@@ -678,7 +688,7 @@ fn signed_in(
         ))
     } else if shared_machine_wide {
         Some(format!(
-            "This login is shared with your own copy of {name}."
+            "Other apps on this Mac that run the same {name} server share this login."
         ))
     } else {
         None
@@ -689,50 +699,59 @@ fn signed_in(
     if !capabilities.supports_sign_out {
         return card;
     }
-    let confirming = ui.confirming;
     let warning = if linked_login {
         format!(
             "Signing out only unlinks your {name} login from Bruk. You stay signed in to {name} itself."
         )
     } else if shared_machine_wide {
         format!(
-            "This login is shared with your own copy of {name}, so signing out here signs you out there too."
+            "Other apps on this Mac that run the same {name} server share this login, so signing out here signs them out too."
         )
     } else {
         format!("Bruk\u{2019}s {name} will need to sign in again before it can run.")
     };
-    card.child(card_divider()).child(
-        view()
-            .px(px(16.0))
-            .py(px(11.0))
-            .gap(px(8.0))
-            .child(
-                view().flex_row().child(
-                    secondary_button(
-                        if signing_out {
-                            "Signing Out\u{2026}".to_owned()
-                        } else {
-                            "Sign Out\u{2026}".to_owned()
-                        },
-                        move || confirming.set(Some(Confirm::SignOut(provider))),
-                    )
-                    .test_id(&id(provider, "sign-out"))
-                    .disabled(signing_out),
-                ),
-            )
-            .child(when(
-                move || confirming.get() == Some(Confirm::SignOut(provider)),
-                move || {
-                    confirm_banner(
-                        warning.clone(),
-                        "Sign Out".to_owned(),
-                        id(provider, "sign-out-confirm"),
-                        confirming,
-                        move || store::sign_out_agent_module(provider),
-                    )
-                },
-            )),
-    )
+    card.child(card_divider())
+        .child(sign_out_control(provider, warning, signing_out, ui))
+}
+
+/// The Sign Out button, and the banner that asks first, saying `warning`.
+fn sign_out_control(
+    provider: ProviderKind,
+    warning: String,
+    signing_out: bool,
+    ui: AgentModulePageUi,
+) -> View {
+    let confirming = ui.confirming;
+    view()
+        .px(px(16.0))
+        .py(px(11.0))
+        .gap(px(8.0))
+        .child(
+            view().flex_row().child(
+                secondary_button(
+                    if signing_out {
+                        "Signing Out\u{2026}".to_owned()
+                    } else {
+                        "Sign Out\u{2026}".to_owned()
+                    },
+                    move || confirming.set(Some(Confirm::SignOut(provider))),
+                )
+                .test_id(&id(provider, "sign-out"))
+                .disabled(signing_out),
+            ),
+        )
+        .child(when(
+            move || confirming.get() == Some(Confirm::SignOut(provider)),
+            move || {
+                confirm_banner(
+                    warning.clone(),
+                    "Sign Out".to_owned(),
+                    id(provider, "sign-out-confirm"),
+                    confirming,
+                    move || store::sign_out_agent_module(provider),
+                )
+            },
+        ))
 }
 
 fn sign_in_methods(

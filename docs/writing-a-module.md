@@ -463,10 +463,16 @@ Say where the login lives on `AuthStatus::SignedIn`, so the settings page can te
 signing out does:
 
 - `shared_machine_wide`: the login lives in the user's keychain or home folder and is shared with
-  their own copy of the agent (Antigravity's, with every app that runs its ACP server), so signing
-  out here signs them out there too.
+  other apps that run the same agent (Antigravity's, with every app that runs its ACP server, but
+  not the `agy` CLI), so signing out here signs them out too.
 - `linked_login`: the login is the user's own, linked into the agent's private folder (Codex's
   `~/.codex/auth.json`). Signing out here only removes the link and leaves them signed in.
+
+Say `AuthStatus::SignedIn` only when something proves the login. When nothing can (the agent has
+no `auth/status` and keeps its login where others can sign it out), say `AuthStatus::Unknown`
+with a reason and the methods: the page shows "Sign-in unknown", offers signing in again, and keeps
+Sign Out on offer. When a session then fails for lack of a login, note it, so the next status says
+signed out, and make the `AgentError::AuthRequired` say where to sign in again.
 
 #### Signing in over ACP
 
@@ -501,7 +507,7 @@ no methods without it) and `with_elicitation_url` (Codex's device code).
 |---|---|---|---|
 | `methods` offers | the subscription and Console logins that have a terminal command | the user's own login when there's one to link (`USER_LOGIN`), then the device code, the browser and an API key | Google login, Gemini Enterprise and Agent Platform; not the API key |
 | Signing in | `sign_in_options`: the command's URLs are only shown | `prepare_private_sign_in` first, `sign_in_status` while the browser login waits, `sign_in_options` (the key in `_meta`); the adapter's `sign_in_output_events` and `classify_error` (port 1455 taken) come from here | the client's default: the URL on stderr is opened by Bruk |
-| `auth_status` | Bruk's own login | `linked_login` for a linked login | `shared_machine_wide`; the server has no `auth/status`, so its module goes by the method its `settings.json` names (`auth.type`, which both the server and the module write after signing in) |
+| `auth_status` | Bruk's own login | `linked_login` for a linked login | `shared_machine_wide`; the server has no `auth/status`, so its module says signed out when its `settings.json` names no method (`auth.type`, which both the server and the module write after signing in) and unknown when it names one, and forgets the method when a session finds the login gone |
 | Signing out | `logout` | `sign_out`: the user's own login is only removed from the private home, never `logout` (it revokes the user's tokens with OpenAI), even after a token refresh replaced the link with a file; Bruk's own gets `logout` | `logout` |
 
 Codex links the user's `~/.codex/auth.json` into its private `CODEX_HOME` with `link_user_login`

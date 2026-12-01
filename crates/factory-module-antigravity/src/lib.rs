@@ -33,12 +33,17 @@
 //!   project's sandbox-escape policy refuses it or asks people about it, and the settings page
 //!   says so.
 //! - **Sign-in** is the client's default: `authenticate`, whose Google sign-in URL on stderr Bruk
-//!   opens. The login lives in the login keychain, machine-wide, whatever `GEMINI_HOME` says.
+//!   opens. The login lives in the login keychain, machine-wide, whatever `GEMINI_HOME` says, so
+//!   another app that runs the server can sign it out. The server has no `auth/status` and nothing
+//!   short of a prompt proves the login, so the status is unknown while `settings.json` names a
+//!   method, and a session that finds the login gone forgets the method and says where to sign in
+//!   again ([`login`]).
 //! - **Logs.** Its Python `SyntaxWarning`s at every start are left out.
 
 mod adapter;
 mod agent;
 mod home;
+mod login;
 mod session;
 mod settings;
 #[cfg(test)]
