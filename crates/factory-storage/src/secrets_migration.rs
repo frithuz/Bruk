@@ -8,7 +8,8 @@
 //! 4. (Retired) Claude & Codex spawn-settings credential env vars; the spawn settings went with
 //!    the CLI drivers, and preferences that still have them drop them when next saved
 //! 5. (Retired) OpenRouter keys; OpenRouter was removed, so there is nothing left to migrate
-//! 6. Structured JSON transcript scrubbing (`workflow_runs`, `chat_sessions`, `chat_usage`)
+//! 6. Structured JSON transcript scrubbing (`workflow_runs`, `chat_sessions`, `chat_usage`), run
+//!    before Steps 1-3 clear any plaintext
 //! 7. `DROP TABLE project_secrets`, `PRAGMA wal_checkpoint(TRUNCATE)`, `VACUUM`, `secrets_migration_v1`
 //! 8. Legacy `factory.db` + `-wal`/`-shm` scanner & user-confirmed deletion helper
 //! 9. Rotation notice metadata ([`MigrationReport`])
@@ -48,6 +49,10 @@ pub const SECRETS_MIGRATION_V1_KEY: &str = "secrets_migration_v1";
 /// `app_settings` marker written once the notice about "MCP servers only" secrets was given.
 pub const MCP_ONLY_SECRETS_NOTICE_V1_KEY: &str = "mcp_only_secrets_notice_v1";
 
+/// Description of the env secrets Step 2 makes, which also marks a row an interrupted run of it
+/// left behind.
+const MIGRATED_ENV_DESCRIPTION: &str = "Migrated from project secret variable";
+
 /// Sidecar suffixes scanned alongside legacy `factory.db`.
 pub const LEGACY_DATABASE_SIDE_EXTENSIONS: &[&str] = &["", "-wal", "-shm"];
 
@@ -69,6 +74,9 @@ pub struct MigrationReport {
     pub migrated_names: Vec<String>,
     /// Names of migrated Project Env vars kept at `AgentAndSteps` for review.
     pub agent_and_steps_for_review: Vec<String>,
+    /// Project Env vars migrated under another name (`old → NEW (project)`), because theirs
+    /// wasn't a valid variable name or was taken in the project.
+    pub renamed_env_secrets: Vec<String>,
     /// Bruk's own MCP servers (`name` or `name (project)`) that were dropped with credentials
     /// written in them.
     pub removed_mcp_servers: Vec<String>,
@@ -82,6 +90,7 @@ impl MigrationReport {
     pub fn has_user_notice(&self) -> bool {
         !self.migrated_names.is_empty()
             || !self.agent_and_steps_for_review.is_empty()
+            || !self.renamed_env_secrets.is_empty()
             || !self.removed_mcp_servers.is_empty()
     }
 
@@ -98,6 +107,12 @@ impl MigrationReport {
             lines.push(format!(
                 "Migrated project env secret(s) kept as 'Agent and steps' to preserve existing workflows (review in Project Settings › Environment & Secrets): {}.",
                 self.agent_and_steps_for_review.join(", ")
+            ));
+        }
+        if !self.renamed_env_secrets.is_empty() {
+            lines.push(format!(
+                "Migrated project env secret(s) under a new name, because the old one wasn't a valid variable name or was already taken in the project. Agents and steps now get them as the new name, so update anything that reads the old one: {}.",
+                self.renamed_env_secrets.join(", ")
             ));
         }
         if !self.removed_mcp_servers.is_empty() {
@@ -203,87 +218,131 @@ pub fn migrate_plaintext_secrets(
 
     let mut prefs = db.load_preferences()?.unwrap_or_default();
     let mut prefs_dirty = false;
-
-    // Collect all migrated (label, raw_value) pairs for Step 6 transcript scrubbing.
-    let mut migrated_raw_pairs: Vec<(String, String)> = Vec::new();
     let mut had_value_bearing_failure = false;
 
-    // Track existing Env secret & plain var names case-insensitively across App + Projects.
-    let mut all_taken_lower: BTreeSet<String> = db
-        .list_secrets()?
-        .into_iter()
-        .filter(|r| !r.is_internal())
-        .map(|r| r.name.to_ascii_lowercase())
-        .collect();
     let mut project_settings_map: BTreeMap<ProjectId, ProjectSettings> = BTreeMap::new();
     for p in &projects {
         if let Some(ps) = db.load_project_settings(p.id)? {
-            for ev in &ps.env_vars {
-                all_taken_lower.insert(ev.key.to_ascii_lowercase());
-            }
             project_settings_map.insert(p.id, ps);
+        }
+    }
+    // The GitHub PATs in `project_secrets`, trimmed. Its other rows go with the table in Step 7.
+    let mut legacy_pats: Vec<(ProjectId, String, String)> = Vec::new();
+    for (project_id, key, mut raw_val) in db.list_all_legacy_project_secrets()? {
+        if key == "github_pat" {
+            legacy_pats.push((project_id, key, raw_val.trim().to_owned()));
+        }
+        raw_val.zeroize();
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Step 6, first: Structured JSON transcript scrubbing (valid JSON preserved!)
+    // -----------------------------------------------------------------------------------------
+    // Every plaintext value Steps 1-3 move or drop is scrubbed before any of them clears its
+    // source, so a run stopped partway (Bruk quit at a Keychain prompt, say) never leaves one in
+    // transcripts that the next run no longer knows to look for.
+    let mut raw_pairs: Vec<(String, String)> = Vec::new();
+    for (_, _, pat) in &legacy_pats {
+        if !pat.is_empty() {
+            raw_pairs.push(("internal".to_owned(), pat.clone()));
+        }
+    }
+    for ps in project_settings_map.values() {
+        for ev in ps.env_vars.iter().filter(|v| v.is_secret) {
+            let value = ev.value.trim();
+            if !value.is_empty() {
+                raw_pairs.push((env_secret_base_name(&ev.key), value.to_owned()));
+            }
+        }
+        for server in &ps.legacy_mcp_servers {
+            raw_pairs.extend(removed_mcp_server_secrets(server));
+        }
+    }
+    for server in &prefs.modules.legacy_mcp_servers {
+        raw_pairs.extend(removed_mcp_server_secrets(server));
+    }
+    if !raw_pairs.is_empty() {
+        let redactor = SecretRedactor::from_raw_pairs(raw_pairs.clone());
+        if !redactor.is_empty() {
+            report.scrubbed_records = db.scrub_persisted_transcripts(&redactor)?;
+        }
+        for (_, mut v) in raw_pairs {
+            v.zeroize();
         }
     }
 
     // -----------------------------------------------------------------------------------------
     // Step 1: GitHub PATs from `project_secrets` -> named App Internal { purpose: GitHubPat }
     // -----------------------------------------------------------------------------------------
-    if db.has_legacy_project_secrets_table()? {
-        for (project_id, key, mut raw_val) in db.list_all_legacy_project_secrets()? {
-            if key != "github_pat" {
-                raw_val.zeroize();
-                continue;
+    let existing_secrets = db.list_secrets()?;
+    for (project_id, key, pat) in legacy_pats {
+        if pat.is_empty() {
+            if let Err(err) = db.delete_project_secret(project_id, &key) {
+                log::warn!(
+                    "secrets.migration.delete_empty_pat_failed project_id={project_id} err={err}"
+                );
             }
-            let trimmed = raw_val.trim().to_owned();
-            raw_val.zeroize();
-            if trimmed.is_empty() {
-                let _ = db.delete_project_secret(project_id, &key);
-                continue;
-            }
-            let proj_name = project_names
-                .get(&project_id)
-                .cloned()
-                .unwrap_or_else(|| format!("project-{project_id}"));
-            let name = format!("GitHub PAT ({proj_name})");
-            let record = SecretRecord {
+            continue;
+        }
+        let proj_name = project_names
+            .get(&project_id)
+            .cloned()
+            .unwrap_or_else(|| format!("project-{project_id}"));
+        let name = format!("GitHub PAT ({proj_name})");
+        let kind = SecretKind::Internal {
+            purpose: InternalPurpose::GitHubPat,
+        };
+        let description = format!("Migrated GitHub PAT for {proj_name}");
+        let record = left_behind_row(&existing_secrets, &kind, &name, &description)
+            .map(|row| SecretRecord {
+                updated_at: now,
+                ..row
+            })
+            .unwrap_or_else(|| SecretRecord {
                 id: new_secret_id(),
                 name: name.clone(),
-                kind: SecretKind::Internal {
-                    purpose: InternalPurpose::GitHubPat,
-                },
+                kind,
                 source: SecretSource::Keychain,
                 state: SecretState::NeedsValue,
-                description: format!("Migrated GitHub PAT for {proj_name}"),
+                description,
                 preview: None,
                 created_at: now,
                 updated_at: now,
                 last_used_at: None,
-            };
-            let secret_val = SecretString::from(trimmed.clone());
-            match atomic_migrate_keychain_secret(
-                db,
-                store,
-                &db_instance_id,
-                &record,
-                &secret_val,
-                Some(&proj_name),
-                || {
-                    if let Some(ps) = project_settings_map.get_mut(&project_id) {
+            });
+        let secret_val = SecretString::from(pat);
+        match atomic_migrate_keychain_secret(
+            db,
+            store,
+            &db_instance_id,
+            &record,
+            &secret_val,
+            Some(&proj_name),
+            || {
+                let updated = project_settings_map
+                    .get(&project_id)
+                    .cloned()
+                    .map(|mut ps| {
                         ps.github_pat_id = Some(record.id.clone());
                         ps.github_token_last4 = None;
-                        db.save_project_settings(project_id, ps)?;
-                    }
-                    db.delete_project_secret(project_id, &key)?;
-                    Ok(())
-                },
-            ) {
-                Ok(()) => {
-                    report.migrated_names.push(name);
-                    migrated_raw_pairs.push(("internal".to_owned(), trimmed));
+                        ps
+                    });
+                if let Some(ps) = &updated {
+                    db.save_project_settings(project_id, ps)?;
                 }
-                Err(_) => {
-                    had_value_bearing_failure = true;
+                db.delete_project_secret(project_id, &key)?;
+                Ok(updated)
+            },
+        ) {
+            Ok(updated) => {
+                if let Some(ps) = updated {
+                    project_settings_map.insert(project_id, ps);
                 }
+                report.migrated_names.push(name);
+            }
+            Err(err) => {
+                log::warn!("secrets.migration.item_failed name={name:?} err={err}");
+                had_value_bearing_failure = true;
             }
         }
     }
@@ -304,6 +363,28 @@ pub fn migrate_plaintext_secrets(
         if secret_vars.is_empty() {
             continue;
         }
+        let kind = SecretKind::Env {
+            scope: EnvScope::Project(p.id),
+            exposure: Exposure::AgentAndSteps,
+        };
+        // Env names taken in this project, ignoring case: its env secrets and its plain
+        // variables. App secrets don't count (a project secret overrides one), and neither do
+        // the secret variables still to migrate, so the first of two sharing a name keeps it.
+        let project_secrets: Vec<SecretRecord> = db
+            .list_secrets()?
+            .into_iter()
+            .filter(|r| r.project_id() == Some(p.id))
+            .collect();
+        let mut taken: BTreeSet<String> = project_secrets
+            .iter()
+            .map(|r| r.name.to_ascii_lowercase())
+            .chain(
+                ps.env_vars
+                    .iter()
+                    .filter(|v| !v.is_secret)
+                    .map(|v| v.key.to_ascii_lowercase()),
+            )
+            .collect();
         for ev in secret_vars {
             let trimmed = ev.value.trim().to_owned();
             if trimmed.is_empty() {
@@ -313,27 +394,33 @@ pub fn migrate_plaintext_secrets(
                 }
                 continue;
             }
-            let var_name = if factory_secrets::validate_env_name(&ev.key).is_ok() {
-                ev.key.clone()
-            } else {
-                sanitize_env_segment(&ev.key)
-            };
-            let record = SecretRecord {
-                id: new_secret_id(),
-                name: var_name.clone(),
-                kind: SecretKind::Env {
-                    scope: EnvScope::Project(p.id),
-                    exposure: Exposure::AgentAndSteps,
+            let base_name = env_secret_base_name(&ev.key);
+            let record = match left_behind_row(
+                &project_secrets,
+                &kind,
+                &base_name,
+                MIGRATED_ENV_DESCRIPTION,
+            ) {
+                Some(row) => SecretRecord {
+                    updated_at: now,
+                    ..row
                 },
-                source: SecretSource::Keychain,
-                state: SecretState::NeedsValue,
-                description: "Migrated from project secret variable".to_owned(),
-                preview: None,
-                created_at: now,
-                updated_at: now,
-                last_used_at: None,
+                None => SecretRecord {
+                    id: new_secret_id(),
+                    // Taken names get a number, which the notice reports: agents and steps
+                    // now see the variable under it.
+                    name: unique_env_name(&base_name, &taken),
+                    kind: kind.clone(),
+                    source: SecretSource::Keychain,
+                    state: SecretState::NeedsValue,
+                    description: MIGRATED_ENV_DESCRIPTION.to_owned(),
+                    preview: None,
+                    created_at: now,
+                    updated_at: now,
+                    last_used_at: None,
+                },
             };
-            let secret_val = SecretString::from(trimmed.clone());
+            let secret_val = SecretString::from(trimmed);
             match atomic_migrate_keychain_secret(
                 db,
                 store,
@@ -342,24 +429,36 @@ pub fn migrate_plaintext_secrets(
                 &secret_val,
                 Some(&p.name),
                 || {
-                    if let Some(cur) = project_settings_map.get_mut(&p.id) {
+                    let updated = project_settings_map.get(&p.id).cloned().map(|mut cur| {
                         cur.env_vars.retain(|v| v.id != ev.id);
+                        cur
+                    });
+                    if let Some(cur) = &updated {
                         db.save_project_settings(p.id, cur)?;
                     }
-                    Ok(())
+                    Ok(updated)
                 },
             ) {
-                Ok(()) => {
-                    all_taken_lower.insert(var_name.to_ascii_lowercase());
-                    report
-                        .migrated_names
-                        .push(format!("{var_name} ({})", p.name));
-                    report
-                        .agent_and_steps_for_review
-                        .push(format!("{var_name} ({})", p.name));
-                    migrated_raw_pairs.push((var_name, trimmed));
+                Ok(updated) => {
+                    if let Some(cur) = updated {
+                        project_settings_map.insert(p.id, cur);
+                    }
+                    taken.insert(record.name.to_ascii_lowercase());
+                    let label = format!("{} ({})", record.name, p.name);
+                    if record.name != ev.key {
+                        report
+                            .renamed_env_secrets
+                            .push(format!("{} → {label}", ev.key));
+                    }
+                    report.migrated_names.push(label.clone());
+                    report.agent_and_steps_for_review.push(label);
                 }
-                Err(_) => {
+                Err(err) => {
+                    log::warn!(
+                        "secrets.migration.item_failed name={:?} project_id={} err={err}",
+                        record.name,
+                        p.id
+                    );
                     had_value_bearing_failure = true;
                 }
             }
@@ -371,17 +470,12 @@ pub fn migrate_plaintext_secrets(
     // -----------------------------------------------------------------------------------------
     // MCP servers come only from each repository's file now, so these lists are dropped rather
     // than migrated: saving no longer writes them. Credentials written in them (disabled
-    // servers included) were plaintext in SQLite, so they're scrubbed from transcripts and the
-    // notice names their servers.
+    // servers included) were plaintext in SQLite, so they were scrubbed from transcripts above
+    // and the notice names their servers.
     let user_mcp_servers = std::mem::take(&mut prefs.modules.legacy_mcp_servers);
     if !user_mcp_servers.is_empty() {
         for server in &user_mcp_servers {
-            note_removed_mcp_server(
-                server,
-                server.name.clone(),
-                &mut report,
-                &mut migrated_raw_pairs,
-            );
+            note_removed_mcp_server(server, server.name.clone(), &mut report);
         }
         prefs_dirty = true;
     }
@@ -394,31 +488,13 @@ pub fn migrate_plaintext_secrets(
             continue;
         }
         for server in &servers {
-            note_removed_mcp_server(
-                server,
-                format!("{} ({})", server.name, p.name),
-                &mut report,
-                &mut migrated_raw_pairs,
-            );
+            note_removed_mcp_server(server, format!("{} ({})", server.name, p.name), &mut report);
         }
         db.save_project_settings(p.id, ps)?;
     }
 
     if prefs_dirty {
         db.save_preferences(&prefs)?;
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // Step 6: Structured JSON transcript scrubbing (valid JSON preserved!)
-    // -----------------------------------------------------------------------------------------
-    if !migrated_raw_pairs.is_empty() {
-        let redactor = SecretRedactor::from_raw_pairs(migrated_raw_pairs.clone());
-        if !redactor.is_empty() {
-            report.scrubbed_records = db.scrub_persisted_transcripts(&redactor)?;
-        }
-        for (_, mut v) in migrated_raw_pairs {
-            v.zeroize();
-        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -440,22 +516,35 @@ pub fn migrate_plaintext_secrets(
 }
 
 /// Per-item atomic migration rule (§11):
-/// insert `needs_value` -> write & verify Keychain -> in one SQLite operation mark `ready` + clear plaintext.
-fn atomic_migrate_keychain_secret(
+/// insert `needs_value` -> write & verify Keychain -> in one SQLite transaction mark `ready` +
+/// clear plaintext (`clear_source`, whose result is returned).
+///
+/// A `record` already in the database (one an interrupted run left behind) is filled in rather
+/// than inserted. When the transaction fails, a row inserted here and its Keychain item are
+/// deleted again, so the plaintext stays where it was for the next launch to migrate afresh.
+fn atomic_migrate_keychain_secret<T>(
     db: &ProjectDatabase,
     store: &dyn SecretStore,
     db_instance_id: &str,
     record: &SecretRecord,
     value: &SecretString,
     project_name: Option<&str>,
-    clear_source: impl FnOnce() -> Result<(), StorageError>,
-) -> Result<(), StorageError> {
-    db.insert_secret_row(record)?;
+    clear_source: impl FnOnce() -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    let inserted = db.get_secret(&record.id)?.is_none();
+    if inserted {
+        db.insert_secret_row(record)?;
+    }
     let account_key = keychain_account_key(db_instance_id, &record.id);
     let label = keychain_item_label(record, project_name);
     if let Err(err) = write_and_verify(store, &account_key, &label, value) {
         // Roll back the `needs_value` row and leave plaintext untouched for retry.
-        let _ = db.delete_secret_row_only(&record.id);
+        if inserted && let Err(rollback) = db.delete_secret_row_only(&record.id) {
+            log::warn!(
+                "secrets.migration.rollback_failed secret_id={} err={rollback}",
+                record.id
+            );
+        }
         return Err(StorageError::Secret(err.to_string()));
     }
     let preview = {
@@ -465,9 +554,65 @@ fn atomic_migrate_keychain_secret(
     let mut ready = record.clone();
     ready.state = SecretState::Ready;
     ready.preview = preview;
-    db.update_secret_row(&ready)?;
-    clear_source()?;
-    Ok(())
+    let outcome = db.in_transaction(|| {
+        db.update_secret_row(&ready)?;
+        clear_source()
+    });
+    // Deleting through a tombstone, so the launch sweep removes the Keychain item if this can't.
+    if outcome.is_err()
+        && inserted
+        && let Err(rollback) = db.delete_secret(store, &record.id)
+    {
+        log::warn!(
+            "secrets.migration.rollback_failed secret_id={} err={rollback}",
+            record.id
+        );
+    }
+    outcome
+}
+
+/// The `needs_value` Keychain row of `kind` named `name` and described as `description` that a
+/// run of this migration stopped partway (say, quit at a Keychain prompt) left behind, if
+/// there is one. Its plaintext source is still there, so the item it was made for gets its
+/// value now, in it, instead of a second row that would take its name.
+fn left_behind_row(
+    secrets: &[SecretRecord],
+    kind: &SecretKind,
+    name: &str,
+    description: &str,
+) -> Option<SecretRecord> {
+    secrets
+        .iter()
+        .find(|r| {
+            r.kind == *kind
+                && r.name == name
+                && r.description == description
+                && r.state == SecretState::NeedsValue
+                && matches!(r.source, SecretSource::Keychain)
+        })
+        .cloned()
+}
+
+/// The env secret name for a project variable's `key`: the key itself when it's a valid name,
+/// otherwise its sanitized form.
+fn env_secret_base_name(key: &str) -> String {
+    if factory_secrets::validate_env_name(key).is_ok() {
+        key.to_owned()
+    } else {
+        sanitize_env_segment(key)
+    }
+}
+
+/// `base`, or the first of `base_2`, `base_3`, … not in `taken` (lowercase names) when
+/// `base` is.
+fn unique_env_name(base: &str, taken: &BTreeSet<String>) -> String {
+    if !taken.contains(&base.to_ascii_lowercase()) {
+        return base.to_owned();
+    }
+    (2..)
+        .map(|n| format!("{base}_{n}"))
+        .find(|candidate| !taken.contains(&candidate.to_ascii_lowercase()))
+        .expect("an unused name exists")
 }
 
 /// The credentials written straight into one of Bruk's removed MCP servers, as
@@ -494,29 +639,30 @@ fn inline_mcp_secrets(server: &McpServerDef) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Notes one of Bruk's removed MCP servers: its inline credentials are scrubbed from
-/// transcripts, and when it had any, `label` goes in the rotation notice.
-fn note_removed_mcp_server(
-    server: &McpServerDef,
-    label: String,
-    report: &mut MigrationReport,
-    raw_pairs: &mut Vec<(String, String)>,
-) {
-    let secrets = inline_mcp_secrets(server);
-    if secrets.is_empty() {
-        return;
+/// The inline credentials of one of Bruk's removed MCP servers, labelled for the transcript
+/// redactor as `<SERVER>_<FIELD>`.
+fn removed_mcp_server_secrets(server: &McpServerDef) -> Vec<(String, String)> {
+    inline_mcp_secrets(server)
+        .into_iter()
+        .map(|(key, raw)| {
+            (
+                format!(
+                    "{}_{}",
+                    sanitize_env_segment(&server.name),
+                    sanitize_env_segment(&key)
+                ),
+                raw,
+            )
+        })
+        .collect()
+}
+
+/// Puts `label` in the rotation notice when one of Bruk's removed MCP servers had credentials
+/// written in it.
+fn note_removed_mcp_server(server: &McpServerDef, label: String, report: &mut MigrationReport) {
+    if !inline_mcp_secrets(server).is_empty() {
+        report.removed_mcp_servers.push(label);
     }
-    for (key, raw) in secrets {
-        raw_pairs.push((
-            format!(
-                "{}_{}",
-                sanitize_env_segment(&server.name),
-                sanitize_env_segment(&key)
-            ),
-            raw,
-        ));
-    }
-    report.removed_mcp_servers.push(label);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -573,7 +719,7 @@ mod tests {
     use super::*;
     use factory_chat::{ChatEntry, ChatSession, ChatWorkspace};
     use factory_config::{
-        AppPreferences, ProjectSettings,
+        AppPreferences, ProjectEnvVar, ProjectSettings,
         mcp::{McpServerDef, McpTransport},
     };
     use factory_secrets::{
@@ -744,6 +890,293 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    fn project_env_kind(project_id: ProjectId) -> SecretKind {
+        SecretKind::Env {
+            scope: EnvScope::Project(project_id),
+            exposure: Exposure::AgentAndSteps,
+        }
+    }
+
+    fn stored_value(db: &ProjectDatabase, store: &MemoryStore, secret_id: &str) -> String {
+        let account_key = keychain_account_key(&db.ensure_db_instance_id().unwrap(), secret_id);
+        store
+            .get(&account_key)
+            .unwrap()
+            .unwrap()
+            .expose_secret()
+            .to_owned()
+    }
+
+    #[test]
+    fn env_secrets_with_taken_or_invalid_names_move_under_reported_names_and_cleanup_runs() {
+        let temp = TempDir::new().unwrap();
+        let db = ProjectDatabase::open(temp.path().join("bruk.db")).unwrap();
+        let store = MemoryStore::new();
+        let project = db.register_project("api", "/tmp/api", "main", "").unwrap();
+        db.save_preferences(&AppPreferences::empty()).unwrap();
+
+        // A project secret saved while the old variable of that name still waited to migrate.
+        let existing = db
+            .create_keychain_secret(
+                &store,
+                SecretRecord::new_keychain("STRIPE_SECRET_KEY", project_env_kind(project.id), 100),
+                &SecretString::from("sk_live_saved_by_the_user_1".to_owned()),
+                Some("api"),
+            )
+            .unwrap();
+        let mut settings = ProjectSettings::empty("api", "/tmp/api", "main");
+        settings
+            .add_env_var("STRIPE_SECRET_KEY", "sk_live_old_variable_value_2", true)
+            .unwrap();
+        settings
+            .add_env_var("stripe-webhook", "whsec_old_variable_value_3", true)
+            .unwrap();
+        settings
+            .add_env_var("DEPLOY_TOKEN", "plain-value", false)
+            .unwrap();
+        // A secret variable sharing a plain one's name, as hand-edited settings can have.
+        settings.env_vars.push(ProjectEnvVar {
+            id: 99,
+            key: "deploy_token".to_owned(),
+            value: "dt_old_variable_value_4".to_owned(),
+            is_secret: true,
+        });
+        db.save_project_settings(project.id, &settings).unwrap();
+
+        let report = migrate_plaintext_secrets(&db, &store, false, true).unwrap();
+        assert!(
+            report.disk_cleanup_completed,
+            "a taken name no longer holds the cleanup up"
+        );
+        assert_eq!(
+            report.renamed_env_secrets,
+            [
+                "STRIPE_SECRET_KEY → STRIPE_SECRET_KEY_2 (api)",
+                "stripe-webhook → STRIPE_WEBHOOK (api)",
+                "deploy_token → deploy_token_2 (api)",
+            ]
+        );
+        assert!(
+            report
+                .rotation_notice_body()
+                .contains("stripe-webhook → STRIPE_WEBHOOK (api)")
+        );
+        assert_eq!(
+            report.agent_and_steps_for_review,
+            [
+                "STRIPE_SECRET_KEY_2 (api)",
+                "STRIPE_WEBHOOK (api)",
+                "deploy_token_2 (api)"
+            ]
+        );
+
+        // The secret already there keeps its name and value.
+        let kept = db.get_secret(&existing.id).unwrap().unwrap();
+        assert_eq!(kept.name, "STRIPE_SECRET_KEY");
+        assert_eq!(
+            stored_value(&db, &store, &existing.id),
+            "sk_live_saved_by_the_user_1"
+        );
+        let moved: BTreeMap<String, String> = db
+            .list_secrets()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.id != existing.id)
+            .map(|r| {
+                assert_eq!(r.state, SecretState::Ready);
+                let value = stored_value(&db, &store, &r.id);
+                (r.name, value)
+            })
+            .collect();
+        assert_eq!(
+            moved,
+            [
+                ("STRIPE_SECRET_KEY_2", "sk_live_old_variable_value_2"),
+                ("STRIPE_WEBHOOK", "whsec_old_variable_value_3"),
+                ("deploy_token_2", "dt_old_variable_value_4"),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .into_iter()
+            .collect()
+        );
+        let left = db.load_project_settings(project.id).unwrap().unwrap();
+        assert_eq!(
+            left.env_vars
+                .iter()
+                .map(|v| v.key.as_str())
+                .collect::<Vec<_>>(),
+            ["DEPLOY_TOKEN"]
+        );
+    }
+
+    #[test]
+    fn a_secret_an_interrupted_run_left_needing_a_value_gets_it_and_keeps_its_name() {
+        let temp = TempDir::new().unwrap();
+        let db = ProjectDatabase::open(temp.path().join("bruk.db")).unwrap();
+        let store = MemoryStore::new();
+        let project = db.register_project("api", "/tmp/api", "main", "").unwrap();
+        db.save_preferences(&AppPreferences::empty()).unwrap();
+        db.save_project_secret(project.id, "github_pat", "ghp_left_behind_token_1234")
+            .unwrap();
+        let mut settings = ProjectSettings::empty("api", "/tmp/api", "main");
+        settings
+            .add_env_var("STRIPE_SECRET_KEY", "sk_live_left_behind_value_5", true)
+            .unwrap();
+        db.save_project_settings(project.id, &settings).unwrap();
+
+        // The rows a run quit at the Keychain prompt left, before either value was written.
+        let left_behind = |name: &str, kind: SecretKind, description: &str| {
+            let row = SecretRecord {
+                id: new_secret_id(),
+                name: name.to_owned(),
+                kind,
+                source: SecretSource::Keychain,
+                state: SecretState::NeedsValue,
+                description: description.to_owned(),
+                preview: None,
+                created_at: 50,
+                updated_at: 50,
+                last_used_at: None,
+            };
+            db.insert_secret_row(&row).unwrap();
+            row
+        };
+        let env_row = left_behind(
+            "STRIPE_SECRET_KEY",
+            project_env_kind(project.id),
+            MIGRATED_ENV_DESCRIPTION,
+        );
+        let pat_row = left_behind(
+            "GitHub PAT (api)",
+            SecretKind::Internal {
+                purpose: InternalPurpose::GitHubPat,
+            },
+            "Migrated GitHub PAT for api",
+        );
+
+        let report = migrate_plaintext_secrets(&db, &store, false, true).unwrap();
+        assert!(report.disk_cleanup_completed);
+        assert!(report.renamed_env_secrets.is_empty());
+        assert_eq!(db.list_secrets().unwrap().len(), 2);
+        for (row, value) in [
+            (&env_row, "sk_live_left_behind_value_5"),
+            (&pat_row, "ghp_left_behind_token_1234"),
+        ] {
+            let filled = db.get_secret(&row.id).unwrap().unwrap();
+            assert_eq!(
+                (filled.name.as_str(), filled.state),
+                (row.name.as_str(), SecretState::Ready)
+            );
+            assert_eq!(stored_value(&db, &store, &row.id), value);
+        }
+        let settings = db.load_project_settings(project.id).unwrap().unwrap();
+        assert_eq!(settings.github_pat_id.as_deref(), Some(pat_row.id.as_str()));
+        assert!(settings.env_vars.is_empty());
+    }
+
+    #[test]
+    fn transcripts_lose_a_value_that_fails_to_move_and_the_next_run_moves_it() {
+        let temp = TempDir::new().unwrap();
+        let db = ProjectDatabase::open(temp.path().join("bruk.db")).unwrap();
+        let store = MemoryStore::new();
+        let project = db.register_project("api", "/tmp/api", "main", "").unwrap();
+        db.save_preferences(&AppPreferences::empty()).unwrap();
+        let mut settings = ProjectSettings::empty("api", "/tmp/api", "main");
+        settings
+            .add_env_var("STRIPE_SECRET_KEY", "sk_live_unmoved_value_123456", true)
+            .unwrap();
+        db.save_project_settings(project.id, &settings).unwrap();
+        let mut chat = ChatSession::new(
+            "chat-1".to_owned(),
+            project.id,
+            "api".to_owned(),
+            ProviderKind::Claude,
+            None,
+            None,
+            ProjectSandboxMode::WorkspaceWrite,
+            100,
+        );
+        chat.entries.push(ChatEntry::Assistant {
+            text: "Using sk_live_unmoved_value_123456 now".to_owned(),
+            streaming: false,
+        });
+        db.save_chat_session(&chat).unwrap();
+
+        store.inject_next_set_error(SecretError::Locked);
+        let report = migrate_plaintext_secrets(&db, &store, false, true).unwrap();
+        assert!(!report.disk_cleanup_completed);
+        assert!(report.migrated_names.is_empty());
+        // The value stays where it was, with no secret made for it...
+        assert!(db.list_secrets().unwrap().is_empty());
+        let kept = db.load_project_settings(project.id).unwrap().unwrap();
+        assert_eq!(kept.env_vars[0].value, "sk_live_unmoved_value_123456");
+        // ...but no transcript still has it.
+        let ChatEntry::Assistant { text, .. } = &db.list_chat_sessions().unwrap()[0].entries[0]
+        else {
+            panic!("expected assistant entry");
+        };
+        assert_eq!(text, "Using [secret:STRIPE_SECRET_KEY] now");
+
+        let retry = migrate_plaintext_secrets(&db, &store, false, true).unwrap();
+        assert!(retry.disk_cleanup_completed);
+        assert_eq!(retry.migrated_names, ["STRIPE_SECRET_KEY (api)"]);
+        assert!(
+            db.load_project_settings(project.id)
+                .unwrap()
+                .unwrap()
+                .env_vars
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_secret_whose_source_fails_to_clear_is_undone_with_what_the_clearing_wrote() {
+        let temp = TempDir::new().unwrap();
+        let db = ProjectDatabase::open(temp.path().join("bruk.db")).unwrap();
+        let store = MemoryStore::new();
+        let project = db.register_project("api", "/tmp/api", "main", "").unwrap();
+        let mut settings = ProjectSettings::empty("api", "/tmp/api", "main");
+        settings
+            .add_env_var("API_TOKEN", "tok_plaintext_value_123456", true)
+            .unwrap();
+        db.save_project_settings(project.id, &settings).unwrap();
+        let record = SecretRecord {
+            id: new_secret_id(),
+            name: "API_TOKEN".to_owned(),
+            kind: project_env_kind(project.id),
+            source: SecretSource::Keychain,
+            state: SecretState::NeedsValue,
+            description: MIGRATED_ENV_DESCRIPTION.to_owned(),
+            preview: None,
+            created_at: 100,
+            updated_at: 100,
+            last_used_at: None,
+        };
+
+        let outcome = atomic_migrate_keychain_secret(
+            &db,
+            &store,
+            &db.ensure_db_instance_id().unwrap(),
+            &record,
+            &SecretString::from("tok_plaintext_value_123456".to_owned()),
+            Some("api"),
+            || -> Result<(), StorageError> {
+                db.save_project_settings(
+                    project.id,
+                    &ProjectSettings::empty("api", "/tmp/api", "main"),
+                )?;
+                Err(StorageError::Secret("disk full".to_owned()))
+            },
+        );
+
+        assert!(outcome.is_err());
+        assert!(db.get_secret(&record.id).unwrap().is_none());
+        assert!(store.is_empty(), "the Keychain copy is deleted too");
+        assert!(db.list_tombstones().unwrap().is_empty());
+        let settings = db.load_project_settings(project.id).unwrap().unwrap();
+        assert_eq!(settings.env_vars[0].value, "tok_plaintext_value_123456");
     }
 
     #[test]

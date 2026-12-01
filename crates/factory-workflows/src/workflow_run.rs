@@ -43,13 +43,14 @@ impl RunExecutionState {
 }
 
 /// Lifecycle state of an individual step card in the run pipeline strip.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStepStatus {
     Done,
     Running,
     Paused,
     NeedsApproval,
+    #[default]
     Queued,
     Failed,
     Stopped,
@@ -140,7 +141,8 @@ pub enum StepTranscriptEntry {
 }
 
 /// Agent and execution sandbox metadata shown in the right-hand step inspector.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StepAgentInfo {
     pub agent_name: String,
     pub agent_scope: Option<String>,
@@ -152,7 +154,8 @@ pub struct StepAgentInfo {
 }
 
 /// Git checkout / worktree metadata shown in the right-hand step inspector.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StepGitInfo {
     pub mode_badge: String,
     pub machine: String,
@@ -162,7 +165,8 @@ pub struct StepGitInfo {
 }
 
 /// Timing, loop attempt, and token usage metrics for a single step.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StepProgressInfo {
     pub loop_label: Option<String>,
     pub exit_when: Option<String>,
@@ -184,8 +188,10 @@ pub struct StepOutputChip {
     pub pending: bool,
 }
 
-/// Complete detail model for one step in a workflow run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Complete detail model for one step in a workflow run. A field missing from a saved run
+/// takes its default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RunStepDetail {
     pub number: usize,
     pub title: String,
@@ -205,7 +211,8 @@ pub struct RunStepDetail {
 pub use factory_types::{DiffFileChange, DiffLine, DiffLineKind};
 
 /// One file row shown in the Coverage module tab.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CoverageFileRow {
     pub path: String,
     pub statements_tenths_pct: u16,
@@ -214,8 +221,10 @@ pub struct CoverageFileRow {
     pub status: String,
 }
 
-/// Budget Guard module widget state in the inspector.
+/// Budget Guard module widget state in the inspector. A field missing from a saved run takes
+/// its value from [`BudgetGuardState::default`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BudgetGuardState {
     pub spent_cents: u64,
     pub limit_cents: u64,
@@ -223,11 +232,22 @@ pub struct BudgetGuardState {
     /// Some of `spent_cents` was worked out from list prices rather than billed: an agent
     /// module marked its usage `cost_is_estimate`, as Claude's does on a subscription, or Bruk
     /// estimated it from its price list for an agent that reports only tokens.
-    #[serde(default)]
     pub cost_is_estimate: bool,
     /// How much of `spent_cents` was worked out from list prices.
-    #[serde(default)]
     pub estimated_cents: u64,
+}
+
+impl Default for BudgetGuardState {
+    /// Nothing spent against the default per-run budget of $5.00, pausing when it's reached.
+    fn default() -> Self {
+        Self {
+            spent_cents: 0,
+            limit_cents: 500,
+            pause_when_reached: true,
+            cost_is_estimate: false,
+            estimated_cents: 0,
+        }
+    }
 }
 
 impl BudgetGuardState {
@@ -271,7 +291,11 @@ pub enum WorkflowRunError {
 }
 
 /// Complete state of the detailed Workflow Run page (`02 Main.png`).
+///
+/// A field missing from a saved run takes its value from [`WorkflowRunViewData::default`], so
+/// a run saved by an older or newer Bruk still loads with everything it has.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WorkflowRunViewData {
     pub project_name: String,
     pub workflow_name: String,
@@ -293,6 +317,13 @@ pub struct WorkflowRunViewData {
     pub budget_guard: BudgetGuardState,
 }
 
+impl Default for WorkflowRunViewData {
+    /// The empty view of no project or workflow ([`WorkflowRunViewData::empty`]).
+    fn default() -> Self {
+        Self::empty("", "")
+    }
+}
+
 impl WorkflowRunViewData {
     /// Clean empty workflow run view state when no run exists yet.
     pub fn empty(project_name: &str, workflow_name: &str) -> Self {
@@ -312,13 +343,7 @@ impl WorkflowRunViewData {
             steps: Vec::new(),
             diffs: Vec::new(),
             coverage: Vec::new(),
-            budget_guard: BudgetGuardState {
-                spent_cents: 0,
-                limit_cents: 500,
-                pause_when_reached: true,
-                cost_is_estimate: false,
-                estimated_cents: 0,
-            },
+            budget_guard: BudgetGuardState::default(),
         }
     }
 
@@ -1183,6 +1208,68 @@ mod tests {
             (0, "$0.84".to_owned())
         );
         assert_eq!(saved.estimate_note(), None);
+    }
+
+    #[test]
+    fn a_saved_run_missing_fields_loads_with_defaults_for_them() {
+        // A run saved without the fields added since, or with ones a later Bruk dropped.
+        let saved: WorkflowRunViewData = serde_json::from_value(serde_json::json!({
+            "project_name": "api",
+            "workflow_name": "Fix issue",
+            "run_number": 7,
+            "execution_state": "succeeded",
+            "steps": [{
+                "number": 1,
+                "title": "Fix",
+                "status": "done",
+                "agent": { "agent_name": "fixer" },
+                "transcript": [{ "kind": "notice", "message": "Kept going" }]
+            }],
+            "diffs": [{ "path": "src/lib.rs", "additions": 3 }],
+            "coverage": [{ "path": "src/lib.rs", "statements_tenths_pct": 942 }],
+            "budget_guard": { "spent_cents": 84 }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            (saved.project_name.as_str(), saved.workflow_name.as_str()),
+            ("api", "Fix issue")
+        );
+        assert_eq!(saved.run_number, 7);
+        assert_eq!(saved.execution_state, RunExecutionState::Succeeded);
+        assert_eq!(saved.total_elapsed, "0:00");
+        assert_eq!(saved.active_modules_count, 0);
+
+        let step = &saved.steps[0];
+        assert_eq!((step.number, step.status), (1, RunStepStatus::Done));
+        assert_eq!(step.agent.agent_name, "fixer");
+        assert_eq!(step.agent.provider, "");
+        assert_eq!(step.git, StepGitInfo::default());
+        assert!(step.outputs.is_empty() && step.next_callout.is_none());
+        assert_eq!(step.transcript.len(), 1);
+
+        assert_eq!(saved.diffs[0].path, "src/lib.rs");
+        assert_eq!((saved.diffs[0].additions, saved.diffs[0].deletions), (3, 0));
+        assert!(saved.diffs[0].lines.is_empty());
+        assert_eq!(saved.coverage[0].statements_tenths_pct, 942);
+        assert_eq!(saved.coverage[0].status, "");
+        assert_eq!(
+            saved.budget_guard,
+            BudgetGuardState {
+                spent_cents: 84,
+                ..BudgetGuardState::default()
+            }
+        );
+        assert_eq!(saved.budget_guard.formatted_limit(), "$5.00");
+
+        // A step saved without its status reads as not run.
+        let step: RunStepDetail =
+            serde_json::from_value(serde_json::json!({ "title": "Later" })).unwrap();
+        assert_eq!(step.status, RunStepStatus::Queued);
+
+        // An empty object is the empty view.
+        let empty: WorkflowRunViewData = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, WorkflowRunViewData::empty("", ""));
     }
 
     #[test]

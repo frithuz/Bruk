@@ -316,8 +316,10 @@ pub struct DiffLine {
     pub text: String,
 }
 
-/// One modified file shown in a run's or chat's Diff tab.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One modified file shown in a run's or chat's Diff tab. A field missing from a saved run
+/// takes its default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DiffFileChange {
     pub path: String,
     pub additions: usize,

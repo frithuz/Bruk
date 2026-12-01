@@ -895,8 +895,14 @@ impl AppState {
                             || settings.git_remote != before_remote)
                             && let Some(db_arc) = db.as_ref()
                             && let Ok(guard) = db_arc.lock()
+                            && let Err(err) = guard.save_project_settings(project.id, &settings)
                         {
-                            let _ = guard.save_project_settings(project.id, &settings);
+                            log::error!(
+                                target: "bruk::storage",
+                                "db.save_project_settings_failed project_id={} project={:?} err={err}",
+                                project.id,
+                                project.name
+                            );
                         }
                     }
                     let git_remote_ms = t_git.elapsed().as_secs_f64() * 1000.0;
@@ -1523,8 +1529,7 @@ impl AppState {
             && let Some(db_arc) = self.db.as_ref()
             && let Ok(db) = db_arc.lock()
         {
-            let _ = db.flush_secret_last_used(&last_used);
-            let _ = db.mark_secrets_needs_value(&needs_value);
+            save_secret_resolver_updates(&db, &last_used, &needs_value);
             if let Ok(records) = db.list_secrets() {
                 self.secrets = records;
             }
@@ -1544,8 +1549,7 @@ impl AppState {
         if let Some(db_arc) = self.db.as_ref()
             && let Ok(db) = db_arc.lock()
         {
-            let _ = db.flush_secret_last_used(&last_used);
-            let _ = db.mark_secrets_needs_value(&needs_value);
+            save_secret_resolver_updates(&db, &last_used, &needs_value);
             if let Ok(records) = db.list_secrets() {
                 self.secrets = records;
             }
@@ -2460,7 +2464,10 @@ pub fn set_demo_mode(enabled: bool) {
         {
             let mut to_save = base_prefs;
             to_save.demo_mode = enabled;
-            let _ = guard.save_preferences(&to_save);
+            if let Err(err) = guard.save_preferences(&to_save) {
+                log::error!(target: "bruk::storage", "db.save_preferences_failed err={err}");
+                next.preferences_error = Some(format!("Could not save preferences: {err}"));
+            }
         }
 
         appearance_to_apply = Some(next.preferences.appearance.clone());
@@ -3002,8 +3009,12 @@ fn register_project_with_branch(name: &str, path: &str, default_branch: &str) ->
                         || !initial_settings.git_remote.trim().is_empty())
                     && let Some(db_arc) = s.db.as_ref()
                     && let Ok(db) = db_arc.lock()
+                    && let Err(err) = db.save_project_settings(id, &initial_settings)
                 {
-                    let _ = db.save_project_settings(id, &initial_settings);
+                    log::error!(
+                        target: "bruk::storage",
+                        "db.save_project_settings_failed project_id={id} project={saved_name:?} err={err}"
+                    );
                 }
                 let initial_queue = if demo {
                     ProjectWorkQueue::for_project(&saved_name)
@@ -3018,8 +3029,12 @@ fn register_project_with_branch(name: &str, path: &str, default_branch: &str) ->
                     && !initial_queue.repo_slug.trim().is_empty()
                     && let Some(db_arc) = s.db.as_ref()
                     && let Ok(db) = db_arc.lock()
+                    && let Err(err) = db.save_project_work_queue(id, &initial_queue)
                 {
-                    let _ = db.save_project_work_queue(id, &initial_queue);
+                    log::error!(
+                        target: "bruk::storage",
+                        "db.save_work_queue_failed project_id={id} project={saved_name:?} err={err}"
+                    );
                 }
                 s.work_queues
                     .entry(saved_name.clone())
@@ -3138,8 +3153,10 @@ pub fn remove_project(id: ProjectId) {
                 s.status_message = Some(message);
                 return;
             }
-            if s.db_path_change_pending.is_none() {
-                let _ = db.sweep_secret_tombstones(s.secret_store.as_ref(), false);
+            if s.db_path_change_pending.is_none()
+                && let Err(err) = db.sweep_secret_tombstones(s.secret_store.as_ref(), false)
+            {
+                log::warn!(target: "bruk::secrets", "secrets.sweep_tombstones_failed err={err}");
             }
         }
         s.refresh_secrets_state();
@@ -3210,6 +3227,29 @@ fn chat_turn_is_active(chat_id: &str) -> bool {
         .is_ok_and(|reg| reg.active.contains_key(chat_id))
 }
 
+/// Saves when secrets were last used and which ones need a value again, as the resolver
+/// gathered them. What fails to save is logged and dropped; a later use records it again.
+fn save_secret_resolver_updates(
+    db: &ProjectDatabase,
+    last_used: &BTreeMap<SecretId, i64>,
+    needs_value: &[SecretId],
+) {
+    if let Err(err) = db.flush_secret_last_used(last_used) {
+        log::warn!(
+            target: "bruk::storage",
+            "db.save_secret_last_used_failed count={} err={err}",
+            last_used.len()
+        );
+    }
+    if let Err(err) = db.mark_secrets_needs_value(needs_value) {
+        log::warn!(
+            target: "bruk::storage",
+            "db.mark_secrets_needs_value_failed count={} err={err}",
+            needs_value.len()
+        );
+    }
+}
+
 /// Loads persisted chats, settling turns the app quit in the middle of.
 fn load_chat_sessions(db: Option<&Arc<Mutex<ProjectDatabase>>>) -> BTreeMap<String, ChatSession> {
     let Some(guard) = db.and_then(|arc| arc.lock().ok()) else {
@@ -3218,8 +3258,15 @@ fn load_chat_sessions(db: Option<&Arc<Mutex<ProjectDatabase>>>) -> BTreeMap<Stri
     let now = current_unix_seconds();
     let mut sessions = BTreeMap::new();
     for mut session in guard.list_chat_sessions().unwrap_or_default() {
-        if !chat_turn_is_active(&session.id) && session.mark_interrupted(now) {
-            let _ = guard.save_chat_session(&session);
+        if !chat_turn_is_active(&session.id)
+            && session.mark_interrupted(now)
+            && let Err(err) = guard.save_chat_session(&session)
+        {
+            log::error!(
+                target: "bruk::storage",
+                "db.save_chat_session_failed chat_id={} err={err}",
+                session.id
+            );
         }
         sessions.insert(session.id.clone(), session);
     }
@@ -3451,8 +3498,12 @@ impl AppState {
         if let Some(session) = self.chat_sessions.get(chat_id)
             && let Some(db_arc) = self.db.as_ref()
             && let Ok(db) = db_arc.lock()
+            && let Err(err) = db.record_chat_usage(session, usage, now)
         {
-            let _ = db.record_chat_usage(session, usage, now);
+            log::error!(
+                target: "bruk::storage",
+                "db.record_chat_usage_failed chat_id={chat_id} err={err}"
+            );
         }
     }
 
@@ -5163,8 +5214,12 @@ pub fn delete_chat(id: &str) {
         if !s.using_sample_projects
             && let Some(db_arc) = s.db.as_ref()
             && let Ok(db) = db_arc.lock()
+            && let Err(err) = db.delete_chat_session(id)
         {
-            let _ = db.delete_chat_session(id);
+            log::error!(
+                target: "bruk::storage",
+                "db.delete_chat_session_failed chat_id={id} err={err}"
+            );
         }
         let worktree = chat
             .worktree
@@ -11639,7 +11694,12 @@ fn spawn_real_workflow_run(
                         if let Some(db_arc) = s.db.as_ref()
                             && let Ok(db) = db_arc.lock()
                         {
-                            let _ = db.save_workflow_run(&persisted);
+                            if let Err(err) = db.save_workflow_run(&persisted) {
+                                log::error!(
+                                    target: "bruk::storage",
+                                    "db.save_workflow_run_failed run_id={run_id} err={err}"
+                                );
+                            }
                             if let Ok(all_runs) = db.list_all_workflow_runs() {
                                 let chat_usage = db.list_chat_usage().unwrap_or_default();
                                 s.dashboard_dataset =
@@ -12740,14 +12800,27 @@ pub fn toggle_project_exclude_app_secret(secret_id: &str) {
     });
 }
 
+/// Runs the plaintext secrets migration held back while a database path change waited to be
+/// confirmed. What it can't do now it retries at the next launch.
+fn migrate_secrets_after_path_change(db: &ProjectDatabase, store: &dyn SecretStore) {
+    if let Err(err) = migrate_plaintext_secrets(db, store, false, false) {
+        log::error!(target: "bruk::secrets", "secrets.migration_failed err={err}");
+    }
+}
+
 pub fn confirm_database_moved() {
     state().update(|s| {
         let outcome = s.db.as_ref().and_then(|db_arc| {
             db_arc.lock().ok().map(|db| {
                 let res = db.confirm_database_moved();
                 if res.is_ok() {
-                    let _ = migrate_plaintext_secrets(&db, s.secret_store.as_ref(), false, false);
-                    let _ = db.sweep_secret_tombstones(s.secret_store.as_ref(), false);
+                    migrate_secrets_after_path_change(&db, s.secret_store.as_ref());
+                    if let Err(err) = db.sweep_secret_tombstones(s.secret_store.as_ref(), false) {
+                        log::warn!(
+                            target: "bruk::secrets",
+                            "secrets.sweep_tombstones_failed err={err}"
+                        );
+                    }
                 }
                 res
             })
@@ -12785,7 +12858,7 @@ pub fn confirm_database_cloned() {
             db_arc.lock().ok().map(|db| {
                 let res = db.confirm_database_cloned();
                 if res.is_ok() {
-                    let _ = migrate_plaintext_secrets(&db, s.secret_store.as_ref(), false, false);
+                    migrate_secrets_after_path_change(&db, s.secret_store.as_ref());
                 }
                 res
             })
@@ -13090,7 +13163,12 @@ pub fn remove_command_manager(id: &str) {
             && let Ok(db) = db_arc.lock()
         {
             for secret_id in removed_auth {
-                let _ = db.delete_secret(s.secret_store.as_ref(), &secret_id);
+                if let Err(err) = db.delete_secret(s.secret_store.as_ref(), &secret_id) {
+                    log::warn!(
+                        target: "bruk::secrets",
+                        "secrets.delete_failed secret_id={secret_id} err={err}"
+                    );
+                }
             }
         }
         s.secrets_error = None;

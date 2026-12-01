@@ -2,7 +2,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    ffi::OsString,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -57,6 +58,17 @@ const SECRET_STORE_INSTANCE_ID_KEY: &str = "secret_store_instance_id";
 const RETIRED_OPENROUTER_PURPOSE: &str = "open_router_key";
 const SECRET_STORE_LAST_PATH_KEY: &str = "secret_store_last_path";
 
+/// One step in the history of the schema. A database's `PRAGMA user_version` is the number of
+/// steps it has had.
+type SchemaMigration = fn(&ProjectDatabase) -> Result<(), StorageError>;
+
+/// The schema's history, oldest first. Add new steps at the end; never change or reorder the
+/// ones databases may already have had.
+const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
+    ProjectDatabase::create_base_schema,
+    ProjectDatabase::index_workflow_runs,
+];
+
 /// Errors returned when opening or mutating the local SQLite project database.
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -74,6 +86,14 @@ pub enum StorageError {
     Home(#[from] HomeError),
     #[error("failed to create database directory '{path}': {source}")]
     CreateDir {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("'{0}' already exists")]
+    DestinationExists(PathBuf),
+    #[error("failed to write '{path}': {source}")]
+    WriteFile {
         path: PathBuf,
         #[source]
         source: std::io::Error,
@@ -97,9 +117,19 @@ impl ProjectDatabase {
         Self::open(home.database_path())
     }
 
-    /// Copies the database at `source` into a new file at `destination` without modifying
-    /// `source`. Uses `VACUUM INTO`, so pending WAL contents are included.
+    /// Copies the database at `source` into a new file at `destination`, changing neither
+    /// `source` nor a `destination` that already exists.
+    ///
+    /// `source` is opened read-only; one in WAL mode still needs its `-wal` and `-shm` files,
+    /// or a folder SQLite can create them in. `VACUUM INTO` writes a snapshot of it, pending WAL
+    /// contents included, to a `.partial` file beside `destination`. That file is scrubbed of
+    /// what ties it to the source's Keychain items, flushed to disk, and only then renamed to
+    /// `destination`, so a copy that fails or is cut short never leaves a half-written database
+    /// where a Bruk folder's belongs.
     pub fn copy_database(source: &Path, destination: &Path) -> Result<(), StorageError> {
+        if destination.exists() {
+            return Err(StorageError::DestinationExists(destination.to_path_buf()));
+        }
         if let Some(parent) = destination.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -108,28 +138,38 @@ impl ProjectDatabase {
                 source,
             })?;
         }
-        let conn = Connection::open_with_flags(
-            source,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.execute(
-            "VACUUM INTO ?1",
-            params![destination.to_string_lossy().into_owned()],
-        )?;
-        // Clear secret_store_instance_id, secret_store_last_path, and secret_tombstones in the
-        // copied database so a cloned DB cannot mutate or delete the original DB's Keychain items.
-        if let Ok(dest_conn) = Connection::open(destination) {
-            let _ = dest_conn.execute(
-                "DELETE FROM app_settings WHERE key IN (?1, ?2)",
-                params![SECRET_STORE_INSTANCE_ID_KEY, SECRET_STORE_LAST_PATH_KEY],
-            );
-            let _ = dest_conn.execute("DELETE FROM secret_tombstones", []);
-            let _ = dest_conn.execute(
-                "UPDATE secrets SET state = 'needs_value' WHERE detail_json LIKE '%\"source\":\"keychain\"%'",
-                [],
-            );
+        let partial = partial_copy_path(destination);
+        // Left behind by a copy that was cut short; `VACUUM INTO` won't write over it.
+        remove_database_files(&partial)?;
+        let copied = (|| -> Result<(), StorageError> {
+            {
+                let source_conn = Connection::open_with_flags(
+                    source,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                source_conn.execute(
+                    "VACUUM INTO ?1",
+                    params![partial.to_string_lossy().into_owned()],
+                )?;
+            }
+            scrub_copied_database(&partial)?;
+            fs::File::open(&partial)
+                .and_then(|file| file.sync_all())
+                .map_err(|source| StorageError::WriteFile {
+                    path: partial.clone(),
+                    source,
+                })?;
+            fs::rename(&partial, destination).map_err(|source| StorageError::WriteFile {
+                path: destination.to_path_buf(),
+                source,
+            })
+        })();
+        if copied.is_err()
+            && let Err(err) = remove_database_files(&partial)
+        {
+            log::warn!("db.copy_cleanup_failed err={err}");
         }
-        Ok(())
+        copied
     }
 
     /// Opens (creating parent directories and schema if needed) a SQLite database at `path`.
@@ -272,12 +312,79 @@ impl ProjectDatabase {
         }
     }
 
+    /// Sets this connection up and brings the schema up to date. A writer that finds the
+    /// database locked by another (say, a second Bruk) waits up to 5 seconds for it.
     fn init_schema(&self) -> Result<(), StorageError> {
         self.conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
              PRAGMA secure_delete = ON;
-             PRAGMA foreign_keys = ON;
-             CREATE TABLE IF NOT EXISTS projects (
+             PRAGMA foreign_keys = ON;",
+        )?;
+        self.migrate_schema(SCHEMA_MIGRATIONS)
+    }
+
+    /// Brings the schema up to date by running the steps of `migrations` this database hasn't
+    /// had yet, each in its own transaction that also records the `user_version` it leads to.
+    /// A database from a newer Bruk, past the last step known here, is left as it is.
+    fn migrate_schema(&self, migrations: &[SchemaMigration]) -> Result<(), StorageError> {
+        let latest = migrations.len() as i64;
+        let current = self.schema_version()?;
+        if current > latest {
+            log::warn!("db.schema_newer_than_app version={current} latest_known={latest}");
+            return Ok(());
+        }
+        let done = usize::try_from(current).unwrap_or(0);
+        for (version, migrate) in (1..=latest).zip(migrations).skip(done) {
+            let applied = self.in_transaction(|| {
+                // Checked again under the write lock, in case another Bruk opening this
+                // database just ran the step.
+                if self.schema_version()? >= version {
+                    return Ok(false);
+                }
+                migrate(self)?;
+                self.conn.pragma_update(None, "user_version", version)?;
+                Ok(true)
+            })?;
+            if applied {
+                log::info!("db.schema_migrated version={version}");
+            }
+        }
+        Ok(())
+    }
+
+    /// How many schema steps this database has had (`PRAGMA user_version`).
+    fn schema_version(&self) -> Result<i64, StorageError> {
+        Ok(self
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))?)
+    }
+
+    /// Runs `work` in one `BEGIN IMMEDIATE` transaction, committed when it succeeds and rolled
+    /// back when it (or the commit) fails.
+    pub(crate) fn in_transaction<T>(
+        &self,
+        work: impl FnOnce() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let outcome = work().and_then(|value| {
+            self.conn.execute_batch("COMMIT")?;
+            Ok(value)
+        });
+        if outcome.is_err()
+            && let Err(err) = self.conn.execute_batch("ROLLBACK")
+        {
+            log::warn!("db.rollback_failed err={err}");
+        }
+        outcome
+    }
+
+    /// Schema version 1: the tables as they stood when the schema started being versioned.
+    /// Databases from before then (version 0) have some or all of them, possibly without
+    /// later columns, so every statement leaves what already exists alone.
+    fn create_base_schema(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS projects (
                  id             INTEGER PRIMARY KEY AUTOINCREMENT,
                  name           TEXT NOT NULL,
                  root_path      TEXT NOT NULL UNIQUE,
@@ -370,6 +477,19 @@ impl ProjectDatabase {
             "chat_usage",
             "cost_is_estimate",
             "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Ok(())
+    }
+
+    /// Schema version 2: run history in the order it's listed, newest first, across projects
+    /// (`list_all_workflow_runs`) and within one, which also serves the next run number and
+    /// deleting a project's runs with it.
+    fn index_workflow_runs(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS workflow_runs_by_start
+                 ON workflow_runs (started_at DESC, run_number DESC);
+             CREATE INDEX IF NOT EXISTS workflow_runs_by_project
+                 ON workflow_runs (project_id, started_at DESC, run_number DESC);",
         )?;
         Ok(())
     }
@@ -1044,8 +1164,12 @@ impl ProjectDatabase {
         }
         let id = new_db_instance_id();
         self.set_app_setting_raw(SECRET_STORE_INSTANCE_ID_KEY, &id)?;
-        if let Some(path) = self.path() {
-            let _ = self.set_app_setting_raw(SECRET_STORE_LAST_PATH_KEY, &path.to_string_lossy());
+        // Without it, the next path check records the path it finds.
+        if let Some(path) = self.path()
+            && let Err(err) =
+                self.set_app_setting_raw(SECRET_STORE_LAST_PATH_KEY, &path.to_string_lossy())
+        {
+            log::warn!("db.save_last_path_failed err={err}");
         }
         Ok(id)
     }
@@ -1253,7 +1377,12 @@ impl ProjectDatabase {
         let account_key = keychain_account_key(&instance_id, &record.id);
         let label = keychain_item_label(&record, project_name);
         if let Err(err) = write_and_verify(store, &account_key, &label, value) {
-            let _ = self.delete_secret_row_only(&record.id);
+            if let Err(rollback) = self.delete_secret_row_only(&record.id) {
+                log::warn!(
+                    "db.secret_rollback_failed secret_id={} err={rollback}",
+                    record.id
+                );
+            }
             return Err(StorageError::Secret(err.to_string()));
         }
 
@@ -1362,8 +1491,13 @@ impl ProjectDatabase {
             }
         };
 
-        if deleted && needs_tombstone && store.delete(&account_key).is_ok() {
-            let _ = self.delete_tombstone(id);
+        // A tombstone left behind is retried by the next launch sweep.
+        if deleted
+            && needs_tombstone
+            && store.delete(&account_key).is_ok()
+            && let Err(err) = self.delete_tombstone(id)
+        {
+            log::warn!("db.delete_tombstone_failed secret_id={id} err={err}");
         }
 
         Ok(deleted)
@@ -1749,6 +1883,67 @@ impl ProjectDatabase {
     }
 }
 
+/// Where [`ProjectDatabase::copy_database`] writes the copy before it's complete:
+/// `<destination>.partial`.
+fn partial_copy_path(destination: &Path) -> PathBuf {
+    let mut name = destination
+        .file_name()
+        .map(OsString::from)
+        .unwrap_or_else(|| OsString::from("database"));
+    name.push(".partial");
+    destination.with_file_name(name)
+}
+
+/// Deletes the database at `path` with its `-journal`, `-wal` and `-shm` files, whichever
+/// exist.
+fn remove_database_files(path: &Path) -> Result<(), StorageError> {
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_os_string();
+        file.push(suffix);
+        let file = PathBuf::from(file);
+        match fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(StorageError::WriteFile { path: file, source }),
+        }
+    }
+    Ok(())
+}
+
+/// Clears the Keychain namespace (`secret_store_instance_id`), the recorded path and the
+/// tombstones of a copied database, and marks its Keychain secrets `needs_value`, so the copy
+/// can't change or delete the original's Keychain items. Tables an older database doesn't have
+/// are skipped.
+fn scrub_copied_database(path: &Path) -> Result<(), StorageError> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch("PRAGMA secure_delete = ON")?;
+    if table_exists(&conn, "app_settings")? {
+        conn.execute(
+            "DELETE FROM app_settings WHERE key IN (?1, ?2)",
+            params![SECRET_STORE_INSTANCE_ID_KEY, SECRET_STORE_LAST_PATH_KEY],
+        )?;
+    }
+    if table_exists(&conn, "secret_tombstones")? {
+        conn.execute("DELETE FROM secret_tombstones", [])?;
+    }
+    if table_exists(&conn, "secrets")? {
+        conn.execute(
+            "UPDATE secrets SET state = 'needs_value' WHERE detail_json LIKE '%\"source\":\"keychain\"%'",
+            [],
+        )?;
+    }
+    conn.close().map_err(|(_, err)| StorageError::Sqlite(err))
+}
+
+/// Whether the database on `conn` has a table named `name`.
+fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![name],
+        |row| row.get(0),
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SecretDetailJson {
     kind: SecretKind,
@@ -1823,15 +2018,22 @@ pub struct PersistedChatUsage {
     pub estimated_cost_micros: u64,
 }
 
+/// A run whose status or view no longer parses still lists, as stopped or with an empty view,
+/// and says so in the log.
 fn map_workflow_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedWorkflowRun> {
+    let id: String = row.get(0)?;
     let status_raw: String = row.get(6)?;
     let view_raw: String = row.get(14)?;
-    let status: RunExecutionState =
-        serde_json::from_str(&status_raw).unwrap_or(RunExecutionState::Stopped);
-    let view: WorkflowRunViewData =
-        serde_json::from_str(&view_raw).unwrap_or_else(|_| WorkflowRunViewData::empty("", ""));
+    let status: RunExecutionState = serde_json::from_str(&status_raw).unwrap_or_else(|err| {
+        log::warn!("db.workflow_run_status_unreadable run_id={id} status={status_raw:?} err={err}");
+        RunExecutionState::Stopped
+    });
+    let view: WorkflowRunViewData = serde_json::from_str(&view_raw).unwrap_or_else(|err| {
+        log::warn!("db.workflow_run_view_unreadable run_id={id} err={err}");
+        WorkflowRunViewData::default()
+    });
     Ok(PersistedWorkflowRun {
-        id: row.get(0)?,
+        id,
         project_id: row.get::<_, i64>(1)? as ProjectId,
         project_name: row.get(2)?,
         workflow_id: row.get(3)?,
@@ -2452,6 +2654,251 @@ mod tests {
             None
         );
         assert_eq!(reopened.load_project_work_queue(project_id).unwrap(), None);
+    }
+
+    /// The query plan's details for `sql`.
+    fn query_plan(db: &ProjectDatabase, sql: &str) -> String {
+        let mut stmt = db
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("; ")
+    }
+
+    fn index_names(db: &ProjectDatabase, table: &str) -> Vec<String> {
+        let mut stmt = db
+            .conn
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'index' AND tbl_name = ?1 AND name NOT LIKE 'sqlite_%'
+                 ORDER BY name",
+            )
+            .unwrap();
+        stmt.query_map(params![table], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn opening_sets_a_busy_timeout_and_brings_the_schema_up_to_date() {
+        let temp = TempDir::new().unwrap();
+        let db = ProjectDatabase::open(temp.path().join("bruk.db")).unwrap();
+        let busy_timeout: i64 = db
+            .conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout, 5000);
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_MIGRATIONS.len() as i64);
+
+        // Run history is read in its listed order through an index, not a sort of every run.
+        assert_eq!(
+            index_names(&db, "workflow_runs"),
+            ["workflow_runs_by_project", "workflow_runs_by_start"]
+        );
+        let all_runs = query_plan(
+            &db,
+            "SELECT id FROM workflow_runs ORDER BY started_at DESC, run_number DESC",
+        );
+        assert!(all_runs.contains("workflow_runs_by_start"), "{all_runs}");
+        assert!(!all_runs.contains("TEMP B-TREE"), "{all_runs}");
+        let project_runs = query_plan(
+            &db,
+            "SELECT id FROM workflow_runs WHERE project_id = 1 ORDER BY started_at DESC, run_number DESC",
+        );
+        assert!(
+            project_runs.contains("workflow_runs_by_project"),
+            "{project_runs}"
+        );
+    }
+
+    #[test]
+    fn a_database_from_before_schema_versions_is_brought_up_to_date_once() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("bruk.db");
+        {
+            // What an older Bruk left: its tables, no indexes on runs, and no schema version.
+            let db = ProjectDatabase::open(&db_path).unwrap();
+            db.register_project("api", "/work/api", "main", "").unwrap();
+            db.conn
+                .execute_batch(
+                    "DROP INDEX workflow_runs_by_start;
+                     DROP INDEX workflow_runs_by_project;
+                     PRAGMA user_version = 0;",
+                )
+                .unwrap();
+        }
+
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_MIGRATIONS.len() as i64);
+        assert_eq!(index_names(&db, "workflow_runs").len(), 2);
+        assert_eq!(db.list_projects().unwrap()[0].name, "api");
+
+        // The steps it has had don't run again.
+        db.conn
+            .execute_batch("DROP INDEX workflow_runs_by_start")
+            .unwrap();
+        drop(db);
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        assert_eq!(
+            index_names(&db, "workflow_runs"),
+            ["workflow_runs_by_project"]
+        );
+    }
+
+    #[test]
+    fn a_schema_step_that_fails_is_rolled_back_with_its_version() {
+        fn create_notes(db: &ProjectDatabase) -> Result<(), StorageError> {
+            db.conn.execute_batch("CREATE TABLE notes (id INTEGER)")?;
+            Ok(())
+        }
+        fn create_tags_then_fail(db: &ProjectDatabase) -> Result<(), StorageError> {
+            db.conn.execute_batch("CREATE TABLE tags (id INTEGER)")?;
+            Err(StorageError::Secret("stopped".to_owned()))
+        }
+        let db = ProjectDatabase {
+            conn: Connection::open_in_memory().unwrap(),
+            path: None,
+        };
+
+        assert!(
+            db.migrate_schema(&[create_notes, create_tags_then_fail])
+                .is_err()
+        );
+        assert_eq!(db.schema_version().unwrap(), 1);
+        assert!(table_exists(&db.conn, "notes").unwrap());
+        assert!(!table_exists(&db.conn, "tags").unwrap());
+
+        // A database past every step known here is left as it is.
+        db.conn.pragma_update(None, "user_version", 9).unwrap();
+        db.migrate_schema(&[create_notes, create_tags_then_fail])
+            .unwrap();
+        assert_eq!(db.schema_version().unwrap(), 9);
+    }
+
+    #[test]
+    fn a_database_from_a_newer_bruk_still_opens() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("bruk.db");
+        {
+            let db = ProjectDatabase::open(&db_path).unwrap();
+            db.register_project("api", "/work/api", "main", "").unwrap();
+            db.conn.pragma_update(None, "user_version", 99).unwrap();
+        }
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 99);
+        assert_eq!(db.list_projects().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn copying_reads_the_source_without_changing_it_and_skips_tables_it_lacks() {
+        let temp = TempDir::new().unwrap();
+        let legacy = temp.path().join("factory.db");
+        {
+            // A database from before secrets were kept in it.
+            let conn = Connection::open(&legacy).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE projects (
+                     id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                     name           TEXT NOT NULL,
+                     root_path      TEXT NOT NULL UNIQUE,
+                     default_branch TEXT NOT NULL DEFAULT 'main',
+                     description    TEXT NOT NULL DEFAULT '',
+                     created_at     INTEGER NOT NULL DEFAULT (unixepoch())
+                 );
+                 INSERT INTO projects (name, root_path) VALUES ('legacy-api', '/work/legacy-api');",
+            )
+            .unwrap();
+        }
+        let before = fs::read(&legacy).unwrap();
+
+        let destination = temp.path().join("Bruk").join("bruk.db");
+        ProjectDatabase::copy_database(&legacy, &destination).unwrap();
+
+        assert_eq!(fs::read(&legacy).unwrap(), before);
+        assert!(!partial_copy_path(&destination).exists());
+        let copy = ProjectDatabase::open(&destination).unwrap();
+        assert_eq!(copy.list_projects().unwrap()[0].name, "legacy-api");
+    }
+
+    #[test]
+    fn a_copy_that_fails_leaves_no_database_where_it_was_going() {
+        let temp = TempDir::new().unwrap();
+        let destination = temp.path().join("Bruk").join("bruk.db");
+
+        let not_a_database = temp.path().join("factory.db");
+        fs::write(&not_a_database, vec![7u8; 8192]).unwrap();
+        assert!(ProjectDatabase::copy_database(&not_a_database, &destination).is_err());
+        assert!(!destination.exists());
+        assert!(!partial_copy_path(&destination).exists());
+
+        // What a copy cut short leaves behind is replaced by the next one.
+        let source = temp.path().join("source.db");
+        ProjectDatabase::open(&source)
+            .unwrap()
+            .register_project("api", "/work/api", "main", "")
+            .unwrap();
+        fs::write(partial_copy_path(&destination), b"half a database").unwrap();
+        ProjectDatabase::copy_database(&source, &destination).unwrap();
+        assert!(!partial_copy_path(&destination).exists());
+        let copied = fs::read(&destination).unwrap();
+        assert_eq!(
+            ProjectDatabase::open(&destination)
+                .unwrap()
+                .list_projects()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // An existing database is never written over.
+        assert!(matches!(
+            ProjectDatabase::copy_database(&source, &destination),
+            Err(StorageError::DestinationExists(path)) if path == destination
+        ));
+        assert_eq!(fs::read(&destination).unwrap().len(), copied.len());
+    }
+
+    #[test]
+    fn a_run_whose_saved_state_no_longer_parses_still_lists() {
+        let db = ProjectDatabase::open_in_memory().unwrap();
+        let project = db.register_project("api", "/work/api", "main", "").unwrap();
+        let insert = |id: &str, run_number: i64, status: &str, view: &str| {
+            db.conn
+                .execute(
+                    "INSERT INTO workflow_runs (id, project_id, project_name, workflow_id,
+                         workflow_name, run_number, status, provider, view_json, started_at)
+                     VALUES (?1, ?2, 'api', 'fix', 'Fix issue', ?3, ?4, 'Claude', ?5, ?3)",
+                    params![id, project.id as i64, run_number, status, view],
+                )
+                .unwrap();
+        };
+        insert("run-1", 1, "\"exploded\"", "not json");
+        insert(
+            "run-2",
+            2,
+            "\"succeeded\"",
+            r#"{"project_name":"api","run_number":2,"steps":[{"title":"Fix","status":"done"}]}"#,
+        );
+
+        let runs = db.list_all_workflow_runs().unwrap();
+        assert_eq!(
+            runs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["run-2", "run-1"]
+        );
+        // Kept what it has, with defaults for what it lacks.
+        assert_eq!(runs[0].status, RunExecutionState::Succeeded);
+        assert_eq!(runs[0].view.run_number, 2);
+        assert_eq!(runs[0].view.steps[0].title, "Fix");
+        assert_eq!(runs[0].view.budget_guard.limit_cents, 500);
+        // Unreadable: stopped, with an empty view.
+        assert_eq!(runs[1].status, RunExecutionState::Stopped);
+        assert_eq!(runs[1].view, WorkflowRunViewData::default());
     }
 
     #[test]
