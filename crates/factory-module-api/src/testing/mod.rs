@@ -133,7 +133,8 @@ impl TestHost {
 
     /// Loads `module` the way Bruk does: checks its manifest and API version, calls
     /// [`Module::init`], and checks that the agent providers it returns are exactly the ones its
-    /// manifest lists.
+    /// manifest lists, and that it returns a settings handler exactly when its manifest lists a
+    /// settings pane.
     pub fn load(&self, module: &dyn Module) -> Result<Vec<Arc<dyn AgentProvider>>, ModuleError> {
         let manifest = module.manifest();
         manifest.validate()?;
@@ -180,6 +181,28 @@ impl TestHost {
                     manifest.id
                 ),
             });
+        }
+        match (
+            manifest.contributions.settings_pane,
+            module.settings_handler().is_some(),
+        ) {
+            (true, false) => {
+                return Err(ModuleError::InvalidManifest {
+                    message: format!(
+                        "module `{}` lists a settings pane but doesn't return a settings handler",
+                        manifest.id
+                    ),
+                });
+            }
+            (false, true) => {
+                return Err(ModuleError::InvalidManifest {
+                    message: format!(
+                        "module `{}` returns a settings handler, but its manifest doesn't list a settings pane",
+                        manifest.id
+                    ),
+                });
+            }
+            _ => {}
         }
         Ok(providers)
     }

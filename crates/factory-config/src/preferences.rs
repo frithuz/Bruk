@@ -221,23 +221,15 @@ impl Default for MachinesSettings {
     }
 }
 
-/// One installed module listed in Preferences › Modules, which can be turned on or off.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModuleEntry {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub version: String,
-    pub enabled: bool,
-}
-
-/// Preferences › Modules: installed modules and tool integrations.
+/// What Preferences kept under Modules before the module host took modules over.
 ///
-/// Preferences saved before the repository's MCP file became the only MCP source also hold an
-/// `allow_project_mcp_servers` switch, which is ignored.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Which modules are on, and their settings, live in `bruk.db` with the module host
+/// (`factory-modules`), which lists the modules it loaded in Preferences › Modules. Preferences
+/// saved before that also hold a list of sample modules (`entries`), which is ignored, and those
+/// saved before the repository's MCP file became the only MCP source an
+/// `allow_project_mcp_servers` switch, which is ignored too.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModulesSettings {
-    pub entries: Vec<ModuleEntry>,
     /// The MCP servers this user once added to every project, from before the repository's
     /// file became the only source. Never used, and never saved again: read only so the
     /// plaintext-secrets migration can drop any credential written in them.
@@ -245,59 +237,9 @@ pub struct ModulesSettings {
     pub legacy_mcp_servers: Vec<crate::mcp::McpServerDef>,
 }
 
-impl Default for ModulesSettings {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
-
 impl ModulesSettings {
-    /// Clean default with no mock modules installed.
     pub fn empty() -> Self {
-        Self {
-            entries: Vec::new(),
-            legacy_mcp_servers: Vec::new(),
-        }
-    }
-
-    /// Sample modules populated in Demo Mode.
-    pub fn sample() -> Self {
-        Self {
-            legacy_mcp_servers: Vec::new(),
-            entries: vec![
-                ModuleEntry {
-                    id: "github".to_owned(),
-                    name: "GitHub Issues & Pull Requests".to_owned(),
-                    description: "Sync issues, open draft PRs, and monitor CI checks.".to_owned(),
-                    version: "1.2.0".to_owned(),
-                    enabled: true,
-                },
-                ModuleEntry {
-                    id: "itsaplan".to_owned(),
-                    name: "itsaplan Issue Tracker".to_owned(),
-                    description: "Pull project tasks and update issue status on run completion."
-                        .to_owned(),
-                    version: "0.9.4".to_owned(),
-                    enabled: true,
-                },
-                ModuleEntry {
-                    id: "git-worktrees".to_owned(),
-                    name: "Isolated Git Worktrees".to_owned(),
-                    description: "Run parallel agent workflows in clean per-run worktrees."
-                        .to_owned(),
-                    version: "1.0.0".to_owned(),
-                    enabled: true,
-                },
-                ModuleEntry {
-                    id: "mcp-bridge".to_owned(),
-                    name: "Local MCP Tool Bridge".to_owned(),
-                    description: "Expose local developer tools to agent steps over stdio."
-                        .to_owned(),
-                    version: "0.4.1".to_owned(),
-                    enabled: false,
-                },
-            ],
-        }
+        Self::default()
     }
 }
 
@@ -741,7 +683,7 @@ impl AppPreferences {
             ],
             secrets: SecretsSettings::default(),
             machines: MachinesSettings::default(),
-            modules: ModulesSettings::sample(),
+            modules: ModulesSettings::empty(),
             advanced: AdvancedSettings::default(),
             agent_modules,
         }
@@ -869,13 +811,6 @@ impl AppPreferences {
         };
         self.agents.remove(index);
         Ok(self.agents.first().map(|account| account.id.clone()))
-    }
-
-    /// Toggles a module entry by id.
-    pub fn toggle_module(&mut self, id: &str) {
-        if let Some(entry) = self.modules.entries.iter_mut().find(|e| e.id == id) {
-            entry.enabled = !entry.enabled;
-        }
     }
 }
 
@@ -1105,12 +1040,32 @@ mod tests {
         let prefs = AppPreferences::sample();
         let mut json = serde_json::to_value(&prefs).unwrap();
         let object = json.as_object_mut().unwrap();
-        let modules = object.remove("modules").expect("saved under the new key");
-        object.insert("extensions".to_owned(), modules);
+        object.remove("modules").expect("saved under the new key");
+        // As saved then: sample modules, and an MCP server added to every project.
+        object.insert(
+            "extensions".to_owned(),
+            serde_json::json!({
+                "entries": [{
+                    "id": "github",
+                    "name": "GitHub Issues & Pull Requests",
+                    "description": "Sync issues.",
+                    "version": "1.2.0",
+                    "enabled": true
+                }],
+                "mcp_servers": [{
+                    "name": "mine",
+                    "transport": {"type": "stdio", "command": "npx"}
+                }]
+            }),
+        );
 
         let loaded: AppPreferences = serde_json::from_value(json).unwrap();
-        assert_eq!(loaded.modules, prefs.modules);
-        assert_eq!(loaded.modules.entries.len(), 4);
+        assert_eq!(loaded.modules.legacy_mcp_servers.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap()["modules"],
+            serde_json::json!({}),
+            "the sample modules aren't kept"
+        );
 
         assert_eq!(
             serde_json::from_str::<PreferencesTab>(r#""extensions""#).unwrap(),

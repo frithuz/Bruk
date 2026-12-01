@@ -5,9 +5,15 @@ calls it through them, and in return Bruk gives it host services for everything 
 machine. Bruk's own agents (Claude, Codex and Antigravity) are written as modules this way, each in
 its own crate, and compiled into the app. Modules from outside Bruk will use the same API.
 
-This guide covers version 0.2 of the module API. It has one contribution point, **agent
-providers** (`agent.provider`): an agent Bruk can install, sign in to, configure and run sessions
-with. The examples come from the agent modules. For a complete module with tests, see
+This guide covers version 0.2 of the module API. It has two contribution points:
+
+- **agent providers** (`agent.provider`): an agent Bruk can install, sign in to, configure and run
+  sessions with;
+- **settings panes** (`settings.pane`): a page of settings under the module in Preferences ›
+  Modules, drawn by Bruk from a schema the module describes.
+
+Most examples come from the agent modules. For complete modules with tests (an agent, and a module
+with only a settings pane), see
 [`crates/factory-module-api/tests/example_module.rs`](../crates/factory-module-api/tests/example_module.rs),
 and for a real agent, the Claude module in [`crates/factory-module-claude`](../crates/factory-module-claude).
 
@@ -25,6 +31,8 @@ Run `cargo doc -p factory-module-api --open` for the reference documentation of 
   - [Signing in](#signing-in)
   - [Settings](#settings)
   - [Sessions](#sessions)
+- [Settings panes](#settings-panes)
+  - [Picking one of Bruk's secrets](#picking-one-of-bruks-secrets)
 - [Testing](#testing)
 - [Compatibility](#compatibility)
 - [What Bruk does for every module](#what-bruk-does-for-every-module)
@@ -107,7 +115,7 @@ runs, in tests as well.
 | `Capability::Settings` | load and save its own settings | what people chose on the agent's settings page |
 | `Capability::AgentEnvironment` | read a session's variables and secrets | rarely needed; see [Host services](#host-services) |
 | `Capability::Notifications` | post macOS notifications and Inbox › Setup items | "Codex needs Node.js 22 or later" |
-| `Capability::Secrets` | keep secrets of its own in the Keychain | the API key Claude signs in with |
+| `Capability::Secrets` | keep secrets of its own in the Keychain, and read the ones people pick for it from Bruk's | the API key Claude signs in with |
 
 Ask for as little as you can. Modules from outside Bruk will show this list to people before they
 can be turned on.
@@ -120,11 +128,20 @@ can be turned on.
 2. It calls `Module::init` once, with a `ModuleContext`. The context carries the module's id,
    facts about the host (`HostInfo`: Bruk's version, the OS and architecture) and the host
    services. It is cheap to clone, so keep a copy if the module needs it later.
-3. It asks for each contribution point the module contributes to: `Module::agent_providers`. The
-   ids of the providers returned have to be exactly the ones listed in the manifest's
-   `contributions`.
+3. It asks for each contribution point the module contributes to: `Module::agent_providers` and
+   `Module::settings_handler`. What they return has to match the manifest's `contributions`:
+   exactly the agent provider ids it lists, and a settings handler exactly when it lists a
+   settings pane (`with_settings_pane()`).
 4. When the module is turned off or Bruk quits, Bruk closes every session the module opened and
    calls `Module::shutdown`.
+
+People can turn any module off in Preferences › Modules, where Bruk lists each module with its
+version, description, the capabilities it asks for and what it contributes. A module that is off
+is still checked as far as its manifest when Bruk starts, but isn't initialised, and contributes
+nothing: its agents can't run (a step or chat that asks for one says the module is off) and its
+settings pane isn't shown. Turning it on runs steps 2 and 3; turning it off runs step 4, and Bruk
+refuses while one of its agents has a session open or is opening one, installing or signing in.
+Its settings are kept either way, and Bruk remembers the choice in `bruk.db`.
 
 Every call into a module also gets the `ModuleContext`, so most modules never store it.
 
@@ -149,7 +166,7 @@ they land, secrets are removed from log lines.
 | `ctx.environment()` | `project_plain_vars`, `agent_env` |
 | `ctx.log()` | `log`, `error`, `warn`, `info`, `debug` |
 | `ctx.notifications()` | `notify`, `clear` |
-| `ctx.secrets()` | `get`, `set`, `delete` |
+| `ctx.secrets()` | `get`, `set`, `delete`, `get_picked` |
 
 **Processes.** Describe a process with `ProcessSpec` and choose its environment with
 `ProcessEnvMode`. `Minimal` gives the child only `PATH`, `HOME`, `LANG` and `TMPDIR`, plus what
@@ -545,7 +562,9 @@ An agent's settings page is a `SettingsSchema` that Bruk draws with its own cont
 never depends on Bruk's UI. A schema has sections, and a section has:
 
 - `Field`s, typed by `FieldKind`: `Bool`, `Choice`, `Text`, `Integer`, `Number`, `StringList`,
-  `Path` and `Json`. A field can have a default, be required, and be shown only when a
+  `Path`, `Json` and `SecretPicker` (see
+  [Picking one of Bruk's secrets](#picking-one-of-bruks-secrets)). A field can have a default,
+  be required, and be shown only when a
   `FieldCondition` on other fields holds. A `Choice`'s options can carry a `description`, shown
   beside the label (what the option costs, say), and a `group` to be listed under; with
   `allow_custom` people can also type a value the list doesn't have.
@@ -867,6 +886,100 @@ adds it to the system prompt after Bruk's own instructions, each in its own tagg
 - A session that leaves them out reads nothing, and gets Bruk's instructions alone. Antigravity's
   sessions get a warning that they have them anyway.
 
+## Settings panes
+
+A module can have a settings pane (`settings.pane`): a page under it in Preferences › Modules, for
+settings that belong to the module rather than to one of its agents, such as an endpoint, a default
+model, or which of Bruk's secrets to call an API with. A module that only adds a pane needs no
+agent at all.
+
+List the pane in the manifest with `with_settings_pane()`, and return a `ModuleSettingsHandler`
+from `Module::settings_handler`. The handler is the contract of an agent's settings page:
+`settings_schema` describes the page as a `SettingsSchema` (see [Settings](#settings)), and
+`invoke_setting_action` runs its buttons. `validate_settings` is called before Bruk saves, with the
+pane's values (defaults filled in, each already fitting its field), for checks the schema can't make
+by itself, such as two fields that only make sense together; return a `FieldProblem` per field
+that's wrong.
+
+```rust
+impl Module for WebhookModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static("acme.webhook"), "Webhook", "0.3.0")
+            .with_description("Posts run results to a webhook.")
+            .with_capability(Capability::Settings)
+            .with_capability(Capability::Secrets)
+            .with_capability(Capability::network(["api.example.com"]))
+            .with_settings_pane()
+    }
+
+    fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
+        Some(Arc::new(WebhookSettings))
+    }
+}
+
+impl ModuleSettingsHandler for WebhookSettings {
+    fn settings_schema(&self, _ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
+        Ok(SettingsSchema::new().with_section(
+            SettingsSection::new("endpoint", "Endpoint")
+                .with_item(Field::new("enabled", "Post results", FieldKind::Bool).with_default(false))
+                .with_item(
+                    Field::new("token", "Token", FieldKind::secret_picker())
+                        .with_required(true)
+                        .with_visible_when(FieldCondition::equals("enabled", true)),
+                )
+                .with_item(SettingAction::new("test", "Test Connection")),
+        ))
+    }
+
+    fn validate_settings(
+        &self,
+        _ctx: &ModuleContext,
+        values: &SettingsMap,
+    ) -> Result<Vec<FieldProblem>, ModuleError> {
+        // ... cross-field checks; an empty list lets Bruk save.
+        Ok(Vec::new())
+    }
+}
+```
+
+Bruk draws the pane with the same controls as an agent's page, saves each change once it fits its
+field and passes `validate_settings` (showing what doesn't under its field), and stores the values
+through the module's `SettingsStore` under `SettingsScope::Global`, so the module reads them with
+`ctx.settings().load(SettingsScope::Global)`. Ask for `Capability::Settings`. A module with both a
+pane and agents shares one settings map between them, so keep their field ids apart. An action that
+returns `RefreshSchema` or `RefreshStatus` has Bruk ask for the pane again.
+
+### Picking one of Bruk's secrets
+
+A `FieldKind::SecretPicker` field lets people pick one of the secrets Bruk keeps (Preferences ›
+Secrets: the app's "Agent and steps" secrets and its GitHub tokens) from a list of their names, so
+an API key is never typed into, or shown on, the module's page. The field's value is the picked
+secret's reference, an opaque string; read the secret it stands for when it's needed:
+
+```rust
+fn invoke_setting_action(
+    &self,
+    ctx: &ModuleContext,
+    _action_id: &str,
+    values: &SettingsMap,
+) -> Result<SettingActionOutcome, ModuleError> {
+    let reference = values.get("token").and_then(|value| value.as_str())
+        .ok_or_else(|| ModuleError::invalid_input("pick a token first"))?;
+    let token = ctx.secrets().get_picked(reference)?
+        .ok_or_else(|| ModuleError::invalid_input("the token was deleted: pick another"))?;
+    let request = HttpRequest::get("https://api.example.com/v1/status")
+        .with_header("Authorization", format!("Bearer {}", token.expose()));
+    ctx.http().get(request, &CancelToken::new())?.error_for_status()?;
+    Ok(SettingActionOutcome::Ok)
+}
+```
+
+`get_picked` needs `Capability::Secrets`, returns `None` once the secret has been deleted, and reads
+the value from the Keychain or the secret manager it comes from. A module only learns a reference
+when someone picks a secret on its page, so it can't reach Bruk's other secrets, and Bruk removes
+the value from everything the module logs or reports once it has been read. Don't keep the value:
+people can replace it in Preferences › Secrets at any time. A secret picker can't have a default.
+
 ## Testing
 
 `factory_module_api::testing::TestHost` gives a module real host services backed by fakes, so a
@@ -891,7 +1004,7 @@ fn reports_the_installed_version() {
 ```
 
 `TestHost::load` loads the module as Bruk does (manifest, API version, `init`, and the providers
-against the manifest). The fakes behind `host.context()`:
+and settings handler against the manifest). The fakes behind `host.context()`:
 
 | Fake | What it does |
 |---|---|
@@ -899,7 +1012,7 @@ against the manifest). The fakes behind `host.context()`:
 | `host.http()` | Answers from fixtures per URL, simulates checksum failures (`fail_checksum`), and downloads into the module's real temporary folders with progress. |
 | `host.storage()` | Real folders under the temporary directory, laid out like Bruk's. |
 | `host.settings()` | Settings in memory. |
-| `host.secrets()` | Secrets in memory, with the label each was kept with (`value`, `label`, `insert`). |
+| `host.secrets()` | Secrets in memory, with the label each was kept with (`value`, `label`, `insert`), and the secrets people picked from Bruk's, by reference (`insert_picked`, `remove_picked`). |
 | `host.environment()` | Session environments you set up (`add_session` returns the token). |
 | `host.log()`, `host.notifications()` | Remember what was logged, posted and cleared. |
 

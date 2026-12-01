@@ -224,6 +224,13 @@ impl<T: SecretsService> SecretsService for Gated<T> {
             .map_err(ModuleError::denied)?;
         self.inner.delete(name)
     }
+
+    fn get_picked(&self, reference: &str) -> Result<Option<SecretString>, ModuleError> {
+        self.gate
+            .check(CapabilityRequest::Secrets)
+            .map_err(ModuleError::denied)?;
+        self.inner.get_picked(reference)
+    }
 }
 
 #[cfg(test)]

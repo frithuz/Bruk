@@ -3229,7 +3229,6 @@ mod tests {
         assert!(!migrated.demo_mode);
         assert!(migrated.agent_account("claude").is_none());
         assert!(migrated.agent_account("codex").is_none());
-        assert!(migrated.modules.entries.is_empty());
         assert_eq!(
             migrated.appearance.mode,
             factory_types::AppearanceMode::Dark

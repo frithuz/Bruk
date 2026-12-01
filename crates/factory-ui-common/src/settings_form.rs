@@ -12,9 +12,13 @@
 //!
 //! Test ids start with the form's prefix: `<prefix>-<field>` is a field's control (its switch,
 //! pop-up button or text box), `<prefix>-<field>-save` saves typed text,
-//! `<prefix>-<field>-option-<value>` is a choice, `<prefix>-action-<id>` a button,
-//! `<prefix>-notice-<id>` a callout, `<prefix>-info-<id>` a read-only row and
-//! `<prefix>-section-<id>` a section.
+//! `<prefix>-<field>-option-<value>` is a choice (for a secret picker, the value is the secret's
+//! reference), `<prefix>-<field>-none` clears a secret picker, `<prefix>-<field>-manage` opens
+//! Bruk's secrets, `<prefix>-action-<id>` a button, `<prefix>-notice-<id>` a callout,
+//! `<prefix>-info-<id>` a read-only row and `<prefix>-section-<id>` a section.
+//!
+//! A secret picker lists the secrets the caller passes to [`SettingsForm::secret_choices`] (their
+//! names only: the form never sees a secret's value), and keeps the reference of the one picked.
 
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -56,6 +60,7 @@ impl Default for SettingsFormState {
 
 type OnChange = Rc<dyn Fn(&str, Option<Value>)>;
 type OnAction = Rc<dyn Fn(&str)>;
+type OnManageSecrets = Rc<dyn Fn()>;
 
 /// A settings page drawn from a schema.
 pub struct SettingsForm {
@@ -68,6 +73,8 @@ pub struct SettingsForm {
     state: SettingsFormState,
     on_change: OnChange,
     on_action: OnAction,
+    secret_choices: Vec<SelectChoice>,
+    on_manage_secrets: Option<OnManageSecrets>,
 }
 
 impl SettingsForm {
@@ -88,7 +95,23 @@ impl SettingsForm {
             state,
             on_change: Rc::new(|_, _| {}),
             on_action: Rc::new(|_| {}),
+            secret_choices: Vec::new(),
+            on_manage_secrets: None,
         }
+    }
+
+    /// The secrets a secret picker field offers: each choice's value is the reference the field
+    /// keeps, its label the secret's name, and its description and group what to show beside it.
+    pub fn secret_choices(mut self, choices: Vec<SelectChoice>) -> Self {
+        self.secret_choices = choices;
+        self
+    }
+
+    /// Called when people want to add or change Bruk's secrets from a secret picker (its *Manage
+    /// Secrets…* button, shown only with this set).
+    pub fn on_manage_secrets(mut self, f: impl Fn() + 'static) -> Self {
+        self.on_manage_secrets = Some(Rc::new(f));
+        self
     }
 
     /// Values that weren't saved, shown under their fields.
@@ -308,6 +331,9 @@ impl SettingsForm {
             }
             | FieldKind::StringList
             | FieldKind::Json { .. } => return self.multiline_field(field, value, problem),
+            FieldKind::SecretPicker { placeholder } => {
+                return self.secret_field(field, placeholder.as_deref(), value, problem);
+            }
             _ => self.inline_text_control(field, value),
         };
         field_row(field, control, problem)
@@ -427,46 +453,7 @@ impl SettingsForm {
                 );
             }
             for option in members {
-                let selected = option.value == current;
-                let on_change = self.on_change.clone();
-                let id = field.id.clone();
-                let value = option.value.clone();
-                let mut row = button()
-                    .test_id(&self.id(&format!("{}-option-{}", field.id, option.value)))
-                    .accessibility_label(option.label.clone())
-                    .on_press(move || {
-                        open.set(None);
-                        on_change(&id, Some(Value::String(value.clone())));
-                    })
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .hover(|s| s.bg(palette::subtle_surface_bg()))
-                    .active(|s| s.opacity(0.8))
-                    .child(view().w(px(14.0)).child(when(
-                        move || selected,
-                        || icons::check(palette::nav_active_bg()),
-                    )))
-                    .child(
-                        text(option.label.clone())
-                            .text_size(px(12.5))
-                            .font_weight(if selected {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(palette::text_primary()),
-                    );
-                if let Some(description) = &option.description {
-                    row = row.child(view().flex_1()).child(
-                        text(description.clone())
-                            .text_size(px(11.5))
-                            .text_color(palette::text_muted()),
-                    );
-                }
-                list = list.child(row);
+                list = list.child(self.option_row(field, option, option.value == current));
             }
         }
         if allow_custom {
@@ -540,6 +527,214 @@ impl SettingsForm {
                             ),
                     )
                     .child(local_error(errors, error_key)),
+            );
+        }
+        list.into_element()
+    }
+
+    /// One option of a pop-up list: a check beside the chosen one, its label, its description.
+    fn option_row(
+        self: &Rc<Self>,
+        field: &Field,
+        option: &SelectChoice,
+        selected: bool,
+    ) -> nsh_base::ButtonElement {
+        let open = self.state.open_choice;
+        let on_change = self.on_change.clone();
+        let id = field.id.clone();
+        let value = option.value.clone();
+        let mut row = button()
+            .test_id(&self.id(&format!("{}-option-{}", field.id, option.value)))
+            .accessibility_label(option.label.clone())
+            .on_press(move || {
+                open.set(None);
+                on_change(&id, Some(Value::String(value.clone())));
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(7.0))
+            .hover(|s| s.bg(palette::subtle_surface_bg()))
+            .active(|s| s.opacity(0.8))
+            .child(view().w(px(14.0)).child(when(
+                move || selected,
+                || icons::check(palette::nav_active_bg()),
+            )))
+            .child(
+                text(option.label.clone())
+                    .text_size(px(12.5))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(palette::text_primary()),
+            );
+        if let Some(description) = &option.description {
+            row = row.child(view().flex_1()).child(
+                text(description.clone())
+                    .text_size(px(11.5))
+                    .text_color(palette::text_muted()),
+            );
+        }
+        row
+    }
+
+    /// A pop-up of Bruk's secrets, by name. The field keeps the picked secret's reference; one
+    /// that no longer names a secret (it was deleted) says so.
+    fn secret_field(
+        self: &Rc<Self>,
+        field: &Field,
+        placeholder: Option<&str>,
+        value: Option<&Value>,
+        problem: Option<String>,
+    ) -> AnyElement {
+        let current = value.and_then(Value::as_str).unwrap_or_default().to_owned();
+        let picked = self
+            .secret_choices
+            .iter()
+            .find(|choice| choice.value == current);
+        let (shown, missing) = match picked {
+            Some(choice) => (choice.label.clone(), false),
+            None if current.is_empty() => (
+                placeholder
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "Choose a secret\u{2026}".to_owned()),
+                false,
+            ),
+            None => ("Secret not found".to_owned(), true),
+        };
+        let problem = problem.or_else(|| {
+            missing.then(|| {
+                format!(
+                    "The secret picked for {} isn\u{2019}t in Bruk any more. Pick another.",
+                    field.label
+                )
+            })
+        });
+        let open = self.state.open_choice;
+        let key = self.key(&field.id);
+        let toggle_key = key.clone();
+        let pop_up = button()
+            .test_id(&self.id(&field.id))
+            .accessibility_label(field.label.clone())
+            .disabled(self.disabled)
+            .on_press(move || {
+                if open.get().as_deref() == Some(toggle_key.as_str()) {
+                    open.set(None);
+                } else {
+                    open.set(Some(toggle_key.clone()));
+                }
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::control_bg())
+            .hover(|s| s.bg(palette::subtle_surface_bg()))
+            .active(|s| s.opacity(0.8))
+            .disabled_style(|s| s.opacity(0.5))
+            .child(icons::lock_permission(palette::text_muted()))
+            .child(
+                text(shown)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if missing {
+                        palette::warning_text()
+                    } else {
+                        palette::text_primary()
+                    }),
+            )
+            .child(icons::caret_down(palette::text_muted()));
+
+        let form = self.clone();
+        let field_for_list = field.clone();
+        let list_key = key.clone();
+        view()
+            .child(field_row(field, pop_up, problem))
+            .child(when(
+                move || open.get().as_deref() == Some(list_key.as_str()),
+                move || form.secret_list(&field_for_list, &current),
+            ))
+            .into_element()
+    }
+
+    fn secret_list(self: &Rc<Self>, field: &Field, current: &str) -> AnyElement {
+        let open = self.state.open_choice;
+        let mut list = view()
+            .mx(px(16.0))
+            .mb(px(12.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::card_inset_bg())
+            .overflow_hidden();
+        if self.secret_choices.is_empty() {
+            list = list.child(
+                view().px(px(12.0)).py(px(9.0)).child(
+                    text(
+                        "Bruk has no secrets to pick yet. Add one in Preferences \u{203a} Secrets.",
+                    )
+                    .text_size(px(12.0))
+                    .text_color(palette::text_muted()),
+                ),
+            );
+        }
+        for (group, members) in grouped(&self.secret_choices) {
+            if let Some(group) = group {
+                list = list.child(
+                    view().px(px(12.0)).pt(px(8.0)).pb(px(4.0)).child(
+                        text(group)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::text_muted()),
+                    ),
+                );
+            }
+            for option in members {
+                list = list.child(self.option_row(field, option, option.value == current));
+            }
+        }
+        if !current.is_empty() && !field.required {
+            let on_change = self.on_change.clone();
+            let id = field.id.clone();
+            list = list.child(card_divider()).child(
+                button()
+                    .test_id(&self.id(&format!("{}-none", field.id)))
+                    .accessibility_label("None")
+                    .on_press(move || {
+                        open.set(None);
+                        on_change(&id, None);
+                    })
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .hover(|s| s.bg(palette::subtle_surface_bg()))
+                    .active(|s| s.opacity(0.8))
+                    .child(view().w(px(14.0)))
+                    .child(
+                        text("None")
+                            .text_size(px(12.5))
+                            .text_color(palette::text_primary()),
+                    ),
+            );
+        }
+        if let Some(manage) = self.on_manage_secrets.clone() {
+            list = list.child(card_divider()).child(
+                view().px(px(12.0)).py(px(8.0)).flex_row().child(
+                    secondary_button("Manage Secrets\u{2026}".to_owned(), move || {
+                        open.set(None);
+                        manage();
+                    })
+                    .test_id(&self.id(&format!("{}-manage", field.id))),
+                ),
             );
         }
         list.into_element()

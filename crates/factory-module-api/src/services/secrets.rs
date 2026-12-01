@@ -6,7 +6,8 @@ use crate::{ModuleError, secret::SecretString};
 pub const MAX_SECRET_NAME_LEN: usize = 64;
 
 /// Secrets the module keeps, apart from every other module's, where Bruk keeps its own: in the
-/// Keychain.
+/// Keychain. It also reads the secrets people picked for it from Bruk's own
+/// ([`SecretsService::get_picked`]).
 ///
 /// Each secret has a name of the module's choosing (`"anthropic-api-key"`), which only it sees:
 /// lowercase letters, digits, `.`, `-` and `_` ([`check_secret_name`]). The host removes every
@@ -23,6 +24,22 @@ pub trait SecretsService: Send + Sync {
 
     /// Forgets the secret called `name`. Forgetting one the module doesn't keep succeeds.
     fn delete(&self, name: &str) -> Result<(), ModuleError>;
+
+    /// The secret people picked in one of the module's
+    /// [`FieldKind::SecretPicker`](crate::settings::FieldKind::SecretPicker) fields, by the
+    /// reference the field holds: one of the secrets Bruk keeps (Preferences › Secrets), read
+    /// from the Keychain or the secret manager it comes from. `None` when no secret has that
+    /// reference any more (it was deleted). Since API 0.2.
+    ///
+    /// The reference is opaque, and a module only learns one when someone picks a secret on its
+    /// page, so it can't reach any other. As with its own secrets, the host removes the value from
+    /// everything the module logs or reports once it has been read. Read it when it's needed
+    /// rather than keeping it: people can replace the secret's value at any time.
+    fn get_picked(&self, _reference: &str) -> Result<Option<SecretString>, ModuleError> {
+        Err(ModuleError::unsupported(
+            "reading secrets picked from Bruk's",
+        ))
+    }
 }
 
 /// Whether `name` can name a secret: 1 to [`MAX_SECRET_NAME_LEN`] lowercase letters, digits,

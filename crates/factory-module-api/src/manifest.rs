@@ -40,7 +40,8 @@ pub enum Capability {
     /// macOS notifications and Inbox › Setup items
     /// ([`NotificationService`](crate::services::NotificationService)).
     Notifications,
-    /// Keep secrets of its own, such as an API key typed into its sign-in form, in the Keychain
+    /// Keep secrets of its own, such as an API key typed into its sign-in form, in the Keychain,
+    /// and read the secrets people picked for it from Bruk's
     /// ([`SecretsService`](crate::services::SecretsService)).
     Secrets,
 }
@@ -196,6 +197,14 @@ impl ModuleManifest {
         self
     }
 
+    /// Says the module has a settings pane (`settings.pane`), which
+    /// [`Module::settings_handler`](crate::Module::settings_handler) returns.
+    #[must_use]
+    pub fn with_settings_pane(mut self) -> Self {
+        self.contributions.settings_pane = true;
+        self
+    }
+
     /// Whether the manifest's capabilities cover `request`.
     pub fn grants(&self, request: CapabilityRequest<'_>) -> bool {
         Capability::granted(&self.capabilities, request)
@@ -256,10 +265,10 @@ fn is_host_name(host: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
 }
 
-/// What a module contributes, one list per contribution point.
+/// What a module contributes, one entry per contribution point.
 ///
-/// Version 0.1 has one point, `agent.provider`. Later API versions add fields here, each
-/// defaulting to empty, so older manifests stay valid.
+/// Version 0.1 had one point, `agent.provider`; version 0.2 adds `settings.pane`. Later API
+/// versions add fields here, each defaulting to empty, so older manifests stay valid.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -267,6 +276,16 @@ pub struct ContributionManifest {
     /// Ids of the [`AgentProvider`](crate::agent::AgentProvider)s the module returns from
     /// [`Module::agent_providers`](crate::Module::agent_providers).
     pub agent_providers: Vec<AgentProviderId>,
+    /// The module has a settings pane (`settings.pane`): a page of its own under it in
+    /// Preferences › Modules, drawn from the schema of the
+    /// [`ModuleSettingsHandler`](crate::ModuleSettingsHandler) that
+    /// [`Module::settings_handler`](crate::Module::settings_handler) returns. Since API 0.2.
+    #[serde(skip_serializing_if = "is_false")]
+    pub settings_pane: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl ContributionManifest {
@@ -275,12 +294,13 @@ impl ContributionManifest {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.agent_providers.is_empty()
+        self.agent_providers.is_empty() && !self.settings_pane
     }
 }
 
 setters!(ContributionManifest {
     with_agent_provider(agent_providers): push AgentProviderId;
+    with_settings_pane(settings_pane): exact bool;
 });
 
 /// A problem with a [`ModuleManifest`].
@@ -343,6 +363,28 @@ mod tests {
     }
 
     #[test]
+    fn a_settings_pane_is_listed_only_when_there_is_one() {
+        let json = serde_json::to_value(manifest().with_settings_pane()).unwrap();
+        assert_eq!(
+            json["contributions"],
+            serde_json::json!({ "agent_providers": ["codex"], "settings_pane": true })
+        );
+        let back: ModuleManifest = serde_json::from_value(json).unwrap();
+        assert!(back.contributions.settings_pane);
+
+        let pane_only = ModuleManifest::new(ModuleId::from_static("acme.pane"), "Pane", "1")
+            .with_settings_pane();
+        assert!(!pane_only.contributions.is_empty());
+        pane_only.validate().unwrap();
+        assert!(
+            !serde_json::to_value(manifest()).unwrap()["contributions"]
+                .as_object()
+                .unwrap()
+                .contains_key("settings_pane")
+        );
+    }
+
+    #[test]
     fn older_manifests_without_optional_fields_still_load() {
         let manifest: ModuleManifest = serde_json::from_value(serde_json::json!({
             "id": "acme.tool",
@@ -353,6 +395,7 @@ mod tests {
         .unwrap();
         assert!(manifest.capabilities.is_empty());
         assert!(manifest.contributions.is_empty());
+        assert!(!manifest.contributions.settings_pane);
         manifest.validate().unwrap();
     }
 

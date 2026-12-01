@@ -20,7 +20,7 @@ use std::{
 use factory_config::AgentModuleCheck;
 use factory_module_api::{
     AgentProviderId, CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId,
-    ModuleManifest, ProgressReport, ProgressSink,
+    ModuleManifest, ModuleSettingsHandler, ProgressReport, ProgressSink,
     agent::{
         AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthEvent, AuthEventSink, AuthMethod, AuthMethodKind,
@@ -2645,4 +2645,198 @@ fn antigravity_chats_stream_live_context_and_token_use() {
         !efforts.is_empty() && efforts.iter().all(|e| e.as_deref() == Some("extra_high")),
         "{efforts:?}"
     );
+}
+
+// ---- Preferences › Modules -------------------------------------------------------------------
+
+/// A module with a settings pane: which of Bruk's secrets it posts with, a region, and a button
+/// that shows what the module reads back from its saved settings.
+struct WebhookModule;
+
+impl Module for WebhookModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static("acme.webhook"), "Webhook", "0.3.0")
+            .with_description("Posts run results to a webhook.")
+            .with_author("Acme")
+            .with_license("MIT")
+            .with_capability(Capability::Settings)
+            .with_capability(Capability::Secrets)
+            .with_capability(Capability::network(["hooks.example.com"]))
+            .with_settings_pane()
+    }
+
+    fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
+        Some(Arc::new(WebhookSettings))
+    }
+}
+
+struct WebhookSettings;
+
+impl ModuleSettingsHandler for WebhookSettings {
+    fn settings_schema(&self, ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
+        let saved = ctx.settings().load(SettingsScope::Global)?;
+        let region = saved
+            .get("region")
+            .and_then(Value::as_str)
+            .unwrap_or("none")
+            .to_owned();
+        let token = if saved
+            .get("token")
+            .and_then(Value::as_str)
+            .is_some_and(|token| !token.is_empty())
+        {
+            "picked"
+        } else {
+            "none"
+        };
+        Ok(SettingsSchema::new().with_section(
+            SettingsSection::new("hook", "Webhook")
+                .with_item(Field::new(
+                    "token",
+                    "Token",
+                    FieldKind::SecretPicker {
+                        placeholder: Some("Choose a token".to_owned()),
+                    },
+                ))
+                .with_item(
+                    Field::new(
+                        "region",
+                        "Region",
+                        FieldKind::choice([
+                            SelectChoice::new("eu", "Europe"),
+                            SelectChoice::new("us", "United States"),
+                        ]),
+                    )
+                    .with_default("eu"),
+                )
+                .with_item(InfoRow::new(
+                    "saved",
+                    "Saved",
+                    format!("region {region}, token {token}"),
+                ))
+                .with_item(SettingAction::new("reload", "Show Saved")),
+        ))
+    }
+
+    fn invoke_setting_action(
+        &self,
+        _ctx: &ModuleContext,
+        _action_id: &str,
+        _values: &SettingsMap,
+    ) -> Result<SettingActionOutcome, ModuleError> {
+        Ok(SettingActionOutcome::RefreshSchema)
+    }
+}
+
+/// Puts `modules` in place of Bruk's modules, as `with_fakes` does.
+fn with_modules(modules: Vec<Arc<dyn Module>>) -> MutexGuard<'static, ()> {
+    let serial = lock(&SERIAL);
+    factory_store::replace_builtin_modules(modules);
+    serial
+}
+
+#[test]
+fn preferences_modules_lists_the_modules_turns_them_off_and_draws_their_settings_panes() {
+    let fake = Fake::ready();
+    let _serial = with_modules(vec![
+        Arc::new(FakeModule(fake.clone())),
+        Arc::new(WebhookModule),
+    ]);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    // A secret to pick, as Preferences › Secrets keeps it.
+    let token = factory_core::SecretRecord::new_keychain(
+        "WEBHOOK_TOKEN",
+        factory_core::SecretKind::Env {
+            scope: factory_core::EnvScope::App {
+                shared_with: factory_core::Sharing::AllProjects,
+            },
+            exposure: factory_core::Exposure::AgentAndSteps,
+        },
+        0,
+    );
+    ProjectDatabase::open(&db_path)
+        .unwrap()
+        .insert_secret_row(&token)
+        .unwrap();
+    let mut app = open_module_page(db_path);
+
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for_within("id:prefs-module-row-test-claude", WAIT)
+        .unwrap();
+    assert!(
+        app.screen()
+            .matches("id:prefs-module-row-acme-webhook")
+            .unwrap()
+    );
+    // The first module shows: what its manifest says.
+    app.wait_for("id:prefs-module-test-claude-about").unwrap();
+    assert!(app.screen().shows("Keep files"));
+    assert!(
+        app.screen()
+            .matches("id:prefs-module-test-claude-contributes")
+            .unwrap()
+    );
+
+    // The webhook's details, and its settings pane drawn from its schema.
+    app.press("id:prefs-module-row-acme-webhook").unwrap();
+    app.wait_for_within("id:prefs-module-acme-webhook-setting-section-hook", WAIT)
+        .unwrap();
+    assert!(app.screen().shows("hooks.example.com"));
+    assert!(app.screen().shows("Use secrets"));
+    assert!(app.screen().shows("Posts run results to a webhook."));
+    assert!(app.screen().shows("region none, token none"));
+
+    // The token is picked from Bruk's secrets by name, and a region chosen; the module reads
+    // both back from what Bruk saved.
+    app.press("id:prefs-module-acme-webhook-setting-token")
+        .unwrap();
+    app.wait_for("WEBHOOK_TOKEN").unwrap();
+    app.press(&format!(
+        "id:prefs-module-acme-webhook-setting-token-option-{}",
+        token.id
+    ))
+    .unwrap();
+    app.wait_for("id:prefs-module-acme-webhook-setting-region")
+        .unwrap();
+    app.press("id:prefs-module-acme-webhook-setting-region")
+        .unwrap();
+    app.press("id:prefs-module-acme-webhook-setting-region-option-us")
+        .unwrap();
+    let mut read_back = false;
+    for _ in 0..10 {
+        app.press("id:prefs-module-acme-webhook-setting-action-reload")
+            .unwrap();
+        if app
+            .wait_for_within("region us, token picked", Duration::from_secs(1))
+            .is_ok()
+        {
+            read_back = true;
+            break;
+        }
+    }
+    assert!(read_back, "the module didn't read back what was saved");
+
+    // Turning the fake Claude module off makes its agent unavailable, and its page says why.
+    app.press("id:prefs-module-row-test-claude").unwrap();
+    app.wait_for("id:prefs-module-test-claude-switch").unwrap();
+    app.press("id:prefs-module-test-claude-switch").unwrap();
+    app.wait_for_within("id:prefs-module-test-claude-off", WAIT)
+        .unwrap();
+    app.press("id:prefs-tab-providers").unwrap();
+    app.wait_for_within(
+        "Claude runs through the Fake Claude module, which is turned off. Turn it on in Preferences \u{203a} Modules.",
+        WAIT,
+    )
+    .unwrap();
+
+    // And back on.
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for_within("id:prefs-module-test-claude-switch", WAIT)
+        .unwrap();
+    app.press("id:prefs-module-test-claude-switch").unwrap();
+    app.wait_for_within("Turned Fake Claude on.", WAIT).unwrap();
+    app.press("id:prefs-tab-providers").unwrap();
+    app.wait_for_within("id:prefs-claude-module-install", WAIT)
+        .unwrap();
 }

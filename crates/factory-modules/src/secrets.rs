@@ -1,10 +1,12 @@
 //! Secrets modules keep (an API key typed into a sign-in form, say), in the secret store Bruk keeps
-//! its own in: the Keychain, or memory in tests.
+//! its own in: the Keychain, or memory in tests; and the secrets of Bruk's own that people picked
+//! for a module in a secret picker field (Preferences › Modules).
 //!
 //! Each module's secrets are Keychain items of Bruk's service, under the account
 //! `<namespace>:module:<module id>:<name>`. The namespace is the Bruk database's instance id, as for
-//! Bruk's own secrets, so two Bruk folders on one Mac keep theirs apart. Every value a module keeps
-//! or reads is removed from what it logs and reports from then on.
+//! Bruk's own secrets, so two Bruk folders on one Mac keep theirs apart. Picked secrets are read
+//! through [`PickedSecrets`], which the app gives the host. Every value a module keeps or reads is
+//! removed from what it logs and reports from then on.
 
 use std::{
     collections::BTreeMap,
@@ -24,12 +26,24 @@ use crate::{
     log::{ActiveRedactors, RedactorLease},
 };
 
+/// Bruk's own secrets (Preferences › Secrets), as modules read the ones people picked for them in
+/// a secret picker field
+/// ([`FieldKind::SecretPicker`](factory_module_api::settings::FieldKind::SecretPicker)). The app
+/// implements it over its secret resolver; a reference is a secret's id.
+pub trait PickedSecrets: Send + Sync {
+    /// The secret `reference` stands for, or `None` when no secret has it any more. Called on
+    /// the worker threads Bruk calls modules on; the error says why the value couldn't be read.
+    fn resolve(&self, reference: &str) -> Result<Option<secrecy::SecretString>, String>;
+}
+
 /// [`SecretsService`] for one module.
 pub(crate) struct HostSecretsService {
     module_id: ModuleId,
     store: Arc<dyn SecretStore>,
     namespace: String,
     redactors: Arc<ActiveRedactors>,
+    /// Where secrets picked from Bruk's are read; `None` where Bruk has no secrets to pick from.
+    picked: Option<Arc<dyn PickedSecrets>>,
     /// Keeps each value the module has kept or read in the redactors, by name.
     redacted: Mutex<BTreeMap<String, RedactorLease>>,
 }
@@ -46,8 +60,14 @@ impl HostSecretsService {
             store,
             namespace: namespace.into(),
             redactors,
+            picked: None,
             redacted: Mutex::default(),
         }
+    }
+
+    pub(crate) fn with_picked(mut self, picked: Option<Arc<dyn PickedSecrets>>) -> Self {
+        self.picked = picked;
+        self
     }
 
     /// The Keychain account the secret called `name` is kept under.
@@ -113,6 +133,30 @@ impl SecretsService for HostSecretsService {
         self.store
             .delete(&self.account(name))
             .map_err(|err| self.failed("delete", name, err))
+    }
+
+    fn get_picked(&self, reference: &str) -> Result<Option<SecretString>, ModuleError> {
+        let Some(picked) = &self.picked else {
+            return Err(ModuleError::unsupported(
+                "reading secrets picked from Bruk's before Bruk's secrets have loaded",
+            ));
+        };
+        if reference.trim().is_empty() {
+            return Err(ModuleError::invalid_input("no secret is picked"));
+        }
+        let value = picked.resolve(reference).map_err(|err| {
+            log::warn!(
+                target: "bruk::modules",
+                "module={} picked_secret.read_failed error={err}",
+                self.module_id
+            );
+            ModuleError::other(format!("Bruk couldn't read the picked secret: {err}"))
+        })?;
+        Ok(value.map(|value| {
+            let value = value.expose_secret();
+            self.redact(&format!("picked:{reference}"), value);
+            SecretString::new(value)
+        }))
     }
 }
 
@@ -187,6 +231,55 @@ mod tests {
         assert!(redactors.redact(KEY).contains(KEY));
         read.get("api-key").unwrap();
         assert!(!redactors.redact(&format!("key={KEY}")).contains(KEY));
+    }
+
+    struct Picks(BTreeMap<String, Result<String, String>>);
+
+    impl PickedSecrets for Picks {
+        fn resolve(&self, reference: &str) -> Result<Option<secrecy::SecretString>, String> {
+            match self.0.get(reference) {
+                None => Ok(None),
+                Some(Ok(value)) => Ok(Some(secrecy::SecretString::from(value.clone()))),
+                Some(Err(err)) => Err(err.clone()),
+            }
+        }
+    }
+
+    #[test]
+    fn picked_secrets_are_read_through_bruk_and_redacted() {
+        let redactors = ActiveRedactors::new();
+        let picks = Picks(BTreeMap::from([
+            ("id-1".to_owned(), Ok("sk-or-0123456789abcd".to_owned())),
+            ("id-2".to_owned(), Err("1Password is locked".to_owned())),
+        ]));
+        let service = HostSecretsService::new(
+            ModuleId::from_static("acme.pane"),
+            Arc::new(MemoryStore::new()),
+            "db-1",
+            redactors.clone(),
+        )
+        .with_picked(Some(Arc::new(picks)));
+
+        assert!(redactors.redact("sk-or-0123456789abcd").contains("sk-or"));
+        assert_eq!(
+            service.get_picked("id-1").unwrap(),
+            Some(SecretString::new("sk-or-0123456789abcd"))
+        );
+        assert!(
+            !redactors
+                .redact("key sk-or-0123456789abcd")
+                .contains("sk-or")
+        );
+        assert_eq!(service.get_picked("gone").unwrap(), None);
+        let err = service.get_picked("id-2").unwrap_err();
+        assert!(err.to_string().contains("1Password is locked"), "{err}");
+        assert!(service.get_picked(" ").is_err());
+
+        let without = service.with_picked(None);
+        assert!(matches!(
+            without.get_picked("id-1"),
+            Err(ModuleError::Unsupported { .. })
+        ));
     }
 
     #[test]

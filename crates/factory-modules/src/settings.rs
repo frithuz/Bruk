@@ -1,8 +1,9 @@
 //! Module settings, stored in Bruk's database (`module_settings` in `bruk.db`), one row per
-//! module and scope.
+//! module and scope, and which modules people turned off in Preferences › Modules
+//! (`module_state`), one row per module they turned off or on again.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -17,8 +18,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::lock;
 
-/// Where module settings live. [`SqliteSettings`] in the app; [`MemorySettings`] in tests and
-/// when there's no database.
+/// Where module settings live, and which modules are turned off. [`SqliteSettings`] in the app;
+/// [`MemorySettings`] in tests and when there's no database.
 pub trait SettingsBackend: Send + Sync {
     fn load(&self, module: &ModuleId, scope: SettingsScope) -> Result<SettingsMap, StorageError>;
 
@@ -28,6 +29,12 @@ pub trait SettingsBackend: Send + Sync {
         scope: SettingsScope,
         values: &SettingsMap,
     ) -> Result<(), StorageError>;
+
+    /// The modules people turned off. A module is on until it is turned off.
+    fn disabled_modules(&self) -> Result<BTreeSet<ModuleId>, StorageError>;
+
+    /// Keeps whether `module` is on.
+    fn set_module_enabled(&self, module: &ModuleId, enabled: bool) -> Result<(), StorageError>;
 }
 
 /// `(scope, project id)` as stored. Global settings have no project.
@@ -88,7 +95,12 @@ impl SqliteSettings {
                  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
              );
              CREATE UNIQUE INDEX IF NOT EXISTS module_settings_key
-                 ON module_settings (module_id, scope, IFNULL(project_id, 0));",
+                 ON module_settings (module_id, scope, IFNULL(project_id, 0));
+             CREATE TABLE IF NOT EXISTS module_state (
+                 module_id  TEXT PRIMARY KEY NOT NULL,
+                 enabled    INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+             );",
         )
         .map_err(db_error)?;
         Ok(Self {
@@ -143,12 +155,42 @@ impl SettingsBackend for SqliteSettings {
         .map_err(db_error)?;
         tx.commit().map_err(db_error)
     }
+
+    fn disabled_modules(&self) -> Result<BTreeSet<ModuleId>, StorageError> {
+        let conn = lock(&self.conn);
+        let mut statement = conn
+            .prepare("SELECT module_id FROM module_state WHERE enabled = 0")
+            .map_err(db_error)?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        // A row whose id isn't one any more (written by hand, say) turns nothing off.
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| ModuleId::new(id).ok())
+            .collect())
+    }
+
+    fn set_module_enabled(&self, module: &ModuleId, enabled: bool) -> Result<(), StorageError> {
+        lock(&self.conn)
+            .execute(
+                "INSERT INTO module_state (module_id, enabled) VALUES (?1, ?2)
+                 ON CONFLICT (module_id) DO UPDATE
+                 SET enabled = excluded.enabled, updated_at = unixepoch()",
+                params![module.as_str(), enabled],
+            )
+            .map(drop)
+            .map_err(db_error)
+    }
 }
 
 /// Settings kept in memory, lost when the app quits.
 #[derive(Default)]
 pub struct MemorySettings {
     values: Mutex<BTreeMap<(ModuleId, SettingsScope), SettingsMap>>,
+    disabled: Mutex<BTreeSet<ModuleId>>,
 }
 
 impl MemorySettings {
@@ -172,6 +214,20 @@ impl SettingsBackend for MemorySettings {
         values: &SettingsMap,
     ) -> Result<(), StorageError> {
         lock(&self.values).insert((module.clone(), scope), values.clone());
+        Ok(())
+    }
+
+    fn disabled_modules(&self) -> Result<BTreeSet<ModuleId>, StorageError> {
+        Ok(lock(&self.disabled).clone())
+    }
+
+    fn set_module_enabled(&self, module: &ModuleId, enabled: bool) -> Result<(), StorageError> {
+        let mut disabled = lock(&self.disabled);
+        if enabled {
+            disabled.remove(module);
+        } else {
+            disabled.insert(module.clone());
+        }
         Ok(())
     }
 }
@@ -310,6 +366,43 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(store.load(&codex, SettingsScope::Global).unwrap()["b"], 2);
+    }
+
+    #[test]
+    fn modules_stay_off_until_turned_on_again_across_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bruk.db");
+        let codex = ModuleId::from_static("bruk.codex");
+        let claude = ModuleId::from_static("bruk.claude");
+        {
+            let store = SqliteSettings::open(&path).unwrap();
+            assert!(store.disabled_modules().unwrap().is_empty());
+            store.set_module_enabled(&codex, false).unwrap();
+            store.set_module_enabled(&claude, false).unwrap();
+            store.set_module_enabled(&claude, true).unwrap();
+            store
+                .save(&codex, SettingsScope::Global, &values(&[("x", json!(1))]))
+                .unwrap();
+        }
+        let store = SqliteSettings::open(&path).unwrap();
+        assert_eq!(
+            store.disabled_modules().unwrap(),
+            BTreeSet::from([codex.clone()])
+        );
+        assert_eq!(
+            store.load(&codex, SettingsScope::Global).unwrap()["x"],
+            1,
+            "turning a module off keeps its settings"
+        );
+
+        let memory = MemorySettings::new();
+        memory.set_module_enabled(&codex, false).unwrap();
+        assert_eq!(
+            memory.disabled_modules().unwrap(),
+            BTreeSet::from([codex.clone()])
+        );
+        memory.set_module_enabled(&codex, true).unwrap();
+        assert!(memory.disabled_modules().unwrap().is_empty());
     }
 
     #[test]

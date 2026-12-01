@@ -16,11 +16,16 @@ pub(crate) static MODULE_HOST: LazyLock<factory_modules::ModuleHostSlot> =
 /// thread. Work that needs the host waits for it from now on (BRUK-91). A host already running
 /// for another folder is shut down once the new one is up, and gets no new work meanwhile.
 pub(crate) fn start_module_host() {
-    let Some((home, secret_store, db)) = core().with_untracked(|core| {
+    let Some((home, secret_store, resolver, db)) = core().with_untracked(|core| {
         secrets().with_untracked(|secrets| {
-            core.home
-                .clone()
-                .map(|home| (home, Arc::clone(&secrets.secret_store), core.db.clone()))
+            core.home.clone().map(|home| {
+                (
+                    home,
+                    Arc::clone(&secrets.secret_store),
+                    Arc::clone(&secrets.secret_resolver),
+                    core.db.clone(),
+                )
+            })
         })
     }) else {
         return;
@@ -53,6 +58,10 @@ pub(crate) fn start_module_host() {
                 }
                 None => {}
             }
+            // The secrets people pick for modules on Preferences › Modules are read through this
+            // folder's resolver.
+            config =
+                config.with_picked_secrets(Arc::new(crate::module_pages::PickedFromBruk(resolver)));
             let host = Arc::new(factory_modules::ModuleHost::start(
                 config,
                 crate::agent_pages::modules_to_load(),

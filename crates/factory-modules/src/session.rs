@@ -790,6 +790,15 @@ pub(crate) struct SessionInner {
 }
 
 impl SessionInner {
+    /// The module whose agent the session runs.
+    pub(crate) fn module_id(&self) -> &factory_module_api::ModuleId {
+        &self.agent.module_id
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
     /// [`HostSession::cancel`].
     pub(crate) fn cancel(&self) -> Result<(), HostError> {
         self.stop_requested.store(true, Ordering::SeqCst);
@@ -1141,7 +1150,8 @@ impl ModuleHost {
         if self.shut_down.load(Ordering::SeqCst) {
             return Err(HostError::ShutDown);
         }
-        let agent = self.loaded(request.provider.as_str())?.clone();
+        // Held until the session is in the host's list, so its module isn't turned off meanwhile.
+        let (agent, _opening) = self.loaded_busy(request.provider.as_str())?;
         let descriptor = &agent.descriptor;
         let capabilities = &descriptor.capabilities;
         let label = format!("module={} agent={}", agent.module_id, descriptor.id);

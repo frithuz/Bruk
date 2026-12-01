@@ -10,10 +10,15 @@ use crate::{
 };
 
 /// A [`SecretsService`] in memory, for tests. It checks names as Bruk does.
+///
+/// Secrets picked from Bruk's ([`SecretsService::get_picked`]) are those a test put in place
+/// with [`MemorySecretsService::insert_picked`].
 #[derive(Debug, Default)]
 pub struct MemorySecretsService {
     /// By name: the label and the value.
     values: Mutex<BTreeMap<String, (String, SecretString)>>,
+    /// Secrets people picked from Bruk's, by reference.
+    picked: Mutex<BTreeMap<String, SecretString>>,
 }
 
 impl MemorySecretsService {
@@ -43,6 +48,17 @@ impl MemorySecretsService {
         let name = name.into();
         lock(&self.values).insert(name.clone(), (name, SecretString::new(value)));
     }
+
+    /// Puts a secret of Bruk's in place under `reference`, as if someone had picked it in one of
+    /// the module's secret picker fields.
+    pub fn insert_picked(&self, reference: impl Into<String>, value: impl Into<String>) {
+        lock(&self.picked).insert(reference.into(), SecretString::new(value));
+    }
+
+    /// Takes away the secret picked as `reference`, as if it had been deleted from Bruk.
+    pub fn remove_picked(&self, reference: &str) {
+        lock(&self.picked).remove(reference);
+    }
 }
 
 impl SecretsService for MemorySecretsService {
@@ -61,6 +77,10 @@ impl SecretsService for MemorySecretsService {
         check_secret_name(name)?;
         lock(&self.values).remove(name);
         Ok(())
+    }
+
+    fn get_picked(&self, reference: &str) -> Result<Option<SecretString>, ModuleError> {
+        Ok(lock(&self.picked).get(reference).cloned())
     }
 }
 
@@ -92,6 +112,28 @@ mod tests {
         let without = TestHost::new(id, dir.path()).with_capabilities([Capability::Storage]);
         assert!(matches!(
             without.context().secrets().get("api-key"),
+            Err(ModuleError::Denied { .. })
+        ));
+    }
+
+    #[test]
+    fn picked_secrets_are_read_by_reference_with_the_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = ModuleId::from_static("acme.pane");
+        let host = TestHost::new(id.clone(), dir.path()).with_capabilities([Capability::Secrets]);
+        host.secrets().insert_picked("ref-1", "sk-or-0123456789");
+        let ctx = host.context();
+        assert_eq!(
+            ctx.secrets().get_picked("ref-1").unwrap(),
+            Some(SecretString::new("sk-or-0123456789"))
+        );
+        assert_eq!(ctx.secrets().get_picked("ref-2").unwrap(), None);
+        host.secrets().remove_picked("ref-1");
+        assert_eq!(ctx.secrets().get_picked("ref-1").unwrap(), None);
+
+        let without = TestHost::new(id, dir.path()).with_capabilities([Capability::Settings]);
+        assert!(matches!(
+            without.context().secrets().get_picked("ref-1"),
             Err(ModuleError::Denied { .. })
         ));
     }

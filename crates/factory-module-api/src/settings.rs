@@ -5,6 +5,11 @@
 //! with its own controls (themes, fonts, VoiceOver and UI tests come for free), stores what people
 //! enter through [`SettingsStore`](crate::services::SettingsStore), and calls the module back when
 //! someone presses an action button.
+//!
+//! The same schema serves an agent's settings page
+//! ([`AgentProvider::settings_schema`](crate::agent::AgentProvider::settings_schema)) and a
+//! module's settings pane in Preferences › Modules
+//! ([`ModuleSettingsHandler`](crate::ModuleSettingsHandler)).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -134,6 +139,12 @@ impl SettingsSchema {
 
         let mut option_keys: BTreeMap<&str, &str> = BTreeMap::new();
         for field in self.fields() {
+            if matches!(field.kind, FieldKind::SecretPicker { .. }) && field.default.is_some() {
+                return Err(SchemaError::InvalidDefault {
+                    field: field.id.clone(),
+                    message: "picks one of Bruk's secrets, so it can't have a default".to_owned(),
+                });
+            }
             if let Some(default) = &field.default {
                 field
                     .kind
@@ -371,6 +382,18 @@ pub enum FieldKind {
         #[serde(default)]
         expect_array: bool,
     },
+    /// One of the secrets kept in Bruk (Preferences › Secrets), picked from a list, so the module
+    /// can use an API key or token without it ever being typed into, or shown on, its page.
+    ///
+    /// The value is the picked secret's reference: an opaque string, never the secret itself.
+    /// Read the secret it stands for with
+    /// [`SecretsService::get_picked`](crate::services::SecretsService::get_picked) when it's
+    /// needed. A secret picker can't have a default. Since API 0.2.
+    SecretPicker {
+        /// Shown while no secret is picked (`"Choose your OpenRouter key"`).
+        #[serde(default)]
+        placeholder: Option<String>,
+    },
 }
 
 impl FieldKind {
@@ -390,6 +413,11 @@ impl FieldKind {
 
     pub fn integer(min: Option<i64>, max: Option<i64>) -> Self {
         Self::Integer { min, max }
+    }
+
+    /// [`FieldKind::SecretPicker`] without a placeholder.
+    pub fn secret_picker() -> Self {
+        Self::SecretPicker { placeholder: None }
     }
 
     /// Whether `value` fits this kind; the error reads after the field's label (`"is required"`).
@@ -412,6 +440,8 @@ impl FieldKind {
             }
             Self::Text { .. } | Self::Path { .. } if value.is_string() => Ok(()),
             Self::Text { .. } | Self::Path { .. } => Err("has to be text".to_owned()),
+            Self::SecretPicker { .. } if value.is_string() => Ok(()),
+            Self::SecretPicker { .. } => Err("has to be one of Bruk's secrets".to_owned()),
             Self::Integer { min, max } => {
                 let Some(number) = value.as_i64() else {
                     return Err("has to be a whole number".to_owned());
@@ -699,7 +729,9 @@ setters!(Notice {
 
 /// A button. Pressing it calls
 /// [`AgentProvider::invoke_setting_action`](crate::agent::AgentProvider::invoke_setting_action)
-/// with its id and the page's current values.
+/// (on an agent's page) or
+/// [`ModuleSettingsHandler::invoke_setting_action`](crate::ModuleSettingsHandler::invoke_setting_action)
+/// (on a module's settings pane) with its id and the page's current values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SettingAction {
@@ -741,7 +773,8 @@ pub enum SettingActionOutcome {
     Ok,
     /// Ask for the schema again (a new [`InfoRow`] value, say).
     RefreshSchema,
-    /// Ask for the agent's status again.
+    /// Ask for the agent's status again. On a module's settings pane, the same as
+    /// `RefreshSchema`.
     RefreshStatus,
 }
 
@@ -773,6 +806,16 @@ pub struct FieldProblem {
     pub field: String,
     /// Reads after the field's label (`"is required"`, `"has to be at most 10"`).
     pub message: String,
+}
+
+impl FieldProblem {
+    /// `message` reads after the field's label (`"is required"`).
+    pub fn new(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            message: message.into(),
+        }
+    }
 }
 
 impl fmt::Display for FieldProblem {
@@ -966,6 +1009,60 @@ mod tests {
             .into_iter()
             .collect::<SettingsMap>()
         );
+    }
+
+    #[test]
+    fn a_secret_picker_holds_a_reference_and_has_no_default() {
+        let schema = SettingsSchema::new().with_section(
+            SettingsSection::new("auth", "Authentication").with_item(
+                Field::new(
+                    "api_key",
+                    "API key",
+                    FieldKind::SecretPicker {
+                        placeholder: Some("Choose your key".to_owned()),
+                    },
+                )
+                .with_required(true),
+            ),
+        );
+        schema.validate().unwrap();
+        assert_eq!(
+            schema
+                .check_values(&SettingsMap::new())
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["api_key is required"]
+        );
+        let picked: SettingsMap = [("api_key".to_owned(), json!("6f0c-secret-ref"))]
+            .into_iter()
+            .collect();
+        assert!(schema.check_values(&picked).is_empty());
+        let blank: SettingsMap = [("api_key".to_owned(), json!(""))].into_iter().collect();
+        assert_eq!(schema.check_values(&blank).len(), 1);
+        assert!(FieldKind::secret_picker().check(&json!(42)).is_err());
+
+        let json = serde_json::to_value(&schema).unwrap();
+        assert_eq!(
+            json["sections"][0]["items"][0]["kind"],
+            json!({ "type": "secret_picker", "placeholder": "Choose your key" })
+        );
+        assert_eq!(
+            serde_json::from_value::<SettingsSchema>(json).unwrap(),
+            schema
+        );
+        let bare: FieldKind = serde_json::from_value(json!({ "type": "secret_picker" })).unwrap();
+        assert_eq!(bare, FieldKind::secret_picker());
+
+        let with_default = SettingsSchema::new().with_section(
+            SettingsSection::new("auth", "Authentication").with_item(
+                Field::new("api_key", "API key", FieldKind::secret_picker()).with_default("x"),
+            ),
+        );
+        assert!(matches!(
+            with_default.validate(),
+            Err(SchemaError::InvalidDefault { .. })
+        ));
     }
 
     #[test]

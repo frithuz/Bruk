@@ -1,0 +1,550 @@
+//! Preferences › Modules: the modules the module host loaded, turning them on and off, and their
+//! settings panes (`settings.pane`, BRUK-77).
+//!
+//! The list comes from the host ([`ModuleHost::module_infos`]): each module's manifest (name,
+//! version, description, the capabilities it asks for, what it contributes) and whether it is on.
+//! Turning a module on or off goes through the host, which keeps the choice in `bruk.db`. A
+//! module's settings pane is drawn from the schema its module describes, by the same settings
+//! form as an agent's settings page, and saved through the host, which checks it against the
+//! schema and the module.
+//!
+//! Every call that reaches a module runs on a worker thread and its answer is applied on the UI
+//! thread. Reading the list doesn't reach a module, so it is read where it is shown.
+
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+
+use factory_module_api::settings::{
+    FieldProblem, SelectChoice, SettingActionOutcome, SettingsMap, SettingsSchema,
+};
+pub use factory_modules::ModuleInfo;
+use factory_modules::{HOST_START_LIMIT, HostError, HostState, HostWaitError, ModuleHost};
+use factory_secrets::{InternalPurpose, SecretKind};
+use factory_types::ProviderLabel;
+use nsh_core::prelude::*;
+use serde_json::Value;
+
+use crate::{
+    host::module_host_slot,
+    jobs::{WorkerPanicked, run_in_background},
+    secrets::secrets,
+};
+
+/// How often the page looks again for the module host while it starts, for up to
+/// [`HOST_START_LIMIT`].
+const HOST_START_POLL: Duration = Duration::from_millis(250);
+
+/// What Preferences › Modules shows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModulesPage {
+    /// Why there is no list: the module host hasn't started, or didn't.
+    pub unavailable: Option<String>,
+    /// Waiting for the module host to start.
+    pub loading: bool,
+    /// The modules the host loaded, on or off, in load order.
+    pub modules: Vec<ModuleInfo>,
+    /// The modules that didn't load: their id, when they could say it, and why.
+    pub failures: Vec<(Option<String>, String)>,
+    /// The module whose details show; the first one when none was chosen.
+    pub selected: Option<String>,
+    /// Each module's settings pane, and what turning it on or off is doing, by module id.
+    pub panes: BTreeMap<String, ModulePane>,
+    host_waited: Duration,
+}
+
+impl ModulesPage {
+    /// The module whose details show: the one chosen, or the first.
+    pub fn selected_module(&self) -> Option<&ModuleInfo> {
+        self.selected
+            .as_deref()
+            .and_then(|id| self.modules.iter().find(|m| m.manifest.id.as_str() == id))
+            .or_else(|| self.modules.first())
+    }
+
+    pub fn pane(&self, module: &str) -> ModulePane {
+        self.panes.get(module).cloned().unwrap_or_default()
+    }
+}
+
+/// A module's settings pane, and its switch.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModulePane {
+    pub schema: Option<SettingsSchema>,
+    /// What is saved (defaults not filled in).
+    pub values: SettingsMap,
+    /// Values that weren't saved because they don't fit their fields, or the module refused them.
+    pub problems: Vec<FieldProblem>,
+    /// The pane is being read from the module.
+    pub loading: bool,
+    /// The action whose button was pressed and hasn't finished.
+    pub action_running: Option<String>,
+    /// Turning the module on or off hasn't finished.
+    pub switching: bool,
+    pub error: Option<String>,
+    pub feedback: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct Pages(ModulesPage);
+
+fn page_signal() -> Signal<Pages> {
+    global::<Pages>()
+}
+
+/// Preferences › Modules as it stands (empty until [`ensure_modules_page`] has read it).
+pub fn modules_page() -> ModulesPage {
+    page_signal().with(|pages| pages.0.clone())
+}
+
+fn page_untracked() -> ModulesPage {
+    page_signal().with_untracked(|pages| pages.0.clone())
+}
+
+/// Changes the page, and draws it again only when something changed.
+fn update_page(f: impl FnOnce(&mut ModulesPage)) {
+    let mut page = page_untracked();
+    let before = page.clone();
+    f(&mut page);
+    if page != before {
+        page_signal().update(|pages| pages.0 = page);
+    }
+}
+
+fn update_pane(module: &str, f: impl FnOnce(&mut ModulePane)) {
+    update_page(|page| f(page.panes.entry(module.to_owned()).or_default()));
+}
+
+/// A host's answer, its error as a sentence for the page.
+fn host_answer<T>(answer: Result<Result<T, HostError>, WorkerPanicked>) -> Result<T, String> {
+    match answer {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(sentence(err.to_string())),
+        Err(panicked) => Err(sentence(panicked.to_string())),
+    }
+}
+
+/// `text` starting with a capital, as the page shows errors on their own (`"the Claude module is
+/// in use: ..."` reads `"The Claude module is in use: ..."`).
+fn sentence(text: String) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),
+        _ => text,
+    }
+}
+
+/// The host, or why the page can't be shown yet.
+fn host() -> Result<Arc<ModuleHost>, (bool, String)> {
+    match module_host_slot().state() {
+        HostState::Ready(host) => Ok(host),
+        HostState::Starting => Err((true, "Starting modules\u{2026}".to_owned())),
+        HostState::NotRunning => Err((false, HostWaitError::NotRunning.to_string())),
+        HostState::Failed(reason) => Err((false, HostWaitError::Failed(reason).to_string())),
+    }
+}
+
+/// Reads the list again, unless it is being read already (waiting for the host to start). Called
+/// each time the page is shown, so it shows the host that is up now.
+pub fn ensure_modules_page() {
+    if page_untracked().loading {
+        return;
+    }
+    load_modules_page();
+}
+
+/// Reads the list of modules from the host again, and the pane of the module that shows.
+pub fn load_modules_page() {
+    let host = match host() {
+        Ok(host) => host,
+        Err((true, reason)) => {
+            let waited = page_untracked().host_waited;
+            if waited >= HOST_START_LIMIT {
+                update_page(|page| {
+                    page.loading = false;
+                    page.unavailable = Some(HostWaitError::TimedOut(HOST_START_LIMIT).to_string());
+                    page.host_waited = Duration::ZERO;
+                });
+                return;
+            }
+            update_page(|page| {
+                page.loading = true;
+                page.unavailable = Some(reason);
+                page.host_waited = waited + HOST_START_POLL;
+            });
+            Owner::detached().run(|| set_timeout(HOST_START_POLL, load_modules_page));
+            return;
+        }
+        Err((false, reason)) => {
+            update_page(|page| {
+                page.loading = false;
+                page.unavailable = Some(reason);
+            });
+            return;
+        }
+    };
+    let modules = host.module_infos();
+    let failures = host
+        .failures()
+        .iter()
+        .map(|failure| {
+            (
+                failure.module_id.as_ref().map(|id| id.as_str().to_owned()),
+                failure.error.to_string(),
+            )
+        })
+        .collect();
+    update_page(|page| {
+        page.loading = false;
+        page.unavailable = None;
+        page.host_waited = Duration::ZERO;
+        page.modules = modules;
+        page.failures = failures;
+        // A module that went away (another Bruk folder's host) takes its pane with it.
+        let ids: Vec<String> = page
+            .modules
+            .iter()
+            .map(|m| m.manifest.id.as_str().to_owned())
+            .collect();
+        page.panes.retain(|id, _| ids.contains(id));
+        if page.selected.as_ref().is_some_and(|id| !ids.contains(id)) {
+            page.selected = None;
+        }
+    });
+    if let Some(module) = page_untracked().selected_module().cloned() {
+        load_module_pane(&module);
+    }
+}
+
+/// Shows `module`'s details, reading its settings pane when it has one.
+pub fn select_module(module: &str) {
+    update_page(|page| page.selected = Some(module.to_owned()));
+    if let Some(info) = page_untracked()
+        .modules
+        .iter()
+        .find(|m| m.manifest.id.as_str() == module)
+        .cloned()
+    {
+        load_module_pane(&info);
+    }
+}
+
+/// Reads `module`'s settings pane and what is saved on it, when it has one and is on.
+fn load_module_pane(module: &ModuleInfo) {
+    let id = module.manifest.id.as_str().to_owned();
+    if !module.has_settings_pane() || !module.enabled {
+        update_pane(&id, |pane| {
+            pane.schema = None;
+            pane.loading = false;
+        });
+        return;
+    }
+    let Ok(host) = host() else {
+        return;
+    };
+    update_pane(&id, |pane| pane.loading = true);
+    let module = id.clone();
+    run_in_background(
+        move || {
+            (
+                host.module_settings_schema(&module),
+                host.module_settings(&module),
+            )
+        },
+        move |answer| {
+            let (schema, values) = match answer {
+                Ok((schema, values)) => (
+                    schema.map_err(|err| err.to_string()),
+                    values.map_err(|err| err.to_string()),
+                ),
+                Err(panicked) => (Err(panicked.to_string()), Err(panicked.to_string())),
+            };
+            update_pane(&id, |pane| {
+                pane.loading = false;
+                match schema {
+                    Ok(schema) => pane.schema = Some(schema),
+                    Err(err) => {
+                        pane.schema = None;
+                        pane.error = Some(format!("Bruk couldn't read the settings: {err}"));
+                    }
+                }
+                match values {
+                    Ok(values) => pane.values = values,
+                    Err(err) => {
+                        pane.error = Some(format!("Bruk couldn't read the saved settings: {err}"))
+                    }
+                }
+            });
+        },
+    );
+}
+
+/// Turns `module` on or off. The host refuses to turn a module off while one of its agents runs
+/// a workflow step or chat turn, installs or signs in; the page then says so.
+pub fn set_module_enabled(module: &str, enabled: bool) {
+    let Ok(host) = host() else {
+        return;
+    };
+    let page = page_untracked();
+    let Some(info) = page
+        .modules
+        .iter()
+        .find(|m| m.manifest.id.as_str() == module)
+        .cloned()
+    else {
+        return;
+    };
+    if page.pane(module).switching || info.enabled == enabled {
+        return;
+    }
+    // An install the agent's page started runs in the store, not the host: wait for it.
+    if !enabled
+        && let Some(agent) = info
+            .manifest
+            .contributions
+            .agent_providers
+            .iter()
+            .find(|agent| {
+                crate::agent_pages::agent_module_page(agent)
+                    .install
+                    .is_some()
+            })
+    {
+        update_pane(module, |pane| {
+            pane.error = Some(format!(
+                "{} is installing. Turn {} off once that has finished.",
+                agent.label(),
+                info.manifest.name
+            ));
+        });
+        return;
+    }
+    update_pane(module, |pane| {
+        pane.switching = true;
+        pane.error = None;
+        pane.feedback = None;
+    });
+    let id = module.to_owned();
+    let worker_host = Arc::clone(&host);
+    run_in_background(move || worker_host.set_module_enabled(&id, enabled), {
+        let module = module.to_owned();
+        move |answer| {
+            let switched = host_answer(answer);
+            update_pane(&module, |pane| {
+                pane.switching = false;
+                match &switched {
+                    Ok(()) => {
+                        pane.feedback = Some(if enabled {
+                            format!("Turned {} on.", info.manifest.name)
+                        } else {
+                            format!("Turned {} off.", info.manifest.name)
+                        });
+                    }
+                    Err(err) => pane.error = Some(err.clone()),
+                }
+            });
+            if switched.is_ok() {
+                load_modules_page();
+                // The agents' pages and rows say whether they can run now.
+                for agent in &info.manifest.contributions.agent_providers {
+                    crate::agent_pages::agent_module_switched(agent);
+                }
+            }
+        }
+    });
+}
+
+/// The newest values waiting to be saved, per module, so saves that overtake each other still
+/// leave the newest values stored.
+static PENDING_SAVES: Mutex<BTreeMap<String, SettingsMap>> = Mutex::new(BTreeMap::new());
+static SAVING: Mutex<()> = Mutex::new(());
+
+/// Sets one field on `module`'s settings pane, or clears it back to its default with `None`,
+/// and saves the pane. A value that doesn't fit its field isn't saved; the pane lists the problem
+/// instead, as it does what the module refuses.
+pub fn set_module_setting(module: &str, field_id: &str, value: Option<Value>) {
+    let Ok(host) = host() else {
+        return;
+    };
+    let pane = page_untracked().pane(module);
+    let Some(schema) = pane.schema.as_ref() else {
+        return;
+    };
+    if schema.field(field_id).is_none() {
+        return;
+    }
+    let mut values = pane.values.clone();
+    match value {
+        Some(value) => values.insert(field_id.to_owned(), value),
+        None => values.remove(field_id),
+    };
+    let problems: Vec<FieldProblem> = schema
+        .check_values(&values)
+        .into_iter()
+        .filter(|problem| problem.field == field_id)
+        .collect();
+    if !problems.is_empty() {
+        update_pane(module, |pane| {
+            pane.problems.retain(|problem| problem.field != field_id);
+            pane.problems.extend(problems);
+        });
+        return;
+    }
+    let previous = pane.values.clone();
+    update_pane(module, |pane| {
+        pane.problems.retain(|problem| problem.field != field_id);
+        pane.values = values.clone();
+        pane.error = None;
+        pane.feedback = None;
+    });
+    PENDING_SAVES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(module.to_owned(), values);
+    let id = module.to_owned();
+    let module = module.to_owned();
+    run_in_background(
+        move || {
+            let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
+            let newest = PENDING_SAVES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&id);
+            newest.map_or(Ok(()), |values| host.save_module_settings(&id, &values))
+        },
+        move |saved| {
+            let saved = match saved {
+                Ok(saved) => saved.map_err(|err| match err {
+                    HostError::InvalidSettings(problems) => Ok(problems),
+                    other => Err(other.to_string()),
+                }),
+                Err(panicked) => Err(Err(panicked.to_string())),
+            };
+            update_pane(&module, |pane| match saved {
+                Ok(()) => {}
+                Err(Ok(problems)) => {
+                    // What the module refused isn't saved: show what is.
+                    pane.values = previous;
+                    pane.problems = problems;
+                }
+                Err(Err(err)) => {
+                    pane.values = previous;
+                    pane.error = Some(format!("Bruk couldn't save the settings: {err}"));
+                }
+            });
+        },
+    );
+}
+
+/// Runs one of `module`'s settings pane buttons, with the values on the pane.
+pub fn run_module_setting_action(module: &str, action_id: &str) {
+    let Ok(host) = host() else {
+        return;
+    };
+    let pane = page_untracked().pane(module);
+    if pane.action_running.is_some() {
+        return;
+    }
+    let Some(schema) = pane.schema.as_ref() else {
+        return;
+    };
+    let values = schema.resolve(&pane.values);
+    let action_id = action_id.to_owned();
+    let label = schema
+        .items()
+        .find_map(|item| match item {
+            factory_module_api::settings::SettingsItem::Action(action)
+                if action.id == action_id =>
+            {
+                Some(action.label.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| action_id.clone());
+    update_pane(module, |pane| {
+        pane.action_running = Some(action_id.clone());
+        pane.error = None;
+        pane.feedback = None;
+    });
+    let id = module.to_owned();
+    let module = module.to_owned();
+    run_in_background(
+        move || host.invoke_module_setting_action(&id, &action_id, &values),
+        move |outcome| {
+            let outcome = host_answer(outcome);
+            update_pane(&module, |pane| {
+                pane.action_running = None;
+                match &outcome {
+                    Ok(_) => pane.feedback = Some(format!("{label}: done.")),
+                    Err(err) => pane.error = Some(err.clone()),
+                }
+            });
+            if matches!(
+                outcome,
+                Ok(SettingActionOutcome::RefreshSchema | SettingActionOutcome::RefreshStatus)
+            ) && let Some(info) = page_untracked()
+                .modules
+                .iter()
+                .find(|m| m.manifest.id.as_str() == module)
+                .cloned()
+            {
+                load_module_pane(&info);
+            }
+        },
+    );
+}
+
+/// The secrets a module's secret picker offers on Preferences › Modules: the app's "Agent and
+/// steps" secrets and its GitHub tokens, by id (the reference the field keeps), named as
+/// Preferences › Secrets names them. Never their values.
+pub fn pickable_secrets() -> Vec<SelectChoice> {
+    secrets().with(|s| {
+        s.secrets
+            .iter()
+            .filter(|record| record.is_pickable() && record.project_id().is_none())
+            .map(|record| {
+                let (group, kind) = match &record.kind {
+                    SecretKind::Internal {
+                        purpose: InternalPurpose::GitHubPat,
+                    } => ("GitHub tokens", "GitHub token"),
+                    _ => ("App secrets", "App secret"),
+                };
+                SelectChoice::new(record.id.clone(), record.name.clone())
+                    .with_description(format!("{kind} \u{b7} {}", record.display_preview()))
+                    .with_group(group)
+            })
+            .collect()
+    })
+}
+
+/// Bruk's secrets, as the module host reads the ones people picked for modules: through the
+/// secret resolver of the Bruk folder the host was started for.
+pub(crate) struct PickedFromBruk(pub(crate) Arc<factory_secrets::SecretResolver>);
+
+impl factory_modules::PickedSecrets for PickedFromBruk {
+    fn resolve(&self, reference: &str) -> Result<Option<secrecy::SecretString>, String> {
+        self.0
+            .resolve_picked(
+                &reference.to_owned(),
+                &factory_secrets::CancellationToken::new(),
+            )
+            .map_err(|failure| failure.short_message())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_read_as_sentences() {
+        assert_eq!(
+            sentence("the Claude module is in use".to_owned()),
+            "The Claude module is in use"
+        );
+        assert_eq!(sentence("Bruk couldn't".to_owned()), "Bruk couldn't");
+        assert_eq!(sentence(String::new()), "");
+    }
+}

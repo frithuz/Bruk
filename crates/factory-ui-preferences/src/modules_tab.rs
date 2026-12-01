@@ -1,0 +1,606 @@
+//! Preferences › Modules (BRUK-77): the modules Bruk loaded, as the module host reports them.
+//!
+//! The list on the left has every module, on or off, and those that didn't load. The selected
+//! module's details show what its manifest says (version, author, license, the capabilities it
+//! asks for and what it contributes), its switch, and, when it has one and is on, its settings
+//! pane (`settings.pane`), drawn from its schema by the shared [`SettingsForm`] as agent settings
+//! pages are. Nothing here knows which module it is showing.
+//!
+//! Test ids, with the dots of a module's id as dashes (`test-claude` for `test.claude`):
+//! `prefs-module-row-<id>` for a module's row, `prefs-module-failed-<n>` for one that didn't
+//! load, and `prefs-module-<id>-<part>` for the parts of its details (`switch`, `about`,
+//! `capabilities`, `contributes`, `off`, `error`, `feedback`); its settings pane's start with
+//! `prefs-module-<id>-setting`.
+
+use factory_config::PreferencesTab;
+use factory_module_api::{Capability, ModuleManifest};
+use factory_store::{self as store, ModuleInfo, ModulePane, ModulesPage};
+use factory_types::ProviderLabel;
+use factory_ui_common::settings_form::{
+    SettingsForm, SettingsFormState, card, card_divider, row_label, secondary_button, switch,
+    value_row,
+};
+use factory_ui_kit::palette;
+use nsh_base::button;
+use nsh_core::prelude::*;
+
+/// A module's id as test ids carry it: its dots as dashes.
+fn slug(module: &str) -> String {
+    module.replace('.', "-")
+}
+
+fn id(module: &str, part: &str) -> String {
+    format!("prefs-module-{}-{part}", slug(module))
+}
+
+/// The Modules tab.
+pub fn modules_tab() -> impl IntoElement {
+    // Created once, outside anything drawn again, so typed text survives redraws.
+    let form = SettingsFormState::new();
+    store::ensure_modules_page();
+    scroll().flex_1().bg(palette::canvas_bg()).child(
+        view()
+            .flex_1()
+            .p(px(22.0))
+            .gap(px(18.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(18.0))
+                    .child(modules_rail())
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(14.0))
+                            .child(dynamic(move || detail(&store::modules_page(), form))),
+                    ),
+            )
+            .child(
+                text(
+                    "Modules add to what Bruk can do. Each asks for the access it needs, and Bruk refuses it anything else.",
+                )
+                .text_size(px(12.0))
+                .text_color(palette::text_muted()),
+            ),
+    )
+}
+
+// --- The list ---------------------------------------------------------------------------------
+
+fn modules_rail() -> impl IntoElement {
+    view()
+        .w(px(236.0))
+        .flex_shrink_0()
+        .gap(px(10.0))
+        .child(dynamic(|| {
+            let page = store::modules_page();
+            let mut list = view()
+                .test_id("prefs-modules-list")
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::card_bg())
+                .p(px(10.0))
+                .gap(px(4.0));
+            if let Some(reason) = &page.unavailable {
+                list = list.child(rail_message("Modules", reason));
+                if !page.loading {
+                    list = list.child(
+                        view().px(px(6.0)).pb(px(4.0)).flex_row().child(
+                            secondary_button("Try Again".to_owned(), store::load_modules_page)
+                                .test_id("prefs-modules-reload"),
+                        ),
+                    );
+                }
+                return list;
+            }
+            if page.modules.is_empty() && page.failures.is_empty() {
+                return list.child(rail_message(
+                    "No modules loaded",
+                    "Modules that add agents, issue sources, workflow steps or settings will appear here.",
+                ));
+            }
+            let selected = page
+                .selected_module()
+                .map(|module| module.manifest.id.as_str().to_owned());
+            for module in &page.modules {
+                let module_id = module.manifest.id.as_str().to_owned();
+                let switching = page.pane(&module_id).switching;
+                let state = match (switching, module.enabled) {
+                    (true, true) => "Turning off\u{2026}",
+                    (true, false) => "Turning on\u{2026}",
+                    (false, true) => "On",
+                    (false, false) => "Off",
+                };
+                list = list.child(module_row(
+                    &module_id,
+                    &module.manifest.name,
+                    format!("v{} \u{b7} {state}", module.manifest.version),
+                    selected.as_deref() == Some(module_id.as_str()),
+                    module.enabled,
+                ));
+            }
+            for (n, (module_id, _)) in page.failures.iter().enumerate() {
+                list = list.child(
+                    view()
+                        .test_id(&format!("prefs-module-failed-{n}"))
+                        .px(px(8.0))
+                        .py(px(7.0))
+                        .gap(px(1.5))
+                        .child(
+                            text(module_id.clone().unwrap_or_else(|| "A module".to_owned()))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::text_primary()),
+                        )
+                        .child(
+                            text("Didn\u{2019}t load")
+                                .text_size(px(11.5))
+                                .text_color(palette::destructive_text()),
+                        ),
+                );
+            }
+            list
+        }))
+}
+
+fn rail_message(title: &str, body: &str) -> impl IntoElement {
+    view()
+        .px(px(6.0))
+        .py(px(4.0))
+        .gap(px(4.0))
+        .child(
+            text(title.to_owned())
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_primary()),
+        )
+        .child(
+            text(body.to_owned())
+                .text_size(px(12.0))
+                .text_color(palette::text_muted()),
+        )
+}
+
+/// Two letters for a module's badge: `Cl` for Claude.
+fn monogram(name: &str) -> String {
+    let letters: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(2)
+        .collect();
+    let mut chars = letters.chars();
+    match chars.next() {
+        Some(first) => first
+            .to_uppercase()
+            .chain(chars.flat_map(char::to_lowercase))
+            .collect(),
+        None => "?".to_owned(),
+    }
+}
+
+fn badge(name: &str, selected: bool, size: f32) -> impl IntoElement {
+    view()
+        .w(px(size))
+        .h(px(size))
+        .rounded(px(7.0))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .bg(if selected {
+            palette::provider_badge_selected_bg()
+        } else {
+            palette::provider_badge_bg()
+        })
+        .child(
+            text(monogram(name))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if selected {
+                    palette::nav_active_fg()
+                } else {
+                    palette::text_primary()
+                }),
+        )
+}
+
+fn module_row(
+    module_id: &str,
+    name: &str,
+    subtitle: String,
+    selected: bool,
+    enabled: bool,
+) -> impl IntoElement {
+    let title_color = if selected {
+        palette::nav_active_fg()
+    } else if enabled {
+        palette::text_primary()
+    } else {
+        palette::text_secondary()
+    };
+    let subtitle_color = if selected {
+        AdaptiveColor::new(rgba(0xFFFFFFD9), rgba(0xFFFFFFD9))
+    } else {
+        palette::text_muted()
+    };
+    let select = module_id.to_owned();
+    button()
+        .test_id(&format!("prefs-module-row-{}", slug(module_id)))
+        .accessibility_label(name.to_owned())
+        .on_press(move || store::select_module(&select))
+        .w_full()
+        .rounded(px(8.0))
+        .px(px(8.0))
+        .py(px(7.0))
+        .bg(if selected {
+            palette::nav_active_bg()
+        } else {
+            AdaptiveColor::TRANSPARENT
+        })
+        .hover(move |s| {
+            if selected {
+                s
+            } else {
+                s.bg(palette::sidebar_hover_bg())
+            }
+        })
+        .active(|s| s.opacity(0.85))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(9.0))
+                .child(badge(name, selected, 28.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(1.5))
+                        .child(
+                            text(name.to_owned())
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(title_color),
+                        )
+                        .child(
+                            text(subtitle)
+                                .text_size(px(11.5))
+                                .text_color(subtitle_color),
+                        ),
+                ),
+        )
+}
+
+// --- The details ------------------------------------------------------------------------------
+
+fn detail(page: &ModulesPage, form: SettingsFormState) -> AnyElement {
+    if page.unavailable.is_some() {
+        return view().into_element();
+    }
+    let Some(module) = page.selected_module() else {
+        if let Some((module_id, error)) = page.failures.first() {
+            return card("Didn\u{2019}t load")
+                .child(card_divider())
+                .child(value_row(
+                    "Module",
+                    module_id.clone().unwrap_or_else(|| "Unknown".to_owned()),
+                    true,
+                ))
+                .child(card_divider())
+                .child(value_row("Why", error.clone(), false))
+                .into_element();
+        }
+        return view().into_element();
+    };
+    let module_id = module.manifest.id.as_str();
+    let pane = page.pane(module_id);
+    let mut column = view()
+        .gap(px(14.0))
+        .child(header(module, &pane))
+        .child(about_card(&module.manifest))
+        .child(capabilities_card(&module.manifest))
+        .child(contributes_card(module));
+    if !module.enabled {
+        column = column.child(
+            text(format!(
+                "{} is off: what it contributes is unavailable until it\u{2019}s turned on again. Its settings are kept.",
+                module.manifest.name
+            ))
+            .test_id(&id(module_id, "off"))
+            .text_size(px(12.0))
+            .text_color(palette::text_muted()),
+        );
+    } else if module.has_settings_pane() {
+        column = column.child(settings_pane(module_id, &pane, form));
+    }
+    if let Some(error) = &pane.error {
+        column = column.child(
+            text(error.clone())
+                .test_id(&id(module_id, "error"))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::destructive_text()),
+        );
+    }
+    if let Some(feedback) = &pane.feedback {
+        column = column.child(
+            text(feedback.clone())
+                .test_id(&id(module_id, "feedback"))
+                .text_size(px(12.0))
+                .text_color(palette::text_muted()),
+        );
+    }
+    // Failed modules are listed too, so their reasons can be read.
+    for (n, (failed_id, error)) in page.failures.iter().enumerate() {
+        column = column.child(
+            card("Didn\u{2019}t load")
+                .test_id(&format!("prefs-module-failed-{n}-details"))
+                .child(card_divider())
+                .child(value_row(
+                    "Module",
+                    failed_id.clone().unwrap_or_else(|| "Unknown".to_owned()),
+                    true,
+                ))
+                .child(card_divider())
+                .child(value_row("Why", error.clone(), false)),
+        );
+    }
+    column.into_element()
+}
+
+fn header(module: &ModuleInfo, pane: &ModulePane) -> impl IntoElement {
+    let manifest = &module.manifest;
+    let module_id = manifest.id.as_str().to_owned();
+    let enabled = module.enabled;
+    let description = if manifest.description.is_empty() {
+        "A module built into Bruk.".to_owned()
+    } else {
+        manifest.description.clone()
+    };
+    let label = if enabled {
+        format!("Turn {} off", manifest.name)
+    } else {
+        format!("Turn {} on", manifest.name)
+    };
+    let toggle = module_id.clone();
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(badge(&manifest.name, false, 36.0))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(1.5))
+                .child(
+                    text(manifest.name.clone())
+                        .text_size(px(15.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    text(description)
+                        .text_size(px(12.0))
+                        .text_color(palette::text_muted()),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text(if enabled { "On" } else { "Off" })
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_secondary()),
+                )
+                .child(
+                    switch(label, enabled, move || {
+                        store::set_module_enabled(&toggle, !enabled)
+                    })
+                    .test_id(&id(&module_id, "switch"))
+                    .disabled(pane.switching),
+                ),
+        )
+}
+
+fn about_card(manifest: &ModuleManifest) -> impl IntoElement {
+    let module_id = manifest.id.as_str();
+    let mut card = card("About")
+        .test_id(&id(module_id, "about"))
+        .child(card_divider())
+        .child(value_row("Version", manifest.version.clone(), true))
+        .child(card_divider())
+        .child(value_row("Module ID", module_id.to_owned(), true))
+        .child(card_divider())
+        .child(value_row(
+            "Module API",
+            manifest.api_version.to_string(),
+            true,
+        ));
+    if let Some(author) = &manifest.author {
+        card = card
+            .child(card_divider())
+            .child(value_row("Author", author.clone(), false));
+    }
+    if let Some(license) = &manifest.license {
+        card = card
+            .child(card_divider())
+            .child(value_row("License", license.clone(), false));
+    }
+    if let Some(url) = manifest
+        .homepage_url
+        .clone()
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+    {
+        let shown = url.clone();
+        card = card.child(card_divider()).child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(16.0))
+                .py(px(11.0))
+                .child(row_label("Website"))
+                .child(
+                    button()
+                        .test_id(&id(module_id, "homepage"))
+                        .accessibility_label(shown.clone())
+                        .on_press(move || drop(nsh_core::element::open_url(url.clone())))
+                        .child(
+                            text(shown)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette::link_blue()),
+                        ),
+                ),
+        );
+    }
+    card
+}
+
+/// What a capability lets a module do, for people: a title and a detail.
+fn capability_text(capability: &Capability) -> (String, String) {
+    let (title, detail) = match capability {
+        Capability::Process {
+            allow_login_shell_path: true,
+        } => (
+            "Run programs",
+            "Starts programs on this Mac, and reads your login shell\u{2019}s PATH to find them."
+                .to_owned(),
+        ),
+        Capability::Process { .. } => ("Run programs", "Starts programs on this Mac.".to_owned()),
+        Capability::Storage => (
+            "Keep files",
+            "In a folder of its own, in the Bruk folder\u{2019}s modules folder.".to_owned(),
+        ),
+        Capability::Network { hosts } if hosts.is_empty() => {
+            ("Reach the network", "Any host.".to_owned())
+        }
+        Capability::Network { hosts } => ("Reach the network", hosts.join(", ")),
+        Capability::Settings => (
+            "Keep settings",
+            "Its own settings, in Bruk\u{2019}s database.".to_owned(),
+        ),
+        Capability::AgentEnvironment => (
+            "Read session environments",
+            "A session\u{2019}s project variables and secrets, values included.".to_owned(),
+        ),
+        Capability::Notifications => (
+            "Notify you",
+            "macOS notifications and Inbox \u{203a} Setup items.".to_owned(),
+        ),
+        Capability::Secrets => (
+            "Use secrets",
+            "Keeps secrets of its own in the Keychain, and reads the ones you pick for it."
+                .to_owned(),
+        ),
+        other => return (other.name().to_owned(), String::new()),
+    };
+    (title.to_owned(), detail)
+}
+
+fn capabilities_card(manifest: &ModuleManifest) -> impl IntoElement {
+    let mut card = card("Asks for").test_id(&id(manifest.id.as_str(), "capabilities"));
+    if manifest.capabilities.is_empty() {
+        return card.child(card_divider()).child(muted_row(
+            "Nothing: it uses none of Bruk\u{2019}s services.",
+        ));
+    }
+    for capability in &manifest.capabilities {
+        let (title, detail) = capability_text(capability);
+        card = card.child(card_divider()).child(
+            view()
+                .flex_row()
+                .items_start()
+                .gap(px(12.0))
+                .px(px(16.0))
+                .py(px(10.0))
+                .child(row_label(&title))
+                .child(
+                    view().flex_1().min_w(px(0.0)).child(
+                        text(detail)
+                            .text_size(px(12.5))
+                            .text_color(palette::text_primary()),
+                    ),
+                ),
+        );
+    }
+    card
+}
+
+fn contributes_card(module: &ModuleInfo) -> impl IntoElement {
+    let manifest = &module.manifest;
+    let mut card = card("Contributes").test_id(&id(manifest.id.as_str(), "contributes"));
+    let agents: Vec<String> = manifest
+        .contributions
+        .agent_providers
+        .iter()
+        .map(|agent| {
+            module
+                .agents
+                .iter()
+                .find(|descriptor| descriptor.id == *agent)
+                .map_or_else(|| agent.label(), |descriptor| descriptor.name.clone())
+        })
+        .collect();
+    let mut any = false;
+    if !agents.is_empty() {
+        any = true;
+        card = card.child(card_divider()).child(value_row(
+            if agents.len() == 1 { "Agent" } else { "Agents" },
+            agents.join(", "),
+            false,
+        ));
+    }
+    if manifest.contributions.settings_pane {
+        any = true;
+        card = card.child(card_divider()).child(value_row(
+            "Settings",
+            "A settings pane, here".to_owned(),
+            false,
+        ));
+    }
+    if !any {
+        card = card
+            .child(card_divider())
+            .child(muted_row("Nothing Bruk shows yet."));
+    }
+    card
+}
+
+fn muted_row(message: &str) -> impl IntoElement {
+    view().px(px(16.0)).py(px(11.0)).child(
+        text(message.to_owned())
+            .text_size(px(12.5))
+            .text_color(palette::text_muted()),
+    )
+}
+
+fn settings_pane(module_id: &str, pane: &ModulePane, form: SettingsFormState) -> AnyElement {
+    let Some(schema) = pane.schema.clone().filter(|schema| !schema.is_empty()) else {
+        if pane.loading {
+            return text("Loading its settings\u{2026}")
+                .test_id(&id(module_id, "setting-loading"))
+                .text_size(px(12.5))
+                .text_color(palette::text_muted())
+                .into_element();
+        }
+        return view().into_element();
+    };
+    let change = module_id.to_owned();
+    let action = module_id.to_owned();
+    SettingsForm::new(id(module_id, "setting"), schema, pane.values.clone(), form)
+        .problems(pane.problems.clone())
+        .action_running(pane.action_running.clone())
+        .disabled(pane.switching)
+        .secret_choices(store::pickable_secrets())
+        .on_manage_secrets(|| store::open_preferences_tab(PreferencesTab::Secrets))
+        .on_change(move |field, value| store::set_module_setting(&change, field, value))
+        .on_action(move |action_id| store::run_module_setting_action(&action, action_id))
+        .render()
+}

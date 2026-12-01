@@ -104,7 +104,7 @@ fn preferences_surface() -> impl IntoElement {
                 ))
                 .child(when(
                     || store::preferences_tab() == PreferencesTab::Modules,
-                    modules_tab,
+                    crate::modules_tab::modules_tab,
                 ))
                 .child(when(
                     || store::preferences_tab() == PreferencesTab::Secrets,
@@ -2900,49 +2900,6 @@ fn slugify(value: &str) -> String {
     value
         .to_ascii_lowercase()
         .replace(|c: char| !c.is_ascii_alphanumeric(), "-")
-}
-
-// --- Modules Tab ------------------------------------------------------------------------
-
-fn modules_tab() -> impl IntoElement {
-    scroll().flex_1().bg(palette::canvas_bg()).child(
-        view()
-            .flex_1()
-            .p(px(22.0))
-            .gap(px(16.0))
-            .child(dynamic(move || {
-                let prefs = store::preferences().modules;
-                let mut list_card = grouped_card("Installed Modules");
-                if prefs.entries.is_empty() {
-                    list_card = list_card.child(card_divider()).child(
-                        view().p(px(16.0)).gap(px(4.0)).child(
-                            text("No modules installed")
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::text_primary()),
-                        )
-                        .child(
-                            text("Modules that add issue sources, workflow steps, or status widgets will appear here.")
-                                .text_size(px(12.0))
-                                .text_color(palette::text_muted()),
-                        ),
-                    );
-                } else {
-                    for entry in prefs.entries {
-                        let entry_id = entry.id.clone();
-                        let label = format!("{}  v{}", entry.name, entry.version);
-                        list_card = list_card.child(card_divider()).child(toggle_row(
-                            label,
-                            entry.description,
-                            entry.enabled,
-                            move || store::toggle_module(&entry_id),
-                        ));
-                    }
-                }
-
-                view().gap(px(16.0)).child(list_card)
-            })),
-    )
 }
 
 // --- Advanced Tab -----------------------------------------------------------------------

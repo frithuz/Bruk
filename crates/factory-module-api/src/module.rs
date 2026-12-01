@@ -1,8 +1,12 @@
-//! The trait every module implements.
+//! The trait every module implements, and the settings pane it may contribute.
 
 use std::sync::Arc;
 
-use crate::{ModuleContext, ModuleError, ModuleManifest, agent::AgentProvider};
+use crate::{
+    ModuleContext, ModuleError, ModuleManifest,
+    agent::AgentProvider,
+    settings::{FieldProblem, SettingActionOutcome, SettingsMap, SettingsSchema},
+};
 
 /// A Bruk module.
 ///
@@ -14,10 +18,15 @@ use crate::{ModuleContext, ModuleError, ModuleManifest, agent::AgentProvider};
 ///    either fails. Keep it cheap and return the same manifest every time.
 /// 2. [`Module::init`], once, with the module's [`ModuleContext`]. Keep a clone of the context
 ///    if the module needs host services later.
-/// 3. One method per contribution point, such as [`Module::agent_providers`]. What they return
-///    has to match [`ModuleManifest::contributions`].
+/// 3. One method per contribution point, such as [`Module::agent_providers`] and
+///    [`Module::settings_handler`]. What they return has to match
+///    [`ModuleManifest::contributions`].
 /// 4. [`Module::shutdown`], once, when the module is turned off or Bruk quits, after every
 ///    session it opened has been closed.
+///
+/// People can turn a module off in Preferences › Modules. Bruk then skips steps 2 and 3 when it
+/// starts, until the module is turned on again; turning it on runs them, and turning it off runs
+/// step 4. A module that is off contributes nothing.
 ///
 /// New contribution points arrive as new methods with defaults, so a module only implements the
 /// ones it contributes to.
@@ -36,5 +45,59 @@ pub trait Module: Send + Sync {
     /// [`ContributionManifest::agent_providers`](crate::ContributionManifest::agent_providers).
     fn agent_providers(&self) -> Vec<Arc<dyn AgentProvider>> {
         Vec::new()
+    }
+
+    /// The module's settings pane (`settings.pane`): `Some` exactly when
+    /// [`ContributionManifest::settings_pane`](crate::ContributionManifest::settings_pane) is set.
+    /// Since API 0.2.
+    fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
+        None
+    }
+}
+
+/// The module's settings pane (`settings.pane`): a page under the module in Preferences ›
+/// Modules, for settings that belong to the module rather than to one of its agents (an API key
+/// picked from Bruk's secrets, a default model, an endpoint).
+///
+/// It is the same contract as an agent's settings page
+/// ([`AgentProvider::settings_schema`](crate::agent::AgentProvider::settings_schema) and
+/// [`AgentProvider::invoke_setting_action`](crate::agent::AgentProvider::invoke_setting_action)):
+/// the module describes the page as a [`SettingsSchema`], Bruk draws it with its own controls,
+/// checks what people enter against the schema and stores it through the module's
+/// [`SettingsStore`](crate::services::SettingsStore) under
+/// [`SettingsScope::Global`](crate::services::SettingsScope::Global), and calls the module back
+/// for its buttons. A module with both a pane and agents shares one settings map between them, so
+/// their field ids must differ.
+///
+/// Bruk calls these from worker threads, never the UI thread, and only while the module is on.
+pub trait ModuleSettingsHandler: Send + Sync {
+    /// The pane. Called when the pane is shown, and again after
+    /// [`SettingActionOutcome::RefreshSchema`] (or `RefreshStatus`, which a pane treats the
+    /// same way).
+    fn settings_schema(&self, ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError>;
+
+    /// Checks values the schema can't check by itself, such as two fields that only make sense
+    /// together, before Bruk saves them. `values` are the pane's fields with defaults filled in,
+    /// and each value already fits its field. Return what's wrong, field by field; an empty list
+    /// lets Bruk save. Keep it quick: it runs on every change.
+    fn validate_settings(
+        &self,
+        _ctx: &ModuleContext,
+        _values: &SettingsMap,
+    ) -> Result<Vec<FieldProblem>, ModuleError> {
+        Ok(Vec::new())
+    }
+
+    /// Runs one of the schema's [`SettingAction`](crate::settings::SettingAction) buttons (a
+    /// *Test Connection*, say), with the values on the pane, defaults filled in.
+    fn invoke_setting_action(
+        &self,
+        _ctx: &ModuleContext,
+        action_id: &str,
+        _values: &SettingsMap,
+    ) -> Result<SettingActionOutcome, ModuleError> {
+        Err(ModuleError::unsupported(format!(
+            "the setting action `{action_id}`"
+        )))
     }
 }

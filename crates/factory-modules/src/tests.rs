@@ -14,7 +14,7 @@ use std::{
 use factory_config::mcp::{McpServerDef, McpTransport, ResolvedMcpServer, ResolvedMcpSet};
 use factory_module_api::{
     API_VERSION, AgentProviderId, ApiVersion, CancelToken, Capability, Module, ModuleContext,
-    ModuleError, ModuleId, ModuleManifest,
+    ModuleError, ModuleId, ModuleManifest, ModuleSettingsHandler,
     agent::{
         AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthStatus, InstallStatus, McpServerTransport,
@@ -23,14 +23,17 @@ use factory_module_api::{
         UsageReport, UsageScope, WorkspaceSideEffects,
     },
     services::{PipedProcess, ProcessEnvMode, ProcessSpec, SettingsScope},
-    settings::{Field, FieldKind, SelectChoice, SettingsMap, SettingsSchema, SettingsSection},
+    settings::{
+        Field, FieldKind, FieldProblem, SelectChoice, SettingAction, SettingActionOutcome,
+        SettingsMap, SettingsSchema, SettingsSection,
+    },
 };
 use factory_types::{McpOrigin, ProjectMcpFile};
 use serde_json::json;
 
 use crate::{
-    HostError, HostSession, MAX_REFUSAL_RECOVERIES, ModuleHost, ModuleHostConfig, ModuleHostSlot,
-    SessionEnvironment, SessionRequest, TurnError, lock,
+    HostError, HostSession, MAX_REFUSAL_RECOVERIES, MemorySettings, ModuleHost, ModuleHostConfig,
+    ModuleHostSlot, SessionEnvironment, SessionRequest, SettingsBackend, TurnError, lock,
 };
 
 const SECRET: &str = "lin_api_SECRET0123456789";
@@ -431,6 +434,333 @@ fn modules_that_dont_fit_are_left_out_and_the_rest_load() {
         1,
         "a module that was initialised and then refused wasn't shut down"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Settings panes and turning modules on and off
+// ---------------------------------------------------------------------------------------------
+
+const PICKED: &str = "sk-or-PICKED0123456789";
+
+/// A module with a settings pane and no agents.
+struct PaneModule {
+    manifest: ModuleManifest,
+    /// Return no settings handler, though the manifest lists a pane.
+    no_handler: bool,
+    inits: Arc<AtomicU32>,
+    shutdowns: Arc<AtomicU32>,
+}
+
+impl PaneModule {
+    fn new() -> Self {
+        Self {
+            manifest: ModuleManifest::new(ModuleId::from_static("acme.pane"), "Pane", "0.2.0")
+                .with_capability(Capability::Settings)
+                .with_capability(Capability::Secrets)
+                .with_settings_pane(),
+            no_handler: false,
+            inits: Arc::default(),
+            shutdowns: Arc::default(),
+        }
+    }
+}
+
+impl Module for PaneModule {
+    fn manifest(&self) -> ModuleManifest {
+        self.manifest.clone()
+    }
+
+    fn init(&self, _ctx: &ModuleContext) -> Result<(), ModuleError> {
+        self.inits.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn shutdown(&self) -> Result<(), ModuleError> {
+        self.shutdowns.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
+        (!self.no_handler).then(|| Arc::new(PaneSettings) as Arc<dyn ModuleSettingsHandler>)
+    }
+}
+
+struct PaneSettings;
+
+impl ModuleSettingsHandler for PaneSettings {
+    fn settings_schema(&self, _ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
+        Ok(SettingsSchema::new().with_section(
+            SettingsSection::new("api", "API")
+                .with_item(Field::new("key", "API key", FieldKind::secret_picker()))
+                .with_item(
+                    Field::new("timeout", "Timeout", FieldKind::integer(Some(1), Some(60)))
+                        .with_default(10),
+                )
+                .with_item(Field::new("strict", "Strict", FieldKind::Bool).with_default(false))
+                .with_item(SettingAction::new("test", "Test")),
+        ))
+    }
+
+    fn validate_settings(
+        &self,
+        _ctx: &ModuleContext,
+        values: &SettingsMap,
+    ) -> Result<Vec<FieldProblem>, ModuleError> {
+        let strict = values.get("strict") == Some(&json!(true));
+        let timeout = values.get("timeout").and_then(|v| v.as_i64()).unwrap_or(0);
+        Ok(if strict && timeout > 30 {
+            vec![FieldProblem::new(
+                "timeout",
+                "has to be 30 or less when strict",
+            )]
+        } else {
+            Vec::new()
+        })
+    }
+
+    fn invoke_setting_action(
+        &self,
+        ctx: &ModuleContext,
+        action_id: &str,
+        values: &SettingsMap,
+    ) -> Result<SettingActionOutcome, ModuleError> {
+        assert_eq!(action_id, "test");
+        let reference = values["key"].as_str().unwrap_or_default();
+        match ctx.secrets().get_picked(reference)? {
+            // A module that leaks the key in its error: the host takes it out.
+            Some(key) => Err(ModuleError::other(format!("refused {}", key.expose()))),
+            None => Ok(SettingActionOutcome::RefreshSchema),
+        }
+    }
+}
+
+struct Picks;
+
+impl crate::PickedSecrets for Picks {
+    fn resolve(&self, reference: &str) -> Result<Option<secrecy::SecretString>, String> {
+        Ok((reference == "secret-1").then(|| secrecy::SecretString::from(PICKED.to_owned())))
+    }
+}
+
+fn pane_host(
+    settings: Arc<MemorySettings>,
+    modules: Vec<Arc<dyn Module>>,
+) -> (tempfile::TempDir, ModuleHost) {
+    let home = tempfile::tempdir().unwrap();
+    let host = ModuleHost::start(
+        ModuleHostConfig::new(home.path().join("modules"))
+            .with_settings(settings)
+            .with_picked_secrets(Arc::new(Picks)),
+        modules,
+    );
+    assert!(host.failures().is_empty(), "{:?}", host.failures());
+    (home, host)
+}
+
+fn map(pairs: &[(&str, serde_json::Value)]) -> SettingsMap {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+        .collect()
+}
+
+#[test]
+fn a_settings_pane_is_drawn_checked_saved_and_acted_on() {
+    let settings = Arc::new(MemorySettings::new());
+    let module_id = ModuleId::from_static("acme.pane");
+    settings
+        .save(
+            &module_id,
+            SettingsScope::Global,
+            &map(&[("own", json!("kept"))]),
+        )
+        .unwrap();
+    let (_home, host) = pane_host(settings.clone(), vec![Arc::new(PaneModule::new())]);
+
+    let info = host.module_info("acme.pane").unwrap();
+    assert!(info.enabled);
+    assert!(info.has_settings_pane());
+    assert!(info.agents.is_empty());
+    let schema = host.module_settings_schema("acme.pane").unwrap();
+    assert!(schema.field("key").is_some());
+
+    host.save_module_settings(
+        "acme.pane",
+        &map(&[
+            ("key", json!("secret-1")),
+            ("timeout", json!(20)),
+            ("stray", json!(1)),
+        ]),
+    )
+    .unwrap();
+    let saved = host.module_settings("acme.pane").unwrap();
+    assert_eq!(saved["key"], "secret-1");
+    assert_eq!(saved["timeout"], 20);
+    assert_eq!(saved["own"], "kept", "what the module keeps itself stays");
+    assert!(
+        !saved.contains_key("stray"),
+        "only the pane's fields are saved"
+    );
+
+    // The schema's own checks, then the module's.
+    let Err(HostError::InvalidSettings(problems)) =
+        host.save_module_settings("acme.pane", &map(&[("timeout", json!(90))]))
+    else {
+        panic!("a timeout out of range was saved");
+    };
+    assert_eq!(problems[0].field, "timeout");
+    let Err(HostError::InvalidSettings(problems)) = host.save_module_settings(
+        "acme.pane",
+        &map(&[("timeout", json!(45)), ("strict", json!(true))]),
+    ) else {
+        panic!("values the module refuses were saved");
+    };
+    assert_eq!(problems[0].message, "has to be 30 or less when strict");
+    assert_eq!(host.module_settings("acme.pane").unwrap()["timeout"], 20);
+
+    // The action reads the picked secret through the host, which redacts it from the error.
+    let err = host
+        .invoke_module_setting_action("acme.pane", "test", &map(&[("key", json!("secret-1"))]))
+        .unwrap_err();
+    assert!(err.to_string().contains("refused"), "{err}");
+    assert!(!err.to_string().contains(PICKED), "{err}");
+    assert_eq!(
+        host.invoke_module_setting_action("acme.pane", "test", &map(&[("key", json!("gone"))]))
+            .unwrap(),
+        SettingActionOutcome::RefreshSchema
+    );
+
+    assert!(matches!(
+        host.module_settings_schema("acme.nothing"),
+        Err(HostError::UnknownModule(_))
+    ));
+}
+
+#[test]
+fn modules_without_a_pane_or_with_a_mismatched_one_say_so() {
+    let home = tempfile::tempdir().unwrap();
+    let mut forgetful = PaneModule::new();
+    forgetful.no_handler = true;
+    let host = ModuleHost::start(
+        ModuleHostConfig::new(home.path().join("modules")),
+        vec![
+            Arc::new(forgetful),
+            Arc::new(FakeModule::new(
+                "bruk.fake",
+                FakeAgent::new("fake", AgentCapabilities::new(), Arc::new(end_turn)),
+            )),
+        ],
+    );
+    assert_eq!(host.failures().len(), 1);
+    assert!(
+        host.failures()[0]
+            .error
+            .to_string()
+            .contains("settings pane"),
+        "{}",
+        host.failures()[0].error
+    );
+    assert!(matches!(
+        host.module_settings_schema("bruk.fake"),
+        Err(HostError::NoSettingsPane(_))
+    ));
+    assert!(!host.module_info("bruk.fake").unwrap().has_settings_pane());
+}
+
+#[test]
+fn modules_turned_off_stay_off_across_launches_until_turned_on() {
+    let settings = Arc::new(MemorySettings::new());
+    let pane = PaneModule::new();
+    let (pane_inits, pane_shutdowns) = (Arc::clone(&pane.inits), Arc::clone(&pane.shutdowns));
+    let fake = FakeModule::new(
+        "bruk.fake",
+        FakeAgent::new("fake", AgentCapabilities::new(), Arc::new(end_turn)),
+    );
+    let fake_shutdowns = Arc::clone(&fake.shutdowns);
+    let (_home, host) = pane_host(settings.clone(), vec![Arc::new(pane), Arc::new(fake)]);
+
+    host.set_module_enabled("bruk.fake", false).unwrap();
+    host.set_module_enabled("acme.pane", false).unwrap();
+    assert_eq!(fake_shutdowns.load(Ordering::SeqCst), 1);
+    assert_eq!(pane_shutdowns.load(Ordering::SeqCst), 1);
+    assert!(!host.provides("fake"));
+    assert!(host.agents().is_empty());
+    let err = host.status("fake").unwrap_err();
+    assert!(matches!(err, HostError::ModuleOff { .. }), "{err:?}");
+    assert!(err.to_string().contains("Preferences › Modules"), "{err}");
+    assert!(matches!(
+        host.module_settings_schema("acme.pane"),
+        Err(HostError::ModuleOff { .. })
+    ));
+    let info = host.module_info("bruk.fake").unwrap();
+    assert!(!info.enabled);
+    assert!(info.agents.is_empty());
+    assert_eq!(
+        host.module_for_agent("fake").unwrap().manifest.id,
+        "bruk.fake"
+    );
+    // Turning it off again changes nothing.
+    host.set_module_enabled("bruk.fake", false).unwrap();
+    assert_eq!(fake_shutdowns.load(Ordering::SeqCst), 1);
+    drop(host);
+    assert_eq!(
+        fake_shutdowns.load(Ordering::SeqCst),
+        1,
+        "a module that is off was shut down again when Bruk quit"
+    );
+
+    // The next launch keeps them off, without starting them.
+    let pane = PaneModule::new();
+    let pane_inits = {
+        drop(pane_inits);
+        Arc::clone(&pane.inits)
+    };
+    let fake = FakeModule::new(
+        "bruk.fake",
+        FakeAgent::new("fake", AgentCapabilities::new(), Arc::new(end_turn)),
+    );
+    let (_home, host) = pane_host(settings, vec![Arc::new(pane), Arc::new(fake)]);
+    assert_eq!(pane_inits.load(Ordering::SeqCst), 0);
+    assert!(!host.provides("fake"));
+    assert_eq!(
+        host.modules().len(),
+        2,
+        "modules that are off are still listed"
+    );
+
+    host.set_module_enabled("acme.pane", true).unwrap();
+    host.set_module_enabled("bruk.fake", true).unwrap();
+    assert_eq!(pane_inits.load(Ordering::SeqCst), 1);
+    assert!(host.provides("fake"));
+    assert!(host.module_settings_schema("acme.pane").is_ok());
+    assert!(host.module_infos().iter().all(|info| info.enabled));
+}
+
+#[test]
+fn a_module_cant_be_turned_off_while_a_session_of_its_agent_is_open() {
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new(),
+        Arc::new(end_turn),
+    ));
+    let (session, _events) = open(&f, request(&f, SandboxMode::WorkspaceWrite));
+    let err = f.host.set_module_enabled("bruk.fake", false).unwrap_err();
+    assert!(matches!(err, HostError::ModuleBusy { .. }), "{err:?}");
+    assert!(
+        f.host.provides("fake"),
+        "a refused switch took the agent away"
+    );
+    assert!(f.host.module_info("bruk.fake").unwrap().enabled);
+    assert_eq!(f.shutdowns.load(Ordering::SeqCst), 0);
+
+    session.close();
+    f.host.set_module_enabled("bruk.fake", false).unwrap();
+    assert!(!f.host.provides("fake"));
+    assert_eq!(f.shutdowns.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        f.host.set_module_enabled("bruk.nothing", false),
+        Err(HostError::UnknownModule(_))
+    ));
 }
 
 #[test]

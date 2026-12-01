@@ -17,6 +17,7 @@ mod jobs;
 mod load;
 mod machines;
 mod mcp;
+mod module_pages;
 mod preferences;
 mod project_settings;
 mod projects;
@@ -114,6 +115,11 @@ pub use machines::{
 pub use mcp::{
     McpServerError, ProjectMcpView, apply_mcp_fix, open_project_mcp_file, project_mcp_view,
 };
+pub use module_pages::{
+    ModuleInfo, ModulePane, ModulesPage, ensure_modules_page, load_modules_page, modules_page,
+    pickable_secrets, run_module_setting_action, select_module, set_module_enabled,
+    set_module_setting,
+};
 pub use preferences::appearance::{
     close_font_picker, open_mono_font_picker, open_ui_font_picker, set_appearance_mode,
     set_mono_font, set_monospace_font_size, set_ui_font, toggle_compact_sidebar,
@@ -133,7 +139,7 @@ pub use preferences::{
     preferences_tab, remove_agent_account, reset_preferences_to_defaults, select_provider,
     selected_provider_id, set_default_landing_view, set_default_projects_dir,
     set_preferences_focused, set_preferences_tab, set_ssh_auth_sock, step_log_retention_days,
-    toggle_general_flag, toggle_keep_worktrees_on_failure, toggle_module, toggle_verbose_step_logs,
+    toggle_general_flag, toggle_keep_worktrees_on_failure, toggle_verbose_step_logs,
 };
 pub use project_settings::{
     active_project_settings, add_project_env_var, add_project_intake_filter,

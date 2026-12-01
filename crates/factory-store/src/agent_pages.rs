@@ -191,6 +191,15 @@ fn host_for(provider: &AgentProviderId) -> Result<Arc<ModuleHost>, Unavailable> 
         }
     };
     if !host.provides(provider.as_str()) {
+        if let Some(module) = host
+            .module_for_agent(provider.as_str())
+            .filter(|module| !module.enabled)
+        {
+            return Err(Unavailable::Missing(format!(
+                "{label} runs through the {} module, which is turned off. Turn it on in Preferences \u{203a} Modules.",
+                module.manifest.name
+            )));
+        }
         let why = host
             .failures()
             .first()
@@ -300,6 +309,20 @@ pub fn load_agent_module_page(provider: &AgentProviderId) {
             refresh_agent_module_status(provider);
         },
     );
+}
+
+/// Says on `provider`'s page and row whether it can run, after its module was turned on or off
+/// in Preferences › Modules: its page is read again if it was shown, and an added agent is checked
+/// again.
+pub(crate) fn agent_module_switched(provider: &AgentProviderId) {
+    let shown = pages().with_untracked(|pages| pages.0.contains_key(provider.as_str()));
+    if shown {
+        load_agent_module_page(provider);
+    }
+    let added = core().with_untracked(|s| s.preferences.agent_account_for(provider).is_some());
+    if added && !shown {
+        refresh_agent_module_status(provider);
+    }
 }
 
 /// Asks the module again whether the agent is installed and signed in, as Bruk does by itself:

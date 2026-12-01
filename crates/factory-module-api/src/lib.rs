@@ -1,9 +1,14 @@
 //! The module API: what a Bruk module implements, and the services Bruk offers it.
 //!
-//! A module adds behaviour to Bruk through contribution points. Version 0.2 has one,
-//! [`agent::AgentProvider`] (`agent.provider`): an agent Bruk can install, sign in to, configure,
-//! and run sessions with. Bruk's own agents (Claude, Codex, Antigravity) are modules built against
-//! this crate exactly as an external module would be, just compiled into the app.
+//! A module adds behaviour to Bruk through contribution points. Version 0.2 has two:
+//!
+//! - [`agent::AgentProvider`] (`agent.provider`): an agent Bruk can install, sign in to,
+//!   configure, and run sessions with;
+//! - [`ModuleSettingsHandler`] (`settings.pane`): a settings page under the module in
+//!   Preferences › Modules, drawn by Bruk from a declarative [`settings::SettingsSchema`].
+//!
+//! Bruk's own agents (Claude, Codex, Antigravity) are modules built against this crate exactly as
+//! an external module would be, just compiled into the app.
 //!
 //! # Rules
 //!
@@ -57,6 +62,6 @@ pub use id::{AgentProviderId, IdError, MAX_ID_LEN, ModuleId};
 pub use manifest::{
     Capability, CapabilityRequest, ContributionManifest, ManifestError, ModuleManifest,
 };
-pub use module::Module;
+pub use module::{Module, ModuleSettingsHandler};
 pub use progress::{NoProgress, ProgressReport, ProgressSink, ProgressUnit};
 pub use version::{API_VERSION, ApiVersion, ApiVersionMismatch};

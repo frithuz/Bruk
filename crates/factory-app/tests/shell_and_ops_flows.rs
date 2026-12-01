@@ -254,9 +254,11 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
         app.press("id:prefs-tab-general").unwrap();
         app.wait_for("Default landing view").unwrap();
 
+        // Modules lists what the module host loaded, not Demo Mode samples. (Tests here run side
+        // by side and share the process's module host, so which state it is in varies.)
         app.press("id:prefs-tab-modules").unwrap();
-        app.wait_for("Installed Modules").unwrap();
-        assert!(app.screen().shows("GitHub Issues & Pull Requests  v1.2.0"));
+        app.wait_for("Modules add to what Bruk can do. Each asks for the access it needs, and Bruk refuses it anything else.").unwrap();
+        assert!(!app.screen().shows("GitHub Issues & Pull Requests"));
 
         app.press("id:prefs-tab-advanced").unwrap();
         app.wait_for("Run workspaces").unwrap();
@@ -665,8 +667,8 @@ fn fresh_launch_without_demo_mode_shows_proper_empty_states_across_views() {
     assert!(!app.screen().shows("Acme team"));
 
     app.press("id:prefs-tab-modules").unwrap();
-    app.wait_for("No modules installed").unwrap();
-    assert!(!app.screen().shows("GitHub Issues & Pull Requests  v1.2.0"));
+    app.wait_for("Modules add to what Bruk can do. Each asks for the access it needs, and Bruk refuses it anything else.").unwrap();
+    assert!(!app.screen().shows("GitHub Issues & Pull Requests"));
 
     app.press_window_close("preferences").unwrap();
 
