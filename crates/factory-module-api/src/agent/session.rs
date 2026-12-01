@@ -455,7 +455,9 @@ pub trait AgentSession: Send + Sync {
 
     /// Runs one turn and blocks until it ends, sending what happens through the session's
     /// callbacks. When `cancel` fires, stop the turn and return [`StopReason::Cancelled`] (or
-    /// [`AgentError::Cancelled`]).
+    /// [`AgentError::Cancelled`]). A turn that fails still counts what it used: send it as an
+    /// [`AgentEvent::Usage`](super::AgentEvent::Usage) of
+    /// [`UsageScope::Turn`](super::UsageScope::Turn) before returning the error.
     fn prompt(
         &self,
         request: PromptRequest,

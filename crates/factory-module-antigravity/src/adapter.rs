@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use factory_acp::{
     client::{
-        AcpAdapter, ConfigSetting, ConfigValue, ErrorContext, EventFilter, RpcError,
+        AcpAdapter, ConfigSetting, ConfigValue, ErrorContext, EventFilter, InputTokens, RpcError,
         default_config_settings, merge_json,
     },
     instructions::{ANTIGRAVITY_FILES, RepoInstructions},
@@ -197,6 +197,13 @@ impl AcpAdapter for AntigravityAdapter {
                 .collect(),
             failures: self.failures.clone(),
         }))
+    }
+
+    // `antigravity-acp` 1.5.2 counts a turn's input without the tokens read from the cache (the
+    // prompt's tokens less the cached ones) and its output with the thinking tokens in it, as Codex
+    // does. It never reports cache writes, or a cost.
+    fn input_tokens(&self) -> InputTokens {
+        InputTokens::ExcludesCached
     }
 
     // The SDK's own wording, should it ever come as an error rather than in the reply.

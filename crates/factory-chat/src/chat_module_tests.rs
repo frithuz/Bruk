@@ -843,6 +843,29 @@ fn stop_cancels_the_turn_and_closes_the_session() {
 }
 
 #[test]
+fn a_turn_that_fails_still_counts_what_it_used() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::Usage(
+            UsageReport::new(UsageScope::Turn)
+                .with_input_tokens(100)
+                .with_output_tokens(25)
+                .with_cost_micros(12_345),
+        ));
+        Err(AgentError::other("the model is overloaded"))
+    });
+    let (host, _rec) = fake_host(temp.path(), caps(), script);
+    let (status, events) = run(&request(temp.path(), modules(&host)));
+    assert_eq!(status, ChatSessionStatus::Failed);
+    let (_, error) = finished(&events);
+    assert!(error.unwrap().contains("overloaded"));
+    let mut chat = session();
+    apply(&mut chat, &events);
+    assert_eq!(chat.total_tokens, 125);
+    assert_eq!(chat.total_cost_micros, 12_345);
+}
+
+#[test]
 fn a_chat_whose_module_isnt_loaded_fails_naming_the_agent() {
     let temp = tempfile::tempdir().unwrap();
     let req = request(

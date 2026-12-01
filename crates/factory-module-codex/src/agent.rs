@@ -44,6 +44,14 @@ impl CodexAgent {
         }
     }
 
+    /// Where the user's own Codex keeps its login, linked into Bruk's private Codex home when it's
+    /// there: `~/.codex/auth.json` unless set here. `None` never links one.
+    #[must_use]
+    pub fn with_user_auth_file(mut self, file: Option<PathBuf>) -> Self {
+        self.user_auth_file = file;
+        self
+    }
+
     fn connect(
         &self,
         ctx: &ModuleContext,

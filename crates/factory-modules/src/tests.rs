@@ -30,7 +30,7 @@ use serde_json::json;
 
 use crate::{
     HostError, HostSession, MAX_REFUSAL_RECOVERIES, ModuleHost, ModuleHostConfig,
-    SessionEnvironment, SessionRequest, lock,
+    SessionEnvironment, SessionRequest, TurnError, lock,
 };
 
 const SECRET: &str = "lin_api_SECRET0123456789";
@@ -908,6 +908,63 @@ fn a_turns_usage_adds_up_its_recovery_prompts() {
 }
 
 #[test]
+fn a_failed_turn_keeps_what_it_and_the_prompts_before_it_used() {
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        if turn.number == 1 {
+            // Refused, then cancelled by the agent, with its usage reported at the end.
+            turn.callbacks
+                .request_permission(permission(ToolKind::Execute));
+            Ok(PromptOutcome::new(StopReason::Cancelled).with_usage(
+                UsageReport::new(UsageScope::Turn)
+                    .with_input_tokens(10)
+                    .with_cost_micros(1_000),
+            ))
+        } else {
+            // The follow-up breaks off after reporting what it used, in tokens only.
+            turn.callbacks.on_event(AgentEvent::Usage(
+                UsageReport::new(UsageScope::Turn)
+                    .with_input_tokens(1_000_000)
+                    .with_model("gpt-6-luna"),
+            ));
+            Err(AgentError::other("the model is overloaded"))
+        }
+    });
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new()
+            .with_refusal_cancels_turn(true)
+            .with_enforced_read_only(true),
+        script,
+    ));
+    let (session, _) = open(&f, request(&f, SandboxMode::ReadOnly));
+    let err = session
+        .prompt(PromptRequest::text("run the tests"), &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(
+        err.error,
+        HostError::Agent(AgentError::other("the model is overloaded"))
+    );
+    let usage = err.usage.unwrap();
+    assert_eq!(usage.input_tokens, 1_000_010);
+    // $0.10 a million for the follow-up's tokens, priced as they came.
+    assert_eq!(usage.cost_micros, Some(101_000));
+    assert!(usage.cost_is_estimate);
+
+    // A turn that fails before reporting anything has nothing to count.
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new(),
+        Arc::new(|_: &Turn<'_>| Err(AgentError::Cancelled)),
+    ));
+    let (session, _) = open(&f, request(&f, SandboxMode::WorkspaceWrite));
+    let err = session
+        .prompt(PromptRequest::text("x"), &CancelToken::new())
+        .unwrap_err();
+    assert!(err.error.is_cancelled());
+    assert_eq!(err.usage, None);
+}
+
+#[test]
 fn turns_reported_only_in_tokens_are_priced_from_the_price_list_as_estimates() {
     let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
         turn.callbacks.on_event(AgentEvent::Usage(
@@ -1025,42 +1082,135 @@ fn usage_without_a_known_price_keeps_no_cost() {
     assert!(!empty.cost_is_estimate);
 }
 
+/// Where an installed Codex adapter's entry point is.
+const CODEX_ENTRY: &str = "node_modules/@agentclientprotocol/codex-acp/dist/index.js";
+
+/// The Codex module's own agent, adapter and all, with the fake ACP agent standing in for the
+/// Codex it installs and starts.
+struct RealCodex {
+    agent: factory_module_codex::CodexAgent,
+    fake: factory_acp::testing::FakeAcpAgent,
+}
+
+impl AgentProvider for RealCodex {
+    fn descriptor(&self) -> AgentDescriptor {
+        self.agent.descriptor()
+    }
+
+    fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
+        Ok(AgentStatus::new(
+            InstallStatus::installed("2.12.1"),
+            AuthStatus::signed_in(),
+        ))
+    }
+
+    fn open_session(
+        &self,
+        ctx: &ModuleContext,
+        request: SessionStartRequest,
+        callbacks: Arc<dyn AgentSessionCallbacks>,
+        cancel: &CancelToken,
+    ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        let ctx = ModuleContext::new(
+            ctx.module_id().clone(),
+            ctx.host().clone(),
+            self.fake.services(ctx.services().clone()),
+        );
+        self.agent.open_session(&ctx, request, callbacks, cancel)
+    }
+}
+
+struct RealCodexModule(Arc<RealCodex>);
+
+impl Module for RealCodexModule {
+    fn manifest(&self) -> ModuleManifest {
+        factory_module_codex::CodexModule::new().manifest()
+    }
+
+    /// Installs Codex and Bruk's Node.js, as the settings page would.
+    fn init(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+        use factory_acp::{
+            install::{InstalledVersion, VersionStore},
+            toolchain::{Tool, Toolchain},
+        };
+        let install = |store: &VersionStore, version: &str, command: &str| {
+            let staged = store.stage(ctx, version)?;
+            let file = staged.path().join(command);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+            store
+                .commit(ctx, staged, InstalledVersion::new(version, command))
+                .map(drop)
+        };
+        install(&VersionStore::new(), "2.12.1", CODEX_ENTRY)?;
+        install(Toolchain::new().store(Tool::Node), "26.13.1", "bin/node")
+    }
+
+    fn agent_providers(&self) -> Vec<Arc<dyn AgentProvider>> {
+        vec![Arc::clone(&self.0) as Arc<dyn AgentProvider>]
+    }
+}
+
 #[test]
-fn a_codex_turn_through_acp_is_priced_with_each_token_counted_once() {
-    use factory_acp::testing::FakeTurnEnd;
+fn a_codex_turn_is_priced_with_each_token_counted_once_through_the_codex_adapter() {
+    use factory_acp::testing::{FakeAcpAgent, FakeTurnEnd};
 
-    use crate::sandbox_tests::{Agent, fixture_with};
-
-    let modes: Vec<serde_json::Value> = ["read-only", "workspace-write", "agent"]
-        .iter()
-        .map(|mode| json!({ "value": mode, "name": mode }))
-        .collect();
-    let f = fixture_with(Agent::Codex, |fake| {
-        fake.with_config_options(json!([
-            {
-                "id": "mode", "name": "Mode", "category": "mode", "type": "select",
-                "currentValue": "agent", "options": modes,
-            },
-            {
-                "id": "model", "name": "Model", "category": "model", "type": "select",
-                "currentValue": "gpt-6.2-sol",
-                "options": [{ "value": "gpt-6.2-sol", "name": "GPT-6.2-Sol" }],
-            },
+    let select = |id: &str, current: &str, values: &[&str]| {
+        json!({
+            "id": id, "name": id, "category": id, "type": "select", "currentValue": current,
+            "options": values.iter().map(|value| json!({ "value": value, "name": value })).collect::<Vec<_>>(),
+        })
+    };
+    let fake = FakeAcpAgent::new()
+        .with_config_options(json!([
+            select(
+                "mode",
+                "agent",
+                &["read-only", "workspace-write", "agent", "agent-full-access"]
+            ),
+            select("model", "gpt-6.2-sol", &["gpt-6.2-sol"]),
         ]))
         .on_prompt(|_| {
-            // Input without the cached tokens, reasoning inside the output, and no cost.
+            // Input without the cached tokens and reasoning inside the output, as Codex counts
+            // them, and no cost. As many cached as reasoning tokens: only knowing how Codex
+            // counts its input tells the 200 cached tokens apart from the input.
             FakeTurnEnd::end_turn().with_usage(json!({
-                "totalTokens": 1300, "inputTokens": 600, "cachedReadTokens": 400,
+                "totalTokens": 1100, "inputTokens": 600, "cachedReadTokens": 200,
                 "outputTokens": 300, "thoughtTokens": 200,
             }))
-        })
+        });
+    let home = tempfile::tempdir().unwrap();
+    let codex = Arc::new(RealCodex {
+        // Never the user's own login.
+        agent: factory_module_codex::CodexAgent::new().with_user_auth_file(None),
+        fake,
     });
-    let (session, _) = f.open(f.request(SandboxMode::WorkspaceWrite));
+    let host = ModuleHost::start(
+        ModuleHostConfig::new(home.path().join("modules")),
+        vec![Arc::new(RealCodexModule(codex))],
+    );
+    assert!(host.failures().is_empty(), "{:?}", host.failures());
+    let workspace = home.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let (_events, sink) = collecting();
+    let session = host
+        .open_session(
+            SessionRequest::new(
+                AgentProviderId::from_static("codex"),
+                &workspace,
+                SandboxMode::WorkspaceWrite,
+            )
+            .with_isolated_worktree(true),
+            sink,
+            &CancelToken::new(),
+        )
+        .unwrap();
     let usage = session
         .prompt(PromptRequest::text("fix it"), &CancelToken::new())
         .unwrap()
         .usage
         .unwrap();
+    session.close();
     assert_eq!(
         (
             usage.input_tokens,
@@ -1068,12 +1218,13 @@ fn a_codex_turn_through_acp_is_priced_with_each_token_counted_once() {
             usage.output_tokens,
             usage.reasoning_tokens
         ),
-        (600, 400, 100, 200)
+        (600, 200, 100, 200)
     );
     assert_eq!(usage.model.as_deref(), Some("gpt-6.2-sol"));
     // $2, $0.10 and $10 (output and reasoning alike) per million tokens.
-    assert_eq!(usage.cost_micros, Some(1_200 + 40 + 1_000 + 2_000));
+    assert_eq!(usage.cost_micros, Some(1_200 + 20 + 1_000 + 2_000));
     assert!(usage.cost_is_estimate);
+    host.shutdown();
 }
 
 #[test]
@@ -1250,7 +1401,10 @@ fn sessions_pass_the_environment_by_token_and_closing_stops_their_processes() {
     );
     assert!(matches!(
         session.prompt(PromptRequest::text("x"), &CancelToken::new()),
-        Err(HostError::SessionClosed)
+        Err(TurnError {
+            error: HostError::SessionClosed,
+            usage: None
+        })
     ));
 }
 

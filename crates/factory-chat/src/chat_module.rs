@@ -30,7 +30,7 @@ use factory_module_api::{
 };
 use factory_modules::{
     HostError, HostSession, NoHost, PermissionPrompt, PermissionPrompter, PromptSettled,
-    STARTING_AGENTS, SessionEnvironment, SessionEventSink, SessionRequest, TurnOutcome,
+    STARTING_AGENTS, SessionEnvironment, SessionEventSink, SessionRequest, TurnError, TurnOutcome,
     sandbox_mode, unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretRedactor};
@@ -84,7 +84,7 @@ impl PermissionPrompter for ChatPrompter {
 /// What the turn thread hears while the agent works.
 enum Signal {
     Event(AgentEvent),
-    Done(Result<TurnOutcome, HostError>),
+    Done(Result<TurnOutcome, TurnError>),
 }
 
 /// The turn's environment for the host: the resolved project variables and "Agent and steps"
@@ -685,9 +685,10 @@ pub(crate) fn run_module_turn(
                 worker_session.prompt(prompt, &worker_cancel)
             }))
             .unwrap_or_else(|_| {
-                Err(HostError::Agent(AgentError::other(
-                    "the agent's turn ended unexpectedly",
-                )))
+                Err(
+                    HostError::Agent(AgentError::other("the agent's turn ended unexpectedly"))
+                        .into(),
+                )
             });
             let _ = signals.send(Signal::Done(result));
         });
@@ -763,7 +764,7 @@ pub(crate) fn run_module_turn(
                 server_name,
                 message,
                 blocks_session,
-            }) = &err
+            }) = &err.error
             {
                 transcript.mcp_failure(
                     server_name.clone(),
@@ -771,14 +772,15 @@ pub(crate) fn run_module_turn(
                     *blocks_session,
                 );
             }
-            let failure = match err {
+            let failure = match err.error {
                 _ if stopped => None,
                 HostError::Agent(AgentError::Cancelled) if !transcript.mcp_blocking.is_empty() => {
                     None
                 }
                 err => Some(format!("{label} failed: {err}")),
             };
-            (None, failure)
+            // A turn that failed still used what the agent reported until then.
+            (err.usage.map(|usage| *usage), failure)
         }
         None if stopped => (None, None),
         None => (

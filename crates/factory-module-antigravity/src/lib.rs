@@ -58,6 +58,7 @@ use factory_module_api::{
 };
 
 pub use agent::AntigravityAgent;
+pub use settings::MODELS;
 
 /// The module's id, which names its folder, settings and log category.
 pub const MODULE_ID: &str = "bruk.antigravity";

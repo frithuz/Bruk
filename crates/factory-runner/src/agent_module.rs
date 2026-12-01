@@ -26,7 +26,7 @@ use factory_module_api::{
 use factory_modules::{
     HostError, HostSession, ModuleHost, NoHost, PermissionPrompt, PermissionPrompter,
     PromptSettled, STARTING_AGENTS, SessionEnvironment, SessionEventSink, SessionRequest,
-    TurnOutcome, sandbox_mode, unreachable_mcp_servers,
+    TurnError, TurnOutcome, sandbox_mode, unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretsCache};
 use factory_types::ProviderKind;
@@ -121,7 +121,7 @@ impl PermissionPrompter for StepPrompter {
 /// What the step thread hears while the agent works.
 enum Signal {
     Event(AgentEvent),
-    Done(Result<TurnOutcome, HostError>),
+    Done(Result<TurnOutcome, TurnError>),
 }
 
 /// A tool call the transcript hasn't shown yet.
@@ -548,7 +548,7 @@ enum SessionEnd {
     /// Bruk didn't prompt it: a server the step needs didn't start.
     Blocked,
     /// Its turn ended, or never came back (`None`).
-    Turn(Option<Result<TurnOutcome, HostError>>),
+    Turn(Option<Result<TurnOutcome, TurnError>>),
 }
 
 /// The step's session as the host takes it, with the servers `mcp` leaves it, and its permission
@@ -657,9 +657,10 @@ fn run_session(
                 worker_session.prompt(prompt, &worker_cancel)
             }))
             .unwrap_or_else(|_| {
-                Err(HostError::Agent(AgentError::other(
-                    "the agent's turn ended unexpectedly",
-                )))
+                Err(
+                    HostError::Agent(AgentError::other("the agent's turn ended unexpectedly"))
+                        .into(),
+                )
             });
             let _ = tx.send(Signal::Done(result));
         });
@@ -667,7 +668,8 @@ fn run_session(
         session.close();
         return SessionEnd::Turn(Some(Err(HostError::Agent(AgentError::other(format!(
             "couldn't run the step: {err}"
-        ))))));
+        )))
+        .into())));
     }
 
     let mut steering_open = session.agent().capabilities.supports_steering;
@@ -709,11 +711,15 @@ fn run_session(
     while let Ok(Signal::Event(event)) = rx.try_recv() {
         transcript.on_event(cursor, event);
     }
-    if let Some(Err(HostError::Agent(AgentError::McpServerFailed {
-        server_name,
-        message,
-        blocks_session,
-    }))) = &result
+    if let Some(Err(TurnError {
+        error:
+            HostError::Agent(AgentError::McpServerFailed {
+                server_name,
+                message,
+                blocks_session,
+            }),
+        ..
+    })) = &result
     {
         transcript.mcp_failure(
             cursor,
@@ -931,8 +937,13 @@ pub(crate) fn execute_module_step(
         } else {
             SessionEnd::Blocked
         };
-        if let SessionEnd::Turn(Some(Ok(outcome))) = &end {
-            used.add(cursor, &transcript, outcome.usage.as_ref());
+        match &end {
+            SessionEnd::Turn(Some(Ok(outcome))) => {
+                used.add(cursor, &transcript, outcome.usage.as_ref());
+            }
+            // A turn that failed still used what the agent reported until then.
+            SessionEnd::Turn(Some(Err(err))) => used.add(cursor, &transcript, err.usage.as_deref()),
+            _ => {}
         }
         if transcript.mcp_blocking.is_empty() || cursor.control.is_stopped() {
             break end;
@@ -992,7 +1003,7 @@ pub(crate) fn execute_module_step(
             (outcome.message_text, failure)
         }
         SessionEnd::Turn(Some(Err(err))) => {
-            let failure = match err {
+            let failure = match err.error {
                 _ if stopped => None,
                 HostError::Agent(AgentError::Cancelled) if !transcript.mcp_blocking.is_empty() => {
                     None

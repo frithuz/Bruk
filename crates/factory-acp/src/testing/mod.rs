@@ -12,7 +12,8 @@
 //! `session/set_mode`, `session/prompt`, `session/cancel`, `_session/steering` and
 //! `session/close`, and pushes `auth/status_update`s. Each turn runs a closure the test chooses,
 //! with a [`FakeTurn`] to stream updates, ask for permission, switch modes by itself, wait for
-//! Stop or for steering, and end the turn with usage. A terminal sign-in command can be faked too ([`TerminalLogin`]).
+//! Stop or for steering, and end the turn with usage, with an error, or with a cost reported only
+//! after the answer. A terminal sign-in command can be faked too ([`TerminalLogin`]).
 //!
 //! ```ignore
 //! let agent = FakeAcpAgent::new().on_prompt(|turn| {

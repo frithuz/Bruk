@@ -1405,6 +1405,39 @@ fn a_turn_the_host_fails_fails_the_step_and_says_why() {
 }
 
 #[test]
+fn a_step_whose_turn_fails_still_counts_what_it_used() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        // Tokens only, as Codex reports them, then the turn breaks off.
+        turn.send(AgentEvent::Usage(
+            UsageReport::new(UsageScope::Turn)
+                .with_input_tokens(1_000_000)
+                .with_model("gpt-6-luna"),
+        ));
+        Err(AgentError::other("the model is overloaded"))
+    });
+    let (host, _rec) = fake_host(temp.path(), caps(), script);
+    let req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |_, _| {});
+    let (status, error, total_cents, estimate) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Failed);
+    assert!(error.unwrap().contains("overloaded"));
+    // $0.10 a million, as an estimate, for the step and the run.
+    assert_eq!((total_cents, estimate), (10, true));
+    assert_eq!(
+        step_finished(&events, 0),
+        (RunStepStatus::Failed, 1_000_000, 10, true)
+    );
+}
+
+#[test]
 fn a_step_whose_agent_has_no_module_fails_and_says_why() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");

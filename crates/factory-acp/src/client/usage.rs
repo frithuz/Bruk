@@ -56,11 +56,11 @@ impl TurnTokens {
     /// The input and output tokens as the module API counts them, so that no token is counted
     /// (or priced) twice: input without the cached tokens, and output without the reasoning ones.
     ///
-    /// Agents differ on both. Codex leaves the cached tokens out of its input and Gemini counts
-    /// them in; Gemini leaves reasoning out of its output, and OpenAI's own counts put it in. The
-    /// adapter can say how its input is counted. Otherwise, and for reasoning always, the total
-    /// decides: the parts are read so that they add up to it with each token counted once, and
-    /// taken as they are when no reading does.
+    /// Agents differ on both. Codex and Antigravity leave the cached tokens out of their input,
+    /// where Gemini's own counts put them in; Gemini's own counts leave reasoning out of the
+    /// output, where OpenAI's and Antigravity's put it in. The adapter can say how its input is
+    /// counted. Otherwise, and for reasoning always, the total decides: the parts are read so that
+    /// they add up to it with each token counted once, and taken as they are when no reading does.
     pub(crate) fn counted(&self, accounting: InputTokens) -> CountedTokens {
         let cached = self.cached_read.saturating_add(self.cached_write);
         let inputs: &[bool] = match accounting {
@@ -137,6 +137,8 @@ pub(crate) struct UsageTracker {
     /// reopened one knows it from a `usage_update` during the reopen, or after its first turn.
     turn_start: Option<u64>,
     in_turn: bool,
+    /// The agent reported a cost since the turn started.
+    turn_cost_reported: bool,
 }
 
 impl UsageTracker {
@@ -158,12 +160,18 @@ impl UsageTracker {
             cost_total: None,
             turn_start,
             in_turn: false,
+            turn_cost_reported: false,
         }
     }
 
     /// The latest running cost, in millionths of a dollar.
     pub(crate) fn cost_total(&self) -> Option<u64> {
         self.cost_total
+    }
+
+    /// Whether the agent has reported a cost since the turn started.
+    pub(crate) fn turn_cost_reported(&self) -> bool {
+        self.turn_cost_reported
     }
 
     /// Takes in a `usage_update`, and returns the session's totals so far for the host.
@@ -179,6 +187,7 @@ impl UsageTracker {
         {
             let total = micros(amount);
             self.cost_total = Some(total);
+            self.turn_cost_reported |= self.in_turn;
             if !self.in_turn && self.turn_start.is_none() {
                 // A reopened session's total, before its first turn: where that turn starts.
                 self.turn_start = Some(total);
@@ -199,6 +208,7 @@ impl UsageTracker {
 
     pub(crate) fn begin_turn(&mut self) {
         self.in_turn = true;
+        self.turn_cost_reported = false;
     }
 
     /// The turn's report from its prompt answer's `usage`, or `None` when the agent reported
@@ -411,6 +421,27 @@ mod tests {
         usage.on_update(5, 10, None);
         usage.begin_turn();
         assert_eq!(usage.finish_turn(None, None).unwrap().cost_micros, None);
+    }
+
+    #[test]
+    fn a_turn_knows_whether_its_cost_came() {
+        let mut usage = UsageTracker::new(OpenKind::Load, InputTokens::Detect, false, None);
+        // The total a reopen reports is no turn's cost.
+        usage.on_update(10, 100, Some((0.5, "USD")));
+        usage.begin_turn();
+        assert!(!usage.turn_cost_reported());
+        // Nor is the context window alone, or a cost in another currency.
+        usage.on_update(20, 100, None);
+        usage.on_update(20, 100, Some((0.7, "EUR")));
+        assert!(!usage.turn_cost_reported());
+        usage.on_update(20, 100, Some((0.6, "USD")));
+        assert!(usage.turn_cost_reported());
+        assert_eq!(
+            usage.finish_turn(None, None).unwrap().cost_micros,
+            Some(100_000)
+        );
+        usage.begin_turn();
+        assert!(!usage.turn_cost_reported());
     }
 
     #[test]

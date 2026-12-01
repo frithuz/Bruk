@@ -273,7 +273,8 @@ A few capabilities change what Bruk does:
   works the cost out from Bruk's price list (`factory_modules::pricing`) and marks it an
   estimate, or leaves it unknown for a model the list doesn't have. Count each token once, so
   they can be priced: `input_tokens` without the cached tokens, and `output_tokens` without the
-  reasoning ones.
+  reasoning ones. A turn that fails still counts: send what it used as a `UsageScope::Turn`
+  report before `prompt` returns the error, and the step or chat adds it to its total.
 - `supports_mcp_stdio`, `supports_mcp_http`, `supports_mcp_sse`: Bruk only passes the agent MCP
   servers it can start. Each one it can't (an SSE server for Codex) is a problem of the step or
   chat before the session opens (`uses SSE, which Codex doesn't support`), with the server's last
@@ -766,6 +767,10 @@ What the client does:
   without the cached ones, output without the reasoning ones, read off the total when the adapter's
   `input_tokens` doesn't say), the context window from `usage_update`, the model, and the change
   in the running cost, which carries on across reopens; `cost_is_estimate` marks list-price costs.
+  A turn that fails, times out or isn't answered after Stop still reports what the session saw
+  (the answer's tokens when it answered, the context window and the change in the running cost).
+  An adapter whose agent reports costs (`reports_cost`, Claude) has a turn with no cost by its
+  answer wait up to `ClientOptions::usage_grace` for the `usage_update` that brings it.
   An agent that reports no cost (Codex, Antigravity) gets none, and the host prices its tokens. Pass the total the module kept
   (`AcpSession::cost_total_micros`) as `SessionOptions::cost_baseline_micros` when reopening a
   session whose agent doesn't report it while reopening.

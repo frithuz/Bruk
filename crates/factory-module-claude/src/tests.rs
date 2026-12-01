@@ -544,6 +544,26 @@ fn reopened_sessions_resume_and_count_their_first_turn() {
 }
 
 #[test]
+fn a_cost_claude_reports_after_its_answer_still_counts_for_the_turn() {
+    // A cancelled turn Claude answers at once, whose cost comes after the answer.
+    let fake = FakeAcpAgent::new().on_prompt(|_turn| {
+        FakeTurnEnd::cancelled().with_cost_after_answer(0.003, 1_000, 1_000_000)
+    });
+    let f = Fixture::on("macos", fake);
+    f.install(VERSION);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
+    let outcome = session
+        .prompt(PromptRequest::text("hi"), &CancelToken::new())
+        .unwrap();
+    session.close().unwrap();
+    assert_eq!(
+        outcome.usage.and_then(|usage| usage.cost_micros),
+        Some(3_000)
+    );
+}
+
+#[test]
 fn console_logins_report_billed_costs() {
     let fake = FakeAcpAgent::new().on_prompt(|turn| {
         turn.add_cost(0.002, 1_000, 1_000_000);

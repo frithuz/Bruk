@@ -123,6 +123,11 @@ pub struct FakeTurnEnd {
     /// The `usage` of the `session/prompt` answer.
     pub usage: Option<Value>,
     pub meta: Option<Value>,
+    /// Answer `session/prompt` with this JSON-RPC error (code and message) instead.
+    pub error: Option<(i32, String)>,
+    /// Dollars added to the session's running cost after the answer, with the context window's
+    /// use and size, reported in a `usage_update` that follows the answer.
+    pub cost_after_answer: Option<(f64, u64, u64)>,
 }
 
 impl FakeTurnEnd {
@@ -131,6 +136,16 @@ impl FakeTurnEnd {
             stop_reason: stop_reason.into(),
             usage: None,
             meta: None,
+            error: None,
+            cost_after_answer: None,
+        }
+    }
+
+    /// Answers `session/prompt` with a JSON-RPC error, as an agent whose turn broke off does.
+    pub fn failing(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            error: Some((code, message.into())),
+            ..Self::new("end_turn")
         }
     }
 
@@ -155,6 +170,14 @@ impl FakeTurnEnd {
     #[must_use]
     pub fn with_meta(mut self, meta: Value) -> Self {
         self.meta = Some(meta);
+        self
+    }
+
+    /// Adds `amount` dollars to the session's running cost only after answering, and reports the
+    /// new total in a `usage_update` that follows the answer.
+    #[must_use]
+    pub fn with_cost_after_answer(mut self, amount: f64, used: u64, size: u64) -> Self {
+        self.cost_after_answer = Some((amount, used, size));
         self
     }
 }
@@ -861,6 +884,14 @@ impl Proc {
         );
     }
 
+    /// Adds `amount` dollars to the session's running cost, and returns the new total.
+    fn add_cost(&self, session_id: &str, amount: f64) -> f64 {
+        let mut world = self.world();
+        let session = world.sessions.entry(session_id.to_owned()).or_default();
+        session.cost += amount;
+        session.cost
+    }
+
     /// Sends the client a request and waits for its answer: the whole response message, or
     /// `null` when none came.
     fn ask(&self, method: &str, params: Value) -> Value {
@@ -1290,14 +1321,29 @@ impl Proc {
                         .push(("agent".to_owned(), turn.reply.clone()));
                 }
             }
-            let mut answer = json!({ "stopReason": end.stop_reason });
-            if let Some(usage) = end.usage {
-                answer["usage"] = usage;
+            match end.error {
+                Some((code, message)) => process.fail(&id, code, &message),
+                None => {
+                    let mut answer = json!({ "stopReason": end.stop_reason });
+                    if let Some(usage) = end.usage {
+                        answer["usage"] = usage;
+                    }
+                    if let Some(meta) = end.meta {
+                        answer["_meta"] = meta;
+                    }
+                    process.respond(&id, answer);
+                }
             }
-            if let Some(meta) = end.meta {
-                answer["_meta"] = meta;
+            if let Some((amount, used, size)) = end.cost_after_answer {
+                let total = process.add_cost(&session_id, amount);
+                process.update(
+                    &session_id,
+                    json!({
+                        "sessionUpdate": "usage_update", "used": used, "size": size,
+                        "cost": { "amount": total, "currency": "USD" }
+                    }),
+                );
             }
-            process.respond(&id, answer);
         });
     }
 }
@@ -1374,12 +1420,7 @@ impl FakeTurn {
     /// Adds `amount` dollars to the session's running cost, and reports the new total in a
     /// `usage_update`, as Claude does.
     pub fn add_cost(&self, amount: f64, used: u64, size: u64) {
-        let total = {
-            let mut world = self.process.world();
-            let session = world.sessions.entry(self.session_id.clone()).or_default();
-            session.cost += amount;
-            session.cost
-        };
+        let total = self.process.add_cost(&self.session_id, amount);
         self.update(json!({
             "sessionUpdate": "usage_update", "used": used, "size": size,
             "cost": { "amount": total, "currency": "USD" }

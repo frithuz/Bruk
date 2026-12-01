@@ -3,12 +3,14 @@
 //! ([`UsageReport::cost_is_estimate`]).
 //!
 //! The prices are the providers' standard list prices per million tokens, for prompts in the
-//! shortest context tier, from OpenAI's and Google's API pricing pages as of 2026-11-29. Where a
-//! page announces a dated change (Gemini 4 Carbon and Argon on 2026-12-01, Gemini 3.8 Flash on
-//! 2027-01-01), the price after it is used, so the list doesn't go stale when a launch price
-//! ends. A turn's usage says nothing about long prompts, fast or priority processing, or batches,
-//! so their rates are left out: these are estimates, never bills. Claude is missing on purpose,
-//! since it reports its own cost.
+//! shortest context tier, from OpenAI's and Google's API pricing pages as of 2026-11-29 (Gemini
+//! 3.7, 3.6 and 3.5 Flash and 3.1 Pro as of 2026-11-30). Where a page announces a dated change
+//! (Gemini 4 Carbon and Argon on 2026-12-01, Gemini 3.8 and 3.6 Flash on 2027-01-01), the price
+//! after it is used, so the list doesn't go stale when a launch price ends. A model the page no
+//! longer lists, whose API requests go to a newer one, gets the newer one's price. A turn's usage
+//! says nothing about long prompts, fast or priority processing, or batches, so their rates are
+//! left out: these are estimates, never bills. Claude is missing on purpose, since it reports its
+//! own cost.
 //!
 //! Keep the list current as providers change prices and agents offer new models. A model that
 //! isn't on it gets no cost at all rather than a made-up one, and the host logs it.
@@ -137,17 +139,45 @@ const PRICE_LIST: &[(&str, ModelPrices)] = &[
         "gemini-3.8-flash",
         ModelPrices::new(1_500_000, 150_000, 7_500_000),
     ),
+    // No longer on the page: the API answers its requests with Gemini 3.8 Flash.
+    (
+        "gemini-3.7-flash",
+        ModelPrices::new(1_500_000, 150_000, 7_500_000),
+    ),
+    (
+        "gemini-3.6-flash",
+        ModelPrices::new(1_500_000, 150_000, 7_500_000),
+    ),
+    // No longer on the page: the API answers its requests with Gemini 3.6 Flash.
+    (
+        "gemini-3.5-flash",
+        ModelPrices::new(1_500_000, 150_000, 7_500_000),
+    ),
     (
         "gemini-3.5-flash-lite",
         ModelPrices::new(300_000, 30_000, 2_500_000),
     ),
+    // The page's `gemini-3.1-pro-preview`.
+    (
+        "gemini-3.1-pro",
+        ModelPrices::new(2_000_000, 200_000, 12_000_000),
+    ),
 ];
 
 /// Words after a model's name that leave its price as it is: reasoning efforts and thinking
-/// levels (Antigravity's `gemini-4-neon-high`). Numbers are left as they are too, for dated
-/// snapshots (`gpt-6-luna-2026-09-22`).
+/// levels (Antigravity's `gemini-4-neon-high` and `gemini-4-neon-extra_high`). Numbers are left
+/// as they are too, for dated snapshots (`gpt-6-luna-2026-09-22`).
 const SAME_PRICE_WORDS: &[&str] = &[
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "latest",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "extra_high",
+    "max",
+    "ultra",
+    "latest",
 ];
 
 /// The list prices of `model`, as an agent names it, or `None` when Bruk has no price for it.
@@ -299,6 +329,41 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn every_model_antigravity_offers_has_a_price() {
+        // The values of its `model` option, and the `<model>-<level>` ids it offers instead for a
+        // model with only one thinking level.
+        for (model, _) in factory_module_antigravity::MODELS {
+            let prices = model_prices(model);
+            assert!(prices.is_some(), "{model}");
+            for level in ["low", "medium", "high", "extra_high"] {
+                assert_eq!(
+                    model_prices(&format!("{model}-{level}")),
+                    prices,
+                    "{model}-{level}"
+                );
+            }
+        }
+        // Gemini 3.7 and 3.5 Flash cost what the API answers their requests with.
+        assert_eq!(
+            model_prices("gemini-3.7-flash"),
+            model_prices("gemini-3.8-flash")
+        );
+        assert_eq!(
+            model_prices("gemini-3.5-flash"),
+            model_prices("gemini-3.6-flash")
+        );
+        assert_ne!(
+            model_prices("gemini-3.5-flash"),
+            model_prices("gemini-3.5-flash-lite")
+        );
+        let pro = model_prices("gemini-3.1-pro").unwrap();
+        assert_eq!(
+            (pro.input, pro.cache_read, pro.output),
+            (2_000_000, 200_000, 12_000_000)
+        );
     }
 
     #[test]

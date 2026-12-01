@@ -22,9 +22,9 @@ pub(crate) const THINKING_FIELD: &str = "thinking_level";
 pub(crate) const GCP_PROJECT_FIELD: &str = "gcp_project";
 pub(crate) const GCP_LOCATION_FIELD: &str = "gcp_location";
 
-/// The model families the server's `model` option offers (it picks the thinking level apart).
-/// Others can be typed in.
-pub(crate) const MODELS: &[(&str, &str)] = &[
+/// The model families the server's `model` option offers (it picks the thinking level apart), by
+/// value and name. Others can be typed in.
+pub const MODELS: &[(&str, &str)] = &[
     ("gemini-3.8-flash", "Gemini 3.8 Flash"),
     ("gemini-4-neon", "Gemini 4 Neon"),
     ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),

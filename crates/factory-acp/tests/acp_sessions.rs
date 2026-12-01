@@ -426,11 +426,29 @@ fn stop_cancels_the_turn_with_session_cancel() {
     assert_eq!(next.stop_reason, StopReason::EndTurn);
 }
 
+/// The turn usage reports a session sent, in order.
+fn turn_usage(
+    callbacks: &RecordingSessionCallbacks,
+) -> Vec<factory_module_api::agent::UsageReport> {
+    callbacks
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentEvent::Usage(report) if report.scope == UsageScope::Turn => Some(report),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn turns_that_run_too_long_are_cancelled_and_time_out() {
     let agent = FakeAcpAgent::new().on_prompt(|turn| {
         if turn.wait_for_cancel(WAIT) {
-            FakeTurnEnd::cancelled()
+            // What it used until it stopped.
+            FakeTurnEnd::cancelled().with_usage(json!({
+                "totalTokens": 1030, "inputTokens": 600, "cachedReadTokens": 400,
+                "outputTokens": 30
+            }))
         } else {
             FakeTurnEnd::end_turn()
         }
@@ -451,6 +469,82 @@ fn turns_that_run_too_long_are_cancelled_and_time_out() {
         "{result:?}"
     );
     assert_eq!(agent.received("session/cancel").len(), 1);
+    // The tokens still count.
+    let [usage] = &turn_usage(&callbacks)[..] else {
+        panic!("{:?}", callbacks.events());
+    };
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.cache_read_tokens,
+            usage.output_tokens
+        ),
+        (600, 400, 30)
+    );
+}
+
+#[test]
+fn a_turn_that_fails_still_reports_what_it_used() {
+    let agent = FakeAcpAgent::new().on_prompt(|turn| {
+        turn.add_cost(0.25, 10, 100);
+        if turn.prompt_text() == "fail" {
+            FakeTurnEnd::failing(-32603, "Internal error: the model is overloaded")
+        } else {
+            FakeTurnEnd::end_turn()
+        }
+    });
+    let connection = connect(&agent);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = open(&connection, &request(SandboxMode::ReadOnly), &callbacks);
+
+    let result = session.prompt(PromptRequest::text("fail"), &CancelToken::new());
+    assert!(result.is_err(), "{result:?}");
+    let [usage] = &turn_usage(&callbacks)[..] else {
+        panic!("{:?}", callbacks.events());
+    };
+    assert_eq!(usage.cost_micros, Some(250_000));
+    assert!(usage.cost_is_estimate);
+    assert_eq!(usage.context_used_tokens, Some(10));
+
+    // The next turn counts only its own cost.
+    let next = session
+        .prompt(PromptRequest::text("ok"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(next.usage.unwrap().cost_micros, Some(250_000));
+}
+
+#[test]
+fn a_cost_reported_after_the_answer_counts_for_its_turn() {
+    /// Reports its cost in `usage_update`, as Claude does.
+    struct CostReporting;
+    impl AcpAdapter for CostReporting {
+        fn reports_cost(&self) -> bool {
+            true
+        }
+    }
+    let agent = FakeAcpAgent::new().on_prompt(|turn| {
+        if turn.prompt_text() == "late" {
+            FakeTurnEnd::cancelled().with_cost_after_answer(0.25, 10, 100)
+        } else {
+            turn.add_cost(0.5, 10, 100);
+            FakeTurnEnd::end_turn()
+        }
+    });
+    let connection = connect_with(&agent, Arc::new(CostReporting));
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = open(&connection, &request(SandboxMode::ReadOnly), &callbacks);
+    let cost = |prompt: &str| {
+        session
+            .prompt(PromptRequest::text(prompt), &CancelToken::new())
+            .unwrap()
+            .usage
+            .and_then(|usage| usage.cost_micros)
+    };
+    assert_eq!(cost("early"), Some(500_000));
+    assert_eq!(cost("late"), Some(250_000));
+    // Not counted again.
+    assert_eq!(cost("early"), Some(500_000));
+    assert_eq!(session.cost_total_micros(), Some(1_250_000));
 }
 
 #[test]

@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc, Mutex, OnceLock, Weak,
+        Arc, Condvar, Mutex, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -15,7 +15,7 @@ use factory_module_api::{
     CancelToken,
     agent::{
         AgentError, AgentEvent, AgentSession, AgentSessionCallbacks, McpServerState, PromptOutcome,
-        PromptRequest, SessionConfigOption, SessionStartRequest, StopReason,
+        PromptRequest, SessionConfigOption, SessionStartRequest, StopReason, UsageReport,
     },
     services::LogLevel,
     settings::SelectChoice,
@@ -247,6 +247,9 @@ pub(crate) struct SessionCore {
     /// ([`session_mode`](super::AcpAdapter::session_mode)).
     mode: Option<String>,
     state: Mutex<State>,
+    /// Signalled when a `usage_update` arrives or the session closes, for a turn waiting for its
+    /// cost ([`SessionCore::wait_for_turn_cost`]).
+    usage_changed: Condvar,
     permissions: Arc<Mutex<Permissions>>,
 }
 
@@ -293,6 +296,7 @@ impl SessionCore {
                     .as_ref()
                     .map(|cost| (cost.amount, cost.currency.as_str()));
                 let report = state.usage.on_update(usage.used, usage.size, cost);
+                self.usage_changed.notify_all();
                 vec![AgentEvent::Usage(report)]
             }
             acp::SessionUpdate::CurrentModeUpdate(mode) => {
@@ -506,6 +510,49 @@ impl SessionCore {
         }
     }
 
+    /// Waits up to `grace` for the running turn's cost, when the agent reports costs and none has
+    /// come since the turn started: Claude can send the `usage_update` that carries it after its
+    /// answer, as when a cancelled turn is answered at once.
+    fn wait_for_turn_cost(&self, grace: Duration) {
+        if grace.is_zero() || !self.shared.adapter.reports_cost() {
+            return;
+        }
+        let state = lock(&self.state);
+        let _ = self
+            .usage_changed
+            .wait_timeout_while(state, grace, |state| {
+                !state.usage.turn_cost_reported() && state.phase != Phase::Closed
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    /// Ends the running turn: closes its streams and reports its usage as an
+    /// [`AgentEvent::Usage`], from the answer's `usage` when the agent answered, and from what
+    /// the session saw meanwhile (the context window, the change in the running cost) whether it
+    /// answered or not, so a turn that fails still counts what it used. Returns the report, or
+    /// `None` when no turn was running or the agent reported nothing about it.
+    fn end_turn(&self, answer: Option<&Value>) -> Option<UsageReport> {
+        let mut state = lock(&self.state);
+        state.turn.take()?;
+        let meta = answer
+            .and_then(|answer| answer.get("_meta"))
+            .and_then(Value::as_object);
+        let model = self
+            .shared
+            .adapter
+            .usage_model(meta)
+            .or_else(|| state.option_value("model"));
+        let report = state
+            .usage
+            .finish_turn(answer.and_then(|answer| answer.get("usage")), model);
+        let mut events = state.events.close_streams();
+        if let Some(report) = &report {
+            events.push(AgentEvent::Usage(report.clone()));
+        }
+        self.emit(events);
+        report
+    }
+
     fn id(&self) -> &str {
         self.id.get().map(String::as_str).unwrap_or_default()
     }
@@ -529,17 +576,12 @@ impl std::fmt::Debug for AcpSession {
     }
 }
 
-/// Ends the turn however `prompt` returns.
+/// Ends the turn however `prompt` returns, reporting what it used when it fails.
 struct TurnGuard<'a>(&'a SessionCore);
 
 impl Drop for TurnGuard<'_> {
     fn drop(&mut self) {
-        let mut state = lock(&self.0.state);
-        if state.turn.take().is_some() {
-            let _ = state.usage.finish_turn(None, None);
-            let boundaries = state.events.close_streams();
-            self.0.emit(boundaries);
-        }
+        let _ = self.0.end_turn(None);
     }
 }
 
@@ -814,6 +856,7 @@ impl AcpConnection {
             callbacks,
             mcp_servers,
             mode: adapter.session_mode(request),
+            usage_changed: Condvar::new(),
             state: Mutex::new(State {
                 phase: Phase::Opening {
                     drop_history: kind == OpenKind::Load && !request.replay_history,
@@ -1061,10 +1104,16 @@ impl AgentSession for AcpSession {
         let timed_out = || AgentError::Timeout {
             after_secs: self.turn_timeout.map(|timeout| timeout.as_secs()),
         };
+        let usage_grace = connection.options.usage_grace;
+        // A turn that ends without an answer still reports what it used so far, when `_turn`
+        // ends it.
         let answer = match (answer, stopping) {
             (Ok(answer), Some(Stopping::TimedOut))
                 if stop_reason(&answer) == Some(StopReason::Cancelled) =>
             {
+                // It stopped when asked, and its answer says what it used until then.
+                core.wait_for_turn_cost(usage_grace);
+                let _ = core.end_turn(Some(&answer));
                 return Err(timed_out());
             }
             (Ok(answer), _) => answer,
@@ -1085,23 +1134,8 @@ impl AgentSession for AcpSession {
             );
             StopReason::EndTurn
         });
-        let meta = answer.get("_meta").and_then(Value::as_object);
-        let usage = {
-            let mut state = lock(&core.state);
-            let model = core
-                .shared
-                .adapter
-                .usage_model(meta)
-                .or_else(|| state.option_value("model"));
-            let report = state.usage.finish_turn(answer.get("usage"), model);
-            state.turn = None;
-            let mut events = state.events.close_streams();
-            if let Some(report) = &report {
-                events.push(AgentEvent::Usage(report.clone()));
-            }
-            core.emit(events);
-            report
-        };
+        core.wait_for_turn_cost(usage_grace);
+        let usage = core.end_turn(Some(&answer));
         let outcome = PromptOutcome::new(stop);
         Ok(match usage {
             Some(usage) => outcome.with_usage(usage),
@@ -1159,6 +1193,7 @@ impl AgentSession for AcpSession {
         let core = &self.core;
         core.request_cancel(&self.connection);
         lock(&core.state).phase = Phase::Closed;
+        core.usage_changed.notify_all();
         core.cancel_permissions();
         if let Some(id) = core.id.get() {
             if self.connection.info.close_session && !self.connection.has_ended() {

@@ -310,7 +310,8 @@ pub struct TurnOutcome {
     /// What the turn used, follow-up prompts after a refusal included: the agent's own report
     /// at the end of each prompt, or else the last [`UsageScope::Turn`] report it sent during
     /// it, added up. A prompt the agent reported tokens but no cost for is priced from Bruk's
-    /// price list ([`pricing`]) as an estimate; one on a model with no price keeps no cost.
+    /// price list ([`pricing`]) as an estimate; one on a model with no price keeps no cost. A
+    /// turn that fails keeps what it used in [`TurnError::usage`].
     pub usage: Option<UsageReport>,
     /// The agent's reply in this turn, redacted: what Bruk stores, rather than the chunks joined
     /// together. Text the agent sent outside the turn, like a reopened session's replayed
@@ -379,6 +380,41 @@ impl TurnOutcome {
             reason.push('.');
         }
         Some(reason)
+    }
+}
+
+/// A turn that failed, with what it used until it did: the prompts before it (follow-ups after
+/// a refusal) and the last [`UsageScope::Turn`] report the failing one sent, priced as
+/// [`TurnOutcome::usage`] is, for the step or chat to count.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct TurnError {
+    pub error: HostError,
+    /// `None` when the agent reported nothing.
+    pub usage: Option<Box<UsageReport>>,
+}
+
+impl TurnError {
+    pub fn new(error: HostError) -> Self {
+        Self { error, usage: None }
+    }
+}
+
+impl From<HostError> for TurnError {
+    fn from(error: HostError) -> Self {
+        Self::new(error)
+    }
+}
+
+impl fmt::Display for TurnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for TurnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
     }
 }
 
@@ -690,6 +726,14 @@ impl HostCallbacks {
     }
 }
 
+/// What the prompts so far used, with the next one's.
+fn add_prompt_usage(so_far: Option<UsageReport>, next: Option<UsageReport>) -> Option<UsageReport> {
+    match (so_far, next) {
+        (Some(so_far), Some(next)) => Some(add_usage(so_far, &next)),
+        (so_far, next) => so_far.or(next),
+    }
+}
+
 /// Two prompts' usage together: tokens and costs added up (a cost only one of them knows
 /// counts), the context window as the later one left it.
 fn add_usage(mut total: UsageReport, next: &UsageReport) -> UsageReport {
@@ -820,14 +864,15 @@ impl HostSession {
     /// what was refused and prompts it to carry on, up to [`MAX_REFUSAL_RECOVERIES`] times. After
     /// a read-only turn with an agent that doesn't enforce read-only, it checks the workspace and
     /// puts back what changed. [`TurnOutcome::failure`] says when either should fail the step.
+    /// A turn that fails keeps what it used until then in [`TurnError::usage`].
     pub fn prompt(
         &self,
         request: PromptRequest,
         cancel: &CancelToken,
-    ) -> Result<TurnOutcome, HostError> {
+    ) -> Result<TurnOutcome, TurnError> {
         let inner = &self.inner;
         if inner.closed.load(Ordering::SeqCst) {
-            return Err(HostError::SessionClosed);
+            return Err(HostError::SessionClosed.into());
         }
         inner.stop_requested.store(false, Ordering::SeqCst);
         inner.in_turn.store(true, Ordering::SeqCst);
@@ -847,9 +892,13 @@ impl HostSession {
             let result = result.map_err(|err| HostError::Agent(inner.callbacks.redact_error(err)));
             let turn = match result {
                 Ok(turn) => turn,
-                Err(err) => {
+                Err(error) => {
                     self.check_read_only(&mut outcome);
-                    return Err(err);
+                    // What it reported before failing still counts, with the prompts before it.
+                    return Err(TurnError {
+                        error,
+                        usage: add_prompt_usage(outcome.usage, reported_usage).map(Box::new),
+                    });
                 }
             };
             outcome.stop_reason = turn.stop_reason;
@@ -858,12 +907,7 @@ impl HostSession {
                 .usage
                 .map(|usage| inner.callbacks.price(usage))
                 .or(reported_usage);
-            if let Some(usage) = usage {
-                outcome.usage = Some(match outcome.usage.take() {
-                    Some(so_far) => add_usage(so_far, &usage),
-                    None => usage,
-                });
-            }
+            outcome.usage = add_prompt_usage(outcome.usage.take(), usage);
             let stopped_by_user =
                 cancel.is_cancelled() || inner.stop_requested.load(Ordering::SeqCst);
             let refusal_ended_turn = refusal_cancels_turn

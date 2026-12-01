@@ -523,6 +523,45 @@ fn every_command_antigravity_asks_to_run_is_a_sandbox_escape() {
 }
 
 #[test]
+fn turns_report_their_tokens_with_each_counted_once() {
+    // A prompt's answer as `antigravity-acp` 1.5.2 gives it: total, input, output, thought,
+    // cached-read and cached-write tokens. Its input leaves out the 200 tokens read from the cache
+    // and its output holds the 200 thinking tokens. No cost, and never any cache writes.
+    let fake = FakeAcpAgent::new().on_prompt(|turn| {
+        turn.context(12_000, 1_048_576);
+        FakeTurnEnd::end_turn().with_usage(json!({
+            "totalTokens": 1100, "inputTokens": 600, "outputTokens": 300,
+            "thoughtTokens": 200, "cachedReadTokens": 200, "cachedWriteTokens": 0,
+        }))
+    });
+    let f = Fixture::with(fake);
+    f.install(VERSION);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
+    let usage = session
+        .prompt(PromptRequest::text("go"), &CancelToken::new())
+        .unwrap()
+        .usage
+        .unwrap();
+    session.close().unwrap();
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+            usage.output_tokens,
+            usage.reasoning_tokens
+        ),
+        (600, 200, 0, 100, 200)
+    );
+    assert_eq!(usage.total_tokens(), 1100);
+    // The host prices it by the model.
+    assert_eq!(usage.cost_micros, None);
+    assert_eq!(usage.model.as_deref(), Some("gemini-3.8-flash"));
+    assert_eq!(usage.context_window_tokens, Some(1_048_576));
+}
+
+#[test]
 fn a_new_session_says_which_of_the_agents_tool_lists_antigravity_cant_be_held_to() {
     let f = Fixture::new();
     f.install(VERSION);
