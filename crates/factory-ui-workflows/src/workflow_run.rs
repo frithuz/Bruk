@@ -1465,7 +1465,7 @@ fn steering_composer_bar(steer_draft: Signal<String>) -> impl IntoElement {
                     .accessibility_label("Send")
                     .disabled(move || {
                         steer_draft.with(|text| text.trim().is_empty())
-                            || store::active_workflow_run().execution_state.is_terminal()
+                            || store::active_workflow_run_state().is_terminal()
                     })
                     .on_press(submit)
                     .px(px(14.0))

@@ -239,7 +239,7 @@ fn workflow_run_pause_button() -> impl IntoElement {
         .test_id("wf-header-pause")
         .accessibility_label(move || {
             Some(SharedString::from(
-                if store::active_workflow_run().execution_state == RunExecutionState::Paused {
+                if store::active_workflow_run_state() == RunExecutionState::Paused {
                     "Resume Run"
                 } else {
                     "Pause Run"
@@ -248,7 +248,7 @@ fn workflow_run_pause_button() -> impl IntoElement {
         })
         .disabled(|| {
             !matches!(
-                store::active_workflow_run().execution_state,
+                store::active_workflow_run_state(),
                 RunExecutionState::Running | RunExecutionState::Paused
             )
         })
@@ -263,7 +263,7 @@ fn workflow_run_pause_button() -> impl IntoElement {
         .active(|s| s.opacity(0.75))
         .disabled_style(|s| s.opacity(0.35))
         .child(dynamic(|| {
-            if store::active_workflow_run().execution_state == RunExecutionState::Paused {
+            if store::active_workflow_run_state() == RunExecutionState::Paused {
                 icons::play_filled(palette::text_primary()).into_element()
             } else {
                 icons::pause(palette::text_primary()).into_element()
@@ -338,7 +338,7 @@ fn workflow_run_header_controls() -> impl IntoElement {
                     button()
                         .test_id("wf-header-stop")
                         .accessibility_label("Stop Run")
-                        .disabled(|| store::active_workflow_run().execution_state.is_terminal())
+                        .disabled(|| store::active_workflow_run_state().is_terminal())
                         .on_press(store::stop_workflow_run)
                         .w(px(32.0))
                         .h_full()

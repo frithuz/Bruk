@@ -1334,7 +1334,7 @@ fn build_untracked_symlink_diff(rel_path: &str, target: &Path) -> DiffFileChange
 }
 
 fn build_untracked_file_diff(rel_path: &str, full_path: &Path) -> DiffFileChange {
-    let Ok(bytes) = fs::read(full_path) else {
+    let Ok(bytes) = read_untracked_preview(full_path) else {
         return DiffFileChange {
             path: rel_path.to_owned(),
             additions: 0,
@@ -1382,6 +1382,18 @@ fn build_untracked_file_diff(rel_path: &str, full_path: &Path) -> DiffFileChange
         hunk_header,
         lines,
     }
+}
+
+/// The start of the file at `path` a new file's preview shows: one byte more than
+/// [`MAX_UNTRACKED_PREVIEW_BYTES`] at most, which tells a longer file from one that just fits,
+/// so that a large file isn't read whole.
+fn read_untracked_preview(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_UNTRACKED_PREVIEW_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// The commits from `merge_base` up to `head`, how many there are, and their combined diff.
@@ -1737,6 +1749,37 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn a_new_files_preview_reads_no_more_than_it_can_show() {
+        let dir = TempDir::new().unwrap();
+        let fits = dir.path().join("fits.txt");
+        fs::write(&fits, "a".repeat(MAX_UNTRACKED_PREVIEW_BYTES)).unwrap();
+        let over = dir.path().join("over.txt");
+        fs::write(&over, "a".repeat(MAX_UNTRACKED_PREVIEW_BYTES + 1)).unwrap();
+        let large = dir.path().join("large.txt");
+        fs::write(&large, "line\n".repeat(MAX_UNTRACKED_PREVIEW_BYTES)).unwrap();
+
+        assert_eq!(
+            read_untracked_preview(&large).unwrap().len(),
+            MAX_UNTRACKED_PREVIEW_BYTES + 1
+        );
+        assert_eq!(
+            build_untracked_file_diff("fits.txt", &fits).hunk_header,
+            "@@ -0,0 +1,1 @@ (new file)"
+        );
+        assert_eq!(
+            build_untracked_file_diff("over.txt", &over).hunk_header,
+            "@@ -0,0 +1,1+ @@ (new file, truncated)"
+        );
+        let shown = build_untracked_file_diff("large.txt", &large);
+        let lines = MAX_UNTRACKED_PREVIEW_BYTES / "line\n".len();
+        assert_eq!(
+            shown.hunk_header,
+            format!("@@ -0,0 +1,{}+ @@ (new file, truncated)", lines + 1)
+        );
+        assert_eq!(shown.lines.len(), (lines + 1).min(MAX_DIFF_PREVIEW_LINES));
+    }
 
     fn init_git_repo(dir: &Path) {
         fs::create_dir_all(dir).unwrap();

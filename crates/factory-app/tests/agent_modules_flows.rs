@@ -1679,6 +1679,7 @@ fn chat_sessions_stream_replies_resume_the_agent_session_and_persist() {
         Some(sessions[0].id.as_str())
     );
 
+    factory_store::flush_chat_saves();
     let db = ProjectDatabase::open(&db_path).unwrap();
     let chats = db.list_chat_sessions().unwrap();
     assert_eq!(chats.len(), 1);
@@ -1720,6 +1721,7 @@ fn chat_sessions_stream_replies_resume_the_agent_session_and_persist() {
         .wait_for("Deleted chat 'Where is auth handled'")
         .unwrap();
     assert!(reopened.screen().shows("Chat with an agent in chat-repo"));
+    factory_store::flush_chat_saves();
     let db = ProjectDatabase::open(&db_path).unwrap();
     assert!(db.list_chat_sessions().unwrap().is_empty());
 
@@ -1754,6 +1756,7 @@ fn a_chat_the_claude_cli_started_starts_a_new_conversation() {
     }
 
     // Saved as a chat the Claude CLI ran, before Bruk ran agents through their modules.
+    factory_store::flush_chat_saves();
     let db = ProjectDatabase::open(&db_path).unwrap();
     let mut chat = db.list_chat_sessions().unwrap().remove(0);
     chat.provider_session_id = Some("cli-session".to_owned());
@@ -1779,6 +1782,7 @@ fn a_chat_the_claude_cli_started_starts_a_new_conversation() {
     let sessions = fake.state().sessions.clone();
     assert_eq!(sessions.len(), 2, "{sessions:?}");
     assert_eq!(sessions[1].resumed, None);
+    factory_store::flush_chat_saves();
     let chat = ProjectDatabase::open(&db_path)
         .unwrap()
         .list_chat_sessions()
@@ -1885,6 +1889,7 @@ fn chat_attachments_drop_paste_and_send_images_to_the_agent() {
     );
 
     // The transcript keeps the chat's own copies, which outlive the originals.
+    factory_store::flush_chat_saves();
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
     let chats = db.list_chat_sessions().unwrap();
     let Some(factory_core::ChatEntry::User { attachments, .. }) = chats[0].entries.first() else {
@@ -1941,6 +1946,7 @@ fn worktree_chats_work_on_their_own_branch_and_leave_the_checkout_alone() {
     );
 
     // The edit landed in the chat's worktree, not in the checkout.
+    factory_store::flush_chat_saves();
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
     let chat = db.list_chat_sessions().unwrap().remove(0);
     drop(db);
@@ -2012,6 +2018,7 @@ fn deleting_a_chat_mid_reply_keeps_its_worktree_until_the_turn_ends_and_counts_w
     app.press("id:chat-send-btn").unwrap();
     app.wait_for_within("Working on it", WAIT).unwrap();
     wait_until(&mut app, "the reply to hold", || fake.state().turn_held);
+    factory_store::flush_chat_saves();
     let db = ProjectDatabase::open(&db_path).unwrap();
     let chat = db.list_chat_sessions().unwrap().remove(0);
     let worktree = chat.worktree.clone().unwrap().path;
@@ -2024,6 +2031,7 @@ fn deleting_a_chat_mid_reply_keeps_its_worktree_until_the_turn_ends_and_counts_w
     app.press("id:chat-delete-confirm").unwrap();
     app.wait_for("Deleted chat 'Add release notes' and its worktree. Branch agent/chat-add-release-notes is kept.")
         .unwrap();
+    factory_store::flush_chat_saves();
     assert!(db.list_chat_sessions().unwrap().is_empty());
     app.idle(Duration::from_millis(300)).unwrap();
     assert!(worktree.is_dir());
@@ -2040,6 +2048,7 @@ fn deleting_a_chat_mid_reply_keeps_its_worktree_until_the_turn_ends_and_counts_w
     assert_eq!(usage.len(), 1, "{usage:?}");
     assert_eq!((usage[0].tokens, usage[0].turns), (12, 1));
     assert!(usage[0].deleted);
+    factory_store::flush_chat_saves();
     assert!(db.list_chat_sessions().unwrap().is_empty());
 }
 
@@ -2093,6 +2102,7 @@ fn project_page_prunes_merged_chat_worktrees_and_archives_their_chats() {
         assert!(app.screen().shows("Committed the work"));
     }
 
+    factory_store::flush_chat_saves();
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
     let chats = db.list_chat_sessions().unwrap();
     drop(db);
@@ -2156,6 +2166,7 @@ fn project_page_prunes_merged_chat_worktrees_and_archives_their_chats() {
     assert!(app.screen().shows("Committed the work"));
     assert!(!app.screen().matches("id:chat-composer-input").unwrap());
 
+    factory_store::flush_chat_saves();
     let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
     let saved = db
         .list_chat_sessions()

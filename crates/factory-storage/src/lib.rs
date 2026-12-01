@@ -18,5 +18,5 @@ pub use secrets_migration::{
 };
 pub use storage::{
     ChatUsageRecord, PersistedChatUsage, PersistedWorkflowRun, ProjectDatabase, StorageError,
-    TwoStoreSecrets,
+    TwoStoreSecrets, WorkflowRunSummary,
 };

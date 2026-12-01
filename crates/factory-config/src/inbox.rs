@@ -4,7 +4,7 @@
 //! exhausted loop) lives in one shared [`InboxState`] so answering it in the
 //! menu bar popover, the Inbox window, or a workflow run clears it everywhere.
 
-use factory_types::AgentProviderId;
+use factory_types::{AgentProviderId, current_unix_seconds};
 use serde::{Deserialize, Serialize};
 
 /// Filter tabs shown in the Inbox window toolbar (`All`, `Permissions`, `Questions`, `Reviews`).
@@ -347,6 +347,9 @@ pub struct AnsweredInboxItem {
     pub outcome: String,
     pub note: Option<String>,
     pub answered_ago: String,
+    /// When it was answered, in Unix seconds; `None` for the sample data's answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<i64>,
 }
 
 impl AnsweredInboxItem {
@@ -359,6 +362,18 @@ impl AnsweredInboxItem {
             &self.machine_name,
         )
     }
+}
+
+/// When the local day `at` falls on began, in Unix seconds. On a day whose midnight the clocks
+/// skipped, the earliest time there is, so that nothing answered that day counts as earlier.
+fn start_of_local_day(at: i64) -> i64 {
+    use chrono::{Local, TimeZone};
+    Local
+        .timestamp_opt(at, 0)
+        .earliest()
+        .and_then(|time| time.date_naive().and_hms_opt(0, 0, 0))
+        .and_then(|midnight| Local.from_local_datetime(&midnight).earliest())
+        .map_or(i64::MIN, |midnight| midnight.timestamp())
 }
 
 /// `project › context › run #N · machine`, leaving out an empty project or context and run 0.
@@ -682,6 +697,7 @@ impl InboxState {
                     outcome: "Allowed once".to_owned(),
                     note: None,
                     answered_ago: "14m ago".to_owned(),
+                    answered_at: None,
                 },
                 AnsweredInboxItem {
                     id: "ans-2".to_owned(),
@@ -697,6 +713,7 @@ impl InboxState {
                     outcome: "Approved & opened PR #342".to_owned(),
                     note: None,
                     answered_ago: "38m ago".to_owned(),
+                    answered_at: None,
                 },
                 AnsweredInboxItem {
                     id: "ans-3".to_owned(),
@@ -712,6 +729,7 @@ impl InboxState {
                     outcome: "Answered: Yes, UTC with Z suffix".to_owned(),
                     note: None,
                     answered_ago: "1h ago".to_owned(),
+                    answered_at: None,
                 },
                 AnsweredInboxItem {
                     id: "ans-4".to_owned(),
@@ -727,6 +745,7 @@ impl InboxState {
                     outcome: "Allowed for this run".to_owned(),
                     note: None,
                     answered_ago: "2h ago".to_owned(),
+                    answered_at: None,
                 },
                 AnsweredInboxItem {
                     id: "ans-5".to_owned(),
@@ -742,6 +761,7 @@ impl InboxState {
                     outcome: "Denied".to_owned(),
                     note: Some("Use the pinned local osv-scanner binary instead.".to_owned()),
                     answered_ago: "3h ago".to_owned(),
+                    answered_at: None,
                 },
                 AnsweredInboxItem {
                     id: "ans-6".to_owned(),
@@ -757,6 +777,7 @@ impl InboxState {
                     outcome: "Approved & opened PR #339".to_owned(),
                     note: None,
                     answered_ago: "4h ago".to_owned(),
+                    answered_at: None,
                 },
             ],
             saved_allow_rules: Vec::new(),
@@ -1048,6 +1069,7 @@ impl InboxState {
         note: Option<&str>,
     ) -> Option<AnsweredInboxItem> {
         let idx = self.pending.iter().position(|r| r.id == id)?;
+        let now = current_unix_seconds();
         let req = self.pending.remove(idx);
         let cleaned_note = note
             .map(str::trim)
@@ -1067,9 +1089,24 @@ impl InboxState {
             outcome,
             note: cleaned_note,
             answered_ago: "Just now".to_owned(),
+            answered_at: Some(now),
         };
+        self.forget_answered_before(start_of_local_day(now));
         self.answered_today.insert(0, answered.clone());
         Some(answered)
+    }
+
+    /// Drops the requests answered before `cutoff`, in Unix seconds. Answers with no time
+    /// recorded stay.
+    pub fn forget_answered_before(&mut self, cutoff: i64) {
+        self.answered_today
+            .retain(|answered| answered.answered_at.is_none_or(|at| at >= cutoff));
+    }
+
+    /// Drops the requests answered before today, by the local calendar: the Inbox lists only
+    /// today's, and Bruk left open for days would otherwise keep every one.
+    pub fn forget_answered_before_today(&mut self) {
+        self.forget_answered_before(start_of_local_day(current_unix_seconds()));
     }
 }
 
@@ -1145,6 +1182,29 @@ mod tests {
         let vitest = state.pending_by_id("req-vitest").unwrap();
         assert!(!vitest.allows_menubar_quick_answer());
         assert_eq!(vitest.menubar_action_label(), "Review...");
+    }
+
+    #[test]
+    fn answers_from_before_today_are_forgotten() {
+        let mut state = InboxState::sample();
+        let answered_at =
+            |state: &InboxState, id: &str| state.answered_by_id(id).unwrap().answered_at;
+        state.allow_once("req-8f2c", None, None).unwrap();
+        let today = answered_at(&state, "req-8f2c").unwrap();
+        assert!(today >= start_of_local_day(today));
+        assert!(start_of_local_day(today) > today - 25 * 60 * 60);
+
+        // Answered yesterday, as Bruk left open overnight saw it.
+        state.answered_today[0].answered_at = Some(start_of_local_day(today) - 1);
+        state.deny("req-71d0", None).unwrap();
+        assert!(state.answered_by_id("req-8f2c").is_none());
+        assert!(state.answered_by_id("req-71d0").is_some());
+        // The sample's answers have no time, and stay.
+        assert_eq!(state.answered_today.len(), 7);
+
+        state.forget_answered_before(i64::MAX);
+        assert_eq!(state.answered_today.len(), 6);
+        assert!(state.answered_today.iter().all(|a| a.answered_at.is_none()));
     }
 
     #[test]

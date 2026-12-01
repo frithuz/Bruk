@@ -70,14 +70,14 @@ fn current_menu_snapshot() -> MenuSnapshot {
     };
     let has_queued_issues = store::has_queued_work_issues();
     let (can_pause_run, workflow_run_paused, can_stop_run, can_approve_step) = if on_workflow_run {
-        let run = store::active_workflow_run();
+        let run_state = store::active_workflow_run_state();
         let can_pause = matches!(
-            run.execution_state,
+            run_state,
             RunExecutionState::Running | RunExecutionState::Paused
         );
-        let paused = run.execution_state == RunExecutionState::Paused;
-        let can_stop = !run.execution_state.is_terminal();
-        let can_approve = !run.execution_state.is_terminal();
+        let paused = run_state == RunExecutionState::Paused;
+        let can_stop = !run_state.is_terminal();
+        let can_approve = !run_state.is_terminal();
         (can_pause, paused, can_stop, can_approve)
     } else {
         let selected_run = store::selected_run();

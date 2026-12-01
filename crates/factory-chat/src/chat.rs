@@ -436,6 +436,11 @@ impl ChatContextUsage {
     }
 }
 
+/// A chat that was saved, or made here, has its transcript.
+fn transcript_is_loaded() -> bool {
+    true
+}
+
 /// A conversation with one agent in one project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSession {
@@ -473,6 +478,17 @@ pub struct ChatSession {
     pub provider_session_via_module: bool,
     #[serde(default)]
     pub entries: Vec<ChatEntry>,
+    /// Whether `entries` holds the chat's transcript. A chat loaded without it
+    /// ([`ChatSession::without_transcript`]) has none until [`ChatSession::load_transcript`]
+    /// gives it the one saved with it, and saving it meanwhile keeps that one.
+    #[serde(skip, default = "transcript_is_loaded")]
+    transcript_loaded: bool,
+    /// How many messages the user sent, for a chat whose transcript isn't loaded.
+    #[serde(skip)]
+    listed_message_count: usize,
+    /// The latest message's first line, for a chat whose transcript isn't loaded.
+    #[serde(skip)]
+    listed_preview: String,
     #[serde(default)]
     pub status: ChatSessionStatus,
     /// Every token the chat's turns used (input, cache reads and writes, output).
@@ -567,6 +583,9 @@ impl ChatSession {
             provider_session_id: None,
             provider_session_via_module: false,
             entries: Vec::new(),
+            transcript_loaded: true,
+            listed_message_count: 0,
+            listed_preview: String::new(),
             status: ChatSessionStatus::Idle,
             total_tokens: 0,
             total_cost_micros: 0,
@@ -627,8 +646,36 @@ impl ChatSession {
         self.status.is_running()
     }
 
+    /// The chat without its transcript, for listing it: until its transcript is loaded
+    /// ([`ChatSession::load_transcript`]), `message_count` and `preview` are what
+    /// [`ChatSession::message_count`] and [`ChatSession::preview`] say.
+    pub fn without_transcript(mut self, message_count: usize, preview: String) -> Self {
+        self.entries = Vec::new();
+        self.transcript_loaded = false;
+        self.listed_message_count = message_count;
+        self.listed_preview = preview;
+        self
+    }
+
+    /// Whether the chat has its transcript: false for a chat loaded without it
+    /// ([`ChatSession::without_transcript`]) until it's given the one saved with it.
+    pub fn transcript_loaded(&self) -> bool {
+        self.transcript_loaded
+    }
+
+    /// Gives a chat loaded without its transcript the one saved with it.
+    pub fn load_transcript(&mut self, entries: Vec<ChatEntry>) {
+        self.entries = entries;
+        self.transcript_loaded = true;
+        self.listed_message_count = 0;
+        self.listed_preview = String::new();
+    }
+
     /// How many messages the user sent.
     pub fn message_count(&self) -> usize {
+        if !self.transcript_loaded {
+            return self.listed_message_count;
+        }
         self.entries
             .iter()
             .filter(|e| matches!(e, ChatEntry::User { .. }))
@@ -637,6 +684,9 @@ impl ChatSession {
 
     /// The first line of the latest message, either side's.
     pub fn preview(&self) -> String {
+        if !self.transcript_loaded {
+            return self.listed_preview.clone();
+        }
         self.entries
             .iter()
             .rev()

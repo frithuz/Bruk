@@ -12,7 +12,7 @@ use factory_types::model::Project;
 use factory_types::{AgentProviderId, ProviderLabel, micros_to_cents};
 use factory_workflows::workflow_run::RunExecutionState;
 
-use crate::storage::{ChatUsageRecord, PersistedWorkflowRun};
+use crate::storage::{ChatUsageRecord, PersistedWorkflowRun, WorkflowRunSummary};
 
 /// Time bucket granularity for the dashboard overview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -357,13 +357,15 @@ impl DashboardDataset {
 
     /// Aggregates real persisted workflow runs into live Dashboard telemetry.
     pub fn from_persisted_runs(runs: &[PersistedWorkflowRun]) -> Self {
-        Self::from_usage(runs, &[])
+        let runs: Vec<WorkflowRunSummary> =
+            runs.iter().map(PersistedWorkflowRun::to_summary).collect();
+        Self::from_usage(&runs, &[])
     }
 
     /// Aggregates persisted workflow runs and chat usage into live Dashboard telemetry, a week
     /// or a month at a time by the local calendar: every token and cent the agents used, whether
     /// a workflow or a chat spent it.
-    pub fn from_usage(runs: &[PersistedWorkflowRun], chats: &[ChatUsageRecord]) -> Self {
+    pub fn from_usage(runs: &[WorkflowRunSummary], chats: &[ChatUsageRecord]) -> Self {
         Self::from_usage_at(runs, chats, &Local::now())
     }
 
@@ -372,7 +374,7 @@ impl DashboardDataset {
     /// and anything stamped after `now` in the current ones. The periods go back to the oldest
     /// record's, with offset `0` the current week or month.
     pub fn from_usage_at<Tz: TimeZone>(
-        runs: &[PersistedWorkflowRun],
+        runs: &[WorkflowRunSummary],
         chats: &[ChatUsageRecord],
         now: &DateTime<Tz>,
     ) -> Self {
@@ -1954,7 +1956,7 @@ impl LiveCalendar {
     /// and `turn_days` are the local days `runs` started and `turns` were recorded on.
     fn periods(
         self,
-        runs: &[PersistedWorkflowRun],
+        runs: &[WorkflowRunSummary],
         run_days: &[NaiveDate],
         turns: &[ChatUsageRecord],
         turn_days: &[NaiveDate],
@@ -2101,13 +2103,12 @@ impl PeriodTally {
         }
     }
 
-    fn add_run(&mut self, run: &PersistedWorkflowRun, bucket: usize) {
+    fn add_run(&mut self, run: &WorkflowRunSummary, bucket: usize) {
         let provider = if run.provider.trim().is_empty() {
             "Claude"
         } else {
             run.provider.as_str()
         };
-        let guard = &run.view.budget_guard;
         let project = self.projects.entry(run.project_name.clone()).or_default();
         project.runs += 1;
         match run.status {
@@ -2125,8 +2126,8 @@ impl PeriodTally {
             provider,
             run.total_tokens,
             run.total_cost_micros,
-            guard.estimated_micros,
-            guard.cost_is_estimate,
+            run.estimated_cost_micros,
+            run.cost_is_estimate,
         );
         project.duration_ms = project.duration_ms.saturating_add(run.duration_ms);
         self.add_tokens(bucket, &run.project_name, run.total_tokens);
@@ -2137,7 +2138,7 @@ impl PeriodTally {
             subtitle: run.provider.clone(),
             tokens: run.total_tokens,
             est_cost_cents: micros_to_cents(run.total_cost_micros),
-            cost_is_estimate: guard.cost_is_estimate,
+            cost_is_estimate: run.cost_is_estimate,
             duration_minutes: ((run.duration_ms as f64 / 60_000.0).ceil() as u32).max(1),
             outcome_note: run.summary.clone(),
             is_chat: false,
@@ -2416,11 +2417,9 @@ fn nice_chart_ceiling(peak: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use chrono::{FixedOffset, Utc};
     use factory_github::work_queue::FIRST_AD_HOC_NUMBER;
-    use factory_workflows::workflow_run::WorkflowRunViewData;
-
-    use super::*;
 
     /// Wednesday 2 December 2026 at noon, UTC.
     fn now() -> DateTime<FixedOffset> {
@@ -2439,8 +2438,8 @@ mod tests {
 
     /// A succeeded two-minute Claude run of `project`, started at `started_at`, whose cost was
     /// all billed.
-    fn run(project: &str, started_at: i64, tokens: u64, cost_micros: u64) -> PersistedWorkflowRun {
-        PersistedWorkflowRun {
+    fn run(project: &str, started_at: i64, tokens: u64, cost_micros: u64) -> WorkflowRunSummary {
+        WorkflowRunSummary {
             id: format!("run-{project}-{started_at}"),
             project_id: 1,
             project_name: project.to_owned(),
@@ -2453,9 +2452,10 @@ mod tests {
             branch_name: String::new(),
             total_tokens: tokens,
             total_cost_micros: cost_micros,
+            estimated_cost_micros: 0,
+            cost_is_estimate: false,
             duration_ms: 120_000,
             summary: "Done".to_owned(),
-            view: WorkflowRunViewData::empty("", ""),
             started_at,
             finished_at: Some(started_at + 120),
         }
@@ -2518,11 +2518,11 @@ mod tests {
     #[test]
     fn estimated_costs_are_marked_and_left_out_of_what_was_billed() {
         // A run with a billed Claude step (10 cents) and an estimated Codex step (30 cents).
-        let mut estimated = run("api", noon(12, 1), 10_000, 400_000);
-        let guard = &mut estimated.view.budget_guard;
-        guard.spent_micros = 400_000;
-        guard.cost_is_estimate = true;
-        guard.estimated_micros = 300_000;
+        let estimated = WorkflowRunSummary {
+            cost_is_estimate: true,
+            estimated_cost_micros: 300_000,
+            ..run("api", noon(12, 1), 10_000, 400_000)
+        };
         let billed = run("api", noon(12, 1), 10_000, 400_000);
         // A chat on a Claude subscription: all of it at list prices.
         let chat_turn = || ChatUsageRecord {
@@ -2865,7 +2865,7 @@ mod tests {
     #[test]
     fn issues_resolved_counts_each_issue_once() {
         let at = noon(12, 1);
-        let of_issue = |project: &str, issue: Option<u32>, status| PersistedWorkflowRun {
+        let of_issue = |project: &str, issue: Option<u32>, status| WorkflowRunSummary {
             issue_number: issue,
             status,
             ..run(project, at, 100, 0)
@@ -2901,7 +2901,7 @@ mod tests {
 
     #[test]
     fn highest_token_runs_are_the_top_five_of_the_filtered_project() {
-        let mut runs: Vec<PersistedWorkflowRun> = (1..=6)
+        let mut runs: Vec<WorkflowRunSummary> = (1..=6)
             .map(|n| run("big", noon(12, 1), 10_000 * n, 0))
             .collect();
         runs.push(run("small", noon(12, 1), 100, 0));

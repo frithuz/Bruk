@@ -1311,6 +1311,7 @@ impl ProjectWorkQueue {
 
         self.unmatched_issues = next_unmatched;
         self.refresh_ready_labels();
+        self.forget_issues_out_of_sight(issues);
 
         GitHubIntakeDiff {
             total_open: issues.len(),
@@ -1318,6 +1319,26 @@ impl ProjectWorkQueue {
             ready_count: self.stage_count(WorkQueueStage::ReadyForAgents),
             unmatched_count: self.unmatched_issues.len(),
         }
+    }
+
+    /// Forgets what syncs recorded of issues that neither `issues`, the open issues just synced,
+    /// nor the queue shows any more (closed, or gone from what GitHub lists), so the record doesn't
+    /// grow with every issue the repository ever had. A sync that lists such an issue again
+    /// records it again.
+    fn forget_issues_out_of_sight(&mut self, issues: &[GitHubIssue]) {
+        let in_sight: BTreeSet<u32> = issues
+            .iter()
+            .map(|issue| issue.number)
+            .chain(self.items.iter().map(|item| item.issue_number))
+            .chain(self.sync_backlog.iter().map(|item| item.issue_number))
+            .chain(self.unmatched_issues.iter().map(|issue| issue.issue_number))
+            .collect();
+        self.issue_labels
+            .retain(|number, _| in_sight.contains(number));
+        self.issue_snapshots
+            .retain(|number, _| in_sight.contains(number));
+        self.unmatched_details
+            .retain(|number, _| in_sight.contains(number));
     }
 
     /// Plain-text intake rule summary sentence for accessibility and non-rich contexts.
@@ -2375,6 +2396,50 @@ mod tests {
         ));
         assert_eq!(diff.ready_count, 1);
         assert!(queue.item(2).is_none());
+    }
+
+    #[test]
+    fn syncs_forget_issues_the_queue_no_longer_shows() {
+        let mut queue = ProjectWorkQueue::empty("my-app");
+        queue.update_intake_rules(
+            vec![GitHubFilterClause::new(
+                GitHubFilterQualifier::Label,
+                "agent-ready",
+            )],
+            Vec::new(),
+            "Fix issue".to_owned(),
+        );
+        let unlabeled = |number| GitHubIssue {
+            labels: Vec::new(),
+            ..ready_issue(number, "alice", Some("MEMBER"))
+        };
+        queue.apply_github_snapshot(&snapshot(
+            vec![
+                ready_issue(1, "alice", Some("MEMBER")),
+                ready_issue(2, "alice", Some("MEMBER")),
+                unlabeled(3),
+                unlabeled(4),
+            ],
+            true,
+        ));
+        queue.start_issue(1).unwrap();
+        let recorded = |queue: &ProjectWorkQueue| {
+            let snapshots: Vec<u32> = queue.issue_snapshots.keys().copied().collect();
+            let labels: Vec<u32> = queue.issue_labels.keys().copied().collect();
+            assert_eq!(snapshots, labels);
+            let details: Vec<u32> = queue.unmatched_details.keys().copied().collect();
+            (snapshots, details)
+        };
+        assert_eq!(recorded(&queue), (vec![1, 2, 3, 4], vec![3, 4]));
+
+        // A sync that stopped early keeps what's still queued or unmatched.
+        queue.apply_github_snapshot(&snapshot(vec![unlabeled(3)], false));
+        assert_eq!(recorded(&queue), (vec![1, 2, 3], vec![3]));
+
+        // #2 and #4 were closed: only #1, still being worked on, and #3, still open, stay.
+        queue.apply_github_snapshot(&snapshot(vec![unlabeled(3)], true));
+        assert!(queue.item(2).is_none());
+        assert_eq!(recorded(&queue), (vec![1, 3], vec![3]));
     }
 
     /// An open issue of acme/my-app opened by a member, with `labels`.

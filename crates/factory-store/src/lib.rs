@@ -1,6 +1,7 @@
 //! Reactive per-surface application state backed by `factory-core` and SQLite.
 
 mod agent_pages;
+mod chat_saves;
 mod run_cleanup;
 
 use run_cleanup::{
@@ -73,7 +74,7 @@ use factory_secrets::{
 };
 use factory_storage::{
     DashboardDataset, DashboardGranularity, DashboardQuery, DashboardSnapshot,
-    PersistedWorkflowRun, ProjectDatabase, StorageError, TwoStoreSecrets,
+    PersistedWorkflowRun, ProjectDatabase, StorageError, TwoStoreSecrets, WorkflowRunSummary,
     delete_legacy_database_files, find_legacy_database_files, mcp_only_secrets_notice_body,
     migrate_plaintext_secrets, take_mcp_only_secrets_for_notice,
 };
@@ -1256,6 +1257,8 @@ impl AppState {
             };
             let chat_usage = {
                 let span = factory_logging::boot_log::span("boot.store.load_chat_usage");
+                // Whether each chat is still there is read from its saved row.
+                chat_saves::flush();
                 let usage = db
                     .as_ref()
                     .and_then(|arc| arc.lock().ok())
@@ -1266,7 +1269,11 @@ impl AppState {
             };
             let dashboard = {
                 let _span = factory_logging::boot_log::span("boot.store.build_dashboard_dataset");
-                DashboardDataset::from_usage(&persisted_runs, &chat_usage)
+                let summaries: Vec<WorkflowRunSummary> = persisted_runs
+                    .iter()
+                    .map(PersistedWorkflowRun::to_summary)
+                    .collect();
+                DashboardDataset::from_usage(&summaries, &chat_usage)
             };
             let mut runs_detail = BTreeMap::new();
             let mut active_key = (String::new(), String::new());
@@ -1895,6 +1902,19 @@ impl AppState {
             })
     }
 
+    /// The state of the run [`Self::active_workflow_run_clone`] gives, without copying its view.
+    fn active_workflow_run_state(&self) -> RunExecutionState {
+        let (ref project, ref workflow) = self.active_workflow_run_key;
+        match self.workflow_runs_detail.get(&self.active_workflow_run_key) {
+            Some(view) => view.execution_state,
+            None if self.demo_mode => {
+                WorkflowRunViewData::for_workflow(project, workflow).execution_state
+            }
+            // What an empty view has.
+            None => RunExecutionState::Stopped,
+        }
+    }
+
     fn ensure_workflow_editor_mut(&mut self) -> &mut WorkflowEditorDocument {
         let key = self.active_workflow_editor_key.clone();
         let demo = self.demo_mode;
@@ -2233,6 +2253,8 @@ pub fn shut_down_for_quit() {
         factory_types::terminate_all_children(QUIT_GRACE)
     };
     MODULE_HOST.shutdown();
+    // Chats are written on a thread of their own, which doesn't outlive the app.
+    chat_saves::flush();
     log::info!(
         target: "bruk::app",
         "app.quit runs_saved={saved} sessions_cancelled={cancelled} children_killed={killed}"
@@ -3145,6 +3167,7 @@ pub fn open_dashboard() {
 pub fn open_inbox() {
     state().update(|s| {
         s.menubar_popover_open = false;
+        s.inbox.forget_answered_before_today();
         s.active_view = ActiveView::Inbox;
         s.inbox_waiting_rules_open = false;
         s.inbox_feedback = None;
@@ -3158,6 +3181,7 @@ pub fn open_inbox_for_request(id: &str) {
     let target = id.to_owned();
     state().update(|s| {
         s.menubar_popover_open = false;
+        s.inbox.forget_answered_before_today();
         let mut selected_answered = false;
         if let Some(req) = s.inbox.pending_by_id(&target) {
             if !s.inbox_filter.matches(req.kind) {
@@ -3378,6 +3402,12 @@ pub fn open_run_history_for_project(project_id: ProjectId) {
 
 pub fn active_workflow_run() -> WorkflowRunViewData {
     state().with(AppState::active_workflow_run_clone)
+}
+
+/// The state of the run [`active_workflow_run`] gives, for what needs only that: it doesn't copy
+/// the run's view, steps and diffs and all.
+pub fn active_workflow_run_state() -> RunExecutionState {
+    state().with(AppState::active_workflow_run_state)
 }
 
 pub fn active_workflow_run_key() -> (String, String) {
@@ -3858,6 +3888,8 @@ pub fn remove_project(id: ProjectId) {
             .zip(s.factory.project(id))
             .filter(|(home, project)| home.is_managed_project(&project.root_path))
             .map(|(_, project)| display_with_tilde(&project.root_path));
+        // Its chats' rows go with it: none written after it may bring one back.
+        chat_saves::flush();
         if !s.using_sample_projects
             && let Some(db_arc) = s.db.as_ref()
             && let Ok(db) = db_arc.lock()
@@ -3925,6 +3957,10 @@ pub fn remove_project(id: ProjectId) {
 const CHAT_PRUNING: &str =
     "Bruk is checking whether this chat's branch merged. Try again in a moment.";
 
+/// Why a chat shows or sends nothing: its saved messages couldn't be read from the database.
+const CHAT_TRANSCRIPT_UNREADABLE: &str =
+    "Bruk couldn't read this chat's messages from its database. Try opening it again.";
+
 /// How long deleting a chat waits for its stopped turn to end before removing the chat's files
 /// anyway: well past the ten seconds a stopped turn takes at most to give up on its agent.
 const CHAT_DELETE_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -3970,14 +4006,29 @@ fn save_secret_resolver_updates(
     }
 }
 
-/// Loads persisted chats, settling turns the app quit in the middle of.
+/// Loads persisted chats without their transcripts, which load when a chat is opened
+/// ([`AppState::load_chat_transcript`]), settling turns the app quit in the middle of. A chat
+/// that was replying gets its transcript at once: a reply still going in this process goes on
+/// adding to it, and the one the app quit during is ended in it.
 fn load_chat_sessions(db: Option<&Arc<Mutex<ProjectDatabase>>>) -> BTreeMap<String, ChatSession> {
+    // Saves still being written are read back here.
+    chat_saves::flush();
     let Some(guard) = db.and_then(|arc| arc.lock().ok()) else {
         return BTreeMap::new();
     };
     let now = current_unix_seconds();
     let mut sessions = BTreeMap::new();
-    for mut session in guard.list_chat_sessions().unwrap_or_default() {
+    for mut session in guard.list_chat_session_headers().unwrap_or_default() {
+        if session.is_running() {
+            match guard.load_chat_transcript(&session.id) {
+                Ok(entries) => session.load_transcript(entries.unwrap_or_default()),
+                Err(err) => log::error!(
+                    target: "bruk::storage",
+                    "db.load_chat_transcript_failed chat_id={} err={err}",
+                    session.id
+                ),
+            }
+        }
         if !chat_turn_is_active(&session.id)
             && session.mark_interrupted(now)
             && let Err(err) = guard.save_chat_session(&session)
@@ -4260,21 +4311,26 @@ impl AppState {
         }
     }
 
-    /// Rebuilds the Dashboard from every recorded workflow run and chat turn.
+    /// Rebuilds the Dashboard from every recorded workflow run and chat turn, reading runs
+    /// without their views. A chat's turns count as a deleted chat's once Bruk no longer has the
+    /// chat, whether or not its deletion has been written yet ([`chat_saves`]).
     fn refresh_dashboard_dataset(&mut self) {
         if self.using_sample_projects {
             return;
         }
-        let dataset = {
+        let (runs, mut chat_usage) = {
             let Some(db) = self.db.as_ref().and_then(|arc| arc.lock().ok()) else {
                 return;
             };
-            DashboardDataset::from_usage(
-                &db.list_all_workflow_runs().unwrap_or_default(),
-                &db.list_chat_usage_records().unwrap_or_default(),
+            (
+                db.list_workflow_run_summaries().unwrap_or_default(),
+                db.list_chat_usage_records().unwrap_or_default(),
             )
         };
-        self.dashboard_dataset = dataset;
+        for turn in &mut chat_usage {
+            turn.deleted = !self.chat_sessions.contains_key(&turn.chat_id);
+        }
+        self.dashboard_dataset = DashboardDataset::from_usage(&runs, &chat_usage);
     }
 
     fn active_chat_id(&self) -> Option<&String> {
@@ -4284,19 +4340,53 @@ impl AppState {
             .filter(|id| self.chat_sessions.contains_key(*id))
     }
 
+    /// Saves the chat `chat_id` on the thread chats are written on ([`chat_saves`]), so that a
+    /// long transcript doesn't hold up the UI.
     fn persist_chat(&self, chat_id: &str) {
         if self.using_sample_projects {
             return;
         }
         if let Some(session) = self.chat_sessions.get(chat_id)
-            && let Some(db_arc) = self.db.as_ref()
-            && let Ok(db) = db_arc.lock()
-            && let Err(err) = db.save_chat_session(session)
+            && let Some(db) = self.db.as_ref()
         {
-            log::error!(
-                target: "bruk::storage",
-                "db.save_chat_session_failed chat_id={chat_id} err={err}"
-            );
+            chat_saves::save(db, session.clone());
+        }
+    }
+
+    /// Gives the chat `chat_id` the transcript saved with it, if it doesn't have it yet: chats
+    /// load without them ([`load_chat_sessions`]). False when it still hasn't, because the
+    /// database couldn't be read.
+    fn load_chat_transcript(&mut self, chat_id: &str) -> bool {
+        let Some(chat) = self.chat_sessions.get(chat_id) else {
+            return false;
+        };
+        if chat.transcript_loaded() {
+            return true;
+        }
+        let saved = match self.db.as_ref().map(|db| db.lock()) {
+            Some(Ok(db)) => db.load_chat_transcript(chat_id),
+            _ => {
+                log::error!(
+                    target: "bruk::storage",
+                    "db.load_chat_transcript_failed chat_id={chat_id} err=could not lock database"
+                );
+                return false;
+            }
+        };
+        match saved {
+            Ok(entries) => {
+                if let Some(chat) = self.chat_sessions.get_mut(chat_id) {
+                    chat.load_transcript(entries.unwrap_or_default());
+                }
+                true
+            }
+            Err(err) => {
+                log::error!(
+                    target: "bruk::storage",
+                    "db.load_chat_transcript_failed chat_id={chat_id} err={err}"
+                );
+                false
+            }
         }
     }
 
@@ -4390,14 +4480,9 @@ impl AppState {
             turn.is_some()
         );
         if !self.using_sample_projects
-            && let Some(db_arc) = self.db.as_ref()
-            && let Ok(db) = db_arc.lock()
-            && let Err(err) = db.delete_chat_session(id)
+            && let Some(db) = self.db.as_ref()
         {
-            log::error!(
-                target: "bruk::storage",
-                "db.delete_chat_session_failed chat_id={id} err={err}"
-            );
+            chat_saves::delete(db, id);
         }
         let worktree = chat
             .worktree
@@ -4543,6 +4628,9 @@ impl AppState {
             .and_then(|chat| self.factory.project(chat.project_id))
             .map(|project| project.name.clone())
             .ok_or_else(|| "That chat no longer exists".to_owned())?;
+        if !self.load_chat_transcript(&chat_id) {
+            return Err(CHAT_TRANSCRIPT_UNREADABLE.to_owned());
+        }
         let chat_dir = self.chat_runtime_dir(&chat_id);
         let worktree_dir = chat_dir.join("worktree");
         let branch_prefix = self
@@ -4712,6 +4800,9 @@ impl AppState {
     fn retry_last_chat_turn(&mut self, chat_id: &str, now: i64) -> Result<ChatTurnRequest, String> {
         if self.chats_pruning.contains(chat_id) {
             return Err(CHAT_PRUNING.to_owned());
+        }
+        if self.chat_sessions.contains_key(chat_id) && !self.load_chat_transcript(chat_id) {
+            return Err(CHAT_TRANSCRIPT_UNREADABLE.to_owned());
         }
         let session = self
             .chat_sessions
@@ -4890,6 +4981,9 @@ pub fn select_chat(id: &str) {
     let mut found = false;
     state().update(|s| {
         if let Some(pid) = s.chat_sessions.get(id).map(|chat| chat.project_id) {
+            if !s.load_chat_transcript(id) {
+                s.status_message = Some(CHAT_TRANSCRIPT_UNREADABLE.to_owned());
+            }
             s.selected_project = Some(pid);
             s.chat_selected.insert(pid, id.to_owned());
             s.active_view = ActiveView::Chat;
@@ -5688,6 +5782,7 @@ fn send_messages_left_for_next_turn(chat_id: &str, messages: Vec<String>) {
     let now = current_unix_seconds();
     let mut prepared = None;
     state().update(|s| {
+        s.load_chat_transcript(chat_id);
         let Some(chat) = s.chat_sessions.get_mut(chat_id) else {
             return;
         };
@@ -8612,6 +8707,13 @@ pub fn cancel_selected_run() {
     });
 }
 
+/// Waits until every chat save and deletion asked for so far has reached the database. Chats
+/// are written on a thread of their own; Bruk waits for them as it quits and before it reads
+/// chats back.
+pub fn flush_chat_saves() {
+    chat_saves::flush();
+}
+
 pub fn status_message() -> Option<String> {
     state().with(|s| s.status_message.clone())
 }
@@ -8654,6 +8756,23 @@ impl<T> ThreadChannelTx<T> {
         }
     }
 
+    /// Sends every item of `items` at once, waking the receiver once. False, sending nothing,
+    /// once the channel is closed or its receiver gone.
+    fn send_all(&self, items: impl IntoIterator<Item = T>) -> bool {
+        let waker = {
+            let mut guard = self.0.lock().expect("channel lock poisoned");
+            if guard.closed {
+                return false;
+            }
+            guard.items.extend(items);
+            guard.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        true
+    }
+
     fn close(&self) {
         let waker = {
             let mut guard = self.0.lock().expect("channel lock poisoned");
@@ -8671,6 +8790,42 @@ struct ThreadChannelRx<T>(Arc<Mutex<ThreadChannelState<T>>>);
 impl<T> ThreadChannelRx<T> {
     fn next(&self) -> ThreadChannelNext<'_, T> {
         ThreadChannelNext(self)
+    }
+
+    /// Everything sent and not yet received, once there is something; `None` once the channel
+    /// is closed and empty.
+    fn next_batch(&self) -> ThreadChannelBatch<'_, T> {
+        ThreadChannelBatch(self)
+    }
+}
+
+impl<T> Drop for ThreadChannelRx<T> {
+    /// Nothing takes what's sent any more: senders find the channel closed.
+    fn drop(&mut self) {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed = true;
+        guard.items.clear();
+    }
+}
+
+struct ThreadChannelBatch<'a, T>(&'a ThreadChannelRx<T>);
+
+impl<T> Future for ThreadChannelBatch<'_, T> {
+    type Output = Option<Vec<T>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut guard = self.0.0.lock().expect("channel lock poisoned");
+        if !guard.items.is_empty() {
+            Poll::Ready(Some(guard.items.drain(..).collect()))
+        } else if guard.closed {
+            Poll::Ready(None)
+        } else {
+            guard.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
     }
 }
 
@@ -8699,6 +8854,23 @@ fn thread_channel<T>() -> (ThreadChannelTx<T>, ThreadChannelRx<T>) {
         waker: None,
     }));
     (ThreadChannelTx(shared.clone()), ThreadChannelRx(shared))
+}
+
+/// Hands what `rx` receives to a task on the UI thread, from one thread of its own that waits
+/// on it, so that a stream of events doesn't start a thread for each one. A burst of them goes
+/// over at once ([`ThreadChannelRx::next_batch`]). The channel closes once every sender has
+/// gone; the thread ends then, or once nothing takes what it hands over.
+fn forward_to_ui<T: Send + 'static>(rx: std::sync::mpsc::Receiver<T>) -> ThreadChannelRx<T> {
+    let (tx, out) = thread_channel();
+    std::thread::spawn(move || {
+        while let Ok(first) = rx.recv() {
+            if !tx.send_all(std::iter::once(first).chain(rx.try_iter())) {
+                return;
+            }
+        }
+        tx.close();
+    });
+    out
 }
 
 pub fn current_app_version() -> String {
@@ -12546,8 +12718,10 @@ fn spawn_real_workflow_run(
         }
     });
 
-    // Pump runner events onto the reactive store thread without blocking UI rendering.
-    let rx_shared = Arc::new(Mutex::new(rx));
+    // Pump runner events onto the reactive store thread without blocking UI rendering: one
+    // thread waits on the run's events (`forward_to_ui`), and each burst of them is applied in
+    // one batch, whose changes the UI takes together.
+    let events = forward_to_ui(rx);
     let control_for_gates = control;
     Owner::detached().run(|| {
         spawn(async move {
@@ -12555,17 +12729,9 @@ fn spawn_real_workflow_run(
             // The run's own worktree, once it has one.
             let mut run_checkout: Option<RunCheckout> = None;
             let mut worktree_goes = false;
-            loop {
-                let rx_clone = rx_shared.clone();
-                let next_event = spawn_blocking_task(move || {
-                    rx_clone.lock().ok().and_then(|guard| guard.recv().ok())
-                })
-                .await;
-
-                let Ok(Some(event)) = next_event else {
-                    break;
-                };
-
+            // Applies one of the run's events. Once the run has ended, says so, with the worktree
+            // to remove, if it goes.
+            let mut apply_event = |event: RunnerEvent| -> Option<Option<RunCheckout>> {
                 let is_finished = matches!(event, RunnerEvent::RunFinished { .. });
                 if let RunnerEvent::StepFinished { tokens_used, .. } = &event
                     && let Ok(mut reg) = runner_registry().lock()
@@ -12811,23 +12977,17 @@ fn spawn_real_workflow_run(
                         let record_is_ours = runner_registry()
                             .lock()
                             .map_or(true, |mut reg| reg.active_runs.remove(&run_id).is_some());
-                        if let Some(db_arc) = s.db.as_ref()
+                        if record_is_ours
+                            && let Some(db_arc) = s.db.as_ref()
                             && let Ok(db) = db_arc.lock()
+                            && let Err(err) = db.save_workflow_run(&persisted)
                         {
-                            if record_is_ours
-                                && let Err(err) = db.save_workflow_run(&persisted)
-                            {
-                                log::error!(
-                                    target: "bruk::storage",
-                                    "db.save_workflow_run_failed run_id={run_id} err={err}"
-                                );
-                            }
-                            if let Ok(all_runs) = db.list_all_workflow_runs() {
-                                let chat_usage = db.list_chat_usage_records().unwrap_or_default();
-                                s.dashboard_dataset =
-                                    DashboardDataset::from_usage(&all_runs, &chat_usage);
-                            }
+                            log::error!(
+                                target: "bruk::storage",
+                                "db.save_workflow_run_failed run_id={run_id} err={err}"
+                            );
                         }
+                        s.refresh_dashboard_dataset();
 
                         if let Some(overview) = s.workflows_overviews.get_mut(&proj_name)
                             && let Some(entry) = overview.workflow_mut(&wf_id)
@@ -12962,7 +13122,15 @@ fn spawn_real_workflow_run(
                         });
                         close_notifications(closed);
                     }
-                    if worktree_goes && let Some(checkout) = run_checkout.take() {
+                    return Some(run_checkout.take().filter(|_| worktree_goes));
+                }
+                None
+            };
+            while let Some(burst) = events.next_batch().await {
+                let finished =
+                    nsh_core::element::batch(|| burst.into_iter().find_map(&mut apply_event));
+                if let Some(worktree) = finished {
+                    if let Some(checkout) = worktree {
                         clean_up_finished_run_worktree(&run_id, checkout, ssh_auth_sock.clone())
                             .await;
                     }
@@ -13045,7 +13213,7 @@ fn sweep_old_run_folders_async() {
                 let run_branches = db
                     .as_ref()
                     .and_then(|db| db.lock().ok())
-                    .and_then(|db| db.list_all_workflow_runs().ok())
+                    .and_then(|db| db.list_workflow_run_summaries().ok())
                     .unwrap_or_default()
                     .into_iter()
                     .map(|run| (run.id, run.branch_name))
@@ -15498,7 +15666,8 @@ mod tests {
         };
         s.apply_chat_turn_events(id, &[ChatEvent::TurnStarted, used(100)], true, 2);
 
-        // Deleting it stops the turn and takes it out of Bruk and the database at once.
+        // Deleting it stops the turn and takes it out of Bruk at once, and out of the database
+        // once the chats waiting to be written are.
         let turn = ChatTurnControl::new();
         let files = s.delete_chat_record(id, Some(&turn)).expect("deleted");
         assert!(turn.is_stopped());
@@ -15509,6 +15678,7 @@ mod tests {
             Some(format!("Deleted chat '{title}'").as_str())
         );
         assert!(!s.chat_sessions.contains_key(id));
+        chat_saves::flush();
         assert!(db.list_chat_sessions().unwrap().is_empty());
 
         // What the rest of the turn reports still counts, from where the agent's running total
@@ -15525,6 +15695,7 @@ mod tests {
             true,
             3,
         );
+        chat_saves::flush();
         assert!(db.list_chat_sessions().unwrap().is_empty());
         let usage = db.list_chat_usage().unwrap();
         assert_eq!(usage.len(), 1);
@@ -15701,6 +15872,96 @@ mod tests {
     }
 
     #[test]
+    fn the_active_runs_state_is_its_views_without_copying_it() {
+        let temp = TempDir::new().unwrap();
+        let mut s = state_for(&temp.path().join("factory.db"));
+        let fix = ("web".to_owned(), "Fix".to_owned());
+        s.active_workflow_run_key = fix.clone();
+        let same = |s: &AppState| {
+            assert_eq!(
+                s.active_workflow_run_state(),
+                s.active_workflow_run_clone().execution_state
+            );
+        };
+        // No run of it yet, then a sample one in Demo Mode, then a real one.
+        same(&s);
+        s.demo_mode = true;
+        s.active_workflow_run_key = ("api-gateway".to_owned(), "Release prep".to_owned());
+        same(&s);
+        s.demo_mode = false;
+        s.active_workflow_run_key = fix.clone();
+        let mut view = WorkflowRunViewData::empty("web", "Fix");
+        view.execution_state = RunExecutionState::Paused;
+        s.workflow_runs_detail.insert(fix, view);
+        assert_eq!(s.active_workflow_run_state(), RunExecutionState::Paused);
+        same(&s);
+    }
+
+    #[test]
+    fn a_burst_of_events_reaches_the_ui_at_once_from_one_thread() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for n in 0..5 {
+            tx.send(n).unwrap();
+        }
+        let events = forward_to_ui(rx);
+        assert_eq!(wait_for(events.next_batch()), Some(vec![0, 1, 2, 3, 4]));
+        tx.send(5).unwrap();
+        assert_eq!(wait_for(events.next_batch()), Some(vec![5]));
+        drop(tx);
+        assert_eq!(wait_for(events.next_batch()), None);
+    }
+
+    #[test]
+    fn chats_load_without_their_transcripts_until_one_is_opened() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("web", temp.path().join("web"), "main", "")
+            .unwrap();
+        {
+            let mut s = state_for(&db_path);
+            chat_in(&mut s, &project, "chat-quiet", "Hello there");
+            chat_in(&mut s, &project, "chat-replying", "Look it up");
+            let replying = s.chat_sessions.get_mut("chat-replying").unwrap();
+            replying.apply_event(&ChatEvent::TurnStarted, 2);
+            s.persist_chat("chat-replying");
+        }
+
+        // Bruk opens again.
+        let mut s = state_for(&db_path);
+        let quiet = &s.chat_sessions["chat-quiet"];
+        assert!(!quiet.transcript_loaded());
+        assert!(quiet.entries.is_empty());
+        assert_eq!(
+            (quiet.summary().preview.as_str(), quiet.message_count()),
+            ("Hello there", 1)
+        );
+        // The chat Bruk quit during has its transcript, which says so.
+        let replying = &s.chat_sessions["chat-replying"];
+        assert!(replying.transcript_loaded());
+        assert_eq!(replying.status, ChatSessionStatus::Stopped);
+        assert_eq!(replying.message_count(), 1);
+
+        // Archived before it's opened, it keeps its transcript.
+        s.archive_chat_at("chat-quiet", 3);
+        chat_saves::flush();
+        let saved = db
+            .list_chat_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|chat| chat.id == "chat-quiet")
+            .unwrap();
+        assert_eq!(saved.archived_at, Some(3));
+        assert_eq!(saved.message_count(), 1);
+
+        // Opened, it gets it.
+        assert!(s.load_chat_transcript("chat-quiet"));
+        assert_eq!(s.chat_sessions["chat-quiet"], saved);
+        assert!(!s.load_chat_transcript("chat-gone"));
+    }
+
+    #[test]
     fn a_chat_waits_to_be_deleted_archived_or_shipped_while_prune_checks_its_worktree() {
         let temp = TempDir::new().unwrap();
         let db_path = temp.path().join("factory.db");
@@ -15723,6 +15984,7 @@ mod tests {
         assert!(!turn.is_stopped());
         assert!(s.chat_sessions.contains_key(id));
         assert!(s.deleted_chat_turns.is_empty());
+        chat_saves::flush();
         assert_eq!(db.list_chat_sessions().unwrap().len(), 1);
         s.status_message = None;
         s.archive_chat_at(id, 2);
@@ -15736,6 +15998,7 @@ mod tests {
         assert!(s.chat_sessions[id].is_archived());
         assert!(s.delete_chat_record(id, None).is_some());
         assert!(!s.chat_sessions.contains_key(id));
+        chat_saves::flush();
         assert!(db.list_chat_sessions().unwrap().is_empty());
     }
 

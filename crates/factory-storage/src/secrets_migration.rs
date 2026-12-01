@@ -873,7 +873,14 @@ mod tests {
             "dropped, not moved to the Keychain"
         );
 
-        // Verify Step 6 JSON scrubbing kept chat JSON valid & redacted the leaked value.
+        // Verify Step 6 JSON scrubbing kept chat JSON valid & redacted the leaked value, in the
+        // transcript and the chat list's line of it.
+        let preview = db.list_chat_session_headers().unwrap()[0].preview();
+        assert!(
+            !preview.contains("sk_live_legacy_stripe_123456"),
+            "{preview}"
+        );
+        assert!(preview.starts_with("Leaked [secret:"), "{preview}");
         let chats = db.list_chat_sessions().unwrap();
         assert_eq!(chats.len(), 1);
         if let ChatEntry::Assistant { text, .. } = &chats[0].entries[0] {

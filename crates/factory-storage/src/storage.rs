@@ -13,7 +13,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use factory_chat::{ChatSession, ChatUsageDelta};
+use factory_chat::{ChatEntry, ChatSession, ChatUsageDelta};
 use factory_config::{
     bruk_home::{BrukHome, HomeError},
     preferences::AppPreferences,
@@ -31,7 +31,7 @@ use factory_secrets::{
 use factory_types::{
     AgentProviderId, Project, ProjectId, current_unix_seconds, default_provider, micros_to_cents,
 };
-use factory_workflows::workflow_run::{RunExecutionState, WorkflowRunViewData};
+use factory_workflows::workflow_run::{BudgetGuardState, RunExecutionState, WorkflowRunViewData};
 
 /// Persisted record of a real workflow run stored in SQLite.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +56,63 @@ pub struct PersistedWorkflowRun {
     pub finished_at: Option<i64>,
 }
 
+impl PersistedWorkflowRun {
+    /// The run without its view.
+    pub fn to_summary(&self) -> WorkflowRunSummary {
+        let guard = &self.view.budget_guard;
+        WorkflowRunSummary {
+            id: self.id.clone(),
+            project_id: self.project_id,
+            project_name: self.project_name.clone(),
+            workflow_id: self.workflow_id.clone(),
+            workflow_name: self.workflow_name.clone(),
+            run_number: self.run_number,
+            status: self.status,
+            provider: self.provider.clone(),
+            issue_number: self.issue_number,
+            branch_name: self.branch_name.clone(),
+            total_tokens: self.total_tokens,
+            total_cost_micros: self.total_cost_micros,
+            estimated_cost_micros: guard.estimated_micros,
+            cost_is_estimate: guard.cost_is_estimate,
+            duration_ms: self.duration_ms,
+            summary: self.summary.clone(),
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+        }
+    }
+}
+
+/// A [`PersistedWorkflowRun`] without its view: what the Dashboard and the sweep of old run
+/// folders read. [`ProjectDatabase::list_workflow_run_summaries`] loads them without reading
+/// any run's `view_json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowRunSummary {
+    pub id: String,
+    pub project_id: ProjectId,
+    pub project_name: String,
+    pub workflow_id: String,
+    pub workflow_name: String,
+    pub run_number: u32,
+    pub status: RunExecutionState,
+    pub provider: String,
+    pub issue_number: Option<u32>,
+    pub branch_name: String,
+    pub total_tokens: u64,
+    /// What the run cost, in millionths of a dollar.
+    pub total_cost_micros: u64,
+    /// How much of `total_cost_micros` was worked out from list prices rather than billed (its
+    /// Budget Guard's `estimated_micros`).
+    pub estimated_cost_micros: u64,
+    /// Some of the run's cost was worked out from list prices (its Budget Guard's
+    /// `cost_is_estimate`).
+    pub cost_is_estimate: bool,
+    pub duration_ms: u64,
+    pub summary: String,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+}
+
 const PREFERENCES_KEY: &str = "app_preferences";
 const SECRET_STORE_INSTANCE_ID_KEY: &str = "secret_store_instance_id";
 /// `InternalPurpose` of the OpenRouter API keys Bruk saved before OpenRouter was removed.
@@ -72,6 +129,8 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::create_base_schema,
     ProjectDatabase::index_workflow_runs,
     ProjectDatabase::keep_workflow_run_cost_in_micros,
+    ProjectDatabase::keep_workflow_run_cost_estimates_in_columns,
+    ProjectDatabase::keep_chat_list_details_in_columns,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -516,6 +575,99 @@ impl ProjectDatabase {
         Ok(())
     }
 
+    /// Schema version 4: how much of a run's cost was worked out from list prices, in columns of
+    /// its own (`estimated_cost_micros`, `cost_is_estimate`), so that run history loads for the
+    /// Dashboard without `view_json` (`list_workflow_run_summaries`). Runs saved before then get
+    /// them from their view's Budget Guard. An older Bruk that saves a run leaves them as they
+    /// were.
+    fn keep_workflow_run_cost_estimates_in_columns(&self) -> Result<(), StorageError> {
+        self.add_column_if_missing(
+            "workflow_runs",
+            "estimated_cost_micros",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.add_column_if_missing(
+            "workflow_runs",
+            "cost_is_estimate",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        /// Just the Budget Guard of a saved view: the rest is skipped, not parsed.
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct SavedView {
+            budget_guard: BudgetGuardState,
+        }
+        let estimated = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, view_json FROM workflow_runs")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut estimated = Vec::new();
+            for row in rows {
+                let (id, view_json) = row?;
+                let guard = serde_json::from_str::<SavedView>(&view_json)
+                    .unwrap_or_default()
+                    .budget_guard;
+                if guard.cost_is_estimate || guard.estimated_micros > 0 {
+                    estimated.push((id, guard));
+                }
+            }
+            estimated
+        };
+        let mut update = self.conn.prepare(
+            "UPDATE workflow_runs SET estimated_cost_micros = ?2, cost_is_estimate = ?3
+             WHERE id = ?1",
+        )?;
+        for (id, guard) in estimated {
+            update.execute(params![
+                id,
+                guard.estimated_micros as i64,
+                guard.cost_is_estimate
+            ])?;
+        }
+        Ok(())
+    }
+
+    /// Schema version 5: what a chat's row in the chat list shows of its transcript, how many
+    /// messages the user sent (`message_count`) and the latest message's first line
+    /// (`preview`), in columns of their own, so that chats load without their transcripts
+    /// (`list_chat_session_headers`). Chats saved before then get them from their transcripts.
+    /// An older Bruk that saves a chat leaves them as they were until this one saves it again.
+    fn keep_chat_list_details_in_columns(&self) -> Result<(), StorageError> {
+        self.add_column_if_missing(
+            "chat_sessions",
+            "message_count",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.add_column_if_missing("chat_sessions", "preview", "TEXT NOT NULL DEFAULT ''")?;
+        let details = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, value_json FROM chat_sessions")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut details = Vec::new();
+            for row in rows {
+                let (id, value_json) = row?;
+                // A chat that doesn't parse isn't listed anyway.
+                if let Ok(session) = serde_json::from_str::<ChatSession>(&value_json) {
+                    details.push((id, session.message_count(), session.preview()));
+                }
+            }
+            details
+        };
+        let mut update = self
+            .conn
+            .prepare("UPDATE chat_sessions SET message_count = ?2, preview = ?3 WHERE id = ?1")?;
+        for (id, message_count, preview) in details {
+            update.execute(params![id, message_count as i64, preview])?;
+        }
+        Ok(())
+    }
+
     /// Adds `column` to `table` in databases created before it existed.
     fn add_column_if_missing(
         &self,
@@ -942,9 +1094,10 @@ impl ProjectDatabase {
             "INSERT INTO workflow_runs (
                  id, project_id, project_name, workflow_id, workflow_name, run_number,
                  status, provider, issue_number, branch_name, total_tokens, total_cost_micros,
-                 total_cost_cents, duration_ms, summary, view_json, started_at, finished_at
+                 total_cost_cents, duration_ms, summary, view_json, started_at, finished_at,
+                 estimated_cost_micros, cost_is_estimate
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                       ?18)
+                       ?18, ?19, ?20)
              ON CONFLICT(id) DO UPDATE SET
                  status = excluded.status,
                  provider = excluded.provider,
@@ -952,6 +1105,8 @@ impl ProjectDatabase {
                  total_tokens = excluded.total_tokens,
                  total_cost_micros = excluded.total_cost_micros,
                  total_cost_cents = excluded.total_cost_cents,
+                 estimated_cost_micros = excluded.estimated_cost_micros,
+                 cost_is_estimate = excluded.cost_is_estimate,
                  duration_ms = excluded.duration_ms,
                  summary = excluded.summary,
                  view_json = excluded.view_json,
@@ -976,6 +1131,8 @@ impl ProjectDatabase {
                 view_json,
                 run.started_at,
                 run.finished_at,
+                run.view.budget_guard.estimated_micros as i64,
+                run.view.budget_guard.cost_is_estimate,
             ],
         )?;
         Ok(())
@@ -991,6 +1148,47 @@ impl ProjectDatabase {
              ORDER BY started_at DESC, run_number DESC",
         )?;
         let rows = stmt.query_map([], map_workflow_run_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Loads every persisted workflow run across projects, newest first, without its view.
+    pub fn list_workflow_run_summaries(&self) -> Result<Vec<WorkflowRunSummary>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, project_name, workflow_id, workflow_name, run_number,
+                    status, provider, issue_number, branch_name, total_tokens, total_cost_micros,
+                    estimated_cost_micros, cost_is_estimate, duration_ms, summary, started_at,
+                    finished_at
+             FROM workflow_runs
+             ORDER BY started_at DESC, run_number DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let status = parse_run_status(&id, &row.get::<_, String>(6)?);
+            Ok(WorkflowRunSummary {
+                id,
+                project_id: row.get::<_, i64>(1)? as ProjectId,
+                project_name: row.get(2)?,
+                workflow_id: row.get(3)?,
+                workflow_name: row.get(4)?,
+                run_number: row.get::<_, i64>(5)? as u32,
+                status,
+                provider: row.get(7)?,
+                issue_number: row.get::<_, Option<i64>>(8)?.map(|n| n as u32),
+                branch_name: row.get(9)?,
+                total_tokens: row.get::<_, i64>(10)? as u64,
+                total_cost_micros: row.get::<_, i64>(11)? as u64,
+                estimated_cost_micros: row.get::<_, i64>(12)?.max(0) as u64,
+                cost_is_estimate: row.get(13)?,
+                duration_ms: row.get::<_, i64>(14)? as u64,
+                summary: row.get(15)?,
+                started_at: row.get(16)?,
+                finished_at: row.get(17)?,
+            })
+        })?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -1019,7 +1217,9 @@ impl ProjectDatabase {
         Ok(out)
     }
 
-    /// Inserts or updates a chat session with its whole transcript.
+    /// Inserts or updates a chat session with its whole transcript. A chat whose transcript
+    /// hasn't been loaded ([`ChatSession::transcript_loaded`]) keeps the transcript it was saved
+    /// with, and what the chat list shows of it.
     pub fn save_chat_session(&self, session: &ChatSession) -> Result<(), StorageError> {
         let provider = serde_json::to_string(&session.provider)?;
         let status = serde_json::to_string(&session.status)?;
@@ -1027,15 +1227,21 @@ impl ProjectDatabase {
         self.conn.execute(
             "INSERT INTO chat_sessions (
                  id, project_id, title, provider, status, total_tokens, total_cost_cents,
-                 value_json, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 value_json, created_at, updated_at, message_count, preview
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                  title = excluded.title,
                  provider = excluded.provider,
                  status = excluded.status,
                  total_tokens = excluded.total_tokens,
                  total_cost_cents = excluded.total_cost_cents,
-                 value_json = excluded.value_json,
+                 value_json = CASE WHEN ?13 THEN excluded.value_json
+                     ELSE json_set(excluded.value_json, '$.entries',
+                                   json(coalesce(chat_sessions.value_json -> '$.entries', '[]')))
+                 END,
+                 message_count = CASE WHEN ?13 THEN excluded.message_count
+                     ELSE chat_sessions.message_count END,
+                 preview = CASE WHEN ?13 THEN excluded.preview ELSE chat_sessions.preview END,
                  updated_at = excluded.updated_at",
             params![
                 session.id,
@@ -1048,9 +1254,62 @@ impl ProjectDatabase {
                 json,
                 session.created_at,
                 session.updated_at,
+                session.message_count() as i64,
+                session.preview(),
+                session.transcript_loaded(),
             ],
         )?;
         Ok(())
+    }
+
+    /// Loads every chat session across projects, most recently active first, without its
+    /// transcript ([`ChatSession::without_transcript`]): SQLite leaves each saved transcript
+    /// out, so none is parsed or kept until its chat is opened ([`Self::load_chat_transcript`]).
+    /// Rows that no longer parse are skipped.
+    pub fn list_chat_session_headers(&self) -> Result<Vec<ChatSession>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, json_remove(value_json, '$.entries'), message_count, preview
+             FROM chat_sessions
+             WHERE json_valid(value_json)
+             ORDER BY updated_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, header, message_count, preview) = row?;
+            match serde_json::from_str::<ChatSession>(&header) {
+                Ok(session) => out.push(
+                    session
+                        .without_transcript(usize::try_from(message_count).unwrap_or(0), preview),
+                ),
+                Err(err) => log::warn!("db.chat_session_unreadable chat_id={id} err={err}"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The transcript saved with chat `id`, or `None` when no chat `id` is saved.
+    pub fn load_chat_transcript(&self, id: &str) -> Result<Option<Vec<ChatEntry>>, StorageError> {
+        let saved: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT value_json -> '$.entries' FROM chat_sessions WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match saved {
+            None => Ok(None),
+            Some(None) => Ok(Some(Vec::new())),
+            Some(Some(entries)) => Ok(Some(serde_json::from_str(&entries)?)),
+        }
     }
 
     /// Loads every chat session across projects, most recently active first. Rows that no
@@ -1745,14 +2004,15 @@ impl ProjectDatabase {
             }
 
             // 2. chat_sessions
-            let chats: Vec<(String, String, String)> = {
+            let chats: Vec<(String, String, String, String)> = {
                 let mut stmt = self
                     .conn
-                    .prepare("SELECT id, title, value_json FROM chat_sessions")?;
-                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                    .prepare("SELECT id, title, value_json, preview FROM chat_sessions")?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
                 rows.collect::<Result<_, _>>()?
             };
-            for (id, title, value_json) in chats {
+            for (id, title, value_json, preview) in chats {
                 let new_title = redactor.redact(&title);
                 let new_value_json = match serde_json::from_str::<serde_json::Value>(&value_json) {
                     Ok(mut val) => {
@@ -1761,10 +2021,16 @@ impl ProjectDatabase {
                     }
                     Err(_) => value_json.clone(),
                 };
-                if new_title != title || new_value_json != value_json {
+                // The chat list's line of the latest message, from the scrubbed transcript, so
+                // that a value cut short at its end isn't left there either.
+                let new_preview = serde_json::from_str::<ChatSession>(&new_value_json)
+                    .map(|chat| chat.preview())
+                    .unwrap_or_else(|_| redactor.redact(&preview));
+                if new_title != title || new_value_json != value_json || new_preview != preview {
                     self.conn.execute(
-                        "UPDATE chat_sessions SET title = ?2, value_json = ?3 WHERE id = ?1",
-                        params![id, new_title, new_value_json],
+                        "UPDATE chat_sessions SET title = ?2, value_json = ?3, preview = ?4
+                         WHERE id = ?1",
+                        params![id, new_title, new_value_json, new_preview],
                     )?;
                     scrubbed += 1;
                 }
@@ -2211,14 +2477,18 @@ pub struct ChatUsageRecord {
 
 /// A run whose status or view no longer parses still lists, as stopped or with an empty view,
 /// and says so in the log.
+/// A saved run's status, or stopped when it can't be read.
+fn parse_run_status(id: &str, raw: &str) -> RunExecutionState {
+    serde_json::from_str(raw).unwrap_or_else(|err| {
+        log::warn!("db.workflow_run_status_unreadable run_id={id} status={raw:?} err={err}");
+        RunExecutionState::Stopped
+    })
+}
+
 fn map_workflow_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedWorkflowRun> {
     let id: String = row.get(0)?;
-    let status_raw: String = row.get(6)?;
+    let status = parse_run_status(&id, &row.get::<_, String>(6)?);
     let view_raw: String = row.get(14)?;
-    let status: RunExecutionState = serde_json::from_str(&status_raw).unwrap_or_else(|err| {
-        log::warn!("db.workflow_run_status_unreadable run_id={id} status={status_raw:?} err={err}");
-        RunExecutionState::Stopped
-    });
     let view: WorkflowRunViewData = serde_json::from_str(&view_raw).unwrap_or_else(|err| {
         log::warn!("db.workflow_run_view_unreadable run_id={id} err={err}");
         WorkflowRunViewData::default()
@@ -3314,6 +3584,242 @@ mod tests {
             (120_000, 50_000)
         );
         assert_eq!(guard.formatted_spent(), "~$0.12");
+    }
+
+    #[test]
+    fn runs_list_for_the_dashboard_without_reading_their_views() {
+        let db = ProjectDatabase::open_in_memory().unwrap();
+        let project = db.register_project("api", "/work/api", "main", "").unwrap();
+        let mut view = WorkflowRunViewData::empty("api", "Fix issue");
+        view.budget_guard.spent_micros = 400_000;
+        view.budget_guard.cost_is_estimate = true;
+        view.budget_guard.estimated_micros = 300_000;
+        let estimated = PersistedWorkflowRun {
+            id: "run-2".to_owned(),
+            project_id: project.id,
+            project_name: "api".to_owned(),
+            workflow_id: "fix".to_owned(),
+            workflow_name: "Fix issue".to_owned(),
+            run_number: 2,
+            status: RunExecutionState::Succeeded,
+            provider: "Codex".to_owned(),
+            issue_number: Some(7),
+            branch_name: "agent/issue-7".to_owned(),
+            total_tokens: 10_000,
+            total_cost_micros: 400_000,
+            duration_ms: 60_000,
+            summary: "Done".to_owned(),
+            view,
+            started_at: 20,
+            finished_at: Some(80),
+        };
+        let billed = PersistedWorkflowRun {
+            id: "run-1".to_owned(),
+            run_number: 1,
+            issue_number: None,
+            view: WorkflowRunViewData::empty("api", "Fix issue"),
+            started_at: 10,
+            ..estimated.clone()
+        };
+        db.save_workflow_run(&billed).unwrap();
+        db.save_workflow_run(&estimated).unwrap();
+
+        let summaries = db.list_workflow_run_summaries().unwrap();
+        let expected: Vec<WorkflowRunSummary> = db
+            .list_all_workflow_runs()
+            .unwrap()
+            .iter()
+            .map(PersistedWorkflowRun::to_summary)
+            .collect();
+        assert_eq!(summaries, expected);
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|run| (
+                    run.id.as_str(),
+                    run.estimated_cost_micros,
+                    run.cost_is_estimate
+                ))
+                .collect::<Vec<_>>(),
+            [("run-2", 300_000, true), ("run-1", 0, false)]
+        );
+
+        // The views aren't read at all: one that no longer parses changes nothing.
+        db.conn
+            .execute("UPDATE workflow_runs SET view_json = 'not json'", [])
+            .unwrap();
+        assert_eq!(db.list_workflow_run_summaries().unwrap(), expected);
+    }
+
+    #[test]
+    fn runs_saved_before_estimates_had_columns_get_them_from_their_views() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("bruk.db");
+        {
+            // What a Bruk at schema version 3 left: what was estimated only in the saved views,
+            // one of them from before costs were kept in micros, and one view unreadable.
+            let db = ProjectDatabase::open(&db_path).unwrap();
+            let project = db.register_project("api", "/work/api", "main", "").unwrap();
+            db.conn
+                .execute_batch(
+                    "ALTER TABLE workflow_runs DROP COLUMN estimated_cost_micros;
+                     ALTER TABLE workflow_runs DROP COLUMN cost_is_estimate;
+                     PRAGMA user_version = 3;",
+                )
+                .unwrap();
+            let insert = |id: &str, view: &str| {
+                db.conn
+                    .execute(
+                        "INSERT INTO workflow_runs (id, project_id, project_name, workflow_id,
+                             workflow_name, run_number, status, provider, view_json)
+                         VALUES (?1, ?2, 'api', 'fix', 'Fix issue', 1, '\"succeeded\"',
+                             'Claude', ?3)",
+                        params![id, project.id as i64, view],
+                    )
+                    .unwrap();
+            };
+            insert(
+                "cents",
+                r#"{"budget_guard":{"spent_cents":12,"cost_is_estimate":true,"estimated_cents":5}}"#,
+            );
+            insert(
+                "micros",
+                r#"{"steps":[],"budget_guard":{"spent_micros":9,"cost_is_estimate":true,"estimated_micros":7}}"#,
+            );
+            insert("billed", r#"{"budget_guard":{"spent_micros":9}}"#);
+            insert("unreadable", "not json");
+        }
+
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_MIGRATIONS.len() as i64);
+        let mut estimates: Vec<(String, u64, bool)> = db
+            .list_workflow_run_summaries()
+            .unwrap()
+            .into_iter()
+            .map(|run| (run.id, run.estimated_cost_micros, run.cost_is_estimate))
+            .collect();
+        estimates.sort();
+        assert_eq!(
+            estimates,
+            [
+                ("billed".to_owned(), 0, false),
+                ("cents".to_owned(), 50_000, true),
+                ("micros".to_owned(), 7, true),
+                ("unreadable".to_owned(), 0, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn chats_list_without_their_transcripts_and_keep_them_when_saved_so() {
+        use factory_chat::ChatEvent;
+        use factory_types::ProjectSandboxMode;
+
+        let db = ProjectDatabase::open_in_memory().unwrap();
+        let project = db.register_project("api", "/work/api", "main", "").unwrap();
+        let mut chat = ChatSession::new(
+            "chat-1",
+            project.id,
+            "api",
+            AgentProviderId::from_static("claude"),
+            None,
+            None,
+            ProjectSandboxMode::ReadOnly,
+            10,
+        );
+        chat.push_user_message("Where is auth handled?", 10);
+        chat.apply_event(
+            &ChatEvent::AssistantMessage {
+                text: "In `src/auth.rs`.\nSee `login`.".to_owned(),
+            },
+            11,
+        );
+        chat.push_user_message("And sessions?", 12);
+        db.save_chat_session(&chat).unwrap();
+        // A row that doesn't parse is left out without failing the others.
+        db.conn
+            .execute(
+                "INSERT INTO chat_sessions (id, project_id, provider, status, value_json)
+                 VALUES ('broken', ?1, '\"claude\"', '\"idle\"', '{not json')",
+                params![project.id as i64],
+            )
+            .unwrap();
+
+        let mut listed = db.list_chat_session_headers().unwrap();
+        assert_eq!(listed.len(), 1);
+        let mut header = listed.remove(0);
+        assert!(!header.transcript_loaded());
+        assert!(header.entries.is_empty());
+        assert_eq!(header.summary(), chat.summary());
+        assert_eq!(header.message_count(), 2);
+        assert_eq!(header.preview(), "And sessions?");
+
+        // Saved without its transcript, it keeps the one it had.
+        header.title = "Auth".to_owned();
+        header.archived_at = Some(20);
+        db.save_chat_session(&header).unwrap();
+        let mut saved = db.list_chat_sessions().unwrap().remove(0);
+        assert_eq!(saved.entries, chat.entries);
+        assert_eq!(
+            (saved.title.as_str(), saved.archived_at),
+            ("Auth", Some(20))
+        );
+        let relisted = db.list_chat_session_headers().unwrap().remove(0);
+        assert_eq!(relisted.summary(), header.summary());
+
+        // Its transcript, loaded, makes it the chat that was saved.
+        header.load_transcript(db.load_chat_transcript("chat-1").unwrap().unwrap());
+        assert!(header.transcript_loaded());
+        saved.title = "Auth".to_owned();
+        assert_eq!(header, saved);
+        assert_eq!(db.load_chat_transcript("chat-9").unwrap(), None);
+    }
+
+    #[test]
+    fn chats_saved_before_the_list_had_columns_get_them_from_their_transcripts() {
+        use factory_types::ProjectSandboxMode;
+
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("bruk.db");
+        let mut chat = ChatSession::new(
+            "chat-1",
+            1,
+            "api",
+            AgentProviderId::from_static("claude"),
+            None,
+            None,
+            ProjectSandboxMode::ReadOnly,
+            10,
+        );
+        chat.push_user_message("First", 10);
+        chat.push_user_message("Second", 11);
+        {
+            // What a Bruk at schema version 4 left: no list columns.
+            let db = ProjectDatabase::open(&db_path).unwrap();
+            let project = db.register_project("api", "/work/api", "main", "").unwrap();
+            chat.project_id = project.id;
+            db.conn
+                .execute_batch(
+                    "ALTER TABLE chat_sessions DROP COLUMN message_count;
+                     ALTER TABLE chat_sessions DROP COLUMN preview;
+                     PRAGMA user_version = 4;",
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO chat_sessions (id, project_id, provider, status, value_json)
+                     VALUES ('chat-1', ?1, '\"claude\"', '\"idle\"', ?2)",
+                    params![project.id as i64, serde_json::to_string(&chat).unwrap()],
+                )
+                .unwrap();
+        }
+
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        let header = db.list_chat_session_headers().unwrap().remove(0);
+        assert_eq!(
+            (header.message_count(), header.preview()),
+            (2, "Second".to_owned())
+        );
     }
 
     #[test]

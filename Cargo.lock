@@ -1025,6 +1025,7 @@ dependencies = [
 name = "factory-config"
 version = "0.0.0"
 dependencies = [
+ "chrono",
  "dirs",
  "factory-flags",
  "factory-github",
