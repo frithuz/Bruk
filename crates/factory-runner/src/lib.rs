@@ -62,6 +62,10 @@ mod agent_module_tests;
 
 pub use factory_modules::{AgentModules, PermissionAnswer, PermissionPrompt, PromptSettled};
 
+/// The file in a run's runtime directory that holds the scratch git index its diffs are taken
+/// with, so taking them never writes the repository's own index.
+const RUN_DIFF_INDEX_FILE: &str = "diff-index";
+
 /// The folder of a run's runtime directory (`runs/<run_id>`) its isolated worktree is checked
 /// out in.
 pub const RUN_WORKTREE_DIR: &str = "worktree";
@@ -559,6 +563,20 @@ pub fn execute_workflow_blocking(
         Ok(prepared) => prepared.clone(),
         Err(_) => (request.project_root.clone(), String::new(), false),
     };
+    // What the run's diff is taken against, before any step can change the working directory.
+    let diff_base = match &checkout {
+        Ok(_) => {
+            let base = RunDiffBase::capture(&working_dir, runtime_root.join(RUN_DIFF_INDEX_FILE));
+            log::info!(
+                "workflow.run.diff_base run_id={} commit={} snapshot={}",
+                request.run_id,
+                base.commit.as_deref().unwrap_or("none"),
+                base.snapshot.as_deref().unwrap_or("none"),
+            );
+            base
+        }
+        Err(_) => RunDiffBase::default(),
+    };
 
     let planned = collect_planned_steps(&request.workflow.nodes, &request.catalog);
     log::info!(
@@ -602,6 +620,7 @@ pub fn execute_workflow_blocking(
         working_dir: &working_dir,
         branch_name: &branch_name,
         is_isolated_worktree,
+        diff_base,
         next_step_index: 0,
         total_tokens: 0,
         total_cost_micros: 0,
@@ -709,6 +728,8 @@ struct ExecutionCursor<'a> {
     working_dir: &'a Path,
     branch_name: &'a str,
     is_isolated_worktree: bool,
+    /// What the run's diff is taken against: where its working directory stood when it started.
+    diff_base: RunDiffBase,
     next_step_index: usize,
     total_tokens: u64,
     /// What the run's steps have cost so far, in millionths of a dollar, so that steps costing
@@ -1130,7 +1151,7 @@ fn wait_at_budget(
 /// What the run has changed so far, redacted: the files' diffs, and their summary for a gate's
 /// Inbox item.
 fn gate_diffs(cursor: &ExecutionCursor<'_>) -> (Vec<DiffFileChange>, Vec<ReviewFileStat>) {
-    let mut diffs = collect_git_diffs(cursor.working_dir);
+    let mut diffs = cursor.diff_base.collect(cursor.working_dir);
     cursor.redactor.redact_diffs(&mut diffs);
     let summary = diffs
         .iter()
@@ -2394,36 +2415,205 @@ fn current_git_info(cursor: &ExecutionCursor<'_>) -> StepGitInfo {
 }
 
 fn emit_live_diffs(cursor: &ExecutionCursor<'_>) {
-    let mut diffs = collect_git_diffs(cursor.working_dir);
+    let mut diffs = cursor.diff_base.collect(cursor.working_dir);
     cursor.redactor.redact_diffs(&mut diffs);
     if !diffs.is_empty() {
         let _ = cursor.tx.send(RunnerEvent::DiffUpdated { diffs });
     }
 }
 
-/// Parses live `git diff` in `working_dir` into [`DiffFileChange`] cards for the Diff tab.
-pub fn collect_git_diffs(working_dir: &Path) -> Vec<DiffFileChange> {
-    let Ok(output) = Command::new("git")
-        .args([
-            "-c",
-            "diff.noprefix=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "diff",
-            "--no-ext-diff",
-            "--no-color",
-            "--unified=3",
-        ])
-        .current_dir(working_dir)
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
+/// What a run's diff is taken against, captured before its first step.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RunDiffBase {
+    /// The commit `HEAD` named when the run started: `None` outside a git repository, or
+    /// before its first commit.
+    commit: Option<String>,
+    /// A git tree of the working directory as it was when the run started, untracked files
+    /// included, for a run that started with changes there (a run in the project's checkout,
+    /// with the user's uncommitted work), so that its diff leaves them out.
+    snapshot: Option<String>,
+    /// Where the run builds the scratch git index its diffs are taken with.
+    scratch_index: PathBuf,
+}
+
+impl RunDiffBase {
+    /// Where `working_dir` stands now: its `HEAD`, and a snapshot of its changes when it has
+    /// any (or has no commit yet).
+    fn capture(working_dir: &Path, scratch_index: PathBuf) -> Self {
+        let commit = run_diff_git(working_dir, &["rev-parse", "--verify", "--quiet", "HEAD"])
+            .ok()
+            .filter(|sha| !sha.is_empty());
+        let snapshot = match run_diff_git(
+            working_dir,
+            &["status", "--porcelain", "--untracked-files=normal"],
+        ) {
+            // Not a git repository: there is nothing to diff.
+            Err(_) => None,
+            Ok(changes) if changes.is_empty() && commit.is_some() => None,
+            Ok(_) => snapshot_working_tree(working_dir, &scratch_index)
+                .inspect_err(|err| {
+                    log::warn!(
+                        "workflow.diff.snapshot_failed dir={} err={err}",
+                        working_dir.display()
+                    );
+                })
+                .ok(),
+        };
+        Self {
+            commit,
+            snapshot,
+            scratch_index,
+        }
     }
-    let raw = String::from_utf8_lossy(&output.stdout);
-    parse_unified_diff(&raw)
+
+    /// What the run has changed in `working_dir` since it started: nothing outside a git
+    /// repository.
+    fn collect(&self, working_dir: &Path) -> Vec<DiffFileChange> {
+        match self.snapshot.as_deref().or(self.commit.as_deref()) {
+            Some(base) => collect_git_diffs(working_dir, base, &self.scratch_index),
+            None => Vec::new(),
+        }
+    }
+}
+
+/// Everything changed in `working_dir` since `base`, the commit or tree a run started from, as
+/// [`DiffFileChange`] cards for the Diff tab: commits made since, staged and unstaged changes,
+/// deleted files, and new files git doesn't ignore.
+///
+/// New files are shown by marking them to be added (`git add --intent-to-add`) in a scratch
+/// copy of the repository's index at `scratch_index`, so nothing is written to the repository's
+/// own index or object store. Without that copy, the diff leaves new files out.
+pub fn collect_git_diffs(
+    working_dir: &Path,
+    base: &str,
+    scratch_index: &Path,
+) -> Vec<DiffFileChange> {
+    let index = match mark_untracked_files(working_dir, scratch_index) {
+        Ok(()) => Some(scratch_index),
+        Err(err) => {
+            log::warn!(
+                "workflow.diff.untracked_failed dir={} err={err}",
+                working_dir.display()
+            );
+            None
+        }
+    };
+    let args = [
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "diff",
+        "--no-ext-diff",
+        "--no-color",
+        "--unified=3",
+        base,
+        "--",
+    ];
+    let output = diff_git_command(working_dir, &args, index).run();
+    let _ = fs::remove_file(scratch_index);
+    match output {
+        Ok(out) if out.success() => parse_unified_diff(&out.stdout_text()),
+        _ => Vec::new(),
+    }
+}
+
+/// Builds the scratch index at `scratch_index`: the repository's own, with every file git
+/// neither tracks nor ignores marked to be added, so `git diff` shows it as a new file without
+/// it being written to the object store.
+fn mark_untracked_files(working_dir: &Path, scratch_index: &Path) -> Result<(), String> {
+    seed_scratch_index(working_dir, scratch_index)?;
+    let list_args = [
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--full-name",
+        ":/",
+    ];
+    let listed = diff_git_command(working_dir, &list_args, None)
+        .run()
+        .map_err(|err| format!("couldn't run git ls-files: {err}"))?;
+    if !listed.success() {
+        return git_output(Ok(listed), &list_args).map(drop);
+    }
+    // Each path from the top of the repository, taken literally rather than as a pattern.
+    let mut pathspecs = Vec::new();
+    for path in listed.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+        pathspecs.extend_from_slice(b":(top,literal)");
+        pathspecs.extend_from_slice(path);
+        pathspecs.push(0);
+    }
+    if pathspecs.is_empty() {
+        return Ok(());
+    }
+    let add_args = [
+        "-c",
+        "advice.addEmbeddedRepo=false",
+        "add",
+        "--intent-to-add",
+        "--pathspec-from-file=-",
+        "--pathspec-file-nul",
+    ];
+    let added = diff_git_command(working_dir, &add_args, Some(scratch_index))
+        .stdin_bytes(pathspecs)
+        .run();
+    git_output(added, &add_args[2..]).map(drop)
+}
+
+/// A git tree of `working_dir` as it is now: what `git stash create` would record, with the
+/// files git neither tracks nor ignores added. It is built in the scratch index at
+/// `scratch_index`, so the changed files are written to the object store, as a stash writes
+/// them, but the repository's own index is left alone.
+fn snapshot_working_tree(working_dir: &Path, scratch_index: &Path) -> Result<String, String> {
+    let tree = seed_scratch_index(working_dir, scratch_index).and_then(|()| {
+        let add_args = ["-c", "advice.addEmbeddedRepo=false", "add", "--all"];
+        git_output(
+            diff_git_command(working_dir, &add_args, Some(scratch_index)).run(),
+            &add_args[2..],
+        )?;
+        git_output(
+            diff_git_command(working_dir, &["write-tree"], Some(scratch_index)).run(),
+            &["write-tree"],
+        )
+    });
+    let _ = fs::remove_file(scratch_index);
+    tree
+}
+
+/// Copies the repository's index to `scratch_index`, so that git given the copy doesn't read
+/// unchanged files again. A repository with no index yet leaves the copy empty.
+fn seed_scratch_index(working_dir: &Path, scratch_index: &Path) -> Result<(), String> {
+    let _ = fs::remove_file(scratch_index);
+    let index = working_dir.join(run_diff_git(
+        working_dir,
+        &["rev-parse", "--git-path", "index"],
+    )?);
+    if index.is_file() {
+        fs::copy(&index, scratch_index)
+            .map_err(|err| format!("couldn't copy the git index: {err}"))?;
+    }
+    Ok(())
+}
+
+/// `git` with `args` in `dir`, for taking a run's diff: without a terminal, without the locks
+/// git can do without (so an agent's own git commands never find the index locked), and given
+/// the scratch index at `index` in place of the repository's own when there is one.
+fn diff_git_command(dir: &Path, args: &[&str], index: Option<&Path>) -> ChildCommand {
+    let command = git_command(dir, args).env("GIT_OPTIONAL_LOCKS", "0");
+    match index {
+        Some(index) => command.env(
+            "GIT_INDEX_FILE",
+            std::path::absolute(index).unwrap_or_else(|_| index.to_path_buf()),
+        ),
+        None => command,
+    }
+}
+
+/// Runs [`diff_git_command`] with the repository's own index, returning trimmed stdout, or the
+/// end of stderr.
+fn run_diff_git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    git_output(diff_git_command(dir, args, None).run(), args)
 }
 
 /// Everything a workflow run needs from the secret resolver before step 1 begins.
@@ -3635,6 +3825,173 @@ mod tests {
             }
         )));
     }
+
+    /// The paths in `diffs`, sorted.
+    fn diff_paths(diffs: &[DiffFileChange]) -> Vec<&str> {
+        let mut paths: Vec<&str> = diffs.iter().map(|d| d.path.as_str()).collect();
+        paths.sort_unstable();
+        paths
+    }
+
+    fn diff_of<'d>(diffs: &'d [DiffFileChange], path: &str) -> &'d DiffFileChange {
+        diffs
+            .iter()
+            .find(|d| d.path == path)
+            .unwrap_or_else(|| panic!("no diff of {path}: {diffs:#?}"))
+    }
+
+    /// The diff the run last showed.
+    fn last_diffs(events: &[RunnerEvent]) -> Vec<DiffFileChange> {
+        events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                RunnerEvent::DiffUpdated { diffs } => Some(diffs.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_runs_diff_has_its_commits_staged_changes_and_new_files_since_it_started() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        fs::write(repo.join("old.txt"), "old\n").unwrap();
+        fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "--quiet", "-m", "old"]);
+        let scratch = temp.path().join(RUN_DIFF_INDEX_FILE);
+
+        let base = RunDiffBase::capture(&repo, scratch.clone());
+        let head = git_ok(&repo, &["rev-parse", "HEAD"]);
+        assert_eq!(base.commit.as_deref(), Some(head.as_str()));
+        assert_eq!(base.snapshot, None, "a clean checkout needs no snapshot");
+
+        // What the run does: a commit, a staged file, a deleted file and new files, none of
+        // which plain `git diff` shows.
+        fs::write(repo.join("status.txt"), "fixed\n").unwrap();
+        git_ok(&repo, &["commit", "--quiet", "-am", "fix"]);
+        fs::write(repo.join("staged.txt"), "staged\n").unwrap();
+        git_ok(&repo, &["add", "staged.txt"]);
+        fs::remove_file(repo.join("old.txt")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/new.rs"), "fn new() {}\n").unwrap();
+        fs::create_dir_all(repo.join("target")).unwrap();
+        fs::write(repo.join("target/out.txt"), "built\n").unwrap();
+
+        let diffs = base.collect(&repo);
+        assert_eq!(
+            diff_paths(&diffs),
+            ["old.txt", "src/new.rs", "staged.txt", "status.txt"]
+        );
+        let status = diff_of(&diffs, "status.txt");
+        assert_eq!((status.additions, status.deletions), (1, 1));
+        assert_eq!(diff_of(&diffs, "old.txt").deletions, 1);
+        let new = diff_of(&diffs, "src/new.rs");
+        assert_eq!((new.additions, new.deletions), (1, 0));
+        assert_eq!(new.lines[0].text, "fn new() {}");
+        // The project's own index is left as it was, and the scratch one is gone.
+        assert_eq!(git_ok(&repo, &["ls-files", "src"]), "");
+        assert_eq!(
+            git_ok(&repo, &["diff", "--cached", "--name-only"]),
+            "staged.txt"
+        );
+        assert!(!scratch.exists());
+    }
+
+    #[test]
+    fn a_runs_diff_leaves_out_changes_the_checkout_already_had_when_it_started() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        fs::write(repo.join("notes.txt"), "one\n").unwrap();
+        git_ok(&repo, &["add", "notes.txt"]);
+        git_ok(&repo, &["commit", "--quiet", "-m", "notes"]);
+        // The user's own uncommitted work: an edit, a staged file and new files.
+        fs::write(repo.join("status.txt"), "mine\n").unwrap();
+        fs::write(repo.join("draft.txt"), "draft\n").unwrap();
+        git_ok(&repo, &["add", "draft.txt"]);
+        fs::write(repo.join("todo.txt"), "first\n").unwrap();
+        fs::write(repo.join("scratch.txt"), "scratch\n").unwrap();
+        let status_before = git_ok(&repo, &["status", "--porcelain"]);
+        let scratch = temp.path().join(RUN_DIFF_INDEX_FILE);
+
+        let base = RunDiffBase::capture(&repo, scratch.clone());
+        assert!(base.snapshot.is_some());
+        assert_eq!(git_ok(&repo, &["status", "--porcelain"]), status_before);
+        assert_eq!(
+            base.collect(&repo),
+            Vec::new(),
+            "the run hasn't changed anything"
+        );
+
+        // The run edits a tracked file and one of the user's new files, deletes another and
+        // adds one of its own.
+        fs::write(repo.join("notes.txt"), "one\ntwo\n").unwrap();
+        fs::write(repo.join("todo.txt"), "first\nsecond\n").unwrap();
+        fs::remove_file(repo.join("scratch.txt")).unwrap();
+        fs::write(repo.join("added.txt"), "added\n").unwrap();
+
+        let diffs = base.collect(&repo);
+        assert_eq!(
+            diff_paths(&diffs),
+            ["added.txt", "notes.txt", "scratch.txt", "todo.txt"]
+        );
+        let todo = diff_of(&diffs, "todo.txt");
+        assert_eq!((todo.additions, todo.deletions), (1, 0));
+        assert_eq!(todo.lines.last().map(|l| l.text.as_str()), Some("second"));
+        assert_eq!(diff_of(&diffs, "scratch.txt").deletions, 1);
+        assert!(!scratch.exists());
+    }
+
+    #[test]
+    fn a_runs_diff_shows_what_it_committed_and_the_files_it_added() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let runtime_root = temp.path().join("rt");
+
+        let events = run_to_end(tool_only_request(
+            &repo,
+            vec![shell_step(
+                "fix",
+                "echo fixed > status.txt && git commit --quiet -am fix && echo new > new.txt",
+            )],
+            runtime_root.clone(),
+        ));
+
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&events)
+        );
+        assert_eq!(diff_paths(&last_diffs(&events)), ["new.txt", "status.txt"]);
+        assert!(!runtime_root.join(RUN_DIFF_INDEX_FILE).exists());
+    }
+
+    #[test]
+    fn a_run_in_the_projects_checkout_doesnt_show_the_users_changes_as_its_own() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        fs::write(repo.join("status.txt"), "mine\n").unwrap();
+        fs::write(repo.join("notes.txt"), "mine\n").unwrap();
+        let mut req = tool_only_request(&repo, touch_marker_step(), temp.path().join("rt"));
+        req.use_isolated_worktrees = false;
+
+        let events = run_to_end(req);
+
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&events)
+        );
+        assert_eq!(diff_paths(&last_diffs(&events)), ["marker.txt"]);
+    }
+
     fn write_self_using_composite(repo: &Path) {
         fs::create_dir_all(repo.join(".agents/bruk/composites")).unwrap();
         fs::write(

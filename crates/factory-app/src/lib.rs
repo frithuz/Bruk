@@ -189,12 +189,19 @@ fn app_surface() -> impl IntoElement {
         let _span = boot_log::span("boot.ui.install_menubar");
         ui::menubar::install_menubar_and_attention_surfaces();
     }
-    // Quitting and the updater's restart both come here.
-    nsh_core::element::desktop::on_app_quit(|| async {
-        // Runs, chats and everything else Bruk started end first, so an update swaps in once
-        // they're gone.
-        factory_store::shut_down_for_quit();
-        updater::finish_staged_update_on_quit(nsh_core::restart::remember_program);
+    // Quitting and the updater's restart both come here. This Bruk counts as open until its
+    // quit is done, so that another one quitting in the same process (tests run several) leaves
+    // what this one started alone.
+    let open = std::rc::Rc::new(factory_store::OpenBruk::hold());
+    nsh_core::element::desktop::on_app_quit(move || {
+        let open = std::rc::Rc::clone(&open);
+        async move {
+            // Runs, chats and everything else Bruk started end first, so an update swaps in once
+            // they're gone.
+            factory_store::shut_down_for_quit();
+            updater::finish_staged_update_on_quit(nsh_core::restart::remember_program);
+            drop(open);
+        }
     });
 
     let _span = boot_log::span("boot.ui.build_root_view");

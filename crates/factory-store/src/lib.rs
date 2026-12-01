@@ -2154,6 +2154,29 @@ pub fn module_host() -> Option<Arc<factory_modules::ModuleHost>> {
 /// [`QUIT_TIMEOUT`](nsh_core::element::desktop::QUIT_TIMEOUT) the engine gives it.
 const QUIT_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// How many Bruks in this process are open ([`OpenBruk`]): one, except in tests, which run
+/// several side by side.
+static OPEN_BRUKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts a Bruk as open in this process while it is held. The app holds one from when it
+/// starts until its quit is done, so that [`shut_down_for_quit`] knows whether the processes
+/// still running could be another Bruk's.
+#[must_use = "the Bruk only counts as open while this is held"]
+pub struct OpenBruk(());
+
+impl OpenBruk {
+    pub fn hold() -> Self {
+        OPEN_BRUKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for OpenBruk {
+    fn drop(&mut self) {
+        OPEN_BRUKS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Ends the work still going when Bruk quits, or restarts to install an update, in the time the
 /// quit has. Runs still going stop and are saved as stopped by the quit ([`stop_runs_for_quit`]).
 /// Every open agent session, a run's or a chat's, is asked to stop its turn (`session/cancel`),
@@ -2161,10 +2184,18 @@ const QUIT_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
 /// group, and `SIGKILL` once [`QUIT_GRACE`] has passed. The sessions then close and the modules
 /// shut down, with no agent left to wait for. Chats need nothing saved: a turn cut short is
 /// settled when they next load.
+///
+/// While another Bruk in the same process is still open ([`OpenBruk`]), as in tests that run
+/// several side by side, the processes are left alone: they can be that Bruk's runs and calls,
+/// and this one's runs have already been stopped.
 pub fn shut_down_for_quit() {
     let saved = stop_runs_for_quit();
     let cancelled = MODULE_HOST.cancel_all_sessions();
-    let killed = factory_types::terminate_all_children(QUIT_GRACE);
+    let killed = if OPEN_BRUKS.load(std::sync::atomic::Ordering::SeqCst) > 1 {
+        0
+    } else {
+        factory_types::terminate_all_children(QUIT_GRACE)
+    };
     MODULE_HOST.shutdown();
     log::info!(
         target: "bruk::app",
