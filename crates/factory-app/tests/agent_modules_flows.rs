@@ -1984,6 +1984,67 @@ fn worktree_chats_work_on_their_own_branch_and_leave_the_checkout_alone() {
 }
 
 #[test]
+fn deleting_a_chat_mid_reply_keeps_its_worktree_until_the_turn_ends_and_counts_what_it_used() {
+    let fake = Fake::ready();
+    // Whether the chat's worktree was still there when the agent went on after Stop.
+    let worktree_left = Arc::new(Mutex::new(None::<bool>));
+    let seen = Arc::clone(&worktree_left);
+    fake.script(move |turn| {
+        turn.reply("Working on it");
+        turn.usage(used(10, 2));
+        turn.hold();
+        // An agent that takes a moment to stop still works in its worktree meanwhile.
+        let wrote = std::fs::write(turn.working_dir.join("late.txt"), "late\n").is_ok();
+        *lock(&seen) = Some(wrote);
+        done()
+    });
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("wt-delete");
+    init_repo(&repo_dir);
+
+    let mut app = start_with_claude(db_path.clone());
+    open_chats_for(&mut app, "wt-delete", &repo_dir);
+    app.press("id:chat-new-workspace").unwrap();
+    app.press("role:option[New worktree]").unwrap();
+    app.type_text("id:chat-composer-input", "Add release notes")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    app.wait_for_within("Working on it", WAIT).unwrap();
+    wait_until(&mut app, "the reply to hold", || fake.state().turn_held);
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let chat = db.list_chat_sessions().unwrap().remove(0);
+    let worktree = chat.worktree.clone().unwrap().path;
+    let chat_dir = worktree.parent().unwrap().to_path_buf();
+    assert!(worktree.is_dir());
+
+    // Deleting the chat stops the reply; its worktree stays until the turn has ended.
+    app.press("id:chat-delete-btn").unwrap();
+    app.wait_for("id:chat-delete-confirm").unwrap();
+    app.press("id:chat-delete-confirm").unwrap();
+    app.wait_for("Deleted chat 'Add release notes' and its worktree. Branch agent/chat-add-release-notes is kept.")
+        .unwrap();
+    assert!(db.list_chat_sessions().unwrap().is_empty());
+    app.idle(Duration::from_millis(300)).unwrap();
+    assert!(worktree.is_dir());
+    fake.state().release_turn = true;
+    wait_until(&mut app, "removing the chat's folder", || {
+        !chat_dir.exists()
+    });
+    assert_eq!(*lock(&worktree_left), Some(true));
+    let listed = git(&repo_dir, &["worktree", "list"]);
+    assert_eq!(listed.lines().count(), 1, "{listed}");
+
+    // What the reply used still counts, under the deleted chat.
+    let usage = db.list_chat_usage().unwrap();
+    assert_eq!(usage.len(), 1, "{usage:?}");
+    assert_eq!((usage[0].tokens, usage[0].turns), (12, 1));
+    assert!(usage[0].deleted);
+    assert!(db.list_chat_sessions().unwrap().is_empty());
+}
+
+#[test]
 fn project_page_prunes_merged_chat_worktrees_and_archives_their_chats() {
     let fake = Fake::ready();
     // The agent commits a file named after its chat wherever it works.

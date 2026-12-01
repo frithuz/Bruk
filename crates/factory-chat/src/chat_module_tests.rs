@@ -1075,6 +1075,73 @@ fn worktree_chats_get_their_own_branch_and_folder() {
 }
 
 #[test]
+fn a_turn_stopped_while_its_worktree_is_made_starts_no_agent_and_says_when_it_has_ended() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|_: &Turn<'_>| Ok(PromptOutcome::new(StopReason::EndTurn)));
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = request(temp.path(), modules(&host));
+    let repo = req.working_dir.clone();
+    git_repo(&repo);
+    // Git runs the post-checkout hook as it makes the worktree: this one says so, then waits
+    // there until the test lets it go on.
+    let making = temp.path().join("making-worktree");
+    let go_on = temp.path().join("go-on");
+    let hooks = temp.path().join("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("post-checkout");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\n\
+             touch '{}'\n\
+             i=0\n\
+             while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n",
+            making.display(),
+            go_on.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    git_in(
+        &repo,
+        &["config", "core.hooksPath", &hooks.to_string_lossy()],
+    );
+    let worktree = req.runtime_dir.join("worktree");
+    req.working_dir = worktree.clone();
+    req.worktree = Some(ChatWorktreeSetup {
+        project_root: repo.clone(),
+        path: worktree.clone(),
+        branch: "agent/chat-explain".to_owned(),
+    });
+
+    let (control, rx) = spawn_chat_turn(req);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !making.exists() {
+        assert!(Instant::now() < deadline, "git never made the worktree");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!control.wait_until_ended(Duration::from_millis(50)));
+    // Stopped (the chat deleted, say) while git makes the worktree.
+    control.stop();
+    fs::write(&go_on, "").unwrap();
+    assert!(control.wait_until_ended(Duration::from_secs(30)));
+
+    let events: Vec<ChatEvent> = rx.try_iter().collect();
+    assert_eq!(finished(&events), (ChatSessionStatus::Stopped, None));
+    // The chat still learns the worktree it has now, but no agent starts in it.
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::WorktreeReady { .. })),
+        "{events:#?}"
+    );
+    assert!(worktree.join("README.md").is_file());
+    assert_eq!(rec.sessions.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn chat_turns_get_the_mcp_servers_of_their_working_directory() {
     let temp = tempfile::tempdir().unwrap();
     let script: Arc<Script> = Arc::new(|_: &Turn<'_>| Ok(PromptOutcome::new(StopReason::EndTurn)));

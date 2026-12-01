@@ -576,8 +576,12 @@ struct AppState {
     chat_pr_urls: BTreeMap<String, String>,
     /// Projects whose merged chat worktrees are being looked for and pruned.
     worktree_prune_projects: BTreeSet<ProjectId>,
-    /// Chats whose worktree is being checked for pruning; they take no messages meanwhile.
+    /// Chats whose worktree is being checked for pruning; they take no messages meanwhile, and
+    /// can't be deleted, archived, opened as a pull request or applied to the checkout.
     chats_pruning: BTreeSet<String>,
+    /// Chats deleted while replying, by id, kept out of sight until their turn ends so that what
+    /// the rest of the turn uses still counts on the Dashboard.
+    deleted_chat_turns: BTreeMap<String, ChatSession>,
     secret_store: Arc<dyn SecretStore>,
     secret_resolver: Arc<SecretResolver>,
     secrets: Vec<SecretRecord>,
@@ -1424,6 +1428,7 @@ impl AppState {
             chat_pr_urls: BTreeMap::new(),
             worktree_prune_projects: BTreeSet::new(),
             chats_pruning: BTreeSet::new(),
+            deleted_chat_turns: BTreeMap::new(),
             secret_store,
             secret_resolver,
             secrets,
@@ -3634,6 +3639,15 @@ pub fn remove_project(id: ProjectId) {
 
 // --- Chats ------------------------------------------------------------------------------
 
+/// Why a chat's message, deletion, archiving or git action has to wait: prune is checking its
+/// worktree, which may be on its way out.
+const CHAT_PRUNING: &str =
+    "Bruk is checking whether this chat's branch merged. Try again in a moment.";
+
+/// How long deleting a chat waits for its stopped turn to end before removing the chat's files
+/// anyway: well past the ten seconds a stopped turn takes at most to give up on its agent.
+const CHAT_DELETE_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Running chat turns by chat id, so they can be stopped.
 #[derive(Default)]
 struct ChatRegistry {
@@ -3943,12 +3957,16 @@ impl AppState {
         }
     }
 
-    /// Records what one turn of a chat used, for the Dashboard.
+    /// Records what one turn of a chat used, for the Dashboard, a chat deleted while replying
+    /// included.
     fn record_chat_usage(&self, chat_id: &str, usage: ChatUsageDelta, now: i64) {
         if self.using_sample_projects || usage.is_zero() {
             return;
         }
-        if let Some(session) = self.chat_sessions.get(chat_id)
+        if let Some(session) = self
+            .chat_sessions
+            .get(chat_id)
+            .or_else(|| self.deleted_chat_turns.get(chat_id))
             && let Some(db_arc) = self.db.as_ref()
             && let Ok(db) = db_arc.lock()
             && let Err(err) = db.record_chat_usage(session, usage, now)
@@ -3998,6 +4016,167 @@ impl AppState {
                 "db.save_chat_session_failed chat_id={chat_id} err={err}"
             );
         }
+    }
+
+    /// Applies a batch of a running turn's events to its chat, saving the chat when `persist`
+    /// says to or the batch used something, and recording what it used for the Dashboard. A chat
+    /// deleted while replying isn't saved again, but what its turn uses still counts.
+    fn apply_chat_turn_events(
+        &mut self,
+        chat_id: &str,
+        batch: &[ChatEvent],
+        persist: bool,
+        now: i64,
+    ) {
+        let deleted = !self.chat_sessions.contains_key(chat_id);
+        let Some(chat) = self
+            .chat_sessions
+            .get_mut(chat_id)
+            .or_else(|| self.deleted_chat_turns.get_mut(chat_id))
+        else {
+            return;
+        };
+        let mut used = ChatUsageDelta::default();
+        for event in batch {
+            used = used.plus(chat.apply_event(event, now));
+        }
+        if !deleted && (persist || !used.is_zero()) {
+            self.persist_chat(chat_id);
+        }
+        if !used.is_zero() {
+            self.record_chat_usage(chat_id, used, now);
+            self.refresh_dashboard_dataset();
+        }
+    }
+
+    /// Settles a chat whose turn has ended: one deleted while replying is gone for good now, and
+    /// one whose turn's thread ended without reporting back must not look busy forever.
+    fn settle_ended_chat_turn(&mut self, chat_id: &str, now: i64) {
+        self.deleted_chat_turns.remove(chat_id);
+        if let Some(chat) = self.chat_sessions.get_mut(chat_id)
+            && chat.is_running()
+        {
+            log::error!(
+                target: "bruk::chat",
+                "chat.turn.unexpected_end chat_id={chat_id}"
+            );
+            chat.apply_event(
+                &ChatEvent::TurnFinished {
+                    status: ChatSessionStatus::Failed,
+                    error: Some("The reply ended unexpectedly.".to_owned()),
+                },
+                now,
+            );
+            self.persist_chat(chat_id);
+        }
+    }
+
+    /// Whether the chat `chat_id` has to wait while prune checks its worktree, saying so when it
+    /// does. Prune may be removing the worktree and archiving the chat, so deleting or archiving
+    /// the chat, opening a pull request from it or applying it to the checkout meanwhile would
+    /// race it.
+    fn refuse_while_pruning(&mut self, chat_id: &str) -> bool {
+        if !self.chats_pruning.contains(chat_id) {
+            return false;
+        }
+        self.status_message = Some(CHAT_PRUNING.to_owned());
+        true
+    }
+
+    /// Takes the chat `id` out of Bruk and its database, and says what of it is left to remove
+    /// from disk. A chat that is replying has its turn (`turn`) stopped, and is kept out of
+    /// sight until the turn ends, so that what the rest of the turn uses still counts
+    /// (`deleted_chat_turns`). Refused, keeping the chat, while prune checks its worktree.
+    fn delete_chat_record(
+        &mut self,
+        id: &str,
+        turn: Option<&ChatTurnControl>,
+    ) -> Option<DeletedChatFiles> {
+        if self.refuse_while_pruning(id) {
+            return None;
+        }
+        let chat = self.chat_sessions.remove(id)?;
+        if let Some(turn) = turn {
+            turn.stop();
+            self.deleted_chat_turns.insert(id.to_owned(), chat.clone());
+        }
+        log::info!(
+            target: "bruk::chat",
+            "chat.deleted chat_id={id} provider={} had_worktree={} replying={}",
+            chat.provider.label(),
+            chat.worktree.is_some(),
+            turn.is_some()
+        );
+        if !self.using_sample_projects
+            && let Some(db_arc) = self.db.as_ref()
+            && let Ok(db) = db_arc.lock()
+            && let Err(err) = db.delete_chat_session(id)
+        {
+            log::error!(
+                target: "bruk::storage",
+                "db.delete_chat_session_failed chat_id={id} err={err}"
+            );
+        }
+        let worktree = chat
+            .worktree
+            .as_ref()
+            .filter(|_| chat.workspace == ChatWorkspace::Worktree);
+        let files = DeletedChatFiles {
+            title: chat.display_title(),
+            worktree: worktree.map(|worktree| worktree.path.clone()),
+            project_root: self
+                .factory
+                .project(chat.project_id)
+                .map(|project| project.root_path.clone()),
+            chat_dir: self.home.as_ref().map(|home| home.chat_dir(id)),
+        };
+        if self.chat_selected.get(&chat.project_id).map(String::as_str) == Some(id) {
+            self.chat_selected.remove(&chat.project_id);
+        }
+        self.chat_git_status.remove(id);
+        self.chat_git_loading.remove(id);
+        self.chat_git_refresh_pending.remove(id);
+        self.chat_git_busy.remove(id);
+        self.chat_git_errors.remove(id);
+        self.chat_git_feedback.remove(id);
+        self.chat_pr_urls.remove(id);
+        self.chat_secrets_caches.remove(id);
+        self.status_message = Some(match worktree {
+            Some(worktree) => format!(
+                "Deleted chat '{}' and its worktree. Branch {} is kept.",
+                files.title, worktree.branch
+            ),
+            None => format!("Deleted chat '{}'", files.title),
+        });
+        self.refresh_dashboard_dataset();
+        Some(files)
+    }
+
+    /// Archives the chat `id` ([`archive_chat`]). Refused while it replies or prune checks its
+    /// worktree.
+    fn archive_chat_at(&mut self, id: &str, now: i64) {
+        let Some(chat) = self.chat_sessions.get(id) else {
+            return;
+        };
+        if chat.is_archived() {
+            return;
+        }
+        if chat.is_running() {
+            self.status_message =
+                Some("Wait for the reply, or stop it, before archiving the chat".to_owned());
+            return;
+        }
+        if self.refuse_while_pruning(id) {
+            return;
+        }
+        let Some(chat) = self.chat_sessions.get_mut(id) else {
+            return;
+        };
+        chat.archived_at = Some(now);
+        let title = chat.display_title();
+        log::info!(target: "bruk::chat", "chat.archived chat_id={id}");
+        self.persist_chat(id);
+        self.status_message = Some(format!("Archived chat '{title}'"));
     }
 
     /// Records the user's message in the open chat (starting one with the composer's choices
@@ -4102,10 +4281,7 @@ impl AppState {
             return Err("This chat is archived. Unarchive it to keep chatting.".to_owned());
         }
         if self.chats_pruning.contains(&chat_id) {
-            return Err(
-                "Bruk is checking whether this chat's branch merged. Try again in a moment."
-                    .to_owned(),
-            );
+            return Err(CHAT_PRUNING.to_owned());
         }
         let uploads = plan_chat_attachments(&chat_dir, attachment_sources)?;
         let attachments = uploads.iter().map(|u| u.attachment.clone()).collect();
@@ -4252,10 +4428,7 @@ impl AppState {
     /// replying, archived or being pruned.
     fn retry_last_chat_turn(&mut self, chat_id: &str, now: i64) -> Result<ChatTurnRequest, String> {
         if self.chats_pruning.contains(chat_id) {
-            return Err(
-                "Bruk is checking whether this chat's branch merged. Try again in a moment."
-                    .to_owned(),
-            );
+            return Err(CHAT_PRUNING.to_owned());
         }
         let session = self
             .chat_sessions
@@ -5106,22 +5279,7 @@ fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                 });
                 post_mcp_notifications(mcp_notifications);
                 close_notifications(mcp_cleared);
-                state().update(|s| {
-                    let Some(chat) = s.chat_sessions.get_mut(&chat_id) else {
-                        return;
-                    };
-                    let mut used = ChatUsageDelta::default();
-                    for event in &batch {
-                        used = used.plus(chat.apply_event(event, now));
-                    }
-                    if persist || !used.is_zero() {
-                        s.persist_chat(&chat_id);
-                    }
-                    if !used.is_zero() {
-                        s.record_chat_usage(&chat_id, used, now);
-                        s.refresh_dashboard_dataset();
-                    }
-                });
+                state().update(|s| s.apply_chat_turn_events(&chat_id, &batch, persist, now));
                 if finished {
                     // See how the turn left the git working tree.
                     refresh_chat_git_status(chat_id.clone());
@@ -5136,25 +5294,7 @@ fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
             {
                 reg.active.remove(&chat_id);
             }
-            // A turn whose thread ended without reporting back must not look busy forever.
-            state().update(|s| {
-                if let Some(chat) = s.chat_sessions.get_mut(&chat_id)
-                    && chat.is_running()
-                {
-                    log::error!(
-                        target: "bruk::chat",
-                        "chat.turn.unexpected_end chat_id={chat_id}"
-                    );
-                    chat.apply_event(
-                        &ChatEvent::TurnFinished {
-                            status: ChatSessionStatus::Failed,
-                            error: Some("The reply ended unexpectedly.".to_owned()),
-                        },
-                        current_unix_seconds(),
-                    );
-                    s.persist_chat(&chat_id);
-                }
-            });
+            state().update(|s| s.settle_ended_chat_turn(&chat_id, current_unix_seconds()));
             // Messages sent while it replied that the agent didn't take mid-turn: the next turn.
             send_messages_left_for_next_turn(&chat_id, control.take_messages());
         });
@@ -5398,7 +5538,10 @@ pub fn open_active_chat_pr(title: String, body: String, draft: bool) {
         let Some(chat_id) = s.active_chat_id().cloned() else {
             return;
         };
-        if s.using_sample_projects || s.chat_git_busy.contains(&chat_id) {
+        if s.using_sample_projects
+            || s.chat_git_busy.contains(&chat_id)
+            || s.refuse_while_pruning(&chat_id)
+        {
             return;
         }
         let Some(chat) = s.chat_sessions.get(&chat_id) else {
@@ -5530,7 +5673,10 @@ pub fn apply_active_chat_to_checkout() {
         let Some(chat_id) = s.active_chat_id().cloned() else {
             return;
         };
-        if s.using_sample_projects || s.chat_git_busy.contains(&chat_id) {
+        if s.using_sample_projects
+            || s.chat_git_busy.contains(&chat_id)
+            || s.refuse_while_pruning(&chat_id)
+        {
             return;
         }
         let Some(chat) = s.chat_sessions.get(&chat_id) else {
@@ -5680,84 +5826,44 @@ pub fn stop_active_chat() {
     }
 }
 
-/// Deletes a chat and its runtime files, stopping it first if it is replying.
+/// Deletes a chat and its runtime files, stopping it first if it is replying. Its worktree and
+/// folder go once the stopped turn has ended, so the turn can't make the worktree again or go on
+/// working in it. Refused while prune checks the chat's worktree.
 pub fn delete_chat(id: &str) {
-    let control = chat_registry()
-        .lock()
-        .ok()
-        .and_then(|reg| reg.active.get(id).cloned());
-    if let Some(control) = control {
-        control.stop();
-    }
-    let mut cleanup = None;
+    let mut deleted = None;
     state().update(|s| {
-        let Some(chat) = s.chat_sessions.remove(id) else {
-            return;
-        };
-        log::info!(
-            target: "bruk::chat",
-            "chat.deleted chat_id={id} provider={} had_worktree={}",
-            chat.provider.label(),
-            chat.worktree.is_some()
-        );
-        if !s.using_sample_projects
-            && let Some(db_arc) = s.db.as_ref()
-            && let Ok(db) = db_arc.lock()
-            && let Err(err) = db.delete_chat_session(id)
-        {
-            log::error!(
-                target: "bruk::storage",
-                "db.delete_chat_session_failed chat_id={id} err={err}"
-            );
-        }
-        let worktree = chat
-            .worktree
-            .clone()
-            .filter(|_| chat.workspace == ChatWorkspace::Worktree);
-        let project_root = s
-            .factory
-            .project(chat.project_id)
-            .map(|project| project.root_path.clone());
-        let chat_dir = s.home.as_ref().map(|home| home.chat_dir(id));
-        cleanup = Some((
-            chat.display_title(),
-            worktree.map(|worktree| worktree.path),
-            project_root,
-            chat_dir,
-        ));
-        if s.chat_selected.get(&chat.project_id).map(String::as_str) == Some(id) {
-            s.chat_selected.remove(&chat.project_id);
-        }
-        s.chat_git_status.remove(id);
-        s.chat_git_loading.remove(id);
-        s.chat_git_refresh_pending.remove(id);
-        s.chat_git_busy.remove(id);
-        s.chat_git_errors.remove(id);
-        s.chat_git_feedback.remove(id);
-        s.chat_pr_urls.remove(id);
-        s.chat_secrets_caches.remove(id);
-        s.status_message = Some(match chat.worktree.as_ref() {
-            Some(worktree) if chat.workspace == ChatWorkspace::Worktree => format!(
-                "Deleted chat '{}' and its worktree. Branch {} is kept.",
-                chat.display_title(),
-                worktree.branch
-            ),
-            _ => format!("Deleted chat '{}'", chat.display_title()),
-        });
-        s.refresh_dashboard_dataset();
+        // Looked up in here, so that a turn ending meanwhile still finds the chat kept for it.
+        let turn = running_chat_turn(id);
+        deleted = s
+            .delete_chat_record(id, turn.as_ref())
+            .map(|files| (files, turn));
     });
-    let Some((title, worktree, project_root, chat_dir)) = cleanup else {
+    let Some((files, turn)) = deleted else {
         return;
     };
     let id = id.to_owned();
-    // Off the main thread, since a big checkout takes a moment.
-    let removal = spawn_blocking_task(move || {
-        remove_deleted_chat_files(
-            project_root.as_deref(),
-            worktree.as_deref(),
-            chat_dir.as_deref(),
-        )
-    });
+    let title = files.title.clone();
+    // Off the main thread, since the turn may take a few seconds to stop and a big checkout
+    // takes a moment to remove.
+    let removal = {
+        let id = id.clone();
+        spawn_blocking_task(move || {
+            if let Some(turn) = turn
+                && !turn.wait_until_ended(CHAT_DELETE_TURN_WAIT)
+            {
+                log::warn!(
+                    target: "bruk::chat",
+                    "chat.deleted.turn_still_running chat_id={id} waited_ms={}",
+                    CHAT_DELETE_TURN_WAIT.as_millis()
+                );
+            }
+            remove_deleted_chat_files(
+                files.project_root.as_deref(),
+                files.worktree.as_deref(),
+                files.chat_dir.as_deref(),
+            )
+        })
+    };
     Owner::detached().run(|| {
         spawn(async move {
             if let Err(reason) = removal.await {
@@ -5773,6 +5879,16 @@ pub fn delete_chat(id: &str) {
             }
         });
     });
+}
+
+/// What deleting a chat leaves to remove from disk.
+struct DeletedChatFiles {
+    title: String,
+    /// The chat's own worktree, when it works in one.
+    worktree: Option<std::path::PathBuf>,
+    /// The checkout of the chat's project, when the project is still in Bruk.
+    project_root: Option<std::path::PathBuf>,
+    chat_dir: Option<std::path::PathBuf>,
 }
 
 /// Removes a deleted chat's worktree through git (so the repository forgets it), then the
@@ -5807,24 +5923,7 @@ fn remove_deleted_chat_files(
 /// until unarchived. Its transcript and worktree stay; once its branch merges, Prune Merged
 /// Worktrees cleans the worktree up like any other.
 pub fn archive_chat(id: &str) {
-    state().update(|s| {
-        let Some(chat) = s.chat_sessions.get_mut(id) else {
-            return;
-        };
-        if chat.is_archived() {
-            return;
-        }
-        if chat.is_running() {
-            s.status_message =
-                Some("Wait for the reply, or stop it, before archiving the chat".to_owned());
-            return;
-        }
-        chat.archived_at = Some(current_unix_seconds());
-        let title = chat.display_title();
-        log::info!(target: "bruk::chat", "chat.archived chat_id={id}");
-        s.persist_chat(id);
-        s.status_message = Some(format!("Archived chat '{title}'"));
-    });
+    state().update(|s| s.archive_chat_at(id, current_unix_seconds()));
 }
 
 /// Takes an archived chat out of the archive. If its worktree was pruned, its next message
@@ -14703,6 +14802,126 @@ mod tests {
             "No merged chat worktrees to prune in api. Left 'Fix login' and its branch alone: \
              its worktree has agent/elsewhere checked out, not agent/chat-fix."
         );
+    }
+
+    /// A chat in `project` whose first message is `message`, as Bruk keeps it.
+    fn chat_in(s: &mut AppState, project: &Project, id: &str, message: &str) {
+        let mut chat = ChatSession::new(
+            id,
+            project.id,
+            project.name.clone(),
+            ProviderKind::Claude,
+            None,
+            None,
+            ProjectSandboxMode::default(),
+            0,
+        );
+        chat.push_user_message(message, 1);
+        s.chat_sessions.insert(id.to_owned(), chat);
+        s.persist_chat(id);
+    }
+
+    #[test]
+    fn a_chat_deleted_while_replying_still_counts_what_its_turn_uses() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("web", temp.path().join("web"), "main", "")
+            .unwrap();
+        let mut s = state_for(&db_path);
+        let id = "chat-deleted-mid-reply";
+        chat_in(&mut s, &project, id, "Look it up");
+        let title = s.chat_sessions[id].display_title();
+        let used = |tokens| ChatEvent::Usage {
+            tokens: factory_chat::UsageCount::SessionTotal(tokens),
+            cost_micros: factory_chat::UsageCount::SessionTotal(0),
+            cost_is_estimate: false,
+        };
+        s.apply_chat_turn_events(id, &[ChatEvent::TurnStarted, used(100)], true, 2);
+
+        // Deleting it stops the turn and takes it out of Bruk and the database at once.
+        let turn = ChatTurnControl::new();
+        let files = s.delete_chat_record(id, Some(&turn)).expect("deleted");
+        assert!(turn.is_stopped());
+        assert_eq!(files.title, title);
+        assert_eq!(files.worktree, None);
+        assert_eq!(
+            s.status_message.as_deref(),
+            Some(format!("Deleted chat '{title}'").as_str())
+        );
+        assert!(!s.chat_sessions.contains_key(id));
+        assert!(db.list_chat_sessions().unwrap().is_empty());
+
+        // What the rest of the turn reports still counts, from where the agent's running total
+        // had got to, and the chat isn't saved again.
+        s.apply_chat_turn_events(
+            id,
+            &[
+                used(250),
+                ChatEvent::TurnFinished {
+                    status: ChatSessionStatus::Stopped,
+                    error: None,
+                },
+            ],
+            true,
+            3,
+        );
+        assert!(db.list_chat_sessions().unwrap().is_empty());
+        let usage = db.list_chat_usage().unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!((usage[0].tokens, usage[0].turns), (250, 2));
+        assert!(usage[0].deleted);
+
+        // Once its turn has ended, it's gone for good.
+        s.settle_ended_chat_turn(id, 4);
+        assert!(s.deleted_chat_turns.is_empty());
+        s.apply_chat_turn_events(id, &[used(400)], false, 5);
+        assert_eq!(db.list_chat_usage().unwrap()[0].tokens, 250);
+
+        // A chat deleted while no reply runs isn't kept for one.
+        chat_in(&mut s, &project, "chat-idle", "Hello");
+        assert!(s.delete_chat_record("chat-idle", None).is_some());
+        assert!(s.deleted_chat_turns.is_empty());
+    }
+
+    #[test]
+    fn a_chat_waits_to_be_deleted_archived_or_shipped_while_prune_checks_its_worktree() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("web", temp.path().join("web"), "main", "")
+            .unwrap();
+        let mut s = state_for(&db_path);
+        let id = "chat-being-pruned";
+        chat_in(&mut s, &project, id, "Ship it");
+        s.chats_pruning.insert(id.to_owned());
+
+        // Opening a pull request from it or applying it to the checkout waits.
+        assert!(s.refuse_while_pruning(id));
+        assert_eq!(s.status_message.as_deref(), Some(CHAT_PRUNING));
+        s.status_message = None;
+        let turn = ChatTurnControl::new();
+        assert!(s.delete_chat_record(id, Some(&turn)).is_none());
+        assert_eq!(s.status_message.as_deref(), Some(CHAT_PRUNING));
+        assert!(!turn.is_stopped());
+        assert!(s.chat_sessions.contains_key(id));
+        assert!(s.deleted_chat_turns.is_empty());
+        assert_eq!(db.list_chat_sessions().unwrap().len(), 1);
+        s.status_message = None;
+        s.archive_chat_at(id, 2);
+        assert_eq!(s.status_message.as_deref(), Some(CHAT_PRUNING));
+        assert!(!s.chat_sessions[id].is_archived());
+
+        // Once prune is done with it, they go ahead.
+        s.chats_pruning.remove(id);
+        assert!(!s.refuse_while_pruning(id));
+        s.archive_chat_at(id, 2);
+        assert!(s.chat_sessions[id].is_archived());
+        assert!(s.delete_chat_record(id, None).is_some());
+        assert!(!s.chat_sessions.contains_key(id));
+        assert!(db.list_chat_sessions().unwrap().is_empty());
     }
 
     #[test]

@@ -22,11 +22,11 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -1280,6 +1280,9 @@ struct ChatTurnShared {
     agent_cancel: CancelToken,
     /// Messages sent while the turn runs that the agent hasn't been given yet.
     messages: Mutex<Vec<String>>,
+    /// Set once the turn's thread has ended ([`spawn_chat_turn`]).
+    ended: Mutex<bool>,
+    ended_changed: Condvar,
 }
 
 impl ChatTurnControl {
@@ -1336,6 +1339,25 @@ impl ChatTurnControl {
 
     pub fn is_stopped(&self) -> bool {
         self.shared.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Waits up to `limit` for the turn's thread to end, so that what the turn works in (the
+    /// chat's worktree and folder) can be removed without the turn making it again or still
+    /// working there. True once it has ended. Only a turn run by [`spawn_chat_turn`] ends this
+    /// way.
+    pub fn wait_until_ended(&self, limit: Duration) -> bool {
+        let ended = lock(&self.shared.ended);
+        let (ended, _) = self
+            .shared
+            .ended_changed
+            .wait_timeout_while(ended, limit, |ended| !*ended)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *ended
+    }
+
+    fn mark_ended(&self) {
+        *lock(&self.shared.ended) = true;
+        self.shared.ended_changed.notify_all();
     }
 
     /// Whether `other` controls the same turn (a clone of this control).
@@ -1471,15 +1493,26 @@ pub(crate) fn report_preflight(
         .map(|summary| format!("This agent can't run without its MCP servers: {summary}"))
 }
 
-/// Runs one chat turn on a background thread, returning its control and its events.
+/// Runs one chat turn on a background thread, returning its control and its events. The control
+/// says when the thread has ended ([`ChatTurnControl::wait_until_ended`]).
 pub fn spawn_chat_turn(request: ChatTurnRequest) -> (ChatTurnControl, mpsc::Receiver<ChatEvent>) {
     let control = ChatTurnControl::new();
     let control_for_thread = control.clone();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
+        let _ended = TurnEnded(control_for_thread.clone());
         execute_chat_turn_blocking(&request, &control_for_thread, &tx);
     });
     (control, rx)
+}
+
+/// Marks its turn ended when dropped, so a turn that panics ends too.
+struct TurnEnded(ChatTurnControl);
+
+impl Drop for TurnEnded {
+    fn drop(&mut self) {
+        self.0.mark_ended();
+    }
 }
 
 /// Runs one chat turn on this thread, sending its events to `tx` from `TurnStarted` to
@@ -1551,6 +1584,11 @@ fn run_chat_turn(
                     Some(format!("Couldn't create the chat's worktree: {err}")),
                 ));
             }
+        }
+        // Stopped while the worktree was made (the chat deleted, say): the agent doesn't start
+        // in it, and whoever stopped the turn removes it once the turn has ended.
+        if control.is_stopped() {
+            return Ok((ChatSessionStatus::Stopped, None));
         }
     }
     crate::chat_module::run_module_turn(request, control, tx)
