@@ -29,7 +29,7 @@ pub fn inbox_header_controls() -> impl IntoElement {
         .gap(px(10.0))
         .window_drag(false)
         .child(inbox_filter_segmented_control())
-        .child(pause_all_agents_button())
+        .child(when(factory_flags::run_pause, pause_all_agents_button))
 }
 
 /// Primary-window Inbox view: oldest-first master-detail split plus shortcut footer bar.

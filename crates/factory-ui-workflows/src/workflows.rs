@@ -73,31 +73,10 @@ pub fn workflows_header_controls() -> impl IntoElement {
                     )
             },
         ))
-        .child(
-            button()
-                .test_id("wfo-header-import")
-                .accessibility_label("Import...")
-                .on_press(|| {
-                    let open = store::workflows_import_drawer_open();
-                    store::set_workflows_import_drawer_open(!open);
-                })
-                .h(px(30.0))
-                .px(px(11.0))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::control_bg())
-                .items_center()
-                .justify_center()
-                .hover(|s| s.bg(palette::subtle_surface_bg()))
-                .active(|s| s.opacity(0.8))
-                .child(
-                    text("Import...")
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_primary()),
-                ),
-        )
+        .child(when(
+            factory_flags::workflow_overview_actions,
+            header_import_button,
+        ))
         .child(
             button()
                 .test_id("wfo-header-new")
@@ -121,6 +100,34 @@ pub fn workflows_header_controls() -> impl IntoElement {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::nav_active_fg()),
                 ),
+        )
+}
+
+/// Imports only add to the overview kept in memory so far, so the button sits behind the
+/// `workflow-overview-actions` build flag.
+fn header_import_button() -> impl IntoElement {
+    button()
+        .test_id("wfo-header-import")
+        .accessibility_label("Import...")
+        .on_press(|| {
+            let open = store::workflows_import_drawer_open();
+            store::set_workflows_import_drawer_open(!open);
+        })
+        .h(px(30.0))
+        .px(px(11.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::control_bg())
+        .items_center()
+        .justify_center()
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .active(|s| s.opacity(0.8))
+        .child(
+            text("Import...")
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::text_primary()),
         )
 }
 
@@ -171,7 +178,7 @@ pub fn workflows_view() -> impl IntoElement {
                 ));
             }
 
-            if import_open {
+            if import_open && factory_flags::workflow_overview_actions() {
                 body = body.child(import_workflow_drawer(import_path));
             }
 
@@ -638,11 +645,15 @@ fn empty_table_state(no_workflows_yet: bool) -> impl IntoElement {
                     .text_color(palette::text_primary()),
             )
             .child(
-                text("Create a workflow from scratch, import a .bruk-workflow file, or start from a template below.")
-                    .text_center()
-                    .w(px(420.0))
-                    .text_size(px(12.5))
-                    .text_color(palette::text_muted()),
+                text(if factory_flags::workflow_overview_actions() {
+                    "Create a workflow from scratch, import a .bruk-workflow file, or start from a template below."
+                } else {
+                    "Create a workflow from scratch, or start from a template below."
+                })
+                .text_center()
+                .w(px(420.0))
+                .text_size(px(12.5))
+                .text_color(palette::text_muted()),
             )
             .child(
                 view()
@@ -666,7 +677,7 @@ fn empty_table_state(no_workflows_yet: bool) -> impl IntoElement {
                                     .text_color(palette::nav_active_fg()),
                             ),
                     )
-                    .child(
+                    .child(when(factory_flags::workflow_overview_actions, || {
                         button()
                             .on_press(|| store::set_workflows_import_drawer_open(true))
                             .px(px(11.0))
@@ -681,8 +692,8 @@ fn empty_table_state(no_workflows_yet: bool) -> impl IntoElement {
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette::text_primary()),
-                            ),
-                    ),
+                            )
+                    })),
             )
             .into_element();
     }
@@ -949,7 +960,10 @@ fn templates_section() -> impl IntoElement {
                 .child(template_card(WorkflowTemplateKind::Blank))
                 .child(template_card(WorkflowTemplateKind::FixAnIssue))
                 .child(template_card(WorkflowTemplateKind::ReviewPullRequest))
-                .child(import_template_card()),
+                .child(when(
+                    factory_flags::workflow_overview_actions,
+                    import_template_card,
+                )),
         )
 }
 
@@ -1054,7 +1068,7 @@ fn inspector_panel(
                 edit_is_draft,
             ));
 
-            if editing {
+            if editing && factory_flags::workflow_overview_actions() {
                 panel = panel.child(inspector_edit_card(
                     &workflow.id,
                     edit_name,
@@ -1383,47 +1397,51 @@ fn inspector_ad_hoc_card(
 }
 
 fn inspector_more_menu(workflow: &WorkflowOverviewEntry) -> impl IntoElement {
-    let wf_id_dup = workflow.id.clone();
-    let wf_id_draft = workflow.id.clone();
-    let wf_id_export = workflow.id.clone();
     let wf_id_delete = workflow.id.clone();
-    let draft_action_label = if workflow.is_draft {
-        "Publish workflow"
-    } else {
-        "Move to draft"
-    };
 
-    view()
+    let mut menu = view()
         .p(px(6.0))
         .rounded(px(8.0))
         .border_1()
         .border_color(palette::border_color())
         .bg(palette::card_inset_bg())
-        .gap(px(2.0))
-        .child(menu_action_row(
-            "wfo-action-duplicate",
-            "Duplicate workflow",
-            false,
-            move || store::duplicate_overview_workflow(&wf_id_dup),
-        ))
-        .child(menu_action_row(
-            "wfo-action-toggle-draft",
-            draft_action_label,
-            false,
-            move || store::toggle_overview_workflow_draft(&wf_id_draft),
-        ))
-        .child(menu_action_row(
-            "wfo-action-export",
-            "Export .bruk-workflow",
-            false,
-            move || store::export_overview_workflow(&wf_id_export),
-        ))
-        .child(menu_action_row(
-            "wfo-action-delete",
-            "Delete workflow",
-            true,
-            move || store::delete_overview_workflow(&wf_id_delete),
-        ))
+        .gap(px(2.0));
+    // These only change the overview kept in memory so far; Delete removes the workflow's file.
+    if factory_flags::workflow_overview_actions() {
+        let wf_id_dup = workflow.id.clone();
+        let wf_id_draft = workflow.id.clone();
+        let wf_id_export = workflow.id.clone();
+        let draft_action_label = if workflow.is_draft {
+            "Publish workflow"
+        } else {
+            "Move to draft"
+        };
+        menu = menu
+            .child(menu_action_row(
+                "wfo-action-duplicate",
+                "Duplicate workflow",
+                false,
+                move || store::duplicate_overview_workflow(&wf_id_dup),
+            ))
+            .child(menu_action_row(
+                "wfo-action-toggle-draft",
+                draft_action_label,
+                false,
+                move || store::toggle_overview_workflow_draft(&wf_id_draft),
+            ))
+            .child(menu_action_row(
+                "wfo-action-export",
+                "Export .bruk-workflow",
+                false,
+                move || store::export_overview_workflow(&wf_id_export),
+            ));
+    }
+    menu.child(menu_action_row(
+        "wfo-action-delete",
+        "Delete workflow",
+        true,
+        move || store::delete_overview_workflow(&wf_id_delete),
+    ))
 }
 
 fn menu_action_row(

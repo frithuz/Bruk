@@ -2,6 +2,7 @@
 
 mod common;
 
+use factory_flags::Flag;
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
@@ -283,11 +284,8 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
     app.press_key("alt+mod+i").unwrap();
     app.wait_for("Next: approval gate").unwrap();
 
-    // Pause, resume, and stop the active run via header controls.
-    app.press("id:wf-header-pause").unwrap();
-    app.wait_for("Paused · step 3 of 5").unwrap();
-    app.press("id:wf-header-pause").unwrap();
-    app.wait_for("Running · step 3 of 5").unwrap();
+    // Stop the active run via the header controls (Pause sits behind the `run-pause` flag;
+    // see `flagged_controls_flows.rs`).
     app.press("id:wf-header-stop").unwrap();
     app.wait_for("Stopped · step 3 of 5").unwrap();
 }
@@ -384,10 +382,6 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     );
     assert!(
         app.screen()
-            .shows("Comment with the run link and the final summary")
-    );
-    assert!(
-        app.screen()
             .shows("Link the pull request so merging closes the issue")
     );
 
@@ -421,7 +415,6 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     app.press("id:ps-trusted-authors-checkbox").unwrap();
     app.press("id:ps-auto-start-checkbox").unwrap();
     app.press("id:ps-update-working-label").unwrap();
-    app.press("id:ps-update-comment-summary").unwrap();
     app.press("id:ps-update-link-pr").unwrap();
 
     // Navigate through all remaining sidebar tabs and verify placeholder content.
@@ -458,7 +451,6 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     app.wait_for("Budget & guardrails").unwrap();
     assert!(app.screen().shows("api-gateway · Agents & limits"));
     assert!(app.screen().shows("$5.00"));
-    assert!(app.screen().shows("$120.00"));
     assert!(app.window_state("project-settings").unwrap().is_none());
 
     // Navigate back to Dashboard inside the main window cleanly.
@@ -481,7 +473,6 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
 
     // Verify header, filter tabs, sort control, table columns, and all 6 reference workflows.
     assert!(app.screen().shows("Workflows"));
-    assert!(app.screen().shows("Import..."));
     assert!(app.screen().shows("New Workflow"));
     assert!(app.screen().shows("All"));
     assert!(app.screen().shows("Active"));
@@ -552,8 +543,6 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     assert!(app.screen().shows("Plan, fix in a loop, review, PR"));
     assert!(app.screen().shows("Review a pull request"));
     assert!(app.screen().shows("Two models compare notes"));
-    assert!(app.screen().shows("Import from file..."));
-    assert!(app.screen().shows("A .bruk-workflow file"));
 
     // Verify default right-hand inspector for Fix issue.
     assert!(app.screen().shows("Edit"));
@@ -624,13 +613,6 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     app.wait_for("Nightly smoke tests").unwrap();
     assert!(app.screen().shows("api-gateway · 8 workflows · 3 running"));
 
-    // Import a .bruk-workflow file via the Import... drawer.
-    app.press("id:wfo-header-import").unwrap();
-    app.wait_for("Import workflow from file").unwrap();
-    app.press("id:wfo-import-submit").unwrap();
-    app.wait_for("Canary deploy").unwrap();
-    assert!(app.screen().shows("api-gateway · 9 workflows · 3 running"));
-
     // Hide and restore the inspector via View › Hide Inspector (⌥⌘I).
     assert!(app.screen().shows("Recent runs"));
     app.press_key("alt+mod+i").unwrap();
@@ -643,6 +625,116 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     app.wait_for("id:wfo-recent-run-44").unwrap();
     app.press("id:wfo-recent-run-44").unwrap();
     app.wait_for("Edit Workflow").unwrap();
+}
+
+#[test]
+fn pending_settings_stay_hidden_without_the_pending_settings_build_flag() {
+    // Flags are fixed per build, so there is nothing to hide when the feature is compiled in.
+    if Flag::PendingSettings.compiled_in() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+
+    // Issues & intake: no issue comment option.
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("api-gateway · Issues & intake").unwrap();
+    assert!(
+        app.screen()
+            .shows("Add the label agent-working while a run is active")
+    );
+    assert!(
+        !app.screen()
+            .matches("id:ps-update-comment-summary")
+            .unwrap()
+    );
+    assert!(
+        !app.screen()
+            .shows("Comment with the run link and the final summary")
+    );
+
+    // Workflows: the folder, without the review gate or reload toggles.
+    app.press("id:ps-tab-workflows").unwrap();
+    app.wait_for("Discovered workflows").unwrap();
+    assert!(app.screen().shows("Workflows folder"));
+    assert!(
+        !app.screen()
+            .shows("Require review gate before opening pull request")
+    );
+    assert!(!app.screen().shows("Reload workflow files automatically"));
+
+    // Environment: no Shell & dotenv card.
+    app.press("id:ps-tab-environment").unwrap();
+    app.wait_for("STAGING_API_TOKEN").unwrap();
+    assert!(!app.screen().shows("Shell & dotenv"));
+    assert!(!app.screen().shows("Load .env.local from repository root"));
+    assert!(!app.screen().shows("Inherit host PATH and toolchain shims"));
+
+    // Agents & limits: no loop, step timeout, monthly budget or CI approval rows.
+    app.press("id:ps-tab-agents-limits").unwrap();
+    app.wait_for("Budget & guardrails").unwrap();
+    assert!(app.screen().shows("Concurrency"));
+    assert!(app.screen().shows("Runs at once for this project"));
+    assert!(app.screen().shows("Per-run budget limit"));
+    assert!(
+        app.screen()
+            .shows("Pause run when per-run budget reaches 100%")
+    );
+    assert!(!app.screen().shows("Concurrency & timeouts"));
+    assert!(!app.screen().shows("Max loop attempts per step"));
+    assert!(!app.screen().shows("Step timeout"));
+    assert!(!app.screen().shows("Monthly project budget"));
+    assert!(!app.screen().shows("$120.00"));
+    assert!(
+        !app.screen()
+            .shows("Require approval before editing CI or deploy config")
+    );
+
+    // Preferences › Advanced: no Verbose step logs.
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-tab-advanced").unwrap();
+    app.press("id:prefs-tab-advanced").unwrap();
+    app.wait_for("Keep failed git worktrees").unwrap();
+    assert!(!app.screen().shows("Verbose step logs"));
+}
+
+#[test]
+fn workflow_overview_actions_stay_hidden_without_their_build_flag() {
+    // Flags are fixed per build, so there is nothing to hide when the feature is compiled in.
+    if Flag::WorkflowOverviewActions.compiled_in() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+
+    // No Import in the header or among the templates.
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("api-gateway · 6 workflows · 2 running")
+        .unwrap();
+    assert!(app.screen().shows("New Workflow"));
+    assert!(!app.screen().matches("id:wfo-header-import").unwrap());
+    assert!(!app.screen().shows("Import..."));
+    assert!(app.screen().shows("Blank workflow"));
+    assert!(!app.screen().matches("id:wfo-template-import").unwrap());
+    assert!(!app.screen().shows("Import from file..."));
+
+    // The inspector's More menu keeps Delete only.
+    app.press("id:wfo-row-fix-issue").unwrap();
+    app.wait_for("Fix until tests pass · max 5").unwrap();
+    app.press("id:wfo-inspector-more").unwrap();
+    app.wait_for("id:wfo-action-delete").unwrap();
+    assert!(!app.screen().matches("id:wfo-action-duplicate").unwrap());
+    assert!(!app.screen().matches("id:wfo-action-toggle-draft").unwrap());
+    assert!(!app.screen().matches("id:wfo-action-export").unwrap());
+
+    // File › Export Workflow… (⇧⌘E) is gone with them.
+    let _ = app.press_key("mod+shift+e");
+    app.idle(std::time::Duration::from_millis(200)).unwrap();
+    assert!(
+        !app.screen()
+            .shows("Exported 'Fix issue' to fix-issue.bruk-workflow")
+    );
+    assert!(app.screen().shows("api-gateway · 6 workflows · 2 running"));
 }
 
 #[test]

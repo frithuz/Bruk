@@ -1337,6 +1337,7 @@ name = "factory-ui-preferences"
 version = "0.0.0"
 dependencies = [
  "factory-config",
+ "factory-flags",
  "factory-machines",
  "factory-module-api",
  "factory-store",
@@ -1353,6 +1354,7 @@ name = "factory-ui-workflows"
 version = "0.0.0"
 dependencies = [
  "factory-config",
+ "factory-flags",
  "factory-github",
  "factory-secrets",
  "factory-store",

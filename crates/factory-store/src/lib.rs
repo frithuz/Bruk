@@ -3433,7 +3433,12 @@ pub fn set_workflow_run_command_palette_open(open: bool) {
     });
 }
 
+/// Pauses or resumes the open run's view. The run itself keeps going, so this does nothing
+/// unless the `run-pause` build flag is on.
 pub fn toggle_pause_workflow_run() {
+    if !factory_flags::run_pause() {
+        return;
+    }
     state().update(|s| {
         let (project, workflow) = s.active_workflow_run_key.clone();
         let run = s.ensure_workflow_run_mut(&project, &workflow);
@@ -8195,7 +8200,12 @@ pub fn inbox_open_selected_run() {
     main_window().focus();
 }
 
+/// Marks every agent paused or resumed. Nothing stops the agents yet, so this does nothing
+/// unless the `run-pause` build flag is on.
 pub fn toggle_pause_all_agents() {
+    if !factory_flags::run_pause() {
+        return;
+    }
     state().update(|s| {
         let paused = s.inbox.toggle_pause_all_agents();
         log::info!(target: "bruk::inbox", "inbox.pause_all_agents paused={paused}");
@@ -11028,6 +11038,9 @@ pub fn open_new_workflow_drawer() {
 }
 
 pub fn open_import_workflow_drawer() {
+    if !factory_flags::workflow_overview_actions() {
+        return;
+    }
     state().update(|s| {
         if s.selected_project.is_none() {
             s.selected_project = s.factory.projects().first().map(|p| p.id);
@@ -11141,6 +11154,9 @@ pub fn workflows_import_drawer_open() -> bool {
 }
 
 pub fn set_workflows_import_drawer_open(open: bool) {
+    if open && !factory_flags::workflow_overview_actions() {
+        return;
+    }
     state().update(|s| {
         s.workflows_import_drawer_open = open;
         if open {
@@ -11154,6 +11170,9 @@ pub fn workflows_editing_selected() -> bool {
 }
 
 pub fn set_workflows_editing_selected(editing: bool) {
+    if editing && !factory_flags::workflow_overview_actions() {
+        return;
+    }
     state().update(|s| {
         s.workflows_editing_selected = editing;
         if editing {
@@ -11423,7 +11442,12 @@ pub fn create_workflow_from_template(template: WorkflowTemplateKind) {
     });
 }
 
+/// Adds a workflow to the overview kept in memory (nothing is read from or written to disk yet),
+/// so it does nothing unless the `workflow-overview-actions` build flag is on.
 pub fn import_overview_workflow(file_path: &str) -> bool {
+    if !factory_flags::workflow_overview_actions() {
+        return false;
+    }
     let mut imported = false;
     let path_owned = file_path.to_owned();
     state().update(|s| {
@@ -11450,7 +11474,12 @@ pub fn import_overview_workflow(file_path: &str) -> bool {
     imported
 }
 
+/// Changes the overview kept in memory only, so it does nothing unless the
+/// `workflow-overview-actions` build flag is on.
 pub fn update_selected_overview_workflow(id: &str, name: &str, description: &str, is_draft: bool) {
+    if !factory_flags::workflow_overview_actions() {
+        return;
+    }
     let id_owned = id.to_owned();
     let name_owned = name.to_owned();
     let desc_owned = description.to_owned();
@@ -11509,7 +11538,12 @@ pub fn launch_overview_ad_hoc_run(id: &str, summary: &str) -> bool {
     started
 }
 
+/// Copies the workflow in the overview kept in memory only, so it does nothing unless the
+/// `workflow-overview-actions` build flag is on.
 pub fn duplicate_overview_workflow(id: &str) {
+    if !factory_flags::workflow_overview_actions() {
+        return;
+    }
     let id_owned = id.to_owned();
     state().update(|s| {
         let project = s.selected_project_name();
@@ -11545,7 +11579,12 @@ pub fn duplicate_selected_overview_workflow() {
     }
 }
 
+/// Changes the overview kept in memory only, so it does nothing unless the
+/// `workflow-overview-actions` build flag is on.
 pub fn toggle_overview_workflow_draft(id: &str) {
+    if !factory_flags::workflow_overview_actions() {
+        return;
+    }
     let id_owned = id.to_owned();
     state().update(|s| {
         let project = s.selected_project_name();
@@ -11571,7 +11610,12 @@ pub fn toggle_overview_workflow_draft(id: &str) {
     });
 }
 
+/// Writes nothing yet, only a status message, so it does nothing unless the
+/// `workflow-overview-actions` build flag is on.
 pub fn export_overview_workflow(id: &str) {
+    if !factory_flags::workflow_overview_actions() {
+        return;
+    }
     let id_owned = id.to_owned();
     state().update(|s| {
         let project = s.selected_project_name();

@@ -42,6 +42,21 @@ fn window_menu_shortcut_opens_machines() {
 }
 
 #[test]
+fn project_settings_offer_a_preferred_runner() {
+    factory_flags::testing::enable(Flag::Machines);
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("api-gateway · Issues & intake").unwrap();
+    app.press("id:ps-tab-agents-limits").unwrap();
+    app.wait_for("Sandbox & runners").unwrap();
+    assert!(app.screen().shows("Preferred runner"));
+    assert!(app.screen().shows("Mac Studio"));
+    assert!(app.screen().shows("Linux builder"));
+}
+
+#[test]
 fn preferences_tab_strip_and_landing_picker_offer_machines() {
     factory_flags::testing::enable(Flag::Machines);
     let temp = TempDir::new().unwrap();

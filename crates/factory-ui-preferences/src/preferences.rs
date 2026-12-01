@@ -2975,15 +2975,18 @@ fn advanced_tab() -> impl IntoElement {
                             .child(static_row("Run workspaces", runs_dir, true)),
                     )
                     .child(ssh_agent_card(ssh_sock_draft, apply_ssh_sock))
-                    .child(
-                        grouped_card("Diagnostics & Worktrees")
-                            .child(card_divider())
-                            .child(toggle_row(
+                    .child({
+                        let mut card = grouped_card("Diagnostics & Worktrees");
+                        // Saved, but step logs don't change by it yet.
+                        if factory_flags::pending_settings() {
+                            card = card.child(card_divider()).child(toggle_row(
                                 "Verbose step logs",
                                 "Capture full tool call payloads and stdout streams for every step.",
                                 prefs.verbose_step_logs,
                                 store::toggle_verbose_step_logs,
-                            ))
+                            ));
+                        }
+                        card
                             .child(card_divider())
                             .child(toggle_row(
                                 "Keep failed git worktrees",
@@ -3002,8 +3005,8 @@ fn advanced_tab() -> impl IntoElement {
                                     || store::step_log_retention_days(-7),
                                     || store::step_log_retention_days(7),
                                 ),
-                            )),
-                    )
+                            ))
+                    })
                     .child(
                         view()
                             .flex_row()

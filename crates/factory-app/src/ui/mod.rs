@@ -232,6 +232,45 @@ fn header_title_block() -> impl IntoElement {
         )
 }
 
+/// Pauses or resumes the open run. Pausing only changes what the run view shows so far, so it
+/// sits behind the `run-pause` build flag.
+fn workflow_run_pause_button() -> impl IntoElement {
+    button()
+        .test_id("wf-header-pause")
+        .accessibility_label(move || {
+            Some(SharedString::from(
+                if store::active_workflow_run().execution_state == RunExecutionState::Paused {
+                    "Resume Run"
+                } else {
+                    "Pause Run"
+                },
+            ))
+        })
+        .disabled(|| {
+            !matches!(
+                store::active_workflow_run().execution_state,
+                RunExecutionState::Running | RunExecutionState::Paused
+            )
+        })
+        .on_press(store::toggle_pause_workflow_run)
+        .w(px(32.0))
+        .h_full()
+        .items_center()
+        .justify_center()
+        .border_r_1()
+        .border_color(palette::divider_color())
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .active(|s| s.opacity(0.75))
+        .disabled_style(|s| s.opacity(0.35))
+        .child(dynamic(|| {
+            if store::active_workflow_run().execution_state == RunExecutionState::Paused {
+                icons::play_filled(palette::text_primary()).into_element()
+            } else {
+                icons::pause(palette::text_primary()).into_element()
+            }
+        }))
+}
+
 fn workflow_run_header_controls() -> impl IntoElement {
     view()
         .flex_row()
@@ -294,46 +333,7 @@ fn workflow_run_header_controls() -> impl IntoElement {
                 .border_color(palette::border_color())
                 .bg(palette::control_bg())
                 .overflow_hidden()
-                .child(
-                    button()
-                        .test_id("wf-header-pause")
-                        .accessibility_label(move || {
-                            Some(SharedString::from(
-                                if store::active_workflow_run().execution_state
-                                    == RunExecutionState::Paused
-                                {
-                                    "Resume Run"
-                                } else {
-                                    "Pause Run"
-                                },
-                            ))
-                        })
-                        .disabled(|| {
-                            !matches!(
-                                store::active_workflow_run().execution_state,
-                                RunExecutionState::Running | RunExecutionState::Paused
-                            )
-                        })
-                        .on_press(store::toggle_pause_workflow_run)
-                        .w(px(32.0))
-                        .h_full()
-                        .items_center()
-                        .justify_center()
-                        .border_r_1()
-                        .border_color(palette::divider_color())
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .active(|s| s.opacity(0.75))
-                        .disabled_style(|s| s.opacity(0.35))
-                        .child(dynamic(|| {
-                            if store::active_workflow_run().execution_state
-                                == RunExecutionState::Paused
-                            {
-                                icons::play_filled(palette::text_primary()).into_element()
-                            } else {
-                                icons::pause(palette::text_primary()).into_element()
-                            }
-                        })),
-                )
+                .child(when(factory_flags::run_pause, workflow_run_pause_button))
                 .child(
                     button()
                         .test_id("wf-header-stop")

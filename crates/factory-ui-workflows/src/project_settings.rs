@@ -1534,52 +1534,50 @@ fn auto_start_card() -> impl IntoElement {
 fn update_issue_fieldset() -> impl IntoElement {
     dynamic(|| {
         let settings = store::active_project_settings();
-        view()
-            .relative()
-            .pt(px(9.0))
-            .child(
-                view()
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(palette::border_color())
-                    .bg(palette::card_bg())
-                    .px(px(16.0))
-                    .pt(px(18.0))
-                    .pb(px(14.0))
-                    .gap(px(11.0))
-                    .child(checkbox_line(
-                        "ps-update-working-label",
-                        "Add the label agent-working while a run is active",
-                        settings.add_working_label,
-                        store::toggle_project_add_working_label,
-                    ))
-                    .child(checkbox_line(
-                        "ps-update-comment-summary",
-                        "Comment with the run link and the final summary",
-                        settings.comment_with_run_summary,
-                        store::toggle_project_comment_summary,
-                    ))
-                    .child(checkbox_line(
-                        "ps-update-link-pr",
-                        "Link the pull request so merging closes the issue",
-                        settings.link_pr_closes_issue,
-                        store::toggle_project_link_pr_closes_issue,
-                    )),
-            )
-            .child(
-                view()
-                    .absolute()
-                    .top(px(0.0))
-                    .left(px(12.0))
-                    .px(px(6.0))
-                    .bg(palette::canvas_bg())
-                    .child(
-                        text("Update the issue as work moves")
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::text_primary()),
-                    ),
-            )
+        let mut fields = view()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::card_bg())
+            .px(px(16.0))
+            .pt(px(18.0))
+            .pb(px(14.0))
+            .gap(px(11.0))
+            .child(checkbox_line(
+                "ps-update-working-label",
+                "Add the label agent-working while a run is active",
+                settings.add_working_label,
+                store::toggle_project_add_working_label,
+            ));
+        // Saved, but runs don't post this comment yet.
+        if factory_flags::pending_settings() {
+            fields = fields.child(checkbox_line(
+                "ps-update-comment-summary",
+                "Comment with the run link and the final summary",
+                settings.comment_with_run_summary,
+                store::toggle_project_comment_summary,
+            ));
+        }
+        fields = fields.child(checkbox_line(
+            "ps-update-link-pr",
+            "Link the pull request so merging closes the issue",
+            settings.link_pr_closes_issue,
+            store::toggle_project_link_pr_closes_issue,
+        ));
+        view().relative().pt(px(9.0)).child(fields).child(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(12.0))
+                .px(px(6.0))
+                .bg(palette::canvas_bg())
+                .child(
+                    text("Update the issue as work moves")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_primary()),
+                ),
+        )
     })
 }
 
@@ -1873,6 +1871,32 @@ fn workflows_tab() -> impl IntoElement {
                     }
                 }
 
+                let mut defaults_card = grouped_card("Execution defaults")
+                    .child(card_divider())
+                    .child(static_row(
+                        "Workflows folder",
+                        settings.workflows_dir.clone(),
+                        true,
+                    ));
+                // Saved, but runs don't stop for review and nothing watches the folder yet.
+                if factory_flags::pending_settings() {
+                    defaults_card = defaults_card
+                        .child(card_divider())
+                        .child(toggle_row(
+                            "Require review gate before opening pull request",
+                            "Pause runs for human sign-off before pushing branches or opening PRs.",
+                            settings.require_review_before_pr,
+                            store::toggle_project_require_review_before_pr,
+                        ))
+                        .child(card_divider())
+                        .child(toggle_row(
+                            "Reload workflow files automatically",
+                            "Watch .agents/bruk/ and pick up YAML edits without restarting.",
+                            settings.auto_reload_workflows,
+                            store::toggle_project_auto_reload_workflows,
+                        ));
+                }
+
                 view()
                     .gap(px(18.0))
                     .child(section_heading(
@@ -1880,29 +1904,7 @@ fn workflows_tab() -> impl IntoElement {
                         "Workflow definitions loaded from this repository and available to intake rules or ad-hoc runs.",
                     ))
                     .child(list_card)
-                    .child(
-                        grouped_card("Execution defaults")
-                            .child(card_divider())
-                            .child(static_row(
-                                "Workflows folder",
-                                settings.workflows_dir.clone(),
-                                true,
-                            ))
-                            .child(card_divider())
-                            .child(toggle_row(
-                                "Require review gate before opening pull request",
-                                "Pause runs for human sign-off before pushing branches or opening PRs.",
-                                settings.require_review_before_pr,
-                                store::toggle_project_require_review_before_pr,
-                            ))
-                            .child(card_divider())
-                            .child(toggle_row(
-                                "Reload workflow files automatically",
-                                "Watch .agents/bruk/ and pick up YAML edits without restarting.",
-                                settings.auto_reload_workflows,
-                                store::toggle_project_auto_reload_workflows,
-                            )),
-                    )
+                    .child(defaults_card)
             })),
     )
 }
@@ -2701,24 +2703,27 @@ fn environment_tab() -> impl IntoElement {
                     body = body.child(mcp_card);
                 }
 
-                body.child(
-                    grouped_card("Shell & dotenv")
-                        .child(card_divider())
-                        .child(toggle_row(
-                            "Load .env.local from repository root",
-                            "Automatically read untracked .env.local files before running workflow commands.",
-                            settings.load_dotenv_local,
-                            store::toggle_project_load_dotenv,
-                        ))
-                        .child(card_divider())
-                        .child(toggle_row(
-                            "Inherit host PATH and toolchain shims",
-                            "Expose Homebrew, rustup, and nvm binaries from your login shell.",
-                            settings.inherit_host_path,
-                            store::toggle_project_inherit_host_path,
-                        )),
-                )
-                .child(settings_messages_strip())
+                // Saved, but runs neither read .env.local nor change their PATH by them yet.
+                if factory_flags::pending_settings() {
+                    body = body.child(
+                        grouped_card("Shell & dotenv")
+                            .child(card_divider())
+                            .child(toggle_row(
+                                "Load .env.local from repository root",
+                                "Automatically read untracked .env.local files before running workflow commands.",
+                                settings.load_dotenv_local,
+                                store::toggle_project_load_dotenv,
+                            ))
+                            .child(card_divider())
+                            .child(toggle_row(
+                                "Inherit host PATH and toolchain shims",
+                                "Expose Homebrew, rustup, and nvm binaries from your login shell.",
+                                settings.inherit_host_path,
+                                store::toggle_project_inherit_host_path,
+                            )),
+                    );
+                }
+                body.child(settings_messages_strip())
             })),
     )
 }
@@ -2752,17 +2757,127 @@ fn agents_and_limits_tab() -> impl IntoElement {
                     ));
                 }
 
-                let mut runner_picker = view()
-                    .flex_row()
-                    .p(px(2.5))
-                    .rounded(px(8.0))
-                    .bg(palette::segmented_track_bg())
-                    .gap(px(2.0));
-                for runner in ["Auto", "Mac Studio", "Linux builder"] {
-                    runner_picker = runner_picker.child(segment_button(
-                        runner,
-                        settings.preferred_runner == runner,
-                        move || store::set_project_preferred_runner(runner),
+                // Saved, but runs neither bound loops or steps by them, keep to a monthly budget
+                // nor ask before CI changes yet.
+                let pending_settings = factory_flags::pending_settings();
+
+                let mut concurrency_card = grouped_card(if pending_settings {
+                    "Concurrency & timeouts"
+                } else {
+                    "Concurrency"
+                })
+                .child(card_divider())
+                .child(setting_row(
+                    "Runs at once for this project",
+                    "Maximum parallel workflow runs scheduled in this repository.",
+                    stepper_control(
+                        settings.max_concurrent_runs.to_string(),
+                        "Decrease project concurrent runs",
+                        "Increase project concurrent runs",
+                        || store::step_project_max_concurrent_runs(-1),
+                        || store::step_project_max_concurrent_runs(1),
+                    ),
+                ));
+                if pending_settings {
+                    concurrency_card = concurrency_card
+                        .child(card_divider())
+                        .child(setting_row(
+                            "Max loop attempts per step",
+                            "Retry limit for fix-until-tests-pass loops before pausing for human help.",
+                            stepper_control(
+                                settings.max_loop_attempts.to_string(),
+                                "Decrease max loop attempts",
+                                "Increase max loop attempts",
+                                || store::step_project_max_loop_attempts(-1),
+                                || store::step_project_max_loop_attempts(1),
+                            ),
+                        ))
+                        .child(card_divider())
+                        .child(setting_row(
+                            "Step timeout",
+                            "Cancel a hung agent step if no tool output arrives within this window.",
+                            stepper_control(
+                                format!("{} min", settings.step_timeout_minutes),
+                                "Decrease step timeout",
+                                "Increase step timeout",
+                                || store::step_project_step_timeout(-5),
+                                || store::step_project_step_timeout(5),
+                            ),
+                        ));
+                }
+
+                let mut budget_card = grouped_card("Budget & guardrails")
+                    .child(card_divider())
+                    .child(setting_row(
+                        "Per-run budget limit",
+                        "Budget Guard threshold for one workflow run. It counts the cost each agent reports, or an estimate from list prices (shown with ~) for agents that report only tokens. Models Bruk has no price for aren't counted.",
+                        stepper_control(
+                            settings.formatted_per_run_budget(),
+                            "Decrease per-run budget",
+                            "Increase per-run budget",
+                            || store::step_project_per_run_budget(-100),
+                            || store::step_project_per_run_budget(100),
+                        ),
+                    ));
+                if pending_settings {
+                    budget_card = budget_card.child(card_divider()).child(setting_row(
+                        "Monthly project budget",
+                        "Soft spending target tracked across all runs in this repository.",
+                        stepper_control(
+                            settings.formatted_monthly_budget(),
+                            "Decrease monthly budget",
+                            "Increase monthly budget",
+                            || store::step_project_monthly_budget(-1_000),
+                            || store::step_project_monthly_budget(1_000),
+                        ),
+                    ));
+                }
+                budget_card = budget_card.child(card_divider()).child(toggle_row(
+                    "Pause run when per-run budget reaches 100%",
+                    "Once an agent step brings a run's cost to the per-run cap, the run waits for approval in the Inbox before it goes on. A run's Budget Guard can change this for that run.",
+                    settings.pause_on_budget_limit,
+                    store::toggle_project_pause_on_budget,
+                ));
+                if pending_settings {
+                    budget_card = budget_card.child(card_divider()).child(toggle_row(
+                        "Require approval before editing CI or deploy config",
+                        "Prompt before agents change workflow pipelines or deployment manifests.",
+                        settings.require_approval_for_ci,
+                        store::toggle_project_require_approval_for_ci,
+                    ));
+                }
+
+                // The runners on offer stand in for machines, which aren't ready yet.
+                let machines = factory_flags::machines();
+                let mut sandbox_card = grouped_card(if machines {
+                    "Sandbox & runners"
+                } else {
+                    "Sandbox"
+                })
+                .child(card_divider())
+                .child(setting_row(
+                    "Sandbox mode",
+                    "Filesystem and network scope granted to agent steps.",
+                    sandbox_picker,
+                ));
+                if machines {
+                    let mut runner_picker = view()
+                        .flex_row()
+                        .p(px(2.5))
+                        .rounded(px(8.0))
+                        .bg(palette::segmented_track_bg())
+                        .gap(px(2.0));
+                    for runner in ["Auto", "Mac Studio", "Linux builder"] {
+                        runner_picker = runner_picker.child(segment_button(
+                            runner,
+                            settings.preferred_runner == runner,
+                            move || store::set_project_preferred_runner(runner),
+                        ));
+                    }
+                    sandbox_card = sandbox_card.child(card_divider()).child(setting_row(
+                        "Preferred runner",
+                        "Machine target used when starting runs for this project.",
+                        runner_picker,
                     ));
                 }
 
@@ -2770,103 +2885,15 @@ fn agents_and_limits_tab() -> impl IntoElement {
                     .gap(px(18.0))
                     .child(section_heading(
                         "Agents & limits",
-                        "Concurrency caps, retry bounds, budget guardrails, and sandbox permissions for this project.",
+                        if pending_settings {
+                            "Concurrency caps, retry bounds, budget guardrails, and sandbox permissions for this project."
+                        } else {
+                            "Concurrency caps, budget guardrails, and sandbox permissions for this project."
+                        },
                     ))
-                    .child(
-                        grouped_card("Concurrency & timeouts")
-                            .child(card_divider())
-                            .child(setting_row(
-                                "Runs at once for this project",
-                                "Maximum parallel workflow runs scheduled in this repository.",
-                                stepper_control(
-                                    settings.max_concurrent_runs.to_string(),
-                                    "Decrease project concurrent runs",
-                                    "Increase project concurrent runs",
-                                    || store::step_project_max_concurrent_runs(-1),
-                                    || store::step_project_max_concurrent_runs(1),
-                                ),
-                            ))
-                            .child(card_divider())
-                            .child(setting_row(
-                                "Max loop attempts per step",
-                                "Retry limit for fix-until-tests-pass loops before pausing for human help.",
-                                stepper_control(
-                                    settings.max_loop_attempts.to_string(),
-                                    "Decrease max loop attempts",
-                                    "Increase max loop attempts",
-                                    || store::step_project_max_loop_attempts(-1),
-                                    || store::step_project_max_loop_attempts(1),
-                                ),
-                            ))
-                            .child(card_divider())
-                            .child(setting_row(
-                                "Step timeout",
-                                "Cancel a hung agent step if no tool output arrives within this window.",
-                                stepper_control(
-                                    format!("{} min", settings.step_timeout_minutes),
-                                    "Decrease step timeout",
-                                    "Increase step timeout",
-                                    || store::step_project_step_timeout(-5),
-                                    || store::step_project_step_timeout(5),
-                                ),
-                            )),
-                    )
-                    .child(
-                        grouped_card("Budget & guardrails")
-                            .child(card_divider())
-                            .child(setting_row(
-                                "Per-run budget limit",
-                                "Budget Guard threshold for one workflow run. It counts the cost each agent reports, or an estimate from list prices (shown with ~) for agents that report only tokens. Models Bruk has no price for aren't counted.",
-                                stepper_control(
-                                    settings.formatted_per_run_budget(),
-                                    "Decrease per-run budget",
-                                    "Increase per-run budget",
-                                    || store::step_project_per_run_budget(-100),
-                                    || store::step_project_per_run_budget(100),
-                                ),
-                            ))
-                            .child(card_divider())
-                            .child(setting_row(
-                                "Monthly project budget",
-                                "Soft spending target tracked across all runs in this repository.",
-                                stepper_control(
-                                    settings.formatted_monthly_budget(),
-                                    "Decrease monthly budget",
-                                    "Increase monthly budget",
-                                    || store::step_project_monthly_budget(-1_000),
-                                    || store::step_project_monthly_budget(1_000),
-                                ),
-                            ))
-                            .child(card_divider())
-                            .child(toggle_row(
-                                "Pause run when per-run budget reaches 100%",
-                                "Once an agent step brings a run's cost to the per-run cap, the run waits for approval in the Inbox before it goes on. A run's Budget Guard can change this for that run.",
-                                settings.pause_on_budget_limit,
-                                store::toggle_project_pause_on_budget,
-                            ))
-                            .child(card_divider())
-                            .child(toggle_row(
-                                "Require approval before editing CI or deploy config",
-                                "Prompt before agents change workflow pipelines or deployment manifests.",
-                                settings.require_approval_for_ci,
-                                store::toggle_project_require_approval_for_ci,
-                            )),
-                    )
-                    .child(
-                        grouped_card("Sandbox & runners")
-                            .child(card_divider())
-                            .child(setting_row(
-                                "Sandbox mode",
-                                "Filesystem and network scope granted to agent steps.",
-                                sandbox_picker,
-                            ))
-                            .child(card_divider())
-                            .child(setting_row(
-                                "Preferred runner",
-                                "Machine target used when starting runs for this project.",
-                                runner_picker,
-                            )),
-                    )
+                    .child(concurrency_card)
+                    .child(budget_card)
+                    .child(sandbox_card)
                     .child(network_card)
                     .child(settings_messages_strip())
             })),

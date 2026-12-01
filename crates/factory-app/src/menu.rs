@@ -183,25 +183,26 @@ fn file_menu(snapshot: &MenuSnapshot) -> MenuItem {
         MenuItem::submenu("Open Recent", items)
     };
 
-    MenuItem::submenu(
-        "File",
-        [
-            MenuItem::new("New Workflow")
-                .shortcut("mod+n")
-                .disabled(!snapshot.has_projects)
-                .on_select(open_new_workflow),
-            MenuItem::new("New Chat")
-                .shortcut("mod+t")
-                .disabled(!snapshot.has_projects)
-                .on_select(open_new_chat),
-            MenuItem::new("New Project…")
-                .shortcut("mod+shift+n")
-                .on_select(open_new_project),
-            MenuItem::new("Open Project…")
-                .shortcut("mod+o")
-                .on_select(open_project_dialog),
-            recent_menu,
-            MenuItem::separator(),
+    let mut items = vec![
+        MenuItem::new("New Workflow")
+            .shortcut("mod+n")
+            .disabled(!snapshot.has_projects)
+            .on_select(open_new_workflow),
+        MenuItem::new("New Chat")
+            .shortcut("mod+t")
+            .disabled(!snapshot.has_projects)
+            .on_select(open_new_chat),
+        MenuItem::new("New Project…")
+            .shortcut("mod+shift+n")
+            .on_select(open_new_project),
+        MenuItem::new("Open Project…")
+            .shortcut("mod+o")
+            .on_select(open_project_dialog),
+        recent_menu,
+        MenuItem::separator(),
+    ];
+    if factory_flags::workflow_overview_actions() {
+        items.extend([
             MenuItem::new("Import Workflow…")
                 .disabled(!snapshot.has_projects)
                 .on_select(open_import_workflow),
@@ -210,13 +211,16 @@ fn file_menu(snapshot: &MenuSnapshot) -> MenuItem {
                 .disabled(!snapshot.on_workflows)
                 .on_select(store::export_selected_overview_workflow),
             MenuItem::separator(),
-            // Use `on_select` instead of `MenuRole::Close` so `MenuItem::window_menu`
-            // binds AppKit's `windowsMenu` to the `Window` submenu rather than `File`.
-            MenuItem::new("Close Window")
-                .shortcut("mod+w")
-                .on_select(close_active_window),
-        ],
-    )
+        ]);
+    }
+    // Use `on_select` instead of `MenuRole::Close` so `MenuItem::window_menu`
+    // binds AppKit's `windowsMenu` to the `Window` submenu rather than `File`.
+    items.push(
+        MenuItem::new("Close Window")
+            .shortcut("mod+w")
+            .on_select(close_active_window),
+    );
+    MenuItem::submenu("File", items)
 }
 
 fn edit_menu() -> MenuItem {
@@ -339,33 +343,37 @@ fn project_menu(snapshot: &MenuSnapshot) -> MenuItem {
 }
 
 fn workflow_menu(snapshot: &MenuSnapshot) -> MenuItem {
-    MenuItem::submenu(
-        "Workflow",
-        [
-            MenuItem::new("Edit Workflow")
-                .shortcut("mod+e")
-                .disabled(!(snapshot.on_workflow_run || snapshot.on_workflows))
-                .on_select(edit_active_workflow),
-            MenuItem::new("Add Step…")
-                .shortcut("alt+mod+n")
-                .disabled(!snapshot.on_workflow_editor)
-                .on_select(|| store::add_workflow_editor_step(StepTypeKind::ClaudeTask)),
-            MenuItem::new("Validate")
-                .shortcut("mod+shift+v")
-                .disabled(!snapshot.on_workflow_editor)
-                .on_select(store::validate_workflow_editor),
-            MenuItem::separator(),
+    let mut items = vec![
+        MenuItem::new("Edit Workflow")
+            .shortcut("mod+e")
+            .disabled(!(snapshot.on_workflow_run || snapshot.on_workflows))
+            .on_select(edit_active_workflow),
+        MenuItem::new("Add Step…")
+            .shortcut("alt+mod+n")
+            .disabled(!snapshot.on_workflow_editor)
+            .on_select(|| store::add_workflow_editor_step(StepTypeKind::ClaudeTask)),
+        MenuItem::new("Validate")
+            .shortcut("mod+shift+v")
+            .disabled(!snapshot.on_workflow_editor)
+            .on_select(store::validate_workflow_editor),
+        MenuItem::separator(),
+    ];
+    if factory_flags::workflow_overview_actions() {
+        items.push(
             MenuItem::new("Duplicate")
                 .disabled(!snapshot.on_workflows)
                 .on_select(store::duplicate_selected_overview_workflow),
-            MenuItem::new("Version History…")
-                .disabled(!snapshot.on_workflow_editor)
-                .on_select(store::toggle_workflow_editor_history),
-            MenuItem::separator(),
-            from_modules_header(),
-            MenuItem::new("Post Update to Chat").disabled(true),
-        ],
-    )
+        );
+    }
+    items.extend([
+        MenuItem::new("Version History…")
+            .disabled(!snapshot.on_workflow_editor)
+            .on_select(store::toggle_workflow_editor_history),
+        MenuItem::separator(),
+        from_modules_header(),
+        MenuItem::new("Post Update to Chat").disabled(true),
+    ]);
+    MenuItem::submenu("Workflow", items)
 }
 
 fn run_menu(snapshot: &MenuSnapshot) -> MenuItem {
@@ -374,48 +382,52 @@ fn run_menu(snapshot: &MenuSnapshot) -> MenuItem {
     } else {
         "Pause"
     };
-    MenuItem::submenu(
-        "Run",
-        [
-            MenuItem::new("Ad-hoc Run")
-                .shortcut("mod+r")
-                .disabled(!snapshot.has_projects)
-                .on_select(open_ad_hoc_run),
-            MenuItem::new("Ad-hoc Run with Inputs…")
-                .shortcut("mod+shift+r")
-                .disabled(true),
-            MenuItem::new("Start Next Queued Issue")
-                .shortcut("alt+mod+enter")
-                .disabled(!snapshot.has_queued_issues)
-                .on_select(store::start_next_queued_issue),
-            MenuItem::separator(),
+    let mut items = vec![
+        MenuItem::new("Ad-hoc Run")
+            .shortcut("mod+r")
+            .disabled(!snapshot.has_projects)
+            .on_select(open_ad_hoc_run),
+        MenuItem::new("Ad-hoc Run with Inputs…")
+            .shortcut("mod+shift+r")
+            .disabled(true),
+        MenuItem::new("Start Next Queued Issue")
+            .shortcut("alt+mod+enter")
+            .disabled(!snapshot.has_queued_issues)
+            .on_select(store::start_next_queued_issue),
+        MenuItem::separator(),
+    ];
+    if factory_flags::run_pause() {
+        items.push(
             MenuItem::new(pause_label)
                 .shortcut("mod+.")
                 .disabled(!snapshot.can_pause_run)
                 .on_select(store::toggle_pause_workflow_run),
-            MenuItem::new("Stop")
-                .shortcut("mod+shift+.")
-                .disabled(!snapshot.can_stop_run)
-                .on_select(stop_active_run),
-            MenuItem::new("Retry Failed Step")
-                .shortcut("alt+mod+r")
-                .disabled(true),
-            MenuItem::separator(),
-            MenuItem::new("Approve Step")
-                .shortcut("mod+enter")
-                .disabled(!snapshot.can_approve_step)
-                .on_select(approve_active_step),
-            MenuItem::new("Request Changes…").disabled(true),
-            MenuItem::separator(),
-            MenuItem::new("Run History")
-                .shortcut("mod+y")
-                .disabled(!snapshot.has_projects)
-                .on_select(open_run_history),
-            MenuItem::separator(),
-            from_modules_header(),
-            MenuItem::new("Set Run Budget…").disabled(true),
-        ],
-    )
+        );
+    }
+    items.extend([
+        MenuItem::new("Stop")
+            .shortcut("mod+shift+.")
+            .disabled(!snapshot.can_stop_run)
+            .on_select(stop_active_run),
+        MenuItem::new("Retry Failed Step")
+            .shortcut("alt+mod+r")
+            .disabled(true),
+        MenuItem::separator(),
+        MenuItem::new("Approve Step")
+            .shortcut("mod+enter")
+            .disabled(!snapshot.can_approve_step)
+            .on_select(approve_active_step),
+        MenuItem::new("Request Changes…").disabled(true),
+        MenuItem::separator(),
+        MenuItem::new("Run History")
+            .shortcut("mod+y")
+            .disabled(!snapshot.has_projects)
+            .on_select(open_run_history),
+        MenuItem::separator(),
+        from_modules_header(),
+        MenuItem::new("Set Run Budget…").disabled(true),
+    ]);
+    MenuItem::submenu("Run", items)
 }
 
 fn window_menu() -> MenuItem {
@@ -734,6 +746,38 @@ mod tests {
         let toggled = format!("{:?}", view_menu(&snap));
         assert!(toggled.contains("Show Sidebar"));
         assert!(toggled.contains("Exit Full Screen"));
+    }
+
+    #[test]
+    fn pause_and_workflow_file_actions_follow_their_build_flags() {
+        let mut snap = sample_snapshot();
+        snap.on_workflows = true;
+
+        let run = format!("{:?}", run_menu(&snap));
+        assert_eq!(run.contains("Pause"), factory_flags::run_pause(), "{run}");
+        assert!(run.contains("Stop"));
+
+        let overview_actions = factory_flags::workflow_overview_actions();
+        let file = format!("{:?}", file_menu(&snap));
+        assert_eq!(
+            file.contains("Import Workflow…"),
+            overview_actions,
+            "{file}"
+        );
+        assert_eq!(
+            file.contains("Export Workflow…"),
+            overview_actions,
+            "{file}"
+        );
+        assert!(file.contains("Close Window"));
+
+        let workflow = format!("{:?}", workflow_menu(&snap));
+        assert_eq!(
+            workflow.contains("Duplicate"),
+            overview_actions,
+            "{workflow}"
+        );
+        assert!(workflow.contains("Version History…"));
     }
 
     #[test]

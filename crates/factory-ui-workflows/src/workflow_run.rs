@@ -213,7 +213,7 @@ fn command_palette_bar(query: Signal<String>) -> impl IntoElement {
         )
         .child(dynamic(move || {
             let filter = query.get().trim().to_ascii_lowercase();
-            let commands: Vec<(&str, &str, fn())> = vec![
+            let mut commands: Vec<(&str, &str, fn())> = vec![
                 ("Switch to Output tab", "⌘1", || {
                     store::set_workflow_run_tab(RunDetailTab::Output);
                     store::set_workflow_run_command_palette_open(false);
@@ -226,15 +226,17 @@ fn command_palette_bar(query: Signal<String>) -> impl IntoElement {
                     store::set_workflow_run_tab(RunDetailTab::Coverage);
                     store::set_workflow_run_command_palette_open(false);
                 }),
-                ("Pause or Resume Run", "⌘.", || {
+            ];
+            if factory_flags::run_pause() {
+                commands.push(("Pause or Resume Run", "⌘.", || {
                     store::toggle_pause_workflow_run();
                     store::set_workflow_run_command_palette_open(false);
-                }),
-                ("Toggle Step Inspector", "⌥⌘I", || {
-                    store::toggle_workflow_run_inspector();
-                    store::set_workflow_run_command_palette_open(false);
-                }),
-            ];
+                }));
+            }
+            commands.push(("Toggle Step Inspector", "⌥⌘I", || {
+                store::toggle_workflow_run_inspector();
+                store::set_workflow_run_command_palette_open(false);
+            }));
 
             let mut list = view().flex_row().flex_wrap().gap(px(6.0));
             for (label, shortcut, action) in commands {

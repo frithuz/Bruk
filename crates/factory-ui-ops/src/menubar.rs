@@ -53,6 +53,8 @@ const POPOVER_HEADER_HEIGHT: f32 = 42.0;
 const POPOVER_ROW_HEIGHT: f32 = 58.0;
 const POPOVER_EMPTY_HEIGHT: f32 = 62.0;
 const POPOVER_FOOTER_HEIGHT: f32 = 108.0;
+/// One footer action row and the gap above it.
+const POPOVER_FOOTER_ROW_HEIGHT: f32 = 31.0;
 const POPOVER_MAX_ITEMS: usize = 6;
 
 /// Reactive snapshot driving the native macOS menu bar item and Dock badge.
@@ -144,34 +146,44 @@ pub fn install_menubar_and_attention_surfaces() {
 }
 
 fn build_tray(snap: &TraySnapshot) -> nsh_core::element::desktop::Tray {
-    let pause_label = if snap.all_agents_paused {
-        "Resume All Agents"
-    } else {
-        "Pause All Agents"
-    };
+    tray()
+        .icon(ImageSrc::svg_markup(snap.icon_svg()))
+        .tooltip(snap.tooltip())
+        .title(snap.title_runs())
+        .title_placement(TrayTitlePlacement::Right)
+        .menu(tray_menu_items(snap))
+        .on_click(|event| store::toggle_menubar_popover(event.bounds))
+}
+
+fn tray_menu_items(snap: &TraySnapshot) -> Vec<MenuItem> {
     let snooze_label = if snap.snoozed_minutes.is_some() {
         "Resume Notifications"
     } else {
         "Snooze Notifications for 1 Hour"
     };
 
-    tray()
-        .icon(ImageSrc::svg_markup(snap.icon_svg()))
-        .tooltip(snap.tooltip())
-        .title(snap.title_runs())
-        .title_placement(TrayTitlePlacement::Right)
-        .menu([
-            MenuItem::new("Open Inbox")
-                .shortcut("mod+i")
-                .on_select(store::open_inbox),
-            MenuItem::new(pause_label).on_select(store::toggle_pause_all_agents),
-            MenuItem::new(snooze_label).on_select(store::toggle_snooze_notifications),
-            MenuItem::separator(),
-            MenuItem::new("Show Bruk").on_select(|| main_window().focus()),
-            MenuItem::separator(),
-            MenuItem::new("Quit Bruk").role_like_quit().on_select(quit),
-        ])
-        .on_click(|event| store::toggle_menubar_popover(event.bounds))
+    let mut items = vec![
+        MenuItem::new("Open Inbox")
+            .shortcut("mod+i")
+            .on_select(store::open_inbox),
+    ];
+    // Pausing all agents only changes what the Inbox and menu bar show so far.
+    if factory_flags::run_pause() {
+        let pause_label = if snap.all_agents_paused {
+            "Resume All Agents"
+        } else {
+            "Pause All Agents"
+        };
+        items.push(MenuItem::new(pause_label).on_select(store::toggle_pause_all_agents));
+    }
+    items.extend([
+        MenuItem::new(snooze_label).on_select(store::toggle_snooze_notifications),
+        MenuItem::separator(),
+        MenuItem::new("Show Bruk").on_select(|| main_window().focus()),
+        MenuItem::separator(),
+        MenuItem::new("Quit Bruk").role_like_quit().on_select(quit),
+    ]);
+    items
 }
 
 trait MenuItemExt {
@@ -192,7 +204,16 @@ fn popover_height_for_count(pending_count: usize) -> f32 {
         let visible = pending_count.min(POPOVER_MAX_ITEMS) as f32;
         visible * POPOVER_ROW_HEIGHT + 8.0
     };
-    POPOVER_HEADER_HEIGHT + body + POPOVER_FOOTER_HEIGHT
+    POPOVER_HEADER_HEIGHT + body + popover_footer_height()
+}
+
+/// The footer's height, less the Pause All Agents row when the `run-pause` flag hides it.
+fn popover_footer_height() -> f32 {
+    if factory_flags::run_pause() {
+        POPOVER_FOOTER_HEIGHT
+    } else {
+        POPOVER_FOOTER_HEIGHT - POPOVER_FOOTER_ROW_HEIGHT
+    }
 }
 
 fn compute_popover_origin(anchor: Option<Bounds<Points>>, height: f32) -> Point<Points> {
@@ -503,6 +524,34 @@ fn popover_request_row(req: &AttentionRequest) -> impl IntoElement {
         .child(trailing)
 }
 
+fn popover_pause_agents_button() -> impl IntoElement {
+    button()
+        .test_id("menubar-pause-agents")
+        .accessibility_label("Pause All Agents")
+        .on_press(store::toggle_pause_all_agents)
+        .w_full()
+        .h(px(30.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .hover(|s| s.bg(palette::sidebar_hover_bg()))
+        .active(|s| s.opacity(0.8))
+        .child(
+            text(move || {
+                if store::inbox_state().all_agents_paused {
+                    "Resume All Agents".to_owned()
+                } else {
+                    "Pause All Agents".to_owned()
+                }
+            })
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette::text_primary()),
+        )
+}
+
 fn popover_footer_actions() -> impl IntoElement {
     view()
         .flex_shrink_0()
@@ -537,33 +586,7 @@ fn popover_footer_actions() -> impl IntoElement {
                         .text_color(palette::text_muted()),
                 ),
         )
-        .child(
-            button()
-                .test_id("menubar-pause-agents")
-                .accessibility_label("Pause All Agents")
-                .on_press(store::toggle_pause_all_agents)
-                .w_full()
-                .h(px(30.0))
-                .px(px(10.0))
-                .rounded(px(6.0))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .hover(|s| s.bg(palette::sidebar_hover_bg()))
-                .active(|s| s.opacity(0.8))
-                .child(
-                    text(move || {
-                        if store::inbox_state().all_agents_paused {
-                            "Resume All Agents".to_owned()
-                        } else {
-                            "Pause All Agents".to_owned()
-                        }
-                    })
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette::text_primary()),
-                ),
-        )
+        .child(when(factory_flags::run_pause, popover_pause_agents_button))
         .child(
             button()
                 .test_id("menubar-snooze-notifications")
@@ -657,10 +680,29 @@ mod tests {
     }
 
     #[test]
+    fn tray_menu_offers_pause_all_agents_only_with_the_run_pause_flag() {
+        let snap = TraySnapshot {
+            pending_count: 0,
+            any_overdue: false,
+            active_agents: 0,
+            all_agents_paused: false,
+            snoozed_minutes: None,
+        };
+        let menu = format!("{:?}", tray_menu_items(&snap));
+        assert_eq!(
+            menu.contains("Pause All Agents"),
+            factory_flags::run_pause(),
+            "{menu}"
+        );
+        assert!(menu.contains("Snooze Notifications for 1 Hour"));
+        assert!(menu.contains("Open Inbox"));
+    }
+
+    #[test]
     fn popover_height_scales_with_pending_count() {
         assert_eq!(
             popover_height_for_count(0),
-            POPOVER_HEADER_HEIGHT + POPOVER_EMPTY_HEIGHT + POPOVER_FOOTER_HEIGHT
+            POPOVER_HEADER_HEIGHT + POPOVER_EMPTY_HEIGHT + popover_footer_height()
         );
         assert!(popover_height_for_count(5) > popover_height_for_count(2));
         assert_eq!(popover_height_for_count(10), popover_height_for_count(6));

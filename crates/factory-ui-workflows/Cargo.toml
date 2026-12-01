@@ -10,6 +10,7 @@ doctest = false
 
 [dependencies]
 factory-config.workspace = true
+factory-flags.workspace = true
 factory-github.workspace = true
 factory-secrets.workspace = true
 factory-store.workspace = true

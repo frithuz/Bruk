@@ -19,17 +19,37 @@
 /// A group of functionality that a build can leave out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Flag {
-    /// Remote machines: the Machines view, its Preferences tab, and every entry point to them.
+    /// Remote machines: the Machines view, its Preferences tab, and every entry point to them,
+    /// including the Preferred runner choice in Project Settings.
     Machines,
+    /// Project Settings and Preferences options that are saved but that nothing acts on yet
+    /// (step timeout, loop attempts, monthly budget, CI approval, review before pull request,
+    /// workflow reloading, `.env.local`, host PATH, issue comments and verbose step logs).
+    PendingSettings,
+    /// Pausing and resuming a workflow run, and pausing all agents, which only change what the
+    /// views show so far.
+    RunPause,
+    /// The Workflows overview's Import, Export, Duplicate and Move to Draft/Publish actions and
+    /// its inline name and description editor, which only change the overview kept in memory so
+    /// far.
+    WorkflowOverviewActions,
 }
 
 impl Flag {
-    pub const ALL: &'static [Flag] = &[Self::Machines];
+    pub const ALL: &'static [Flag] = &[
+        Self::Machines,
+        Self::PendingSettings,
+        Self::RunPause,
+        Self::WorkflowOverviewActions,
+    ];
 
     /// The Cargo feature that turns this flag on.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Machines => "machines",
+            Self::PendingSettings => "pending-settings",
+            Self::RunPause => "run-pause",
+            Self::WorkflowOverviewActions => "workflow-overview-actions",
         }
     }
 
@@ -37,6 +57,9 @@ impl Flag {
     pub const fn compiled_in(self) -> bool {
         match self {
             Self::Machines => cfg!(feature = "machines"),
+            Self::PendingSettings => cfg!(feature = "pending-settings"),
+            Self::RunPause => cfg!(feature = "run-pause"),
+            Self::WorkflowOverviewActions => cfg!(feature = "workflow-overview-actions"),
         }
     }
 
@@ -56,6 +79,21 @@ impl Flag {
 /// Whether the Machines functionality is reachable in this build.
 pub fn machines() -> bool {
     Flag::Machines.enabled()
+}
+
+/// Whether the settings nothing acts on yet are offered in this build.
+pub fn pending_settings() -> bool {
+    Flag::PendingSettings.enabled()
+}
+
+/// Whether workflow runs and agents can be paused in this build.
+pub fn run_pause() -> bool {
+    Flag::RunPause.enabled()
+}
+
+/// Whether the Workflows overview offers Import, Export, Duplicate, draft and inline edits.
+pub fn workflow_overview_actions() -> bool {
+    Flag::WorkflowOverviewActions.enabled()
 }
 
 /// Process-wide flag overrides, so UI tests can cover flagged functionality in default builds.
@@ -126,8 +164,25 @@ mod tests {
     #[test]
     fn flags_follow_their_cargo_features() {
         assert_eq!(Flag::Machines.compiled_in(), cfg!(feature = "machines"));
+        assert_eq!(
+            Flag::PendingSettings.compiled_in(),
+            cfg!(feature = "pending-settings")
+        );
+        assert_eq!(Flag::RunPause.compiled_in(), cfg!(feature = "run-pause"));
+        assert_eq!(
+            Flag::WorkflowOverviewActions.compiled_in(),
+            cfg!(feature = "workflow-overview-actions")
+        );
         for flag in Flag::ALL {
             assert_eq!(flag.enabled(), flag.compiled_in(), "{}", flag.name());
+        }
+    }
+
+    #[test]
+    fn all_lists_every_flag_in_declaration_order() {
+        // Test overrides are indexed by a flag's discriminant.
+        for (index, flag) in Flag::ALL.iter().enumerate() {
+            assert_eq!(*flag as usize, index, "{}", flag.name());
         }
     }
 }

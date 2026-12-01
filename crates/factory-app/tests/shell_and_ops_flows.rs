@@ -337,6 +337,15 @@ fn machines_stay_unreachable_without_the_machines_build_flag() {
         assert!(app.screen().shows("Issues resolved"));
         assert!(!app.screen().shows("Add Machine..."));
 
+        // Project Settings offers no runner to prefer.
+        app.press_key("mod+shift+,").unwrap();
+        app.wait_for("api-gateway · Issues & intake").unwrap();
+        app.press("id:ps-tab-agents-limits").unwrap();
+        app.wait_for("Sandbox mode").unwrap();
+        assert!(!app.screen().shows("Sandbox & runners"));
+        assert!(!app.screen().shows("Preferred runner"));
+        assert!(!app.screen().shows("Mac Studio"));
+
         // Preferences has no Machines tab and does not offer Machines as a landing view.
         app.press_key("mod+,").unwrap();
         app.wait_for("id:prefs-tab-modules").unwrap();
@@ -351,6 +360,47 @@ fn machines_stay_unreachable_without_the_machines_build_flag() {
     let app = start_with_db(temp.path().join("fresh.db"));
     assert!(app.screen().shows("Configure Providers…"));
     assert!(!app.screen().matches("id:dashboard-empty-machines").unwrap());
+}
+
+#[test]
+fn run_pause_controls_stay_hidden_without_the_run_pause_build_flag() {
+    // Flags are fixed per build, so there is nothing to hide when the feature is compiled in.
+    if Flag::RunPause.compiled_in() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+
+    {
+        let mut app = start_with_demo_db(temp.path().join("demo.db"));
+
+        // The Inbox has no Pause All Agents button.
+        app.press_key("mod+i").unwrap();
+        app.wait_for("Blocking a run · oldest first").unwrap();
+        assert!(!app.screen().matches("id:inbox-pause-all").unwrap());
+        assert!(!app.screen().shows("Pause All Agents"));
+
+        // The run view keeps Stop but has no Pause button, Run › Pause (⌘.) is gone, and the
+        // command palette offers no pause.
+        app.press("id:sidebar-workflow-1-release-prep").unwrap();
+        app.wait_for("api-gateway · Run #42").unwrap();
+        assert!(app.screen().matches("id:wf-header-stop").unwrap());
+        assert!(!app.screen().matches("id:wf-header-pause").unwrap());
+        let _ = app.press_key("mod+.");
+        app.idle(std::time::Duration::from_millis(200)).unwrap();
+        assert!(app.screen().shows("Running · step 3 of 5"));
+        app.press("id:wf-header-search").unwrap();
+        app.wait_for("Switch to Diff tab").unwrap();
+        assert!(!app.screen().shows("Pause or Resume Run"));
+    }
+
+    // The menu bar popover has no Pause All Agents row either.
+    let popover_db = temp.path().join("popover.db");
+    enable_demo_mode_in_db(&popover_db);
+    let mut app = start_menubar_popover(popover_db);
+    app.wait_for("Waiting on you · 5").unwrap();
+    assert!(app.screen().shows("Snooze Notifications for 1 Hour"));
+    assert!(!app.screen().matches("id:menubar-pause-agents").unwrap());
+    assert!(!app.screen().shows("Pause All Agents"));
 }
 
 #[test]
@@ -374,7 +424,6 @@ fn menubar_popover_handles_quick_answers_and_opens_inbox_in_primary_window() {
     assert!(app.screen().shows("Review before pull request"));
     assert!(app.screen().shows("Loop ran out of attempts"));
     assert!(app.screen().shows("Open Inbox"));
-    assert!(app.screen().shows("Pause All Agents"));
     assert!(app.screen().shows("Snooze Notifications for 1 Hour"));
 
     // Quick-answer the low-risk lint command directly from the menu bar popover.
@@ -382,13 +431,8 @@ fn menubar_popover_handles_quick_answers_and_opens_inbox_in_primary_window() {
     app.wait_for("Waiting on you · 4").unwrap();
     assert!(!app.screen().shows("Run npm run lint -- --fix"));
 
-    // Toggle Pause All Agents and Snooze Notifications from the popover footer.
-    app.press("id:menubar-pause-agents").unwrap();
-    app.wait_for("Agents paused").unwrap();
-    assert!(app.screen().shows("Resume All Agents"));
-    app.press("id:menubar-pause-agents").unwrap();
-    app.wait_for("3 agents working").unwrap();
-
+    // Snooze Notifications from the popover footer (Pause All Agents sits behind the `run-pause`
+    // flag; see `flagged_controls_flows.rs`).
     app.press("id:menubar-snooze-notifications").unwrap();
     app.wait_for("Snoozed (60 min) — Resume").unwrap();
 
@@ -423,7 +467,6 @@ fn inbox_view_renders_reference_layout_and_interactive_flows() {
     assert!(app.screen().shows("Permissions"));
     assert!(app.screen().shows("Questions"));
     assert!(app.screen().shows("Reviews"));
-    assert!(app.screen().shows("Pause All Agents"));
     assert!(app.screen().shows("Loop ran out of attempts"));
     assert!(app.screen().shows("Review before the pull request"));
     assert!(app.screen().shows("Claude has a question"));

@@ -277,7 +277,7 @@ task package:universal # Build a universal (arm64 + x86_64) macOS .app bundle
 
 ### Build flags
 
-Work that is not ready to ship sits behind build flags declared in `crates/factory-flags` (currently `machines`, plus `unreleased` for all of them). Flags are Cargo features and are off by default, so `task package` and release builds hide the flagged areas. `task run` turns `unreleased` on; override it with `BRUK_FEATURES`:
+Work that is not ready to ship sits behind build flags declared in `crates/factory-flags` (currently `machines`, `pending-settings` for settings nothing acts on yet, `run-pause` for pausing runs and agents, and `workflow-overview-actions` for the Workflows overview's Import, Export, Duplicate and draft actions, plus `unreleased` for all of them). Flags are Cargo features and are off by default, so `task package` and release builds hide the flagged areas. `task run` turns `unreleased` on; override it with `BRUK_FEATURES`:
 
 ```sh
 BRUK_FEATURES= task run                               # exactly what a release ships
