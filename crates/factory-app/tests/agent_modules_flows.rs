@@ -2128,7 +2128,11 @@ fn deleting_a_chat_mid_reply_keeps_its_worktree_until_the_turn_ends_and_counts_w
     let listed = git(&repo_dir, &["worktree", "list"]);
     assert_eq!(listed.lines().count(), 1, "{listed}");
 
-    // What the reply used still counts, under the deleted chat.
+    // What the reply used still counts, under the deleted chat. The turn's last events, which say
+    // what it used, reach the store a moment after the turn ends, so its folder can go first.
+    wait_until(&mut app, "the reply's usage to be recorded", || {
+        !db.list_chat_usage().unwrap().is_empty()
+    });
     let usage = db.list_chat_usage().unwrap();
     assert_eq!(usage.len(), 1, "{usage:?}");
     assert_eq!((usage[0].tokens, usage[0].turns), (12, 1));
