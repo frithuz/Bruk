@@ -5,12 +5,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
-    io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -26,7 +25,7 @@ use factory_config::{
     mcp::{McpOrigin, McpProblem, load_project_mcp},
 };
 use factory_github::github_intake::{
-    GitHubAuth, add_github_issue_label, comment_on_github_issue, disable_gh_debug_output,
+    GH_DEBUG_ENV_VARS, GitHubAuth, add_github_issue_label, comment_on_github_issue,
     remove_github_issue_label, resolve_gh_binary,
 };
 use factory_module_api::CancelToken;
@@ -35,9 +34,9 @@ use factory_secrets::{
     SecretResolver, SecretsCache,
 };
 use factory_types::{
-    DiffFileChange, ExitField, ExitOperator, IssueSourceAuthMode, LoopExhaustedAction,
-    LoopRepeatMode, ProjectId, ProjectSandboxMode, ProviderKind, format_cost_cents,
-    format_dollars_cents, terminate_process_tree,
+    ChildCommand, ChildError, ChildOutput, DiffFileChange, ExitField, ExitOperator,
+    IssueSourceAuthMode, LoopExhaustedAction, LoopRepeatMode, ProjectId, ProjectSandboxMode,
+    ProviderKind, format_cost_cents, format_dollars_cents,
 };
 use factory_workflows::{
     definitions::{
@@ -66,6 +65,13 @@ pub use factory_modules::{AgentModules, PermissionAnswer, PermissionPrompt, Prom
 /// The folder of a run's runtime directory (`runs/<run_id>`) its isolated worktree is checked
 /// out in.
 pub const RUN_WORKTREE_DIR: &str = "worktree";
+
+/// How long the `git push` that opens a pull request may take. It waits on the remote, and one
+/// that stops answering would otherwise hold the run until someone stops it.
+const GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How long `gh pr create` may take, for the same reason as [`GIT_PUSH_TIMEOUT`].
+const GH_PR_CREATE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
 /// Errors produced by workflow runner setup or execution.
 #[derive(Debug, Error)]
@@ -162,7 +168,6 @@ struct GateSlot {
 
 struct ControlShared {
     stopped: AtomicBool,
-    active_child_pid: AtomicU32,
     cancel: CancellationToken,
     /// Cancelled on Stop: stops an agent module session that is still starting.
     agent_cancel: CancelToken,
@@ -191,7 +196,6 @@ impl RunControlHandle {
         Self {
             shared: Arc::new(ControlShared {
                 stopped: AtomicBool::new(false),
-                active_child_pid: AtomicU32::new(0),
                 cancel: CancellationToken::new(),
                 agent_cancel: CancelToken::new(),
                 gate: Mutex::new(GateSlot::default()),
@@ -213,17 +217,14 @@ impl RunControlHandle {
         &self.shared.agent_cancel
     }
 
-    /// Requests cancellation, terminates the active child process if running, kills any in-flight
-    /// secret manager subprocesses, stops an agent module session that is starting (the running
-    /// step cancels its turn), and unblocks gates.
+    /// Requests cancellation and unblocks gates. The running step's process (a shell step, or the
+    /// `git` and `gh` calls that open a pull request) and any in-flight secret manager
+    /// subprocesses are stopped with everything they started, and an agent module session that
+    /// is starting is stopped (the running step cancels its turn).
     pub fn stop(&self) {
         self.shared.stopped.store(true, Ordering::SeqCst);
         self.shared.cancel.cancel();
         self.shared.agent_cancel.cancel();
-        let pid = self.shared.active_child_pid.swap(0, Ordering::SeqCst);
-        if pid > 0 {
-            terminate_process_tree(pid);
-        }
         let mut guard = self.shared.gate.lock().expect("gate mutex poisoned");
         guard.decision = Some(GateDecision::Stop);
         self.shared.gate_cv.notify_all();
@@ -302,14 +303,6 @@ impl RunControlHandle {
             .expect("steering mutex poisoned");
         let later = std::mem::replace(&mut *q, notes);
         q.extend(later);
-    }
-
-    fn set_active_pid(&self, pid: u32) {
-        self.shared.active_child_pid.store(pid, Ordering::SeqCst);
-    }
-
-    fn clear_active_pid(&self) {
-        self.shared.active_child_pid.store(0, Ordering::SeqCst);
     }
 
     /// Marks `gate_id` as pending and discards any stale decision. Must be called before the
@@ -1427,49 +1420,39 @@ fn execute_shell_step(
             (cursor.request.project_env.clone(), BTreeSet::new())
         };
 
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
+    // Its own session and process group, so Stop and quitting end what the command started too,
+    // and a command that would prompt on the terminal Bruk was started from fails instead.
+    let mut command = ChildCommand::new("/bin/sh")
+        .arg("-c")
         .arg(&rendered_cmd)
-        .current_dir(cursor.working_dir);
+        .current_dir(cursor.working_dir)
+        .new_session();
     for key in &shell_env_remove {
-        cmd.env_remove(key);
+        command = command.env_remove(key);
     }
-    cmd.envs(&shell_env)
-        .envs(&step_env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| RunnerError::Process(format!("failed to run shell command: {err}")))?;
-    cursor.control.set_active_pid(child.id());
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stderr_handle = std::thread::spawn(move || {
-        let mut lines = Vec::new();
-        if let Some(pipe) = stderr_pipe {
-            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                lines.push(line);
-            }
+    let command = command.envs(&shell_env).envs(&step_env);
+    let output = match command.run_cancellable(&|| cursor.control.is_stopped()) {
+        Ok(output) => output,
+        Err(ChildError::Cancelled) => return Err(RunnerError::Stopped),
+        Err(err) => {
+            return Err(RunnerError::Process(format!(
+                "failed to run shell command: {err}"
+            )));
         }
-        lines
-    });
-
-    let mut stdout_lines = Vec::new();
-    if let Some(pipe) = stdout_pipe {
-        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-            stdout_lines.push(line);
-        }
+    };
+    if output.output_incomplete {
+        log::warn!(
+            "workflow.step.shell_output_incomplete run_id={} step_index={} step={:?} reason=pipes_held_open_after_exit",
+            cursor.request.run_id,
+            step_index,
+            step.name,
+        );
     }
-
-    let status = wait_child_with_cancel(&mut child, cursor.control)?;
-    cursor.control.clear_active_pid();
-    let stderr_lines = stderr_handle.join().unwrap_or_default();
     let duration_ms = started.elapsed().as_millis() as u64;
+    let stdout_lines = output_lines(&output.stdout);
+    let stderr_lines = output_lines(&output.stderr);
 
-    let exit_code = status.code().unwrap_or(-1);
+    let exit_code = output.status.code().unwrap_or(-1);
     let redacted_stdout_lines: Vec<String> = stdout_lines
         .iter()
         .map(|l| cursor.redactor.redact(l))
@@ -2062,55 +2045,24 @@ fn execute_open_pr(
     });
 
     let resolved_auth = cursor.resolve_github_auth_for_step()?;
-    let pr_result = match resolve_gh_binary(cursor.request.path_env.as_deref())
-        .map_err(|err| err.to_string())
-        .and_then(|gh_bin| push_run_branch_for_pr(cursor, &title).map(|branch| (gh_bin, branch)))
-    {
-        Ok((gh_bin, branch)) => {
-            let mut cmd = Command::new(gh_bin);
-            disable_gh_debug_output(&mut cmd);
-            cmd.current_dir(cursor.working_dir)
-                .stdin(Stdio::null())
-                .env("GH_PROMPT_DISABLED", "1")
-                .args([
-                    "pr", "create", "--head", &branch, "--title", &title, "--body", &body,
-                ]);
-            let base = cursor.request.default_branch.trim();
-            if !base.is_empty() {
-                cmd.args(["--base", base]);
-            }
-            if step.draft.unwrap_or(cursor.request.open_prs_as_draft) {
-                cmd.arg("--draft");
-            }
-            if let Some(GitHubAuth::PersonalToken(tok)) = resolved_auth.as_ref() {
-                cmd.env("GH_TOKEN", tok);
-            }
-            cmd.output()
-                .map_err(|err| {
-                    RunnerError::Process(
-                        cursor
-                            .redactor
-                            .redact(&format!("failed to run gh pr create: {err}")),
-                    )
-                })
-                .and_then(|out| {
-                    if out.status.success() {
-                        Ok(cursor
-                            .redactor
-                            .redact(String::from_utf8_lossy(&out.stdout).trim()))
-                    } else {
-                        Err(RunnerError::Process(
-                            cursor
-                                .redactor
-                                .redact(String::from_utf8_lossy(&out.stderr).trim()),
-                        ))
-                    }
-                })
-        }
-        Err(err) => Err(RunnerError::Process(cursor.redactor.redact(&err))),
-    };
+    let pr_result = create_pull_request(cursor, step, &title, &body, resolved_auth.as_ref())
+        .map(|url| cursor.redactor.redact(&url))
+        .map_err(|err| cursor.redactor.redact(&err));
 
     let duration_ms = started.elapsed().as_millis() as u64;
+    if pr_result.is_err() && cursor.control.is_stopped() {
+        let _ = cursor.tx.send(RunnerEvent::StepFinished {
+            step_index,
+            status: RunStepStatus::Stopped,
+            duration_ms,
+            output_preview: String::new(),
+            tokens_used: 0,
+            cost_cents: 0,
+            cost_is_estimate: false,
+        });
+        return Err(RunnerError::Stopped);
+    }
+    let pr_result = pr_result.map_err(RunnerError::Process);
     match pr_result {
         Ok(url) => {
             record_step_outputs(ctx, &step.id, 0, &url, "", &url);
@@ -2144,12 +2096,59 @@ fn execute_open_pr(
     }
 }
 
+/// Pushes the run's branch and opens the pull request with `gh pr create`, returning what `gh`
+/// printed (the pull request's URL), or why it couldn't, unredacted. Stopping the run ends
+/// whichever call is running, and the two that wait on GitHub have deadlines.
+fn create_pull_request(
+    cursor: &ExecutionCursor<'_>,
+    step: &OpenPullRequestStepDef,
+    title: &str,
+    body: &str,
+    auth: Option<&GitHubAuth>,
+) -> Result<String, String> {
+    let gh_bin =
+        resolve_gh_binary(cursor.request.path_env.as_deref()).map_err(|err| err.to_string())?;
+    let branch = push_run_branch_for_pr(cursor, title)?;
+    let mut command = ChildCommand::new(gh_bin)
+        .current_dir(cursor.working_dir)
+        .env("GH_PROMPT_DISABLED", "1")
+        .args([
+            "pr", "create", "--head", &branch, "--title", title, "--body", body,
+        ])
+        .timeout(GH_PR_CREATE_TIMEOUT)
+        .new_session();
+    for var in GH_DEBUG_ENV_VARS {
+        command = command.env_remove(var);
+    }
+    let base = cursor.request.default_branch.trim();
+    if !base.is_empty() {
+        command = command.args(["--base", base]);
+    }
+    if step.draft.unwrap_or(cursor.request.open_prs_as_draft) {
+        command = command.arg("--draft");
+    }
+    if let Some(GitHubAuth::PersonalToken(tok)) = auth {
+        command = command.env("GH_TOKEN", tok);
+    }
+    let output = command
+        .run_cancellable(&|| cursor.control.is_stopped())
+        .map_err(|err| format!("failed to run gh pr create: {err}"))?;
+    if output.success() {
+        Ok(output.stdout_text().trim().to_owned())
+    } else {
+        Err(output.stderr_text().trim().to_owned())
+    }
+}
+
 /// Gets the run's branch onto `origin` so `gh pr create` has a head to open the pull request
 /// from, and returns the branch name. In the run's own worktree, outstanding changes (the diff
 /// the review gate approved) are committed first; the user's own checkout is never committed to.
+/// Stopping the run ends whichever `git` call is running.
 fn push_run_branch_for_pr(cursor: &ExecutionCursor<'_>, title: &str) -> Result<String, String> {
     let dir = cursor.working_dir;
-    let branch = run_git(dir, &["rev-parse", "--abbrev-ref", "HEAD"], None)?;
+    let stopped = || cursor.control.is_stopped();
+    let git = |args: &[&str]| git_output(git_command(dir, args).run_cancellable(&stopped), args);
+    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"])?;
     let base = cursor.request.default_branch.trim();
     if branch == "HEAD" || branch == base {
         return Err(format!(
@@ -2157,35 +2156,46 @@ fn push_run_branch_for_pr(cursor: &ExecutionCursor<'_>, title: &str) -> Result<S
              Settings, or check out a feature branch first."
         ));
     }
-    if cursor.is_isolated_worktree && !run_git(dir, &["status", "--porcelain"], None)?.is_empty() {
-        run_git(dir, &["add", "-A"], None)?;
-        run_git(dir, &["commit", "--quiet", "-m", title], None)?;
+    if cursor.is_isolated_worktree && !git(&["status", "--porcelain"])?.is_empty() {
+        git(&["add", "-A"])?;
+        git(&["commit", "--quiet", "-m", title])?;
     }
-    run_git(
-        dir,
-        &["push", "--quiet", "-u", "origin", &branch],
-        cursor.request.ssh_auth_sock.as_deref(),
-    )?;
+    let push_args = ["push", "--quiet", "-u", "origin", &branch];
+    let mut push = git_command(dir, &push_args).timeout(GIT_PUSH_TIMEOUT);
+    if let Some(sock) = cursor
+        .request
+        .ssh_auth_sock
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        push = push.env("SSH_AUTH_SOCK", sock);
+    }
+    git_output(push.run_cancellable(&stopped), &push_args)?;
     Ok(branch)
 }
 
-/// Runs `git` in `dir` without a terminal, returning trimmed stdout, or the end of stderr.
-fn run_git(dir: &Path, args: &[&str], ssh_auth_sock: Option<&str>) -> Result<String, String> {
-    let mut cmd = Command::new("git");
-    cmd.args(args)
+/// `git` with `args` in `dir`, in a session of its own so it can't prompt on a terminal.
+fn git_command(dir: &Path, args: &[&str]) -> ChildCommand {
+    ChildCommand::new("git")
+        .args(args)
         .current_dir(dir)
-        .stdin(Stdio::null())
-        .env("GIT_TERMINAL_PROMPT", "0");
-    if let Some(sock) = ssh_auth_sock.map(str::trim).filter(|s| !s.is_empty()) {
-        cmd.env("SSH_AUTH_SOCK", sock);
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .new_session()
+}
+
+/// Runs `git` in `dir` without a terminal, returning trimmed stdout, or the end of stderr.
+fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    git_output(git_command(dir, args).run(), args)
+}
+
+/// What a `git` call with `args` ended with: its trimmed stdout, or the end of its stderr.
+fn git_output(result: Result<ChildOutput, ChildError>, args: &[&str]) -> Result<String, String> {
+    let out = result.map_err(|err| format!("couldn't run git {}: {err}", args[0]))?;
+    if out.success() {
+        return Ok(out.stdout_text().trim().to_owned());
     }
-    let out = cmd
-        .output()
-        .map_err(|err| format!("couldn't run git {}: {err}", args[0]))?;
-    if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned());
-    }
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = out.stderr_text();
     let lines: Vec<&str> = stderr
         .lines()
         .map(str::trim)
@@ -2229,7 +2239,7 @@ fn discard_attempt_changes(cursor: &ExecutionCursor<'_>, lp: &LoopNodeDef, attem
     if !cursor.working_dir.join(".git").exists() {
         return;
     }
-    if let Err(err) = run_git(cursor.working_dir, &["checkout", "--", "."], None) {
+    if let Err(err) = run_git(cursor.working_dir, &["checkout", "--", "."]) {
         log::warn!(
             "workflow.loop.discard_failed run_id={} loop={} attempt={attempt} err={err}",
             cursor.request.run_id,
@@ -2294,7 +2304,6 @@ fn prepare_checkout(
     match run_git(
         &request.project_root,
         &["worktree", "add", "-b", &branch_name, &worktree_arg, "HEAD"],
-        None,
     ) {
         Ok(_) => {
             log::info!(
@@ -2893,26 +2902,13 @@ fn record_step_outputs(
         .insert(format!("{step_id}.output"), output.to_owned());
 }
 
-fn wait_child_with_cancel(
-    child: &mut Child,
-    control: &RunControlHandle,
-) -> Result<std::process::ExitStatus, RunnerError> {
-    loop {
-        if control.is_stopped() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(RunnerError::Stopped);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(err) => {
-                return Err(RunnerError::Process(format!(
-                    "failed waiting on child process: {err}"
-                )));
-            }
-        }
-    }
+/// A finished child's output as lines, with bytes that aren't UTF-8 replaced rather than ending
+/// the output there.
+fn output_lines(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::to_owned)
+        .collect()
 }
 
 fn truncate_for_prompt(raw: &str, max_chars: usize) -> String {
@@ -3313,14 +3309,13 @@ mod tests {
         assert!(!shown.contains(OLD) && !shown.contains(NEW), "{shown}");
     }
 
-    #[test]
-    fn open_pull_request_commits_the_worktree_pushes_the_branch_and_uses_gh_from_the_app_path() {
-        let temp = TempDir::new().unwrap();
-        let origin = temp.path().join("origin.git");
-        let repo = temp.path().join("repo");
-        fs::create_dir_all(&repo).unwrap();
+    /// A repository with one commit on `main` (see [`init_repo_with_commit`]), pushed to a bare
+    /// `origin` beside it. Returns the origin's path and the repository's.
+    fn repo_with_origin(root: &Path) -> (PathBuf, PathBuf) {
+        let origin = root.join("origin.git");
+        let repo = root.join("repo");
         git_ok(
-            temp.path(),
+            root,
             &[
                 "init",
                 "--quiet",
@@ -3330,18 +3325,19 @@ mod tests {
                 &origin.to_string_lossy(),
             ],
         );
-        git_ok(&repo, &["init", "--quiet", "-b", "main"]);
-        git_ok(&repo, &["config", "user.email", "test@example.com"]);
-        git_ok(&repo, &["config", "user.name", "Test"]);
-        git_ok(&repo, &["config", "commit.gpgsign", "false"]);
-        fs::write(repo.join("status.txt"), "broken\n").unwrap();
-        git_ok(&repo, &["add", "."]);
-        git_ok(&repo, &["commit", "--quiet", "-m", "init"]);
+        init_repo_with_commit(&repo);
         git_ok(
             &repo,
             &["remote", "add", "origin", &origin.to_string_lossy()],
         );
         git_ok(&repo, &["push", "--quiet", "-u", "origin", "main"]);
+        (origin, repo)
+    }
+
+    #[test]
+    fn open_pull_request_commits_the_worktree_pushes_the_branch_and_uses_gh_from_the_app_path() {
+        let temp = TempDir::new().unwrap();
+        let (origin, repo) = repo_with_origin(temp.path());
 
         let bin = temp.path().join("bin");
         let gh_log = temp.path().join("gh.log");
@@ -3813,5 +3809,204 @@ mod tests {
             assert!(!repo.join("marker.txt").exists());
             assert!(!runtime_root.join("worktree").exists());
         }
+    }
+
+    /// The most anything that should be prompt may take, generous for a loaded CI machine.
+    const PROMPTLY: Duration = Duration::from_secs(10);
+
+    fn alive(pid: u32) -> bool {
+        Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// Whether `pid` is gone within `PROMPTLY`.
+    fn gone(pid: u32) -> bool {
+        let deadline = Instant::now() + PROMPTLY;
+        while alive(pid) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    /// Waits for a script to write a pid to `path`.
+    fn read_pid(path: &Path) -> u32 {
+        let deadline = Instant::now() + PROMPTLY;
+        loop {
+            if let Ok(text) = fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse()
+            {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "no pid in {}", path.display());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn kill_stray(pid: u32) {
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    }
+
+    /// How step `step_index` finished, and its output preview.
+    fn step_finished(events: &[RunnerEvent], step_index: usize) -> Option<(RunStepStatus, String)> {
+        events.iter().find_map(|e| match e {
+            RunnerEvent::StepFinished {
+                step_index: index,
+                status,
+                output_preview,
+                ..
+            } if *index == step_index => Some((*status, output_preview.clone())),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_shell_step_ends_when_its_command_does_even_if_something_it_started_holds_its_output() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let runtime_root = temp.path().join("rt");
+        let req = tool_only_request(
+            &repo,
+            vec![shell_step(
+                "serve",
+                "sleep 60 & echo $! > sleeper.pid; echo started",
+            )],
+            runtime_root.clone(),
+        );
+
+        let started = Instant::now();
+        let events = run_to_end(req);
+        let elapsed = started.elapsed();
+        kill_stray(read_pid(&runtime_root.join("worktree/sleeper.pid")));
+
+        assert!(elapsed < PROMPTLY, "took {elapsed:?}");
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&events)
+        );
+        assert_eq!(
+            step_finished(&events, 0),
+            Some((RunStepStatus::Done, "started".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_shell_steps_output_that_isnt_utf8_is_kept_with_the_bad_bytes_replaced() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let req = tool_only_request(
+            &repo,
+            vec![shell_step(
+                "print",
+                r"printf 'a\377b\nnext\n'; printf 'e\377\n' >&2",
+            )],
+            temp.path().join("rt"),
+        );
+
+        let events = run_to_end(req);
+
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&events)
+        );
+        assert_eq!(
+            step_finished(&events, 0),
+            Some((
+                RunStepStatus::Done,
+                "a\u{fffd}b\nnext\ne\u{fffd}".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn stopping_a_run_stops_everything_its_shell_step_started() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let runtime_root = temp.path().join("rt");
+        let pid_file = runtime_root.join("worktree/sleeper.pid");
+        let req = tool_only_request(
+            &repo,
+            vec![
+                shell_step("wait", "sleep 60 & echo $! > sleeper.pid; wait"),
+                touch_marker_step().remove(0),
+            ],
+            runtime_root.clone(),
+        );
+
+        let started = Instant::now();
+        let events = run_with(req, |control, event| {
+            if matches!(event, RunnerEvent::StepStarted { step_index: 0, .. }) {
+                read_pid(&pid_file);
+                control.stop();
+            }
+        });
+        let sleeper = read_pid(&pid_file);
+
+        assert!(started.elapsed() < PROMPTLY);
+        assert_eq!(run_status(&events), Some(RunExecutionState::Stopped));
+        assert!(
+            gone(sleeper),
+            "the shell step's background process outlived Stop"
+        );
+        assert!(!runtime_root.join("worktree/marker.txt").exists());
+    }
+
+    #[test]
+    fn stopping_a_run_stops_a_pull_request_call_that_hangs() {
+        let temp = TempDir::new().unwrap();
+        let (_origin, repo) = repo_with_origin(temp.path());
+        let bin = temp.path().join("bin");
+        let pid_file = temp.path().join("gh-sleeper.pid");
+        write_fake_cli(
+            &bin,
+            "gh",
+            &format!(
+                "#!/bin/sh\nsleep 60 &\necho $! > '{}'\nwait\n",
+                pid_file.display()
+            ),
+        );
+        let mut req = tool_only_request(
+            &repo,
+            vec![WorkflowNodeDef::OpenPullRequest(OpenPullRequestStepDef {
+                id: "pr".to_owned(),
+                name: "Open PR".to_owned(),
+                title: "Fix status".to_owned(),
+                body: "Body".to_owned(),
+                draft: None,
+            })],
+            temp.path().join("rt"),
+        );
+        req.path_env = Some(bin.into_os_string());
+
+        let started = Instant::now();
+        let events = run_with(req, |control, event| {
+            if matches!(event, RunnerEvent::StepStarted { step_index: 0, .. }) {
+                read_pid(&pid_file);
+                control.stop();
+            }
+        });
+        let sleeper = read_pid(&pid_file);
+
+        assert!(started.elapsed() < PROMPTLY);
+        assert_eq!(run_status(&events), Some(RunExecutionState::Stopped));
+        assert_eq!(
+            step_finished(&events, 0).map(|(status, _)| status),
+            Some(RunStepStatus::Stopped)
+        );
+        assert!(gone(sleeper), "gh's background process outlived Stop");
     }
 }

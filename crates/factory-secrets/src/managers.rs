@@ -4,16 +4,14 @@
 
 use std::{
     collections::BTreeMap,
-    io::{Read, Write},
-    process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use factory_types::kill_process_tree;
+use factory_types::{ChildCommand, ChildError, ChildOutput};
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 use zeroize::Zeroize;
@@ -50,7 +48,8 @@ impl ManagerStatus {
     }
 }
 
-/// Cooperative cancellation token that immediately terminates registered child subprocesses.
+/// Cooperative cancellation token. A manager subprocess watches it while it runs and is stopped,
+/// with everything it started, within milliseconds of [`CancellationToken::cancel`].
 #[derive(Clone, Default)]
 pub struct CancellationToken {
     inner: Arc<CancellationInner>,
@@ -59,7 +58,6 @@ pub struct CancellationToken {
 #[derive(Default)]
 struct CancellationInner {
     cancelled: AtomicBool,
-    pids: Mutex<Vec<u32>>,
 }
 
 impl std::fmt::Debug for CancellationToken {
@@ -77,36 +75,10 @@ impl CancellationToken {
 
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::SeqCst);
-        let pids = {
-            let mut guard = self.inner.pids.lock().expect("cancel pids mutex poisoned");
-            std::mem::take(&mut *guard)
-        };
-        for pid in pids {
-            kill_process_tree(pid);
-        }
     }
 
     pub fn is_cancelled(&self) -> bool {
         self.inner.cancelled.load(Ordering::SeqCst)
-    }
-
-    pub fn register_pid(&self, pid: u32) {
-        if self.is_cancelled() {
-            kill_process_tree(pid);
-            return;
-        }
-        let mut guard = self.inner.pids.lock().expect("cancel pids mutex poisoned");
-        if self.is_cancelled() {
-            drop(guard);
-            kill_process_tree(pid);
-        } else {
-            guard.push(pid);
-        }
-    }
-
-    pub fn unregister_pid(&self, pid: u32) {
-        let mut guard = self.inner.pids.lock().expect("cancel pids mutex poisoned");
-        guard.retain(|&p| p != pid);
     }
 }
 
@@ -217,23 +189,17 @@ impl OnePasswordManager {
         }
     }
 
-    fn build_op_command(&self, args: &[&str]) -> Result<Command, SecretFailure> {
-        let mut cmd = Command::new(self.binary());
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+    fn build_op_command(&self, args: &[&str]) -> Result<ChildCommand, SecretFailure> {
+        let cmd = ChildCommand::new(self.binary());
 
         match self.config.auth_mode {
             OnePasswordAuthMode::ServiceAccount => {
                 // NEVER pass --account in Service Account mode.
-                cmd.env_remove("OP_CONNECT_HOST")
+                let cmd = cmd
+                    .env_remove("OP_CONNECT_HOST")
                     .env_remove("OP_CONNECT_TOKEN")
-                    .env_remove("OP_ACCOUNT");
-                for (key, _) in std::env::vars() {
-                    if key.starts_with("OP_SESSION_") {
-                        cmd.env_remove(key);
-                    }
-                }
+                    .env_remove("OP_ACCOUNT")
+                    .env_remove_prefix("OP_SESSION_");
                 let secret_id = self
                     .config
                     .service_account_secret_id
@@ -265,21 +231,22 @@ impl OnePasswordManager {
                         });
                     }
                 };
-                cmd.env("OP_SERVICE_ACCOUNT_TOKEN", token.expose_secret());
-                cmd.args(args);
+                Ok(cmd
+                    .env("OP_SERVICE_ACCOUNT_TOKEN", token.expose_secret())
+                    .args(args))
             }
             OnePasswordAuthMode::DesktopApp => {
-                cmd.env_remove("OP_SERVICE_ACCOUNT_TOKEN")
+                let mut cmd = cmd
+                    .env_remove("OP_SERVICE_ACCOUNT_TOKEN")
                     .env_remove("OP_CONNECT_HOST")
                     .env_remove("OP_CONNECT_TOKEN");
                 let account = self.config.desktop_account.trim();
                 if !account.is_empty() {
-                    cmd.args(["--account", account]);
+                    cmd = cmd.args(["--account", account]);
                 }
-                cmd.args(args);
+                Ok(cmd.args(args))
             }
         }
-        Ok(cmd)
     }
 
     /// Tests a single `op://` reference via `op read`, verifying it resolves to a non-empty value
@@ -314,7 +281,7 @@ impl OnePasswordManager {
         cancel: &CancellationToken,
     ) -> Result<SecretString, SecretFailure> {
         let cmd = self.build_op_command(&["read", "--no-newline", reference])?;
-        let out = run_subprocess(cmd, None, self.timeout(), cancel, &self.id, self.binary())?;
+        let out = run_subprocess(cmd, self.timeout(), cancel, &self.id, self.binary())?;
         if out.success {
             let mut text = out.stdout;
             let secret = SecretString::from(text.clone());
@@ -339,7 +306,7 @@ impl SecretManager for OnePasswordManager {
             Err(SecretFailure::ManagerLocked { .. }) => return ManagerStatus::Locked,
             Err(err) => return ManagerStatus::AuthFailed(err.short_message()),
         };
-        match run_subprocess(cmd, None, self.timeout(), cancel, &self.id, self.binary()) {
+        match run_subprocess(cmd, self.timeout(), cancel, &self.id, self.binary()) {
             Ok(out) if out.success => {
                 log::info!("secrets.manager.status manager={} status=ready", self.id);
                 ManagerStatus::Ready
@@ -451,8 +418,7 @@ impl SecretManager for OnePasswordManager {
         };
 
         let out = match run_subprocess(
-            cmd,
-            Some(template.as_bytes()),
+            cmd.stdin_bytes(template.as_bytes()),
             self.timeout(),
             cancel,
             &self.id,
@@ -820,21 +786,22 @@ impl CommandSecretManager {
                 detail,
             })?;
 
-        let mut cmd = Command::new(self.config.program.trim());
-        for arg in &self.config.args {
-            cmd.arg(arg.replace("{ref}", reference));
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for (env_name, secret_val) in auth_env {
-            cmd.env(env_name, secret_val.expose_secret());
-        }
+        let cmd = ChildCommand::new(self.config.program.trim())
+            .args(
+                self.config
+                    .args
+                    .iter()
+                    .map(|arg| arg.replace("{ref}", reference)),
+            )
+            .envs(
+                auth_env
+                    .iter()
+                    .map(|(env_name, secret_val)| (env_name, secret_val.expose_secret())),
+            );
 
         let timeout = Duration::from_secs(self.config.timeout_secs.max(1));
         let out = run_subprocess(
             cmd,
-            None,
             timeout,
             cancel,
             &self.config.id,
@@ -1027,8 +994,7 @@ struct SubprocessOutput {
 }
 
 fn run_subprocess(
-    mut cmd: Command,
-    stdin_bytes: Option<&[u8]>,
+    command: ChildCommand,
     timeout: Duration,
     cancel: &CancellationToken,
     manager_id: &str,
@@ -1038,92 +1004,42 @@ fn run_subprocess(
         return Err(SecretFailure::Cancelled);
     }
 
-    let mut child: Child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(SecretFailure::ManagerNotInstalled {
+    // Its own process group, so a timeout or cancellation also stops whatever the manager
+    // started, and reading its output stops shortly after it exits even if one of those still
+    // holds the pipes open.
+    let output = command
+        .timeout(timeout)
+        .run_cancellable(&|| cancel.is_cancelled())
+        .map_err(|err| match err {
+            ChildError::NotFound { .. } => SecretFailure::ManagerNotInstalled {
                 manager: manager_id.to_owned(),
                 binary: binary_name.to_owned(),
-            });
-        }
-        Err(err) => {
-            return Err(SecretFailure::ManagerAuthFailed {
+            },
+            ChildError::TimedOut { .. } => SecretFailure::TimedOut {
                 manager: manager_id.to_owned(),
-                detail: format!("failed to launch '{binary_name}': {err}"),
-            });
-        }
-    };
-
-    let pid = child.id();
-    cancel.register_pid(pid);
-
-    if let Some(bytes) = stdin_bytes {
-        let payload = bytes.to_vec();
-        if let Some(mut stdin) = child.stdin.take() {
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(&payload);
-            });
-        }
-    } else {
-        drop(child.stdin.take());
+                timeout_secs: timeout.as_secs(),
+            },
+            ChildError::Cancelled => SecretFailure::Cancelled,
+            ChildError::Spawn { source, .. } => SecretFailure::ManagerAuthFailed {
+                manager: manager_id.to_owned(),
+                detail: format!("failed to launch '{binary_name}': {source}"),
+            },
+            other => SecretFailure::ManagerAuthFailed {
+                manager: manager_id.to_owned(),
+                detail: format!("failed waiting on '{binary_name}': {other}"),
+            },
+        })?;
+    let ChildOutput {
+        status,
+        stdout: mut stdout_bytes,
+        stderr: stderr_bytes,
+        output_incomplete,
+    } = output;
+    if output_incomplete {
+        log::warn!(
+            "secrets.manager.output_incomplete manager={manager_id} reason=pipes_held_open_after_exit"
+        );
     }
-
-    let stdout_handle = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    });
-
-    let started = Instant::now();
-    let status = loop {
-        if cancel.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            cancel.unregister_pid(pid);
-            return Err(SecretFailure::Cancelled);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    cancel.unregister_pid(pid);
-                    return Err(SecretFailure::TimedOut {
-                        manager: manager_id.to_owned(),
-                        timeout_secs: timeout.as_secs(),
-                    });
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                cancel.unregister_pid(pid);
-                return Err(SecretFailure::ManagerAuthFailed {
-                    manager: manager_id.to_owned(),
-                    detail: format!("failed waiting on '{binary_name}': {err}"),
-                });
-            }
-        }
-    };
-    cancel.unregister_pid(pid);
-
-    let mut stdout_bytes = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
 
     let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
     stdout_bytes.zeroize();
@@ -1188,9 +1104,9 @@ impl ManagerRegistry {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    use std::{fs, time::Instant};
 
     use tempfile::TempDir;
 
@@ -1434,6 +1350,155 @@ exit 1"#,
         assert_eq!(
             res.get("valid-ref").unwrap().as_ref().unwrap_err(),
             &SecretFailure::Cancelled
+        );
+    }
+
+    /// The most anything that should be prompt may take, generous for a loaded CI machine.
+    #[cfg(unix)]
+    const PROMPTLY: Duration = Duration::from_secs(5);
+
+    #[cfg(unix)]
+    fn alive(pid: u32) -> bool {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// Whether `pid` is gone within `PROMPTLY`.
+    #[cfg(unix)]
+    fn gone(pid: u32) -> bool {
+        let deadline = Instant::now() + PROMPTLY;
+        while alive(pid) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    /// Waits for a script to write a pid to `path`.
+    #[cfg(unix)]
+    fn read_pid(path: &std::path::Path) -> u32 {
+        let deadline = Instant::now() + PROMPTLY;
+        loop {
+            if let Ok(text) = fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse()
+            {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "no pid in {}", path.display());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A Command Manager running `body`, which leaves the pid of a `sleep` it starts in the
+    /// background in `sleeper.pid` next to it.
+    #[cfg(unix)]
+    fn manager_with_sleeper(
+        temp: &TempDir,
+        body: &str,
+        timeout_secs: u64,
+    ) -> (CommandSecretManager, std::path::PathBuf) {
+        let pid_file = temp.path().join("sleeper.pid");
+        let script = write_script(
+            temp.path(),
+            "mgr",
+            &format!("sleep 30 &\necho $! > '{}'\n{body}", pid_file.display()),
+        );
+        let cfg = CommandManagerConfig {
+            id: "custom".to_owned(),
+            name: "Custom".to_owned(),
+            program: script.display().to_string(),
+            args: vec!["get".to_owned(), "{ref}".to_owned()],
+            timeout_secs,
+            auth_env: BTreeMap::new(),
+            not_found_pattern: None,
+            enabled: true,
+        };
+        let mgr = CommandSecretManager::new(cfg, Arc::new(MemoryStore::new()), "db1".to_owned());
+        (mgr, pid_file)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lookup_returns_once_the_manager_exits_even_if_something_it_started_holds_its_output() {
+        let temp = TempDir::new().unwrap();
+        let (mgr, pid_file) = manager_with_sleeper(&temp, "printf 'tok_value\\n'", 30);
+
+        let started = Instant::now();
+        let res = mgr.resolve(&["valid-ref"], &CancellationToken::new());
+        let elapsed = started.elapsed();
+        let sleeper = read_pid(&pid_file);
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-KILL", &sleeper.to_string()])
+            .status();
+
+        assert!(elapsed < PROMPTLY, "took {elapsed:?}");
+        assert_eq!(
+            res.get("valid-ref")
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "tok_value"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_a_lookup_stops_everything_the_manager_started() {
+        let temp = TempDir::new().unwrap();
+        let (mgr, pid_file) = manager_with_sleeper(&temp, "wait", 30);
+        let cancel = CancellationToken::new();
+        let canceller = {
+            let cancel = cancel.clone();
+            let pid_file = pid_file.clone();
+            std::thread::spawn(move || {
+                let sleeper = read_pid(&pid_file);
+                cancel.cancel();
+                sleeper
+            })
+        };
+
+        let started = Instant::now();
+        let res = mgr.resolve(&["valid-ref"], &cancel);
+        let sleeper = canceller.join().unwrap();
+
+        assert!(started.elapsed() < PROMPTLY);
+        assert_eq!(
+            res.get("valid-ref").unwrap().as_ref().unwrap_err(),
+            &SecretFailure::Cancelled
+        );
+        assert!(
+            gone(sleeper),
+            "the manager's background process outlived it"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lookup_that_times_out_stops_everything_the_manager_started() {
+        let temp = TempDir::new().unwrap();
+        let (mgr, pid_file) = manager_with_sleeper(&temp, "wait", 1);
+
+        let started = Instant::now();
+        let res = mgr.resolve(&["valid-ref"], &CancellationToken::new());
+        let sleeper = read_pid(&pid_file);
+
+        assert!(started.elapsed() < PROMPTLY);
+        assert_eq!(
+            res.get("valid-ref").unwrap().as_ref().unwrap_err(),
+            &SecretFailure::TimedOut {
+                manager: "custom".to_owned(),
+                timeout_secs: 1,
+            }
+        );
+        assert!(
+            gone(sleeper),
+            "the manager's background process outlived it"
         );
     }
 }
