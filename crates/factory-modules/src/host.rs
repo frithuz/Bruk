@@ -1,13 +1,14 @@
-//! The module host: loading modules, their lifecycle, and calls into their agents that aren't
-//! sessions (status, settings, installing, signing in).
+//! The module host: loading modules, their lifecycle (turning them on and off included), and
+//! calls into them that aren't sessions (status, settings pages and panes, installing, signing
+//! in).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
@@ -16,7 +17,7 @@ use std::{
 use factory_config::bruk_home::BrukHome;
 use factory_module_api::{
     AgentProviderId, CancelToken, Capability, HostInfo, HostServices, Module, ModuleContext,
-    ModuleError, ModuleId, ModuleManifest, ProgressSink,
+    ModuleError, ModuleId, ModuleManifest, ModuleSettingsHandler, ProgressSink,
     agent::{
         AgentDescriptor, AgentProvider, AgentStatus, AuthEventSink, AuthStatus, InstallRequest,
         InstallStatus, SignInRequest,
@@ -36,7 +37,7 @@ use crate::{
     log::{ActiveRedactors, HostLogService},
     notification::{HostNotificationService, NotificationCenter, NotificationSink, SetupItem},
     process::{HostProcessService, ProcessTracker},
-    secrets::HostSecretsService,
+    secrets::{HostSecretsService, PickedSecrets},
     session::SessionInner,
     settings::{MemorySettings, ModuleSettings, SettingsBackend, SqliteSettings},
     sign_in::{self, BrowserOpener, SignInProgress, SignIns},
@@ -58,6 +59,7 @@ pub struct ModuleHostConfig {
     secret_namespace: String,
     transport: Option<Arc<dyn HttpTransport>>,
     sign_in_stop_grace: Duration,
+    picked_secrets: Option<Arc<dyn PickedSecrets>>,
 }
 
 impl ModuleHostConfig {
@@ -73,6 +75,7 @@ impl ModuleHostConfig {
             secret_namespace: "memory".to_owned(),
             transport: None,
             sign_in_stop_grace: sign_in::STOP_GRACE,
+            picked_secrets: None,
         }
     }
 
@@ -99,6 +102,14 @@ impl ModuleHostConfig {
     ) -> Self {
         self.secret_store = store;
         self.secret_namespace = namespace.into();
+        self
+    }
+
+    /// Where modules read the secrets of Bruk's that people picked for them (secret picker
+    /// fields). Without it, modules can't read picked secrets.
+    #[must_use]
+    pub fn with_picked_secrets(mut self, picked: Arc<dyn PickedSecrets>) -> Self {
+        self.picked_secrets = Some(picked);
         self
     }
 
@@ -139,6 +150,7 @@ pub(crate) struct Shared {
     /// Permission questions waiting for people, across sessions.
     pub(crate) permissions: Arc<PermissionBroker>,
     transport: Arc<dyn HttpTransport>,
+    picked_secrets: Option<Arc<dyn PickedSecrets>>,
 }
 
 impl Shared {
@@ -178,7 +190,8 @@ impl Shared {
             Arc::clone(&self.secret_store),
             self.secret_namespace.clone(),
             Arc::clone(&self.redactors),
-        );
+        )
+        .with_picked(self.picked_secrets.clone());
         let services = HostServices::unavailable()
             .with_process(Arc::new(Gated::new(Arc::new(process), gate.clone())))
             .with_storage(Arc::new(Gated::new(storage, gate.clone())))
@@ -195,6 +208,29 @@ impl Shared {
     }
 }
 
+/// Work in a module that turning it off waits for: sessions opening, installs, sign-ins and
+/// settings pane actions. Open sessions are counted from the host's list of them.
+#[derive(Default)]
+pub(crate) struct ModuleActivity {
+    busy: AtomicUsize,
+}
+
+/// One piece of [`ModuleActivity`], until it is dropped.
+pub(crate) struct Busy(Arc<ModuleActivity>);
+
+impl Busy {
+    fn new(activity: &Arc<ModuleActivity>) -> Self {
+        activity.busy.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(activity))
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.busy.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// An agent a loaded module provides.
 #[derive(Clone)]
 pub(crate) struct LoadedAgent {
@@ -203,11 +239,36 @@ pub(crate) struct LoadedAgent {
     /// Asked for once, when the module loaded.
     pub(crate) descriptor: AgentDescriptor,
     pub(crate) ctx: ModuleContext,
+    activity: Arc<ModuleActivity>,
 }
 
-struct LoadedModule {
+/// A module the host registered: on, or turned off in Preferences › Modules.
+struct ModuleEntry {
     manifest: ModuleManifest,
     module: Arc<dyn Module>,
+    ctx: ModuleContext,
+    activity: Arc<ModuleActivity>,
+    /// `None` while the module is off: it hasn't been initialised, or has been shut down.
+    running: Mutex<Option<Running>>,
+}
+
+/// What a module that is on contributes besides its agents.
+struct Running {
+    settings: Option<Arc<dyn ModuleSettingsHandler>>,
+}
+
+impl ModuleEntry {
+    fn is_on(&self) -> bool {
+        lock(&self.running).is_some()
+    }
+
+    fn provides(&self, provider: &str) -> bool {
+        self.manifest
+            .contributions
+            .agent_providers
+            .iter()
+            .any(|agent| agent.as_str() == provider)
+    }
 }
 
 /// A module the host didn't load, and why.
@@ -223,6 +284,24 @@ pub struct ModuleFailure {
 pub struct AgentInfo {
     pub module_id: ModuleId,
     pub descriptor: AgentDescriptor,
+}
+
+/// A module the host loaded, as Preferences › Modules lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModuleInfo {
+    pub manifest: ModuleManifest,
+    /// Whether it is on. A module is on until people turn it off.
+    pub enabled: bool,
+    /// What its agents say about themselves, while it is on. Its manifest lists their ids either
+    /// way.
+    pub agents: Vec<AgentDescriptor>,
+}
+
+impl ModuleInfo {
+    /// Whether the module has a settings pane (`settings.pane`).
+    pub fn has_settings_pane(&self) -> bool {
+        self.manifest.contributions.settings_pane
+    }
 }
 
 /// Which status request is the newest for each agent, so answers to older ones are dropped.
@@ -244,17 +323,30 @@ impl StatusGenerations {
     }
 }
 
+/// A module's settings pane, ready to be called.
+struct Pane {
+    ctx: ModuleContext,
+    handler: Arc<dyn ModuleSettingsHandler>,
+    _busy: Busy,
+}
+
 /// Loads Bruk's modules and stands between them and the rest of Bruk.
 ///
 /// The runner, chats and settings pages reach agents only through the host: it opens sessions
 /// ([`ModuleHost::open_session`]) and wraps them in Bruk's redaction and permission policy, and
 /// routes status, settings, install and sign-in calls to the module that provides each agent.
+/// Preferences › Modules lists the modules ([`ModuleHost::module_infos`]), turns them on and off
+/// ([`ModuleHost::set_module_enabled`]) and draws their settings panes
+/// ([`ModuleHost::module_settings_schema`]).
 /// Every call into a module may block; make them from worker threads, never the UI thread.
 pub struct ModuleHost {
     pub(crate) shared: Arc<Shared>,
-    modules: Vec<LoadedModule>,
+    modules: Vec<ModuleEntry>,
     failures: Vec<ModuleFailure>,
-    pub(crate) agents: BTreeMap<AgentProviderId, LoadedAgent>,
+    /// The agents of the modules that are on.
+    agents: RwLock<BTreeMap<AgentProviderId, LoadedAgent>>,
+    /// One module is turned on or off at a time.
+    toggling: Mutex<()>,
     status: Arc<StatusGenerations>,
     sign_ins: SignIns,
     pub(crate) sessions: Mutex<Vec<Weak<SessionInner>>>,
@@ -272,11 +364,17 @@ impl ModuleHost {
     ///
     /// Loading checks the manifest and its API version, gives the module its context and calls
     /// [`Module::init`], then checks that the agents it returns are exactly the ones its manifest
-    /// lists and that no other module already provides them.
+    /// lists and that no other module already provides them, and that it returns a settings
+    /// handler exactly when its manifest lists a settings pane. A module people turned off is
+    /// checked as far as its manifest and kept, but not initialised until it is turned on.
     pub fn start(config: ModuleHostConfig, modules: Vec<Arc<dyn Module>>) -> Self {
         let transport = config
             .transport
             .unwrap_or_else(|| Arc::new(UreqTransport::new(&config.app_version)));
+        let disabled = config.settings.disabled_modules().unwrap_or_else(|err| {
+            log::warn!(target: "bruk::modules", "module_state.load_failed error={err}");
+            BTreeSet::new()
+        });
         let shared = Arc::new(Shared {
             host_info: HostInfo::new(config.app_version),
             modules_dir: config.modules_dir,
@@ -289,19 +387,21 @@ impl ModuleHost {
             secret_namespace: config.secret_namespace,
             permissions: PermissionBroker::new(),
             transport,
+            picked_secrets: config.picked_secrets,
         });
         let mut host = Self {
             shared,
             modules: Vec::new(),
             failures: Vec::new(),
-            agents: BTreeMap::new(),
+            agents: RwLock::default(),
+            toggling: Mutex::default(),
             status: Arc::default(),
             sign_ins: SignIns::new(config.sign_in_stop_grace),
             sessions: Mutex::new(Vec::new()),
             shut_down: AtomicBool::new(false),
         };
         for module in modules {
-            if let Err(failure) = host.load(module) {
+            if let Err(failure) = host.load(module, &disabled) {
                 log::warn!(
                     target: "bruk::modules",
                     "module.failed id={} error={}",
@@ -317,7 +417,11 @@ impl ModuleHost {
         host
     }
 
-    fn load(&mut self, module: Arc<dyn Module>) -> Result<(), ModuleFailure> {
+    fn load(
+        &mut self,
+        module: Arc<dyn Module>,
+        disabled: &BTreeSet<ModuleId>,
+    ) -> Result<(), ModuleFailure> {
         let manifest =
             guard("describing itself", || module.manifest()).map_err(|error| ModuleFailure {
                 module_id: None,
@@ -340,44 +444,66 @@ impl ModuleHost {
             }));
         }
 
-        let ctx = self.shared.context_for(&manifest);
-        guard("starting", || module.init(&ctx))
-            .and_then(|result| result)
-            .map_err(fail)?;
-        let agents = match self.collect_agents(module.as_ref(), &manifest, &ctx) {
-            Ok(agents) => agents,
+        let entry = ModuleEntry {
+            ctx: self.shared.context_for(&manifest),
+            manifest,
+            module,
+            activity: Arc::default(),
+            running: Mutex::new(None),
+        };
+        if disabled.contains(&id) {
+            log::info!(
+                target: "bruk::modules",
+                "module.off id={id} version={}",
+                entry.manifest.version
+            );
+        } else {
+            self.turn_on(&entry).map_err(fail)?;
+        }
+        self.modules.push(entry);
+        Ok(())
+    }
+
+    /// Initialises a module and adds what it contributes.
+    fn turn_on(&self, entry: &ModuleEntry) -> Result<(), ModuleError> {
+        let manifest = &entry.manifest;
+        let id = &manifest.id;
+        guard("starting", || entry.module.init(&entry.ctx)).and_then(|result| result)?;
+        let contributions = self
+            .collect_agents(entry)
+            .and_then(|agents| Ok((agents, self.collect_settings_handler(entry)?)));
+        let (agents, settings) = match contributions {
+            Ok(contributions) => contributions,
             Err(error) => {
-                let _ = guard("shutting down", || module.shutdown());
-                return Err(fail(error));
+                let _ = guard("shutting down", || entry.module.shutdown());
+                return Err(error);
             }
         };
         log::info!(
             target: "bruk::modules",
-            "module.loaded id={id} version={} api={} agents=[{}]",
+            "module.loaded id={id} version={} api={} agents=[{}] settings_pane={}",
             manifest.version,
             manifest.api_version,
             agents
                 .iter()
                 .map(|agent| agent.descriptor.id.as_str())
                 .collect::<Vec<_>>()
-                .join(",")
+                .join(","),
+            settings.is_some()
         );
+        let mut map = self.agents_mut();
         for agent in agents {
-            self.agents.insert(agent.descriptor.id.clone(), agent);
+            map.insert(agent.descriptor.id.clone(), agent);
         }
-        self.modules.push(LoadedModule { manifest, module });
+        *lock(&entry.running) = Some(Running { settings });
         Ok(())
     }
 
-    fn collect_agents(
-        &self,
-        module: &dyn Module,
-        manifest: &ModuleManifest,
-        ctx: &ModuleContext,
-    ) -> Result<Vec<LoadedAgent>, ModuleError> {
+    fn collect_agents(&self, entry: &ModuleEntry) -> Result<Vec<LoadedAgent>, ModuleError> {
         let invalid = |message: String| ModuleError::InvalidManifest { message };
+        let manifest = &entry.manifest;
         let id = &manifest.id;
-        let providers = guard("listing its agents", || module.agent_providers())?;
+        let providers = guard("listing its agents", || entry.module.agent_providers())?;
         let mut declared: BTreeSet<&AgentProviderId> =
             manifest.contributions.agent_providers.iter().collect();
         let mut agents: Vec<LoadedAgent> = Vec::new();
@@ -394,7 +520,7 @@ impl ModuleHost {
                     "module `{id}` returns agent provider `{agent}`, which its manifest doesn't list"
                 )));
             }
-            if let Some(other) = self.agents.get(&agent) {
+            if let Some(other) = self.agents_ref().get(&agent) {
                 return Err(invalid(format!(
                     "module `{id}` provides the agent `{agent}`, which module `{}` already provides",
                     other.module_id
@@ -404,7 +530,8 @@ impl ModuleHost {
                 module_id: id.clone(),
                 provider,
                 descriptor,
-                ctx: ctx.clone(),
+                ctx: entry.ctx.clone(),
+                activity: Arc::clone(&entry.activity),
             });
         }
         if let Some(missing) = declared.into_iter().next() {
@@ -415,7 +542,45 @@ impl ModuleHost {
         Ok(agents)
     }
 
-    /// The manifests of the loaded modules, in load order.
+    fn collect_settings_handler(
+        &self,
+        entry: &ModuleEntry,
+    ) -> Result<Option<Arc<dyn ModuleSettingsHandler>>, ModuleError> {
+        let id = &entry.manifest.id;
+        let handler = guard("listing its settings pane", || {
+            entry.module.settings_handler()
+        })?;
+        match (
+            entry.manifest.contributions.settings_pane,
+            handler.is_some(),
+        ) {
+            (true, false) => Err(ModuleError::InvalidManifest {
+                message: format!(
+                    "module `{id}` lists a settings pane but doesn't return a settings handler"
+                ),
+            }),
+            (false, true) => Err(ModuleError::InvalidManifest {
+                message: format!(
+                    "module `{id}` returns a settings handler, but its manifest doesn't list a settings pane"
+                ),
+            }),
+            _ => Ok(handler),
+        }
+    }
+
+    fn agents_ref(&self) -> RwLockReadGuard<'_, BTreeMap<AgentProviderId, LoadedAgent>> {
+        self.agents
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn agents_mut(&self) -> RwLockWriteGuard<'_, BTreeMap<AgentProviderId, LoadedAgent>> {
+        self.agents
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The manifests of the modules the host loaded, on or off, in load order.
     pub fn modules(&self) -> Vec<ModuleManifest> {
         self.modules
             .iter()
@@ -423,34 +588,323 @@ impl ModuleHost {
             .collect()
     }
 
+    /// The modules the host loaded, on or off, in load order, with what Preferences › Modules
+    /// shows about each.
+    pub fn module_infos(&self) -> Vec<ModuleInfo> {
+        self.modules
+            .iter()
+            .map(|entry| self.info_of(entry))
+            .collect()
+    }
+
+    /// The module with the id `module`, on or off.
+    pub fn module_info(&self, module: &str) -> Option<ModuleInfo> {
+        self.modules
+            .iter()
+            .find(|entry| entry.manifest.id.as_str() == module)
+            .map(|entry| self.info_of(entry))
+    }
+
+    /// The module whose manifest lists the agent `provider`, on or off.
+    pub fn module_for_agent(&self, provider: &str) -> Option<ModuleInfo> {
+        self.modules
+            .iter()
+            .find(|entry| entry.provides(provider))
+            .map(|entry| self.info_of(entry))
+    }
+
+    fn info_of(&self, entry: &ModuleEntry) -> ModuleInfo {
+        let agents = self.agents_ref();
+        ModuleInfo {
+            manifest: entry.manifest.clone(),
+            enabled: entry.is_on(),
+            agents: entry
+                .manifest
+                .contributions
+                .agent_providers
+                .iter()
+                .filter_map(|id| agents.get(id).map(|agent| agent.descriptor.clone()))
+                .collect(),
+        }
+    }
+
     /// The modules that didn't load, and why.
     pub fn failures(&self) -> &[ModuleFailure] {
         &self.failures
     }
 
-    /// Every agent the loaded modules provide.
+    /// Every agent the modules that are on provide.
     pub fn agents(&self) -> Vec<AgentInfo> {
-        self.agents.values().map(info).collect()
+        self.agents_ref().values().map(info).collect()
     }
 
     pub fn agent(&self, provider: &str) -> Option<AgentInfo> {
-        self.agents.get(provider).map(info)
+        self.agents_ref().get(provider).map(info)
     }
 
-    /// Whether a loaded module provides `provider` (`"claude"`, `"codex"`, `"antigravity"`).
+    /// Whether a module that is on provides `provider` (`"claude"`, `"codex"`,
+    /// `"antigravity"`).
     pub fn provides(&self, provider: &str) -> bool {
-        self.agents.contains_key(provider)
+        self.agents_ref().contains_key(provider)
     }
 
-    pub(crate) fn loaded(&self, provider: &str) -> Result<&LoadedAgent, HostError> {
+    pub(crate) fn loaded(&self, provider: &str) -> Result<LoadedAgent, HostError> {
         if self.shut_down.load(Ordering::SeqCst) {
             return Err(HostError::ShutDown);
         }
-        self.agents.get(provider).ok_or_else(|| {
-            HostError::UnknownAgent(
-                AgentProviderId::new(provider)
-                    .unwrap_or_else(|_| AgentProviderId::from_static("unknown")),
-            )
+        if let Some(agent) = self.agents_ref().get(provider) {
+            return Ok(agent.clone());
+        }
+        Err(self.missing_agent(provider))
+    }
+
+    /// [`ModuleHost::loaded`], counting as work its module can't be turned off during until the
+    /// [`Busy`] is dropped.
+    pub(crate) fn loaded_busy(&self, provider: &str) -> Result<(LoadedAgent, Busy), HostError> {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(HostError::ShutDown);
+        }
+        // Counted while the agents are read, so turning the module off (which takes them away
+        // while it checks for work) sees it.
+        let agents = self.agents_ref();
+        match agents.get(provider) {
+            Some(agent) => Ok((agent.clone(), Busy::new(&agent.activity))),
+            None => {
+                drop(agents);
+                Err(self.missing_agent(provider))
+            }
+        }
+    }
+
+    fn missing_agent(&self, provider: &str) -> HostError {
+        if let Some(entry) = self
+            .modules
+            .iter()
+            .find(|entry| entry.provides(provider) && !entry.is_on())
+        {
+            return HostError::ModuleOff {
+                module: entry.manifest.name.clone(),
+            };
+        }
+        HostError::UnknownAgent(
+            AgentProviderId::new(provider)
+                .unwrap_or_else(|_| AgentProviderId::from_static("unknown")),
+        )
+    }
+
+    fn entry(&self, module: &str) -> Result<&ModuleEntry, HostError> {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(HostError::ShutDown);
+        }
+        self.modules
+            .iter()
+            .find(|entry| entry.manifest.id.as_str() == module)
+            .ok_or_else(|| HostError::UnknownModule(module.to_owned()))
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Turning modules on and off
+    // -----------------------------------------------------------------------------------------
+
+    /// Turns a module on or off (Preferences › Modules), and keeps the choice for the next time
+    /// Bruk starts.
+    ///
+    /// Turning a module on initialises it and adds its agents and settings pane, as loading does;
+    /// if that fails, it stays off and the error says why. Turning it off takes them away, clears
+    /// its Inbox › Setup items and shuts it down. It is refused ([`HostError::ModuleBusy`]) while
+    /// one of its agents has a session open (a workflow step or chat turn) or is opening one,
+    /// installing or signing in, or its settings pane runs an action. Its settings are kept
+    /// either way. Blocks; call it from a worker thread.
+    pub fn set_module_enabled(&self, module: &str, enabled: bool) -> Result<(), HostError> {
+        let _toggling = lock(&self.toggling);
+        let entry = self.entry(module)?;
+        let id = &entry.manifest.id;
+        if entry.is_on() == enabled {
+            self.shared.settings.set_module_enabled(id, enabled)?;
+            return Ok(());
+        }
+        self.shared.settings.set_module_enabled(id, enabled)?;
+        let switched = if enabled {
+            self.turn_on(entry).map_err(|err| self.scrub(err))
+        } else {
+            self.turn_off(entry)
+        };
+        if let Err(err) = switched {
+            if let Err(undo) = self.shared.settings.set_module_enabled(id, !enabled) {
+                log::warn!(target: "bruk::modules", "module_state.undo_failed id={id} error={undo}");
+            }
+            return Err(err);
+        }
+        log::info!(target: "bruk::modules", "module.switched id={id} on={enabled}");
+        Ok(())
+    }
+
+    fn turn_off(&self, entry: &ModuleEntry) -> Result<(), HostError> {
+        let id = &entry.manifest.id;
+        {
+            // Nothing can start work in the module while its agents are held, so what is counted
+            // now is all there is.
+            let mut agents = self.agents_mut();
+            let mut running = lock(&entry.running);
+            let sessions = lock(&self.sessions)
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|session| !session.is_closed() && session.module_id() == id);
+            if sessions || entry.activity.busy.load(Ordering::SeqCst) > 0 {
+                return Err(HostError::ModuleBusy {
+                    module: entry.manifest.name.clone(),
+                });
+            }
+            agents.retain(|_, agent| agent.module_id != *id);
+            running.take();
+        }
+        if let Err(err) =
+            guard("shutting down", || entry.module.shutdown()).and_then(|result| result)
+        {
+            log::warn!(target: "bruk::modules", "module.shutdown_failed id={id} error={err}");
+        }
+        self.shared.notifications.clear_module(id);
+        Ok(())
+    }
+
+    /// Asks the agent of every open session to stop its turn, as Stop does (`session/cancel`, or
+    /// stopping the processes of an agent that can't cancel), without waiting for any of them,
+    /// and returns how many it asked. For when Bruk quits: it stops what is left of the agents
+    /// next, and [`ModuleHost::shutdown`] then closes the sessions.
+    pub fn cancel_all_sessions(&self) -> usize {
+        let sessions: Vec<_> = lock(&self.sessions)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        sessions
+            .iter()
+            .filter(|session| session.cancel_unless_closed())
+            .count()
+    }
+
+    /// Closes every open session, then shuts the modules that are on down in reverse load order.
+    /// Called when Bruk quits, and when the host is dropped. Later calls do nothing.
+    pub fn shutdown(&self) {
+        if self.shut_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.sign_ins.cancel_all();
+        let sessions: Vec<_> = lock(&self.sessions)
+            .drain(..)
+            .filter_map(|session| session.upgrade())
+            .collect();
+        for session in sessions {
+            session.close();
+        }
+        for loaded in self.modules.iter().rev() {
+            let id = &loaded.manifest.id;
+            if lock(&loaded.running).take().is_some()
+                && let Err(err) =
+                    guard("shutting down", || loaded.module.shutdown()).and_then(|result| result)
+            {
+                log::warn!(target: "bruk::modules", "module.shutdown_failed id={id} error={err}");
+            }
+            self.shared.notifications.clear_module(id);
+        }
+        log::info!(target: "bruk::modules", "host.shut_down modules={}", self.modules.len());
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Settings panes (`settings.pane`)
+    // -----------------------------------------------------------------------------------------
+
+    fn pane(&self, module: &str) -> Result<Pane, HostError> {
+        let entry = self.entry(module)?;
+        let running = lock(&entry.running);
+        let Some(running) = running.as_ref() else {
+            return Err(HostError::ModuleOff {
+                module: entry.manifest.name.clone(),
+            });
+        };
+        let handler = running
+            .settings
+            .clone()
+            .ok_or_else(|| HostError::NoSettingsPane(entry.manifest.id.clone()))?;
+        Ok(Pane {
+            ctx: entry.ctx.clone(),
+            handler,
+            // Counted while the module is known to be on, so turning it off sees it.
+            _busy: Busy::new(&entry.activity),
+        })
+    }
+
+    /// The module's settings pane, checked with [`SettingsSchema::validate`].
+    pub fn module_settings_schema(&self, module: &str) -> Result<SettingsSchema, HostError> {
+        let pane = self.pane(module)?;
+        let schema = self.call("describing its settings pane", || {
+            pane.handler.settings_schema(&pane.ctx)
+        })?;
+        schema.validate().map_err(|err| {
+            HostError::Module(ModuleError::invalid_input(format!(
+                "the settings pane of `{module}` is malformed: {err}"
+            )))
+        })?;
+        Ok(schema)
+    }
+
+    /// What is saved for the module: its settings pane's values, among whatever else it keeps
+    /// app-wide (defaults not filled in). Readable while the module is off.
+    pub fn module_settings(&self, module: &str) -> Result<SettingsMap, HostError> {
+        let entry = self.entry(module)?;
+        Ok(self
+            .shared
+            .settings
+            .load(&entry.manifest.id, SettingsScope::Global)?)
+    }
+
+    /// Saves what people entered on the module's settings pane. Only the pane's own fields are
+    /// kept; every value has to fit its field, and then pass the module's own
+    /// [`ModuleSettingsHandler::validate_settings`]. Values the module keeps for itself, or its
+    /// agents' settings, stay as they are.
+    pub fn save_module_settings(
+        &self,
+        module: &str,
+        values: &SettingsMap,
+    ) -> Result<(), HostError> {
+        let pane = self.pane(module)?;
+        let schema = self.module_settings_schema(module)?;
+        let own: SettingsMap = values
+            .iter()
+            .filter(|(id, _)| schema.field(id).is_some())
+            .map(|(id, value)| (id.clone(), value.clone()))
+            .collect();
+        let mut problems = schema.check_values(&own);
+        if problems.is_empty() {
+            let resolved = schema.resolve(&own);
+            problems = self.call("checking its settings", || {
+                pane.handler.validate_settings(&pane.ctx, &resolved)
+            })?;
+            problems = self.shared.redactors.redact_value(problems);
+        }
+        if !problems.is_empty() {
+            return Err(HostError::InvalidSettings(problems));
+        }
+        let id = &pane.ctx.module_id().clone();
+        let mut stored = self.shared.settings.load(id, SettingsScope::Global)?;
+        stored.retain(|id, _| schema.field(id).is_none());
+        stored.extend(own);
+        Ok(self
+            .shared
+            .settings
+            .save(id, SettingsScope::Global, &stored)?)
+    }
+
+    /// Runs one of the settings pane's action buttons with the values on the pane.
+    pub fn invoke_module_setting_action(
+        &self,
+        module: &str,
+        action_id: &str,
+        values: &SettingsMap,
+    ) -> Result<SettingActionOutcome, HostError> {
+        let pane = self.pane(module)?;
+        self.call("running a settings action", || {
+            pane.handler
+                .invoke_setting_action(&pane.ctx, action_id, values)
         })
     }
 
@@ -470,53 +924,16 @@ impl ModuleHost {
         self.shared.redactors.set_app(redactor);
     }
 
-    /// Asks the agent of every open session to stop its turn, as Stop does (`session/cancel`, or
-    /// stopping the processes of an agent that can't cancel), without waiting for any of them,
-    /// and returns how many it asked. For when Bruk quits: it stops what is left of the agents
-    /// next, and [`ModuleHost::shutdown`] then closes the sessions.
-    pub fn cancel_all_sessions(&self) -> usize {
-        let sessions: Vec<_> = lock(&self.sessions)
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
-        sessions
-            .iter()
-            .filter(|session| session.cancel_unless_closed())
-            .count()
-    }
-
-    /// Closes every open session, then shuts the modules down in reverse load order. Called when
-    /// Bruk quits, and when the host is dropped. Later calls do nothing.
-    pub fn shutdown(&self) {
-        if self.shut_down.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.sign_ins.cancel_all();
-        let sessions: Vec<_> = lock(&self.sessions)
-            .drain(..)
-            .filter_map(|session| session.upgrade())
-            .collect();
-        for session in sessions {
-            session.close();
-        }
-        for loaded in self.modules.iter().rev() {
-            let id = &loaded.manifest.id;
-            if let Err(err) =
-                guard("shutting down", || loaded.module.shutdown()).and_then(|result| result)
-            {
-                log::warn!(target: "bruk::modules", "module.shutdown_failed id={id} error={err}");
-            }
-            self.shared.notifications.clear_module(id);
-        }
-        log::info!(target: "bruk::modules", "host.shut_down modules={}", self.modules.len());
-    }
-
     // -----------------------------------------------------------------------------------------
     // Agents: status, settings, installing and signing in
     // -----------------------------------------------------------------------------------------
 
     fn scrubbed<T>(&self, result: Result<T, ModuleError>) -> Result<T, HostError> {
-        result.map_err(|err| HostError::Module(self.shared.redactors.redact_value(err)))
+        result.map_err(|err| self.scrub(err))
+    }
+
+    fn scrub(&self, err: ModuleError) -> HostError {
+        HostError::Module(self.shared.redactors.redact_value(err))
     }
 
     fn call<T>(
@@ -543,7 +960,7 @@ impl ModuleHost {
         provider: &str,
         on_done: impl FnOnce(Result<AgentStatus, HostError>) + Send + 'static,
     ) -> Result<u64, HostError> {
-        let agent = self.loaded(provider)?.clone();
+        let agent = self.loaded(provider)?;
         let generations = Arc::clone(&self.status);
         let generation = generations.next(&agent.descriptor.id);
         let redactors = Arc::clone(&self.shared.redactors);
@@ -638,7 +1055,7 @@ impl ModuleHost {
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<InstallStatus, HostError> {
-        let agent = self.loaded(provider)?;
+        let (agent, _busy) = self.loaded_busy(provider)?;
         self.call("installing the agent", || {
             agent
                 .provider
@@ -683,7 +1100,7 @@ impl ModuleHost {
         events: &dyn AuthEventSink,
         cancel: &CancelToken,
     ) -> Result<AuthStatus, HostError> {
-        let agent = self.loaded(provider)?;
+        let (agent, _busy) = self.loaded_busy(provider)?;
         let _key = request.secret_input.as_ref().map(|key| {
             self.shared
                 .redactors
@@ -695,7 +1112,7 @@ impl ModuleHost {
         sign_in::run(
             &self.sign_ins,
             &self.shared.redactors,
-            agent,
+            &agent,
             request,
             events,
             cancel,

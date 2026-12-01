@@ -890,6 +890,40 @@ impl SecretResolver {
                 detail: format!("secret '{}' is not an internal credential", rec.name),
             });
         }
+        self.resolve_record(&snap, rec, cancel)
+    }
+
+    /// Resolves a secret someone picked for a module's settings (a secret picker field in
+    /// Preferences › Modules), by [`SecretId`]: only a secret [`SecretRecord::is_pickable`]
+    /// allows. `Ok(None)` when no secret has that id any more (it was deleted). MUST be called on
+    /// a background worker thread, never the UI thread.
+    pub fn resolve_picked(
+        &self,
+        id: &SecretId,
+        cancel: &CancellationToken,
+    ) -> Result<Option<SecretString>, SecretFailure> {
+        if cancel.is_cancelled() {
+            return Err(SecretFailure::Cancelled);
+        }
+        let snap = self.snapshot();
+        let Some(rec) = snap.find_by_id(id) else {
+            return Ok(None);
+        };
+        if !rec.is_pickable() {
+            return Err(SecretFailure::StoreUnavailable {
+                detail: format!("secret '{}' can't be picked for a module", rec.name),
+            });
+        }
+        self.resolve_record(&snap, rec, cancel).map(Some)
+    }
+
+    /// Reads one record's value from the Keychain or its secret manager.
+    fn resolve_record(
+        &self,
+        snap: &SecretsMetadataSnapshot,
+        rec: &SecretRecord,
+        cancel: &CancellationToken,
+    ) -> Result<SecretString, SecretFailure> {
         if rec.state == SecretState::NeedsValue {
             return Err(SecretFailure::NeedsValue {
                 secret_id: rec.id.clone(),
@@ -921,7 +955,7 @@ impl SecretResolver {
                 }
             }
             SecretSource::Manager { manager, reference } => {
-                let registry = self.build_manager_registry(&snap);
+                let registry = self.build_manager_registry(snap);
                 let Some(mgr) = registry.get(manager) else {
                     return Err(SecretFailure::ManagerNotInstalled {
                         manager: manager.clone(),
@@ -1463,5 +1497,102 @@ mod tests {
         let follower_out = follower.join().unwrap();
         assert_eq!(resolved_token(&follower_out), "after_panic_secret_val");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn picked_secrets_resolve_by_id_and_sealed_ones_stay_sealed() {
+        let store = Arc::new(MemoryStore::new());
+        for (account, value) in [
+            ("db1:app-key", "sk-or-0123456789"),
+            ("db1:pat", "ghp_0123456789abcdef"),
+            ("db1:op-auth", "ops_0123456789abcdef"),
+        ] {
+            store
+                .set(account, "label", &SecretString::from(value.to_owned()))
+                .unwrap();
+        }
+        let internal = |id: &str, purpose: InternalPurpose| SecretRecord {
+            kind: SecretKind::Internal { purpose },
+            ..make_env_record(
+                id,
+                id,
+                EnvScope::Project(1),
+                Exposure::AgentAndSteps,
+                SecretState::Ready,
+            )
+        };
+        let snap = SecretsMetadataSnapshot {
+            db_instance_id: "db1".to_owned(),
+            records: vec![
+                make_env_record(
+                    "app-key",
+                    "OPENROUTER_API_KEY",
+                    EnvScope::App {
+                        shared_with: Sharing::AllProjects,
+                    },
+                    Exposure::AgentAndSteps,
+                    SecretState::Ready,
+                ),
+                make_env_record(
+                    "not-delivered",
+                    "OLD_MCP_TOKEN",
+                    EnvScope::App {
+                        shared_with: Sharing::AllProjects,
+                    },
+                    Exposure::RemovedMcpOnly,
+                    SecretState::Ready,
+                ),
+                make_env_record(
+                    "empty",
+                    "EMPTY_KEY",
+                    EnvScope::App {
+                        shared_with: Sharing::AllProjects,
+                    },
+                    Exposure::AgentAndSteps,
+                    SecretState::Ready,
+                ),
+                internal("pat", InternalPurpose::GitHubPat),
+                internal(
+                    "op-auth",
+                    InternalPurpose::ManagerAuth {
+                        manager: crate::ONE_PASSWORD_MANAGER_ID.to_owned(),
+                    },
+                ),
+            ],
+            ..Default::default()
+        };
+        let resolver = SecretResolver::new(store, snap);
+        let cancel = CancellationToken::new();
+        let read = |id: &str| {
+            resolver
+                .resolve_picked(&id.to_owned(), &cancel)
+                .map(|value| value.map(|value| value.expose_secret().to_owned()))
+        };
+
+        assert_eq!(
+            read("app-key").unwrap().as_deref(),
+            Some("sk-or-0123456789")
+        );
+        assert_eq!(
+            read("pat").unwrap().as_deref(),
+            Some("ghp_0123456789abcdef")
+        );
+        assert_eq!(read("deleted").unwrap(), None);
+        assert!(matches!(
+            read("op-auth"),
+            Err(SecretFailure::StoreUnavailable { .. })
+        ));
+        assert!(matches!(
+            read("not-delivered"),
+            Err(SecretFailure::StoreUnavailable { .. })
+        ));
+        assert!(matches!(
+            read("empty"),
+            Err(SecretFailure::NeedsValue { .. })
+        ));
+        assert!(resolver.drain_last_used_updates().contains_key("app-key"));
+
+        cancel.cancel();
+        assert!(matches!(read("app-key"), Err(SecretFailure::Cancelled)));
     }
 }

@@ -10,7 +10,7 @@ use std::{
 
 use factory_module_api::{
     AgentProviderId, CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId,
-    ModuleManifest, NoProgress, ProgressSink,
+    ModuleManifest, ModuleSettingsHandler, NoProgress, ProgressSink,
     agent::{
         AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthEvent, AuthEventSink, AuthMethod, AuthMethodKind,
@@ -26,8 +26,8 @@ use factory_module_api::{
         SettingsScope,
     },
     settings::{
-        Field, FieldKind, InfoRow, Notice, NoticeTone, SelectChoice, SettingAction,
-        SettingActionOutcome, SettingsMap, SettingsSchema, SettingsSection,
+        Field, FieldCondition, FieldKind, FieldProblem, InfoRow, Notice, NoticeTone, SelectChoice,
+        SettingAction, SettingActionOutcome, SettingsMap, SettingsSchema, SettingsSection,
     },
     testing::{
         HttpFixture, RecordingAuthEvents, RecordingProgress, RecordingSessionCallbacks, TestHost,
@@ -961,4 +961,176 @@ fn piped_passthrough_talks_over_stdio_and_stops_on_cancel() {
     cancel.cancel();
     let exit = child.wait().unwrap();
     assert!(!exit.success());
+}
+
+// ---- A module with a settings pane ----------------------------------------------------------
+
+const STATUS_URL: &str = "https://api.example.com/v1/status";
+
+/// A module that contributes nothing but a settings pane (`settings.pane`): where to post, and
+/// which of Bruk's secrets to post with, picked rather than typed.
+struct WebhookModule {
+    /// Leave out the settings handler the manifest lists, to check the host notices.
+    forget_handler: bool,
+}
+
+impl Module for WebhookModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static("acme.webhook"), "Webhook", "0.3.0")
+            .with_description("Posts run results to a webhook.")
+            .with_capability(Capability::Settings)
+            .with_capability(Capability::Secrets)
+            .with_capability(Capability::network(["api.example.com"]))
+            .with_settings_pane()
+    }
+
+    fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
+        if self.forget_handler {
+            None
+        } else {
+            Some(Arc::new(WebhookSettings))
+        }
+    }
+}
+
+struct WebhookSettings;
+
+impl ModuleSettingsHandler for WebhookSettings {
+    fn settings_schema(&self, _ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
+        Ok(SettingsSchema::new().with_section(
+            SettingsSection::new("endpoint", "Endpoint")
+                .with_item(
+                    Field::new("enabled", "Post results", FieldKind::Bool).with_default(false),
+                )
+                .with_item(
+                    Field::new(
+                        "token",
+                        "Token",
+                        FieldKind::SecretPicker {
+                            placeholder: Some("Choose the webhook's token".to_owned()),
+                        },
+                    )
+                    .with_required(true)
+                    .with_visible_when(FieldCondition::equals("enabled", true)),
+                )
+                .with_item(
+                    Field::new("retries", "Retries", FieldKind::integer(Some(0), Some(5)))
+                        .with_default(1),
+                )
+                .with_item(
+                    SettingAction::new("test", "Test Connection")
+                        .with_visible_when(FieldCondition::is_set("token")),
+                ),
+        ))
+    }
+
+    fn validate_settings(
+        &self,
+        _ctx: &ModuleContext,
+        values: &SettingsMap,
+    ) -> Result<Vec<FieldProblem>, ModuleError> {
+        // Retrying only makes sense once results are posted at all.
+        let enabled = values.get("enabled").and_then(|value| value.as_bool()) == Some(true);
+        let retries = values
+            .get("retries")
+            .and_then(|value| value.as_i64())
+            .unwrap_or(0);
+        Ok(if !enabled && retries > 1 {
+            vec![FieldProblem::new(
+                "retries",
+                "can only be more than 1 while results are posted",
+            )]
+        } else {
+            Vec::new()
+        })
+    }
+
+    fn invoke_setting_action(
+        &self,
+        ctx: &ModuleContext,
+        action_id: &str,
+        values: &SettingsMap,
+    ) -> Result<SettingActionOutcome, ModuleError> {
+        if action_id != "test" {
+            return Err(ModuleError::unsupported(format!(
+                "the action `{action_id}`"
+            )));
+        }
+        let reference = values
+            .get("token")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| ModuleError::invalid_input("pick a token first"))?;
+        let token = ctx
+            .secrets()
+            .get_picked(reference)?
+            .ok_or_else(|| ModuleError::invalid_input("the token was deleted: pick another"))?;
+        ctx.http()
+            .get(
+                HttpRequest::get(STATUS_URL)
+                    .with_header("Authorization", format!("Bearer {}", token.expose())),
+                &CancelToken::new(),
+            )?
+            .error_for_status()?;
+        Ok(SettingActionOutcome::Ok)
+    }
+}
+
+#[test]
+fn a_settings_pane_validates_and_its_action_reads_the_picked_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = WebhookModule {
+        forget_handler: false,
+    };
+    let host = TestHost::for_module(&module, dir.path());
+    assert!(host.load(&module).unwrap().is_empty());
+    let pane = module.settings_handler().unwrap();
+    let ctx = host.context();
+
+    let schema = pane.settings_schema(&ctx).unwrap();
+    schema.validate().unwrap();
+    // The token is only required once results are posted.
+    assert!(schema.check_values(&SettingsMap::new()).is_empty());
+    let posting: SettingsMap = [("enabled".to_owned(), json!(true))].into_iter().collect();
+    assert_eq!(schema.check_values(&posting)[0].field, "token");
+
+    let retrying: SettingsMap = [("retries".to_owned(), json!(3))].into_iter().collect();
+    let problems = pane
+        .validate_settings(&ctx, &schema.resolve(&retrying))
+        .unwrap();
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].field, "retries");
+
+    host.secrets().insert_picked("secret-7", "whk-0123456789");
+    host.http()
+        .respond(STATUS_URL, HttpFixture::json(&json!({ "ok": true })));
+    let values: SettingsMap = [
+        ("enabled".to_owned(), json!(true)),
+        ("token".to_owned(), json!("secret-7")),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        pane.invoke_setting_action(&ctx, "test", &values).unwrap(),
+        SettingActionOutcome::Ok
+    );
+    assert_eq!(host.http().requests().len(), 1);
+
+    host.secrets().remove_picked("secret-7");
+    assert!(matches!(
+        pane.invoke_setting_action(&ctx, "test", &values),
+        Err(ModuleError::InvalidInput { .. })
+    ));
+}
+
+#[test]
+fn a_listed_settings_pane_has_to_come_with_a_handler() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = WebhookModule {
+        forget_handler: true,
+    };
+    let host = TestHost::for_module(&module, dir.path());
+    let Err(err) = host.load(&module) else {
+        panic!("a module without the settings handler its manifest lists loaded");
+    };
+    assert!(err.to_string().contains("settings pane"), "{err}");
 }

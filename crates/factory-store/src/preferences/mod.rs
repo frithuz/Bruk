@@ -354,19 +354,6 @@ pub enum GeneralFlag {
     AutoCheckUpdates,
 }
 
-pub fn toggle_module(id: &str) {
-    batch(|| {
-        core().update(|core| {
-            preferences_window().update(|prefs_window| {
-                secrets().update(|secrets| {
-                    core.preferences.toggle_module(id);
-                    core.persist_preferences(prefs_window, secrets);
-                })
-            })
-        })
-    });
-}
-
 pub fn toggle_verbose_step_logs() {
     batch(|| {
         core().update(|core| {

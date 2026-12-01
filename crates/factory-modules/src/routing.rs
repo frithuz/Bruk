@@ -160,6 +160,16 @@ impl AgentModules {
         if host.provides(provider.as_str()) {
             return Ok(host);
         }
+        if let Some(module) = host
+            .module_for_agent(provider.as_str())
+            .filter(|module| !module.enabled)
+        {
+            return Err(format!(
+                "{} runs through the {} module, which is turned off. Turn it on in Preferences \u{203a} Modules.",
+                provider.label(),
+                module.manifest.name
+            ));
+        }
         let why = host
             .failures()
             .iter()
@@ -259,6 +269,40 @@ mod tests {
             "No agent module for Codex is loaded."
         );
         assert!(AgentModules::none().agents.is_empty());
+    }
+
+    #[test]
+    fn an_agent_whose_module_is_turned_off_says_so() {
+        struct Off;
+
+        impl factory_module_api::Module for Off {
+            fn manifest(&self) -> factory_module_api::ModuleManifest {
+                factory_module_api::ModuleManifest::new(
+                    factory_module_api::ModuleId::from_static("bruk.claude"),
+                    "Claude",
+                    "1.0.0",
+                )
+                .with_agent_provider(agent("claude"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Arc::new(crate::MemorySettings::new());
+        crate::SettingsBackend::set_module_enabled(
+            settings.as_ref(),
+            &factory_module_api::ModuleId::from_static("bruk.claude"),
+            false,
+        )
+        .unwrap();
+        let host = Arc::new(ModuleHost::start(
+            crate::ModuleHostConfig::new(dir.path().join("modules")).with_settings(settings),
+            vec![Arc::new(Off)],
+        ));
+        let modules = AgentModules::new(ModuleHostSlot::running(host), [agent("claude")]);
+        assert_eq!(
+            modules.unavailable(&agent("claude")).unwrap(),
+            "Claude runs through the Claude module, which is turned off. Turn it on in Preferences \u{203a} Modules."
+        );
     }
 
     #[test]

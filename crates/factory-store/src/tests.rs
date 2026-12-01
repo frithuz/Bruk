@@ -870,7 +870,6 @@ fn build_for_mode_toggles_between_empty_and_demo_without_losing_real_projects() 
     assert_eq!(saved_in_db.appearance.mode, AppearanceMode::Dark);
     assert!(saved_in_db.agent_modules.last_checks.is_empty());
     assert!(saved_in_db.agent_account("codex").is_none());
-    assert!(saved_in_db.modules.entries.is_empty());
 
     // Registering a real project and disabling Demo Mode preserves the real project with empty queues.
     db.register_project("real-app", "/workspace/real-app", "main", "")

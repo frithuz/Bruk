@@ -79,10 +79,11 @@ pub use builtin::{builtin_agent_descriptors, builtin_modules};
 pub use effort::{EFFORT_OPTION, EffortFit, effort_choices, fit_effort};
 pub use environment::SessionEnvironment;
 pub use error::HostError;
-pub use host::{AgentInfo, ModuleFailure, ModuleHost, ModuleHostConfig};
+pub use host::{AgentInfo, ModuleFailure, ModuleHost, ModuleHostConfig, ModuleInfo};
 pub use notification::{NotificationSink, SetupItem};
 pub use process::{INTERNAL_ENV_PREFIXES, INTERNAL_ENV_VARS};
 pub use routing::{AgentModules, NoHost, sandbox_mode};
+pub use secrets::PickedSecrets;
 pub use session::{
     HostSession, MAX_REFUSAL_RECOVERIES, PromptChannel, Refusal, SessionEventSink, SessionRequest,
     TurnError, TurnOutcome, unreachable_mcp_servers,

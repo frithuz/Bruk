@@ -1,7 +1,8 @@
 //! Errors the module host returns to the rest of Bruk.
 
 use factory_module_api::{
-    AgentProviderId, ModuleError, agent::AgentError, services::StorageError, settings::FieldProblem,
+    AgentProviderId, ModuleError, ModuleId, agent::AgentError, services::StorageError,
+    settings::FieldProblem,
 };
 
 /// Why the host couldn't do what Bruk asked.
@@ -11,6 +12,23 @@ pub enum HostError {
     /// No loaded module provides this agent (it isn't built in, or its module failed to load).
     #[error("no module provides the agent `{0}`")]
     UnknownAgent(AgentProviderId),
+    /// The module that provides the agent, or whose settings pane this is, is turned off in
+    /// Preferences › Modules.
+    #[error("the {module} module is turned off: turn it on in Preferences › Modules")]
+    ModuleOff { module: String },
+    /// No module with this id is loaded.
+    #[error("no module `{0}` is loaded")]
+    UnknownModule(String),
+    /// The module contributes no settings pane.
+    #[error("module `{0}` has no settings pane")]
+    NoSettingsPane(ModuleId),
+    /// The module can't be turned off yet: one of its agents is running a session (a workflow
+    /// step or chat turn) or opening one, installing or signing in, or its settings pane is
+    /// running an action.
+    #[error(
+        "the {module} module is in use: turn it off once its workflow steps, chats, installs and sign-ins have finished"
+    )]
+    ModuleBusy { module: String },
     /// The agent leaves files in the workspace and the run is in the user's own checkout:
     /// show `warning` and open the session again with
     /// [`SessionRequest::with_user_checkout_confirmed`](crate::SessionRequest::with_user_checkout_confirmed).

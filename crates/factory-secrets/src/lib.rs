@@ -193,6 +193,16 @@ impl SecretRecord {
         matches!(self.kind, SecretKind::Internal { .. })
     }
 
+    /// Whether people can pick this secret for a module's settings (a secret picker field): an
+    /// "Agent and steps" Env secret, or a GitHub token. Secret manager credentials and other
+    /// sealed secrets never reach a module, nor do secrets Bruk no longer delivers.
+    pub fn is_pickable(&self) -> bool {
+        match &self.kind {
+            SecretKind::Env { exposure, .. } => exposure.is_delivered(),
+            SecretKind::Internal { purpose } => matches!(purpose, InternalPurpose::GitHubPat),
+        }
+    }
+
     /// Validates all model invariants for this record.
     pub fn validate(&self) -> Result<(), String> {
         if self.id.trim().is_empty() {

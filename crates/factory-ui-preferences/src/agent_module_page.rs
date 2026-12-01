@@ -169,6 +169,10 @@ fn page_body(
             )
             .problems(page.problems.clone())
             .action_running(page.action_running.clone())
+            .secret_choices(store::pickable_secrets())
+            .on_manage_secrets(|| {
+                store::open_preferences_tab(factory_config::PreferencesTab::Secrets)
+            })
             .on_change({
                 let provider = provider.clone();
                 move |field, value| store::set_agent_module_setting(&provider, field, value)

@@ -152,6 +152,10 @@ impl SecretsService for Unavailable {
     fn delete(&self, _name: &str) -> Result<(), ModuleError> {
         Err(ModuleError::denied(unavailable("secrets")))
     }
+
+    fn get_picked(&self, _reference: &str) -> Result<Option<SecretString>, ModuleError> {
+        Err(ModuleError::denied(unavailable("secrets")))
+    }
 }
 
 impl LogService for Unavailable {
