@@ -75,7 +75,7 @@ mod workspace;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub use approval::{PermissionAnswer, PermissionPrompt, PermissionPrompter, PromptSettled};
-pub use builtin::builtin_modules;
+pub use builtin::{builtin_agent_descriptors, builtin_modules};
 pub use effort::{EFFORT_OPTION, EffortFit, effort_choices, fit_effort};
 pub use environment::SessionEnvironment;
 pub use error::HostError;

@@ -25,7 +25,11 @@ pub use model::{
     LogEntry, LogLevel, Project, ProjectId, RunId, RunStatus, StepKind, StepRun, StepRunStatus,
     Workflow, WorkflowId, WorkflowRun, WorkflowStep,
 };
-pub use provider::{ClaudeModelOption, ProviderKind, SSH_AUTH_SOCK_ENV, model_family_from_id};
+pub use provider::{
+    AgentProviderId, ClaudeModelOption, DEFAULT_PROVIDER, ProviderLabel, RETIRED_PROVIDERS,
+    SSH_AUTH_SOCK_ENV, default_provider, is_retired_provider, model_family_from_id,
+    remember_agent_names,
+};
 pub use secrets::{
     AGENTS_MCP_CONFIG_PATH, EnvScope, Exposure, InternalPurpose, ManagerId, McpFix, McpOrigin,
     McpProblem, ONE_PASSWORD_MANAGER_ID, ProjectMcpFile, ROOT_MCP_JSON_PATH, SecretFailure,

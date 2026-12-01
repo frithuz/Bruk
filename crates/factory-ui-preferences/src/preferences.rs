@@ -6,7 +6,8 @@ use factory_machines::{
     SchemaCompatibility,
 };
 use factory_types::{
-    AppearanceMode, DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, FontPreference, ProviderKind,
+    AgentProviderId, AppearanceMode, DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY,
+    FontPreference, ProviderLabel,
 };
 use nsh_base::{button, input};
 use nsh_core::{
@@ -23,7 +24,7 @@ use crate::agent_module_page::{AgentModulePageUi, agent_module_page, readiness};
 /// Active inline editor inside the Providers detail pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProviderEditor {
-    ConfirmRemove(ProviderKind),
+    ConfirmRemove(AgentProviderId),
 }
 
 /// Active inline editor or disclosure panel inside the Machines detail pane.
@@ -278,16 +279,19 @@ fn providers_left_rail(
                             .text_color(palette::text_primary()),
                     )
                     .child(
-                        text("Add Claude, Codex or Antigravity with Add Account.")
-                            .px(px(6.0))
-                            .pb(px(4.0))
-                            .text_size(px(12.0))
-                            .text_color(palette::text_muted()),
+                        text(format!(
+                            "Add {} with Add Account.",
+                            agent_names_or(&store::offered_agents())
+                        ))
+                        .px(px(6.0))
+                        .pb(px(4.0))
+                        .text_size(px(12.0))
+                        .text_color(palette::text_muted()),
                     );
             }
             for account in accounts {
                 card =
-                    card.child(provider_group_header(account.provider))
+                    card.child(provider_group_header(&account.provider))
                         .child(provider_list_row(
                             account.id.clone(),
                             account.provider.badge(),
@@ -343,8 +347,8 @@ fn providers_left_rail(
                                 .bg(palette::card_bg())
                                 .p(px(4.0))
                                 .gap(px(2.0));
-                            for provider in ProviderKind::ALL.iter().copied() {
-                                let added = prefs.agent_account_for(provider).is_some();
+                            for provider in store::offered_agents() {
+                                let added = prefs.agent_account_for(&provider).is_some();
                                 let label = if added {
                                     format!("Show {}", provider.label())
                                 } else {
@@ -354,9 +358,9 @@ fn providers_left_rail(
                                     add_menu_open.set(false);
                                     active_editor.set(None);
                                     if added {
-                                        store::select_provider(provider.slug().to_owned());
+                                        store::select_provider(provider.as_str().to_owned());
                                     } else {
-                                        store::add_agent_account(provider);
+                                        store::add_agent_account(&provider);
                                     }
                                 }));
                             }
@@ -367,7 +371,17 @@ fn providers_left_rail(
         )
 }
 
-fn provider_group_header(kind: ProviderKind) -> impl IntoElement {
+/// `agents`' names as a list ending in "or": `Claude, Codex or Antigravity`.
+fn agent_names_or(agents: &[AgentProviderId]) -> String {
+    let names: Vec<String> = agents.iter().map(ProviderLabel::label).collect();
+    match names.split_last() {
+        None => "an agent".to_owned(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+    }
+}
+
+fn provider_group_header(kind: &AgentProviderId) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
@@ -380,7 +394,7 @@ fn provider_group_header(kind: ProviderKind) -> impl IntoElement {
                 .text_color(palette::text_primary()),
         )
         .child(
-            text(format!("· {}", kind.group_hint()))
+            text("· one account")
                 .text_size(px(11.5))
                 .text_color(palette::text_muted()),
         )
@@ -388,7 +402,7 @@ fn provider_group_header(kind: ProviderKind) -> impl IntoElement {
 
 fn provider_list_row(
     id: String,
-    badge: &'static str,
+    badge: String,
     title: String,
     subtitle: String,
     selected: bool,
@@ -547,9 +561,10 @@ fn agent_detail_pane(
     active_editor: Signal<Option<ProviderEditor>>,
     module_ui: AgentModulePageUi,
 ) -> AnyElement {
-    let provider = account.provider;
-    let provider_slug = provider.slug();
-    let is_confirming_remove = active_editor.get() == Some(ProviderEditor::ConfirmRemove(provider));
+    let provider = &account.provider;
+    let provider_slug = provider.as_str();
+    let is_confirming_remove =
+        active_editor.get() == Some(ProviderEditor::ConfirmRemove(provider.clone()));
     let projects_display = if account.used_by_projects.is_empty() {
         "None".to_owned()
     } else {
@@ -558,7 +573,7 @@ fn agent_detail_pane(
     let mut pane = view()
         .gap(px(14.0))
         .child(module_detail_header(provider))
-        .child(agent_module_page(provider, module_ui))
+        .child(agent_module_page(provider.clone(), module_ui))
         .child(
             grouped_card("Used by")
                 .child(card_divider())
@@ -570,9 +585,13 @@ fn agent_detail_pane(
             view().flex_row().items_center().child(
                 button()
                     .test_id(&format!("prefs-{provider_slug}-remove"))
-                    .on_press(move || {
-                        store::clear_preferences_messages();
-                        active_editor.set(Some(ProviderEditor::ConfirmRemove(provider)));
+                    .on_press({
+                        let provider = provider.clone();
+                        move || {
+                            store::clear_preferences_messages();
+                            active_editor
+                                .set(Some(ProviderEditor::ConfirmRemove(provider.clone())));
+                        }
                     })
                     .px(px(12.0))
                     .py(px(6.0))
@@ -619,9 +638,12 @@ fn agent_detail_pane(
                         .child(
                             button()
                                 .test_id(&format!("prefs-{provider_slug}-confirm-remove"))
-                                .on_press(move || {
-                                    store::remove_agent_account(provider);
-                                    active_editor.set(None);
+                                .on_press({
+                                    let provider = provider.clone();
+                                    move || {
+                                        store::remove_agent_account(&provider);
+                                        active_editor.set(None);
+                                    }
                                 })
                                 .px(px(12.0))
                                 .py(px(6.0))
@@ -641,14 +663,15 @@ fn agent_detail_pane(
     pane.child(preferences_feedback_caption()).into_element()
 }
 
-fn module_detail_header(provider: ProviderKind) -> impl IntoElement {
+fn module_detail_header(provider: &AgentProviderId) -> impl IntoElement {
+    let provider = provider.clone();
     view()
         .flex_row()
         .items_center()
         .gap(px(10.0))
         .child(detail_badge(provider.badge()))
         .child(dynamic(move || {
-            let page = store::agent_module_page(provider);
+            let page = store::agent_module_page(&provider);
             let (state, ready) = readiness(&page);
             let description = page
                 .descriptor
@@ -669,7 +692,7 @@ fn module_detail_header(provider: ProviderKind) -> impl IntoElement {
                         .min_w(px(0.0))
                         .gap(px(1.5))
                         .child(
-                            text(page.name(provider))
+                            text(page.name(&provider))
                                 .text_size(px(15.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette::text_primary()),
@@ -685,7 +708,7 @@ fn module_detail_header(provider: ProviderKind) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap(px(10.0))
-                        .child(module_readiness(provider, state, ready))
+                        .child(module_readiness(&provider, state, ready))
                         .child(
                             secondary_button(
                                 if page.checking_status {
@@ -693,21 +716,24 @@ fn module_detail_header(provider: ProviderKind) -> impl IntoElement {
                                 } else {
                                     "Check Again"
                                 },
-                                move || store::check_agent_module_status(provider),
+                                {
+                                    let provider = provider.clone();
+                                    move || store::check_agent_module_status(&provider)
+                                },
                             )
-                            .test_id(&format!("prefs-{}-module-check", provider.slug())),
+                            .test_id(&format!("prefs-{}-module-check", provider.as_str())),
                         ),
                 )
         }))
 }
 
 /// Whether a module-backed agent is ready, beside its name.
-fn module_readiness(provider: ProviderKind, state: String, ready: bool) -> impl IntoElement {
+fn module_readiness(provider: &AgentProviderId, state: String, ready: bool) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
         .gap(px(5.0))
-        .test_id(&format!("prefs-{}-module-readiness", provider.slug()))
+        .test_id(&format!("prefs-{}-module-readiness", provider.as_str()))
         .child(when(
             move || ready,
             || icons::check(palette::success_text()),
@@ -724,7 +750,7 @@ fn module_readiness(provider: ProviderKind, state: String, ready: bool) -> impl 
         )
 }
 
-fn detail_badge(label: &'static str) -> impl IntoElement {
+fn detail_badge(label: String) -> impl IntoElement {
     view()
         .w(px(36.0))
         .h(px(36.0))

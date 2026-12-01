@@ -3,7 +3,7 @@
 use std::{fmt, sync::Arc, time::Duration};
 
 use factory_module_api::agent::SandboxMode;
-use factory_types::{ProjectSandboxMode, ProviderKind};
+use factory_types::{AgentProviderId, ProjectSandboxMode, ProviderLabel};
 
 use crate::{
     ModuleHost,
@@ -17,7 +17,7 @@ use crate::{
 #[derive(Clone)]
 pub struct AgentModules {
     host: ModuleHostSlot,
-    agents: Vec<ProviderKind>,
+    agents: Vec<AgentProviderId>,
     start_limit: Duration,
 }
 
@@ -48,7 +48,7 @@ impl AgentModules {
 
     /// `agents` are the ones the user added; the host in `host` runs their sessions. An agent
     /// that isn't added doesn't run, even when its module is loaded.
-    pub fn new(host: ModuleHostSlot, agents: impl IntoIterator<Item = ProviderKind>) -> Self {
+    pub fn new(host: ModuleHostSlot, agents: impl IntoIterator<Item = AgentProviderId>) -> Self {
         let mut list = Vec::new();
         for agent in agents {
             if !list.contains(&agent) {
@@ -71,7 +71,7 @@ impl AgentModules {
     /// Why `provider`'s steps and chat turns can't run, without waiting: it isn't added, the host
     /// isn't running or didn't start, or no loaded module provides the agent. `None` when they
     /// can run now, or once the host has started. The reason names the agent.
-    pub fn unavailable(&self, provider: ProviderKind) -> Option<String> {
+    pub fn unavailable(&self, provider: &AgentProviderId) -> Option<String> {
         match self.check(provider) {
             Check::Unavailable(reason) => Some(reason),
             Check::Ready(_) | Check::Starting => None,
@@ -80,7 +80,7 @@ impl AgentModules {
 
     /// The host that runs `provider`'s sessions when it is up now and provides the agent,
     /// without waiting.
-    pub fn ready_host(&self, provider: ProviderKind) -> Option<Arc<ModuleHost>> {
+    pub fn ready_host(&self, provider: &AgentProviderId) -> Option<Arc<ModuleHost>> {
         match self.check(provider) {
             Check::Ready(host) => Some(host),
             Check::Starting | Check::Unavailable(_) => None,
@@ -88,7 +88,7 @@ impl AgentModules {
     }
 
     /// Whether `provider`'s steps and chat turns can run, now or once the host has started.
-    pub fn can_run(&self, provider: ProviderKind) -> bool {
+    pub fn can_run(&self, provider: &AgentProviderId) -> bool {
         self.unavailable(provider).is_none()
     }
 
@@ -97,7 +97,7 @@ impl AgentModules {
     /// or `stopped` says the work was stopped.
     pub fn wait_for_host(
         &self,
-        provider: ProviderKind,
+        provider: &AgentProviderId,
         on_wait: impl FnOnce(),
         stopped: &dyn Fn() -> bool,
     ) -> Result<Arc<ModuleHost>, NoHost> {
@@ -110,7 +110,7 @@ impl AgentModules {
         log::info!(
             target: "bruk::modules",
             "host.waiting provider={} limit_ms={}",
-            provider.slug(),
+            provider.as_str(),
             self.start_limit.as_millis()
         );
         match self.host.wait(self.start_limit, stopped) {
@@ -122,15 +122,15 @@ impl AgentModules {
                 log::warn!(
                     target: "bruk::modules",
                     "host.wait_failed provider={} error={err:?}",
-                    provider.slug()
+                    provider.as_str()
                 );
                 Err(NoHost::Unavailable(cant_start(provider, &err)))
             }
         }
     }
 
-    fn check(&self, provider: ProviderKind) -> Check {
-        if !self.agents.contains(&provider) {
+    fn check(&self, provider: &AgentProviderId) -> Check {
+        if !self.agents.contains(provider) {
             return Check::Unavailable(format!(
                 "{} isn't added. Add it in Settings \u{203a} Providers to use it.",
                 provider.label()
@@ -154,10 +154,10 @@ impl AgentModules {
     /// `host`, when one of its modules provides `provider`.
     fn provided_by(
         &self,
-        provider: ProviderKind,
+        provider: &AgentProviderId,
         host: Arc<ModuleHost>,
     ) -> Result<Arc<ModuleHost>, String> {
-        if host.provides(provider.slug()) {
+        if host.provides(provider.as_str()) {
             return Ok(host);
         }
         let why = host
@@ -181,7 +181,7 @@ enum Check {
 }
 
 /// Why `provider` can't start when the host isn't there.
-fn cant_start(provider: ProviderKind, err: &HostWaitError) -> String {
+fn cant_start(provider: &AgentProviderId, err: &HostWaitError) -> String {
     format!("{} can't start: {err}", provider.label())
 }
 
@@ -210,6 +210,10 @@ mod tests {
 
     use super::*;
 
+    fn agent(id: &'static str) -> AgentProviderId {
+        AgentProviderId::from_static(id)
+    }
+
     fn never() -> bool {
         false
     }
@@ -223,27 +227,24 @@ mod tests {
 
     #[test]
     fn an_agent_needs_adding_and_a_host_with_its_module() {
-        let modules = AgentModules::new(
-            ModuleHostSlot::new(),
-            [ProviderKind::Claude, ProviderKind::Claude],
-        );
-        assert_eq!(modules.agents, [ProviderKind::Claude]);
-        assert!(!modules.can_run(ProviderKind::Claude));
-        let reason = modules.unavailable(ProviderKind::Claude).unwrap();
+        let modules = AgentModules::new(ModuleHostSlot::new(), [agent("claude"), agent("claude")]);
+        assert_eq!(modules.agents, [agent("claude")]);
+        assert!(!modules.can_run(&agent("claude")));
+        let reason = modules.unavailable(&agent("claude")).unwrap();
         assert_eq!(
             reason,
             "Claude can't start: Bruk's agents aren't running. Quit and reopen Bruk to start them."
         );
         assert_eq!(
             no_host(modules.wait_for_host(
-                ProviderKind::Claude,
+                &agent("claude"),
                 || panic!("nothing to wait for"),
                 &never
             )),
             NoHost::Unavailable(reason)
         );
         assert_eq!(
-            modules.unavailable(ProviderKind::Codex).unwrap(),
+            modules.unavailable(&agent("codex")).unwrap(),
             "Codex isn't added. Add it in Settings \u{203a} Providers to use it."
         );
 
@@ -252,9 +253,9 @@ mod tests {
             crate::ModuleHostConfig::new(dir.path().join("modules")),
             Vec::new(),
         ));
-        let modules = AgentModules::new(ModuleHostSlot::running(host), [ProviderKind::Codex]);
+        let modules = AgentModules::new(ModuleHostSlot::running(host), [agent("codex")]);
         assert_eq!(
-            modules.unavailable(ProviderKind::Codex).unwrap(),
+            modules.unavailable(&agent("codex")).unwrap(),
             "No agent module for Codex is loaded."
         );
         assert!(AgentModules::none().agents.is_empty());
@@ -265,10 +266,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let slot = ModuleHostSlot::new();
         let start = slot.begin_start();
-        let modules = AgentModules::new(slot.clone(), [ProviderKind::Claude]);
+        let modules = AgentModules::new(slot.clone(), [agent("claude")]);
         // Work queued now can run once the host is up.
-        assert!(modules.can_run(ProviderKind::Claude));
-        assert!(!modules.can_run(ProviderKind::Codex));
+        assert!(modules.can_run(&agent("claude")));
+        assert!(!modules.can_run(&agent("codex")));
 
         let up = thread::spawn(move || {
             thread::sleep(Duration::from_millis(150));
@@ -281,7 +282,7 @@ mod tests {
             );
         });
         let waited = Cell::new(false);
-        let got = modules.wait_for_host(ProviderKind::Claude, || waited.set(true), &never);
+        let got = modules.wait_for_host(&agent("claude"), || waited.set(true), &never);
         up.join().unwrap();
         assert!(waited.get());
         // The host that came up has no module for Claude.
@@ -295,11 +296,11 @@ mod tests {
     fn a_wait_past_the_start_limit_fails_naming_the_agent() {
         let slot = ModuleHostSlot::new();
         let _start = slot.begin_start();
-        let modules = AgentModules::new(slot, [ProviderKind::Claude])
-            .with_start_limit(Duration::from_millis(100));
+        let modules =
+            AgentModules::new(slot, [agent("claude")]).with_start_limit(Duration::from_millis(100));
         let began = Instant::now();
         let NoHost::Unavailable(reason) =
-            no_host(modules.wait_for_host(ProviderKind::Claude, || {}, &never))
+            no_host(modules.wait_for_host(&agent("claude"), || {}, &never))
         else {
             panic!("the host never starts, and nothing stopped the wait");
         };

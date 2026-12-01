@@ -29,7 +29,7 @@ use factory_modules::{
     TurnError, TurnOutcome, sandbox_mode, unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretsCache};
-use factory_types::ProviderKind;
+use factory_types::ProviderLabel;
 use factory_workflows::{
     definitions::AgentTaskStepDef,
     step_context::{StepContextBundle, TemplateContext},
@@ -83,7 +83,7 @@ struct StepPrompter {
     tx: mpsc::Sender<RunnerEvent>,
     step_index: usize,
     step_title: String,
-    provider: ProviderKind,
+    provider: AgentProviderId,
 }
 
 impl PermissionPrompter for StepPrompter {
@@ -104,7 +104,7 @@ impl PermissionPrompter for StepPrompter {
         let _ = self.tx.send(RunnerEvent::PermissionRequested {
             step_index: self.step_index,
             step_title: self.step_title.clone(),
-            provider: self.provider,
+            provider: self.provider.clone(),
             prompt: prompt.clone(),
         });
     }
@@ -138,7 +138,7 @@ struct PendingTool {
 struct StepTranscript<'a> {
     step_index: usize,
     step_name: &'a str,
-    provider: ProviderKind,
+    provider: AgentProviderId,
     /// The servers the step's sessions get: the step's own, less any it started without.
     mcp: ResolvedMcpSet,
     attempt_banner: Option<AttemptBanner>,
@@ -215,7 +215,7 @@ impl<'a> StepTranscript<'a> {
                 // Its last error clears now rather than once the step is over.
                 if let Some(server) = self.mcp_failures.ready(&self.mcp, &server_name) {
                     let _ = cursor.tx.send(RunnerEvent::McpServersReady {
-                        provider: self.provider,
+                        provider: self.provider.clone(),
                         servers: vec![server],
                     });
                 }
@@ -236,7 +236,7 @@ impl<'a> StepTranscript<'a> {
         self.append(
             cursor,
             StepTranscriptEntry::AgentTurn {
-                badge: self.provider.label().to_owned(),
+                badge: self.provider.label(),
                 attempt_banner,
                 body,
             },
@@ -282,7 +282,7 @@ impl<'a> StepTranscript<'a> {
                     cursor,
                     self.step_index,
                     self.step_name,
-                    self.provider,
+                    self.provider.clone(),
                     problem,
                 );
             }
@@ -481,7 +481,7 @@ impl StepUsage {
             let model = usage.and_then(|usage| usage.model.as_deref());
             transcript.notice(
                 cursor,
-                uncounted_cost_notice(transcript.provider.label(), model),
+                uncounted_cost_notice(&transcript.provider.label(), model),
             );
         }
     }
@@ -561,7 +561,7 @@ fn session_request(
         tx: cursor.tx.clone(),
         step_index: transcript.step_index,
         step_title: transcript.step_name.to_owned(),
-        provider: transcript.provider,
+        provider: transcript.provider.clone(),
     };
     let mut request = SessionRequest::new(
         provider_id.clone(),
@@ -764,7 +764,7 @@ fn wait_to_start_without(
         gate_id: gate_id.clone(),
         step_index,
         step_title: transcript.step_name.to_owned(),
-        provider: transcript.provider,
+        provider: transcript.provider.clone(),
         servers: servers.clone(),
     });
     // As at an approval gate, no decrypted secret waits in memory for the user; the step's
@@ -819,19 +819,19 @@ pub(crate) fn execute_module_step(
     attempt: Option<u32>,
     max_attempts: Option<u32>,
 ) -> Result<StepOutputCapture, RunnerError> {
-    let provider = bundle.provider;
+    let provider = bundle.provider.clone();
     let modules = &cursor.request.agent_modules;
     let module_of = |host: &ModuleHost| {
-        host.agent(provider.slug()).map_or_else(
+        host.agent(provider.as_str()).map_or_else(
             || "not loaded".to_owned(),
             |info| info.module_id.to_string(),
         )
     };
     // The module as it stands when the step starts. While Bruk's agents are starting, the step
     // waits for them below, and is announced again once its module is known.
-    let shown = match modules.ready_host(provider) {
+    let shown = match modules.ready_host(&provider) {
         Some(host) => module_of(&host),
-        None if modules.can_run(provider) => "loading".to_owned(),
+        None if modules.can_run(&provider) => "loading".to_owned(),
         None => "not loaded".to_owned(),
     };
     begin_agent_step(
@@ -848,7 +848,7 @@ pub(crate) fn execute_module_step(
     )?;
     let no_usage = StepUsage::default();
     let host = modules.wait_for_host(
-        provider,
+        &provider,
         || {
             let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
                 step_index,
@@ -868,7 +868,7 @@ pub(crate) fn execute_module_step(
             ));
         }
     };
-    let agent = host.agent(provider.slug());
+    let agent = host.agent(provider.as_str());
     let module = agent.as_ref().map(|info| info.module_id.to_string());
     let loaded = module_of(&host);
     if loaded != shown {
@@ -883,20 +883,10 @@ pub(crate) fn execute_module_step(
         );
     }
 
-    let Ok(provider_id) = AgentProviderId::new(provider.slug()) else {
-        return Err(fail_before_turn(
-            cursor,
-            step_index,
-            started,
-            format!("{} has no agent module id", provider.label()),
-            &no_usage,
-        ));
-    };
-
     let mut transcript = StepTranscript {
         step_index,
         step_name: &step.name,
-        provider,
+        provider: provider.clone(),
         mcp: bundle.mcp.clone(),
         attempt_banner: attempt.filter(|&a| a > 1).map(|a| AttemptBanner {
             summary: format!("Attempt {a}"),
@@ -926,18 +916,13 @@ pub(crate) fn execute_module_step(
                 "workflow.step.agent_module run_id={} step_index={step_index} step={:?} provider={} module={} sandbox={:?} mcp={}",
                 cursor.request.run_id,
                 step.name,
-                provider.slug(),
+                provider.as_str(),
                 module.as_deref().unwrap_or("?"),
                 bundle.sandbox,
                 transcript.mcp.servers.len(),
             );
-            let request = session_request(
-                cursor,
-                &provider_id,
-                &bundle,
-                &transcript,
-                resolved.as_ref(),
-            );
+            let request =
+                session_request(cursor, &provider, &bundle, &transcript, resolved.as_ref());
             run_session(
                 cursor,
                 &host,

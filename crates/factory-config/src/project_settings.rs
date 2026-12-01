@@ -9,7 +9,9 @@ use factory_github::github_intake::{
     DetectedGitRemote, GitHubFilterClause, GitHubFilterQualifier, build_github_search_query,
     current_unix_seconds, format_synced_relative,
 };
-use factory_types::{ProviderKind, SecretId, format_dollars_cents};
+use factory_types::{
+    AgentProviderId, SecretId, default_provider, format_dollars_cents, is_retired_provider,
+};
 
 use crate::{
     bruk_home::validate_branch_name, mcp::McpServerDef, sandbox_policy::SandboxNetworkPolicy,
@@ -212,7 +214,7 @@ pub struct ProjectSettings {
     // Providers
     /// A provider Bruk no longer offers (such as the removed OpenRouter) loads as Claude.
     #[serde(deserialize_with = "deserialize_default_provider")]
-    pub default_provider: ProviderKind,
+    pub default_provider: AgentProviderId,
     pub model_override: String,
 
     // Workflows
@@ -259,23 +261,22 @@ fn trusted_authors_only_by_default() -> bool {
 }
 
 /// Reads a saved default provider, falling back to Claude for one Bruk no longer offers (such
-/// as `open_router`, from before OpenRouter was removed) so older settings keep loading.
-fn deserialize_default_provider<'de, D>(deserializer: D) -> Result<ProviderKind, D::Error>
+/// as `open_router`, from before OpenRouter was removed) or that isn't an agent id at all, so
+/// older settings keep loading.
+fn deserialize_default_provider<'de, D>(deserializer: D) -> Result<AgentProviderId, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    use serde::de::IntoDeserializer;
-
     let raw = String::deserialize(deserializer)?;
-    let provider = ProviderKind::deserialize(
-        IntoDeserializer::<serde::de::value::Error>::into_deserializer(raw.as_str()),
-    );
-    Ok(provider.unwrap_or_else(|_| {
-        log::warn!(
-            "project_settings.default_provider_unsupported provider={raw:?} fallback=claude"
-        );
-        ProviderKind::Claude
-    }))
+    match AgentProviderId::new(raw.as_str()) {
+        Ok(provider) if !is_retired_provider(provider.as_str()) => Ok(provider),
+        _ => {
+            log::warn!(
+                "project_settings.default_provider_unsupported provider={raw:?} fallback=claude"
+            );
+            Ok(default_provider())
+        }
+    }
 }
 
 impl ProjectSettings {
@@ -318,7 +319,7 @@ impl ProjectSettings {
             comment_with_run_summary: true,
             link_pr_closes_issue: true,
 
-            default_provider: ProviderKind::Claude,
+            default_provider: default_provider(),
             model_override: String::new(),
 
             workflows_dir: ".agents/bruk".to_owned(),
@@ -427,7 +428,7 @@ impl ProjectSettings {
             comment_with_run_summary: true,
             link_pr_closes_issue: true,
 
-            default_provider: ProviderKind::Claude,
+            default_provider: default_provider(),
             model_override: String::new(),
 
             workflows_dir: ".agents/bruk".to_owned(),
@@ -535,7 +536,7 @@ impl ProjectSettings {
         settings.github_repo = "acme/mobile-app".to_owned();
         settings.open_issues_count = 9;
         settings.last_synced_label = "synced 2 min ago".to_owned();
-        settings.default_provider = ProviderKind::Codex;
+        settings.default_provider = AgentProviderId::from_static("codex");
         settings.monthly_budget_cents = 8_500;
         settings
     }
@@ -1039,14 +1040,23 @@ mod tests {
         );
 
         let loaded: ProjectSettings = serde_json::from_value(json).unwrap();
-        assert_eq!(loaded.default_provider, ProviderKind::Claude);
+        assert_eq!(loaded.default_provider, "claude");
         assert_eq!(loaded, ProjectSettings::empty("api", "/tmp/api", "main"));
 
         let mut codex = ProjectSettings::empty("api", "/tmp/api", "main");
-        codex.default_provider = ProviderKind::Codex;
+        codex.default_provider = AgentProviderId::from_static("codex");
         let round_trip: ProjectSettings =
             serde_json::from_str(&serde_json::to_string(&codex).unwrap()).unwrap();
-        assert_eq!(round_trip.default_provider, ProviderKind::Codex);
+        assert_eq!(round_trip.default_provider, "codex");
+
+        // Any module's agent can be the default; something that isn't an agent id loads as Claude.
+        let mut gemini = serde_json::to_value(&codex).unwrap();
+        gemini["default_provider"] = serde_json::json!("gemini");
+        let loaded: ProjectSettings = serde_json::from_value(gemini.clone()).unwrap();
+        assert_eq!(loaded.default_provider, "gemini");
+        gemini["default_provider"] = serde_json::json!("Not An Agent");
+        let loaded: ProjectSettings = serde_json::from_value(gemini).unwrap();
+        assert_eq!(loaded.default_provider, "claude");
     }
 
     #[test]

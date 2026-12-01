@@ -30,7 +30,7 @@ use factory_modules::{
 };
 use factory_types::{
     ExitField, ExitOperator, IssueSourceAuthMode, LoopExhaustedAction, LoopRepeatMode,
-    LoopWaitBetween, ProjectSandboxMode, ProviderKind,
+    LoopWaitBetween, ProjectSandboxMode,
 };
 use factory_workflows::{
     definitions::{
@@ -308,7 +308,7 @@ fn agent_step(id: &str, agent: Option<&str>, prompt: &str, mcp: &[&str]) -> Work
         id: id.to_owned(),
         name: format!("Step {id}"),
         agent: agent.map(str::to_owned),
-        provider: Some(ProviderKind::Claude),
+        provider: Some(AgentProviderId::from_static("claude")),
         model: None,
         skills: Vec::new(),
         prompt: prompt.to_owned(),
@@ -350,7 +350,7 @@ fn module_request(
         github_auth_mode: IssueSourceAuthMode::GitHubCli,
         github_pat_secret_id: None,
         secret_resolver: None,
-        default_provider: ProviderKind::Claude,
+        default_provider: AgentProviderId::from_static("claude"),
         default_sandbox: ProjectSandboxMode::WorkspaceWrite,
         model_override: None,
         use_isolated_worktrees: false,
@@ -460,7 +460,7 @@ fn step_finished(events: &[RunnerEvent], step: usize) -> (RunStepStatus, u64, u6
 fn modules(host: &Arc<ModuleHost>) -> AgentModules {
     AgentModules::new(
         ModuleHostSlot::running(Arc::clone(host)),
-        [ProviderKind::Claude],
+        [AgentProviderId::from_static("claude")],
     )
 }
 
@@ -895,14 +895,14 @@ fn the_steps_mcp_servers_reach_the_module_and_a_failing_required_one_stops_the_s
                 server,
                 reason,
                 ..
-            } => Some((*provider, server.clone(), reason.clone())),
+            } => Some((provider.clone(), server.clone(), reason.clone())),
             _ => None,
         })
         .collect();
     assert_eq!(
         failed,
         [(
-            ProviderKind::Claude,
+            AgentProviderId::from_static("claude"),
             "proj".to_owned(),
             "failed to start: exited with 1".to_owned()
         )]
@@ -1232,13 +1232,16 @@ fn a_server_the_agent_reports_ready_clears_its_errors_at_once() {
         if let RunnerEvent::McpServersReady { provider, servers } = event
             && !rec.release.load(Ordering::SeqCst)
         {
-            ready_while_running.push((*provider, servers.clone()));
+            ready_while_running.push((provider.clone(), servers.clone()));
             rec.release.store(true, Ordering::SeqCst);
         }
     });
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(ready_while_running.len(), 1);
-    assert_eq!(ready_while_running[0].0, ProviderKind::Claude);
+    assert_eq!(
+        ready_while_running[0].0,
+        AgentProviderId::from_static("claude")
+    );
     let names: Vec<&str> = ready_while_running[0]
         .1
         .iter()
@@ -1513,7 +1516,10 @@ fn a_step_whose_agent_has_no_module_fails_and_says_why() {
         &repo,
         vec![agent_step("work", None, "Go", &[])],
         temp.path().join("rt"),
-        AgentModules::new(ModuleHostSlot::new(), [ProviderKind::Claude]),
+        AgentModules::new(
+            ModuleHostSlot::new(),
+            [AgentProviderId::from_static("claude")],
+        ),
     );
     let events = run_with(req, |_, _| {});
     let (status, error, _, _) = run_finished(&events);
@@ -1532,7 +1538,7 @@ fn a_step_whose_agent_has_no_module_fails_and_says_why() {
     let WorkflowNodeDef::AgentTask(mut step) = agent_step("work", None, "Go", &[]) else {
         unreachable!();
     };
-    step.provider = Some(ProviderKind::Codex);
+    step.provider = Some(AgentProviderId::from_static("codex"));
     let step = WorkflowNodeDef::AgentTask(step);
     let req = module_request(
         &repo,
@@ -1540,7 +1546,7 @@ fn a_step_whose_agent_has_no_module_fails_and_says_why() {
         temp.path().join("rt"),
         AgentModules::new(
             ModuleHostSlot::running(Arc::clone(&host)),
-            ProviderKind::ALL.iter().copied(),
+            ["claude", "codex", "antigravity"].map(AgentProviderId::from_static),
         ),
     );
     let events = run_with(req, |_, _| {});
@@ -1592,7 +1598,7 @@ fn a_step_started_before_bruks_agents_are_up_waits_for_them_then_runs() {
         &repo,
         vec![agent_step("work", None, "Go", &[])],
         temp.path().join("rt"),
-        AgentModules::new(slot.clone(), [ProviderKind::Claude]),
+        AgentModules::new(slot.clone(), [AgentProviderId::from_static("claude")]),
     );
 
     // Bruk's agents come up once the step says it's waiting for them.
@@ -1650,7 +1656,7 @@ fn a_step_that_waits_past_the_start_limit_fails_saying_bruks_agents_didnt_start(
         &repo,
         vec![agent_step("work", None, "Go", &[])],
         temp.path().join("rt"),
-        AgentModules::new(slot, [ProviderKind::Claude])
+        AgentModules::new(slot, [AgentProviderId::from_static("claude")])
             .with_start_limit(Duration::from_millis(200)),
     );
     let events = run_with(req, |_, _| {});
@@ -1683,7 +1689,7 @@ fn stopping_a_run_while_its_step_waits_for_bruks_agents_stops_it() {
         &repo,
         vec![agent_step("work", None, "Go", &[])],
         temp.path().join("rt"),
-        AgentModules::new(slot, [ProviderKind::Claude]),
+        AgentModules::new(slot, [AgentProviderId::from_static("claude")]),
     );
     let began = Instant::now();
     let events = run_with(req, |control, event| {
@@ -1938,13 +1944,19 @@ fn a_steps_network_and_sandbox_questions_wait_for_answers_from_the_inbox() {
                 step_title,
                 provider,
                 prompt,
-            } => Some((*step_index, step_title.clone(), *provider, prompt.clone())),
+            } => Some((
+                *step_index,
+                step_title.clone(),
+                provider.clone(),
+                prompt.clone(),
+            )),
             _ => None,
         })
         .collect();
-    let [(0, title, ProviderKind::Claude, network), (0, _, _, escape)] = &asked[..] else {
+    let [(0, title, provider, network), (0, _, _, escape)] = &asked[..] else {
         panic!("{asked:#?}");
     };
+    assert_eq!(provider, "claude");
     assert_eq!(title, "Step fetch");
     assert_eq!(network.network_host.as_deref(), Some("api.example.com"));
     assert!(escape.escapes_sandbox);

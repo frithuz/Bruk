@@ -9,6 +9,7 @@ doctest = false
 
 [dependencies]
 dirs.workspace = true
+factory-module-api.workspace = true
 serde.workspace = true
 
 [target.'cfg(unix)'.dependencies]

@@ -22,7 +22,7 @@ use factory_config::mcp::{
     runtime_problem, stalled_start_reason, start_failure_reason,
 };
 use factory_module_api::{
-    AgentProviderId, CancelToken,
+    CancelToken,
     agent::{
         AgentError, AgentEvent, FileDiff, McpServerState, PromptCapabilities, PromptContent,
         PromptRequest, StopReason, ToolCallStatus, ToolKind, ToolPolicy, UsageReport, UsageScope,
@@ -34,7 +34,7 @@ use factory_modules::{
     sandbox_mode, unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretRedactor};
-use factory_types::{SSH_AUTH_SOCK_ENV, current_unix_seconds};
+use factory_types::{ProviderLabel, SSH_AUTH_SOCK_ENV, current_unix_seconds};
 use serde_json::Value;
 
 use crate::{
@@ -511,7 +511,7 @@ pub(crate) fn run_module_turn(
     control: &ChatTurnControl,
     tx: &mpsc::Sender<ChatEvent>,
 ) -> TurnResult {
-    let provider = request.provider;
+    let provider = &request.provider;
     let label = provider.label();
     // The host is taken now, waiting while Bruk's agents start, so a message sent at launch
     // runs once they're ready.
@@ -528,10 +528,7 @@ pub(crate) fn run_module_turn(
         Err(NoHost::Stopped) => return Ok((ChatSessionStatus::Stopped, None)),
         Err(NoHost::Unavailable(reason)) => return Ok(failed(&reason)),
     };
-    let (Ok(provider_id), Some(agent)) = (
-        AgentProviderId::new(provider.slug()),
-        host.agent(provider.slug()),
-    ) else {
+    let Some(agent) = host.agent(provider.as_str()) else {
         return Ok(failed(&format!("No agent module for {label} is loaded.")));
     };
     let capabilities = agent.descriptor.capabilities.clone();
@@ -574,7 +571,7 @@ pub(crate) fn run_module_turn(
         resume = None;
     }
     let mut session_request = SessionRequest::new(
-        provider_id,
+        provider.clone(),
         &request.working_dir,
         sandbox_mode(request.sandbox),
     )
@@ -619,7 +616,7 @@ pub(crate) fn run_module_turn(
     });
     log::info!(
         "chat.turn.agent_module provider={} module={} sandbox={:?} resume={} mcp={} attachments={}",
-        provider.slug(),
+        provider.as_str(),
         agent.module_id,
         request.sandbox,
         resume.is_some(),
@@ -809,7 +806,7 @@ pub(crate) fn run_module_turn(
     }
     log::info!(
         "chat.turn.agent_module_finished provider={} stopped={stopped} failed={} tokens={} cost_micros={} estimate={}",
-        provider.slug(),
+        provider.as_str(),
         failure.is_some() || !transcript.mcp_blocking.is_empty(),
         usage.as_ref().map_or(0, UsageReport::total_tokens),
         usage

@@ -43,7 +43,9 @@ use factory_secrets::{
     CancellationToken, ChatSecretsCache, ResolvedSecrets, SecretProblem, SecretRedactor,
     SecretResolver,
 };
-use factory_types::{ProjectId, ProjectSandboxMode, ProviderKind, micros_to_cents};
+use factory_types::{
+    AgentProviderId, ProjectId, ProjectSandboxMode, ProviderLabel, micros_to_cents,
+};
 use factory_workflows::{
     definitions::{AgentTaskStepDef, BrukCatalog},
     step_context::{
@@ -442,7 +444,7 @@ pub struct ChatSession {
     pub project_name: String,
     #[serde(default)]
     pub title: String,
-    pub provider: ProviderKind,
+    pub provider: AgentProviderId,
     /// Catalog reference of the agent the chat talks to; `None` uses the provider's own
     /// default behavior.
     #[serde(default)]
@@ -530,7 +532,7 @@ pub struct ChatSessionSummary {
     pub id: String,
     pub title: String,
     pub agent_label: String,
-    pub provider: ProviderKind,
+    pub provider: AgentProviderId,
     pub status: ChatSessionStatus,
     pub preview: String,
     pub message_count: usize,
@@ -545,7 +547,7 @@ impl ChatSession {
         id: impl Into<String>,
         project_id: ProjectId,
         project_name: impl Into<String>,
-        provider: ProviderKind,
+        provider: AgentProviderId,
         agent: Option<String>,
         agent_name: Option<String>,
         sandbox: ProjectSandboxMode,
@@ -618,7 +620,7 @@ impl ChatSession {
         self.agent_name
             .clone()
             .or_else(|| self.agent.clone())
-            .unwrap_or_else(|| self.provider.label().to_owned())
+            .unwrap_or_else(|| self.provider.label())
     }
 
     pub fn is_running(&self) -> bool {
@@ -658,7 +660,7 @@ impl ChatSession {
             id: self.id.clone(),
             title: self.display_title(),
             agent_label: self.agent_label(),
-            provider: self.provider,
+            provider: self.provider.clone(),
             status: self.status,
             preview: self.preview(),
             message_count: self.message_count(),
@@ -1206,7 +1208,7 @@ pub enum ChatTurnError {
 pub struct ChatTurnRequest {
     pub session_id: String,
     pub project_id: ProjectId,
-    pub provider: ProviderKind,
+    pub provider: AgentProviderId,
     pub agent: Option<String>,
     pub model: Option<String>,
     /// Reasoning effort override; wins over the agent's.
@@ -1439,7 +1441,7 @@ pub(crate) fn compile_chat_context(
         id: "chat".to_owned(),
         name: "Chat".to_owned(),
         agent: request.agent.clone().filter(|a| !a.trim().is_empty()),
-        provider: Some(request.provider),
+        provider: Some(request.provider.clone()),
         model: request.model.clone().filter(|m| !m.trim().is_empty()),
         skills: Vec::new(),
         prompt: String::new(),
@@ -1451,7 +1453,7 @@ pub(crate) fn compile_chat_context(
         &request.catalog,
         &step,
         &TemplateContext::default(),
-        request.provider,
+        request.provider.clone(),
         request.sandbox,
         request.project_model_override.as_deref(),
         StepMcpScope {
@@ -1467,7 +1469,7 @@ pub(crate) fn compile_chat_context(
     for problem in &bundle.secret_problems {
         push_secret_problem(problems, problem.clone());
     }
-    bundle.provider = request.provider;
+    bundle.provider = request.provider.clone();
     bundle.sandbox = request.sandbox;
     if let Some(effort) = request
         .reasoning_effort
@@ -1834,7 +1836,7 @@ mod tests {
             "chat-1",
             1,
             "demo",
-            ProviderKind::Claude,
+            AgentProviderId::from_static("claude"),
             Some("implementer".to_owned()),
             Some("Implementer".to_owned()),
             ProjectSandboxMode::WorkspaceWrite,
@@ -2220,7 +2222,7 @@ mod tests {
             "c1",
             1,
             "repo",
-            ProviderKind::Codex,
+            AgentProviderId::from_static("codex"),
             None,
             None,
             ProjectSandboxMode::default(),

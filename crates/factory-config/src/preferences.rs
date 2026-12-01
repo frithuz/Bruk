@@ -64,9 +64,9 @@ impl PreferencesTab {
 }
 
 pub use factory_types::{
-    AppearanceMode, AppearanceSettings, ClaudeModelOption, DEFAULT_MONO_FONT_FAMILY,
-    DEFAULT_UI_FONT_FAMILY, FontPreference, ProviderKind, SSH_AUTH_SOCK_ENV, format_dollars_cents,
-    format_whole_or_cents,
+    AgentProviderId, AppearanceMode, AppearanceSettings, ClaudeModelOption,
+    DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, FontPreference, ProviderLabel,
+    SSH_AUTH_SOCK_ENV, format_dollars_cents, format_whole_or_cents,
 };
 
 /// Which main view opens by default when the application launches.
@@ -111,8 +111,8 @@ impl DefaultLandingView {
     }
 }
 
-/// One of the agents Bruk runs through its agent module (Claude, Codex, or Antigravity), as
-/// Settings › Providers lists it once the user has added it.
+/// One of the agents Bruk runs through its agent module (Claude, Codex, Antigravity, or any other
+/// module's), as Settings › Providers lists it once the user has added it.
 ///
 /// Preferences saved while agents ran through their CLIs carry more about each one (its binary,
 /// login and default model); those fields are no longer read, and go when preferences are next
@@ -120,7 +120,7 @@ impl DefaultLandingView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentAccount {
     pub id: String,
-    pub provider: ProviderKind,
+    pub provider: AgentProviderId,
     pub display_name: String,
     /// The models the agent's module listed at its last check, for the agent's pickers. Never
     /// saved, so a newer module's list replaces them.
@@ -136,11 +136,11 @@ pub struct AgentAccount {
 
 impl AgentAccount {
     /// `provider`'s account, before its module has been asked anything.
-    pub fn new(provider: ProviderKind) -> Self {
+    pub fn new(provider: AgentProviderId) -> Self {
         Self {
-            id: provider.slug().to_owned(),
+            id: provider.as_str().to_owned(),
+            display_name: provider.label(),
             provider,
-            display_name: provider.label().to_owned(),
             available_models: Vec::new(),
             available_efforts: Vec::new(),
             used_by_projects: Vec::new(),
@@ -500,37 +500,83 @@ pub const PREFERENCES_SCHEMA_VERSION: u32 = 5;
 
 /// Complete persisted application preferences aggregate.
 ///
-/// Preferences saved before version 5 also carry the Claude and Codex CLIs' spawn settings
-/// (`claude_spawn_settings`, `codex_spawn_settings`); they're no longer read, and go when
-/// preferences are next saved.
+/// Loaded through [`SavedPreferences`], which also reads what older versions saved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SavedPreferences")]
 pub struct AppPreferences {
-    #[serde(default)]
     pub schema_version: u32,
-    #[serde(default)]
     pub demo_mode: bool,
     pub general: GeneralSettings,
     pub appearance: AppearanceSettings,
-    /// Claude, added on request like the other agents. Preferences saved before agents were
-    /// added on request always have it.
-    #[serde(default)]
-    pub claude: Option<AgentAccount>,
-    /// Codex, added on request.
-    #[serde(default)]
-    pub codex: Option<AgentAccount>,
-    /// Antigravity, added on request.
-    #[serde(default)]
-    pub antigravity: Option<AgentAccount>,
-    #[serde(default)]
+    /// The agents the user has added, each once, in the order they were added. Any module's
+    /// agent can be one: they're listed by id rather than each in a field of its own.
+    agents: Vec<AgentAccount>,
     pub secrets: SecretsSettings,
     pub machines: MachinesSettings,
-    /// Saved as `extensions` before Extensions were renamed to Modules.
-    #[serde(alias = "extensions")]
     pub modules: ModulesSettings,
     pub advanced: AdvancedSettings,
     /// What Bruk keeps about the agents' modules between launches.
-    #[serde(default)]
     pub agent_modules: AgentModuleSettings,
+}
+
+/// [`AppPreferences`] as this version or an older one saved them.
+///
+/// Preferences saved before version 5 also carry the Claude and Codex CLIs' spawn settings
+/// (`claude_spawn_settings`, `codex_spawn_settings`); they're no longer read, and go when
+/// preferences are next saved.
+#[derive(Deserialize)]
+struct SavedPreferences {
+    #[serde(default)]
+    schema_version: u32,
+    #[serde(default)]
+    demo_mode: bool,
+    general: GeneralSettings,
+    appearance: AppearanceSettings,
+    #[serde(default)]
+    agents: Vec<AgentAccount>,
+    /// Where Claude, Codex and Antigravity were saved, each under a key of its own, before
+    /// agents were listed by id. Read in that order, ahead of [`SavedPreferences::agents`], and
+    /// saved in the list from then on. Preferences saved before agents were added on request
+    /// always have Claude.
+    #[serde(default)]
+    claude: Option<AgentAccount>,
+    #[serde(default)]
+    codex: Option<AgentAccount>,
+    #[serde(default)]
+    antigravity: Option<AgentAccount>,
+    #[serde(default)]
+    secrets: SecretsSettings,
+    machines: MachinesSettings,
+    /// Saved as `extensions` before Extensions were renamed to Modules.
+    #[serde(alias = "extensions")]
+    modules: ModulesSettings,
+    advanced: AdvancedSettings,
+    #[serde(default)]
+    agent_modules: AgentModuleSettings,
+}
+
+impl From<SavedPreferences> for AppPreferences {
+    fn from(saved: SavedPreferences) -> Self {
+        let mut prefs = Self {
+            schema_version: saved.schema_version,
+            demo_mode: saved.demo_mode,
+            general: saved.general,
+            appearance: saved.appearance,
+            agents: Vec::new(),
+            secrets: saved.secrets,
+            machines: saved.machines,
+            modules: saved.modules,
+            advanced: saved.advanced,
+            agent_modules: saved.agent_modules,
+        };
+        let legacy = [saved.claude, saved.codex, saved.antigravity];
+        for account in legacy.into_iter().flatten().chain(saved.agents) {
+            if prefs.agent_account_for(&account.provider).is_none() {
+                prefs.agents.push(account);
+            }
+        }
+        prefs
+    }
 }
 
 impl Default for AppPreferences {
@@ -547,9 +593,7 @@ impl AppPreferences {
             demo_mode: false,
             general: GeneralSettings::default(),
             appearance: AppearanceSettings::default(),
-            claude: None,
-            codex: None,
-            antigravity: None,
+            agents: Vec::new(),
             secrets: SecretsSettings::default(),
             machines: MachinesSettings::default(),
             modules: ModulesSettings::empty(),
@@ -584,112 +628,117 @@ impl AppPreferences {
             demo_mode: false,
             general: GeneralSettings::default(),
             appearance: AppearanceSettings::default(),
-            claude: Some(AgentAccount {
-                available_models: vec![
-                    ClaudeModelOption {
-                        value: "opus".to_owned(),
-                        resolved_model: "claude-opus-5-5".to_owned(),
-                        display_name: "Opus 5.5".to_owned(),
-                        description: "For complex work and everyday tasks".to_owned(),
-                    },
-                    ClaudeModelOption {
-                        value: "fable".to_owned(),
-                        resolved_model: "claude-fable-5-2".to_owned(),
-                        display_name: "Fable 5.2".to_owned(),
-                        description: "For your toughest challenges".to_owned(),
-                    },
-                    ClaudeModelOption {
-                        value: "sonnet".to_owned(),
-                        resolved_model: "claude-sonnet-5-5".to_owned(),
-                        display_name: "Sonnet 5.5".to_owned(),
-                        description: "Most efficient for simpler tasks".to_owned(),
-                    },
-                    ClaudeModelOption {
-                        value: "haiku".to_owned(),
-                        resolved_model: "claude-haiku-5-5".to_owned(),
-                        display_name: "Haiku 5.5".to_owned(),
-                        description: "Fastest for quick answers".to_owned(),
-                    },
-                ],
-                available_efforts: sample_efforts(&[
-                    ("default", "Default"),
-                    ("low", "Low"),
-                    ("medium", "Medium"),
-                    ("high", "High"),
-                    ("xhigh", "Extra high"),
-                    ("max", "Max"),
-                ]),
-                used_by_projects: vec![
-                    "api-gateway".to_owned(),
-                    "marketing-site".to_owned(),
-                    "mobile-app".to_owned(),
-                ],
-                ..AgentAccount::new(ProviderKind::Claude)
-            }),
-            codex: Some(AgentAccount {
-                available_models: vec![
-                    ClaudeModelOption {
-                        value: "gpt-6.2-sol".to_owned(),
-                        resolved_model: "gpt-6.2-sol".to_owned(),
-                        display_name: "GPT-6.2-Sol".to_owned(),
-                        description: "Fast, go-to model for coding and everyday work.".to_owned(),
-                    },
-                    ClaudeModelOption {
-                        value: "gpt-6.2-astra".to_owned(),
-                        resolved_model: "gpt-6.2-astra".to_owned(),
-                        display_name: "GPT-6.2-Astra".to_owned(),
-                        description: "Most capable model for complex coding and professional work."
-                            .to_owned(),
-                    },
-                    ClaudeModelOption {
-                        value: "gpt-6.1-terra".to_owned(),
-                        resolved_model: "gpt-6.1-terra".to_owned(),
-                        display_name: "GPT-6.1 Terra".to_owned(),
-                        description: "Efficient model for visual understanding and computer use."
-                            .to_owned(),
-                    },
-                    ClaudeModelOption {
-                        value: "gpt-6-luna".to_owned(),
-                        resolved_model: "gpt-6-luna".to_owned(),
-                        display_name: "GPT-6-Luna".to_owned(),
-                        description: "Fast and affordable model for easier tasks.".to_owned(),
-                    },
-                ],
-                available_efforts: sample_efforts(&[
-                    ("low", "low"),
-                    ("medium", "medium"),
-                    ("high", "high"),
-                    ("xhigh", "xhigh"),
-                    ("max", "max"),
-                    ("ultra", "ultra"),
-                ]),
-                used_by_projects: vec!["api-gateway".to_owned(), "mobile-app".to_owned()],
-                ..AgentAccount::new(ProviderKind::Codex)
-            }),
-            antigravity: Some(AgentAccount {
-                available_models: vec![
-                    ClaudeModelOption {
-                        value: "gemini-4-neon-medium".to_owned(),
-                        resolved_model: "gemini-4-neon-medium".to_owned(),
-                        display_name: "Gemini 4 Neon (Medium)".to_owned(),
-                        description: String::new(),
-                    },
-                    ClaudeModelOption {
-                        value: "gemini-3.8-flash-medium".to_owned(),
-                        resolved_model: "gemini-3.8-flash-medium".to_owned(),
-                        display_name: "Gemini 3.8 Flash (Medium)".to_owned(),
-                        description: String::new(),
-                    },
-                ],
-                available_efforts: sample_efforts(&[
-                    ("low", "Low"),
-                    ("medium", "Medium"),
-                    ("high", "High"),
-                    ("extra_high", "Extra high"),
-                ]),
-                used_by_projects: vec!["marketing-site".to_owned()],
-                ..AgentAccount::new(ProviderKind::Antigravity)
-            }),
+            agents: vec![
+                AgentAccount {
+                    available_models: vec![
+                        ClaudeModelOption {
+                            value: "opus".to_owned(),
+                            resolved_model: "claude-opus-5-5".to_owned(),
+                            display_name: "Opus 5.5".to_owned(),
+                            description: "For complex work and everyday tasks".to_owned(),
+                        },
+                        ClaudeModelOption {
+                            value: "fable".to_owned(),
+                            resolved_model: "claude-fable-5-2".to_owned(),
+                            display_name: "Fable 5.2".to_owned(),
+                            description: "For your toughest challenges".to_owned(),
+                        },
+                        ClaudeModelOption {
+                            value: "sonnet".to_owned(),
+                            resolved_model: "claude-sonnet-5-5".to_owned(),
+                            display_name: "Sonnet 5.5".to_owned(),
+                            description: "Most efficient for simpler tasks".to_owned(),
+                        },
+                        ClaudeModelOption {
+                            value: "haiku".to_owned(),
+                            resolved_model: "claude-haiku-5-5".to_owned(),
+                            display_name: "Haiku 5.5".to_owned(),
+                            description: "Fastest for quick answers".to_owned(),
+                        },
+                    ],
+                    available_efforts: sample_efforts(&[
+                        ("default", "Default"),
+                        ("low", "Low"),
+                        ("medium", "Medium"),
+                        ("high", "High"),
+                        ("xhigh", "Extra high"),
+                        ("max", "Max"),
+                    ]),
+                    used_by_projects: vec![
+                        "api-gateway".to_owned(),
+                        "marketing-site".to_owned(),
+                        "mobile-app".to_owned(),
+                    ],
+                    ..AgentAccount::new(AgentProviderId::from_static("claude"))
+                },
+                AgentAccount {
+                    available_models: vec![
+                        ClaudeModelOption {
+                            value: "gpt-6.2-sol".to_owned(),
+                            resolved_model: "gpt-6.2-sol".to_owned(),
+                            display_name: "GPT-6.2-Sol".to_owned(),
+                            description: "Fast, go-to model for coding and everyday work."
+                                .to_owned(),
+                        },
+                        ClaudeModelOption {
+                            value: "gpt-6.2-astra".to_owned(),
+                            resolved_model: "gpt-6.2-astra".to_owned(),
+                            display_name: "GPT-6.2-Astra".to_owned(),
+                            description:
+                                "Most capable model for complex coding and professional work."
+                                    .to_owned(),
+                        },
+                        ClaudeModelOption {
+                            value: "gpt-6.1-terra".to_owned(),
+                            resolved_model: "gpt-6.1-terra".to_owned(),
+                            display_name: "GPT-6.1 Terra".to_owned(),
+                            description:
+                                "Efficient model for visual understanding and computer use."
+                                    .to_owned(),
+                        },
+                        ClaudeModelOption {
+                            value: "gpt-6-luna".to_owned(),
+                            resolved_model: "gpt-6-luna".to_owned(),
+                            display_name: "GPT-6-Luna".to_owned(),
+                            description: "Fast and affordable model for easier tasks.".to_owned(),
+                        },
+                    ],
+                    available_efforts: sample_efforts(&[
+                        ("low", "low"),
+                        ("medium", "medium"),
+                        ("high", "high"),
+                        ("xhigh", "xhigh"),
+                        ("max", "max"),
+                        ("ultra", "ultra"),
+                    ]),
+                    used_by_projects: vec!["api-gateway".to_owned(), "mobile-app".to_owned()],
+                    ..AgentAccount::new(AgentProviderId::from_static("codex"))
+                },
+                AgentAccount {
+                    available_models: vec![
+                        ClaudeModelOption {
+                            value: "gemini-4-neon-medium".to_owned(),
+                            resolved_model: "gemini-4-neon-medium".to_owned(),
+                            display_name: "Gemini 4 Neon (Medium)".to_owned(),
+                            description: String::new(),
+                        },
+                        ClaudeModelOption {
+                            value: "gemini-3.8-flash-medium".to_owned(),
+                            resolved_model: "gemini-3.8-flash-medium".to_owned(),
+                            display_name: "Gemini 3.8 Flash (Medium)".to_owned(),
+                            description: String::new(),
+                        },
+                    ],
+                    available_efforts: sample_efforts(&[
+                        ("low", "Low"),
+                        ("medium", "Medium"),
+                        ("high", "High"),
+                        ("extra_high", "Extra high"),
+                    ]),
+                    used_by_projects: vec!["marketing-site".to_owned()],
+                    ..AgentAccount::new(AgentProviderId::from_static("antigravity"))
+                },
+            ],
             secrets: SecretsSettings::default(),
             machines: MachinesSettings::default(),
             modules: ModulesSettings::sample(),
@@ -714,17 +763,14 @@ impl AppPreferences {
             return false;
         }
         if self.schema_version < 2 {
-            let clean = Self::empty();
-            self.claude = clean.claude;
-            self.codex = clean.codex;
-            self.modules = clean.modules;
-        } else if self.schema_version < 3
-            && self
-                .codex
-                .as_ref()
-                .is_some_and(|codex| codex.used_by_projects.is_empty())
-        {
-            self.codex = None;
+            // The sample Claude and Codex accounts those versions seeded go.
+            self.agents
+                .retain(|account| account.provider != "claude" && account.provider != "codex");
+            self.modules = Self::empty().modules;
+        } else if self.schema_version < 3 {
+            self.agents.retain(|account| {
+                account.provider != "codex" || !account.used_by_projects.is_empty()
+            });
         }
         if self.schema_version < 4
             && self.general.default_projects_dir.trim() == LEGACY_DEFAULT_PROJECTS_DIR
@@ -743,7 +789,7 @@ impl AppPreferences {
     /// `account`'s subtitle in the account lists: what its module's last check found.
     pub fn agent_list_subtitle(&self, account: &AgentAccount) -> String {
         self.agent_modules
-            .last_check(account.provider.slug())
+            .last_check(account.provider.as_str())
             .map_or_else(
                 || "Not checked yet".to_owned(),
                 AgentModuleCheck::list_subtitle,
@@ -753,7 +799,7 @@ impl AppPreferences {
     /// Puts the models an agent's module reported in its pickers. They aren't saved.
     pub fn set_agent_module_models(
         &mut self,
-        provider: ProviderKind,
+        provider: &AgentProviderId,
         models: Vec<ClaudeModelOption>,
     ) {
         if let Some(account) = self.agent_account_mut(provider) {
@@ -762,71 +808,67 @@ impl AppPreferences {
     }
 
     /// Puts the effort levels an agent's settings page offers in its pickers. They aren't saved.
-    pub fn set_agent_module_efforts(&mut self, provider: ProviderKind, efforts: Vec<SelectChoice>) {
+    pub fn set_agent_module_efforts(
+        &mut self,
+        provider: &AgentProviderId,
+        efforts: Vec<SelectChoice>,
+    ) {
         if let Some(account) = self.agent_account_mut(provider) {
             account.available_efforts = efforts;
         }
     }
 
-    /// The agents the user has added, in the order Settings lists them.
+    /// The agents the user has added, in the order they were added, which Settings lists them in.
     pub fn agent_accounts(&self) -> Vec<&AgentAccount> {
-        ProviderKind::ALL
-            .iter()
-            .filter_map(|provider| self.agent_account_for(*provider))
-            .collect()
+        self.agents.iter().collect()
     }
 
-    /// Looks up an added agent by id (`"claude"`, `"codex"` or `"antigravity"`).
+    /// Looks up an added agent by id (`"claude"`, `"codex"`, `"antigravity"`, ...).
     pub fn agent_account(&self, id: &str) -> Option<&AgentAccount> {
-        self.agent_accounts()
-            .into_iter()
-            .find(|account| account.id == id)
+        self.agents.iter().find(|account| account.id == id)
     }
 
     /// `provider`'s account, when it has been added.
-    pub fn agent_account_for(&self, provider: ProviderKind) -> Option<&AgentAccount> {
-        match provider {
-            ProviderKind::Claude => self.claude.as_ref(),
-            ProviderKind::Codex => self.codex.as_ref(),
-            ProviderKind::Antigravity => self.antigravity.as_ref(),
+    pub fn agent_account_for(&self, provider: &AgentProviderId) -> Option<&AgentAccount> {
+        self.agents
+            .iter()
+            .find(|account| account.provider == *provider)
+    }
+
+    fn agent_account_mut(&mut self, provider: &AgentProviderId) -> Option<&mut AgentAccount> {
+        self.agents
+            .iter_mut()
+            .find(|account| account.provider == *provider)
+    }
+
+    /// Adds `provider` to the end of the account lists, when it isn't there yet. Returns its id.
+    pub fn add_agent_account(&mut self, provider: &AgentProviderId) -> String {
+        if let Some(account) = self.agent_account_for(provider) {
+            return account.id.clone();
         }
-    }
-
-    fn agent_slot(&mut self, provider: ProviderKind) -> &mut Option<AgentAccount> {
-        match provider {
-            ProviderKind::Claude => &mut self.claude,
-            ProviderKind::Codex => &mut self.codex,
-            ProviderKind::Antigravity => &mut self.antigravity,
-        }
-    }
-
-    fn agent_account_mut(&mut self, provider: ProviderKind) -> Option<&mut AgentAccount> {
-        self.agent_slot(provider).as_mut()
-    }
-
-    /// Adds `provider` to the account lists, when it isn't there yet. Returns its id.
-    pub fn add_agent_account(&mut self, provider: ProviderKind) -> String {
-        self.agent_slot(provider)
-            .get_or_insert_with(|| AgentAccount::new(provider))
-            .id
-            .clone()
+        let account = AgentAccount::new(provider.clone());
+        let id = account.id.clone();
+        self.agents.push(account);
+        id
     }
 
     /// Takes `provider` off the account lists. Returns the id of the agent to select next, if
     /// any is left.
     pub fn remove_agent_account(
         &mut self,
-        provider: ProviderKind,
+        provider: &AgentProviderId,
     ) -> Result<Option<String>, PreferencesError> {
-        if self.agent_slot(provider).take().is_none() {
+        let Some(index) = self
+            .agents
+            .iter()
+            .position(|account| account.provider == *provider)
+        else {
             return Err(PreferencesError::ProviderNotFound(
-                provider.slug().to_owned(),
+                provider.as_str().to_owned(),
             ));
-        }
-        Ok(self
-            .agent_accounts()
-            .first()
-            .map(|account| account.id.clone()))
+        };
+        self.agents.remove(index);
+        Ok(self.agents.first().map(|account| account.id.clone()))
     }
 
     /// Toggles a module entry by id.
@@ -917,6 +959,7 @@ mod tests {
         // agent's "Use the new agent module" switch.
         let mut json = serde_json::to_value(AppPreferences::sample()).unwrap();
         json["schema_version"] = 4.into();
+        json.as_object_mut().unwrap().remove("agents");
         json["claude"] = serde_json::json!({
             "id": "claude",
             "provider": "claude",
@@ -947,9 +990,10 @@ mod tests {
 
         let loaded: AppPreferences = serde_json::from_value(json).unwrap();
         // Claude was always listed then, so it stays listed.
-        let claude = loaded.claude.as_ref().expect("Claude is kept");
+        let claude = loaded.agent_account("claude").expect("Claude is kept");
         assert_eq!(claude.id, "claude");
-        assert_eq!(claude.provider, ProviderKind::Claude);
+        assert_eq!(claude.provider, "claude");
+        assert_eq!(loaded.agent_accounts().len(), 1);
         assert_eq!(claude.used_by_projects, ["api-gateway"]);
         assert!(claude.available_models.is_empty());
         assert_eq!(
@@ -964,7 +1008,55 @@ mod tests {
             assert!(saved.get(gone).is_none(), "{gone} is still saved");
         }
         assert!(saved["agent_modules"].get("use_module").is_none());
-        assert!(saved["claude"].get("custom_cli_path").is_none());
+        assert!(
+            saved.get("claude").is_none(),
+            "Claude is saved in the agent list"
+        );
+        assert_eq!(saved["agents"][0]["id"], "claude");
+        assert!(saved["agents"][0].get("custom_cli_path").is_none());
+    }
+
+    #[test]
+    fn agents_saved_under_keys_of_their_own_load_into_the_agent_list() {
+        // Before agents were listed by id, Claude, Codex and Antigravity each had a key.
+        let mut json = serde_json::to_value(AppPreferences::empty()).unwrap();
+        let object = json.as_object_mut().unwrap();
+        object.remove("agents");
+        for provider in ["antigravity", "codex", "claude"] {
+            let account = AgentAccount::new(AgentProviderId::new(provider).unwrap());
+            object.insert(provider.to_owned(), serde_json::to_value(account).unwrap());
+        }
+        let loaded: AppPreferences = serde_json::from_value(json).unwrap();
+        let ids: Vec<&str> = loaded
+            .agent_accounts()
+            .iter()
+            .map(|account| account.id.as_str())
+            .collect();
+        assert_eq!(ids, ["claude", "codex", "antigravity"]);
+
+        let saved = serde_json::to_value(&loaded).unwrap();
+        for gone in ["claude", "codex", "antigravity"] {
+            assert!(
+                saved.get(gone).is_none(),
+                "{gone} is still saved on its own"
+            );
+        }
+        let again: AppPreferences = serde_json::from_value(saved).unwrap();
+        assert_eq!(again, loaded);
+    }
+
+    #[test]
+    fn an_agent_from_any_module_can_be_added_and_saved() {
+        let gemini = AgentProviderId::from_static("gemini");
+        let mut prefs = AppPreferences::empty();
+        assert_eq!(prefs.add_agent_account(&gemini), "gemini");
+        let account = prefs.agent_account_for(&gemini).unwrap();
+        assert_eq!(account.display_name, "Gemini");
+
+        let saved: AppPreferences =
+            serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
+        assert_eq!(saved.agent_account("gemini").unwrap().provider, gemini);
+        assert_eq!(saved, prefs);
     }
 
     #[test]
@@ -989,8 +1081,8 @@ mod tests {
     #[test]
     fn agents_take_their_list_subtitle_from_their_module() {
         let mut prefs = AppPreferences::empty();
-        prefs.add_agent_account(ProviderKind::Claude);
-        let claude = prefs.claude.clone().unwrap();
+        prefs.add_agent_account(&AgentProviderId::from_static("claude"));
+        let claude = prefs.agent_account("claude").cloned().unwrap();
         assert_eq!(prefs.agent_list_subtitle(&claude), "Not checked yet");
         prefs
             .agent_modules
@@ -999,11 +1091,11 @@ mod tests {
 
         let sample = AppPreferences::sample();
         assert_eq!(
-            sample.agent_list_subtitle(sample.claude.as_ref().unwrap()),
+            sample.agent_list_subtitle(sample.agent_account("claude").unwrap()),
             "jonathan@garbee.me · Max"
         );
         assert_eq!(
-            sample.agent_list_subtitle(sample.codex.as_ref().unwrap()),
+            sample.agent_list_subtitle(sample.agent_account("codex").unwrap()),
             "jonathan@garbee.me · Pro"
         );
     }
@@ -1083,25 +1175,24 @@ mod tests {
 
     #[test]
     fn every_agent_is_added_on_request_and_can_be_removed() {
+        let [claude, codex, antigravity] =
+            ["claude", "codex", "antigravity"].map(AgentProviderId::from_static);
         // New preferences list no agents, Claude included.
         let mut prefs = AppPreferences::empty();
         assert!(prefs.agent_accounts().is_empty());
-        for provider in ProviderKind::ALL.iter().copied() {
-            assert!(prefs.agent_account_for(provider).is_none(), "{provider:?}");
+        for provider in [&claude, &codex, &antigravity] {
+            assert!(prefs.agent_account_for(provider).is_none(), "{provider}");
         }
         let saved: AppPreferences =
             serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
         assert!(
-            saved.claude.is_none(),
+            saved.agent_account_for(&claude).is_none(),
             "saved without Claude, loaded without it"
         );
 
-        assert_eq!(prefs.add_agent_account(ProviderKind::Codex), "codex");
-        assert_eq!(prefs.add_agent_account(ProviderKind::Claude), "claude");
-        assert_eq!(
-            prefs.add_agent_account(ProviderKind::Antigravity),
-            "antigravity"
-        );
+        assert_eq!(prefs.add_agent_account(&codex), "codex");
+        assert_eq!(prefs.add_agent_account(&claude), "claude");
+        assert_eq!(prefs.add_agent_account(&antigravity), "antigravity");
         let ids: Vec<&str> = prefs
             .agent_accounts()
             .iter()
@@ -1109,16 +1200,16 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["claude", "codex", "antigravity"],
-            "in Settings' order"
+            ["codex", "claude", "antigravity"],
+            "in the order they were added"
         );
-        let codex = prefs.agent_account("codex").unwrap();
-        assert_eq!(codex.provider, ProviderKind::Codex);
-        assert_eq!(codex.display_name, "Codex");
+        let account = prefs.agent_account("codex").unwrap();
+        assert_eq!(account.provider, codex);
+        assert_eq!(account.display_name, "Codex");
 
         // Adding again keeps what the account has.
         prefs.set_agent_module_models(
-            ProviderKind::Codex,
+            &codex,
             vec![ClaudeModelOption {
                 value: "gpt-6.2-sol".to_owned(),
                 resolved_model: "gpt-6.2-sol".to_owned(),
@@ -1126,36 +1217,38 @@ mod tests {
                 description: String::new(),
             }],
         );
-        prefs.set_agent_module_efforts(
-            ProviderKind::Codex,
-            sample_efforts(&[("low", "low"), ("high", "high")]),
-        );
-        prefs.add_agent_account(ProviderKind::Codex);
-        assert_eq!(prefs.codex.as_ref().unwrap().available_models.len(), 1);
-        assert_eq!(prefs.codex.as_ref().unwrap().available_efforts.len(), 2);
+        prefs.set_agent_module_efforts(&codex, sample_efforts(&[("low", "low"), ("high", "high")]));
+        prefs.add_agent_account(&codex);
+        assert_eq!(prefs.agent_accounts().len(), 3);
+        let account = prefs.agent_account_for(&codex).unwrap();
+        assert_eq!(account.available_models.len(), 1);
+        assert_eq!(account.available_efforts.len(), 2);
         // Like the models, the levels come from the module at each check, so they aren't saved.
         let saved: AppPreferences =
             serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
-        assert!(saved.codex.as_ref().unwrap().available_efforts.is_empty());
+        assert!(
+            saved
+                .agent_account_for(&codex)
+                .unwrap()
+                .available_efforts
+                .is_empty()
+        );
 
         // Removing one selects the first agent left, and none once all are gone.
         assert_eq!(
-            prefs.remove_agent_account(ProviderKind::Claude),
+            prefs.remove_agent_account(&claude),
             Ok(Some("codex".to_owned()))
         );
-        assert!(prefs.claude.is_none());
+        assert!(prefs.agent_account_for(&claude).is_none());
         assert_eq!(
-            prefs.remove_agent_account(ProviderKind::Claude),
+            prefs.remove_agent_account(&claude),
             Err(PreferencesError::ProviderNotFound("claude".to_owned()))
         );
         assert_eq!(
-            prefs.remove_agent_account(ProviderKind::Codex),
+            prefs.remove_agent_account(&codex),
             Ok(Some("antigravity".to_owned()))
         );
-        assert_eq!(
-            prefs.remove_agent_account(ProviderKind::Antigravity),
-            Ok(None)
-        );
+        assert_eq!(prefs.remove_agent_account(&antigravity), Ok(None));
         assert!(prefs.agent_accounts().is_empty());
     }
 

@@ -18,7 +18,7 @@ use factory_module_api::{
     },
 };
 use factory_store::{self as store, AgentModulePage, InstallActivity, SignInActivity};
-use factory_types::ProviderKind;
+use factory_types::AgentProviderId;
 use factory_ui_common::settings_form::{
     SettingsForm, SettingsFormState, card, card_divider, notice_banner, primary_button,
     secondary_button, value_row,
@@ -36,10 +36,10 @@ pub struct AgentModulePageUi {
     confirming: Signal<Option<Confirm>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Confirm {
-    SignOut(ProviderKind),
-    Rollback(ProviderKind),
+    SignOut(AgentProviderId),
+    Rollback(AgentProviderId),
 }
 
 impl AgentModulePageUi {
@@ -58,8 +58,8 @@ impl Default for AgentModulePageUi {
     }
 }
 
-fn id(provider: ProviderKind, rest: &str) -> String {
-    format!("prefs-{}-module-{rest}", provider.slug())
+fn id(provider: &AgentProviderId, rest: &str) -> String {
+    format!("prefs-{}-module-{rest}", provider.as_str())
 }
 
 /// One line saying whether the agent is ready, for the page's header.
@@ -95,15 +95,19 @@ pub fn readiness(page: &AgentModulePage) -> (String, bool) {
 }
 
 /// The page of `provider`'s agent module.
-pub fn agent_module_page(provider: ProviderKind, ui: AgentModulePageUi) -> impl IntoElement {
-    store::ensure_agent_module_page(provider);
+pub fn agent_module_page(provider: AgentProviderId, ui: AgentModulePageUi) -> impl IntoElement {
+    store::ensure_agent_module_page(&provider);
     dynamic(move || {
-        let page = store::agent_module_page(provider);
-        page_body(provider, &page, ui)
+        let page = store::agent_module_page(&provider);
+        page_body(&provider, &page, ui)
     })
 }
 
-fn page_body(provider: ProviderKind, page: &AgentModulePage, ui: AgentModulePageUi) -> AnyElement {
+fn page_body(
+    provider: &AgentProviderId,
+    page: &AgentModulePage,
+    ui: AgentModulePageUi,
+) -> AnyElement {
     let name = page.name(provider);
     if let Some(reason) = &page.unavailable {
         let mut body = card("Agent module")
@@ -119,8 +123,9 @@ fn page_body(provider: ProviderKind, page: &AgentModulePage, ui: AgentModulePage
         if !page.loading {
             body = body.child(
                 view().px(px(16.0)).pb(px(12.0)).flex_row().child(
-                    secondary_button("Try Again".to_owned(), move || {
-                        store::load_agent_module_page(provider)
+                    secondary_button("Try Again".to_owned(), {
+                        let provider = provider.clone();
+                        move || store::load_agent_module_page(&provider)
                     })
                     .test_id(&id(provider, "reload")),
                 ),
@@ -157,15 +162,21 @@ fn page_body(provider: ProviderKind, page: &AgentModulePage, ui: AgentModulePage
     if let Some(schema) = page.schema.clone().filter(|schema| !schema.is_empty()) {
         column = column.child(
             SettingsForm::new(
-                format!("prefs-{}-setting", provider.slug()),
+                format!("prefs-{}-setting", provider.as_str()),
                 schema,
                 page.values.clone(),
                 ui.form,
             )
             .problems(page.problems.clone())
             .action_running(page.action_running.clone())
-            .on_change(move |field, value| store::set_agent_module_setting(provider, field, value))
-            .on_action(move |action| store::run_agent_module_action(provider, action))
+            .on_change({
+                let provider = provider.clone();
+                move |field, value| store::set_agent_module_setting(&provider, field, value)
+            })
+            .on_action({
+                let provider = provider.clone();
+                move |action| store::run_agent_module_action(&provider, action)
+            })
             .render(),
         );
     }
@@ -208,7 +219,7 @@ fn page_body(provider: ProviderKind, page: &AgentModulePage, ui: AgentModulePage
 // --- Installation --------------------------------------------------------------------------
 
 fn install_card(
-    provider: ProviderKind,
+    provider: &AgentProviderId,
     page: &AgentModulePage,
     capabilities: &AgentCapabilities,
     name: &str,
@@ -307,8 +318,14 @@ fn install_card(
             if *retryable {
                 card = card.child(card_divider()).child(
                     button_row().child(
-                        primary_button("Try Again".to_owned(), move || {
-                            store::install_agent_module(provider, InstallRequest::InstallOrUpdate)
+                        primary_button("Try Again".to_owned(), {
+                            let provider = provider.clone();
+                            move || {
+                                store::install_agent_module(
+                                    &provider,
+                                    InstallRequest::InstallOrUpdate,
+                                )
+                            }
                         })
                         .test_id(&id(provider, "install-retry")),
                     ),
@@ -320,7 +337,11 @@ fn install_card(
     }
 }
 
-fn download_consent(provider: ProviderKind, preview: &DownloadPreview, name: &str) -> AnyElement {
+fn download_consent(
+    provider: &AgentProviderId,
+    preview: &DownloadPreview,
+    name: &str,
+) -> AnyElement {
     let mut details = view()
         .test_id(&id(provider, "download-preview"))
         .gap(px(0.0))
@@ -374,8 +395,9 @@ fn download_consent(provider: ProviderKind, preview: &DownloadPreview, name: &st
     details
         .child(
             button_row().child(
-                primary_button("Download and Install".to_owned(), move || {
-                    store::install_agent_module(provider, InstallRequest::InstallOrUpdate)
+                primary_button("Download and Install".to_owned(), {
+                    let provider = provider.clone();
+                    move || store::install_agent_module(&provider, InstallRequest::InstallOrUpdate)
                 })
                 .test_id(&id(provider, "install-button")),
             ),
@@ -384,7 +406,7 @@ fn download_consent(provider: ProviderKind, preview: &DownloadPreview, name: &st
 }
 
 fn install_progress(
-    provider: ProviderKind,
+    provider: &AgentProviderId,
     activity: &InstallActivity,
     target_version: Option<&str>,
 ) -> AnyElement {
@@ -426,7 +448,10 @@ fn install_progress(
                         } else {
                             "Cancel".to_owned()
                         },
-                        move || store::cancel_agent_module_install(provider),
+                        {
+                            let provider = provider.clone();
+                            move || store::cancel_agent_module_install(&provider)
+                        },
                     )
                     .test_id(&id(provider, "install-cancel"))
                     .disabled(activity.stopping),
@@ -503,7 +528,7 @@ fn format_size(bytes: u64) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn installed_actions(
-    provider: ProviderKind,
+    provider: &AgentProviderId,
     capabilities: &AgentCapabilities,
     name: &str,
     version: &str,
@@ -537,29 +562,33 @@ fn installed_actions(
     let mut buttons = view().flex_row().flex_wrap().items_center().gap(px(8.0));
     if let (Some(update), false) = (available_update, pinned) {
         buttons = buttons.child(
-            primary_button(format!("Update to {update}"), move || {
-                store::install_agent_module(provider, InstallRequest::InstallOrUpdate)
+            primary_button(format!("Update to {update}"), {
+                let provider = provider.clone();
+                move || store::install_agent_module(&provider, InstallRequest::InstallOrUpdate)
             })
             .test_id(&id(provider, "update")),
         );
     } else {
         buttons = buttons.child(
-            secondary_button("Check for Updates".to_owned(), move || {
-                store::install_agent_module(provider, InstallRequest::CheckForUpdate)
+            secondary_button("Check for Updates".to_owned(), {
+                let provider = provider.clone();
+                move || store::install_agent_module(&provider, InstallRequest::CheckForUpdate)
             })
             .test_id(&id(provider, "check-updates")),
         );
     }
     if capabilities.supports_version_pinning {
         buttons = buttons.child(if pinned {
-            secondary_button("Let It Update".to_owned(), move || {
-                store::pin_agent_module_version(provider, None)
+            secondary_button("Let It Update".to_owned(), {
+                let provider = provider.clone();
+                move || store::pin_agent_module_version(&provider, None)
             })
             .test_id(&id(provider, "unpin"))
         } else {
             let version = version.to_owned();
-            secondary_button("Keep This Version".to_owned(), move || {
-                store::pin_agent_module_version(provider, Some(version.clone()))
+            secondary_button("Keep This Version".to_owned(), {
+                let provider = provider.clone();
+                move || store::pin_agent_module_version(&provider, Some(version.clone()))
             })
             .test_id(&id(provider, "pin"))
         });
@@ -569,23 +598,33 @@ fn installed_actions(
     {
         let confirming = ui.confirming;
         buttons = buttons.child(
-            secondary_button(format!("Go Back to {previous}\u{2026}"), move || {
-                confirming.set(Some(Confirm::Rollback(provider)))
+            secondary_button(format!("Go Back to {previous}\u{2026}"), {
+                let provider = provider.clone();
+                move || confirming.set(Some(Confirm::Rollback(provider.clone())))
             })
             .test_id(&id(provider, "rollback")),
         );
         let previous = previous.to_owned();
         let name = name.to_owned();
         column = column.child(buttons).child(when(
-            move || confirming.get() == Some(Confirm::Rollback(provider)),
-            move || {
-                confirm_banner(
-                    format!("Go back to {name} {previous}? Bruk keeps {name} there until you let it update."),
-                    format!("Go Back to {previous}"),
-                    id(provider, "rollback-confirm"),
-                    confirming,
-                    move || store::rollback_agent_module_version(provider),
-                )
+            {
+                let provider = provider.clone();
+                move || confirming.get() == Some(Confirm::Rollback(provider.clone()))
+            },
+            {
+                let provider = provider.clone();
+                move || {
+                    confirm_banner(
+                        format!("Go back to {name} {previous}? Bruk keeps {name} there until you let it update."),
+                        format!("Go Back to {previous}"),
+                        id(&provider, "rollback-confirm"),
+                        confirming,
+                        {
+                            let provider = provider.clone();
+                            move || store::rollback_agent_module_version(&provider)
+                        },
+                    )
+                }
             },
         ));
         return column.into_element();
@@ -596,7 +635,7 @@ fn installed_actions(
 // --- Account -------------------------------------------------------------------------------
 
 fn account_card(
-    provider: ProviderKind,
+    provider: &AgentProviderId,
     page: &AgentModulePage,
     capabilities: &AgentCapabilities,
     name: &str,
@@ -661,7 +700,7 @@ fn account_card(
 
 #[allow(clippy::too_many_arguments)]
 fn signed_in(
-    provider: ProviderKind,
+    provider: &AgentProviderId,
     mut card: View,
     capabilities: &AgentCapabilities,
     name: &str,
@@ -716,7 +755,7 @@ fn signed_in(
 
 /// The Sign Out button, and the banner that asks first, saying `warning`.
 fn sign_out_control(
-    provider: ProviderKind,
+    provider: &AgentProviderId,
     warning: String,
     signing_out: bool,
     ui: AgentModulePageUi,
@@ -734,28 +773,40 @@ fn sign_out_control(
                     } else {
                         "Sign Out\u{2026}".to_owned()
                     },
-                    move || confirming.set(Some(Confirm::SignOut(provider))),
+                    {
+                        let provider = provider.clone();
+                        move || confirming.set(Some(Confirm::SignOut(provider.clone())))
+                    },
                 )
                 .test_id(&id(provider, "sign-out"))
                 .disabled(signing_out),
             ),
         )
         .child(when(
-            move || confirming.get() == Some(Confirm::SignOut(provider)),
-            move || {
-                confirm_banner(
-                    warning.clone(),
-                    "Sign Out".to_owned(),
-                    id(provider, "sign-out-confirm"),
-                    confirming,
-                    move || store::sign_out_agent_module(provider),
-                )
+            {
+                let provider = provider.clone();
+                move || confirming.get() == Some(Confirm::SignOut(provider.clone()))
+            },
+            {
+                let provider = provider.clone();
+                move || {
+                    confirm_banner(
+                        warning.clone(),
+                        "Sign Out".to_owned(),
+                        id(&provider, "sign-out-confirm"),
+                        confirming,
+                        {
+                            let provider = provider.clone();
+                            move || store::sign_out_agent_module(&provider)
+                        },
+                    )
+                }
             },
         ))
 }
 
 fn sign_in_methods(
-    provider: ProviderKind,
+    provider: &AgentProviderId,
     mut card: View,
     status: &AgentStatus,
     methods: &[AuthMethod],
@@ -781,7 +832,7 @@ fn sign_in_methods(
 }
 
 fn sign_in_method(
-    provider: ProviderKind,
+    provider: &AgentProviderId,
     method: &AuthMethod,
     ui: AgentModulePageUi,
 ) -> AnyElement {
@@ -820,12 +871,19 @@ fn sign_in_method(
         let change_key = key.clone();
         let submit_key = key.clone();
         let submit_method = method_id.clone();
-        let submit = move || {
-            let typed = keys.with_untracked(|keys| keys.get(&submit_key).cloned());
-            keys.update(|keys| {
-                keys.remove(&submit_key);
-            });
-            store::sign_in_agent_module(provider, &submit_method, Some(typed.unwrap_or_default()));
+        let submit = {
+            let provider = provider.clone();
+            move || {
+                let typed = keys.with_untracked(|keys| keys.get(&submit_key).cloned());
+                keys.update(|keys| {
+                    keys.remove(&submit_key);
+                });
+                store::sign_in_agent_module(
+                    &provider,
+                    &submit_method,
+                    Some(typed.unwrap_or_default()),
+                );
+            }
         };
         let press = submit.clone();
         view()
@@ -859,8 +917,9 @@ fn sign_in_method(
             .child(primary_button("Sign In".to_owned(), press).test_id(&sign_in_id))
             .into_element()
     } else {
-        primary_button("Sign In".to_owned(), move || {
-            store::sign_in_agent_module(provider, &method_id, None)
+        primary_button("Sign In".to_owned(), {
+            let provider = provider.clone();
+            move || store::sign_in_agent_module(&provider, &method_id, None)
         })
         .test_id(&sign_in_id)
         .accessibility_label(format!("Sign in: {}", method.label))
@@ -878,7 +937,7 @@ fn sign_in_method(
         .into_element()
 }
 
-fn sign_in_progress(provider: ProviderKind, activity: &SignInActivity) -> AnyElement {
+fn sign_in_progress(provider: &AgentProviderId, activity: &SignInActivity) -> AnyElement {
     let mut block = view()
         .test_id(&id(provider, "sign-in-progress"))
         .px(px(16.0))
@@ -994,8 +1053,9 @@ fn sign_in_progress(provider: ProviderKind, activity: &SignInActivity) -> AnyEle
                     .text_color(palette::text_muted()),
                 )
                 .child(
-                    secondary_button("Cancel".to_owned(), move || {
-                        store::cancel_agent_module_sign_in(provider)
+                    secondary_button("Cancel".to_owned(), {
+                        let provider = provider.clone();
+                        move || store::cancel_agent_module_sign_in(&provider)
                     })
                     .test_id(&id(provider, "sign-in-cancel"))
                     .disabled(activity.stopping),

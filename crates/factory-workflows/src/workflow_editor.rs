@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use factory_types::ProviderKind;
+use factory_types::{AgentProviderId, ProviderLabel};
 
 use crate::{
     definitions::{
@@ -1621,18 +1621,22 @@ fn shell_step_issue(problem: &ShellStepProblem) -> String {
 fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> EditorStep {
     match node {
         WorkflowNodeDef::AgentTask(step) => {
-            let resolved_provider = step.provider.or_else(|| {
+            let resolved_provider = step.provider.clone().or_else(|| {
                 step.agent
                     .as_deref()
                     .and_then(|a| catalog.resolve_agent(a).ok())
                     .and_then(|r| r.provider)
             });
-            let kind = match resolved_provider {
-                Some(ProviderKind::Codex) => StepTypeKind::CodexTask,
-                Some(ProviderKind::Antigravity) => StepTypeKind::AntigravityTask,
+            // The palette has a task for each of Bruk's own agents; a step for another module's
+            // agent shows as a Claude task, and keeps its agent while its kind isn't changed.
+            let kind = match resolved_provider.as_ref().map(AgentProviderId::as_str) {
+                Some("codex") => StepTypeKind::CodexTask,
+                Some("antigravity") => StepTypeKind::AntigravityTask,
                 _ => StepTypeKind::ClaudeTask,
             };
-            let provider_label = resolved_provider.map(|p| p.label()).unwrap_or("Claude");
+            let provider_label = resolved_provider
+                .as_ref()
+                .map_or_else(|| "Claude".to_owned(), ProviderLabel::label);
             let actor_badge = match step.agent.as_deref() {
                 Some(agent) => format!("{provider_label} · {agent}"),
                 None => provider_label.to_owned(),
@@ -1881,7 +1885,7 @@ fn merge_editor_step(step: &EditorStep, loaded: &LoadedWorkflow) -> WorkflowNode
             new.inputs = old.inputs.clone();
             new.outputs = old.outputs.clone();
             if kind_unchanged {
-                new.provider = old.provider;
+                new.provider = old.provider.clone();
             }
         }
         (WorkflowNodeDef::Composite(new), WorkflowNodeDef::Composite(old))
@@ -1952,7 +1956,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             id: step.id.clone(),
             name: step.name.clone(),
             agent: step.agent_ref.clone(),
-            provider: Some(ProviderKind::Claude),
+            provider: Some(AgentProviderId::from_static("claude")),
             model: None,
             skills: step.skills.clone(),
             prompt: step.detail.clone(),
@@ -1964,7 +1968,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             id: step.id.clone(),
             name: step.name.clone(),
             agent: step.agent_ref.clone(),
-            provider: Some(ProviderKind::Codex),
+            provider: Some(AgentProviderId::from_static("codex")),
             model: None,
             skills: step.skills.clone(),
             prompt: step.detail.clone(),
@@ -1976,7 +1980,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             id: step.id.clone(),
             name: step.name.clone(),
             agent: step.agent_ref.clone(),
-            provider: Some(ProviderKind::Antigravity),
+            provider: Some(AgentProviderId::from_static("antigravity")),
             model: None,
             skills: step.skills.clone(),
             prompt: step.detail.clone(),

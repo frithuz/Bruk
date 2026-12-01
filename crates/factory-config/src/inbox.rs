@@ -4,6 +4,7 @@
 //! exhausted loop) lives in one shared [`InboxState`] so answering it in the
 //! menu bar popover, the Inbox window, or a workflow run clears it everywhere.
 
+use factory_types::AgentProviderId;
 use serde::{Deserialize, Serialize};
 
 /// Filter tabs shown in the Inbox window toolbar (`All`, `Permissions`, `Questions`, `Reviews`).
@@ -68,30 +69,6 @@ impl AttentionRequestKind {
             Self::Review => "Review",
             Self::LoopExhausted => "Loop",
             Self::Setup => "Setup",
-        }
-    }
-}
-
-/// Agent identity badge displayed in the Inbox detail view and menu bar rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentBadge {
-    Codex,
-    Claude,
-}
-
-impl AgentBadge {
-    pub fn short_code(self) -> &'static str {
-        match self {
-            Self::Codex => "Cx",
-            Self::Claude => "Cl",
-        }
-    }
-
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Codex => "Codex",
-            Self::Claude => "Claude",
         }
     }
 }
@@ -244,7 +221,8 @@ impl AlwaysAllowScope {
 pub struct AttentionRequest {
     pub id: String,
     pub kind: AttentionRequestKind,
-    pub agent: AgentBadge,
+    /// The agent it came from, whose badge the Inbox detail view and menu bar rows show.
+    pub agent: AgentProviderId,
     pub project_name: String,
     pub workflow_name: String,
     /// Human context segment shown in breadcrumbs (e.g. `Dependency upgrade`, `Fix issue #318`).
@@ -357,7 +335,8 @@ impl AttentionRequest {
 pub struct AnsweredInboxItem {
     pub id: String,
     pub kind: AttentionRequestKind,
-    pub agent: AgentBadge,
+    /// The agent it came from, whose badge the Inbox detail view and menu bar rows show.
+    pub agent: AgentProviderId,
     pub project_name: String,
     pub workflow_name: String,
     pub context_label: String,
@@ -458,7 +437,7 @@ impl InboxState {
                 AttentionRequest {
                     id: "req-loop7".to_owned(),
                     kind: AttentionRequestKind::LoopExhausted,
-                    agent: AgentBadge::Codex,
+                    agent: AgentProviderId::from_static("codex"),
                     project_name: "mobile-app".to_owned(),
                     workflow_name: "Dependency upgrade".to_owned(),
                     context_label: "Dependency upgrade".to_owned(),
@@ -511,7 +490,7 @@ impl InboxState {
                 AttentionRequest {
                     id: "req-71d0".to_owned(),
                     kind: AttentionRequestKind::Review,
-                    agent: AgentBadge::Codex,
+                    agent: AgentProviderId::from_static("codex"),
                     project_name: "api-gateway".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
                     context_label: "Fix issue #318".to_owned(),
@@ -550,7 +529,7 @@ impl InboxState {
                 AttentionRequest {
                     id: "req-5a19".to_owned(),
                     kind: AttentionRequestKind::Question,
-                    agent: AgentBadge::Claude,
+                    agent: AgentProviderId::from_static("claude"),
                     project_name: "marketing-site".to_owned(),
                     workflow_name: "Docs refresh".to_owned(),
                     context_label: "Docs refresh".to_owned(),
@@ -595,7 +574,7 @@ impl InboxState {
                 AttentionRequest {
                     id: "req-vitest".to_owned(),
                     kind: AttentionRequestKind::Permission,
-                    agent: AgentBadge::Codex,
+                    agent: AgentProviderId::from_static("codex"),
                     project_name: "api-gateway".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
                     context_label: "Dependency upgrade".to_owned(),
@@ -645,7 +624,7 @@ impl InboxState {
                 AttentionRequest {
                     id: "req-8f2c".to_owned(),
                     kind: AttentionRequestKind::Permission,
-                    agent: AgentBadge::Codex,
+                    agent: AgentProviderId::from_static("codex"),
                     project_name: "api-gateway".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
                     context_label: "Fix issue #331".to_owned(),
@@ -692,7 +671,7 @@ impl InboxState {
                 AnsweredInboxItem {
                     id: "ans-1".to_owned(),
                     kind: AttentionRequestKind::Permission,
-                    agent: AgentBadge::Codex,
+                    agent: AgentProviderId::from_static("codex"),
                     project_name: "api-gateway".to_owned(),
                     workflow_name: "Release prep".to_owned(),
                     context_label: "Release prep".to_owned(),
@@ -707,7 +686,7 @@ impl InboxState {
                 AnsweredInboxItem {
                     id: "ans-2".to_owned(),
                     kind: AttentionRequestKind::Review,
-                    agent: AgentBadge::Claude,
+                    agent: AgentProviderId::from_static("claude"),
                     project_name: "api-gateway".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
                     context_label: "Fix issue #329".to_owned(),
@@ -722,7 +701,7 @@ impl InboxState {
                 AnsweredInboxItem {
                     id: "ans-3".to_owned(),
                     kind: AttentionRequestKind::Question,
-                    agent: AgentBadge::Claude,
+                    agent: AgentProviderId::from_static("claude"),
                     project_name: "marketing-site".to_owned(),
                     workflow_name: "Docs refresh".to_owned(),
                     context_label: "Docs refresh".to_owned(),
@@ -737,7 +716,7 @@ impl InboxState {
                 AnsweredInboxItem {
                     id: "ans-4".to_owned(),
                     kind: AttentionRequestKind::Permission,
-                    agent: AgentBadge::Codex,
+                    agent: AgentProviderId::from_static("codex"),
                     project_name: "mobile-app".to_owned(),
                     workflow_name: "Dependency upgrade".to_owned(),
                     context_label: "Dependency upgrade".to_owned(),
@@ -752,7 +731,7 @@ impl InboxState {
                 AnsweredInboxItem {
                     id: "ans-5".to_owned(),
                     kind: AttentionRequestKind::Permission,
-                    agent: AgentBadge::Codex,
+                    agent: AgentProviderId::from_static("codex"),
                     project_name: "api-gateway".to_owned(),
                     workflow_name: "Security audit".to_owned(),
                     context_label: "Security audit".to_owned(),
@@ -767,7 +746,7 @@ impl InboxState {
                 AnsweredInboxItem {
                     id: "ans-6".to_owned(),
                     kind: AttentionRequestKind::Review,
-                    agent: AgentBadge::Claude,
+                    agent: AgentProviderId::from_static("claude"),
                     project_name: "api-gateway".to_owned(),
                     workflow_name: "Fix issue".to_owned(),
                     context_label: "Fix issue #324".to_owned(),

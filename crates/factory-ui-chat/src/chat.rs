@@ -15,8 +15,8 @@ use factory_chat::{
 };
 use factory_storage::format_tokens;
 use factory_types::{
-    DiffFileChange, DiffLineKind, ProjectSandboxMode, ProviderKind, current_unix_seconds,
-    format_cost_cents,
+    AgentProviderId, DiffFileChange, DiffLineKind, ProjectSandboxMode, ProviderLabel,
+    current_unix_seconds, format_cost_cents,
 };
 use nsh_base::{
     SelectItem, SelectValue, TextViewPart, TextViewParts, button, input, select, text_view,
@@ -579,17 +579,24 @@ fn provider_radio_group() -> impl IntoElement {
     }))
 }
 
-fn provider_radio_option(provider: ProviderKind, single: bool) -> impl IntoElement {
-    let is_selected = move || store::chat_new_provider() == provider;
+fn provider_radio_option(provider: AgentProviderId, single: bool) -> impl IntoElement {
+    let selected = {
+        let provider = provider.clone();
+        computed(move || store::chat_new_provider() == provider)
+    };
+    let is_selected = move || selected.get();
     let is_selected_bg = is_selected;
     let is_selected_border = is_selected;
     let is_selected_badge = is_selected;
     let is_selected_text = is_selected;
 
     let tile = button()
-        .test_id(&format!("chat-new-provider-{}", provider.slug()))
+        .test_id(&format!("chat-new-provider-{}", provider.as_str()))
         .accessibility_label(provider.label())
-        .on_press(move || store::set_chat_new_provider(provider))
+        .on_press({
+            let provider = provider.clone();
+            move || store::set_chat_new_provider(provider.clone())
+        })
         .flex_row()
         .items_center()
         .gap(px(8.0))
@@ -969,7 +976,7 @@ fn effort_picker() -> impl IntoElement {
 
 /// How `level` reads for the next new chat's agent: the name its settings page gives it.
 fn effort_label(level: &str) -> String {
-    store::effort_label(store::chat_new_provider(), level)
+    store::effort_label(&store::chat_new_provider(), level)
 }
 
 fn sandbox_field_picker(
@@ -2038,7 +2045,7 @@ fn token_use_section(context: &ActiveChatContext) -> AnyElement {
         ),
     ];
     // Only Claude reports writing to the prompt cache.
-    if context.provider == ProviderKind::Claude || tokens.cache_write > 0 {
+    if context.provider == "claude" || tokens.cache_write > 0 {
         kinds.push((
             "cache_write",
             "Cache writes",
@@ -2192,17 +2199,18 @@ fn context_group(group: &factory_chat::ChatContextGroup) -> impl IntoElement {
 /// out from list prices.
 fn chat_meta_line(meta: &ActiveChatMeta) -> String {
     let mut parts = Vec::new();
-    if meta.agent_label != meta.provider.label() {
+    let provider = meta.provider.label();
+    if meta.agent_label != provider {
         parts.push(meta.agent_label.clone());
     }
-    parts.push(meta.provider.label().to_owned());
+    parts.push(provider);
     if let Some(model) = meta.model.as_ref() {
         parts.push(model.clone());
     }
     if let Some(effort) = meta.reasoning_effort.as_ref() {
         parts.push(format!(
             "{} effort",
-            store::effort_label(meta.provider, effort)
+            store::effort_label(&meta.provider, effort)
         ));
     }
     parts.push(match meta.message_count {
@@ -2423,7 +2431,7 @@ fn file_kind(mime_type: &str) -> String {
     }
 }
 
-fn assistant_message(row: ReadSignal<ChatEntryRow>, provider: ProviderKind) -> impl IntoElement {
+fn assistant_message(row: ReadSignal<ChatEntryRow>, provider: AgentProviderId) -> impl IntoElement {
     view()
         .flex_row()
         .items_start()
@@ -2456,7 +2464,7 @@ fn assistant_message(row: ReadSignal<ChatEntryRow>, provider: ProviderKind) -> i
         )
 }
 
-fn provider_badge(provider: ProviderKind) -> impl IntoElement {
+fn provider_badge(provider: AgentProviderId) -> impl IntoElement {
     view()
         .w(px(24.0))
         .h(px(24.0))

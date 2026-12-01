@@ -7,10 +7,11 @@
 //! history.
 
 use factory_config::{
-    AgentBadge, AlwaysAllowScope, AnsweredInboxItem, AttentionRequest, AttentionRequestBody,
+    AlwaysAllowScope, AnsweredInboxItem, AttentionRequest, AttentionRequestBody,
     AttentionRequestKind, InboxFilter, LoopExhaustedDetail, PermissionDetail, QuestionDetail,
     ReviewDetail,
 };
+use factory_types::{AgentProviderId, ProviderLabel};
 use nsh_base::{button, input};
 use nsh_core::{
     element::{KeyOptions, on_key_with},
@@ -700,7 +701,7 @@ fn pending_detail_surface(req: &AttentionRequest) -> impl IntoElement {
         );
     }
 
-    body = body.child(agent_why_callout(req.agent, &req.why_text));
+    body = body.child(agent_why_callout(&req.agent, &req.why_text));
 
     match &req.body {
         AttentionRequestBody::Permission(detail) => {
@@ -804,7 +805,7 @@ fn detail_header(req: &AttentionRequest) -> impl IntoElement {
         )
 }
 
-fn agent_why_callout(agent: AgentBadge, why_text: &str) -> impl IntoElement {
+fn agent_why_callout(agent: &AgentProviderId, why_text: &str) -> impl IntoElement {
     view()
         .px(px(14.0))
         .py(px(11.0))
@@ -825,7 +826,7 @@ fn agent_why_callout(agent: AgentBadge, why_text: &str) -> impl IntoElement {
                 .items_center()
                 .justify_center()
                 .child(
-                    text(agent.short_code())
+                    text(agent.badge())
                         .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_secondary()),

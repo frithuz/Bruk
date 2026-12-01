@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use factory_types::{DiffFileChange, DiffLineKind};
+use factory_types::{DiffFileChange, DiffLineKind, ProviderLabel};
 use factory_workflows::{
     CoverageFileRow, RunDetailTab, RunExecutionState, RunStepDetail, RunStepStatus,
     StepTranscriptEntry, TerminalBadgeTone, TerminalLine, ToolStatusTone, WorkflowRunViewData,

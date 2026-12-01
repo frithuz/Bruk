@@ -28,7 +28,7 @@ use factory_modules::{
     AgentModules, ModuleHost, ModuleHostConfig, ModuleHostSlot, PermissionAnswer, PermissionPrompt,
     PromptSettled, STARTING_AGENTS,
 };
-use factory_types::{ProjectSandboxMode, ProviderKind};
+use factory_types::ProjectSandboxMode;
 use factory_workflows::definitions::BrukCatalog;
 
 use crate::{
@@ -291,7 +291,7 @@ fn request(temp: &Path, agent_modules: AgentModules) -> ChatTurnRequest {
     ChatTurnRequest {
         session_id: "chat-1".to_owned(),
         project_id: 7,
-        provider: ProviderKind::Claude,
+        provider: AgentProviderId::from_static("claude"),
         agent: None,
         model: None,
         reasoning_effort: None,
@@ -317,7 +317,7 @@ fn request(temp: &Path, agent_modules: AgentModules) -> ChatTurnRequest {
 fn modules(host: &Arc<ModuleHost>) -> AgentModules {
     AgentModules::new(
         ModuleHostSlot::running(Arc::clone(host)),
-        [ProviderKind::Claude],
+        [AgentProviderId::from_static("claude")],
     )
 }
 
@@ -326,7 +326,7 @@ fn session() -> ChatSession {
         "chat-1",
         7,
         "repo",
-        ProviderKind::Claude,
+        AgentProviderId::from_static("claude"),
         None,
         None,
         ProjectSandboxMode::WorkspaceWrite,
@@ -870,7 +870,10 @@ fn a_chat_whose_module_isnt_loaded_fails_naming_the_agent() {
     let temp = tempfile::tempdir().unwrap();
     let req = request(
         temp.path(),
-        AgentModules::new(ModuleHostSlot::new(), [ProviderKind::Claude]),
+        AgentModules::new(
+            ModuleHostSlot::new(),
+            [AgentProviderId::from_static("claude")],
+        ),
     );
     let (status, events) = run(&req);
     assert_eq!(status, ChatSessionStatus::Failed);
@@ -901,7 +904,7 @@ fn a_message_sent_before_bruks_agents_are_up_waits_for_them_then_gets_its_reply(
     let start = slot.begin_start();
     let req = request(
         temp.path(),
-        AgentModules::new(slot.clone(), [ProviderKind::Claude]),
+        AgentModules::new(slot.clone(), [AgentProviderId::from_static("claude")]),
     );
 
     // Bruk's agents come up once the chat says it's waiting for them.
@@ -937,7 +940,7 @@ fn a_message_that_waits_past_the_start_limit_fails_saying_bruks_agents_didnt_sta
     let _start = slot.begin_start();
     let req = request(
         temp.path(),
-        AgentModules::new(slot, [ProviderKind::Claude])
+        AgentModules::new(slot, [AgentProviderId::from_static("claude")])
             .with_start_limit(Duration::from_millis(200)),
     );
     let (status, events) = run(&req);
@@ -956,7 +959,10 @@ fn stopping_a_message_that_waits_for_bruks_agents_stops_it() {
     let temp = tempfile::tempdir().unwrap();
     let slot = ModuleHostSlot::new();
     let _start = slot.begin_start();
-    let req = request(temp.path(), AgentModules::new(slot, [ProviderKind::Claude]));
+    let req = request(
+        temp.path(),
+        AgentModules::new(slot, [AgentProviderId::from_static("claude")]),
+    );
     let began = Instant::now();
     let (_, events) = run_spawned(req, |control, event| {
         if let ChatEvent::Notice { text } = event

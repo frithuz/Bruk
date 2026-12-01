@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use factory_config::display_with_tilde;
 use factory_config::mcp::{McpProblem, McpServerDef, ProjectMcpFile, ProjectMcpState};
-use factory_types::current_unix_seconds;
+use factory_types::{ProviderLabel, current_unix_seconds};
 use nsh_base::button;
 use nsh_core::prelude::*;
 

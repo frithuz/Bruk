@@ -77,7 +77,7 @@ pub use github_intake::{
     remove_github_issue_label, resolve_gh_binary,
 };
 pub use inbox::{
-    AgentBadge, AlwaysAllowScope, AnsweredInboxItem, AttentionRequest, AttentionRequestBody,
+    AlwaysAllowScope, AnsweredInboxItem, AttentionRequest, AttentionRequestBody,
     AttentionRequestKind, InboxFilter, InboxState, LoopAttemptSummary, LoopExhaustedDetail,
     McpProblemDetail, PermissionDetail, PermissionRiskTag, QuestionDetail, QuestionOption,
     ReviewDetail, ReviewFileStat, SecretProblemDetail, WaitingRulesConfig,
@@ -92,11 +92,11 @@ pub use model::{
     Workflow, WorkflowId, WorkflowRun, WorkflowStep,
 };
 pub use preferences::{
-    AdvancedSettings, AgentAccount, AppPreferences, AppearanceMode, AppearanceSettings,
-    DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, DefaultLandingView, FontPreference,
-    GeneralSettings, MachinesSettings, ModuleEntry, ModulesSettings, PreferencesError,
-    PreferencesTab, ProviderKind, SSH_AGENT_PRESETS, SSH_AUTH_SOCK_ENV, SshAgentPreset,
-    detected_ssh_auth_sock, format_dollars_cents, format_whole_or_cents,
+    AdvancedSettings, AgentAccount, AgentProviderId, AppPreferences, AppearanceMode,
+    AppearanceSettings, DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, DefaultLandingView,
+    FontPreference, GeneralSettings, MachinesSettings, ModuleEntry, ModulesSettings,
+    PreferencesError, PreferencesTab, ProviderLabel, SSH_AGENT_PRESETS, SSH_AUTH_SOCK_ENV,
+    SshAgentPreset, detected_ssh_auth_sock, format_dollars_cents, format_whole_or_cents,
 };
 pub use project_settings::{
     IssueSourceAuthMode, IssueSourceKind, ProjectEnvVar, ProjectIntakeRule, ProjectSandboxMode,

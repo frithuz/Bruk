@@ -25,8 +25,8 @@ use thiserror::Error;
 
 use factory_config::mcp::ProjectMcpState;
 use factory_types::{
-    ExitField, ExitOperator, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween,
-    ProjectSandboxMode, ProviderKind,
+    AgentProviderId, ExitField, ExitOperator, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween,
+    ProjectSandboxMode, is_retired_provider,
 };
 
 use crate::shell_safety::{
@@ -349,8 +349,12 @@ struct AgentFrontmatter {
     description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extends: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    provider: Option<ProviderKind>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_provider",
+        skip_serializing_if = "Option::is_none"
+    )]
+    provider: Option<AgentProviderId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -402,7 +406,7 @@ pub struct AgentDef {
     pub description: String,
     /// Optional base agent reference for strictly additive inheritance.
     pub extends: Option<String>,
-    pub provider: Option<ProviderKind>,
+    pub provider: Option<AgentProviderId>,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub sandbox: Option<ProjectSandboxMode>,
@@ -513,7 +517,7 @@ impl AgentDef {
             name: Some(self.name.clone()),
             description: self.description.clone(),
             extends: self.extends.clone(),
-            provider: self.provider,
+            provider: self.provider.clone(),
             model: self.model.clone(),
             reasoning_effort: self.reasoning_effort.clone(),
             sandbox: self.sandbox,
@@ -549,7 +553,7 @@ pub struct ResolvedAgent {
     pub origin: DefinitionOrigin,
     /// Ordered canonical IDs from root base agent to this leaf agent.
     pub lineage: Vec<String>,
-    pub provider: Option<ProviderKind>,
+    pub provider: Option<AgentProviderId>,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub sandbox: Option<ProjectSandboxMode>,
@@ -684,8 +688,13 @@ pub struct AgentTaskStepDef {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<ProviderKind>,
+    /// Any module's agent, by id; one Bruk no longer offers (`open_router`) is refused.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_provider",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider: Option<AgentProviderId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1614,7 +1623,7 @@ impl BrukCatalog {
 
             merge_additive_scalar(
                 &mut provider,
-                agent.provider,
+                agent.provider.clone(),
                 "provider",
                 &canonical,
                 &mut notices,
@@ -2294,7 +2303,21 @@ fn append_unique(dest: &mut Vec<String>, additions: &[String]) {
     }
 }
 
-fn merge_additive_scalar<T: Copy + PartialEq + std::fmt::Debug>(
+/// Reads the agent a project file names, refusing one Bruk no longer offers (`open_router`), so the
+/// file is reported rather than loaded with an agent no module provides.
+fn deserialize_provider<'de, D>(deserializer: D) -> Result<Option<AgentProviderId>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<AgentProviderId>::deserialize(deserializer)? {
+        Some(provider) if is_retired_provider(provider.as_str()) => Err(serde::de::Error::custom(
+            format!("`{provider}` is an agent Bruk no longer offers"),
+        )),
+        provider => Ok(provider),
+    }
+}
+
+fn merge_additive_scalar<T: PartialEq + std::fmt::Debug>(
     slot: &mut Option<T>,
     incoming: Option<T>,
     field: &str,
@@ -2433,6 +2456,41 @@ mod tests {
     }
 
     #[test]
+    fn project_files_can_name_any_modules_agent() {
+        // Agents are ids, not a closed list: a file naming another module's agent loads.
+        let temp = TempDir::new().unwrap();
+        let project = temp.path().join("repo");
+        let project_bruk = project.join(BRUK_CONFIG_DIR);
+        fs::create_dir_all(project_bruk.join("agents")).unwrap();
+        fs::create_dir_all(project_bruk.join("workflows")).unwrap();
+        fs::write(
+            project_bruk.join("agents/reviewer.md"),
+            "---\nid: reviewer\nname: Reviewer\nprovider: gemini\n---\nReview.\n",
+        )
+        .unwrap();
+        fs::write(
+            project_bruk.join("workflows/review.yaml"),
+            "id: review\nname: Review\nnodes:\n  - kind: agent_task\n    id: look\n    name: Look\n    provider: gemini\n    prompt: Review the change\n",
+        )
+        .unwrap();
+
+        let catalog = BrukCatalog::load_for_project(&project);
+        let reviewer = catalog.resolve_agent("project/reviewer").unwrap();
+        assert_eq!(
+            reviewer.provider.as_ref().map(AgentProviderId::as_str),
+            Some("gemini")
+        );
+        let workflow = catalog.resolve_workflow("review").unwrap();
+        let WorkflowNodeDef::AgentTask(step) = &workflow.nodes[0] else {
+            panic!("{:?}", workflow.nodes);
+        };
+        assert_eq!(
+            step.provider.as_ref().map(AgentProviderId::as_str),
+            Some("gemini")
+        );
+    }
+
+    #[test]
     fn three_layer_precedence_project_beats_module_beats_builtin() {
         let temp = TempDir::new().unwrap();
         let project = temp.path().join("my-repo");
@@ -2486,7 +2544,10 @@ mod tests {
             resolved.lineage,
             vec!["acme/reviewer".to_owned(), "project/reviewer".to_owned()]
         );
-        assert_eq!(resolved.provider, Some(ProviderKind::Claude));
+        assert_eq!(
+            resolved.provider,
+            Some(AgentProviderId::from_static("claude"))
+        );
         assert_eq!(
             resolved.skills,
             vec!["acme-security".to_owned(), "minimal-diffs".to_owned()]
@@ -2600,7 +2661,7 @@ mod tests {
                     id: "review".to_owned(),
                     name: "Review".to_owned(),
                     agent: Some("reviewer".to_owned()),
-                    provider: Some(ProviderKind::Claude),
+                    provider: Some(AgentProviderId::from_static("claude")),
                     model: None,
                     skills: vec!["rust-audit".to_owned()],
                     prompt: "Summarize findings.".to_owned(),

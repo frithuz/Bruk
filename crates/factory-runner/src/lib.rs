@@ -34,9 +34,9 @@ use factory_secrets::{
     SecretResolver, SecretsCache,
 };
 use factory_types::{
-    ChildCommand, ChildError, ChildOutput, DiffFileChange, ExitField, ExitOperator,
-    IssueSourceAuthMode, LoopExhaustedAction, LoopRepeatMode, ProjectId, ProjectSandboxMode,
-    ProviderKind, cents_to_micros, format_cost_micros, format_dollars_cents,
+    AgentProviderId, ChildCommand, ChildError, ChildOutput, DiffFileChange, ExitField,
+    ExitOperator, IssueSourceAuthMode, LoopExhaustedAction, LoopRepeatMode, ProjectId,
+    ProjectSandboxMode, ProviderLabel, cents_to_micros, format_cost_micros, format_dollars_cents,
 };
 use factory_workflows::{
     definitions::{
@@ -129,7 +129,7 @@ pub struct WorkflowRunRequest {
     pub github_pat_secret_id: Option<SecretId>,
     /// Optional off-UI-thread secret resolver for Env & Internal secrets.
     pub secret_resolver: Option<Arc<SecretResolver>>,
-    pub default_provider: ProviderKind,
+    pub default_provider: AgentProviderId,
     pub default_sandbox: ProjectSandboxMode,
     pub model_override: Option<String>,
     pub use_isolated_worktrees: bool,
@@ -390,13 +390,13 @@ pub enum RunnerEvent {
     /// for the server's last error in the project's MCP view.
     McpServerFailed {
         step_title: String,
-        provider: ProviderKind,
+        provider: AgentProviderId,
         server: String,
         reason: String,
     },
     /// MCP servers that started for a step, so earlier notifications about them can clear.
     McpServersReady {
-        provider: ProviderKind,
+        provider: AgentProviderId,
         servers: Vec<(String, McpOrigin)>,
     },
     /// The agent of a step running through its module couldn't start MCP servers the step
@@ -407,7 +407,7 @@ pub enum RunnerEvent {
         gate_id: String,
         step_index: usize,
         step_title: String,
-        provider: ProviderKind,
+        provider: AgentProviderId,
         /// The servers, by name.
         servers: Vec<String>,
     },
@@ -423,7 +423,7 @@ pub enum RunnerEvent {
     PermissionRequested {
         step_index: usize,
         step_title: String,
-        provider: ProviderKind,
+        provider: AgentProviderId,
         prompt: PermissionPrompt,
     },
     /// A [`RunnerEvent::PermissionRequested`] question no longer waits: answered, denied when
@@ -1017,7 +1017,7 @@ fn execute_agent_step(
         &cursor.request.catalog,
         &effective_step,
         ctx,
-        cursor.request.default_provider,
+        cursor.request.default_provider.clone(),
         cursor.request.default_sandbox,
         cursor.request.model_override.as_deref(),
         StepMcpScope {
@@ -1166,15 +1166,15 @@ fn gate_diffs(cursor: &ExecutionCursor<'_>) -> (Vec<DiffFileChange>, Vec<ReviewF
 
 /// What the step inspector shows about an agent step's agent.
 fn step_agent_info(bundle: &StepContextBundle) -> StepAgentInfo {
-    let provider = bundle.provider;
+    let provider = &bundle.provider;
     StepAgentInfo {
         agent_name: bundle
             .agent
             .as_ref()
             .map(|a| a.name.clone())
-            .unwrap_or_else(|| provider.label().to_owned()),
+            .unwrap_or_else(|| provider.label()),
         agent_scope: bundle.agent.as_ref().map(|a| a.origin.badge_label()),
-        provider: provider.label().to_owned(),
+        provider: provider.label(),
         model: bundle.model.clone().unwrap_or_else(|| "default".to_owned()),
         sandbox: bundle.sandbox.label().to_owned(),
         config: {
@@ -1201,10 +1201,10 @@ fn announce_agent_step(
     attempt: Option<u32>,
     max_attempts: Option<u32>,
 ) {
-    let provider = bundle.provider;
+    let provider = &bundle.provider;
     let actor_badge = match bundle.agent.as_ref() {
         Some(agent) => format!("{} · {}", provider.label(), agent.id),
-        None => provider.label().to_owned(),
+        None => provider.label(),
     };
     let git_info = current_git_info(cursor);
 
@@ -1358,7 +1358,7 @@ fn report_mcp_failure(
     cursor: &ExecutionCursor<'_>,
     step_index: usize,
     step_title: &str,
-    provider: ProviderKind,
+    provider: AgentProviderId,
     problem: McpProblem,
 ) {
     if let Some(server) = problem.server.clone() {
@@ -3312,7 +3312,7 @@ mod tests {
             github_auth_mode: IssueSourceAuthMode::GitHubCli,
             github_pat_secret_id: None,
             secret_resolver: None,
-            default_provider: ProviderKind::Claude,
+            default_provider: AgentProviderId::from_static("claude"),
             default_sandbox: ProjectSandboxMode::WorkspaceWrite,
             model_override: None,
             use_isolated_worktrees: true,

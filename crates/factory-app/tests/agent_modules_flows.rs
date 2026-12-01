@@ -37,7 +37,6 @@ use factory_module_api::{
     },
 };
 use factory_storage::ProjectDatabase;
-use factory_types::ProviderKind;
 use nsh_testing::Headless;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -737,21 +736,21 @@ fn with_fakes(fakes: &[&Fake]) -> MutexGuard<'static, ()> {
 
 /// Adds `agents` to what the app at `db_path` has saved, as if the user had added them in
 /// Settings › Providers: a new Bruk folder lists no agents.
-fn add_agents(db_path: &Path, agents: &[ProviderKind]) {
+fn add_agents(db_path: &Path, agents: &[AgentProviderId]) {
     let db = ProjectDatabase::open(db_path).unwrap();
     let mut prefs = db
         .load_preferences()
         .unwrap()
         .unwrap_or_else(factory_core::AppPreferences::empty);
     for agent in agents {
-        prefs.add_agent_account(*agent);
+        prefs.add_agent_account(agent);
     }
     db.save_preferences(&prefs).unwrap();
 }
 
 /// Starts the app at `db_path` with Claude on its agent list.
 fn start_with_claude(db_path: PathBuf) -> Headless {
-    add_agents(&db_path, &[ProviderKind::Claude]);
+    add_agents(&db_path, &[AgentProviderId::from_static("claude")]);
     start_with_db(db_path)
 }
 
@@ -2265,7 +2264,7 @@ fn chat_changes_drawer_inspects_diffs_applies_commits_and_opens_pr() {
         ),
     );
 
-    add_agents(&db_path, &[ProviderKind::Claude]);
+    add_agents(&db_path, &[AgentProviderId::from_static("claude")]);
     let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.into_os_string());
     open_chats_for(&mut app, "changes-repo", &repo_dir);
 
@@ -2377,7 +2376,7 @@ fn antigravity_chats_stream_live_context_and_token_use() {
     std::fs::create_dir_all(&repo_dir).unwrap();
     // Antigravity is on the agent list; Codex isn't.
     let mut prefs = factory_core::AppPreferences::empty();
-    prefs.add_agent_account(ProviderKind::Antigravity);
+    prefs.add_agent_account(&AgentProviderId::from_static("antigravity"));
     ProjectDatabase::open(&db_path)
         .unwrap()
         .save_preferences(&prefs)

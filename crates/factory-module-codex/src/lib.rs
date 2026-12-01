@@ -19,7 +19,7 @@ pub use agent::CodexAgent;
 /// The module's id, which names its folder, settings and log category.
 pub const MODULE_ID: &str = "bruk.codex";
 
-/// The agent's id, matching Bruk's own `codex` provider.
+/// The agent's id, which runs, chats and settings refer to it by.
 pub const PROVIDER_ID: &str = "codex";
 
 /// The adapter's entry in the ACP Registry.

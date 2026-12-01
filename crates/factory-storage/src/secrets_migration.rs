@@ -726,7 +726,7 @@ mod tests {
         EnvScope, Exposure, MemoryStore, SecretError, SecretKind, SecretRecord, SecretState,
         Sharing,
     };
-    use factory_types::{ProjectSandboxMode, ProviderKind};
+    use factory_types::{AgentProviderId, ProjectSandboxMode};
 
     use crate::storage::ProjectDatabase;
 
@@ -814,7 +814,7 @@ mod tests {
             "chat-1".to_owned(),
             project.id,
             "api".to_owned(),
-            ProviderKind::Claude,
+            AgentProviderId::from_static("claude"),
             None,
             None,
             ProjectSandboxMode::WorkspaceWrite,
@@ -1092,7 +1092,7 @@ mod tests {
             "chat-1".to_owned(),
             project.id,
             "api".to_owned(),
-            ProviderKind::Claude,
+            AgentProviderId::from_static("claude"),
             None,
             None,
             ProjectSandboxMode::WorkspaceWrite,

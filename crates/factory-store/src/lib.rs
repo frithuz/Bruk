@@ -12,9 +12,10 @@ pub use agent_pages::{
     AgentModulePage, InstallActivity, SignInActivity, agent_module_page, builtin_modules_replaced,
     cancel_agent_module_install, cancel_agent_module_sign_in, check_agent_module_status,
     ensure_agent_module_page, install_agent_module, is_openable_sign_in_url,
-    load_agent_module_page, open_agent_module_sign_in_url, pin_agent_module_version,
-    refresh_agent_module_status, replace_builtin_modules, rollback_agent_module_version,
-    run_agent_module_action, set_agent_module_setting, sign_in_agent_module, sign_out_agent_module,
+    load_agent_module_page, offered_agents, open_agent_module_sign_in_url,
+    pin_agent_module_version, refresh_agent_module_status, replace_builtin_modules,
+    rollback_agent_module_version, run_agent_module_action, set_agent_module_setting,
+    sign_in_agent_module, sign_out_agent_module,
 };
 
 use std::{
@@ -40,13 +41,13 @@ use factory_chat::{
     worktree_has_uncommitted_changes,
 };
 use factory_config::{
-    AgentBadge, AgentsMovedDetail, AlwaysAllowScope, AnsweredInboxItem, AppPreferences,
-    AttentionRequest, AttentionRequestBody, AttentionRequestKind, BrukHome, DefaultLandingView,
-    FontPreference, HomeEnvironment, HomeError, HomeResolution, InboxFilter, InboxState,
-    InitRepositoryOptions, PermissionDetail, PermissionRiskTag, PreferencesTab, ProjectSettings,
-    ProjectSettingsTab, ReviewDetail, ReviewFileStat, SandboxRequestAnswer, SecretProblemDetail,
-    clone_repository, display_with_tilde, init_local_repository, parse_clone_source,
-    project_dir_name, resolve_new_repository_destination, validate_branch_name,
+    AgentsMovedDetail, AlwaysAllowScope, AnsweredInboxItem, AppPreferences, AttentionRequest,
+    AttentionRequestBody, AttentionRequestKind, BrukHome, DefaultLandingView, FontPreference,
+    HomeEnvironment, HomeError, HomeResolution, InboxFilter, InboxState, InitRepositoryOptions,
+    PermissionDetail, PermissionRiskTag, PreferencesTab, ProjectSettings, ProjectSettingsTab,
+    ReviewDetail, ReviewFileStat, SandboxRequestAnswer, SecretProblemDetail, clone_repository,
+    display_with_tilde, init_local_repository, parse_clone_source, project_dir_name,
+    resolve_new_repository_destination, validate_branch_name,
 };
 use factory_github::{
     AGENT_WORKING_LABEL, GitHubAuth, GitHubFilterClause, IntakeRule, ProjectWorkQueue,
@@ -77,10 +78,10 @@ use factory_storage::{
     migrate_plaintext_secrets, take_mcp_only_secrets_for_notice,
 };
 use factory_types::{
-    AppearanceMode, AppearanceSettings, ExitField, ExitOperator, IssueSourceAuthMode,
-    IssueSourceKind, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween, Project, ProjectId,
-    ProjectSandboxMode, ProviderKind, RunId, RunStatus, Workflow, WorkflowId, WorkflowRun,
-    current_unix_seconds, expand_tilde,
+    AgentProviderId, AppearanceMode, AppearanceSettings, ExitField, ExitOperator,
+    IssueSourceAuthMode, IssueSourceKind, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween,
+    Project, ProjectId, ProjectSandboxMode, ProviderLabel, RunId, RunStatus, Workflow, WorkflowId,
+    WorkflowRun, current_unix_seconds, default_provider, expand_tilde,
 };
 use factory_workflows::{
     AgentDef, AgentTaskStepDef, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, CompositeDef, DefinitionOrigin,
@@ -318,7 +319,7 @@ impl ReviewGate {
         AttentionRequest {
             id: self.gate_id,
             kind: AttentionRequestKind::Review,
-            agent: AgentBadge::Claude,
+            agent: default_provider(),
             project_name: project_name.to_owned(),
             workflow_name: workflow_name.to_owned(),
             context_label: workflow_name.to_owned(),
@@ -590,7 +591,7 @@ struct AppState {
     /// The open chat of each project; none means its composer starts a new chat.
     chat_selected: BTreeMap<ProjectId, String>,
     /// What the next new chat uses; `None` follows the agent, then the project's settings.
-    chat_new_provider: Option<ProviderKind>,
+    chat_new_provider: Option<AgentProviderId>,
     chat_new_agent: Option<String>,
     /// Model for the next new chat; `None` keeps the agent's, project's or provider's default.
     chat_new_model: Option<String>,
@@ -1504,7 +1505,7 @@ impl AppState {
                     context_label: "Secrets".to_owned(),
                     where_label: "Startup check".to_owned(),
                     run_number: 0,
-                    provider: ProviderKind::Claude,
+                    provider: default_provider(),
                 },
                 &problem,
             );
@@ -2055,6 +2056,8 @@ pub fn init_default() {
     }
     sweep_secret_tombstones_async();
     sweep_old_run_folders_async();
+    // Bruk's own agents are named before the host has loaded them; the host names the rest.
+    agent_pages::remember_builtin_agent_names();
     // The host starts first, so the checks below wait for it rather than finding none.
     start_module_host();
     check_agents_async();
@@ -2150,6 +2153,7 @@ fn start_module_host() {
                 agent_pages::modules_to_load(),
             ));
             host.set_browser_opener(Some(agent_pages::browser_opener()));
+            agent_pages::remember_agent_names(&host);
             log::info!(
                 target: "bruk::modules",
                 "host.started modules={} agents={} failed={}",
@@ -2453,13 +2457,18 @@ fn delete_secrets_in_background(ids: Vec<SecretId>) {
 /// Checks each added agent through its module on a background thread once the module host has
 /// started, without blocking GUI startup.
 fn check_agents_async() {
-    for provider in ProviderKind::ALL.iter().copied() {
-        let added = state().with_untracked(|s| {
-            !s.demo_mode && s.preferences.agent_account_for(provider).is_some()
-        });
-        if added {
-            agent_pages::check_agent_module_on_launch(provider);
+    let added: Vec<AgentProviderId> = state().with_untracked(|s| {
+        if s.demo_mode {
+            return Vec::new();
         }
+        s.preferences
+            .agent_accounts()
+            .into_iter()
+            .map(|account| account.provider.clone())
+            .collect()
+    });
+    for provider in &added {
+        agent_pages::check_agent_module_on_launch(provider);
     }
 }
 
@@ -3999,7 +4008,7 @@ pub struct ActiveChatMeta {
     pub id: String,
     pub title: String,
     pub agent_label: String,
-    pub provider: ProviderKind,
+    pub provider: AgentProviderId,
     /// The model and effort picked when the chat started, when not the defaults.
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
@@ -4047,7 +4056,7 @@ pub struct ActiveChatChanges {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveChatContext {
     pub chat_id: String,
-    pub provider: ProviderKind,
+    pub provider: AgentProviderId,
     pub usage: Option<ChatContextUsage>,
     /// The agent has a session (a turn has run).
     pub has_session: bool,
@@ -4063,7 +4072,7 @@ pub struct ActiveChatContext {
 pub struct ChatEntryRow {
     pub chat_id: String,
     pub index: usize,
-    pub provider: ProviderKind,
+    pub provider: AgentProviderId,
     pub entry: ChatEntry,
 }
 
@@ -4100,7 +4109,7 @@ impl AppState {
             self.preferences
                 .agent_accounts()
                 .into_iter()
-                .map(|account| account.provider),
+                .map(|account| account.provider.clone()),
         )
     }
 
@@ -4129,25 +4138,26 @@ impl AppState {
     }
 
     /// Whether new chats can pick `provider`: the user has added it.
-    fn chat_provider_allowed(&self, provider: ProviderKind) -> bool {
+    fn chat_provider_allowed(&self, provider: &AgentProviderId) -> bool {
         self.preferences.agent_account_for(provider).is_some()
     }
 
-    fn resolved_chat_new_provider(&self) -> ProviderKind {
+    fn resolved_chat_new_provider(&self) -> AgentProviderId {
         self.chat_new_provider
-            .filter(|p| self.chat_provider_allowed(*p))
+            .clone()
+            .filter(|p| self.chat_provider_allowed(p))
             .or_else(|| {
                 self.selected_project_settings()
-                    .map(|settings| settings.default_provider)
-                    .filter(|p| self.chat_provider_allowed(*p))
+                    .map(|settings| settings.default_provider.clone())
+                    .filter(|p| self.chat_provider_allowed(p))
             })
             .or_else(|| {
                 self.preferences
                     .agent_accounts()
                     .first()
-                    .map(|account| account.provider)
+                    .map(|account| account.provider.clone())
             })
-            .unwrap_or(ProviderKind::Claude)
+            .unwrap_or_else(default_provider)
     }
 
     fn resolved_chat_new_sandbox(&self) -> ProjectSandboxMode {
@@ -4160,7 +4170,7 @@ impl AppState {
     }
 
     /// The effort levels `provider`'s settings page offered at its module's last check.
-    fn effort_levels(&self, provider: ProviderKind) -> &[SelectChoice] {
+    fn effort_levels(&self, provider: &AgentProviderId) -> &[SelectChoice] {
         self.preferences
             .agent_account_for(provider)
             .map(|account| account.available_efforts.as_slice())
@@ -4169,7 +4179,7 @@ impl AppState {
 
     /// The picked effort, while the new chat's agent offers it.
     fn resolved_chat_new_effort(&self) -> Option<String> {
-        let levels = self.effort_levels(self.resolved_chat_new_provider());
+        let levels = self.effort_levels(&self.resolved_chat_new_provider());
         self.chat_new_effort
             .clone()
             .filter(|e| levels.iter().any(|level| level.value == *e))
@@ -4178,7 +4188,7 @@ impl AppState {
     /// Effort levels the next new chat's agent offers, as `(value, name)` in its settings page's
     /// order. Its own `default` level isn't listed: the picker's Default stands for it.
     fn chat_effort_options(&self) -> Vec<(String, String)> {
-        self.effort_levels(self.resolved_chat_new_provider())
+        self.effort_levels(&self.resolved_chat_new_provider())
             .iter()
             .filter(|level| level.value != AGENT_DEFAULT_EFFORT)
             .map(|level| (level.value.clone(), effort_name(level)))
@@ -4187,7 +4197,7 @@ impl AppState {
 
     /// How `level` reads for `provider`: the name its settings page gives it, or the level
     /// itself tidied up.
-    fn effort_label(&self, provider: ProviderKind, level: &str) -> String {
+    fn effort_label(&self, provider: &AgentProviderId, level: &str) -> String {
         self.effort_levels(provider)
             .iter()
             .find(|choice| choice.value == level)
@@ -4196,7 +4206,7 @@ impl AppState {
 
     /// Sets the provider for the next new chat; a model or effort picked for another provider
     /// is dropped.
-    fn choose_chat_new_provider(&mut self, provider: ProviderKind) {
+    fn choose_chat_new_provider(&mut self, provider: AgentProviderId) {
         if self.resolved_chat_new_provider() != provider {
             self.chat_new_model = None;
             self.chat_new_effort = None;
@@ -5007,7 +5017,7 @@ pub fn active_chat_meta() -> Option<ActiveChatMeta> {
             id: chat.id.clone(),
             title: chat.display_title(),
             agent_label: chat.agent_label(),
-            provider: chat.provider,
+            provider: chat.provider.clone(),
             model: chat.model.clone(),
             reasoning_effort: chat.reasoning_effort.clone(),
             sandbox: chat.sandbox,
@@ -5041,20 +5051,20 @@ pub fn active_chat_rows() -> Vec<ChatEntryRow> {
             .map(|(index, entry)| ChatEntryRow {
                 chat_id: chat.id.clone(),
                 index,
-                provider: chat.provider,
+                provider: chat.provider.clone(),
                 entry: entry.clone(),
             })
             .collect()
     })
 }
 
-/// Providers a chat can talk to: Claude, and Codex or Antigravity once added in Settings.
-pub fn chat_provider_options() -> Vec<ProviderKind> {
+/// Providers a chat can talk to: the agents added in Settings, in Settings' order.
+pub fn chat_provider_options() -> Vec<AgentProviderId> {
     state().with(|s| {
-        ProviderKind::ALL
-            .iter()
-            .copied()
-            .filter(|p| s.chat_provider_allowed(*p))
+        s.preferences
+            .agent_accounts()
+            .into_iter()
+            .map(|account| account.provider.clone())
             .collect()
     })
 }
@@ -5074,11 +5084,11 @@ pub fn chat_agent_options() -> Vec<(String, String)> {
     })
 }
 
-pub fn chat_new_provider() -> ProviderKind {
+pub fn chat_new_provider() -> AgentProviderId {
     state().with(AppState::resolved_chat_new_provider)
 }
 
-pub fn set_chat_new_provider(provider: ProviderKind) {
+pub fn set_chat_new_provider(provider: AgentProviderId) {
     state().update(|s| s.choose_chat_new_provider(provider));
 }
 
@@ -5087,7 +5097,7 @@ pub fn set_chat_new_provider(provider: ProviderKind) {
 pub fn chat_model_options() -> Vec<(String, String)> {
     state().with(|s| {
         s.preferences
-            .agent_account_for(s.resolved_chat_new_provider())
+            .agent_account_for(&s.resolved_chat_new_provider())
             .map(|account| {
                 account
                     .available_models
@@ -5143,7 +5153,7 @@ pub fn chat_effort_options() -> Vec<(String, String)> {
 
 /// How an effort level reads for `provider`: the name its settings page gives it (`"Extra
 /// high"`), or the level itself tidied up when the page doesn't list it or names it by its value.
-pub fn effort_label(provider: ProviderKind, level: &str) -> String {
+pub fn effort_label(provider: &AgentProviderId, level: &str) -> String {
     state().with(|s| s.effort_label(provider, level))
 }
 
@@ -5207,7 +5217,7 @@ pub fn set_chat_new_agent(agent: Option<String>) {
             .as_deref()
             .and_then(|reference| s.active_catalog_clone().resolve_agent(reference).ok());
         if let Some(resolved) = resolved {
-            if let Some(provider) = resolved.provider.filter(|p| s.chat_provider_allowed(*p)) {
+            if let Some(provider) = resolved.provider.filter(|p| s.chat_provider_allowed(p)) {
                 s.choose_chat_new_provider(provider);
             }
             if let Some(sandbox) = resolved.sandbox {
@@ -5570,7 +5580,7 @@ fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                         .project(chat.project_id)
                         .map(|p| p.name.clone())
                         .unwrap_or_default();
-                    let (title, provider) = (chat.title.clone(), chat.provider);
+                    let (title, provider) = (chat.title.clone(), chat.provider.clone());
                     for event in &batch {
                         match event {
                             ChatEvent::McpProblem(problem) => {
@@ -5580,7 +5590,7 @@ fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                                         context_label: format!("Chat · {title}"),
                                         where_label: format!("Chat '{title}'"),
                                         run_number: 0,
-                                        provider,
+                                        provider: provider.clone(),
                                     },
                                     problem,
                                 ) {
@@ -5594,7 +5604,7 @@ fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                                         context_label: format!("Chat · {title}"),
                                         where_label: format!("Chat '{title}'"),
                                         run_number: 0,
-                                        provider,
+                                        provider: provider.clone(),
                                     },
                                     problem,
                                 ) {
@@ -5605,7 +5615,7 @@ fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                                         &project_name,
                                         McpServerError {
                                             server: server.clone(),
-                                            provider,
+                                            provider: provider.clone(),
                                             reason: problem.reason.clone(),
                                             context: format!("Chat '{title}'"),
                                             at: now,
@@ -5616,7 +5626,7 @@ fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                             ChatEvent::McpServersReady(servers) => {
                                 mcp_cleared.extend(s.clear_ready_mcp_servers(
                                     &project_name,
-                                    provider,
+                                    &provider,
                                     servers,
                                 ));
                             }
@@ -5627,7 +5637,7 @@ fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                                         context_label: format!("Chat · {title}"),
                                         where_label: format!("Chat '{title}'"),
                                         run_number: 0,
-                                        provider,
+                                        provider: provider.clone(),
                                     },
                                     problem,
                                 ) {
@@ -6157,7 +6167,7 @@ pub fn active_chat_context() -> Option<ActiveChatContext> {
         let chat = s.active_chat_id().and_then(|id| s.chat_sessions.get(id))?;
         Some(ActiveChatContext {
             chat_id: chat.id.clone(),
-            provider: chat.provider,
+            provider: chat.provider.clone(),
             usage: chat.context.clone(),
             has_session: chat.provider_session_id.is_some(),
             running: chat.is_running(),
@@ -8022,8 +8032,8 @@ pub fn inbox_let_agent_decide() {
         };
         if let Some(answered) = s.inbox.let_agent_decide(&id) {
             closed_id = Some(answered.id.clone());
-            s.inbox_feedback = Some(format!("Let {} decide", answered.agent.display_name()));
-            s.status_message = Some(format!("Let {} decide", answered.agent.display_name()));
+            s.inbox_feedback = Some(format!("Let {} decide", answered.agent.label()));
+            s.status_message = Some(format!("Let {} decide", answered.agent.label()));
             s.sync_inbox_selection_and_drafts();
         }
     });
@@ -9114,7 +9124,7 @@ pub fn clear_preferences_messages() {
 
 /// Adds an agent to Settings › Providers and selects it. Its module is checked off
 /// the UI thread, so its row says whether it needs installing or signing in.
-pub fn add_agent_account(provider: ProviderKind) {
+pub fn add_agent_account(provider: &AgentProviderId) {
     let mut check_module = false;
     state().update(|s| {
         let new = s.preferences.agent_account_for(provider).is_none();
@@ -9133,7 +9143,7 @@ pub fn add_agent_account(provider: ProviderKind) {
 
 /// Takes an agent off Settings › Providers. What its module installed stays, for when it's
 /// added again.
-pub fn remove_agent_account(provider: ProviderKind) {
+pub fn remove_agent_account(provider: &AgentProviderId) {
     state().update(|s| match s.preferences.remove_agent_account(provider) {
         Ok(next_selected) => {
             s.selected_provider_id = next_selected.unwrap_or_default();
@@ -9615,7 +9625,7 @@ pub fn available_machine_project_names() -> Vec<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerError {
     pub server: String,
-    pub provider: ProviderKind,
+    pub provider: AgentProviderId,
     /// What went wrong, as a fragment that reads after the server's name (`failed to start: …`).
     pub reason: String,
     /// Where it happened (`Chat 'Refactor'`, `Step 'Plan' · Fix issue #4`).
@@ -9705,18 +9715,18 @@ impl AppState {
         }
         let prefs = &self.preferences;
         let mut notes = Vec::new();
-        if prefs.claude.is_some() {
+        if prefs.agent_account("claude").is_some() {
             notes.push(
                 "Claude: install it in Settings \u{203a} Providers (200 MB or more) and sign in again. Its login is its own now, apart from Claude Code's.".to_owned(),
             );
         }
-        if prefs.codex.is_some() {
+        if prefs.agent_account("codex").is_some() {
             notes.push(
                 "Codex: install it in Settings \u{203a} Providers. It uses your existing Codex login."
                     .to_owned(),
             );
         }
-        if prefs.antigravity.is_some() {
+        if prefs.agent_account("antigravity").is_some() {
             notes.push(
                 "Antigravity: install it in Settings \u{203a} Providers (200 MB or more) and sign in again. Its login is its own now, apart from the Antigravity CLI's.".to_owned(),
             );
@@ -9736,7 +9746,7 @@ impl AppState {
             AttentionRequest {
                 id: AGENTS_MOVED_ID.to_owned(),
                 kind: AttentionRequestKind::Setup,
-                agent: AgentBadge::Claude,
+                agent: default_provider(),
                 project_name: String::new(),
                 workflow_name: String::new(),
                 context_label: "Agents".to_owned(),
@@ -9778,7 +9788,7 @@ struct McpProblemContext<'a> {
     /// The step's title, or the chat's.
     where_label: String,
     run_number: u32,
-    provider: ProviderKind,
+    provider: AgentProviderId,
 }
 
 impl AppState {
@@ -9799,14 +9809,10 @@ impl AppState {
         } else {
             format!("{} ran without it.", ctx.where_label)
         };
-        let agent = match ctx.provider {
-            ProviderKind::Codex => AgentBadge::Codex,
-            _ => AgentBadge::Claude,
-        };
         let req = AttentionRequest {
             id: id.clone(),
             kind: AttentionRequestKind::Setup,
-            agent,
+            agent: ctx.provider.clone(),
             project_name: ctx.project_name.to_owned(),
             workflow_name: ctx.context_label.clone(),
             context_label: ctx.context_label.clone(),
@@ -9866,14 +9872,10 @@ impl AppState {
         } else {
             format!("{} reported a secret setup notice.", ctx.where_label)
         };
-        let agent = match ctx.provider {
-            ProviderKind::Codex => AgentBadge::Codex,
-            _ => AgentBadge::Claude,
-        };
         let req = AttentionRequest {
             id: id.clone(),
             kind: AttentionRequestKind::Setup,
-            agent,
+            agent: ctx.provider.clone(),
             project_name: ctx.project_name.to_owned(),
             workflow_name: ctx.context_label.clone(),
             context_label: ctx.context_label.clone(),
@@ -9940,12 +9942,12 @@ impl AppState {
     fn clear_ready_mcp_servers(
         &mut self,
         project_name: &str,
-        provider: ProviderKind,
+        provider: &AgentProviderId,
         servers: &[(String, factory_config::mcp::McpOrigin)],
     ) -> Vec<String> {
         if let Some(errors) = self.mcp_server_errors.get_mut(project_name) {
             errors.retain(|e| {
-                e.provider != provider || !servers.iter().any(|(name, _)| *name == e.server)
+                e.provider != *provider || !servers.iter().any(|(name, _)| *name == e.server)
             });
         }
         let cleared = self.inbox.clear_mcp_problems(project_name, |p| {
@@ -9966,7 +9968,7 @@ struct PermissionContext<'a> {
     workflow_name: &'a str,
     run_number: u32,
     step_title: &'a str,
-    provider: ProviderKind,
+    provider: AgentProviderId,
 }
 
 /// A run's permission question (a host to reach, a command to run outside the sandbox) as an
@@ -10011,10 +10013,7 @@ fn permission_attention_request(
     AttentionRequest {
         id: prompt.id.clone(),
         kind: AttentionRequestKind::Permission,
-        agent: match ctx.provider {
-            ProviderKind::Codex => AgentBadge::Codex,
-            _ => AgentBadge::Claude,
-        },
+        agent: ctx.provider.clone(),
         project_name: ctx.project_name.to_owned(),
         workflow_name: ctx.workflow_name.to_owned(),
         context_label: ctx.workflow_name.to_owned(),
@@ -10752,7 +10751,7 @@ pub fn toggle_project_archived() {
     });
 }
 
-pub fn set_project_default_provider(provider: ProviderKind) {
+pub fn set_project_default_provider(provider: AgentProviderId) {
     state().update(|s| {
         s.ensure_project_settings_mut().default_provider = provider;
         s.persist_active_project_settings();
@@ -11294,7 +11293,7 @@ pub fn create_overview_workflow(
                     id: "step_1".to_owned(),
                     name: "Run task".to_owned(),
                     agent: Some("implementer".to_owned()),
-                    provider: Some(ProviderKind::Claude),
+                    provider: Some(default_provider()),
                     model: None,
                     skills: Vec::new(),
                     prompt: "Complete the requested task: {{ inputs.prompt }}".to_owned(),
@@ -11371,7 +11370,7 @@ pub fn create_workflow_from_template(template: WorkflowTemplateKind) {
                         id: "step_1".to_owned(),
                         name: "Step 1".to_owned(),
                         agent: Some("planner".to_owned()),
-                        provider: Some(ProviderKind::Claude),
+                        provider: Some(default_provider()),
                         model: None,
                         skills: Vec::new(),
                         prompt: "{{ inputs.prompt }}".to_owned(),
@@ -12247,7 +12246,7 @@ fn nodes_require_agent(
 pub struct RunMcpGate {
     pub gate_id: String,
     pub step_index: usize,
-    pub provider: ProviderKind,
+    pub provider: AgentProviderId,
     /// The servers, by name.
     pub servers: Vec<String>,
 }
@@ -12461,10 +12460,17 @@ fn spawn_real_workflow_run(
     // module is loaded, would fail at its first agent step; report that instead, so the queue can
     // hold the item until one is. While Bruk's agents are starting, the run starts and its first
     // agent step waits for them.
+    let added: Vec<AgentProviderId> = state().with_untracked(|s| {
+        s.preferences
+            .agent_accounts()
+            .into_iter()
+            .map(|account| account.provider.clone())
+            .collect()
+    });
     if !open_run_view
-        && !ProviderKind::ALL
+        && !added
             .iter()
-            .any(|provider| request.agent_modules.can_run(*provider))
+            .any(|provider| request.agent_modules.can_run(provider))
         && workflow_requires_agent(&request.workflow, &request.catalog)
     {
         log::warn!(
@@ -12472,19 +12478,12 @@ fn spawn_real_workflow_run(
             "workflow.launch.skipped_no_provider project={project_name:?} workflow={:?}",
             request.workflow.name
         );
-        let added: Vec<ProviderKind> = state().with_untracked(|s| {
-            s.preferences
-                .agent_accounts()
-                .into_iter()
-                .map(|account| account.provider)
-                .collect()
-        });
         return Err(if added.is_empty() {
             "no agent is added; add one in Settings \u{203a} Providers".to_owned()
         } else {
             let why = added
                 .iter()
-                .find_map(|provider| request.agent_modules.unavailable(*provider))
+                .find_map(|provider| request.agent_modules.unavailable(provider))
                 .unwrap_or_default();
             format!("no added agent can run: {why}")
         });
@@ -12497,7 +12496,7 @@ fn spawn_real_workflow_run(
     let proj_name = request.project_name.clone();
     let wf_id = request.workflow.id.clone();
     let wf_name = request.workflow.name.clone();
-    let default_provider_label = request.default_provider.label().to_owned();
+    let default_provider_label = request.default_provider.label();
     let budget_limit_cents = request.budget_limit_cents;
     let pause_on_budget_limit = request.pause_on_budget_limit;
     let run_key = (proj_name.clone(), wf_name.clone());
@@ -12602,7 +12601,7 @@ fn spawn_real_workflow_run(
                                     context_label: wf_name.clone(),
                                     where_label: format!("Step '{step_title}'"),
                                     run_number,
-                                    provider: ProviderKind::Claude,
+                                    provider: default_provider(),
                                 },
                                 problem,
                             );
@@ -12617,7 +12616,7 @@ fn spawn_real_workflow_run(
                     } => {
                         let error = McpServerError {
                             server: server.clone(),
-                            provider: *provider,
+                            provider: provider.clone(),
                             reason: reason.clone(),
                             context: format!("Step '{step_title}' · {wf_name} #{run_number}"),
                             at: current_unix_seconds(),
@@ -12627,7 +12626,7 @@ fn spawn_real_workflow_run(
                     RunnerEvent::McpServersReady { provider, servers } => {
                         let mut cleared = Vec::new();
                         state().update(|s| {
-                            cleared = s.clear_ready_mcp_servers(&proj_name, *provider, servers);
+                            cleared = s.clear_ready_mcp_servers(&proj_name, provider, servers);
                         });
                         close_notifications(cleared);
                     }
@@ -12649,7 +12648,7 @@ fn spawn_real_workflow_run(
                                     context_label: wf_name.clone(),
                                     where_label: format!("Step '{step_title}'"),
                                     run_number,
-                                    provider: ProviderKind::Claude,
+                                    provider: default_provider(),
                                 },
                                 problem,
                             );
@@ -12679,7 +12678,7 @@ fn spawn_real_workflow_run(
                         let gate = RunMcpGate {
                             gate_id: gate_id.clone(),
                             step_index: *step_index,
-                            provider: *provider,
+                            provider: provider.clone(),
                             servers: servers.clone(),
                         };
                         state().update(|s| {
@@ -12704,7 +12703,7 @@ fn spawn_real_workflow_run(
                                     workflow_name: &wf_name,
                                     run_number,
                                     step_title,
-                                    provider: *provider,
+                                    provider: provider.clone(),
                                 },
                                 prompt,
                             );
@@ -12886,7 +12885,7 @@ fn spawn_real_workflow_run(
                                         context_label: wf_name.clone(),
                                         where_label: format!("Issue #{issue_no}"),
                                         run_number,
-                                        provider: ProviderKind::Claude,
+                                        provider: default_provider(),
                                     },
                                     &resume_problem,
                                 );
@@ -14543,7 +14542,7 @@ mod tests {
             workflow_name: "Fix issue",
             run_number: 4,
             step_title: "Implement",
-            provider: ProviderKind::Codex,
+            provider: AgentProviderId::from_static("codex"),
         }
     }
 
@@ -14636,7 +14635,7 @@ mod tests {
         );
         assert_eq!(req.id, "perm-abc-1");
         assert_eq!(req.kind, AttentionRequestKind::Permission);
-        assert_eq!(req.agent, AgentBadge::Codex);
+        assert_eq!(req.agent, AgentProviderId::from_static("codex"));
         assert_eq!(
             req.inbox_title,
             "Allow Codex to run a command outside its sandbox?"
@@ -14684,7 +14683,7 @@ mod tests {
     fn a_runs_network_request_names_its_host() {
         let req = permission_attention_request(
             &PermissionContext {
-                provider: ProviderKind::Claude,
+                provider: AgentProviderId::from_static("claude"),
                 ..context()
             },
             &PermissionPrompt {
@@ -14693,7 +14692,7 @@ mod tests {
                 ..question(Some("registry.npmjs.org"), None, false)
             },
         );
-        assert_eq!(req.agent, AgentBadge::Claude);
+        assert_eq!(req.agent, AgentProviderId::from_static("claude"));
         assert_eq!(req.inbox_title, "Allow Claude to reach registry.npmjs.org?");
         let AttentionRequestBody::Permission(detail) = &req.body else {
             panic!("{:?}", req.body);
@@ -14842,34 +14841,56 @@ mod tests {
             context: "Chat 'Refactor'".to_owned(),
             at,
         };
-        let reasons = |s: &AppState, project: &str| -> Vec<(ProviderKind, String)> {
+        let reasons = |s: &AppState, project: &str| -> Vec<(AgentProviderId, String)> {
             s.mcp_server_errors_for(project)
                 .into_iter()
-                .map(|e| (e.provider, e.reason))
+                .map(|e| (e.provider.clone(), e.reason))
                 .collect()
         };
         s.record_mcp_server_error(
             "web",
-            error(ProviderKind::Claude, "failed to start or connect", 10),
+            error(
+                AgentProviderId::from_static("claude"),
+                "failed to start or connect",
+                10,
+            ),
         );
         s.record_mcp_server_error(
             "web",
-            error(ProviderKind::Codex, "failed to start: boom", 20),
+            error(
+                AgentProviderId::from_static("codex"),
+                "failed to start: boom",
+                20,
+            ),
         );
         s.record_mcp_server_error(
             "web",
-            error(ProviderKind::Claude, "needs you to sign in to it", 30),
+            error(
+                AgentProviderId::from_static("claude"),
+                "needs you to sign in to it",
+                30,
+            ),
         );
-        s.record_mcp_server_error("api", error(ProviderKind::Codex, "failed to start: x", 5));
+        s.record_mcp_server_error(
+            "api",
+            error(
+                AgentProviderId::from_static("codex"),
+                "failed to start: x",
+                5,
+            ),
+        );
         // The latest from each agent, newest first.
         assert_eq!(
             reasons(&s, "web"),
             [
                 (
-                    ProviderKind::Claude,
+                    AgentProviderId::from_static("claude"),
                     "needs you to sign in to it".to_owned()
                 ),
-                (ProviderKind::Codex, "failed to start: boom".to_owned()),
+                (
+                    AgentProviderId::from_static("codex"),
+                    "failed to start: boom".to_owned()
+                ),
             ]
         );
 
@@ -14877,19 +14898,31 @@ mod tests {
         let origin = factory_config::mcp::McpOrigin::Project(
             factory_config::mcp::ProjectMcpFile::RootMcpJson,
         );
-        s.clear_ready_mcp_servers("web", ProviderKind::Codex, &[("docs".to_owned(), origin)]);
+        s.clear_ready_mcp_servers(
+            "web",
+            &AgentProviderId::from_static("codex"),
+            &[("docs".to_owned(), origin)],
+        );
         assert_eq!(
             reasons(&s, "web"),
             [(
-                ProviderKind::Claude,
+                AgentProviderId::from_static("claude"),
                 "needs you to sign in to it".to_owned()
             )]
         );
         assert_eq!(reasons(&s, "api").len(), 1);
         // Another server starting clears nothing.
-        s.clear_ready_mcp_servers("web", ProviderKind::Claude, &[("other".to_owned(), origin)]);
+        s.clear_ready_mcp_servers(
+            "web",
+            &AgentProviderId::from_static("claude"),
+            &[("other".to_owned(), origin)],
+        );
         assert_eq!(reasons(&s, "web").len(), 1);
-        s.clear_ready_mcp_servers("web", ProviderKind::Claude, &[("docs".to_owned(), origin)]);
+        s.clear_ready_mcp_servers(
+            "web",
+            &AgentProviderId::from_static("claude"),
+            &[("docs".to_owned(), origin)],
+        );
         assert!(reasons(&s, "web").is_empty());
     }
 
@@ -14915,7 +14948,7 @@ mod tests {
             "chat-1",
             1,
             "web",
-            ProviderKind::Claude,
+            AgentProviderId::from_static("claude"),
             None,
             None,
             ProjectSandboxMode::default(),
@@ -14988,24 +15021,25 @@ mod tests {
                 .map(|(value, name)| ((*value).to_owned(), (*name).to_owned()))
                 .collect()
         };
-        for provider in ProviderKind::ALL {
-            s.preferences.add_agent_account(*provider);
+        for provider in ["claude", "codex", "antigravity"] {
+            s.preferences
+                .add_agent_account(&AgentProviderId::from_static(provider));
         }
         s.preferences.set_agent_module_efforts(
-            ProviderKind::Claude,
+            &AgentProviderId::from_static("claude"),
             levels(&[("default", "Default"), ("low", "Low"), ("max", "Max")]),
         );
         s.preferences.set_agent_module_efforts(
-            ProviderKind::Codex,
+            &AgentProviderId::from_static("codex"),
             levels(&[("low", "low"), ("xhigh", "xhigh"), ("ultra", "ultra")]),
         );
         s.preferences.set_agent_module_efforts(
-            ProviderKind::Antigravity,
+            &AgentProviderId::from_static("antigravity"),
             levels(&[("low", "Low"), ("extra_high", "Extra high")]),
         );
 
         // Claude's own `default` is what the picker's Default entry already stands for.
-        s.choose_chat_new_provider(ProviderKind::Claude);
+        s.choose_chat_new_provider(AgentProviderId::from_static("claude"));
         assert_eq!(
             s.chat_effort_options(),
             options(&[("low", "Low"), ("max", "Max")])
@@ -15015,7 +15049,7 @@ mod tests {
 
         // Codex names its levels by their values, which read tidied up; the CLI's `minimal` is
         // gone, and `max` and `ultra` are there.
-        s.choose_chat_new_provider(ProviderKind::Codex);
+        s.choose_chat_new_provider(AgentProviderId::from_static("codex"));
         assert_eq!(s.resolved_chat_new_effort(), None);
         assert_eq!(
             s.chat_effort_options(),
@@ -15023,22 +15057,25 @@ mod tests {
         );
         s.chat_new_effort = Some("minimal".to_owned());
         assert_eq!(s.resolved_chat_new_effort(), None);
-        assert_eq!(s.effort_label(ProviderKind::Codex, "minimal"), "Minimal");
+        assert_eq!(
+            s.effort_label(&AgentProviderId::from_static("codex"), "minimal"),
+            "Minimal"
+        );
 
         // Antigravity's thinking levels.
-        s.choose_chat_new_provider(ProviderKind::Antigravity);
+        s.choose_chat_new_provider(AgentProviderId::from_static("antigravity"));
         assert_eq!(
             s.chat_effort_options(),
             options(&[("low", "Low"), ("extra_high", "Extra high")])
         );
         assert_eq!(
-            s.effort_label(ProviderKind::Antigravity, "extra_high"),
+            s.effort_label(&AgentProviderId::from_static("antigravity"), "extra_high"),
             "Extra high"
         );
 
         // Until its module has been checked, an agent offers none.
         s.preferences
-            .set_agent_module_efforts(ProviderKind::Antigravity, Vec::new());
+            .set_agent_module_efforts(&AgentProviderId::from_static("antigravity"), Vec::new());
         assert!(s.chat_effort_options().is_empty());
     }
 
@@ -15083,8 +15120,8 @@ mod tests {
         let db = ProjectDatabase::open(&db_path).unwrap();
         let mut old = AppPreferences::empty();
         old.schema_version = 4;
-        old.add_agent_account(ProviderKind::Claude);
-        old.add_agent_account(ProviderKind::Codex);
+        old.add_agent_account(&AgentProviderId::from_static("claude"));
+        old.add_agent_account(&AgentProviderId::from_static("codex"));
         db.save_preferences(&old).unwrap();
 
         // The notice names each agent the user has, and only those.
@@ -15145,7 +15182,7 @@ mod tests {
         assert!(clean.machines_fleet.machines.is_empty());
         assert!(clean.deploy_watch_entries.is_empty());
         assert!(clean.preferences.agent_modules.last_checks.is_empty());
-        assert!(clean.preferences.codex.is_none());
+        assert!(clean.preferences.agent_accounts().is_empty());
 
         // Enabling Demo Mode populates sample data for visual testing.
         let mut demo_prefs = AppPreferences::empty();
@@ -15179,7 +15216,7 @@ mod tests {
         assert!(saved_in_db.demo_mode);
         assert_eq!(saved_in_db.appearance.mode, AppearanceMode::Dark);
         assert!(saved_in_db.agent_modules.last_checks.is_empty());
-        assert!(saved_in_db.codex.is_none());
+        assert!(saved_in_db.agent_account("codex").is_none());
         assert!(saved_in_db.modules.entries.is_empty());
 
         // Registering a real project and disabling Demo Mode preserves the real project with empty queues.
@@ -15431,7 +15468,7 @@ mod tests {
             id,
             project.id,
             project.name.clone(),
-            ProviderKind::Claude,
+            AgentProviderId::from_static("claude"),
             None,
             None,
             ProjectSandboxMode::default(),

@@ -1,6 +1,7 @@
 //! Per-project Workflows overview domain model, run-outcome strip, step summaries,
 //! template constructors, and mocked fixtures matching `12 Workflows.png`.
 
+use factory_types::ProviderLabel;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -1730,7 +1731,7 @@ fn actor_label_for_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> String
         WorkflowNodeDef::AgentTask(step) => {
             if let Some(agent_ref) = step.agent.as_deref() {
                 if let Ok(resolved) = catalog.resolve_agent(agent_ref) {
-                    if let Some(provider) = step.provider.or(resolved.provider) {
+                    if let Some(provider) = step.provider.as_ref().or(resolved.provider.as_ref()) {
                         return format!("{} · {}", provider.label(), resolved.id);
                     }
                     return format!("Agent · {}", resolved.id);
@@ -1738,8 +1739,8 @@ fn actor_label_for_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> String
                 return format!("Agent · {agent_ref}");
             }
             step.provider
-                .map(|p| p.label().to_owned())
-                .unwrap_or_else(|| "Agent".to_owned())
+                .as_ref()
+                .map_or_else(|| "Agent".to_owned(), ProviderLabel::label)
         }
         WorkflowNodeDef::ShellCommand(step) => {
             let cmd = step.command.trim();

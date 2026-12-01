@@ -9,7 +9,7 @@ pub use factory_types::ProjectColor;
 
 use factory_github::work_queue::is_ad_hoc_number;
 use factory_types::model::Project;
-use factory_types::{ProviderKind, micros_to_cents};
+use factory_types::{AgentProviderId, ProviderLabel, micros_to_cents};
 use factory_workflows::workflow_run::RunExecutionState;
 
 use crate::storage::{ChatUsageRecord, PersistedWorkflowRun};
@@ -2060,7 +2060,7 @@ struct ChatTally {
     title: String,
     project_name: String,
     /// The agent of the chat's latest turn in the period.
-    provider: ProviderKind,
+    provider: AgentProviderId,
     tokens: u64,
     cost_micros: u64,
     cost_is_estimate: bool,
@@ -2154,7 +2154,7 @@ impl PeriodTally {
             .entry(turn.project_name.clone())
             .or_default()
             .add_usage(
-                turn.provider.label(),
+                &turn.provider.label(),
                 turn.tokens,
                 turn.cost_micros,
                 estimated_micros,
@@ -2167,14 +2167,14 @@ impl PeriodTally {
             .or_insert_with(|| ChatTally {
                 title: turn.title.clone(),
                 project_name: turn.project_name.clone(),
-                provider: turn.provider,
+                provider: turn.provider.clone(),
                 tokens: 0,
                 cost_micros: 0,
                 cost_is_estimate: false,
                 turns: 0,
                 deleted: turn.deleted,
             });
-        chat.provider = turn.provider;
+        chat.provider.clone_from(&turn.provider);
         chat.tokens = chat.tokens.saturating_add(turn.tokens);
         chat.cost_micros = chat.cost_micros.saturating_add(turn.cost_micros);
         chat.cost_is_estimate |= turn.cost_is_estimate;
@@ -2465,7 +2465,7 @@ mod tests {
     fn turn(
         id: &str,
         project: &str,
-        provider: ProviderKind,
+        provider: AgentProviderId,
         tokens: u64,
         cost_micros: u64,
         recorded_at: i64,
@@ -2530,7 +2530,7 @@ mod tests {
             ..turn(
                 "a",
                 "web",
-                ProviderKind::Claude,
+                AgentProviderId::from_static("claude"),
                 12_500,
                 60_000,
                 noon(12, 2),
@@ -2593,13 +2593,20 @@ mod tests {
         let fix = run("api", noon(12, 1), 10_000, 400_000);
         let deleted = |tokens| ChatUsageRecord {
             deleted: true,
-            ..turn("b", "web", ProviderKind::Codex, tokens, 0, noon(12, 2))
+            ..turn(
+                "b",
+                "web",
+                AgentProviderId::from_static("codex"),
+                tokens,
+                0,
+                noon(12, 2),
+            )
         };
         let turns = vec![
             turn(
                 "a",
                 "api",
-                ProviderKind::Claude,
+                AgentProviderId::from_static("claude"),
                 12_500,
                 60_000,
                 noon(11, 30),
@@ -2607,7 +2614,7 @@ mod tests {
             turn(
                 "a",
                 "api",
-                ProviderKind::Claude,
+                AgentProviderId::from_static("claude"),
                 12_500,
                 60_000,
                 noon(12, 1),
@@ -2672,8 +2679,22 @@ mod tests {
             run("web", noon(10, 31), 4_000, 0),
         ];
         let turns = [
-            turn("a", "web", ProviderKind::Claude, 500, 0, noon(11, 26)),
-            turn("b", "api", ProviderKind::Claude, 300, 0, noon(12, 1)),
+            turn(
+                "a",
+                "web",
+                AgentProviderId::from_static("claude"),
+                500,
+                0,
+                noon(11, 26),
+            ),
+            turn(
+                "b",
+                "api",
+                AgentProviderId::from_static("claude"),
+                300,
+                0,
+                noon(12, 1),
+            ),
         ];
         let dataset = DashboardDataset::from_usage_at(&runs, &turns, &now());
         let week = |offset| period(&dataset, DashboardGranularity::Week, offset);
@@ -2922,7 +2943,7 @@ mod tests {
             ..turn(
                 "a",
                 "web",
-                ProviderKind::Codex,
+                AgentProviderId::from_static("codex"),
                 30_000,
                 900_000,
                 noon(12, 2),

@@ -28,7 +28,9 @@ use factory_secrets::{
     store::{SecretStore, write_and_verify},
     validate_secret_value,
 };
-use factory_types::{Project, ProjectId, ProviderKind, current_unix_seconds, micros_to_cents};
+use factory_types::{
+    AgentProviderId, Project, ProjectId, current_unix_seconds, default_provider, micros_to_cents,
+};
 use factory_workflows::workflow_run::{RunExecutionState, WorkflowRunViewData};
 
 /// Persisted record of a real workflow run stored in SQLite.
@@ -1131,7 +1133,8 @@ impl ProjectDatabase {
                 chat_id: row.get(0)?,
                 project_name: row.get(1)?,
                 title: row.get(2)?,
-                provider: serde_json::from_str(&provider_raw).unwrap_or(ProviderKind::Claude),
+                provider: serde_json::from_str(&provider_raw)
+                    .unwrap_or_else(|_| default_provider()),
                 tokens: row.get::<_, i64>(4)?.max(0) as u64,
                 cost_micros: row.get::<_, i64>(5)?.max(0) as u64,
                 turns: row.get::<_, i64>(6)?.max(0) as u32,
@@ -1168,7 +1171,8 @@ impl ProjectDatabase {
                 chat_id: row.get(0)?,
                 project_name: row.get(1)?,
                 title: row.get(2)?,
-                provider: serde_json::from_str(&provider_raw).unwrap_or(ProviderKind::Claude),
+                provider: serde_json::from_str(&provider_raw)
+                    .unwrap_or_else(|_| default_provider()),
                 tokens: row.get::<_, i64>(4)?.max(0) as u64,
                 cost_micros: row.get::<_, i64>(5)?.max(0) as u64,
                 cost_is_estimate: row.get::<_, bool>(6)?,
@@ -2173,7 +2177,7 @@ pub struct PersistedChatUsage {
     pub chat_id: String,
     pub project_name: String,
     pub title: String,
-    pub provider: ProviderKind,
+    pub provider: AgentProviderId,
     pub tokens: u64,
     pub cost_micros: u64,
     /// Turns that reported usage.
@@ -2195,7 +2199,7 @@ pub struct ChatUsageRecord {
     /// The chat's name as of its latest turn.
     pub title: String,
     /// The agent the turn ran on.
-    pub provider: ProviderKind,
+    pub provider: AgentProviderId,
     pub tokens: u64,
     pub cost_micros: u64,
     /// `cost_micros` was worked out from list prices rather than billed.
@@ -2260,7 +2264,7 @@ mod tests {
             "chat-1",
             project.id,
             "api",
-            ProviderKind::Claude,
+            AgentProviderId::from_static("claude"),
             None,
             None,
             ProjectSandboxMode::ReadOnly,
@@ -2271,7 +2275,7 @@ mod tests {
             "chat-2",
             project.id,
             "api",
-            ProviderKind::Codex,
+            AgentProviderId::from_static("codex"),
             Some("reviewer".to_owned()),
             Some("Reviewer".to_owned()),
             ProjectSandboxMode::WorkspaceWrite,
@@ -2339,7 +2343,7 @@ mod tests {
                     chat_id: "chat-2".to_owned(),
                     project_name: "api".to_owned(),
                     title: "Review my branch".to_owned(),
-                    provider: ProviderKind::Codex,
+                    provider: AgentProviderId::from_static("codex"),
                     tokens: 4_000,
                     cost_micros: 0,
                     turns: 1,
@@ -2352,7 +2356,7 @@ mod tests {
                     chat_id: "chat-1".to_owned(),
                     project_name: "api".to_owned(),
                     title: "Where is auth handled?".to_owned(),
-                    provider: ProviderKind::Claude,
+                    provider: AgentProviderId::from_static("claude"),
                     tokens: 1_500,
                     cost_micros: 25_000,
                     turns: 2,
@@ -2371,7 +2375,7 @@ mod tests {
                 (
                     r.chat_id.as_str(),
                     r.title.as_str(),
-                    r.provider,
+                    r.provider.clone(),
                     r.tokens,
                     r.cost_micros,
                     r.cost_is_estimate,
@@ -2386,7 +2390,7 @@ mod tests {
                 (
                     "chat-1",
                     "Where is auth handled?",
-                    ProviderKind::Claude,
+                    AgentProviderId::from_static("claude"),
                     1_000,
                     20_000,
                     true,
@@ -2396,7 +2400,7 @@ mod tests {
                 (
                     "chat-1",
                     "Where is auth handled?",
-                    ProviderKind::Claude,
+                    AgentProviderId::from_static("claude"),
                     500,
                     5_000,
                     false,
@@ -2406,7 +2410,7 @@ mod tests {
                 (
                     "chat-2",
                     "Review my branch",
-                    ProviderKind::Codex,
+                    AgentProviderId::from_static("codex"),
                     4_000,
                     0,
                     false,
@@ -2946,8 +2950,8 @@ mod tests {
             factory_config::preferences::PREFERENCES_SCHEMA_VERSION
         );
         assert!(!migrated.demo_mode);
-        assert!(migrated.claude.is_none());
-        assert!(migrated.codex.is_none());
+        assert!(migrated.agent_account("claude").is_none());
+        assert!(migrated.agent_account("codex").is_none());
         assert!(migrated.modules.entries.is_empty());
         assert_eq!(
             migrated.appearance.mode,
@@ -2997,7 +3001,7 @@ mod tests {
         let mut v2 = AppPreferences::empty();
         v2.schema_version = 2;
         v2.appearance.mode = factory_types::AppearanceMode::Dark;
-        v2.add_agent_account(ProviderKind::Codex);
+        v2.add_agent_account(&AgentProviderId::from_static("codex"));
         db.save_preferences(&v2).unwrap();
 
         let migrated = db.load_preferences().unwrap().unwrap();
@@ -3005,7 +3009,7 @@ mod tests {
             migrated.schema_version,
             factory_config::preferences::PREFERENCES_SCHEMA_VERSION
         );
-        assert!(migrated.codex.is_none());
+        assert!(migrated.agent_account("codex").is_none());
         assert_eq!(
             migrated.appearance.mode,
             factory_types::AppearanceMode::Dark
@@ -3044,7 +3048,10 @@ mod tests {
             factory_config::preferences::PREFERENCES_SCHEMA_VERSION
         );
         assert!(migrated.agent_modules.move_notice_pending);
-        assert!(migrated.claude.is_some(), "Claude stays listed");
+        assert!(
+            migrated.agent_account("claude").is_some(),
+            "Claude stays listed"
+        );
         // The migrated preferences were saved without what's no longer read.
         let saved: String = db
             .conn

@@ -63,7 +63,7 @@ pub use settings::MODELS;
 /// The module's id, which names its folder, settings and log category.
 pub const MODULE_ID: &str = "bruk.antigravity";
 
-/// The agent's id, matching Bruk's own `antigravity` provider.
+/// The agent's id, which runs, chats and settings refer to it by.
 pub const PROVIDER_ID: &str = "antigravity";
 
 /// The server's entry in the ACP Registry.

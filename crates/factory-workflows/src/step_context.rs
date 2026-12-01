@@ -21,7 +21,7 @@ use factory_config::mcp::{
 };
 use factory_module_api::agent::ToolPolicy;
 use factory_secrets::{ResolvedSecrets, SecretProblem};
-use factory_types::{ProjectId, ProjectSandboxMode, ProviderKind};
+use factory_types::{AgentProviderId, ProjectId, ProjectSandboxMode};
 
 use crate::definitions::{
     AgentTaskStepDef, AgentToolsPolicy, BrukCatalog, CatalogError, ResolvedAgent,
@@ -186,7 +186,7 @@ pub struct StepContextBundle {
     pub step_id: String,
     pub step_name: String,
     pub agent: Option<ResolvedAgent>,
-    pub provider: ProviderKind,
+    pub provider: AgentProviderId,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub sandbox: ProjectSandboxMode,
@@ -248,7 +248,7 @@ pub fn compile_step_context(
     catalog: &BrukCatalog,
     step: &AgentTaskStepDef,
     template_ctx: &TemplateContext,
-    default_provider: ProviderKind,
+    default_provider: AgentProviderId,
     default_sandbox: ProjectSandboxMode,
     project_model_override: Option<&str>,
     mcp_scope: StepMcpScope<'_>,
@@ -265,7 +265,8 @@ pub fn compile_step_context(
 
     let provider = step
         .provider
-        .or_else(|| resolved_agent.as_ref().and_then(|a| a.provider))
+        .clone()
+        .or_else(|| resolved_agent.as_ref().and_then(|a| a.provider.clone()))
         .unwrap_or(default_provider);
 
     let model = step
@@ -528,7 +529,7 @@ mod tests {
             id: "plan".to_owned(),
             name: "Plan".to_owned(),
             agent: Some("planner".to_owned()),
-            provider: Some(ProviderKind::Claude),
+            provider: Some(AgentProviderId::from_static("claude")),
             model: None,
             skills: Vec::new(),
             prompt: "Plan fix for {{ inputs.prompt }}".to_owned(),
@@ -544,7 +545,7 @@ mod tests {
             &catalog,
             &step,
             &ctx,
-            ProviderKind::Claude,
+            AgentProviderId::from_static("claude"),
             ProjectSandboxMode::WorkspaceWrite,
             None,
             StepMcpScope::none(),
@@ -599,7 +600,7 @@ mod tests {
         repo
     }
 
-    fn agent_step(provider: ProviderKind) -> AgentTaskStepDef {
+    fn agent_step(provider: AgentProviderId) -> AgentTaskStepDef {
         AgentTaskStepDef {
             id: "s".to_owned(),
             name: "S".to_owned(),
@@ -641,12 +642,12 @@ mod tests {
         let project = factory_config::mcp::load_project_mcp(&repo);
         let env = mcp_env();
         let catalog = BrukCatalog::load_for_project(&repo);
-        for provider in ProviderKind::ALL.iter().copied() {
+        for provider in ["claude", "codex", "antigravity"].map(AgentProviderId::from_static) {
             let bundle = compile_step_context(
                 &catalog,
-                &agent_step(provider),
+                &agent_step(provider.clone()),
                 &TemplateContext::default(),
-                provider,
+                provider.clone(),
                 ProjectSandboxMode::WorkspaceWrite,
                 None,
                 scope(&project, &env),
@@ -704,13 +705,13 @@ Work.
         let project = factory_config::mcp::load_project_mcp(&repo);
         let env = mcp_env();
         let names = |agent: &str| {
-            let mut step = agent_step(ProviderKind::Codex);
+            let mut step = agent_step(AgentProviderId::from_static("codex"));
             step.agent = Some(agent.to_owned());
             let bundle = compile_step_context(
                 &catalog,
                 &step,
                 &TemplateContext::default(),
-                ProviderKind::Codex,
+                AgentProviderId::from_static("codex"),
                 ProjectSandboxMode::WorkspaceWrite,
                 None,
                 scope(&project, &env),
@@ -753,7 +754,7 @@ Work.
                 &catalog,
                 step,
                 &TemplateContext::default(),
-                ProviderKind::Antigravity,
+                AgentProviderId::from_static("antigravity"),
                 default,
                 None,
                 StepMcpScope {
@@ -770,7 +771,7 @@ Work.
                 .collect();
             (bundle.sandbox, names, bundle.mcp.unnamed_left_out)
         };
-        let step = agent_step(ProviderKind::Antigravity);
+        let step = agent_step(AgentProviderId::from_static("antigravity"));
 
         // Workspace write gets every server.
         let (_, names, left_out) = compile(&step, ProjectSandboxMode::WorkspaceWrite, None);
@@ -825,13 +826,13 @@ Work.
         let catalog = BrukCatalog::load_for_project(&repo);
         let project = factory_config::mcp::load_project_mcp(&repo);
         let env = mcp_env();
-        let mut step = agent_step(ProviderKind::Claude);
+        let mut step = agent_step(AgentProviderId::from_static("claude"));
         step.agent = Some("web".to_owned());
         let bundle = compile_step_context(
             &catalog,
             &step,
             &TemplateContext::default(),
-            ProviderKind::Claude,
+            AgentProviderId::from_static("claude"),
             ProjectSandboxMode::WorkspaceWrite,
             None,
             scope(&project, &env),

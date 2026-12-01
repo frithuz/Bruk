@@ -6,7 +6,7 @@
 
 mod common;
 
-use factory_types::ProviderKind;
+use factory_types::AgentProviderId;
 use nsh_testing::WAIT;
 use tempfile::TempDir;
 
@@ -26,11 +26,11 @@ fn saved_preferences(db_path: &std::path::Path) -> factory_core::AppPreferences 
 
 /// Writes preferences into `db_path` as a Bruk that still ran the agents' CLIs saved them
 /// (schema 4), with `added` on its account list besides Claude.
-fn save_preferences_from_the_cli_era(db_path: &std::path::Path, added: &[ProviderKind]) {
+fn save_preferences_from_the_cli_era(db_path: &std::path::Path, added: &[AgentProviderId]) {
     let mut prefs = factory_core::AppPreferences::empty();
     // Claude was always on the list then.
-    prefs.add_agent_account(ProviderKind::Claude);
-    for &provider in added {
+    prefs.add_agent_account(&AgentProviderId::from_static("claude"));
+    for provider in added {
         prefs.add_agent_account(provider);
     }
     prefs.schema_version = 4;
@@ -119,7 +119,11 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
                 .unwrap()
         );
         assert!(app.screen().matches("id:prefs-claude-remove").unwrap());
-        assert!(saved_preferences(&db_path).claude.is_some());
+        assert!(
+            saved_preferences(&db_path)
+                .agent_account("claude")
+                .is_some()
+        );
 
         // Then Codex and Antigravity; the menu shows Claude rather than adding it again.
         app.press("role:button[Add Account]").unwrap();
@@ -140,7 +144,8 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
                 .unwrap()
         );
         let saved = saved_preferences(&db_path);
-        assert!(saved.codex.is_some() && saved.antigravity.is_some());
+        assert!(saved.agent_account("codex").is_some());
+        assert!(saved.agent_account("antigravity").is_some());
         app.press_window_close("preferences").unwrap();
 
         // Once added, all three appear in Project Settings › Providers.
@@ -192,9 +197,9 @@ fn every_agent_is_added_on_request_and_can_be_removed() {
         reopened.press_window_close("preferences").unwrap();
     }
     let saved = saved_preferences(&db_path);
-    assert!(saved.claude.is_none());
-    assert!(saved.codex.is_none());
-    assert!(saved.antigravity.is_some());
+    assert!(saved.agent_account("claude").is_none());
+    assert!(saved.agent_account("codex").is_none());
+    assert!(saved.agent_account("antigravity").is_some());
 
     // Reopen again: Claude and Codex stay removed. Removing the last agent empties the list.
     let mut after_remove = start_with_db(db_path.clone());
@@ -236,7 +241,7 @@ fn upgrading_from_the_agent_clis_files_a_setup_item_until_it_is_dismissed() {
 
     // Preferences from a Bruk that ran the agents' CLIs, with Codex added.
     let db_path = temp.path().join("factory.db");
-    save_preferences_from_the_cli_era(&db_path, &[ProviderKind::Codex]);
+    save_preferences_from_the_cli_era(&db_path, &[AgentProviderId::from_static("codex")]);
     {
         let mut app = start_with_db(db_path.clone());
         app.press_key("mod+i").unwrap();

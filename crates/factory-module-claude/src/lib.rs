@@ -55,7 +55,7 @@ pub use agent::ClaudeAgent;
 /// The module's id, which names its folder, settings and log category.
 pub const MODULE_ID: &str = "bruk.claude";
 
-/// The agent's id, matching Bruk's own `claude` provider.
+/// The agent's id, which runs, chats and settings refer to it by.
 pub const PROVIDER_ID: &str = "claude";
 
 /// The adapter's entry in the ACP Registry.

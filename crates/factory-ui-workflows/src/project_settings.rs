@@ -4,7 +4,9 @@
 
 use factory_config::{ProjectIntakeRule, ProjectSettingsTab, SandboxRequestAnswer};
 use factory_github::{GitHubFilterClause, GitHubFilterQualifier};
-use factory_types::{IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode, ProviderKind};
+use factory_types::{
+    AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode, ProviderLabel,
+};
 use nsh_base::{SelectItem, SelectValue, button, input, select};
 use nsh_core::prelude::*;
 
@@ -1746,16 +1748,30 @@ fn providers_tab() -> impl IntoElement {
                     .rounded(px(8.0))
                     .bg(palette::segmented_track_bg())
                     .gap(px(2.0));
-                for provider in ProviderKind::ALL.iter().copied() {
-                    if prefs.agent_account_for(provider).is_some()
-                        || settings.default_provider == provider
-                    {
-                        provider_picker = provider_picker.child(segment_button(
-                            provider.label(),
-                            settings.default_provider == provider,
-                            move || store::set_project_default_provider(provider),
-                        ));
+                // Added or the default, in the order Bruk's modules offer them; one whose module
+                // isn't loaded comes last.
+                let mut choices: Vec<AgentProviderId> = store::offered_agents()
+                    .into_iter()
+                    .filter(|provider| {
+                        prefs.agent_account_for(provider).is_some()
+                            || settings.default_provider == *provider
+                    })
+                    .collect();
+                let added = prefs
+                    .agent_accounts()
+                    .into_iter()
+                    .map(|account| &account.provider);
+                for provider in added.chain([&settings.default_provider]) {
+                    if !choices.contains(provider) {
+                        choices.push(provider.clone());
                     }
+                }
+                for provider in choices {
+                    provider_picker = provider_picker.child(segment_button(
+                        provider.label(),
+                        settings.default_provider == provider,
+                        move || store::set_project_default_provider(provider.clone()),
+                    ));
                 }
 
                 view()
@@ -3106,15 +3122,15 @@ fn card_divider() -> impl IntoElement {
     view().h(px(1.0)).w_full().bg(palette::divider_color())
 }
 
-fn form_row_label(label: &'static str) -> impl IntoElement {
+fn form_row_label(label: impl Into<String>) -> impl IntoElement {
     view().w(px(140.0)).flex_shrink_0().child(
-        text(label)
+        text(label.into())
             .text_size(px(13.0))
             .text_color(palette::text_muted()),
     )
 }
 
-fn static_row(label: &'static str, value: String, monospace: bool) -> impl IntoElement {
+fn static_row(label: impl Into<String>, value: String, monospace: bool) -> impl IntoElement {
     let mut val = text(value)
         .text_size(px(12.5))
         .text_color(palette::text_primary());
@@ -3286,7 +3302,7 @@ fn checkbox_line(
 }
 
 fn segment_button(
-    label: &'static str,
+    label: impl Into<String>,
     active: bool,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
@@ -3302,7 +3318,7 @@ fn segment_button(
         })
         .active(|s| s.opacity(0.8))
         .child(
-            text(label)
+            text(label.into())
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if active {
