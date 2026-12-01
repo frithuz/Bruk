@@ -10,7 +10,7 @@ use factory_github::{ProjectWorkQueue, detect_git_remote_info};
 use factory_storage::StorageError;
 use factory_types::{Project, ProjectId, expand_tilde};
 use factory_workflows::{
-    BrukCatalog, FactoryState, ProjectWorkflowsOverview, sync_project_workflows_from_catalog,
+    FactoryState, ProjectWorkflowsOverview, sync_project_workflows_from_catalog,
 };
 use nsh_core::prelude::*;
 
@@ -263,7 +263,7 @@ impl AppStateMut<'_> {
                     if let Some(detected) = detect_git_remote_info(Path::new(&saved_path)) {
                         clean.apply_detected_git_remote(&detected);
                     }
-                    let catalog = BrukCatalog::load_for_project(&saved_path);
+                    let catalog = crate::host::load_catalog(Path::new(&saved_path));
                     sync_project_workflows_from_catalog(&mut clean, &catalog);
                     (clean, Some(catalog))
                 };

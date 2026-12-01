@@ -9,10 +9,10 @@ use factory_types::{AgentProviderId, ProviderLabel};
 
 use crate::{
     definitions::{
-        AgentTaskStepDef, ApprovalGateStepDef, BrukCatalog, CommentOnIssueStepDef, CompositeDef,
-        CompositeStepDef, ConditionStepDef, DefinitionOrigin, LoopExitConditionDef, LoopNodeDef,
-        OpenPullRequestStepDef, SetIssueStatusStepDef, ShellCommandStepDef, WorkflowDef,
-        WorkflowNodeDef, WorkflowTriggersDef, invalid_step_ids,
+        AgentDef, AgentTaskStepDef, ApprovalGateStepDef, BrukCatalog, CommentOnIssueStepDef,
+        CompositeDef, CompositeStepDef, ConditionStepDef, DefinitionOrigin, LoopExitConditionDef,
+        LoopNodeDef, OpenPullRequestStepDef, SetIssueStatusStepDef, ShellCommandStepDef,
+        WorkflowDef, WorkflowNodeDef, WorkflowTriggersDef, invalid_step_ids,
     },
     shell_safety::{ShellStepProblem, shell_step_problems, shell_step_problems_with_catalog},
     workflows_overview::{
@@ -66,7 +66,6 @@ pub enum StepTypeKind {
     ShellCommand,
     CompositeFixUntilTestsPass,
     CompositeReviewAndOpenPr,
-    CompositeTwoModelReview,
     CommentOnIssue,
     SetIssueStatus,
     /// Was `extension_post_update` before Extensions were renamed to Modules.
@@ -85,7 +84,6 @@ impl StepTypeKind {
         Self::ShellCommand,
         Self::CompositeFixUntilTestsPass,
         Self::CompositeReviewAndOpenPr,
-        Self::CompositeTwoModelReview,
         Self::CommentOnIssue,
         Self::SetIssueStatus,
         Self::ModulePostUpdate,
@@ -97,9 +95,9 @@ impl StepTypeKind {
             Self::Loop | Self::Condition | Self::ApprovalGate | Self::ShellCommand => {
                 PaletteCategory::Control
             }
-            Self::CompositeFixUntilTestsPass
-            | Self::CompositeReviewAndOpenPr
-            | Self::CompositeTwoModelReview => PaletteCategory::Composites,
+            Self::CompositeFixUntilTestsPass | Self::CompositeReviewAndOpenPr => {
+                PaletteCategory::Composites
+            }
             Self::CommentOnIssue | Self::SetIssueStatus => PaletteCategory::Issues,
             Self::ModulePostUpdate => PaletteCategory::FromModules,
         }
@@ -116,7 +114,6 @@ impl StepTypeKind {
             Self::ShellCommand => "Shell command",
             Self::CompositeFixUntilTestsPass => "Fix until tests pass",
             Self::CompositeReviewAndOpenPr => "Review and open PR",
-            Self::CompositeTwoModelReview => "Two-model review",
             Self::CommentOnIssue => "Comment on issue",
             Self::SetIssueStatus => "Set issue status",
             Self::ModulePostUpdate => "Post update",
@@ -134,7 +131,6 @@ impl StepTypeKind {
             Self::ShellCommand => "Allow-listed commands only",
             Self::CompositeFixUntilTestsPass => "Repository · plan → diff, tests",
             Self::CompositeReviewAndOpenPr => "Repository · diff → pr_url",
-            Self::CompositeTwoModelReview => "Review Kit · diff → findings",
             Self::CommentOnIssue => "Uses the project's issue source",
             Self::SetIssueStatus => "Label or column",
             Self::ModulePostUpdate => "Chat Notifier",
@@ -151,9 +147,7 @@ impl StepTypeKind {
             Self::Condition => Some("If"),
             Self::ApprovalGate => Some("Ap"),
             Self::ShellCommand => Some("Sh"),
-            Self::CompositeFixUntilTestsPass
-            | Self::CompositeReviewAndOpenPr
-            | Self::CompositeTwoModelReview => None,
+            Self::CompositeFixUntilTestsPass | Self::CompositeReviewAndOpenPr => None,
             Self::CommentOnIssue => Some("Co"),
             Self::SetIssueStatus => Some("St"),
             Self::ModulePostUpdate => Some("CN"),
@@ -163,9 +157,7 @@ impl StepTypeKind {
     pub fn is_composite(self) -> bool {
         matches!(
             self,
-            Self::CompositeFixUntilTestsPass
-                | Self::CompositeReviewAndOpenPr
-                | Self::CompositeTwoModelReview
+            Self::CompositeFixUntilTestsPass | Self::CompositeReviewAndOpenPr
         )
     }
 
@@ -180,7 +172,6 @@ impl StepTypeKind {
             Self::ShellCommand => "Shell · npm test",
             Self::CompositeFixUntilTestsPass => "Composite",
             Self::CompositeReviewAndOpenPr => "Composite",
-            Self::CompositeTwoModelReview => "Review Kit",
             Self::CommentOnIssue => "Issue source",
             Self::SetIssueStatus => "Issue source",
             Self::ModulePostUpdate => "Chat Notifier",
@@ -198,7 +189,6 @@ impl StepTypeKind {
             Self::ShellCommand => "wfe-palette-shell-command",
             Self::CompositeFixUntilTestsPass => "wfe-palette-comp-fix-tests",
             Self::CompositeReviewAndOpenPr => "wfe-palette-comp-review-pr",
-            Self::CompositeTwoModelReview => "wfe-palette-comp-two-model",
             Self::CommentOnIssue => "wfe-palette-comment-issue",
             Self::SetIssueStatus => "wfe-palette-set-issue-status",
             Self::ModulePostUpdate => "wfe-palette-post-update",
@@ -1516,6 +1506,42 @@ impl WorkflowEditorDocument {
         step_id
     }
 
+    /// Appends an agent task that runs a catalog agent (one a module adds, say) to the workflow
+    /// spine and selects it. The task is for the agent's provider when it's one of Bruk's own,
+    /// and a Claude task otherwise, as when the agent is picked in the inspector.
+    pub fn add_catalog_agent(&mut self, agent: &AgentDef, catalog: &BrukCatalog) -> String {
+        let id_num = self.next_id_counter;
+        self.next_id_counter += 1;
+        let step_id = format!("step-{id_num}");
+        let provider = catalog
+            .resolve_agent(&agent.canonical_id())
+            .ok()
+            .and_then(|resolved| resolved.provider);
+        let kind = match provider.as_ref().map(AgentProviderId::as_str) {
+            Some("codex") => StepTypeKind::CodexTask,
+            Some("antigravity") => StepTypeKind::AntigravityTask,
+            _ => StepTypeKind::ClaudeTask,
+        };
+        let provider_label = provider
+            .as_ref()
+            .map_or_else(|| "Claude".to_owned(), ProviderLabel::label);
+        self.nodes.push(EditorNode::Step(EditorStep {
+            id: step_id.clone(),
+            name: agent.name.clone(),
+            kind,
+            actor_badge: format!("{provider_label} · {}", agent.id),
+            subtitle: Some(agent.origin.badge_label()),
+            detail: agent.description.clone(),
+            agent_ref: Some(agent.id.clone()),
+            composite_ref: None,
+            skills: Vec::new(),
+            mcp: Vec::new(),
+        }));
+        self.selected = EditorSelection::Step(step_id.clone());
+        self.has_unsaved_changes = true;
+        step_id
+    }
+
     /// Assigns or clears the agent reference for an agent step.
     pub fn update_step_agent(&mut self, step_id: &str, agent_ref: Option<&str>) {
         if let Some(step) = self.find_step_mut(step_id) {
@@ -1695,9 +1721,6 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             let kind = match step.uses.as_str() {
                 "review-and-open-pr" | "builtin/review-and-open-pr" => {
                     StepTypeKind::CompositeReviewAndOpenPr
-                }
-                "two-model-review" | "builtin/two-model-review" => {
-                    StepTypeKind::CompositeTwoModelReview
                 }
                 _ => StepTypeKind::CompositeFixUntilTestsPass,
             };
@@ -2047,12 +2070,6 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
                 })
             }
         }
-        StepTypeKind::CompositeTwoModelReview => WorkflowNodeDef::Composite(CompositeStepDef {
-            id: step.id.clone(),
-            name: step.name.clone(),
-            uses: "two-model-review".to_owned(),
-            with: BTreeMap::new(),
-        }),
         StepTypeKind::Loop => WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
             id: step.id.clone(),
             name: step.name.clone(),
@@ -2365,6 +2382,64 @@ mod tests {
 
         let groups = doc.to_step_groups();
         assert_eq!(groups.len(), 6); // 5 top-level steps + 1 loop wrapping 2 steps
+    }
+
+    #[test]
+    fn a_modules_agent_and_composite_join_the_workflow_with_its_badge() {
+        use factory_module_api::{ModuleId, definitions::DefinitionBundle};
+
+        use crate::definitions::ModuleDefinitions;
+
+        let catalog = BrukCatalog::builtin_with_modules(&[ModuleDefinitions::new(
+            ModuleId::from_static("acme.review-kit"),
+            "Review Kit",
+            DefinitionBundle::new()
+                .with_agent(
+                    "security-reviewer",
+                    "---\nname: Security reviewer\ndescription: Look for injection.\nprovider: codex\n---\nReview.\n",
+                )
+                .with_composite(
+                    "two-model-review",
+                    "id: two-model-review\nname: Two-model review\nnodes:\n  - kind: approval_gate\n    id: gate\n    name: Gate\n    prompt: Look.\n",
+                ),
+        )]);
+        let mut doc = WorkflowEditorDocument::empty("api-gateway", "Review");
+
+        let agent = catalog.raw_agent("security-reviewer").unwrap().clone();
+        let agent_step = doc.add_catalog_agent(&agent, &catalog);
+        let step = doc.find_step(&agent_step).unwrap();
+        assert_eq!(step.kind, StepTypeKind::CodexTask);
+        assert_eq!(step.subtitle.as_deref(), Some("Module · Review Kit"));
+        assert_eq!(step.agent_ref.as_deref(), Some("security-reviewer"));
+        assert_eq!(step.detail, "Look for injection.");
+        assert_eq!(doc.selected, EditorSelection::Step(agent_step));
+
+        let composite = catalog
+            .resolve_composite("two-model-review")
+            .unwrap()
+            .clone();
+        let composite_step = doc.add_catalog_composite(&composite);
+        assert_eq!(
+            doc.find_step(&composite_step).unwrap().subtitle.as_deref(),
+            Some("Module · Review Kit")
+        );
+
+        let report = doc.validate_with_catalog(&catalog);
+        assert!(report.is_valid, "{:?}", report.issues);
+        let saved = doc.to_workflow_def();
+        let WorkflowNodeDef::AgentTask(task) = &saved.nodes[0] else {
+            panic!("{:?}", saved.nodes[0]);
+        };
+        assert_eq!(task.agent.as_deref(), Some("security-reviewer"));
+        assert_eq!(task.provider, Some(AgentProviderId::from_static("codex")));
+        let WorkflowNodeDef::Composite(uses) = &saved.nodes[1] else {
+            panic!("{:?}", saved.nodes[1]);
+        };
+        assert_eq!(uses.uses, "two-model-review");
+
+        // Without the module, the workflow names an agent and a composite that aren't there.
+        let report = doc.validate_with_catalog(&BrukCatalog::builtin_only());
+        assert_eq!(report.issues.len(), 2, "{:?}", report.issues);
     }
 
     #[test]

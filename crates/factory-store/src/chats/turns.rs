@@ -10,7 +10,6 @@ use factory_chat::{
 };
 use factory_secrets::ChatSecretsCache;
 use factory_types::current_unix_seconds;
-use factory_workflows::BrukCatalog;
 use nsh_core::prelude::*;
 
 use crate::chats::attachments::{pasted_attachments_dir, remove_pasted_attachment};
@@ -136,7 +135,7 @@ impl Chats {
                         .catalogs
                         .get(&project.name)
                         .cloned()
-                        .unwrap_or_else(|| BrukCatalog::load_for_project(&project.root_path));
+                        .unwrap_or_else(|| crate::host::load_catalog(&project.root_path));
                     catalog.resolve_agent(reference).ok().map(|a| a.name)
                 });
                 let mut session = ChatSession::new(
@@ -313,7 +312,7 @@ impl Chats {
             .catalogs
             .get(&project.name)
             .cloned()
-            .unwrap_or_else(|| BrukCatalog::load_for_project(&project.root_path));
+            .unwrap_or_else(|| crate::host::load_catalog(&project.root_path));
         let settings = settings_state.project_settings.get(&project.name).cloned();
         let project_env = core.agent_env(settings.as_ref());
         let secrets_cache = self.ensure_chat_secrets_cache(chat_id);

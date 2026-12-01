@@ -133,8 +133,9 @@ impl TestHost {
 
     /// Loads `module` the way Bruk does: checks its manifest and API version, calls
     /// [`Module::init`], and checks that the agent providers it returns are exactly the ones its
-    /// manifest lists, and that it returns a settings handler exactly when its manifest lists a
-    /// settings pane.
+    /// manifest lists, that it returns a settings handler exactly when its manifest lists a
+    /// settings pane, and that the definitions it returns are exactly the ones its manifest lists
+    /// ([`DefinitionsManifest::check`](crate::definitions::DefinitionsManifest::check)).
     pub fn load(&self, module: &dyn Module) -> Result<Vec<Arc<dyn AgentProvider>>, ModuleError> {
         let manifest = module.manifest();
         manifest.validate()?;
@@ -204,6 +205,10 @@ impl TestHost {
             }
             _ => {}
         }
+        manifest
+            .contributions
+            .definitions
+            .check(&manifest.id, module.definitions().as_ref())?;
         Ok(providers)
     }
 

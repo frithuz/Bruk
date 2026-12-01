@@ -4,7 +4,10 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{API_VERSION, AgentProviderId, ApiVersion, ModuleId};
+use crate::{
+    API_VERSION, AgentProviderId, ApiVersion, ModuleId,
+    definitions::{DefinitionKind, DefinitionsManifest, is_definition_id},
+};
 
 /// A host resource a module asks for in its manifest. Built-in modules declare these too, and
 /// the host enforces them the same way for every module.
@@ -205,6 +208,15 @@ impl ModuleManifest {
         self
     }
 
+    /// Lists the definitions the module contributes (`definitions`), which
+    /// [`Module::definitions`](crate::Module::definitions) returns; usually
+    /// [`DefinitionBundle::manifest`](crate::definitions::DefinitionBundle::manifest) of them.
+    #[must_use]
+    pub fn with_definitions(mut self, definitions: DefinitionsManifest) -> Self {
+        self.contributions.definitions = definitions;
+        self
+    }
+
     /// Whether the manifest's capabilities cover `request`.
     pub fn grants(&self, request: CapabilityRequest<'_>) -> bool {
         Capability::granted(&self.capabilities, request)
@@ -230,6 +242,25 @@ impl ModuleManifest {
                     module: self.id.clone(),
                     provider: provider.clone(),
                 });
+            }
+        }
+        for kind in DefinitionKind::ALL {
+            let mut seen = BTreeSet::new();
+            for id in self.contributions.definitions.of_kind(kind) {
+                if !is_definition_id(id) {
+                    return Err(ManifestError::InvalidDefinitionId {
+                        module: self.id.clone(),
+                        definition_kind: kind,
+                        id: id.clone(),
+                    });
+                }
+                if !seen.insert(id) {
+                    return Err(ManifestError::DuplicateDefinition {
+                        module: self.id.clone(),
+                        definition_kind: kind,
+                        id: id.clone(),
+                    });
+                }
             }
         }
         for capability in &self.capabilities {
@@ -267,8 +298,9 @@ fn is_host_name(host: &str) -> bool {
 
 /// What a module contributes, one entry per contribution point.
 ///
-/// Version 0.1 had one point, `agent.provider`; version 0.2 adds `settings.pane`. Later API
-/// versions add fields here, each defaulting to empty, so older manifests stay valid.
+/// Version 0.1 had one point, `agent.provider`; version 0.2 adds `settings.pane` and
+/// `definitions`. Later API versions add fields here, each defaulting to empty, so older
+/// manifests stay valid.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -282,6 +314,11 @@ pub struct ContributionManifest {
     /// [`Module::settings_handler`](crate::Module::settings_handler) returns. Since API 0.2.
     #[serde(skip_serializing_if = "is_false")]
     pub settings_pane: bool,
+    /// The ids of the agents, composites, workflows and skills the module contributes
+    /// (`definitions`), which [`Module::definitions`](crate::Module::definitions) returns.
+    /// Since API 0.2.
+    #[serde(skip_serializing_if = "DefinitionsManifest::is_empty")]
+    pub definitions: DefinitionsManifest,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -294,13 +331,14 @@ impl ContributionManifest {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.agent_providers.is_empty() && !self.settings_pane
+        self.agent_providers.is_empty() && !self.settings_pane && self.definitions.is_empty()
     }
 }
 
 setters!(ContributionManifest {
     with_agent_provider(agent_providers): push AgentProviderId;
     with_settings_pane(settings_pane): exact bool;
+    with_definitions(definitions): exact DefinitionsManifest;
 });
 
 /// A problem with a [`ModuleManifest`].
@@ -319,6 +357,20 @@ pub enum ManifestError {
     },
     #[error("module `{module}` asks for network access to `{host}`, which isn't a host name")]
     InvalidNetworkHost { module: ModuleId, host: String },
+    #[error(
+        "module `{module}` lists the {definition_kind} `{id}`, which isn't an id (lowercase letters, digits, '-' and '_')"
+    )]
+    InvalidDefinitionId {
+        module: ModuleId,
+        definition_kind: DefinitionKind,
+        id: String,
+    },
+    #[error("module `{module}` lists the {definition_kind} `{id}` more than once")]
+    DuplicateDefinition {
+        module: ModuleId,
+        definition_kind: DefinitionKind,
+        id: String,
+    },
 }
 
 #[cfg(test)]
@@ -385,6 +437,77 @@ mod tests {
     }
 
     #[test]
+    fn definitions_are_listed_only_when_there_are_some() {
+        let listed = manifest().with_definitions(
+            DefinitionsManifest::new()
+                .with_agent("security-reviewer")
+                .with_composite("two-model-review"),
+        );
+        let json = serde_json::to_value(&listed).unwrap();
+        assert_eq!(
+            json["contributions"],
+            serde_json::json!({
+                "agent_providers": ["codex"],
+                "definitions": {
+                    "agents": ["security-reviewer"],
+                    "composites": ["two-model-review"],
+                },
+            })
+        );
+        let back: ModuleManifest = serde_json::from_value(json).unwrap();
+        assert_eq!(back, listed);
+        listed.validate().unwrap();
+
+        let only_definitions = ModuleManifest::new(ModuleId::from_static("acme.kit"), "Kit", "1")
+            .with_definitions(DefinitionsManifest::new().with_skill("threat-model"));
+        assert!(!only_definitions.contributions.is_empty());
+        assert!(
+            !serde_json::to_value(manifest()).unwrap()["contributions"]
+                .as_object()
+                .unwrap()
+                .contains_key("definitions")
+        );
+    }
+
+    #[test]
+    fn validate_refuses_definition_ids_a_repository_could_not_use_and_repeats() {
+        let dotted = manifest().with_definitions(DefinitionsManifest::new().with_agent("a.b"));
+        assert_eq!(
+            dotted.validate().unwrap_err().to_string(),
+            "module `bruk.codex` lists the agent `a.b`, which isn't an id (lowercase letters, digits, '-' and '_')"
+        );
+        let qualified =
+            manifest().with_definitions(DefinitionsManifest::new().with_workflow("acme/deploy"));
+        assert!(matches!(
+            qualified.validate(),
+            Err(ManifestError::InvalidDefinitionId {
+                definition_kind: DefinitionKind::Workflow,
+                ..
+            })
+        ));
+        let twice = manifest().with_definitions(
+            DefinitionsManifest::new()
+                .with_skill("threat-model")
+                .with_skill("threat-model"),
+        );
+        assert_eq!(
+            twice.validate().unwrap_err().to_string(),
+            "module `bruk.codex` lists the skill `threat-model` more than once"
+        );
+        // The same id may name one definition of each kind.
+        manifest()
+            .with_definitions(
+                DefinitionsManifest::new()
+                    .with_agent("review")
+                    .with_composite("review")
+                    .with_workflow("review")
+                    .with_skill("review"),
+            )
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
     fn older_manifests_without_optional_fields_still_load() {
         let manifest: ModuleManifest = serde_json::from_value(serde_json::json!({
             "id": "acme.tool",
@@ -396,6 +519,7 @@ mod tests {
         assert!(manifest.capabilities.is_empty());
         assert!(manifest.contributions.is_empty());
         assert!(!manifest.contributions.settings_pane);
+        assert!(manifest.contributions.definitions.is_empty());
         manifest.validate().unwrap();
     }
 

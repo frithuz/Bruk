@@ -129,7 +129,7 @@ pub(crate) fn spawn_real_workflow_run(
                         .catalogs
                         .get(project_name)
                         .cloned()
-                        .unwrap_or_else(|| BrukCatalog::load_for_project(&project.root_path));
+                        .unwrap_or_else(|| crate::host::load_catalog(&project.root_path));
                     let workflow = catalog
                         .resolve_workflow_by_id_or_name(workflow_id_or_name)?
                         .clone();

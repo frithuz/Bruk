@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::{
     ModuleContext, ModuleError, ModuleManifest,
     agent::AgentProvider,
+    definitions::DefinitionBundle,
     settings::{FieldProblem, SettingActionOutcome, SettingsMap, SettingsSchema},
 };
 
@@ -18,8 +19,8 @@ use crate::{
 ///    either fails. Keep it cheap and return the same manifest every time.
 /// 2. [`Module::init`], once, with the module's [`ModuleContext`]. Keep a clone of the context
 ///    if the module needs host services later.
-/// 3. One method per contribution point, such as [`Module::agent_providers`] and
-///    [`Module::settings_handler`]. What they return has to match
+/// 3. One method per contribution point, such as [`Module::agent_providers`],
+///    [`Module::settings_handler`] and [`Module::definitions`]. What they return has to match
 ///    [`ModuleManifest::contributions`].
 /// 4. [`Module::shutdown`], once, when the module is turned off or Bruk quits, after every
 ///    session it opened has been closed.
@@ -51,6 +52,15 @@ pub trait Module: Send + Sync {
     /// [`ContributionManifest::settings_pane`](crate::ContributionManifest::settings_pane) is set.
     /// Since API 0.2.
     fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
+        None
+    }
+
+    /// The module's agents, composites, workflows and skills (`definitions`), as data: exactly
+    /// the ids [`ContributionManifest::definitions`](crate::ContributionManifest::definitions)
+    /// lists, each once (`None` when it lists none). Bruk reads them into every project's catalog
+    /// under `<module id>/`, below the repository's own definitions, while the module is on. See
+    /// [`definitions`](crate::definitions). Since API 0.2.
+    fn definitions(&self) -> Option<DefinitionBundle> {
         None
     }
 }

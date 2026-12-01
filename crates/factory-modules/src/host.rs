@@ -22,6 +22,7 @@ use factory_module_api::{
         AgentDescriptor, AgentProvider, AgentStatus, AuthEventSink, AuthStatus, InstallRequest,
         InstallStatus, SignInRequest,
     },
+    definitions::DefinitionBundle,
     services::{SettingsScope, StorageError},
     settings::{SettingActionOutcome, SettingsMap, SettingsSchema},
 };
@@ -255,6 +256,8 @@ struct ModuleEntry {
 /// What a module that is on contributes besides its agents.
 struct Running {
     settings: Option<Arc<dyn ModuleSettingsHandler>>,
+    /// Its definitions (`definitions`), checked against its manifest; `None` when it has none.
+    definitions: Option<DefinitionBundle>,
 }
 
 impl ModuleEntry {
@@ -364,9 +367,10 @@ impl ModuleHost {
     ///
     /// Loading checks the manifest and its API version, gives the module its context and calls
     /// [`Module::init`], then checks that the agents it returns are exactly the ones its manifest
-    /// lists and that no other module already provides them, and that it returns a settings
-    /// handler exactly when its manifest lists a settings pane. A module people turned off is
-    /// checked as far as its manifest and kept, but not initialised until it is turned on.
+    /// lists and that no other module already provides them, that it returns a settings handler
+    /// exactly when its manifest lists a settings pane, and that the definitions it returns are
+    /// exactly the ones its manifest lists. A module people turned off is checked as far as its
+    /// manifest and kept, but not initialised until it is turned on.
     pub fn start(config: ModuleHostConfig, modules: Vec<Arc<dyn Module>>) -> Self {
         let transport = config
             .transport
@@ -469,10 +473,14 @@ impl ModuleHost {
         let manifest = &entry.manifest;
         let id = &manifest.id;
         guard("starting", || entry.module.init(&entry.ctx)).and_then(|result| result)?;
-        let contributions = self
-            .collect_agents(entry)
-            .and_then(|agents| Ok((agents, self.collect_settings_handler(entry)?)));
-        let (agents, settings) = match contributions {
+        let contributions = self.collect_agents(entry).and_then(|agents| {
+            Ok((
+                agents,
+                self.collect_settings_handler(entry)?,
+                Self::collect_definitions(entry)?,
+            ))
+        });
+        let (agents, settings, definitions) = match contributions {
             Ok(contributions) => contributions,
             Err(error) => {
                 let _ = guard("shutting down", || entry.module.shutdown());
@@ -481,7 +489,7 @@ impl ModuleHost {
         };
         log::info!(
             target: "bruk::modules",
-            "module.loaded id={id} version={} api={} agents=[{}] settings_pane={}",
+            "module.loaded id={id} version={} api={} agents=[{}] settings_pane={} definitions={}",
             manifest.version,
             manifest.api_version,
             agents
@@ -489,14 +497,30 @@ impl ModuleHost {
                 .map(|agent| agent.descriptor.id.as_str())
                 .collect::<Vec<_>>()
                 .join(","),
-            settings.is_some()
+            settings.is_some(),
+            definitions.as_ref().map_or(0, DefinitionBundle::len)
         );
         let mut map = self.agents_mut();
         for agent in agents {
             map.insert(agent.descriptor.id.clone(), agent);
         }
-        *lock(&entry.running) = Some(Running { settings });
+        *lock(&entry.running) = Some(Running {
+            settings,
+            definitions,
+        });
         Ok(())
+    }
+
+    /// The module's definitions, once they're checked against its manifest; `None` when it has
+    /// none.
+    fn collect_definitions(entry: &ModuleEntry) -> Result<Option<DefinitionBundle>, ModuleError> {
+        let manifest = &entry.manifest;
+        let definitions = guard("listing its definitions", || entry.module.definitions())?;
+        manifest
+            .contributions
+            .definitions
+            .check(&manifest.id, definitions.as_ref())?;
+        Ok(definitions.filter(|bundle| !bundle.is_empty()))
     }
 
     fn collect_agents(&self, entry: &ModuleEntry) -> Result<Vec<LoadedAgent>, ModuleError> {
@@ -626,6 +650,21 @@ impl ModuleHost {
                 .filter_map(|id| agents.get(id).map(|agent| agent.descriptor.clone()))
                 .collect(),
         }
+    }
+
+    /// The definitions (`definitions`) of the modules that are on, in load order, each with the
+    /// manifest of the module it comes from. A module that is off contributes none; one turned on
+    /// or off changes what this returns, so catalogs read from it are read again.
+    pub fn definitions(&self) -> Vec<(ModuleManifest, DefinitionBundle)> {
+        self.modules
+            .iter()
+            .filter_map(|entry| {
+                lock(&entry.running)
+                    .as_ref()
+                    .and_then(|running| running.definitions.clone())
+                    .map(|bundle| (entry.manifest.clone(), bundle))
+            })
+            .collect()
     }
 
     /// The modules that didn't load, and why.

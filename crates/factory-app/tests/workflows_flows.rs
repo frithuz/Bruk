@@ -773,9 +773,20 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     assert!(app.screen().shows("Condition"));
     assert!(app.screen().shows("Approval gate"));
     assert!(app.screen().shows("Shell command"));
+    // Composites come from the catalog, Demo Mode's too: Bruk's own, with their badge, and no
+    // made-up ones.
     assert!(app.screen().shows("Composites"));
     assert!(app.screen().shows("Review and open PR"));
-    assert!(app.screen().shows("Two-model review"));
+    assert!(
+        app.screen()
+            .matches("id:wfe-palette-catalog-comp-review-and-open-pr")
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .shows("Built-in · Pause for human review, then draft and open a pull request.")
+    );
+    assert!(!app.screen().shows("Two-model review"));
     assert!(app.screen().shows("Issues"));
     assert!(app.screen().shows("Set issue status"));
     assert!(app.screen().shows("From modules"));

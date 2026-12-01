@@ -13,7 +13,7 @@
 //! `prefs-module-<id>-setting`.
 
 use factory_config::PreferencesTab;
-use factory_module_api::{Capability, ModuleManifest};
+use factory_module_api::{Capability, ModuleManifest, definitions::DefinitionsManifest};
 use factory_store::{self as store, ModuleInfo, ModulePane, ModulesPage};
 use factory_types::ProviderLabel;
 use factory_ui_common::settings_form::{
@@ -565,12 +565,34 @@ fn contributes_card(module: &ModuleInfo) -> impl IntoElement {
             false,
         ));
     }
+    if let Some(definitions) = definitions_summary(&manifest.contributions.definitions) {
+        any = true;
+        card = card
+            .child(card_divider())
+            .child(value_row("Definitions", definitions, false));
+    }
     if !any {
         card = card
             .child(card_divider())
             .child(muted_row("Nothing Bruk shows yet."));
     }
     card
+}
+
+/// What a module's `definitions` add to every project's catalog, kind by kind
+/// (`"Agents: security-reviewer · Composites: two-model-review"`), or `None` when it adds none.
+fn definitions_summary(definitions: &DefinitionsManifest) -> Option<String> {
+    let parts: Vec<String> = [
+        ("Agents", &definitions.agents),
+        ("Composites", &definitions.composites),
+        ("Workflows", &definitions.workflows),
+        ("Skills", &definitions.skills),
+    ]
+    .into_iter()
+    .filter(|(_, ids)| !ids.is_empty())
+    .map(|(label, ids)| format!("{label}: {}", ids.join(", ")))
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 fn muted_row(message: &str) -> impl IntoElement {

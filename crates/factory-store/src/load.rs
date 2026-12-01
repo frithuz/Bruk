@@ -518,6 +518,8 @@ impl AppState {
                     let git_remote_ms = t_git.elapsed().as_secs_f64() * 1000.0;
 
                     let t_catalog = std::time::Instant::now();
+                    // The module host for this folder starts once it's loaded, and reads the
+                    // catalogs again with its modules' definitions when they have some.
                     let catalog = BrukCatalog::load_for_project(&project.root_path);
                     sync_project_workflows_from_catalog(&mut settings, &catalog);
                     let catalog_ms = t_catalog.elapsed().as_secs_f64() * 1000.0;

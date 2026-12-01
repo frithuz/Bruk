@@ -1,11 +1,13 @@
 //! The module API: what a Bruk module implements, and the services Bruk offers it.
 //!
-//! A module adds behaviour to Bruk through contribution points. Version 0.2 has two:
+//! A module adds behaviour to Bruk through contribution points. Version 0.2 has three:
 //!
 //! - [`agent::AgentProvider`] (`agent.provider`): an agent Bruk can install, sign in to,
 //!   configure, and run sessions with;
 //! - [`ModuleSettingsHandler`] (`settings.pane`): a settings page under the module in
-//!   Preferences › Modules, drawn by Bruk from a declarative [`settings::SettingsSchema`].
+//!   Preferences › Modules, drawn by Bruk from a declarative [`settings::SettingsSchema`];
+//! - [`definitions::DefinitionBundle`] (`definitions`): agents, composites, workflows and skills
+//!   written as data, which Bruk adds to every project's catalog below the repository's own.
 //!
 //! Bruk's own agents (Claude, Codex, Antigravity) are modules built against this crate exactly as
 //! an external module would be, just compiled into the app.
@@ -44,6 +46,7 @@ mod macros;
 pub mod agent;
 mod cancel;
 mod context;
+pub mod definitions;
 mod error;
 mod id;
 mod manifest;

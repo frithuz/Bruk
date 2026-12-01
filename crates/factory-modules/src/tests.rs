@@ -22,6 +22,7 @@ use factory_module_api::{
         PromptOutcome, PromptRequest, SandboxMode, SessionStartRequest, StopReason, ToolKind,
         UsageReport, UsageScope, WorkspaceSideEffects,
     },
+    definitions::DefinitionBundle,
     services::{PipedProcess, ProcessEnvMode, ProcessSpec, SettingsScope},
     settings::{
         Field, FieldKind, FieldProblem, SelectChoice, SettingAction, SettingActionOutcome,
@@ -734,6 +735,122 @@ fn modules_turned_off_stay_off_across_launches_until_turned_on() {
     assert!(host.provides("fake"));
     assert!(host.module_settings_schema("acme.pane").is_ok());
     assert!(host.module_infos().iter().all(|info| info.enabled));
+}
+
+/// A module that contributes nothing but definitions.
+struct KitModule {
+    id: &'static str,
+    bundle: DefinitionBundle,
+    /// Return a skill the manifest doesn't list.
+    unlisted_skill: bool,
+}
+
+impl KitModule {
+    fn new(id: &'static str) -> Self {
+        Self {
+            id,
+            bundle: DefinitionBundle::new()
+                .with_agent(
+                    "security-reviewer",
+                    "---\nprovider: claude\n---\n\nReview.\n",
+                )
+                .with_composite("two-model-review", "id: two-model-review\nname: Two\n"),
+            unlisted_skill: false,
+        }
+    }
+}
+
+impl Module for KitModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static(self.id), "Review Kit", "0.1.0")
+            .with_definitions(self.bundle.manifest())
+    }
+
+    fn definitions(&self) -> Option<DefinitionBundle> {
+        let bundle = self.bundle.clone();
+        Some(if self.unlisted_skill {
+            bundle.with_skill("threat-model", "Think.\n")
+        } else {
+            bundle
+        })
+    }
+}
+
+#[test]
+fn definitions_come_from_the_modules_that_are_on_in_load_order() {
+    let settings = Arc::new(MemorySettings::new());
+    let (_home, host) = pane_host(
+        settings,
+        vec![
+            Arc::new(KitModule::new("acme.review-kit")),
+            Arc::new(PaneModule::new()),
+            Arc::new(KitModule::new("acme.other-kit")),
+        ],
+    );
+    let listed: Vec<(String, usize)> = host
+        .definitions()
+        .into_iter()
+        .map(|(manifest, bundle)| (manifest.id.into_string(), bundle.len()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("acme.review-kit".to_owned(), 2),
+            ("acme.other-kit".to_owned(), 2)
+        ],
+        "a module without definitions isn't listed"
+    );
+
+    host.set_module_enabled("acme.review-kit", false).unwrap();
+    let ids: Vec<String> = host
+        .definitions()
+        .into_iter()
+        .map(|(manifest, _)| manifest.id.into_string())
+        .collect();
+    assert_eq!(
+        ids,
+        ["acme.other-kit"],
+        "a module that is off contributes none"
+    );
+    assert_eq!(
+        host.module_info("acme.review-kit")
+            .unwrap()
+            .manifest
+            .contributions
+            .definitions
+            .agents,
+        ["security-reviewer"],
+        "its manifest still lists them"
+    );
+
+    host.set_module_enabled("acme.review-kit", true).unwrap();
+    assert_eq!(host.definitions().len(), 2);
+    assert_eq!(host.definitions()[0].0.id, "acme.review-kit");
+}
+
+#[test]
+fn a_module_whose_definitions_dont_match_its_manifest_is_left_out() {
+    let home = tempfile::tempdir().unwrap();
+    let mut unlisted = KitModule::new("acme.review-kit");
+    unlisted.unlisted_skill = true;
+    let host = ModuleHost::start(
+        ModuleHostConfig::new(home.path().join("modules")),
+        vec![
+            Arc::new(unlisted),
+            Arc::new(KitModule::new("acme.other-kit")),
+        ],
+    );
+    assert_eq!(host.failures().len(), 1);
+    assert_eq!(
+        host.failures()[0].error.to_string(),
+        "module `acme.review-kit` returns the skill `threat-model`, which its manifest doesn't list"
+    );
+    let ids: Vec<String> = host
+        .definitions()
+        .into_iter()
+        .map(|(manifest, _)| manifest.id.into_string())
+        .collect();
+    assert_eq!(ids, ["acme.other-kit"]);
 }
 
 #[test]
