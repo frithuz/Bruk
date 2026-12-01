@@ -14,12 +14,11 @@ pub use definitions::{
     AgentDef, AgentTaskStepDef, AgentToolsPolicy, ApprovalGateStepDef, BRUK_AGENTS_SUBDIR,
     BRUK_COMPOSITES_SUBDIR, BRUK_CONFIG_DIR, BRUK_MANIFEST_FILE, BRUK_SKILLS_SUBDIR,
     BRUK_WORKFLOWS_SUBDIR, BUILTIN_NAMESPACE, BrukCatalog, BrukManifest, CatalogDiagnostic,
-    CatalogError, CatalogLoadOptions, CommentOnIssueStepDef, CompositeDef, CompositeStepDef,
-    ConditionStepDef, DefinitionOrigin, DefinitionRef, DiagnosticSeverity, InputParamDef,
-    LoadedModuleInfo, LoopExitConditionDef, LoopNodeDef, ModuleDecl, ModuleFetchPolicy,
-    ModuleSource, OpenPullRequestStepDef, PROJECT_NAMESPACE, ResolvedAgent, SetIssueStatusStepDef,
-    ShellCommandStepDef, SkillDef, WorkflowDef, WorkflowNodeDef, WorkflowTriggersDef,
-    check_step_ids, default_module_cache_dir, invalid_step_ids,
+    CatalogError, CommentOnIssueStepDef, CompositeDef, CompositeStepDef, ConditionStepDef,
+    DefinitionOrigin, DefinitionRef, DiagnosticSeverity, InputParamDef, LoadedModuleInfo,
+    LoopExitConditionDef, LoopNodeDef, ModuleDecl, ModuleSource, OpenPullRequestStepDef,
+    PROJECT_NAMESPACE, ResolvedAgent, SetIssueStatusStepDef, ShellCommandStepDef, SkillDef,
+    WorkflowDef, WorkflowNodeDef, WorkflowTriggersDef, check_step_ids, invalid_step_ids,
     sync_project_workflows_from_catalog, validate_identifier,
 };
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};

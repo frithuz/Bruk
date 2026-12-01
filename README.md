@@ -28,8 +28,7 @@ Everything Bruk stores lives in one folder, `~/Bruk` by default:
 ├── projects/<name>/  Repositories Bruk cloned for you
 ├── runs/<run-id>/    Per-run step bundles and isolated git worktrees
 ├── chats/<chat-id>/  Per-chat agent instructions, Codex's isolated home, attachments, and the chat's worktree
-├── modules/<id>/     Each module's data, cache and scratch folders (installed agents, Bruk's Node.js and pnpm, their private homes)
-└── cache/modules/    Git definition packs fetched for .agents/bruk/bruk.yaml
+└── modules/<id>/     Each module's data, cache and scratch folders (installed agents, Bruk's Node.js and pnpm, their private homes)
 ```
 
 On first launch Bruk asks where to create this folder. Picking anything other than `~/Bruk`

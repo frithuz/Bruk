@@ -18,10 +18,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
-use serde::{Deserialize, Serialize, de::IgnoredAny};
+use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 use thiserror::Error;
 
 use factory_config::mcp::ProjectMcpState;
@@ -275,61 +274,43 @@ pub struct ModuleDecl {
 }
 
 /// Where a definition pack's definitions are loaded from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum ModuleSource {
     /// Local directory path (relative paths resolve against the project root).
     Path { path: String },
-    /// Git repository (cloned/fetched into Bruk's definition pack cache).
-    Git {
-        git: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        r#ref: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        path: Option<String>,
-    },
 }
 
-impl ModuleSource {
-    pub fn display_source(&self) -> String {
-        match self {
-            Self::Path { path } => path.clone(),
-            Self::Git { git, r#ref, path } => {
-                let mut out = git.clone();
-                if let Some(git_ref) = r#ref.as_deref().filter(|s| !s.trim().is_empty()) {
-                    out.push('@');
-                    out.push_str(git_ref.trim());
-                }
-                if let Some(sub) = path.as_deref().filter(|s| !s.trim().is_empty()) {
-                    out.push('#');
-                    out.push_str(sub.trim());
-                }
-                out
-            }
+impl<'de> Deserialize<'de> for ModuleSource {
+    /// Reads a `path:` source. A `git:` source is refused by name rather than as an
+    /// untagged-enum mismatch: definition packs load only from a folder on disk.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(expecting = "a definition pack source with `path:`")]
+        struct RawModuleSource {
+            path: Option<String>,
+            git: Option<IgnoredAny>,
         }
+
+        let raw = RawModuleSource::deserialize(deserializer)?;
+        if raw.git.is_some() {
+            return Err(serde::de::Error::custom(GIT_MODULE_SOURCE_UNSUPPORTED));
+        }
+        raw.path
+            .map(|path| Self::Path { path })
+            .ok_or_else(|| serde::de::Error::missing_field("path"))
     }
 }
 
-/// Policy controlling whether git definition packs may hit the network when loading a catalog.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ModuleFetchPolicy {
-    /// Never invoke `git clone`/`git fetch`; only load already-cached git definition packs and
-    /// local paths.
-    #[default]
-    CacheOnly,
-    /// Clone missing git definition packs into the cache directory if not yet present.
-    FetchIfMissing,
-    /// Fetch and update cached git definition packs before loading.
-    Refresh,
-}
+/// Why a `git:` definition pack source in `bruk.yaml` doesn't load.
+const GIT_MODULE_SOURCE_UNSUPPORTED: &str = "Git definition packs aren't supported; clone the \
+    repository and set the pack's `path:` to its folder";
 
-/// Options for [`BrukCatalog::load_for_project_with_options`].
-#[derive(Debug, Clone, Default)]
-pub struct CatalogLoadOptions {
-    pub module_fetch_policy: ModuleFetchPolicy,
-    /// Override cache directory for git definition packs (defaults to
-    /// `<Bruk folder>/cache/modules`).
-    pub module_cache_dir: Option<PathBuf>,
+impl ModuleSource {
+    pub fn display_source(&self) -> String {
+        let Self::Path { path } = self;
+        path.clone()
+    }
 }
 
 /// Tool allow/deny list declared in an agent definition.
@@ -1138,17 +1119,8 @@ impl BrukCatalog {
     }
 
     /// Loads the full 3-layer catalog (`Built-in -> Definition packs -> Project`) for
-    /// `project_root` using cached definition packs (no network calls).
+    /// `project_root`.
     pub fn load_for_project(project_root: impl AsRef<Path>) -> Self {
-        Self::load_for_project_with_options(project_root, &CatalogLoadOptions::default())
-    }
-
-    /// Loads the full 3-layer catalog for `project_root` with explicit definition pack fetch
-    /// options.
-    pub fn load_for_project_with_options(
-        project_root: impl AsRef<Path>,
-        options: &CatalogLoadOptions,
-    ) -> Self {
         let project_root = project_root.as_ref().to_path_buf();
         let mut catalog = Self {
             project_root: Some(project_root.clone()),
@@ -1204,7 +1176,7 @@ impl BrukCatalog {
                 continue;
             }
 
-            match resolve_module_directory(&project_root, &module, options) {
+            match resolve_module_directory(&project_root, &module) {
                 Ok(module_dir) => {
                     catalog.load_directory_layer(&module_dir, |file_path| {
                         DefinitionOrigin::Module {
@@ -2179,132 +2151,28 @@ fn validate_module_name(name: &str) -> Result<(), CatalogError> {
 fn resolve_module_directory(
     project_root: &Path,
     module: &ModuleDecl,
-    options: &CatalogLoadOptions,
 ) -> Result<PathBuf, CatalogError> {
-    match &module.source {
-        ModuleSource::Path { path } => {
-            let trimmed = path.trim();
-            if trimmed.is_empty() {
-                return Err(CatalogError::ModuleLoad {
-                    name: module.name.clone(),
-                    message: "definition pack path cannot be empty".to_owned(),
-                });
-            }
-            let raw = PathBuf::from(trimmed);
-            let resolved = if raw.is_absolute() {
-                raw
-            } else {
-                project_root.join(raw)
-            };
-            if !resolved.is_dir() {
-                return Err(CatalogError::ModuleLoad {
-                    name: module.name.clone(),
-                    message: format!("directory '{}' does not exist", resolved.display()),
-                });
-            }
-            Ok(resolved)
-        }
-        ModuleSource::Git { git, r#ref, path } => {
-            let cache_root = match &options.module_cache_dir {
-                Some(dir) => dir.clone(),
-                None => default_module_cache_dir()?,
-            };
-            let slug = format!(
-                "{}-{:016x}",
-                sanitize_cache_segment(&module.name),
-                fnv1a_64(git.as_bytes())
-            );
-            let repo_dir = cache_root.join(slug);
-
-            if !repo_dir.join(".git").exists() {
-                if options.module_fetch_policy == ModuleFetchPolicy::CacheOnly {
-                    return Err(CatalogError::ModuleLoad {
-                        name: module.name.clone(),
-                        message: format!(
-                            "git definition pack '{}' is not cached locally yet (expected {})",
-                            git,
-                            repo_dir.display()
-                        ),
-                    });
-                }
-                fs::create_dir_all(&cache_root).map_err(|err| CatalogError::ModuleLoad {
-                    name: module.name.clone(),
-                    message: format!("failed to create definition pack cache dir: {err}"),
-                })?;
-                run_git(
-                    &cache_root,
-                    &["clone", "--quiet", git, &repo_dir.to_string_lossy()],
-                )
-                .map_err(|msg| CatalogError::ModuleLoad {
-                    name: module.name.clone(),
-                    message: msg,
-                })?;
-                if let Some(git_ref) = r#ref.as_deref().filter(|s| !s.trim().is_empty()) {
-                    run_git(&repo_dir, &["checkout", "--quiet", git_ref.trim()]).map_err(
-                        |msg| CatalogError::ModuleLoad {
-                            name: module.name.clone(),
-                            message: msg,
-                        },
-                    )?;
-                }
-            } else if options.module_fetch_policy == ModuleFetchPolicy::Refresh {
-                run_git(&repo_dir, &["fetch", "--all", "--tags", "--quiet"]).map_err(|msg| {
-                    CatalogError::ModuleLoad {
-                        name: module.name.clone(),
-                        message: msg,
-                    }
-                })?;
-                if let Some(git_ref) = r#ref.as_deref().filter(|s| !s.trim().is_empty()) {
-                    run_git(&repo_dir, &["checkout", "--quiet", git_ref.trim()]).map_err(
-                        |msg| CatalogError::ModuleLoad {
-                            name: module.name.clone(),
-                            message: msg,
-                        },
-                    )?;
-                }
-            }
-
-            let target_dir = match path.as_deref().filter(|s| !s.trim().is_empty()) {
-                Some(sub) => repo_dir.join(sub.trim()),
-                None => repo_dir,
-            };
-            if !target_dir.is_dir() {
-                return Err(CatalogError::ModuleLoad {
-                    name: module.name.clone(),
-                    message: format!(
-                        "definition pack directory '{}' was not found inside git repository",
-                        target_dir.display()
-                    ),
-                });
-            }
-            Ok(target_dir)
-        }
+    let ModuleSource::Path { path } = &module.source;
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(CatalogError::ModuleLoad {
+            name: module.name.clone(),
+            message: "definition pack path cannot be empty".to_owned(),
+        });
     }
-}
-
-/// Default cache directory for fetched git definition packs: `<Bruk folder>/cache/modules`
-/// (never holds user-authored definitions).
-pub fn default_module_cache_dir() -> Result<PathBuf, CatalogError> {
-    factory_config::bruk_home::resolve_system_home()
-        .map(|home| home.module_cache_dir())
-        .ok_or_else(|| CatalogError::ModuleLoad {
-            name: "cache".to_owned(),
-            message: "the Bruk folder has not been set up yet".to_owned(),
-        })
-}
-
-fn run_git(cwd: &Path, args: &[&str]) -> Result<(), String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|err| format!("failed to run git {:?}: {err}", args))?;
-    if output.status.success() {
-        Ok(())
+    let raw = PathBuf::from(trimmed);
+    let resolved = if raw.is_absolute() {
+        raw
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        Err(format!("git {:?} failed: {stderr}", args))
+        project_root.join(raw)
+    };
+    if !resolved.is_dir() {
+        return Err(CatalogError::ModuleLoad {
+            name: module.name.clone(),
+            message: format!("directory '{}' does not exist", resolved.display()),
+        });
     }
+    Ok(resolved)
 }
 
 fn split_frontmatter(raw: &str, source_path: &str) -> Result<(String, String), CatalogError> {
@@ -2460,27 +2328,6 @@ fn merge_additive_scalar_string(
             )),
         }
     }
-}
-
-fn sanitize_cache_segment(raw: &str) -> String {
-    raw.chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect()
-}
-
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
 }
 
 /// Synchronizes discovered workflows from a resolved [`BrukCatalog`] into a
@@ -3001,46 +2848,60 @@ mod tests {
     }
 
     #[test]
-    fn loads_git_module_from_local_git_repository() {
+    fn a_git_definition_pack_is_refused_by_name() {
         let temp = TempDir::new().unwrap();
-        let remote_repo = temp.path().join("company-module-repo");
-        fs::create_dir_all(remote_repo.join("agents")).unwrap();
-        fs::write(
-            remote_repo.join("agents/security.md"),
-            "---\nid: security\nname: Security Auditor\n---\nAudit auth boundaries.\n",
-        )
-        .unwrap();
-
-        run_git(&remote_repo, &["init", "-b", "main"]).unwrap();
-        run_git(&remote_repo, &["config", "user.email", "test@example.com"]).unwrap();
-        run_git(&remote_repo, &["config", "user.name", "Test"]).unwrap();
-        run_git(&remote_repo, &["add", "."]).unwrap();
-        run_git(&remote_repo, &["commit", "-m", "init module"]).unwrap();
-
         let project = temp.path().join("app-repo");
         let bruk_dir = project.join(BRUK_CONFIG_DIR);
         fs::create_dir_all(&bruk_dir).unwrap();
         fs::write(
             bruk_dir.join(BRUK_MANIFEST_FILE),
-            format!(
-                "schema_version: 1\nmodules:\n  - name: acme-sec\n    source:\n      git: {}\n      ref: main\n",
-                remote_repo.display()
-            ),
+            "schema_version: 1\nmodules:\n  - name: acme-sec\n    source:\n      git: https://example.com/acme/packs.git\n      ref: main\n",
         )
         .unwrap();
 
-        let cache_dir = temp.path().join("module-cache");
-        let catalog = BrukCatalog::load_for_project_with_options(
-            &project,
-            &CatalogLoadOptions {
-                module_fetch_policy: ModuleFetchPolicy::FetchIfMissing,
-                module_cache_dir: Some(cache_dir),
-            },
+        let catalog = BrukCatalog::load_for_project(&project);
+
+        let manifest_errors: Vec<&str> = catalog
+            .load_diagnostics
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(
+            manifest_errors
+                .iter()
+                .any(|message| message.contains(GIT_MODULE_SOURCE_UNSUPPORTED)),
+            "{manifest_errors:?}"
         );
-        assert!(catalog.validate().is_empty(), "{:?}", catalog.validate());
-        let sec = catalog.resolve_agent("acme-sec/security").unwrap();
-        assert_eq!(sec.name, "Security Auditor");
-        assert!(sec.instructions.contains("Audit auth boundaries."));
+        assert!(
+            !manifest_errors
+                .iter()
+                .any(|message| message.contains("untagged")),
+            "{manifest_errors:?}"
+        );
+        assert!(catalog.loaded_modules.is_empty());
+        assert!(catalog.resolve_agent("planner").is_ok());
+    }
+
+    #[test]
+    fn a_definition_pack_source_needs_a_path() {
+        let missing = serde_saphyr::from_str::<BrukManifest>(
+            "schema_version: 1\nmodules:\n  - name: acme\n    source:\n      ref: main\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(missing.contains("path"), "{missing}");
+
+        let manifest = serde_saphyr::from_str::<BrukManifest>(
+            "schema_version: 1\nmodules:\n  - name: acme\n    source:\n      path: ../acme\n",
+        )
+        .unwrap();
+        assert_eq!(
+            manifest.modules[0].source,
+            ModuleSource::Path {
+                path: "../acme".to_owned()
+            }
+        );
     }
 
     #[test]

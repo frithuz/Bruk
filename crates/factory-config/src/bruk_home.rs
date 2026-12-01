@@ -6,8 +6,7 @@
 //! ├── bruk.db           SQLite: projects, preferences, project settings, secrets, run history
 //! ├── projects/<name>/  Repositories Bruk cloned for you
 //! ├── runs/<run-id>/    Per-run step bundles and isolated git worktrees
-//! ├── modules/<id>/     Each module's own data, cache and scratch folders
-//! └── cache/modules/    Git definition packs fetched for `.agents/bruk/bruk.yaml`
+//! └── modules/<id>/     Each module's own data, cache and scratch folders
 //! ```
 //!
 //! External projects (clones that already exist elsewhere on disk) stay where they are;
@@ -44,8 +43,6 @@ pub const HOME_PROJECTS_DIR: &str = "projects";
 pub const HOME_RUNS_DIR: &str = "runs";
 /// Per-chat runtime files (agent instructions, Codex's isolated home) inside the Bruk folder.
 pub const HOME_CHATS_DIR: &str = "chats";
-/// Directory holding fetched git definition packs (`modules:` in `bruk.yaml`).
-pub const HOME_MODULE_CACHE_DIR: &str = "cache/modules";
 /// Directory holding one folder per module (`modules/<module id>/{data,cache,tmp}`), which the
 /// module host hands out through its storage service.
 pub const HOME_MODULES_DIR: &str = "modules";
@@ -148,10 +145,6 @@ impl BrukHome {
         self.chats_dir().join(chat_id)
     }
 
-    pub fn module_cache_dir(&self) -> PathBuf {
-        self.root.join(HOME_MODULE_CACHE_DIR)
-    }
-
     /// Where modules keep their files: `<root>/modules`, one folder per module id. Created by
     /// the module host on first use.
     pub fn modules_dir(&self) -> PathBuf {
@@ -180,7 +173,6 @@ impl BrukHome {
             self.projects_dir(),
             self.runs_dir(),
             self.chats_dir(),
-            self.module_cache_dir(),
         ] {
             fs::create_dir_all(&dir)
                 .map_err(|source| HomeError::CreateDir { path: dir, source })?;
@@ -932,9 +924,10 @@ mod tests {
             .unwrap();
         assert_eq!(setup.imported_from, None);
         assert!(!setup.adopted_existing);
-        for dir in ["projects", "runs", "chats", "cache/modules"] {
+        for dir in ["projects", "runs", "chats"] {
             assert!(env.default_root.join(dir).is_dir(), "{dir} missing");
         }
+        assert!(!env.default_root.join("cache").exists());
         assert!(!env.locator_path.exists());
 
         fs::write(setup.home.database_path(), b"db").unwrap();
@@ -1030,10 +1023,6 @@ mod tests {
         assert_eq!(
             home.run_dir("run-7"),
             Path::new("/Users/dev/Bruk/runs/run-7")
-        );
-        assert_eq!(
-            home.module_cache_dir(),
-            Path::new("/Users/dev/Bruk/cache/modules")
         );
         assert_eq!(
             home.managed_project_dir("Billing API"),

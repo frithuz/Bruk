@@ -83,12 +83,12 @@ use factory_types::{
     current_unix_seconds, expand_tilde,
 };
 use factory_workflows::{
-    AgentDef, AgentTaskStepDef, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, CatalogLoadOptions,
-    CompositeDef, DefinitionOrigin, DeployWatchEntry, DryRunExecutor, EditorSelection,
-    FactoryState, ProjectWorkflowsOverview, RecentRunStatus, RunDetailTab, RunExecutionState,
-    RunOutcomeDot, SkillDef, StepTypeKind, ValidationReport, WorkflowDef, WorkflowEditorDocument,
-    WorkflowNodeDef, WorkflowRecentRun, WorkflowRunViewData, WorkflowTemplateKind,
-    WorkflowTriggersDef, WorkflowsFilter, WorkflowsSort, sync_project_workflows_from_catalog,
+    AgentDef, AgentTaskStepDef, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, CompositeDef, DefinitionOrigin,
+    DeployWatchEntry, DryRunExecutor, EditorSelection, FactoryState, ProjectWorkflowsOverview,
+    RecentRunStatus, RunDetailTab, RunExecutionState, RunOutcomeDot, SkillDef, StepTypeKind,
+    ValidationReport, WorkflowDef, WorkflowEditorDocument, WorkflowNodeDef, WorkflowRecentRun,
+    WorkflowRunViewData, WorkflowTemplateKind, WorkflowTriggersDef, WorkflowsFilter, WorkflowsSort,
+    sync_project_workflows_from_catalog,
 };
 use secrecy::{ExposeSecret, SecretString};
 
@@ -663,15 +663,6 @@ impl Default for AppState {
     }
 }
 
-/// Loads a project's definitions catalog, caching git definition packs in the Bruk folder.
-fn load_catalog(home: Option<&BrukHome>, project_root: &Path) -> BrukCatalog {
-    let options = CatalogLoadOptions {
-        module_cache_dir: home.map(BrukHome::module_cache_dir),
-        ..CatalogLoadOptions::default()
-    };
-    BrukCatalog::load_for_project_with_options(project_root, &options)
-}
-
 impl AppState {
     /// Opens the Bruk folder this machine is configured for, or waits for first-launch setup.
     fn from_environment(
@@ -1145,7 +1136,7 @@ impl AppState {
                     let git_remote_ms = t_git.elapsed().as_secs_f64() * 1000.0;
 
                     let t_catalog = std::time::Instant::now();
-                    let catalog = load_catalog(home.as_ref(), &project.root_path);
+                    let catalog = BrukCatalog::load_for_project(&project.root_path);
                     sync_project_workflows_from_catalog(&mut settings, &catalog);
                     let catalog_ms = t_catalog.elapsed().as_secs_f64() * 1000.0;
 
@@ -1714,7 +1705,7 @@ impl AppState {
         }
         let catalog = self
             .project_root_by_name(project_name)
-            .map(|root| load_catalog(self.home.as_ref(), &root))
+            .map(BrukCatalog::load_for_project)
             .unwrap_or_else(BrukCatalog::builtin_only);
         let overview = ProjectWorkflowsOverview::from_catalog(project_name, &catalog);
         if let Some(settings) = self.project_settings.get_mut(project_name) {
@@ -3687,7 +3678,7 @@ impl AppState {
                     if let Some(detected) = detect_git_remote_info(Path::new(&saved_path)) {
                         clean.apply_detected_git_remote(&detected);
                     }
-                    let catalog = load_catalog(self.home.as_ref(), Path::new(&saved_path));
+                    let catalog = BrukCatalog::load_for_project(&saved_path);
                     sync_project_workflows_from_catalog(&mut clean, &catalog);
                     (clean, Some(catalog))
                 };
@@ -4499,7 +4490,7 @@ impl AppState {
                         .catalogs
                         .get(&project.name)
                         .cloned()
-                        .unwrap_or_else(|| load_catalog(self.home.as_ref(), &project.root_path));
+                        .unwrap_or_else(|| BrukCatalog::load_for_project(&project.root_path));
                     catalog.resolve_agent(reference).ok().map(|a| a.name)
                 });
                 let mut session = ChatSession::new(
@@ -4651,7 +4642,7 @@ impl AppState {
             .catalogs
             .get(&project.name)
             .cloned()
-            .unwrap_or_else(|| load_catalog(self.home.as_ref(), &project.root_path));
+            .unwrap_or_else(|| BrukCatalog::load_for_project(&project.root_path));
         let settings = self.project_settings.get(&project.name).cloned();
         let project_env = self.agent_env(settings.as_ref());
         let secrets_cache = self.ensure_chat_secrets_cache(chat_id);
@@ -12362,7 +12353,7 @@ fn spawn_real_workflow_run(
             .catalogs
             .get(project_name)
             .cloned()
-            .unwrap_or_else(|| load_catalog(s.home.as_ref(), &project.root_path));
+            .unwrap_or_else(|| BrukCatalog::load_for_project(&project.root_path));
         let workflow = catalog
             .resolve_workflow_by_id_or_name(workflow_id_or_name)?
             .clone();
