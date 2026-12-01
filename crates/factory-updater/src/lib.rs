@@ -44,6 +44,17 @@ const MAX_REDIRECTS: usize = 10;
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 /// Minimum interval between UI progress callbacks during download.
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(80);
+/// How long each part of an update request may take, so a server that goes quiet fails the
+/// check or download with an error instead of leaving it running for good.
+const HTTP_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    resolve: Duration::from_secs(15),
+    connect: Duration::from_secs(15),
+    send_request: Duration::from_secs(15),
+    recv_response: Duration::from_secs(30),
+    per_read: Duration::from_secs(30),
+    small_file: Duration::from_secs(60),
+    download: Duration::from_secs(60 * 60),
+};
 /// Version of every build that is not a release. `nsh.json` stays at `0.0.0` on `main` and only
 /// the release workflow stamps a real version into it (`scripts/stamp-version.sh`), so a bundle
 /// packaged locally carries this version and every published release would look newer.
@@ -243,6 +254,7 @@ pub fn check_for_update() -> Result<CheckOutcome, String> {
 
     let platform = nsh_updater::platform();
     check_with_config(
+        http_client(),
         &shipped.config,
         &platform,
         installation.as_ref(),
@@ -256,18 +268,19 @@ fn is_dev_build(config: &Config) -> bool {
 }
 
 fn check_with_config(
+    http: &HttpClient,
     config: &Config,
     platform: &str,
     installation: Option<&Installation>,
     exe: &Path,
 ) -> Result<CheckOutcome, String> {
     let manifest_url = config.manifest_url();
-    let manifest_bytes = http_get_bytes(&manifest_url, MAX_MANIFEST_BYTES)
+    let manifest_bytes = http_get_bytes(http, &manifest_url, MAX_MANIFEST_BYTES)
         .map_err(|err| format!("Could not check for updates: {err}"))?;
 
     let sig_bytes = match config.signature_url() {
         Some(sig_url) => Some(
-            http_get_bytes(&sig_url, MAX_SIGNATURE_BYTES)
+            http_get_bytes(http, &sig_url, MAX_SIGNATURE_BYTES)
                 .map_err(|err| format!("Could not download update signature: {err}"))?,
         ),
         None => None,
@@ -337,7 +350,7 @@ pub fn download_update(
     on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<PathBuf, String> {
     let dir = updates_cache_dir()?;
-    download_update_into(update, &dir, on_progress)
+    download_update_into(http_client(), update, &dir, on_progress)
 }
 
 fn updates_cache_dir() -> Result<PathBuf, String> {
@@ -348,6 +361,7 @@ fn updates_cache_dir() -> Result<PathBuf, String> {
 }
 
 fn download_update_into(
+    http: &HttpClient,
     update: &AvailableUpdate,
     dir: &Path,
     mut on_progress: impl FnMut(u64, Option<u64>),
@@ -375,7 +389,7 @@ fn download_update_into(
         .map_err(|err| format!("Could not create download file: {err}"))?;
 
     let result = (|| -> Result<(), String> {
-        let response = http_get_response(&update.url)?;
+        let response = http_get_response(http, &update.url, http.download_limit)?;
         let header_len = response
             .headers()
             .get("content-length")
@@ -392,7 +406,7 @@ fn download_update_into(
         loop {
             let n = reader
                 .read(&mut buf)
-                .map_err(|err| format!("Download interrupted: {err}"))?;
+                .map_err(|err| format!("Download interrupted: {}", describe_read_error(&err)))?;
             if n == 0 {
                 break;
             }
@@ -518,10 +532,37 @@ pub fn finish_staged_update_on_quit(before_swap: impl FnOnce()) {
     let _ = fs::remove_file(archive_path);
 }
 
-fn http_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
+/// How long each part of an update request may take.
+#[derive(Debug, Clone, Copy)]
+struct HttpTimeouts {
+    /// Looking up the server's host name.
+    resolve: Duration,
+    /// Connecting to the server, TLS handshake included.
+    connect: Duration,
+    /// Sending the request headers.
+    send_request: Duration,
+    /// Waiting for the response headers.
+    recv_response: Duration,
+    /// Waiting for each read of the response, so a body that stops arriving fails.
+    per_read: Duration,
+    /// The whole of a manifest or signature fetch, redirects included. Those files are small, so
+    /// this also ends one that trickles in too slowly for `per_read` to notice.
+    small_file: Duration,
+    /// The whole of an archive download, redirects included. Large, so a slow but healthy download
+    /// finishes; `per_read` is what catches one that stalls.
+    download: Duration,
+}
+
+/// The HTTP agent update requests go through, and how long a whole request may take.
+struct HttpClient {
+    agent: ureq::Agent,
+    small_file_limit: Duration,
+    download_limit: Duration,
+}
+
+impl HttpClient {
+    fn new(timeouts: HttpTimeouts) -> Self {
+        let agent = ureq::Agent::config_builder()
             .tls_config(
                 ureq::tls::TlsConfig::builder()
                     .root_certs(ureq::tls::RootCerts::PlatformVerifier)
@@ -529,11 +570,57 @@ fn http_agent() -> &'static ureq::Agent {
             )
             .http_status_as_error(false)
             .max_redirects(0)
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .timeout_resolve(Some(timeouts.resolve))
+            .timeout_connect(Some(timeouts.connect))
+            .timeout_send_request(Some(timeouts.send_request))
+            .timeout_recv_response(Some(timeouts.recv_response))
+            .timeout_per_read(Some(timeouts.per_read))
+            // Each request sets its own; this only bounds one that doesn't.
+            .timeout_global(Some(timeouts.download))
             .build()
-            .into()
-    })
+            .into();
+        Self {
+            agent,
+            small_file_limit: timeouts.small_file,
+            download_limit: timeouts.download,
+        }
+    }
+}
+
+fn http_client() -> &'static HttpClient {
+    static CLIENT: OnceLock<HttpClient> = OnceLock::new();
+    CLIENT.get_or_init(|| HttpClient::new(HTTP_TIMEOUTS))
+}
+
+/// What timed out, in words.
+fn describe_timeout(timeout: ureq::Timeout) -> String {
+    match timeout {
+        ureq::Timeout::PerRead => "the server stopped sending data".to_owned(),
+        ureq::Timeout::Global => "the server took too long to send it".to_owned(),
+        ureq::Timeout::Resolve => "looking up the server took too long".to_owned(),
+        ureq::Timeout::Connect => "connecting to the server took too long".to_owned(),
+        ureq::Timeout::SendRequest => "sending the request took too long".to_owned(),
+        ureq::Timeout::RecvResponse => "the server took too long to answer".to_owned(),
+        other => format!("timed out ({other})"),
+    }
+}
+
+fn describe_http_error(err: &ureq::Error) -> String {
+    match err {
+        ureq::Error::Timeout(timeout) => describe_timeout(*timeout),
+        other => other.to_string(),
+    }
+}
+
+/// A failed read of a response body, which carries the request's error when it timed out.
+fn describe_read_error(err: &std::io::Error) -> String {
+    match err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ureq::Error>())
+    {
+        Some(inner) => describe_http_error(inner),
+        None => err.to_string(),
+    }
 }
 
 fn check_allowed_url(url: &str) -> Result<(), String> {
@@ -550,18 +637,35 @@ fn check_allowed_url(url: &str) -> Result<(), String> {
     }
 }
 
-fn http_get_response(url: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
-    let agent = http_agent();
+/// Fetches `url`, following redirects. Reading the body has to finish within `limit` of the start
+/// too, redirects included.
+fn http_get_response(
+    http: &HttpClient,
+    url: &str,
+    limit: Duration,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
     let user_agent = format!("Bruk/{}", current_version());
+    let deadline = Instant::now() + limit;
     let mut current = url.to_owned();
 
     for _ in 0..=MAX_REDIRECTS {
         check_allowed_url(&current)?;
-        let response = agent
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "Network request failed: {}",
+                describe_timeout(ureq::Timeout::Global)
+            ));
+        }
+        let response = http
+            .agent
             .get(&current)
             .header("User-Agent", &user_agent)
+            .config()
+            .timeout_global(Some(remaining))
+            .build()
             .call()
-            .map_err(|err| format!("Network request failed: {err}"))?;
+            .map_err(|err| format!("Network request failed: {}", describe_http_error(&err)))?;
         let status = response.status();
         if status.is_redirection() {
             let location = response
@@ -602,15 +706,18 @@ fn resolve_redirect(base: &str, location: &str) -> String {
     }
 }
 
-fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let response = http_get_response(url)?;
+fn http_get_bytes(http: &HttpClient, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let response = http_get_response(http, url, http.small_file_limit)?;
     let mut reader = response.into_body().into_reader();
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|err| format!("Failed reading response body: {err}"))?;
+        let n = reader.read(&mut buf).map_err(|err| {
+            format!(
+                "Failed reading response body: {}",
+                describe_read_error(&err)
+            )
+        })?;
         if n == 0 {
             break;
         }
@@ -630,7 +737,7 @@ mod tests {
         collections::HashMap,
         io::{BufRead, BufReader},
         net::TcpListener,
-        sync::Arc,
+        sync::{Arc, mpsc},
         thread,
     };
 
@@ -701,6 +808,175 @@ mod tests {
             }
         });
         (format!("http://{addr}"), handle)
+    }
+
+    /// A client whose limits are short enough for a test to reach.
+    fn quick_client(per_read: Duration, small_file: Duration) -> HttpClient {
+        HttpClient::new(HttpTimeouts {
+            resolve: Duration::from_secs(5),
+            connect: Duration::from_secs(5),
+            send_request: Duration::from_secs(5),
+            recv_response: Duration::from_secs(5),
+            per_read,
+            small_file,
+            download: Duration::from_secs(30),
+        })
+    }
+
+    /// Serves one request: a `200` saying the body is `content_length` bytes, then each part of
+    /// the body after its pause. The connection stays open after the last part until `release`
+    /// is dropped, so the client only sees the end of the body it was promised by timing out.
+    fn start_slow_server(
+        content_length: usize,
+        parts: Vec<(Duration, Vec<u8>)>,
+    ) -> (String, mpsc::Sender<()>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, released) = mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            for (pause, bytes) in parts {
+                thread::sleep(pause);
+                // The client may have given up and closed the connection already.
+                if stream
+                    .write_all(&bytes)
+                    .and_then(|()| stream.flush())
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        });
+        (format!("http://{addr}"), release, handle)
+    }
+
+    fn update_at(url: String, payload_sha256: String, size: u64) -> AvailableUpdate {
+        AvailableUpdate {
+            version: "0.2.0".to_owned(),
+            notes: None,
+            url,
+            sha256: Some(payload_sha256),
+            size: Some(size),
+            can_install: true,
+            install_blocked_reason: None,
+        }
+    }
+
+    #[test]
+    fn the_shipped_client_bounds_every_part_of_a_request() {
+        let config = http_client().agent.config();
+        let timeouts = config.timeouts();
+        assert_eq!(timeouts.resolve, Some(HTTP_TIMEOUTS.resolve));
+        assert_eq!(timeouts.connect, Some(HTTP_TIMEOUTS.connect));
+        assert_eq!(timeouts.send_request, Some(HTTP_TIMEOUTS.send_request));
+        assert_eq!(timeouts.recv_response, Some(HTTP_TIMEOUTS.recv_response));
+        assert_eq!(config.timeout_per_read(), Some(HTTP_TIMEOUTS.per_read));
+        // The agent's own limit is the download's, so it never cuts off a slow archive download.
+        assert_eq!(timeouts.global, Some(HTTP_TIMEOUTS.download));
+        assert!(HTTP_TIMEOUTS.small_file < HTTP_TIMEOUTS.download);
+        assert!(HTTP_TIMEOUTS.per_read < HTTP_TIMEOUTS.small_file);
+    }
+
+    #[test]
+    fn a_download_whose_body_stops_arriving_fails_and_removes_its_file() {
+        let (base, release, server) =
+            start_slow_server(1_000, vec![(Duration::ZERO, vec![7u8; 10])]);
+        let http = quick_client(Duration::from_millis(200), Duration::from_secs(5));
+        let update = update_at(format!("{base}/Bruk.tar.gz"), "0".repeat(64), 1_000);
+
+        let tmp = TempDir::new().unwrap();
+        let started = Instant::now();
+        let err = download_update_into(&http, &update, tmp.path(), |_, _| {}).unwrap_err();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(err, "Download interrupted: the server stopped sending data");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+        drop(release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn an_update_check_whose_manifest_trickles_in_gives_up_at_its_time_limit() {
+        // A byte every 50 ms never trips the per-read limit, so only the fetch's own limit ends it.
+        let parts = (0..100)
+            .map(|_| (Duration::from_millis(50), b" ".to_vec()))
+            .collect();
+        let (base, release, server) = start_slow_server(100, parts);
+        let http = quick_client(Duration::from_secs(2), Duration::from_millis(400));
+        let config = Config::parse(
+            &serde_json::to_vec(&serde_json::json!({
+                "id": "dev.frithuz.bruk",
+                "version": "0.1.0",
+                "url": format!("{base}/releases/latest/download/latest.json"),
+                "publicKey": TEST_PUBLIC_KEY,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let err = check_with_config(
+            &http,
+            &config,
+            "macos-aarch64",
+            None,
+            Path::new("/Applications/Bruk.app/Contents/MacOS/Bruk"),
+        )
+        .unwrap_err();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            err,
+            "Could not check for updates: Failed reading response body: the server took too long to send it"
+        );
+        drop(release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn an_archive_download_may_take_longer_than_a_manifest_fetch() {
+        let payload = b"slow-but-healthy-archive".to_vec();
+        // Four parts 150 ms apart: past the 200 ms a manifest gets, within each read's limit.
+        let parts = payload
+            .chunks(6)
+            .map(|part| (Duration::from_millis(150), part.to_vec()))
+            .collect();
+        let (base, release, server) = start_slow_server(payload.len(), parts);
+        let http = quick_client(Duration::from_secs(2), Duration::from_millis(200));
+        let update = update_at(
+            format!("{base}/Bruk.tar.gz"),
+            nsh_updater::sha256(&payload),
+            payload.len() as u64,
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let archive = download_update_into(&http, &update, tmp.path(), |_, _| {}).unwrap();
+
+        assert_eq!(fs::read(&archive).unwrap(), payload);
+        drop(release);
+        server.join().unwrap();
     }
 
     #[test]
@@ -787,6 +1063,7 @@ mod tests {
         let config = Config::parse(&config_json).unwrap();
 
         let outcome = check_with_config(
+            http_client(),
             &config,
             "macos-aarch64",
             None,
@@ -806,10 +1083,11 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let mut last_progress = (0u64, None);
-        let archive = download_update_into(&update, tmp.path(), |received, total| {
-            last_progress = (received, total);
-        })
-        .unwrap();
+        let archive =
+            download_update_into(http_client(), &update, tmp.path(), |received, total| {
+                last_progress = (received, total);
+            })
+            .unwrap();
 
         assert_eq!(fs::read(&archive).unwrap(), payload);
         assert_eq!(
@@ -843,7 +1121,7 @@ mod tests {
         };
 
         let tmp = TempDir::new().unwrap();
-        let err = download_update_into(&update, tmp.path(), |_, _| {}).unwrap_err();
+        let err = download_update_into(http_client(), &update, tmp.path(), |_, _| {}).unwrap_err();
         assert!(err.contains("checksum"), "unexpected error: {err}");
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
         server.join().unwrap();

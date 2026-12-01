@@ -636,8 +636,6 @@ struct AppState {
     sidebar_visible: bool,
     status_message: Option<String>,
     registration_error: Option<String>,
-    updater_state: factory_updater::UpdaterState,
-    updater_banner_dismissed: bool,
 }
 
 impl Default for AppState {
@@ -1496,8 +1494,6 @@ impl AppState {
             sidebar_visible: true,
             status_message,
             registration_error,
-            updater_state: factory_updater::UpdaterState::Idle,
-            updater_banner_dismissed: false,
         };
         app.file_agents_moved_notice();
         for (project_name, problem) in startup_secret_problems {
@@ -8400,36 +8396,68 @@ pub fn current_app_version() -> String {
     factory_updater::current_version()
 }
 
-pub fn updater_state() -> factory_updater::UpdaterState {
-    state().with(|s| s.updater_state.clone())
+/// The updater's state and whether its banner was dismissed. They are kept in a signal of their
+/// own, so a download's progress, reported several times a second, doesn't draw the rest of the
+/// app again.
+#[derive(Clone, Default)]
+struct Updater {
+    state: factory_updater::UpdaterState,
+    banner_dismissed: bool,
 }
 
-pub fn updater_banner_visible() -> bool {
-    state().with(|s| {
-        !s.updater_banner_dismissed
+impl Updater {
+    fn banner_visible(&self) -> bool {
+        !self.banner_dismissed
             && matches!(
-                s.updater_state,
+                self.state,
                 factory_updater::UpdaterState::Available(_)
                     | factory_updater::UpdaterState::Downloading { .. }
                     | factory_updater::UpdaterState::ReadyToRestart { .. }
                     | factory_updater::UpdaterState::Installing { .. }
                     | factory_updater::UpdaterState::StagedOnQuit { .. }
             )
-    })
+    }
+
+    /// Records how much of the download has arrived, while one is running.
+    fn record_progress(&mut self, received: u64, total: Option<u64>) {
+        if let factory_updater::UpdaterState::Downloading {
+            received: cur_received,
+            total: cur_total,
+            ..
+        } = &mut self.state
+        {
+            *cur_received = received;
+            if total.is_some() {
+                *cur_total = total;
+            }
+        }
+    }
+}
+
+fn updater() -> Signal<Updater> {
+    global::<Updater>()
+}
+
+pub fn updater_state() -> factory_updater::UpdaterState {
+    updater().with(|u| u.state.clone())
+}
+
+pub fn updater_banner_visible() -> bool {
+    updater().with(Updater::banner_visible)
 }
 
 pub fn dismiss_updater_banner() {
-    state().update(|s| {
-        s.updater_banner_dismissed = true;
+    updater().update(|u| {
+        u.banner_dismissed = true;
     });
 }
 
 /// Checks GitHub Releases in the background on startup when auto-checks are enabled and Bruk
 /// is running from a packaged `.app` bundle. Never runs in dev builds, Demo Mode, or tests.
 fn maybe_check_for_updates_on_launch() {
-    let should_check = state().with_untracked(|s| {
-        !s.demo_mode && s.preferences.general.auto_check_updates && !s.updater_state.is_busy()
-    });
+    let should_check = state()
+        .with_untracked(|s| !s.demo_mode && s.preferences.general.auto_check_updates)
+        && !updater().with_untracked(|u| u.state.is_busy());
     if !should_check || !factory_updater::has_packaged_updater_config() {
         return;
     }
@@ -8444,14 +8472,14 @@ pub fn check_for_updates() {
 fn run_update_check(silent: bool) {
     let started = {
         let mut ok = false;
-        state().update(|s| {
-            if s.updater_state.is_busy() {
+        updater().update(|u| {
+            if u.state.is_busy() {
                 return;
             }
             ok = true;
             if !silent {
-                s.updater_state = factory_updater::UpdaterState::Checking;
-                s.updater_banner_dismissed = false;
+                u.state = factory_updater::UpdaterState::Checking;
+                u.banner_dismissed = false;
             }
         });
         ok
@@ -8464,26 +8492,25 @@ fn run_update_check(silent: bool) {
         spawn(async move {
             let outcome =
                 flatten_worker_result(spawn_blocking_task(factory_updater::check_for_update).await);
-            state().update(|s| match outcome {
+            updater().update(|u| match outcome {
                 Ok(factory_updater::CheckOutcome::Available(update)) => {
-                    s.updater_state = factory_updater::UpdaterState::Available(update);
-                    s.updater_banner_dismissed = false;
+                    u.state = factory_updater::UpdaterState::Available(update);
+                    u.banner_dismissed = false;
                 }
                 Ok(factory_updater::CheckOutcome::UpToDate { current_version }) => {
                     if !silent {
-                        s.updater_state =
-                            factory_updater::UpdaterState::UpToDate { current_version };
+                        u.state = factory_updater::UpdaterState::UpToDate { current_version };
                     }
                 }
                 Ok(factory_updater::CheckOutcome::Unavailable(reason)) => {
                     if !silent {
-                        s.updater_state = factory_updater::UpdaterState::Unavailable(reason);
+                        u.state = factory_updater::UpdaterState::Unavailable(reason);
                     }
                 }
                 Err(err) => {
                     log::warn!("updater: check failed: {err}");
                     if !silent {
-                        s.updater_state = factory_updater::UpdaterState::Error(err);
+                        u.state = factory_updater::UpdaterState::Error(err);
                     }
                 }
             });
@@ -8495,17 +8522,17 @@ fn run_update_check(silent: bool) {
 pub fn download_available_update() {
     let update = {
         let mut target = None;
-        state().update(|s| {
-            if let factory_updater::UpdaterState::Available(avail) = &s.updater_state
+        updater().update(|u| {
+            if let factory_updater::UpdaterState::Available(avail) = &u.state
                 && avail.can_install
             {
                 let cloned = avail.clone();
-                s.updater_state = factory_updater::UpdaterState::Downloading {
+                u.state = factory_updater::UpdaterState::Downloading {
                     update: cloned.clone(),
                     received: 0,
                     total: cloned.size,
                 };
-                s.updater_banner_dismissed = false;
+                u.banner_dismissed = false;
                 target = Some(cloned);
             }
         });
@@ -8536,34 +8563,22 @@ pub fn download_available_update() {
             while let Some(event) = rx.next().await {
                 match event {
                     DownloadEvent::Progress { received, total } => {
-                        state().update(|s| {
-                            if let factory_updater::UpdaterState::Downloading {
-                                received: cur_received,
-                                total: cur_total,
-                                ..
-                            } = &mut s.updater_state
-                            {
-                                *cur_received = received;
-                                if total.is_some() {
-                                    *cur_total = total;
-                                }
-                            }
-                        });
+                        updater().update(|u| u.record_progress(received, total));
                     }
                     DownloadEvent::Finished(Ok(archive_path)) => {
-                        state().update(|s| {
-                            s.updater_state = factory_updater::UpdaterState::ReadyToRestart {
+                        updater().update(|u| {
+                            u.state = factory_updater::UpdaterState::ReadyToRestart {
                                 version: update.version.clone(),
                                 notes: update.notes.clone(),
                                 archive_path,
                             };
-                            s.updater_banner_dismissed = false;
+                            u.banner_dismissed = false;
                         });
                     }
                     DownloadEvent::Finished(Err(err)) => {
                         log::error!("updater: download failed: {err}");
-                        state().update(|s| {
-                            s.updater_state = factory_updater::UpdaterState::Error(err);
+                        updater().update(|u| {
+                            u.state = factory_updater::UpdaterState::Error(err);
                         });
                     }
                 }
@@ -8576,16 +8591,16 @@ pub fn download_available_update() {
 pub fn install_and_restart_update() {
     let pending = {
         let mut target = None;
-        state().update(|s| {
+        updater().update(|u| {
             if let factory_updater::UpdaterState::ReadyToRestart {
                 version,
                 archive_path,
                 ..
-            } = &s.updater_state
+            } = &u.state
             {
                 let version = version.clone();
                 let archive_path = archive_path.clone();
-                s.updater_state = factory_updater::UpdaterState::Installing {
+                u.state = factory_updater::UpdaterState::Installing {
                     version: version.clone(),
                 };
                 target = Some((version, archive_path));
@@ -8613,8 +8628,8 @@ pub fn install_and_restart_update() {
                 }
                 Err(err) => {
                     log::error!("updater: install failed: {err}");
-                    state().update(|s| {
-                        s.updater_state = factory_updater::UpdaterState::Error(err);
+                    updater().update(|u| {
+                        u.state = factory_updater::UpdaterState::Error(err);
                     });
                 }
             }
@@ -8626,16 +8641,16 @@ pub fn install_and_restart_update() {
 pub fn stage_update_for_quit() {
     let pending = {
         let mut target = None;
-        state().update(|s| {
+        updater().update(|u| {
             if let factory_updater::UpdaterState::ReadyToRestart {
                 version,
                 archive_path,
                 ..
-            } = &s.updater_state
+            } = &u.state
             {
                 let version = version.clone();
                 let archive_path = archive_path.clone();
-                s.updater_state = factory_updater::UpdaterState::Installing {
+                u.state = factory_updater::UpdaterState::Installing {
                     version: version.clone(),
                 };
                 target = Some((version, archive_path));
@@ -8654,13 +8669,13 @@ pub fn stage_update_for_quit() {
                 factory_updater::stage_downloaded_update_for_quit(v, archive_path)
             })
             .await;
-            state().update(|s| match flatten_worker_result(result) {
+            updater().update(|u| match flatten_worker_result(result) {
                 Ok(()) => {
-                    s.updater_state = factory_updater::UpdaterState::StagedOnQuit { version };
+                    u.state = factory_updater::UpdaterState::StagedOnQuit { version };
                 }
                 Err(err) => {
                     log::error!("updater: stage for quit failed: {err}");
-                    s.updater_state = factory_updater::UpdaterState::Error(err);
+                    u.state = factory_updater::UpdaterState::Error(err);
                 }
             });
         });
@@ -8670,12 +8685,8 @@ pub fn stage_update_for_quit() {
 /// Restarts the app immediately when an update has already been staged for quit; the `on_app_quit`
 /// hook swaps the bundle in place before the restarted process launches.
 pub fn restart_for_staged_update() {
-    let is_staged = state().with_untracked(|s| {
-        matches!(
-            s.updater_state,
-            factory_updater::UpdaterState::StagedOnQuit { .. }
-        )
-    });
+    let is_staged = updater()
+        .with_untracked(|u| matches!(u.state, factory_updater::UpdaterState::StagedOnQuit { .. }));
     if is_staged {
         nsh_core::element::desktop::restart();
     }
@@ -8684,7 +8695,7 @@ pub fn restart_for_staged_update() {
 /// Opens the release download URL in the user's default browser when in-place replacement is
 /// unavailable (e.g. App Translocation or read-only install directory).
 pub fn open_update_download_url() {
-    let url = state().with_untracked(|s| match &s.updater_state {
+    let url = updater().with_untracked(|u| match &u.state {
         factory_updater::UpdaterState::Available(update) => Some(update.url.clone()),
         _ => None,
     });
@@ -15160,6 +15171,96 @@ mod tests {
         assert_eq!(
             flatten_worker_result::<u32, &str>(Err(WorkerPanicked)),
             Err("Bruk hit an unexpected error".to_owned())
+        );
+    }
+
+    fn available_update() -> factory_updater::AvailableUpdate {
+        factory_updater::AvailableUpdate {
+            version: "0.2.0".to_owned(),
+            notes: None,
+            url: "https://github.com/frithuz/Bruk/releases/download/v0.2.0/Bruk.tar.gz".to_owned(),
+            sha256: Some("a".repeat(64)),
+            size: Some(4_000),
+            can_install: true,
+            install_blocked_reason: None,
+        }
+    }
+
+    #[test]
+    fn the_update_banner_shows_while_an_update_is_on_its_way_until_dismissed() {
+        use factory_updater::UpdaterState;
+
+        let mut updater = Updater::default();
+        assert_eq!(updater.state, UpdaterState::Idle);
+        assert!(!updater.banner_visible());
+        for state in [
+            UpdaterState::Checking,
+            UpdaterState::UpToDate {
+                current_version: "0.1.0".to_owned(),
+            },
+            UpdaterState::Unavailable("Update checks are off in development builds.".to_owned()),
+            UpdaterState::Error("Could not check for updates".to_owned()),
+        ] {
+            updater.state = state;
+            assert!(!updater.banner_visible(), "{:?}", updater.state);
+        }
+
+        for state in [
+            UpdaterState::Available(available_update()),
+            UpdaterState::Downloading {
+                update: available_update(),
+                received: 10,
+                total: Some(4_000),
+            },
+            UpdaterState::ReadyToRestart {
+                version: "0.2.0".to_owned(),
+                notes: None,
+                archive_path: std::path::PathBuf::from("/tmp/download-1-0.tar.gz"),
+            },
+            UpdaterState::Installing {
+                version: "0.2.0".to_owned(),
+            },
+            UpdaterState::StagedOnQuit {
+                version: "0.2.0".to_owned(),
+            },
+        ] {
+            updater.state = state;
+            updater.banner_dismissed = false;
+            assert!(updater.banner_visible(), "{:?}", updater.state);
+            updater.banner_dismissed = true;
+            assert!(!updater.banner_visible(), "{:?}", updater.state);
+        }
+    }
+
+    #[test]
+    fn download_progress_only_counts_while_a_download_runs() {
+        use factory_updater::UpdaterState;
+
+        let mut updater = Updater {
+            state: UpdaterState::Downloading {
+                update: available_update(),
+                received: 0,
+                total: None,
+            },
+            banner_dismissed: false,
+        };
+        updater.record_progress(1_024, Some(4_000));
+        updater.record_progress(2_048, None);
+        assert_eq!(
+            updater.state,
+            UpdaterState::Downloading {
+                update: available_update(),
+                received: 2_048,
+                total: Some(4_000),
+            }
+        );
+
+        // Progress that lands after the download ended leaves what it ended with alone.
+        updater.state = UpdaterState::Error("Download interrupted".to_owned());
+        updater.record_progress(4_000, Some(4_000));
+        assert_eq!(
+            updater.state,
+            UpdaterState::Error("Download interrupted".to_owned())
         );
     }
 }
