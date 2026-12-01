@@ -466,23 +466,6 @@ pub fn default_step_runtime_dir(run_id: &str, step_index: usize) -> PathBuf {
     base.join(format!("step-{step_index:03}"))
 }
 
-/// Effort levels Claude takes.
-pub const CLAUDE_EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-/// Effort levels Codex's `model_reasoning_effort` takes.
-pub const CODEX_EFFORT_LEVELS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
-
-/// The reasoning effort levels a provider accepts as a separate setting, lowest first.
-///
-/// Antigravity encodes effort in the model identifier itself (for example `gemini-4-neon-high`),
-/// so it exposes no separate effort levels.
-pub fn provider_effort_levels(provider: ProviderKind) -> &'static [&'static str] {
-    match provider {
-        ProviderKind::Claude => &CLAUDE_EFFORT_LEVELS,
-        ProviderKind::Codex => &CODEX_EFFORT_LEVELS,
-        ProviderKind::Antigravity => &[],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{fs, path::PathBuf};

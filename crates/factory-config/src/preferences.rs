@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use factory_module_api::settings::SelectChoice;
 use factory_secrets::SecretsSettings;
 
 use crate::bruk_home::BrukHome;
@@ -125,6 +126,10 @@ pub struct AgentAccount {
     /// saved, so a newer module's list replaces them.
     #[serde(skip)]
     pub available_models: Vec<ClaudeModelOption>,
+    /// The reasoning effort levels the agent's settings page offered at its last check, for the
+    /// agent's pickers. Never saved, like the models.
+    #[serde(skip)]
+    pub available_efforts: Vec<SelectChoice>,
     #[serde(default)]
     pub used_by_projects: Vec<String>,
 }
@@ -137,9 +142,18 @@ impl AgentAccount {
             provider,
             display_name: provider.label().to_owned(),
             available_models: Vec::new(),
+            available_efforts: Vec::new(),
             used_by_projects: Vec::new(),
         }
     }
+}
+
+/// Effort levels by value and name, for the sample agents.
+fn sample_efforts(levels: &[(&str, &str)]) -> Vec<SelectChoice> {
+    levels
+        .iter()
+        .map(|(value, label)| SelectChoice::new(*value, *label))
+        .collect()
 }
 
 /// General startup and workflow behavior preferences.
@@ -597,6 +611,14 @@ impl AppPreferences {
                         description: "Fastest for quick answers".to_owned(),
                     },
                 ],
+                available_efforts: sample_efforts(&[
+                    ("default", "Default"),
+                    ("low", "Low"),
+                    ("medium", "Medium"),
+                    ("high", "High"),
+                    ("xhigh", "Extra high"),
+                    ("max", "Max"),
+                ]),
                 used_by_projects: vec![
                     "api-gateway".to_owned(),
                     "marketing-site".to_owned(),
@@ -633,6 +655,14 @@ impl AppPreferences {
                         description: "Fast and affordable model for easier tasks.".to_owned(),
                     },
                 ],
+                available_efforts: sample_efforts(&[
+                    ("low", "low"),
+                    ("medium", "medium"),
+                    ("high", "high"),
+                    ("xhigh", "xhigh"),
+                    ("max", "max"),
+                    ("ultra", "ultra"),
+                ]),
                 used_by_projects: vec!["api-gateway".to_owned(), "mobile-app".to_owned()],
                 ..AgentAccount::new(ProviderKind::Codex)
             }),
@@ -651,6 +681,12 @@ impl AppPreferences {
                         description: String::new(),
                     },
                 ],
+                available_efforts: sample_efforts(&[
+                    ("low", "Low"),
+                    ("medium", "Medium"),
+                    ("high", "High"),
+                    ("extra_high", "Extra high"),
+                ]),
                 used_by_projects: vec!["marketing-site".to_owned()],
                 ..AgentAccount::new(ProviderKind::Antigravity)
             }),
@@ -722,6 +758,13 @@ impl AppPreferences {
     ) {
         if let Some(account) = self.agent_account_mut(provider) {
             account.available_models = models;
+        }
+    }
+
+    /// Puts the effort levels an agent's settings page offers in its pickers. They aren't saved.
+    pub fn set_agent_module_efforts(&mut self, provider: ProviderKind, efforts: Vec<SelectChoice>) {
+        if let Some(account) = self.agent_account_mut(provider) {
+            account.available_efforts = efforts;
         }
     }
 
@@ -1083,8 +1126,17 @@ mod tests {
                 description: String::new(),
             }],
         );
+        prefs.set_agent_module_efforts(
+            ProviderKind::Codex,
+            sample_efforts(&[("low", "low"), ("high", "high")]),
+        );
         prefs.add_agent_account(ProviderKind::Codex);
         assert_eq!(prefs.codex.as_ref().unwrap().available_models.len(), 1);
+        assert_eq!(prefs.codex.as_ref().unwrap().available_efforts.len(), 2);
+        // Like the models, the levels come from the module at each check, so they aren't saved.
+        let saved: AppPreferences =
+            serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
+        assert!(saved.codex.as_ref().unwrap().available_efforts.is_empty());
 
         // Removing one selects the first agent left, and none once all are gone.
         assert_eq!(

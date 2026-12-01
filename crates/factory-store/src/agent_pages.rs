@@ -10,7 +10,8 @@
 //! the UI thread. Status checks (BRUK-37) go through the host's `refresh_status`, whose sequence
 //! numbers drop an answer that a newer check overtook. An agent is checked at launch, when its
 //! page opens, on Check Again, and after installs, sign-ins and settings changes. What each check finds is kept in Preferences for the agent's row, and the
-//! models it lists fill the agent's pickers. Installs and sign-ins are followed while they run:
+//! models it lists and the effort levels its settings page offers fill the agent's pickers.
+//! Installs and sign-ins are followed while they run:
 //! their progress, the page to sign in at and the device code are read every quarter second.
 //! Pages are kept in a signal of their own, so following an install doesn't draw the rest of the
 //! app again.
@@ -34,7 +35,7 @@ use factory_module_api::{
 };
 use factory_modules::{
     BrowserOpener, HOST_START_LIMIT, HostError, HostState, HostWaitError, ModuleHost,
-    STARTING_AGENTS, SignInProgress,
+    STARTING_AGENTS, SignInProgress, effort_choices,
 };
 use factory_types::{ClaudeModelOption, ProviderKind};
 use nsh_core::prelude::*;
@@ -314,7 +315,7 @@ fn check_when_host_starts(provider: ProviderKind, waited: Duration) {
             AgentModuleCheck::CheckFailed {
                 message: HostWaitError::TimedOut(HOST_START_LIMIT).to_string(),
             },
-            None,
+            Offered::default(),
             false,
         ),
         _ => refresh_agent_module_status(provider),
@@ -328,7 +329,7 @@ fn check_status(provider: ProviderKind, explicit: bool) {
             record_check(
                 provider,
                 AgentModuleCheck::CheckFailed { message: reason },
-                None,
+                Offered::default(),
                 explicit,
             );
             if explicit {
@@ -356,23 +357,36 @@ fn check_status(provider: ProviderKind, explicit: bool) {
     in_background(
         move || {
             let (answer, answered) = mpsc::channel();
-            match host.refresh_status(slug, move |status| drop(answer.send(status))) {
+            let status = match host.refresh_status(slug, move |status| drop(answer.send(status))) {
                 // No answer means a newer check overtook this one; the newer one's is shown.
                 Ok(_) => answered.recv().ok(),
                 Err(err) => Some(Err(err)),
-            }
+            };
+            // The effort levels its settings page offers, for the agent's pickers (BRUK-98).
+            let efforts = match &status {
+                Some(Ok(_)) => host
+                    .settings_schema(slug)
+                    .ok()
+                    .map(|schema| effort_choices(&schema)),
+                _ => None,
+            };
+            (status, efforts)
         },
-        move |answer| {
+        move |(answer, efforts)| {
             if let Some(status) = answer {
-                apply_status(provider, status);
+                apply_status(provider, status, efforts);
             }
         },
     );
 }
 
 /// Shows a check's answer on the page, saying what it found when the user asked for it, and keeps
-/// it for the agent's row.
-fn apply_status(provider: ProviderKind, status: Result<AgentStatus, HostError>) {
+/// it for the agent's row, with the effort levels its settings page offers.
+fn apply_status(
+    provider: ProviderKind,
+    status: Result<AgentStatus, HostError>,
+    efforts: Option<Vec<SelectChoice>>,
+) {
     let mut explicit = false;
     update_page(provider, |page| {
         page.checking_status = false;
@@ -395,7 +409,20 @@ fn apply_status(provider: ProviderKind, status: Result<AgentStatus, HostError>) 
         .as_ref()
         .ok()
         .map(|status| model_options(&status.available_models));
-    record_check(provider, module_check(&status), models, explicit);
+    record_check(
+        provider,
+        module_check(&status),
+        Offered { models, efforts },
+        explicit,
+    );
+}
+
+/// The models and effort levels a check found the agent offers, for its pickers; `None` keeps
+/// what the pickers have.
+#[derive(Default)]
+struct Offered {
+    models: Option<Vec<ClaudeModelOption>>,
+    efforts: Option<Vec<SelectChoice>>,
 }
 
 /// What a check the user asked for says it found: feedback when the agent can run, an error when
@@ -470,22 +497,20 @@ fn model_options(models: &[SelectChoice]) -> Vec<ClaudeModelOption> {
 }
 
 /// Keeps what a check found in Preferences, for the agent's row and the next launch, and puts the
-/// models the module listed in the agent's pickers. It is saved when it changed, and after every
-/// check the user asked for.
-fn record_check(
-    provider: ProviderKind,
-    check: AgentModuleCheck,
-    models: Option<Vec<ClaudeModelOption>>,
-    explicit: bool,
-) {
+/// models the module listed and the effort levels its settings page offers in the agent's
+/// pickers. It is saved when it changed, and after every check the user asked for.
+fn record_check(provider: ProviderKind, check: AgentModuleCheck, offered: Offered, explicit: bool) {
     let slug = provider.slug();
+    let Offered { models, efforts } = offered;
     let differs = state().with_untracked(|s| {
         let prefs = &s.preferences;
+        let account = prefs.agent_account_for(provider);
         prefs.agent_modules.last_check(slug) != Some(&check)
             || models.as_ref().is_some_and(|models| {
-                prefs
-                    .agent_account_for(provider)
-                    .is_some_and(|account| &account.available_models != models)
+                account.is_some_and(|account| &account.available_models != models)
+            })
+            || efforts.as_ref().is_some_and(|efforts| {
+                account.is_some_and(|account| &account.available_efforts != efforts)
             })
     });
     if !differs && !explicit {
@@ -495,6 +520,9 @@ fn record_check(
         let changed = s.preferences.agent_modules.record_check(slug, check);
         if let Some(models) = models {
             s.preferences.set_agent_module_models(provider, models);
+        }
+        if let Some(efforts) = efforts {
+            s.preferences.set_agent_module_efforts(provider, efforts);
         }
         if changed || explicit {
             s.persist_preferences();

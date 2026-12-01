@@ -37,6 +37,7 @@ use crate::{
         PermissionAnswer, PermissionBroker, PermissionPrompt, PermissionPrompter, PromptSettled,
         wait_label,
     },
+    effort,
     environment::SessionEnvLease,
     host::{LoadedAgent, guard},
     lock,
@@ -1106,7 +1107,9 @@ impl ModuleHost {
     ///   with a warning (BRUK-93);
     /// - for a workspace-write session with an agent that has no command sandbox, warns when the
     ///   project's policy denies sandbox escapes, since every command the agent asks to run counts
-    ///   as one (BRUK-93).
+    ///   as one (BRUK-93);
+    /// - moves a reasoning effort the agent's settings page doesn't offer to the nearest level it
+    ///   does, with a warning (BRUK-98).
     ///
     /// `cancel` covers starting up; each prompt gets its own token.
     pub fn open_session(
@@ -1246,7 +1249,9 @@ impl ModuleHost {
         start.resume_session_id = request.resume_session_id.clone();
         start.replay_history = request.replay_history;
         start.timeout_secs = request.timeout_secs;
-        self.apply_settings_defaults(&agent, request.project_id, &mut start);
+        for warning in self.apply_settings_defaults(&agent, request.project_id, &mut start) {
+            callbacks.emit(AgentEvent::warning(warning));
+        }
         lock(&callbacks.state).model = start.model.clone();
 
         let opened = guard("starting a session", || {
@@ -1297,28 +1302,57 @@ impl ModuleHost {
 
     /// Fills what `start` leaves unset from the agent's settings page: fields with a session
     /// option key, project values over global ones over the fields' defaults.
+    ///
+    /// The reasoning effort, whether the step or chat chose it or the page did, has to be one of
+    /// the levels the page offers (BRUK-98): another moves to the nearest one, or is left to the
+    /// agent's default when Bruk can't tell which that is. Returns a warning for each.
     fn apply_settings_defaults(
         &self,
         agent: &LoadedAgent,
         project_id: Option<u64>,
         start: &mut SessionStartRequest,
-    ) {
+    ) -> Vec<String> {
         let schema = match guard("describing its settings", || {
             agent.provider.settings_schema(&agent.ctx)
         })
         .and_then(|result| result)
         {
             Ok(schema) if !schema.is_empty() => schema,
-            Ok(_) => return,
+            Ok(_) => return Vec::new(),
             Err(err) => {
                 log::warn!(
                     target: "bruk::modules",
                     "agent={} settings.schema_failed error={err}",
                     agent.descriptor.id
                 );
-                return;
+                return Vec::new();
             }
         };
+        let levels = match effort::effort_field_choices(&schema) {
+            Some((choices, false)) => Some(choices.to_vec()),
+            _ => None,
+        };
+        let mut warnings = Vec::new();
+        let mut fit = |effort: &mut Option<String>| {
+            let (Some(levels), Some(wanted)) = (levels.as_deref(), effort.take()) else {
+                return;
+            };
+            let (fitted, warning) =
+                effort::fit_session_effort(&agent.descriptor.name, levels, wanted.clone());
+            if let Some(warning) = warning {
+                log::info!(
+                    target: "bruk::modules",
+                    "agent={} effort.not_offered wanted={wanted} using={}",
+                    agent.descriptor.id,
+                    fitted.as_deref().unwrap_or("default")
+                );
+                warnings.push(warning);
+            }
+            *effort = fitted;
+        };
+        // What the step or chat chose; one Bruk can't place gives way to the page's.
+        fit(&mut start.reasoning_effort);
+        let chosen_effort = start.reasoning_effort.is_some();
         let load = |scope| {
             self.shared
                 .settings
@@ -1348,7 +1382,7 @@ impl ModuleHost {
                         start.model = text.map(str::to_owned);
                     }
                 }
-                "reasoning_effort" => {
+                effort::EFFORT_OPTION => {
                     if start.reasoning_effort.is_none() {
                         start.reasoning_effort = text.map(str::to_owned);
                     }
@@ -1358,5 +1392,10 @@ impl ModuleHost {
                 }
             }
         }
+        // A level saved on the page that a newer module no longer offers.
+        if !chosen_effort {
+            fit(&mut start.reasoning_effort);
+        }
+        warnings
     }
 }

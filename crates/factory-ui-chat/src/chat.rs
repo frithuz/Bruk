@@ -465,6 +465,7 @@ fn provider_and_model_card() -> impl IntoElement {
                 .border_color(palette::divider_color())
                 .bg(palette::card_inset_bg())
                 .child(dynamic(|| {
+                    // Only agents whose settings page offers effort levels get the picker.
                     let has_effort = !store::chat_effort_options().is_empty();
                     if has_effort {
                         view()
@@ -490,15 +491,9 @@ fn provider_and_model_card() -> impl IntoElement {
                             .into_element()
                     } else {
                         view()
-                            .gap(px(5.0))
+                            .gap(px(4.0))
                             .child(setup_field_label("Model"))
                             .child(model_picker())
-                            .child(
-                                text("Effort is determined by the selected Antigravity model.")
-                                    .test_id("chat-new-effort-note")
-                                    .text_size(px(11.0))
-                                    .text_color(palette::text_muted()),
-                            )
                             .into_element()
                     }
                 })),
@@ -910,8 +905,8 @@ fn effort_picker() -> impl IntoElement {
                 DEFAULT_EFFORT_VALUE,
                 format!("Default ({})", store::chat_default_effort_label()),
             )];
-            for level in store::chat_effort_options() {
-                items.push(SelectItem::new(level, effort_label(level)));
+            for (value, name) in store::chat_effort_options() {
+                items.push(SelectItem::new(value, name));
             }
             items
         })
@@ -938,18 +933,9 @@ fn effort_picker() -> impl IntoElement {
         }))
 }
 
-/// "xhigh" → "Extra high", "low" → "Low".
+/// How `level` reads for the next new chat's agent: the name its settings page gives it.
 fn effort_label(level: &str) -> String {
-    match level {
-        "xhigh" => "Extra high".to_owned(),
-        other => {
-            let mut chars = other.chars();
-            match chars.next() {
-                Some(first) => first.to_uppercase().chain(chars).collect(),
-                None => String::new(),
-            }
-        }
-    }
+    store::effort_label(store::chat_new_provider(), level)
 }
 
 fn sandbox_field_picker(
@@ -2169,7 +2155,10 @@ fn chat_meta_line(meta: &ActiveChatMeta) -> String {
         parts.push(model.clone());
     }
     if let Some(effort) = meta.reasoning_effort.as_ref() {
-        parts.push(format!("{} effort", effort_label(effort)));
+        parts.push(format!(
+            "{} effort",
+            store::effort_label(meta.provider, effort)
+        ));
     }
     parts.push(match meta.message_count {
         1 => "1 message".to_owned(),

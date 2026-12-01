@@ -23,7 +23,7 @@ use factory_module_api::{
         UsageReport, UsageScope, WorkspaceSideEffects,
     },
     services::{PipedProcess, ProcessEnvMode, ProcessSpec, SettingsScope},
-    settings::{Field, FieldKind, SettingsMap, SettingsSchema, SettingsSection},
+    settings::{Field, FieldKind, SelectChoice, SettingsMap, SettingsSchema, SettingsSection},
 };
 use factory_types::{McpOrigin, ProjectMcpFile};
 use serde_json::json;
@@ -670,6 +670,104 @@ fn settings_fill_what_the_request_leaves_unset() {
     assert_eq!(starts[1].config_overrides["speed"], "slow");
     assert_eq!(starts[2].model.as_deref(), Some("chosen"));
     assert_eq!(starts[2].config_overrides["speed"], "step");
+}
+
+#[test]
+fn an_effort_the_agent_doesnt_offer_moves_to_the_nearest_level_it_does() {
+    let mut agent = FakeAgent::new(
+        "fake",
+        AgentCapabilities::new().with_command_sandbox(true),
+        Arc::new(end_turn),
+    );
+    agent.schema = SettingsSchema::new().with_section(
+        SettingsSection::new("defaults", "Defaults").with_item(
+            Field::new(
+                "effort",
+                "Effort",
+                FieldKind::choice(
+                    ["low", "medium", "high", "xhigh"].map(|level| SelectChoice::new(level, level)),
+                ),
+            )
+            .with_session_option_key("reasoning_effort"),
+        ),
+    );
+    let f = host_with(agent);
+    let warnings = |events: &Mutex<Vec<AgentEvent>>| -> Vec<String> {
+        lock(events)
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Warning { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let with_effort =
+        |effort: &str| request(&f, SandboxMode::WorkspaceWrite).with_reasoning_effort(effort);
+
+    // Offered: passed on as the agent writes it, without a word.
+    let (_offered, offered) = open(&f, with_effort("High"));
+    // Codex's old `minimal`, and Claude's `max`, which this agent doesn't have.
+    let (_minimal, minimal) = open(&f, with_effort("minimal"));
+    let (_max, max) = open(&f, with_effort("max"));
+    // One Bruk can't place gives way to the settings page's, or the agent's own default.
+    let (_unknown, unknown) = open(&f, with_effort("turbo"));
+    f.host
+        .save_settings(
+            "fake",
+            SettingsScope::Global,
+            &[("effort".to_owned(), json!("medium"))]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+    let (_page, _) = open(&f, with_effort("turbo"));
+    // A level saved on the page that the module no longer offers.
+    f.host
+        .shared
+        .settings
+        .save(
+            &ModuleId::from_static("bruk.fake"),
+            SettingsScope::Global,
+            &[("effort".to_owned(), json!("minimal"))]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+    let (_stale, stale) = open(&f, request(&f, SandboxMode::WorkspaceWrite));
+
+    let efforts: Vec<Option<String>> = lock(&f.agent.starts)
+        .iter()
+        .map(|start| start.reasoning_effort.clone())
+        .collect();
+    assert_eq!(
+        efforts,
+        [
+            Some("high".to_owned()),
+            Some("low".to_owned()),
+            Some("xhigh".to_owned()),
+            None,
+            Some("medium".to_owned()),
+            Some("low".to_owned()),
+        ]
+    );
+    assert!(warnings(&offered).is_empty(), "{:?}", warnings(&offered));
+    assert_eq!(
+        warnings(&minimal),
+        [
+            "Fake doesn't offer the `minimal` effort level, so this session uses `low`, the nearest one it does."
+        ]
+    );
+    assert_eq!(
+        warnings(&max),
+        [
+            "Fake doesn't offer the `max` effort level, so this session uses `xhigh`, the nearest one it does."
+        ]
+    );
+    assert_eq!(
+        warnings(&unknown),
+        ["Fake doesn't offer the `turbo` effort level, so this session uses its default effort."]
+    );
+    assert_eq!(warnings(&stale).len(), 1, "{:?}", warnings(&stale));
 }
 
 #[test]

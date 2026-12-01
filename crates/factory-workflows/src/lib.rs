@@ -26,7 +26,7 @@ pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepO
 pub use shell_safety::{ShellStepProblem, shell_step_problems, shell_step_problems_with_catalog};
 pub use step_context::{
     StepContextBundle, StepContextError, SubagentContextSpec, TemplateContext, TemplateRef,
-    compile_step_context, default_step_runtime_dir, provider_effort_levels,
+    compile_step_context, default_step_runtime_dir,
 };
 pub use workflow_editor::{
     EditorFallbackStep, EditorLoopBlock, EditorNode, EditorRevision, EditorSelection, EditorStep,

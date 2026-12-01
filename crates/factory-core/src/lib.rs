@@ -123,7 +123,7 @@ pub use secrets::{
 };
 pub use step_context::{
     StepContextBundle, StepContextError, SubagentContextSpec, TemplateContext,
-    compile_step_context, default_step_runtime_dir, provider_effort_levels,
+    compile_step_context, default_step_runtime_dir,
 };
 pub use storage::{PersistedChatUsage, PersistedWorkflowRun, ProjectDatabase, StorageError};
 pub use work_queue::{

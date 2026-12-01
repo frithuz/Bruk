@@ -106,6 +106,7 @@ struct OpenedSession {
     additional_dirs: Vec<PathBuf>,
     /// The earlier session it reopens.
     resumed: Option<String>,
+    reasoning_effort: Option<String>,
 }
 
 type Script = Arc<dyn Fn(&Turn<'_>) -> PromptOutcome + Send + Sync>;
@@ -305,6 +306,25 @@ impl AgentProvider for FakeAgent {
 
     fn settings_schema(&self, _ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
         let detected = format!("v22.{}.0", self.0.state().redetected);
+        // Antigravity's thinking levels, or Claude's efforts.
+        let efforts: &[(&str, &str)] = if self.0.agent().0 == "antigravity" {
+            &[
+                ("low", "Low"),
+                ("medium", "Medium"),
+                ("high", "High"),
+                ("extra_high", "Extra high"),
+            ]
+        } else {
+            &[
+                ("low", "Low"),
+                ("high", "High"),
+                ("xhigh", "Extra high"),
+                ("max", "Maximum"),
+            ]
+        };
+        let efforts = efforts
+            .iter()
+            .map(|(value, label)| SelectChoice::new(*value, *label));
         Ok(SettingsSchema::new()
             .with_section(
                 SettingsSection::new("defaults", "Defaults")
@@ -325,6 +345,10 @@ impl AgentProvider for FakeAgent {
                         )
                         .with_default("opus")
                         .with_session_option_key("model"),
+                    )
+                    .with_item(
+                        Field::new("effort", "Effort", FieldKind::choice(efforts))
+                            .with_session_option_key("reasoning_effort"),
                     )
                     .with_item(
                         Field::new("fast", "Fast mode", FieldKind::Bool)
@@ -534,6 +558,7 @@ impl AgentProvider for FakeAgent {
             working_dir: request.working_dir.clone(),
             additional_dirs: request.additional_dirs.clone(),
             resumed: request.resume_session_id.clone(),
+            reasoning_effort: request.reasoning_effort.clone(),
         });
         Ok(Arc::new(FakeChatSession {
             fake: self.0.clone(),
@@ -2315,18 +2340,26 @@ fn antigravity_chats_stream_live_context_and_token_use() {
     }
     assert!(!app.screen().matches("id:chat-new-provider-codex").unwrap());
 
-    // Antigravity's models carry their own effort, so the Effort picker goes.
-    press_until(
-        &mut app,
-        "id:chat-new-provider-antigravity",
-        "id:chat-new-effort-note",
-    );
+    // The Effort picker offers the levels Claude's settings page has.
+    press_until(&mut app, "id:chat-new-effort", "role:option[Maximum]");
+    assert!(!app.screen().matches("role:option[Medium]").unwrap());
+    app.press("role:option[Maximum]").unwrap();
+    app.wait_for_gone("role:option[Maximum]", WAIT).unwrap();
+    assert!(app.screen().shows("Maximum"));
+
+    // Antigravity's are its thinking levels; the effort picked for Claude goes with it.
+    for _ in 0..5 {
+        app.press("id:chat-new-provider-antigravity").unwrap();
+        if app.wait_for_gone("Maximum", Duration::from_secs(1)).is_ok() {
+            break;
+        }
+    }
+    app.wait_for_gone("Maximum", WAIT).unwrap();
     assert!(app.screen().matches("id:chat-new-model").unwrap());
-    assert!(!app.screen().matches("id:chat-new-effort").unwrap());
-    assert!(
-        app.screen()
-            .shows("Effort is determined by the selected Antigravity model.")
-    );
+    press_until(&mut app, "id:chat-new-effort", "role:option[Medium]");
+    assert!(!app.screen().matches("role:option[Maximum]").unwrap());
+    app.press("role:option[Extra high]").unwrap();
+    app.wait_for_gone("role:option[Medium]", WAIT).unwrap();
 
     // The first turn reports a window of 4.2K of 1M tokens, and 1,234 tokens used.
     app.type_text("id:chat-composer-input", "First turn")
@@ -2356,7 +2389,17 @@ fn antigravity_chats_stream_live_context_and_token_use() {
     app.wait_for("14,409").unwrap();
     app.wait_for("4.2K / 1M").unwrap();
 
-    // Both turns went to Antigravity's module, none to Claude's.
+    // Both turns went to Antigravity's module, none to Claude's, at the level picked.
     assert_eq!(antigravity.prompt_texts(), ["First turn", "Second turn"]);
     assert!(claude.state().prompts.is_empty());
+    let efforts: Vec<Option<String>> = antigravity
+        .state()
+        .sessions
+        .iter()
+        .map(|session| session.reasoning_effort.clone())
+        .collect();
+    assert!(
+        !efforts.is_empty() && efforts.iter().all(|e| e.as_deref() == Some("extra_high")),
+        "{efforts:?}"
+    );
 }

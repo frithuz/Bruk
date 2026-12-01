@@ -574,7 +574,10 @@ it needs UI code in the module: a new agent module gets its page from its schema
 Bruk stores the values through the module's `SettingsStore` (ask for `Capability::Settings`), so
 the module reads them with `ctx.settings().load(..)`. A field with a `session_option_key` (`model`, `reasoning_effort`,
 `mode`, ...) is the default that a workflow step or a chat can override for one session; Bruk puts
-the result in the `SessionStartRequest`. `SettingsSchema::validate` checks a schema and
+the result in the `SessionStartRequest`. Make the `reasoning_effort` field a choice: its options
+are the effort levels Bruk's pickers offer for the agent, and a level a step, chat or older page
+asks for that isn't one of them moves to the nearest one (`minimal` to `low`, say), or to the
+agent's default when Bruk can't place it, with a warning in the session. `SettingsSchema::validate` checks a schema and
 `check_values` checks values against it; call both in the module's tests.
 
 ### Sessions
@@ -964,7 +967,9 @@ modules from outside Bruk:
   `user_checkout_warning` doesn't start in someone's own checkout until they have seen it.
 - **Sessions.** The host fills in the MCP servers' `${VAR}`s from the session's environment and
   leaves out servers the agent can't start (with a warning). Model, effort and other options a step
-  or chat doesn't set come from the agent's settings page, project values over global ones. Stop
+  or chat doesn't set come from the agent's settings page, project values over global ones. An
+  effort the page's `reasoning_effort` choice doesn't offer moves to the nearest level it does,
+  with a warning. Stop
   calls `AgentSession::cancel`, and if the turn hasn't ended after a grace period, the host stops
   every process the module started with the session's environment; closing a session stops them
   too.

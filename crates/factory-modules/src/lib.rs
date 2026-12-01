@@ -42,6 +42,7 @@
 
 mod approval;
 mod builtin;
+mod effort;
 mod environment;
 mod error;
 mod gate;
@@ -73,6 +74,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub use approval::{PermissionAnswer, PermissionPrompt, PermissionPrompter, PromptSettled};
 pub use builtin::builtin_modules;
+pub use effort::{EFFORT_OPTION, EffortFit, effort_choices, fit_effort};
 pub use environment::SessionEnvironment;
 pub use error::HostError;
 pub use host::{AgentInfo, ModuleFailure, ModuleHost, ModuleHostConfig};

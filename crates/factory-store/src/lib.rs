@@ -58,6 +58,7 @@ use factory_machines::{
     CoreUpdatePolicy, MachineAgentKind, MachinePlatform, MachineRecord, MachinesFleet,
     NewMachineDraft,
 };
+use factory_module_api::settings::SelectChoice;
 use factory_runner::{
     GateDecision, PermissionAnswer, PermissionPrompt, RunControlHandle, RunnerEvent,
     WorkflowRunRequest, apply_runner_event_to_view_data, budget_reached_title, spawn_workflow_run,
@@ -87,7 +88,7 @@ use factory_workflows::{
     RecentRunStatus, RunDetailTab, RunExecutionState, RunOutcomeDot, SkillDef, StepTypeKind,
     ValidationReport, WorkflowDef, WorkflowEditorDocument, WorkflowNodeDef, WorkflowRecentRun,
     WorkflowRunViewData, WorkflowTemplateKind, WorkflowTriggersDef, WorkflowsFilter, WorkflowsSort,
-    provider_effort_levels, sync_project_workflows_from_catalog,
+    sync_project_workflows_from_catalog,
 };
 use secrecy::{ExposeSecret, SecretString};
 
@@ -3676,11 +3677,39 @@ impl AppState {
             .unwrap_or_default()
     }
 
-    /// The picked effort, while the new chat's provider takes it.
+    /// The effort levels `provider`'s settings page offered at its module's last check.
+    fn effort_levels(&self, provider: ProviderKind) -> &[SelectChoice] {
+        self.preferences
+            .agent_account_for(provider)
+            .map(|account| account.available_efforts.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// The picked effort, while the new chat's agent offers it.
     fn resolved_chat_new_effort(&self) -> Option<String> {
-        self.chat_new_effort.clone().filter(|e| {
-            provider_effort_levels(self.resolved_chat_new_provider()).contains(&e.as_str())
-        })
+        let levels = self.effort_levels(self.resolved_chat_new_provider());
+        self.chat_new_effort
+            .clone()
+            .filter(|e| levels.iter().any(|level| level.value == *e))
+    }
+
+    /// Effort levels the next new chat's agent offers, as `(value, name)` in its settings page's
+    /// order. Its own `default` level isn't listed: the picker's Default stands for it.
+    fn chat_effort_options(&self) -> Vec<(String, String)> {
+        self.effort_levels(self.resolved_chat_new_provider())
+            .iter()
+            .filter(|level| level.value != AGENT_DEFAULT_EFFORT)
+            .map(|level| (level.value.clone(), effort_name(level)))
+            .collect()
+    }
+
+    /// How `level` reads for `provider`: the name its settings page gives it, or the level
+    /// itself tidied up.
+    fn effort_label(&self, provider: ProviderKind, level: &str) -> String {
+        self.effort_levels(provider)
+            .iter()
+            .find(|choice| choice.value == level)
+            .map_or_else(|| tidy_effort_level(level), effort_name)
     }
 
     /// Sets the provider for the next new chat; a model or effort picked for another provider
@@ -4464,9 +4493,45 @@ pub fn set_chat_new_model(model: Option<String>) {
     state().update(|s| s.chat_new_model = model.filter(|m| !m.trim().is_empty()));
 }
 
-/// Effort levels the next new chat's provider takes, lowest first.
-pub fn chat_effort_options() -> Vec<&'static str> {
-    state().with(|s| provider_effort_levels(s.resolved_chat_new_provider()).to_vec())
+/// Effort levels the next new chat's agent offers, as `(value, name)`: the ones its settings page
+/// offered at its module's last check, in the page's order.
+pub fn chat_effort_options() -> Vec<(String, String)> {
+    state().with(AppState::chat_effort_options)
+}
+
+/// How an effort level reads for `provider`: the name its settings page gives it (`"Extra
+/// high"`), or the level itself tidied up when the page doesn't list it or names it by its value.
+pub fn effort_label(provider: ProviderKind, level: &str) -> String {
+    state().with(|s| s.effort_label(provider, level))
+}
+
+/// The effort level Claude's settings page offers for "Claude decides", which the new chat's
+/// picker leaves out since its own Default entry covers it.
+const AGENT_DEFAULT_EFFORT: &str = "default";
+
+/// An effort level's name: its label on the settings page, unless that is just the value.
+fn effort_name(level: &SelectChoice) -> String {
+    let label = level.label.trim();
+    if label.is_empty() || label == level.value {
+        tidy_effort_level(&level.value)
+    } else {
+        label.to_owned()
+    }
+}
+
+/// "xhigh" and "extra_high" → "Extra high", "low" → "Low".
+fn tidy_effort_level(level: &str) -> String {
+    match level {
+        "xhigh" | "extra_high" => "Extra high".to_owned(),
+        other => {
+            let words = other.replace(['_', '-'], " ");
+            let mut chars = words.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        }
+    }
 }
 
 /// What the next new chat uses when no effort is picked: its agent's, or the provider's.
@@ -13983,6 +14048,83 @@ mod tests {
         chat.status = ChatSessionStatus::Idle;
         chat.push_user_message("Next", 2);
         assert_eq!(offer(&s, 1), None);
+    }
+
+    #[test]
+    fn a_new_chat_offers_the_effort_levels_its_agents_settings_page_has() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let mut s = AppState::from_database_result_with_path(
+            ProjectDatabase::open(&db_path),
+            Some(BrukHome::with_database_path(&db_path)),
+            PathLookup::ExplicitPath(OsString::new()),
+            Arc::new(MemoryStore::new()),
+            Vec::new(),
+        );
+        let levels = |pairs: &[(&str, &str)]| -> Vec<SelectChoice> {
+            pairs
+                .iter()
+                .map(|(value, label)| SelectChoice::new(*value, *label))
+                .collect()
+        };
+        let options = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(value, name)| ((*value).to_owned(), (*name).to_owned()))
+                .collect()
+        };
+        for provider in ProviderKind::ALL {
+            s.preferences.add_agent_account(*provider);
+        }
+        s.preferences.set_agent_module_efforts(
+            ProviderKind::Claude,
+            levels(&[("default", "Default"), ("low", "Low"), ("max", "Max")]),
+        );
+        s.preferences.set_agent_module_efforts(
+            ProviderKind::Codex,
+            levels(&[("low", "low"), ("xhigh", "xhigh"), ("ultra", "ultra")]),
+        );
+        s.preferences.set_agent_module_efforts(
+            ProviderKind::Antigravity,
+            levels(&[("low", "Low"), ("extra_high", "Extra high")]),
+        );
+
+        // Claude's own `default` is what the picker's Default entry already stands for.
+        s.choose_chat_new_provider(ProviderKind::Claude);
+        assert_eq!(
+            s.chat_effort_options(),
+            options(&[("low", "Low"), ("max", "Max")])
+        );
+        s.chat_new_effort = Some("max".to_owned());
+        assert_eq!(s.resolved_chat_new_effort().as_deref(), Some("max"));
+
+        // Codex names its levels by their values, which read tidied up; the CLI's `minimal` is
+        // gone, and `max` and `ultra` are there.
+        s.choose_chat_new_provider(ProviderKind::Codex);
+        assert_eq!(s.resolved_chat_new_effort(), None);
+        assert_eq!(
+            s.chat_effort_options(),
+            options(&[("low", "Low"), ("xhigh", "Extra high"), ("ultra", "Ultra")])
+        );
+        s.chat_new_effort = Some("minimal".to_owned());
+        assert_eq!(s.resolved_chat_new_effort(), None);
+        assert_eq!(s.effort_label(ProviderKind::Codex, "minimal"), "Minimal");
+
+        // Antigravity's thinking levels.
+        s.choose_chat_new_provider(ProviderKind::Antigravity);
+        assert_eq!(
+            s.chat_effort_options(),
+            options(&[("low", "Low"), ("extra_high", "Extra high")])
+        );
+        assert_eq!(
+            s.effort_label(ProviderKind::Antigravity, "extra_high"),
+            "Extra high"
+        );
+
+        // Until its module has been checked, an agent offers none.
+        s.preferences
+            .set_agent_module_efforts(ProviderKind::Antigravity, Vec::new());
+        assert!(s.chat_effort_options().is_empty());
     }
 
     #[test]
