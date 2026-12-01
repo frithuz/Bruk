@@ -34,8 +34,10 @@ jobs:
       contents: read
     outputs:
       run_domain_test: ${{ steps.scope.outputs.run_domain_test }}
+      run_macos_clippy: ${{ steps.scope.outputs.run_macos_clippy }}
       run_macos_test: ${{ steps.scope.outputs.run_macos_test }}
       domain_test_args: ${{ steps.scope.outputs.domain_test_args }}
+      macos_clippy_args: ${{ steps.scope.outputs.macos_clippy_args }}
       macos_test_args: ${{ steps.scope.outputs.macos_test_args }}
     steps:
       - name: Checkout repository
@@ -100,13 +102,16 @@ jobs:
         if: always() && env.RUSTC_WRAPPER == 'sccache'
         run: sccache --show-stats
 
-  test-macos:
-    name: Test (macos-26)
+  macos:
+    name: Clippy and Test (macos-26)
     needs: [plan]
-    if: needs.plan.outputs.run_macos_test == 'true'
+    # Clippy and the tests share one macOS job. GitHub's macOS arm64 runners are
+    # short of capacity, and a job that no runner picks up within 15 minutes fails
+    # the whole run, so each push and pull request asks for as few as it can.
+    if: needs.plan.outputs.run_macos_clippy == 'true' || needs.plan.outputs.run_macos_test == 'true'
     runs-on: macos-26
     environment: ${{ github.event_name != 'pull_request' && inputs.cache_write && 'CI Cache Write' || 'CI Cache Read' }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
@@ -116,13 +121,27 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust, nextest, and sccache
+        id: setup
         uses: $/.github/actions/setup-rust
         with:
           pnpr-token: ${{ secrets.PNPR_TOKEN }}
           sccache-rw-mode: ${{ github.event_name != 'pull_request' && inputs.cache_write && 'READ_WRITE' || 'READ_ONLY' }}
           install-nextest: "true"
 
+      - name: Run Clippy
+        if: needs.plan.outputs.run_macos_clippy == 'true'
+        env:
+          CARGO_ARGS: ${{ needs.plan.outputs.macos_clippy_args }}
+        run: |
+          read -r -a cargo_args <<< "$CARGO_ARGS"
+          cargo clippy "${cargo_args[@]}" --all-targets --locked -- -D warnings
+
       - name: Run automated tests
+        # Also after Clippy fails, so one run reports both.
+        if: >-
+          !cancelled() &&
+          steps.setup.outcome == 'success' &&
+          needs.plan.outputs.run_macos_test == 'true'
         env:
           CARGO_ARGS: ${{ needs.plan.outputs.macos_test_args }}
         run: |

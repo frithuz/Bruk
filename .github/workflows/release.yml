@@ -62,18 +62,8 @@ jobs:
 
   check-release:
     name: Check release
-    needs: [lint, test]
-    # Lint and Test only run on main pushes. Tag pushes and manual dispatches
-    # rely on the v* tag ruleset, which requires the targeted Lint and Test
-    # checks (Checks, Clippy Domain/macOS, Test Domain/macOS) to have passed on
-    # the tagged commit before the release tag can be created.
-    if: >-
-      !cancelled() &&
-      (
-        (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.lint.result == 'success' && needs.test.result == 'success') ||
-        (github.event_name == 'push' && github.ref_type == 'tag') ||
-        github.event_name == 'workflow_dispatch'
-      )
+    # Doesn't wait for Lint and Test, so the macOS build runs beside them; the
+    # publish job waits for both before it syncs the release.
     runs-on: ubuntu-slim
     environment: GitHub Release
     timeout-minutes: 5
@@ -614,11 +604,21 @@ jobs:
 
   publish:
     name: Sync GitHub Release
-    needs: [check-release, build]
+    needs: [lint, test, check-release, build]
+    # Lint and Test only run on main pushes, and must pass before a main push
+    # syncs its draft. Tag pushes and manual dispatches rely on the v* tag
+    # ruleset, which requires the targeted Lint and Test checks (Checks, Clippy
+    # Domain, Test Domain, Clippy and Test macOS) to have passed on the tagged
+    # commit before the release tag can be created.
     if: >-
       !cancelled() &&
       needs.check-release.result == 'success' &&
-      needs.build.result == 'success'
+      needs.build.result == 'success' &&
+      (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.lint.result == 'success' && needs.test.result == 'success') ||
+        (github.event_name == 'push' && github.ref_type == 'tag') ||
+        github.event_name == 'workflow_dispatch'
+      )
     runs-on: ubuntu-slim
     environment: GitHub Release
     timeout-minutes: 15
