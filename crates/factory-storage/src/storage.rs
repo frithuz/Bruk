@@ -28,7 +28,7 @@ use factory_secrets::{
     store::{SecretStore, write_and_verify},
     validate_secret_value,
 };
-use factory_types::{Project, ProjectId, ProviderKind, current_unix_seconds};
+use factory_types::{Project, ProjectId, ProviderKind, current_unix_seconds, micros_to_cents};
 use factory_workflows::workflow_run::{RunExecutionState, WorkflowRunViewData};
 
 /// Persisted record of a real workflow run stored in SQLite.
@@ -45,7 +45,8 @@ pub struct PersistedWorkflowRun {
     pub issue_number: Option<u32>,
     pub branch_name: String,
     pub total_tokens: u64,
-    pub total_cost_cents: u64,
+    /// What the run cost, in millionths of a dollar.
+    pub total_cost_micros: u64,
     pub duration_ms: u64,
     pub summary: String,
     pub view: WorkflowRunViewData,
@@ -68,6 +69,7 @@ type SchemaMigration = fn(&ProjectDatabase) -> Result<(), StorageError>;
 const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::create_base_schema,
     ProjectDatabase::index_workflow_runs,
+    ProjectDatabase::keep_workflow_run_cost_in_micros,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -491,6 +493,23 @@ impl ProjectDatabase {
                  ON workflow_runs (started_at DESC, run_number DESC);
              CREATE INDEX IF NOT EXISTS workflow_runs_by_project
                  ON workflow_runs (project_id, started_at DESC, run_number DESC);",
+        )?;
+        Ok(())
+    }
+
+    /// Schema version 3: a run's cost in millionths of a dollar (`total_cost_micros`) rather
+    /// than whole cents, so that steps costing a fraction of a cent each still add up. Runs
+    /// saved before then keep the cents they had. `total_cost_cents` is still written, rounded,
+    /// for an older Bruk that opens the database.
+    fn keep_workflow_run_cost_in_micros(&self) -> Result<(), StorageError> {
+        self.add_column_if_missing(
+            "workflow_runs",
+            "total_cost_micros",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.conn.execute_batch(
+            "UPDATE workflow_runs SET total_cost_micros = total_cost_cents * 10000
+             WHERE total_cost_micros = 0;",
         )?;
         Ok(())
     }
@@ -920,14 +939,16 @@ impl ProjectDatabase {
         self.conn.execute(
             "INSERT INTO workflow_runs (
                  id, project_id, project_name, workflow_id, workflow_name, run_number,
-                 status, provider, issue_number, branch_name, total_tokens, total_cost_cents,
-                 duration_ms, summary, view_json, started_at, finished_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                 status, provider, issue_number, branch_name, total_tokens, total_cost_micros,
+                 total_cost_cents, duration_ms, summary, view_json, started_at, finished_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                       ?18)
              ON CONFLICT(id) DO UPDATE SET
                  status = excluded.status,
                  provider = excluded.provider,
                  branch_name = excluded.branch_name,
                  total_tokens = excluded.total_tokens,
+                 total_cost_micros = excluded.total_cost_micros,
                  total_cost_cents = excluded.total_cost_cents,
                  duration_ms = excluded.duration_ms,
                  summary = excluded.summary,
@@ -945,7 +966,9 @@ impl ProjectDatabase {
                 run.issue_number.map(i64::from),
                 run.branch_name,
                 run.total_tokens as i64,
-                run.total_cost_cents as i64,
+                run.total_cost_micros as i64,
+                // What an older Bruk reads.
+                micros_to_cents(run.total_cost_micros) as i64,
                 run.duration_ms as i64,
                 run.summary,
                 view_json,
@@ -960,7 +983,7 @@ impl ProjectDatabase {
     pub fn list_all_workflow_runs(&self) -> Result<Vec<PersistedWorkflowRun>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, project_id, project_name, workflow_id, workflow_name, run_number,
-                    status, provider, issue_number, branch_name, total_tokens, total_cost_cents,
+                    status, provider, issue_number, branch_name, total_tokens, total_cost_micros,
                     duration_ms, summary, view_json, started_at, finished_at
              FROM workflow_runs
              ORDER BY started_at DESC, run_number DESC",
@@ -980,7 +1003,7 @@ impl ProjectDatabase {
     ) -> Result<Vec<PersistedWorkflowRun>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, project_id, project_name, workflow_id, workflow_name, run_number,
-                    status, provider, issue_number, branch_name, total_tokens, total_cost_cents,
+                    status, provider, issue_number, branch_name, total_tokens, total_cost_micros,
                     duration_ms, summary, view_json, started_at, finished_at
              FROM workflow_runs
              WHERE project_id = ?1
@@ -2155,7 +2178,7 @@ fn map_workflow_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedWo
         issue_number: row.get::<_, Option<i64>>(8)?.map(|n| n as u32),
         branch_name: row.get(9)?,
         total_tokens: row.get::<_, i64>(10)? as u64,
-        total_cost_cents: row.get::<_, i64>(11)? as u64,
+        total_cost_micros: row.get::<_, i64>(11)? as u64,
         duration_ms: row.get::<_, i64>(12)? as u64,
         summary: row.get(13)?,
         view,
@@ -3139,6 +3162,48 @@ mod tests {
     }
 
     #[test]
+    fn runs_saved_with_their_cost_in_cents_keep_it_in_micros() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("bruk.db");
+        {
+            // What a Bruk at schema version 2 left: a run whose cost is in whole cents, in its
+            // record and its saved view.
+            let db = ProjectDatabase::open(&db_path).unwrap();
+            let project = db.register_project("api", "/work/api", "main", "").unwrap();
+            db.conn
+                .execute_batch(
+                    "ALTER TABLE workflow_runs DROP COLUMN total_cost_micros;
+                     PRAGMA user_version = 2;",
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO workflow_runs (id, project_id, project_name, workflow_id,
+                         workflow_name, run_number, status, provider, total_cost_cents,
+                         view_json)
+                     VALUES ('run-1', ?1, 'api', 'fix', 'Fix issue', 1, '\"succeeded\"',
+                         'Claude', 12, ?2)",
+                    params![
+                        project.id as i64,
+                        r#"{"budget_guard":{"spent_cents":12,"cost_is_estimate":true,"estimated_cents":5}}"#
+                    ],
+                )
+                .unwrap();
+        }
+
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_MIGRATIONS.len() as i64);
+        let runs = db.list_all_workflow_runs().unwrap();
+        assert_eq!(runs[0].total_cost_micros, 120_000);
+        let guard = &runs[0].view.budget_guard;
+        assert_eq!(
+            (guard.spent_micros, guard.estimated_micros),
+            (120_000, 50_000)
+        );
+        assert_eq!(guard.formatted_spent(), "~$0.12");
+    }
+
+    #[test]
     fn copying_reads_the_source_without_changing_it_and_skips_tables_it_lacks() {
         let temp = TempDir::new().unwrap();
         let legacy = temp.path().join("factory.db");
@@ -3267,7 +3332,7 @@ mod tests {
                 issue_number: Some(42),
                 branch_name: "agent/issue-42-run-1".to_owned(),
                 total_tokens: 1500,
-                total_cost_cents: 12,
+                total_cost_micros: 123_456,
                 duration_ms: 4200,
                 summary: "Completed 'Fix issue' (2 steps)".to_owned(),
                 view: WorkflowRunViewData::empty("billing-api", "Fix issue"),
@@ -3283,6 +3348,17 @@ mod tests {
         let runs = reopened.list_workflow_runs_for_project(project_id).unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].total_tokens, 1500);
+        assert_eq!(runs[0].total_cost_micros, 123_456);
+        // An older Bruk reads the cost rounded to whole cents.
+        let cents: i64 = reopened
+            .conn
+            .query_row(
+                "SELECT total_cost_cents FROM workflow_runs WHERE id = 'run-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cents, 12);
         assert_eq!(runs[0].issue_number, Some(42));
         assert_eq!(reopened.list_all_workflow_runs().unwrap().len(), 1);
 

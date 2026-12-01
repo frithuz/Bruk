@@ -1,6 +1,6 @@
 //! Live workflow run domain model, step transcripts, diffs, coverage, and mocked fixtures.
 
-use factory_types::format_cost_cents;
+use factory_types::{cents_to_micros, format_cost_micros};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -224,28 +224,74 @@ pub struct CoverageFileRow {
 /// Budget Guard module widget state in the inspector. A field missing from a saved run takes
 /// its value from [`BudgetGuardState::default`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "SavedBudgetGuard")]
 pub struct BudgetGuardState {
-    pub spent_cents: u64,
+    /// What the run has spent, in millionths of a dollar, so that steps costing a fraction of
+    /// a cent each still add up.
+    pub spent_micros: u64,
     pub limit_cents: u64,
     pub pause_when_reached: bool,
-    /// Some of `spent_cents` was worked out from list prices rather than billed: an agent
+    /// Some of `spent_micros` was worked out from list prices rather than billed: an agent
     /// module marked its usage `cost_is_estimate`, as Claude's does on a subscription, or Bruk
     /// estimated it from its price list for an agent that reports only tokens.
     pub cost_is_estimate: bool,
-    /// How much of `spent_cents` was worked out from list prices.
-    pub estimated_cents: u64,
+    /// How much of `spent_micros` was worked out from list prices.
+    pub estimated_micros: u64,
 }
 
 impl Default for BudgetGuardState {
     /// Nothing spent against the default per-run budget of $5.00, pausing when it's reached.
     fn default() -> Self {
         Self {
-            spent_cents: 0,
+            spent_micros: 0,
             limit_cents: 500,
             pause_when_reached: true,
             cost_is_estimate: false,
-            estimated_cents: 0,
+            estimated_micros: 0,
+        }
+    }
+}
+
+/// [`BudgetGuardState`] as a saved run has it. Runs saved before costs were kept in millionths
+/// of a dollar have whole cents instead, in `spent_cents` and `estimated_cents`.
+#[derive(Deserialize)]
+#[serde(default)]
+struct SavedBudgetGuard {
+    spent_micros: Option<u64>,
+    spent_cents: Option<u64>,
+    limit_cents: u64,
+    pause_when_reached: bool,
+    cost_is_estimate: bool,
+    estimated_micros: Option<u64>,
+    estimated_cents: Option<u64>,
+}
+
+impl Default for SavedBudgetGuard {
+    fn default() -> Self {
+        let guard = BudgetGuardState::default();
+        Self {
+            spent_micros: None,
+            spent_cents: None,
+            limit_cents: guard.limit_cents,
+            pause_when_reached: guard.pause_when_reached,
+            cost_is_estimate: guard.cost_is_estimate,
+            estimated_micros: None,
+            estimated_cents: None,
+        }
+    }
+}
+
+impl From<SavedBudgetGuard> for BudgetGuardState {
+    fn from(saved: SavedBudgetGuard) -> Self {
+        let micros = |micros: Option<u64>, cents: Option<u64>| {
+            micros.or(cents.map(cents_to_micros)).unwrap_or(0)
+        };
+        Self {
+            spent_micros: micros(saved.spent_micros, saved.spent_cents),
+            limit_cents: saved.limit_cents,
+            pause_when_reached: saved.pause_when_reached,
+            cost_is_estimate: saved.cost_is_estimate,
+            estimated_micros: micros(saved.estimated_micros, saved.estimated_cents),
         }
     }
 }
@@ -255,12 +301,12 @@ impl BudgetGuardState {
         if self.limit_cents == 0 {
             return 0.0;
         }
-        (self.spent_cents as f32 / self.limit_cents as f32).clamp(0.0, 1.0)
+        (self.spent_micros as f32 / cents_to_micros(self.limit_cents) as f32).clamp(0.0, 1.0)
     }
 
     /// `$0.84`, or `~$0.84` when some of it is an estimate.
     pub fn formatted_spent(&self) -> String {
-        format_cost_cents(self.spent_cents, self.cost_is_estimate)
+        format_cost_micros(self.spent_micros, self.cost_is_estimate)
     }
 
     /// What the guard says about its total when some of it is an estimate.
@@ -276,7 +322,7 @@ impl BudgetGuardState {
     /// The run has spent its whole budget, or more: a run that doesn't wait at its budget goes
     /// on past it.
     pub fn is_reached(&self) -> bool {
-        self.limit_cents > 0 && self.spent_cents >= self.limit_cents
+        self.limit_cents > 0 && self.spent_micros >= cents_to_micros(self.limit_cents)
     }
 }
 
@@ -884,11 +930,11 @@ impl WorkflowRunViewData {
             diffs,
             coverage,
             budget_guard: BudgetGuardState {
-                spent_cents: 84,
+                spent_micros: 840_000,
                 limit_cents: 500,
                 pause_when_reached: true,
                 cost_is_estimate: false,
-                estimated_cents: 0,
+                estimated_micros: 0,
             },
         }
     }
@@ -905,7 +951,7 @@ impl WorkflowRunViewData {
         run.active_provider_name = "Claude".to_owned();
         run.attempt_summary = Some("review gate".to_owned());
         run.total_elapsed = "5:18".to_owned();
-        run.budget_guard.spent_cents = 112;
+        run.budget_guard.spent_micros = 1_120_000;
         if let Some(step3) = run.steps.get_mut(2) {
             step3.status = RunStepStatus::Done;
             step3.duration = Some("2:44".to_owned());
@@ -925,7 +971,7 @@ impl WorkflowRunViewData {
         run.active_provider_name = "Claude".to_owned();
         run.attempt_summary = Some("step 2 of 5".to_owned());
         run.total_elapsed = "1:54".to_owned();
-        run.budget_guard.spent_cents = 46;
+        run.budget_guard.spent_micros = 460_000;
         if let Some(step2) = run.steps.get_mut(1) {
             step2.status = RunStepStatus::Running;
         }
@@ -949,7 +995,7 @@ impl WorkflowRunViewData {
         run.active_provider_name = "Codex".to_owned();
         run.attempt_summary = Some("attempt 1 of 3".to_owned());
         run.total_elapsed = "3:19".to_owned();
-        run.budget_guard.spent_cents = 68;
+        run.budget_guard.spent_micros = 680_000;
         run
     }
 
@@ -966,7 +1012,7 @@ impl WorkflowRunViewData {
         run.active_provider_name = "Codex".to_owned();
         run.attempt_summary = Some("failed on step 3".to_owned());
         run.total_elapsed = "3:07".to_owned();
-        run.budget_guard.spent_cents = 95;
+        run.budget_guard.spent_micros = 950_000;
         if let Some(step3) = run.steps.get_mut(2) {
             step3.status = RunStepStatus::Failed;
             step3.loop_badge = Some("Failed · 2 broken links".to_owned());
@@ -1194,11 +1240,11 @@ mod tests {
     #[test]
     fn estimated_costs_are_marked_and_kept_apart_from_billed_ones() {
         let guard = BudgetGuardState {
-            spent_cents: 120,
+            spent_micros: 1_200_000,
             limit_cents: 500,
             pause_when_reached: true,
             cost_is_estimate: true,
-            estimated_cents: 70,
+            estimated_micros: 700_000,
         };
         assert_eq!(guard.formatted_spent(), "~$1.20");
         assert_eq!(guard.formatted_limit(), "$5.00");
@@ -1211,24 +1257,60 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            (saved.estimated_cents, saved.formatted_spent()),
+            (saved.estimated_micros, saved.formatted_spent()),
             (0, "$0.84".to_owned())
         );
         assert_eq!(saved.estimate_note(), None);
     }
 
     #[test]
+    fn the_guard_keeps_fractions_of_a_cent_and_reads_runs_saved_in_cents() {
+        // A tenth of a cent: shown rounded, but kept whole so that many such steps add up.
+        let guard = BudgetGuardState {
+            spent_micros: 1_000,
+            cost_is_estimate: true,
+            estimated_micros: 1_000,
+            ..BudgetGuardState::default()
+        };
+        assert_eq!(guard.formatted_spent(), "~$0.00");
+        let saved: BudgetGuardState =
+            serde_json::from_value(serde_json::to_value(&guard).unwrap()).unwrap();
+        assert_eq!(saved, guard);
+
+        // Runs saved when costs were kept in whole cents.
+        let saved: BudgetGuardState = serde_json::from_value(serde_json::json!({
+            "spent_cents": 120, "limit_cents": 700, "pause_when_reached": false,
+            "cost_is_estimate": true, "estimated_cents": 70
+        }))
+        .unwrap();
+        assert_eq!(
+            saved,
+            BudgetGuardState {
+                spent_micros: 1_200_000,
+                limit_cents: 700,
+                pause_when_reached: false,
+                cost_is_estimate: true,
+                estimated_micros: 700_000,
+            }
+        );
+    }
+
+    #[test]
     fn the_budget_is_reached_once_the_run_has_spent_all_of_it() {
-        let guard = |spent_cents, limit_cents| BudgetGuardState {
-            spent_cents,
+        let guard = |spent_micros, limit_cents| BudgetGuardState {
+            spent_micros,
             limit_cents,
             ..BudgetGuardState::default()
         };
-        assert!(!guard(499, 500).is_reached());
-        assert!(guard(500, 500).is_reached());
-        assert!(guard(612, 500).is_reached());
-        assert_eq!(guard(612, 500).ratio(), 1.0);
-        assert!(!guard(612, 0).is_reached(), "no budget is never reached");
+        assert!(!guard(4_999_999, 500).is_reached());
+        assert!(guard(5_000_000, 500).is_reached());
+        assert!(guard(6_120_000, 500).is_reached());
+        assert_eq!(guard(6_120_000, 500).ratio(), 1.0);
+        assert_eq!(guard(1_250_000, 500).ratio(), 0.25);
+        assert!(
+            !guard(6_120_000, 0).is_reached(),
+            "no budget is never reached"
+        );
     }
 
     #[test]
@@ -1277,7 +1359,7 @@ mod tests {
         assert_eq!(
             saved.budget_guard,
             BudgetGuardState {
-                spent_cents: 84,
+                spent_micros: 840_000,
                 ..BudgetGuardState::default()
             }
         );

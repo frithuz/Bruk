@@ -402,10 +402,15 @@ fn run_finished(events: &[RunnerEvent]) -> (RunExecutionState, Option<String>, u
             RunnerEvent::RunFinished {
                 status,
                 error,
-                total_cost_cents,
+                total_cost_micros,
                 cost_is_estimate,
                 ..
-            } => Some((*status, error.clone(), *total_cost_cents, *cost_is_estimate)),
+            } => Some((
+                *status,
+                error.clone(),
+                *total_cost_micros,
+                *cost_is_estimate,
+            )),
             _ => None,
         })
         .unwrap()
@@ -441,11 +446,11 @@ fn step_finished(events: &[RunnerEvent], step: usize) -> (RunStepStatus, u64, u6
                 step_index,
                 status,
                 tokens_used,
-                cost_cents,
+                cost_micros,
                 cost_is_estimate,
                 ..
             } if *step_index == step => {
-                Some((*status, *tokens_used, *cost_cents, *cost_is_estimate))
+                Some((*status, *tokens_used, *cost_micros, *cost_is_estimate))
             }
             _ => None,
         })
@@ -487,20 +492,20 @@ fn steps_reported_only_in_tokens_are_priced_and_unknown_models_are_called_out() 
     );
     let events = run_with(req, |_, _| {});
 
-    let (status, error, total_cents, estimate) = run_finished(&events);
+    let (status, error, total_micros, estimate) = run_finished(&events);
     assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
-    assert_eq!((total_cents, estimate), (10, true));
+    assert_eq!((total_micros, estimate), (100_000, true));
     let estimated = events.iter().find_map(|event| match event {
         RunnerEvent::RunFinished {
-            estimated_cost_cents,
+            estimated_cost_micros,
             ..
-        } => Some(*estimated_cost_cents),
+        } => Some(*estimated_cost_micros),
         _ => None,
     });
-    assert_eq!(estimated, Some(10));
+    assert_eq!(estimated, Some(100_000));
     assert_eq!(
         step_finished(&events, 0),
-        (RunStepStatus::Done, 1_000_000, 10, true)
+        (RunStepStatus::Done, 1_000_000, 100_000, true)
     );
     assert!(notices(&events, 0).is_empty(), "{:?}", notices(&events, 0));
 
@@ -568,9 +573,9 @@ fn an_agent_step_runs_through_its_module_with_the_steps_context_and_policy() {
     );
     let events = run_with(req, |_, _| {});
 
-    let (status, error, total_cents, estimate) = run_finished(&events);
+    let (status, error, total_micros, estimate) = run_finished(&events);
     assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
-    assert_eq!(total_cents, 1);
+    assert_eq!(total_micros, 12_345);
     assert!(estimate);
 
     // One session, in the run's working directory, with the step's agent, mode and instructions.
@@ -664,7 +669,7 @@ fn an_agent_step_runs_through_its_module_with_the_steps_context_and_policy() {
     );
     assert_eq!(
         step_finished(&events, 0),
-        (RunStepStatus::Done, 120, 1, true)
+        (RunStepStatus::Done, 120, 12_345, true)
     );
 }
 
@@ -1486,14 +1491,14 @@ fn a_step_whose_turn_fails_still_counts_what_it_used() {
         modules(&host),
     );
     let events = run_with(req, |_, _| {});
-    let (status, error, total_cents, estimate) = run_finished(&events);
+    let (status, error, total_micros, estimate) = run_finished(&events);
     assert_eq!(status, RunExecutionState::Failed);
     assert!(error.unwrap().contains("overloaded"));
     // $0.10 a million, as an estimate, for the step and the run.
-    assert_eq!((total_cents, estimate), (10, true));
+    assert_eq!((total_micros, estimate), (100_000, true));
     assert_eq!(
         step_finished(&events, 0),
-        (RunStepStatus::Failed, 1_000_000, 10, true)
+        (RunStepStatus::Failed, 1_000_000, 100_000, true)
     );
 }
 
@@ -1789,11 +1794,11 @@ fn a_loop_retries_its_agent_step_in_the_runs_worktree_until_the_check_passes() {
         }
     });
 
-    let (status, error, total_cents, _) = run_finished(&events);
+    let (status, error, total_micros, _) = run_finished(&events);
     assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
     assert!(saw_approval);
     assert_eq!(lock(&rec.starts).len(), 2, "one session per attempt");
-    assert_eq!(total_cents, 10, "2 attempts * 5 cents");
+    assert_eq!(total_micros, 100_000, "2 attempts * 5 cents");
     assert_eq!(view.execution_state, RunExecutionState::Succeeded);
     assert!(view.diffs.iter().any(|diff| diff.path == "status.txt"));
     // The work ran in the run's worktree; the checkout is untouched.
@@ -2016,10 +2021,10 @@ fn budget_gates(events: &[RunnerEvent]) -> Vec<(usize, u64, u64)> {
         .filter_map(|event| match event {
             RunnerEvent::BudgetReached {
                 step_index,
-                spent_cents,
+                spent_micros,
                 limit_cents,
                 ..
-            } => Some((*step_index, *spent_cents, *limit_cents)),
+            } => Some((*step_index, *spent_micros, *limit_cents)),
             _ => None,
         })
         .collect()
@@ -2061,11 +2066,11 @@ fn a_run_waits_at_its_budget_and_once_approved_carries_on_without_asking_again()
         }
     });
 
-    let (status, error, total_cents, _) = run_finished(&events);
+    let (status, error, total_micros, _) = run_finished(&events);
     assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
-    assert_eq!(total_cents, 900);
+    assert_eq!(total_micros, 9_000_000);
     // $3.00, then $6.00 of $5.00: the run waits once, and not again at $9.00.
-    assert_eq!(budget_gates(&events), [(1, 600, 500)]);
+    assert_eq!(budget_gates(&events), [(1, 6_000_000, 500)]);
     assert!(events.iter().any(|event| matches!(
         event,
         RunnerEvent::BudgetReached { gate_id, .. } if gate_id == "budget-run-module-1"
@@ -2101,7 +2106,7 @@ fn a_run_waits_at_its_budget_and_once_approved_carries_on_without_asking_again()
     assert_eq!(view.execution_state, RunExecutionState::Succeeded);
     assert_eq!(view.steps[1].status, RunStepStatus::Done);
     assert_eq!(view.steps[1].next_callout, None);
-    assert_eq!(view.budget_guard.spent_cents, 900);
+    assert_eq!(view.budget_guard.spent_micros, 9_000_000);
     assert!(view.budget_guard.is_reached());
 }
 
@@ -2129,7 +2134,7 @@ fn stopping_a_run_at_its_budget_runs_nothing_more() {
     });
 
     assert_eq!(run_finished(&events).0, RunExecutionState::Stopped);
-    assert_eq!(budget_gates(&events), [(0, 600, 500)]);
+    assert_eq!(budget_gates(&events), [(0, 6_000_000, 500)]);
     assert_eq!(lock(&rec.prompts).len(), 1, "the second step never ran");
     assert_eq!(step_finished(&events, 0).0, RunStepStatus::Done);
     assert!(
@@ -2140,6 +2145,43 @@ fn stopping_a_run_at_its_budget_runs_nothing_more() {
     assert_eq!(view.execution_state, RunExecutionState::Stopped);
     assert_eq!(view.steps[0].status, RunStepStatus::Done);
     assert_eq!(view.steps[0].next_callout, None);
+}
+
+#[test]
+fn steps_that_each_cost_a_fraction_of_a_cent_add_up_to_the_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    // Each turn costs four tenths of a cent: no step comes to a whole cent on its own.
+    let (host, _rec) = fake_host(temp.path(), caps(), turns_costing(4_000));
+    let mut req = module_request(
+        &repo,
+        vec![
+            agent_step("one", None, "First", &[]),
+            agent_step("two", None, "Second", &[]),
+            agent_step("three", None, "Third", &[]),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    req.budget_limit_cents = 1;
+    let mut view = WorkflowRunViewData::empty("repo", "Work");
+    let events = run_with(req, |control, event| {
+        apply_runner_event_to_view_data(&mut view, event, 1);
+        if let RunnerEvent::BudgetReached { gate_id, .. } = event {
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+    });
+
+    let (status, error, total_micros, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert_eq!(step_finished(&events, 0).2, 4_000);
+    assert_eq!(total_micros, 12_000);
+    // $0.008 after two steps, then $0.012 of $0.01: the third brings the run to its budget.
+    assert_eq!(budget_gates(&events), [(2, 12_000, 1)]);
+    assert_eq!(view.budget_guard.spent_micros, 12_000);
+    assert_eq!(view.budget_guard.formatted_spent(), "$0.01");
+    assert!(view.budget_guard.is_reached());
 }
 
 #[test]
@@ -2164,9 +2206,9 @@ fn a_run_that_doesnt_wait_at_its_budget_goes_past_it() {
         apply_runner_event_to_view_data(&mut view, event, 500);
     });
 
-    let (status, error, total_cents, _) = run_finished(&events);
+    let (status, error, total_micros, _) = run_finished(&events);
     assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
-    assert_eq!(total_cents, 1_200);
+    assert_eq!(total_micros, 12_000_000);
     assert!(budget_gates(&events).is_empty());
     assert_eq!(lock(&rec.prompts).len(), 2);
     // The Budget Guard shows the run over its budget.
@@ -2212,7 +2254,7 @@ fn the_budget_guard_decides_whether_its_run_waits_at_the_budget() {
         });
 
         if guard_says {
-            assert_eq!(budget_gates(&events), [(0, 600, 500)]);
+            assert_eq!(budget_gates(&events), [(0, 6_000_000, 500)]);
             assert_eq!(run_finished(&events).0, RunExecutionState::Stopped);
             assert_eq!(lock(&rec.prompts).len(), 1);
         } else {

@@ -164,9 +164,9 @@ impl ActiveRunRecord {
                 status: RunExecutionState::Stopped,
                 total_duration_ms: duration_ms,
                 total_tokens: self.tokens,
-                total_cost_cents: spent.spent_cents,
+                total_cost_micros: spent.spent_micros,
                 cost_is_estimate: spent.cost_is_estimate,
-                estimated_cost_cents: spent.estimated_cents,
+                estimated_cost_micros: spent.estimated_micros,
                 summary: summary.clone(),
                 error: None,
             },
@@ -189,7 +189,7 @@ impl ActiveRunRecord {
             issue_number: self.issue_number,
             branch_name: view.branch_name.clone(),
             total_tokens: self.tokens,
-            total_cost_cents: spent.spent_cents,
+            total_cost_micros: spent.spent_micros,
             duration_ms,
             summary,
             view,
@@ -275,7 +275,7 @@ impl ReviewGate {
             RunnerEvent::BudgetReached {
                 gate_id,
                 step_title,
-                spent_cents,
+                spent_micros,
                 limit_cents,
                 cost_is_estimate,
                 branch_name,
@@ -284,7 +284,7 @@ impl ReviewGate {
                 ..
             } => Some(Self {
                 gate_id: gate_id.clone(),
-                title: budget_reached_title(*spent_cents, *limit_cents, *cost_is_estimate),
+                title: budget_reached_title(*spent_micros, *limit_cents, *cost_is_estimate),
                 prompt: format!(
                     "Step '{step_title}' brought the run's cost to the project's per-run budget. Approve to let the run carry on without asking again, or stop it."
                 ),
@@ -12434,7 +12434,7 @@ fn spawn_real_workflow_run(
                         status,
                         total_duration_ms,
                         total_tokens,
-                        total_cost_cents,
+                        total_cost_micros,
                         ref summary,
                         ..
                     } = event
@@ -12458,7 +12458,7 @@ fn spawn_real_workflow_run(
                             issue_number,
                             branch_name: view_snapshot.branch_name.clone(),
                             total_tokens,
-                            total_cost_cents,
+                            total_cost_micros,
                             duration_ms: total_duration_ms,
                             summary: summary.clone(),
                             view: view_snapshot,
@@ -14264,8 +14264,8 @@ mod tests {
             (7, "release-prep", 42)
         );
         assert_eq!(
-            (run.total_tokens, run.total_cost_cents, run.duration_ms),
-            (1_234, 84, 242_000)
+            (run.total_tokens, run.total_cost_micros, run.duration_ms),
+            (1_234, 840_000, 242_000)
         );
         assert_eq!((run.started_at, run.finished_at), (1_000, Some(1_242)));
         assert_eq!(run.issue_number, Some(12));
@@ -14277,7 +14277,7 @@ mod tests {
         assert_eq!(run.view.steps[0].status, RunStepStatus::Done);
         assert_eq!(run.view.subtitle, run.summary);
         assert_eq!(run.view.total_elapsed, "4:02");
-        assert_eq!(run.view.budget_guard.spent_cents, 84);
+        assert_eq!(run.view.budget_guard.spent_micros, 840_000);
 
         // A run whose view names no provider yet is recorded with the project's default.
         let mut starting = WorkflowRunViewData::empty("api-gateway", "Release prep");
@@ -14374,7 +14374,7 @@ mod tests {
             gate_id: "budget-run-1-2".to_owned(),
             step_index: 2,
             step_title: "Implement".to_owned(),
-            spent_cents: 612,
+            spent_micros: 6_120_000,
             limit_cents: 500,
             cost_is_estimate: true,
             branch_name: "agent/fix".to_owned(),

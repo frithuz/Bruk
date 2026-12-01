@@ -57,9 +57,14 @@ pub fn current_unix_seconds() -> i64 {
         .unwrap_or(0)
 }
 
-/// Millionths of a dollar to cents, rounded.
+/// Millionths of a dollar to cents, rounded half up.
 pub fn micros_to_cents(micros: u64) -> u64 {
     micros.saturating_add(5_000) / 10_000
+}
+
+/// Cents to millionths of a dollar.
+pub fn cents_to_micros(cents: u64) -> u64 {
+    cents.saturating_mul(10_000)
 }
 
 /// Formats cents as `$200.00`.
@@ -78,11 +83,35 @@ pub fn format_cost_cents(cents: u64, is_estimate: bool) -> String {
     }
 }
 
+/// Formats a cost in millionths of a dollar as [`format_cost_cents`] does, rounded to the
+/// nearest cent.
+pub fn format_cost_micros(micros: u64, is_estimate: bool) -> String {
+    format_cost_cents(micros_to_cents(micros), is_estimate)
+}
+
 /// Formats cents as `$200` when whole dollars, or `$25.50` otherwise.
 pub fn format_whole_or_cents(cents: u64) -> String {
     if cents.is_multiple_of(100) {
         format!("${}", cents / 100)
     } else {
         format_dollars_cents(cents)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn costs_round_to_the_nearest_cent() {
+        assert_eq!(micros_to_cents(0), 0);
+        assert_eq!(micros_to_cents(4_999), 0);
+        assert_eq!(micros_to_cents(5_000), 1);
+        assert_eq!(micros_to_cents(12_345), 1);
+        assert_eq!(micros_to_cents(1_234_567), 123);
+        assert_eq!(cents_to_micros(123), 1_230_000);
+        assert_eq!(cents_to_micros(u64::MAX), u64::MAX);
+        assert_eq!(format_cost_micros(1_234_567, false), "$1.23");
+        assert_eq!(format_cost_micros(4_000, true), "~$0.00");
     }
 }

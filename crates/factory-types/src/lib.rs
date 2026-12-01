@@ -33,9 +33,9 @@ pub use secrets::{
     env_references,
 };
 pub use util::{
-    BRUK_APP_VERSION, BRUK_DATA_SCHEMA, current_unix_seconds, expand_tilde, format_cost_cents,
-    format_dollars_cents, format_whole_or_cents, is_executable_file, metadata_is_executable,
-    micros_to_cents,
+    BRUK_APP_VERSION, BRUK_DATA_SCHEMA, cents_to_micros, current_unix_seconds, expand_tilde,
+    format_cost_cents, format_cost_micros, format_dollars_cents, format_whole_or_cents,
+    is_executable_file, metadata_is_executable, micros_to_cents,
 };
 pub use workflow::{
     DiffFileChange, DiffLine, DiffLineKind, ExitField, ExitOperator, IssueSourceAuthMode,

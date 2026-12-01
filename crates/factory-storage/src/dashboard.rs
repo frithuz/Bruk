@@ -360,22 +360,24 @@ impl DashboardDataset {
             runs: u32,
             chats: u32,
             tokens: u64,
-            cost_cents: u64,
+            cost_micros: u64,
             cost_is_estimate: bool,
         }
 
-        let mut total_cost_cents = 0u64;
-        // The part of `total_cost_cents` worked out from list prices: the rest was billed.
-        let mut estimated_cost_cents = 0u64;
+        // Costs add up in millionths of a dollar, as runs and chats keep them, and are rounded
+        // to cents only once they're totalled.
+        let mut total_cost_micros = 0u64;
+        // The part of `total_cost_micros` worked out from list prices: the rest was billed.
+        let mut estimated_cost_micros = 0u64;
         let mut total_duration_ms = 0u64;
         let mut by_provider: BTreeMap<String, u64> = BTreeMap::new();
         let mut by_project: BTreeMap<String, ProjectTally> = BTreeMap::new();
 
         for run in runs {
             let guard = &run.view.budget_guard;
-            total_cost_cents = total_cost_cents.saturating_add(run.total_cost_cents);
-            estimated_cost_cents = estimated_cost_cents
-                .saturating_add(guard.estimated_cents.min(run.total_cost_cents));
+            total_cost_micros = total_cost_micros.saturating_add(run.total_cost_micros);
+            estimated_cost_micros = estimated_cost_micros
+                .saturating_add(guard.estimated_micros.min(run.total_cost_micros));
             total_duration_ms = total_duration_ms.saturating_add(run.duration_ms);
             let prov_key = if run.provider.trim().is_empty() {
                 "Claude".to_owned()
@@ -395,22 +397,20 @@ impl DashboardDataset {
             }
             proj.runs += 1;
             proj.tokens = proj.tokens.saturating_add(run.total_tokens);
-            proj.cost_cents = proj.cost_cents.saturating_add(run.total_cost_cents);
+            proj.cost_micros = proj.cost_micros.saturating_add(run.total_cost_micros);
             proj.cost_is_estimate |= guard.cost_is_estimate;
         }
         for chat in chats {
-            let cost_cents = factory_types::micros_to_cents(chat.cost_micros);
-            total_cost_cents = total_cost_cents.saturating_add(cost_cents);
-            estimated_cost_cents = estimated_cost_cents.saturating_add(
-                factory_types::micros_to_cents(chat.estimated_cost_micros).min(cost_cents),
-            );
+            total_cost_micros = total_cost_micros.saturating_add(chat.cost_micros);
+            estimated_cost_micros = estimated_cost_micros
+                .saturating_add(chat.estimated_cost_micros.min(chat.cost_micros));
             *by_provider
                 .entry(chat.provider.label().to_owned())
                 .or_insert(0) += chat.tokens;
             let proj = by_project.entry(chat.project_name.clone()).or_default();
             proj.chats += 1;
             proj.tokens = proj.tokens.saturating_add(chat.tokens);
-            proj.cost_cents = proj.cost_cents.saturating_add(cost_cents);
+            proj.cost_micros = proj.cost_micros.saturating_add(chat.cost_micros);
             proj.cost_is_estimate |= chat.cost_is_estimate;
         }
 
@@ -425,7 +425,7 @@ impl DashboardDataset {
                 runs: tally.runs,
                 succeeded: tally.succeeded,
                 failed: tally.failed,
-                est_cost_cents: tally.cost_cents,
+                est_cost_cents: factory_types::micros_to_cents(tally.cost_micros),
                 cost_is_estimate: tally.cost_is_estimate,
                 chats: tally.chats,
             })
@@ -447,7 +447,7 @@ impl DashboardDataset {
                 project_name: run.project_name.clone(),
                 subtitle: run.provider.clone(),
                 tokens: run.total_tokens,
-                est_cost_cents: run.total_cost_cents,
+                est_cost_cents: factory_types::micros_to_cents(run.total_cost_micros),
                 cost_is_estimate: run.view.budget_guard.cost_is_estimate,
                 duration_minutes: ((run.duration_ms as f64 / 60_000.0).ceil() as u32).max(1),
                 outcome_note: run.summary.clone(),
@@ -527,7 +527,9 @@ impl DashboardDataset {
             issues_delta_prev: 0,
             prs_delta_prev: 0,
             tokens_delta_pct: 0,
-            billed_cost_cents: total_cost_cents.saturating_sub(estimated_cost_cents),
+            billed_cost_cents: factory_types::micros_to_cents(
+                total_cost_micros.saturating_sub(estimated_cost_micros),
+            ),
             working_time_tenths_hours: working_tenths,
             chart_max_tokens: chart_max,
             buckets: vec![("Recent".to_owned(), bucket_entries)],
@@ -2088,9 +2090,9 @@ mod tests {
         use crate::storage::{PersistedChatUsage, PersistedWorkflowRun};
         // A run with a billed Claude step (10 cents) and an estimated Codex step (30 cents).
         let mut view = WorkflowRunViewData::empty("", "");
-        view.budget_guard.spent_cents = 40;
+        view.budget_guard.spent_micros = 400_000;
         view.budget_guard.cost_is_estimate = true;
-        view.budget_guard.estimated_cents = 30;
+        view.budget_guard.estimated_micros = 300_000;
         let run = |id: &str, project: &str, view: WorkflowRunViewData| PersistedWorkflowRun {
             id: id.to_owned(),
             project_id: 1,
@@ -2103,7 +2105,7 @@ mod tests {
             issue_number: None,
             branch_name: String::new(),
             total_tokens: 10_000,
-            total_cost_cents: 40,
+            total_cost_micros: 400_000,
             duration_ms: 120_000,
             summary: "Done".to_owned(),
             view,
@@ -2161,6 +2163,39 @@ mod tests {
     }
 
     #[test]
+    fn runs_costing_fractions_of_a_cent_add_up_before_they_are_rounded() {
+        use factory_workflows::workflow_run::{RunExecutionState, WorkflowRunViewData};
+
+        use crate::storage::PersistedWorkflowRun;
+        // Three runs of four tenths of a cent each: none comes to a whole cent on its own.
+        let run = |id: &str| PersistedWorkflowRun {
+            id: id.to_owned(),
+            project_id: 1,
+            project_name: "api".to_owned(),
+            workflow_id: "triage".to_owned(),
+            workflow_name: "Triage".to_owned(),
+            run_number: 1,
+            status: RunExecutionState::Succeeded,
+            provider: "Claude".to_owned(),
+            issue_number: None,
+            branch_name: String::new(),
+            total_tokens: 1_000,
+            total_cost_micros: 4_000,
+            duration_ms: 1_000,
+            summary: "Done".to_owned(),
+            view: WorkflowRunViewData::empty("", ""),
+            started_at: 1,
+            finished_at: Some(2),
+        };
+        let dataset = DashboardDataset::from_persisted_runs(&[run("a"), run("b"), run("c")]);
+        let snap = dataset.snapshot(&DashboardQuery::default(), &[], &[]);
+
+        assert_eq!(snap.est_cost_cents, 1);
+        assert_eq!(snap.billed_cost_cents, 1);
+        assert_eq!(snap.project_rows[0].est_cost_cents, 1);
+    }
+
+    #[test]
     fn chat_usage_counts_toward_every_dashboard_total() {
         use factory_types::ProviderKind;
         use factory_workflows::workflow_run::{RunExecutionState, WorkflowRunViewData};
@@ -2178,7 +2213,7 @@ mod tests {
             issue_number: None,
             branch_name: String::new(),
             total_tokens: 10_000,
-            total_cost_cents: 40,
+            total_cost_micros: 400_000,
             duration_ms: 120_000,
             summary: "Done".to_owned(),
             view: WorkflowRunViewData::empty("", ""),

@@ -405,11 +405,6 @@ fn tool_entry(tool: &PendingTool, stopped: bool) -> StepTranscriptEntry {
     }
 }
 
-/// Whole cents in `micros` millionths of a dollar, rounded half up.
-fn micros_to_cents(micros: u64) -> u64 {
-    micros.saturating_add(5_000) / 10_000
-}
-
 /// Sends the drained steering notes to the running turn, one at a time. Says whether steering
 /// still works; on the first failure, that note and the rest go back to the queue for the next
 /// agent step.
@@ -455,7 +450,8 @@ fn steer_running_turn(
 #[derive(Debug, Default)]
 struct StepUsage {
     tokens: u64,
-    cost_cents: u64,
+    /// In millionths of a dollar, as agents report it, so that cheap turns still add up.
+    cost_micros: u64,
     cost_is_estimate: bool,
 }
 
@@ -469,19 +465,19 @@ impl StepUsage {
         usage: Option<&UsageReport>,
     ) {
         let tokens = usage.map_or(0, UsageReport::total_tokens);
-        let cost_micros = usage.and_then(|usage| usage.cost_micros);
-        let cost_cents = micros_to_cents(cost_micros.unwrap_or(0));
-        let cost_is_estimate = cost_micros.is_some() && usage.is_some_and(|u| u.cost_is_estimate);
+        let reported = usage.and_then(|usage| usage.cost_micros);
+        let cost_micros = reported.unwrap_or(0);
+        let cost_is_estimate = reported.is_some() && usage.is_some_and(|u| u.cost_is_estimate);
         cursor.total_tokens = cursor.total_tokens.saturating_add(tokens);
-        cursor.total_cost_cents = cursor.total_cost_cents.saturating_add(cost_cents);
+        cursor.total_cost_micros = cursor.total_cost_micros.saturating_add(cost_micros);
         cursor.cost_is_estimate |= cost_is_estimate;
         if cost_is_estimate {
-            cursor.estimated_cost_cents = cursor.estimated_cost_cents.saturating_add(cost_cents);
+            cursor.estimated_cost_micros = cursor.estimated_cost_micros.saturating_add(cost_micros);
         }
         self.tokens = self.tokens.saturating_add(tokens);
-        self.cost_cents = self.cost_cents.saturating_add(cost_cents);
+        self.cost_micros = self.cost_micros.saturating_add(cost_micros);
         self.cost_is_estimate |= cost_is_estimate;
-        if tokens > 0 && cost_micros.is_none() {
+        if tokens > 0 && reported.is_none() {
             let model = usage.and_then(|usage| usage.model.as_deref());
             transcript.notice(
                 cursor,
@@ -512,7 +508,7 @@ fn stop_before_turn(
         duration_ms: started.elapsed().as_millis() as u64,
         output_preview: String::new(),
         tokens_used: 0,
-        cost_cents: 0,
+        cost_micros: 0,
         cost_is_estimate: false,
     });
     RunnerError::Stopped
@@ -533,7 +529,7 @@ fn fail_before_turn(
         duration_ms: started.elapsed().as_millis() as u64,
         output_preview: truncate_for_prompt(&reason, 240),
         tokens_used: used.tokens,
-        cost_cents: used.cost_cents,
+        cost_micros: used.cost_micros,
         cost_is_estimate: used.cost_is_estimate,
     });
     RunnerError::AgentModule(reason)
@@ -1039,7 +1035,7 @@ pub(crate) fn execute_module_step(
     let duration_ms = started.elapsed().as_millis() as u64;
     let StepUsage {
         tokens: tokens_used,
-        cost_cents,
+        cost_micros,
         cost_is_estimate,
     } = used;
 
@@ -1061,7 +1057,7 @@ pub(crate) fn execute_module_step(
             duration_ms,
             output_preview: truncate_for_prompt(&summary, 240),
             tokens_used,
-            cost_cents,
+            cost_micros,
             cost_is_estimate,
         });
         return Err(RunnerError::Mcp(format!(
@@ -1100,11 +1096,11 @@ pub(crate) fn execute_module_step(
         duration_ms,
         output_preview: truncate_for_prompt(preview, 240),
         tokens_used,
-        cost_cents,
+        cost_micros,
         cost_is_estimate,
     });
     log::info!(
-        "workflow.step.agent_finished run_id={} step_index={step_index} step={:?} via=module status={step_status:?} duration_ms={duration_ms} tokens={tokens_used} cost_cents={cost_cents} estimate={cost_is_estimate}",
+        "workflow.step.agent_finished run_id={} step_index={step_index} step={:?} via=module status={step_status:?} duration_ms={duration_ms} tokens={tokens_used} cost_micros={cost_micros} estimate={cost_is_estimate}",
         cursor.request.run_id,
         step.name,
     );
@@ -1151,14 +1147,5 @@ mod tests {
         assert_eq!(changed_lines(Some("a\nb\n"), "a\nb\nc\nd\n"), (2, 0));
         assert_eq!(changed_lines(Some("a\nb\nc\n"), "c\n"), (0, 2));
         assert_eq!(changed_lines(Some("same\n"), "same\n"), (0, 0));
-    }
-
-    #[test]
-    fn costs_round_to_the_nearest_cent() {
-        assert_eq!(micros_to_cents(0), 0);
-        assert_eq!(micros_to_cents(4_999), 0);
-        assert_eq!(micros_to_cents(5_000), 1);
-        assert_eq!(micros_to_cents(12_345), 1);
-        assert_eq!(micros_to_cents(1_234_567), 123);
     }
 }

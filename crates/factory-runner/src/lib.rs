@@ -36,7 +36,7 @@ use factory_secrets::{
 use factory_types::{
     ChildCommand, ChildError, ChildOutput, DiffFileChange, ExitField, ExitOperator,
     IssueSourceAuthMode, LoopExhaustedAction, LoopRepeatMode, ProjectId, ProjectSandboxMode,
-    ProviderKind, format_cost_cents, format_dollars_cents,
+    ProviderKind, cents_to_micros, format_cost_micros, format_dollars_cents,
 };
 use factory_workflows::{
     definitions::{
@@ -435,8 +435,9 @@ pub enum RunnerEvent {
         duration_ms: u64,
         output_preview: String,
         tokens_used: u64,
-        cost_cents: u64,
-        /// `cost_cents` was worked out from list prices rather than billed.
+        /// What the step cost, in millionths of a dollar.
+        cost_micros: u64,
+        /// `cost_micros` was worked out from list prices rather than billed.
         cost_is_estimate: bool,
     },
     DiffUpdated {
@@ -459,9 +460,10 @@ pub enum RunnerEvent {
         gate_id: String,
         step_index: usize,
         step_title: String,
-        spent_cents: u64,
+        /// What the run has spent, in millionths of a dollar.
+        spent_micros: u64,
         limit_cents: u64,
-        /// Some of `spent_cents` was worked out from list prices rather than billed.
+        /// Some of `spent_micros` was worked out from list prices rather than billed.
         cost_is_estimate: bool,
         branch_name: String,
         base_branch: String,
@@ -478,11 +480,12 @@ pub enum RunnerEvent {
         status: RunExecutionState,
         total_duration_ms: u64,
         total_tokens: u64,
-        total_cost_cents: u64,
-        /// Some of `total_cost_cents` was worked out from list prices rather than billed.
+        /// What the run cost, in millionths of a dollar.
+        total_cost_micros: u64,
+        /// Some of `total_cost_micros` was worked out from list prices rather than billed.
         cost_is_estimate: bool,
-        /// How much of `total_cost_cents` was worked out from list prices.
-        estimated_cost_cents: u64,
+        /// How much of `total_cost_micros` was worked out from list prices.
+        estimated_cost_micros: u64,
         summary: String,
         error: Option<String>,
     },
@@ -497,7 +500,8 @@ pub struct RunOutcomeSummary {
     pub worktree_path: PathBuf,
     pub total_duration_ms: u64,
     pub total_tokens: u64,
-    pub total_cost_cents: u64,
+    /// What the run cost, in millionths of a dollar.
+    pub total_cost_micros: u64,
     pub summary: String,
     pub error: Option<String>,
 }
@@ -600,9 +604,9 @@ pub fn execute_workflow_blocking(
         is_isolated_worktree,
         next_step_index: 0,
         total_tokens: 0,
-        total_cost_cents: 0,
+        total_cost_micros: 0,
         cost_is_estimate: false,
-        estimated_cost_cents: 0,
+        estimated_cost_micros: 0,
         went_past_budget: false,
         secrets_cache: RunSecretsCache::new(),
         redactor: SecretRedactor::empty(),
@@ -622,9 +626,9 @@ pub fn execute_workflow_blocking(
     };
     let steps_executed = state.next_step_index;
     let total_tokens = state.total_tokens;
-    let total_cost_cents = state.total_cost_cents;
+    let total_cost_micros = state.total_cost_micros;
     let cost_is_estimate = state.cost_is_estimate;
-    let estimated_cost_cents = state.estimated_cost_cents;
+    let estimated_cost_micros = state.estimated_cost_micros;
 
     let total_duration_ms = started_at.elapsed().as_millis() as u64;
     let (status, summary, error) = match result {
@@ -655,22 +659,22 @@ pub fn execute_workflow_blocking(
 
     match (&status, &error) {
         (RunExecutionState::Failed, Some(err)) => log::error!(
-            "workflow.run.finished run_id={} workflow={:?} status=Failed steps={} duration_ms={} tokens={} cost_cents={} err={err}",
+            "workflow.run.finished run_id={} workflow={:?} status=Failed steps={} duration_ms={} tokens={} cost_micros={} err={err}",
             request.run_id,
             request.workflow.name,
             steps_executed,
             total_duration_ms,
             total_tokens,
-            total_cost_cents,
+            total_cost_micros,
         ),
         _ => log::info!(
-            "workflow.run.finished run_id={} workflow={:?} status={status:?} steps={} duration_ms={} tokens={} cost_cents={}",
+            "workflow.run.finished run_id={} workflow={:?} status={status:?} steps={} duration_ms={} tokens={} cost_micros={}",
             request.run_id,
             request.workflow.name,
             steps_executed,
             total_duration_ms,
             total_tokens,
-            total_cost_cents,
+            total_cost_micros,
         ),
     }
 
@@ -678,9 +682,9 @@ pub fn execute_workflow_blocking(
         status,
         total_duration_ms,
         total_tokens,
-        total_cost_cents,
+        total_cost_micros,
         cost_is_estimate,
-        estimated_cost_cents,
+        estimated_cost_micros,
         summary: summary.clone(),
         error: error.clone(),
     });
@@ -692,7 +696,7 @@ pub fn execute_workflow_blocking(
         worktree_path: working_dir,
         total_duration_ms,
         total_tokens,
-        total_cost_cents,
+        total_cost_micros,
         summary,
         error,
     }
@@ -707,11 +711,13 @@ struct ExecutionCursor<'a> {
     is_isolated_worktree: bool,
     next_step_index: usize,
     total_tokens: u64,
-    total_cost_cents: u64,
-    /// Some of `total_cost_cents` was worked out from list prices rather than billed.
+    /// What the run's steps have cost so far, in millionths of a dollar, so that steps costing
+    /// a fraction of a cent each still add up.
+    total_cost_micros: u64,
+    /// Some of `total_cost_micros` was worked out from list prices rather than billed.
     cost_is_estimate: bool,
-    /// How much of `total_cost_cents` was worked out from list prices.
-    estimated_cost_cents: u64,
+    /// How much of `total_cost_micros` was worked out from list prices.
+    estimated_cost_micros: u64,
     /// The user let the run go past its budget, so it doesn't wait there again.
     went_past_budget: bool,
     /// Per-run secret cache; cleared and zeroized on ApprovalGate suspension.
@@ -1025,10 +1031,12 @@ fn execute_agent_step(
 }
 
 /// "Budget reached ($5.12 of $5.00)", with a `~` on a total that's partly an estimate.
-pub fn budget_reached_title(spent_cents: u64, limit_cents: u64, cost_is_estimate: bool) -> String {
+///
+/// `spent_micros` is what the run has spent, in millionths of a dollar.
+pub fn budget_reached_title(spent_micros: u64, limit_cents: u64, cost_is_estimate: bool) -> String {
     format!(
         "Budget reached ({} of {})",
-        format_cost_cents(spent_cents, cost_is_estimate),
+        format_cost_micros(spent_micros, cost_is_estimate),
         format_dollars_cents(limit_cents)
     )
 }
@@ -1044,17 +1052,17 @@ fn wait_at_budget(
     step_status: RunStepStatus,
 ) -> Result<(), RunnerError> {
     let limit_cents = cursor.request.budget_limit_cents;
-    let spent_cents = cursor.total_cost_cents;
+    let spent_micros = cursor.total_cost_micros;
     if cursor.went_past_budget
         || limit_cents == 0
-        || spent_cents < limit_cents
+        || spent_micros < cents_to_micros(limit_cents)
         || !cursor
             .control
             .budget_pause_or(cursor.request.pause_on_budget_limit)
     {
         return Ok(());
     }
-    let title = budget_reached_title(spent_cents, limit_cents, cursor.cost_is_estimate);
+    let title = budget_reached_title(spent_micros, limit_cents, cursor.cost_is_estimate);
     let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
         step_index,
         entry: StepTranscriptEntry::Notice {
@@ -1070,7 +1078,7 @@ fn wait_at_budget(
         gate_id: gate_id.clone(),
         step_index,
         step_title: step_title.to_owned(),
-        spent_cents,
+        spent_micros,
         limit_cents,
         cost_is_estimate: cursor.cost_is_estimate,
         branch_name: cursor.branch_name.to_owned(),
@@ -1080,7 +1088,7 @@ fn wait_at_budget(
     // As at an approval gate, no decrypted secret waits in memory for the user.
     cursor.secrets_cache.clear_and_zeroize();
     log::info!(
-        "workflow.budget.reached run_id={} gate_id={gate_id} spent_cents={spent_cents} limit_cents={limit_cents} estimate={}",
+        "workflow.budget.reached run_id={} gate_id={gate_id} spent_micros={spent_micros} limit_cents={limit_cents} estimate={}",
         cursor.request.run_id,
         cursor.cost_is_estimate,
     );
@@ -1254,7 +1262,7 @@ fn begin_agent_step(
             duration_ms: started.elapsed().as_millis() as u64,
             output_preview: truncate_for_prompt(&summary, 240),
             tokens_used: 0,
-            cost_cents: 0,
+            cost_micros: 0,
             cost_is_estimate: false,
         });
         return Err(RunnerError::Secret(format!(
@@ -1273,7 +1281,7 @@ fn begin_agent_step(
             duration_ms: started.elapsed().as_millis() as u64,
             output_preview: truncate_for_prompt(&summary, 240),
             tokens_used: 0,
-            cost_cents: 0,
+            cost_micros: 0,
             cost_is_estimate: false,
         });
         return Err(RunnerError::Mcp(format!(
@@ -1403,7 +1411,7 @@ fn execute_shell_step(
                     duration_ms: started.elapsed().as_millis() as u64,
                     output_preview: truncate_for_prompt(&summary, 240),
                     tokens_used: 0,
-                    cost_cents: 0,
+                    cost_micros: 0,
                     cost_is_estimate: false,
                 });
                 return Err(RunnerError::Secret(format!(
@@ -1534,7 +1542,7 @@ fn execute_shell_step(
         duration_ms,
         output_preview: truncate_for_prompt(&combined, 240),
         tokens_used: 0,
-        cost_cents: 0,
+        cost_micros: 0,
         cost_is_estimate: false,
     });
     log::info!(
@@ -1651,7 +1659,7 @@ fn execute_approval_gate(
                 duration_ms,
                 output_preview: msg.clone(),
                 tokens_used: 0,
-                cost_cents: 0,
+                cost_micros: 0,
                 cost_is_estimate: false,
             });
             Ok(StepOutputCapture {
@@ -1672,7 +1680,7 @@ fn execute_approval_gate(
                 duration_ms,
                 output_preview: reason.to_owned(),
                 tokens_used: 0,
-                cost_cents: 0,
+                cost_micros: 0,
                 cost_is_estimate: false,
             });
             Err(RunnerError::Process(reason.to_owned()))
@@ -1684,7 +1692,7 @@ fn execute_approval_gate(
                 duration_ms,
                 output_preview: "Stopped at approval gate".to_owned(),
                 tokens_used: 0,
-                cost_cents: 0,
+                cost_micros: 0,
                 cost_is_estimate: false,
             });
             Err(RunnerError::Stopped)
@@ -1901,7 +1909,7 @@ fn execute_comment_on_issue(
                 duration_ms,
                 output_preview: truncate_for_prompt(&msg, 240),
                 tokens_used: 0,
-                cost_cents: 0,
+                cost_micros: 0,
                 cost_is_estimate: false,
             });
             Ok(StepOutputCapture {
@@ -1916,7 +1924,7 @@ fn execute_comment_on_issue(
                 duration_ms,
                 output_preview: err.to_string(),
                 tokens_used: 0,
-                cost_cents: 0,
+                cost_micros: 0,
                 cost_is_estimate: false,
             });
             Err(err)
@@ -1982,7 +1990,7 @@ fn execute_set_issue_status(
             duration_ms,
             output_preview: message.clone(),
             tokens_used: 0,
-            cost_cents: 0,
+            cost_micros: 0,
             cost_is_estimate: false,
         });
         return Err(RunnerError::Process(message));
@@ -1993,7 +2001,7 @@ fn execute_set_issue_status(
         duration_ms,
         output_preview: summary,
         tokens_used: 0,
-        cost_cents: 0,
+        cost_micros: 0,
         cost_is_estimate: false,
     });
     Ok(StepOutputCapture::default())
@@ -2057,7 +2065,7 @@ fn execute_open_pr(
             duration_ms,
             output_preview: String::new(),
             tokens_used: 0,
-            cost_cents: 0,
+            cost_micros: 0,
             cost_is_estimate: false,
         });
         return Err(RunnerError::Stopped);
@@ -2072,7 +2080,7 @@ fn execute_open_pr(
                 duration_ms,
                 output_preview: url.clone(),
                 tokens_used: 0,
-                cost_cents: 0,
+                cost_micros: 0,
                 cost_is_estimate: false,
             });
             Ok(StepOutputCapture {
@@ -2088,7 +2096,7 @@ fn execute_open_pr(
                 duration_ms,
                 output_preview: err.to_string(),
                 tokens_used: 0,
-                cost_cents: 0,
+                cost_micros: 0,
                 cost_is_estimate: false,
             });
             Err(err)
@@ -2645,11 +2653,11 @@ pub fn apply_runner_event_to_view_data(
             // Whether the run waits at its budget stays as the view has it: the project's
             // setting when the run's view was made, or what its Budget Guard changed it to.
             view.budget_guard = BudgetGuardState {
-                spent_cents: 0,
+                spent_micros: 0,
                 limit_cents: budget_limit_cents,
                 pause_when_reached: view.budget_guard.pause_when_reached,
                 cost_is_estimate: false,
-                estimated_cents: 0,
+                estimated_micros: 0,
             };
             view.steps = steps
                 .iter()
@@ -2753,7 +2761,7 @@ pub fn apply_runner_event_to_view_data(
             duration_ms,
             output_preview,
             tokens_used,
-            cost_cents,
+            cost_micros,
             cost_is_estimate,
         } => {
             if let Some(step) = view.steps.get_mut(*step_index) {
@@ -2771,10 +2779,10 @@ pub fn apply_runner_event_to_view_data(
                 }
             }
             let guard = &mut view.budget_guard;
-            guard.spent_cents = guard.spent_cents.saturating_add(*cost_cents);
+            guard.spent_micros = guard.spent_micros.saturating_add(*cost_micros);
             guard.cost_is_estimate |= *cost_is_estimate;
             if *cost_is_estimate {
-                guard.estimated_cents = guard.estimated_cents.saturating_add(*cost_cents);
+                guard.estimated_micros = guard.estimated_micros.saturating_add(*cost_micros);
             }
         }
         // The transcript entry sent alongside it carries the problem into the view.
@@ -2828,7 +2836,7 @@ pub fn apply_runner_event_to_view_data(
         }
         RunnerEvent::BudgetReached {
             step_index,
-            spent_cents,
+            spent_micros,
             limit_cents,
             cost_is_estimate,
             ..
@@ -2840,7 +2848,7 @@ pub fn apply_runner_event_to_view_data(
                     BUDGET_CALLOUT.to_owned(),
                     format!(
                         "The run has spent {} of its {} budget. Approve to let it carry on without asking again, or stop it.",
-                        format_cost_cents(*spent_cents, *cost_is_estimate),
+                        format_cost_micros(*spent_micros, *cost_is_estimate),
                         format_dollars_cents(*limit_cents)
                     ),
                 ));
@@ -2868,17 +2876,17 @@ pub fn apply_runner_event_to_view_data(
         RunnerEvent::RunFinished {
             status,
             total_duration_ms,
-            total_cost_cents,
+            total_cost_micros,
             cost_is_estimate,
-            estimated_cost_cents,
+            estimated_cost_micros,
             summary,
             ..
         } => {
             view.execution_state = *status;
             view.total_elapsed = format_duration_ms(*total_duration_ms);
-            view.budget_guard.spent_cents = *total_cost_cents;
+            view.budget_guard.spent_micros = *total_cost_micros;
             view.budget_guard.cost_is_estimate = *cost_is_estimate;
-            view.budget_guard.estimated_cents = *estimated_cost_cents;
+            view.budget_guard.estimated_micros = *estimated_cost_micros;
             view.subtitle = summary.clone();
         }
     }
@@ -3006,11 +3014,11 @@ mod tests {
     #[test]
     fn the_budget_title_says_what_the_run_spent_of_its_budget() {
         assert_eq!(
-            budget_reached_title(612, 500, false),
+            budget_reached_title(6_120_000, 500, false),
             "Budget reached ($6.12 of $5.00)"
         );
         assert_eq!(
-            budget_reached_title(500, 500, true),
+            budget_reached_title(5_002_000, 500, true),
             "Budget reached (~$5.00 of $5.00)"
         );
     }
@@ -3021,7 +3029,7 @@ mod tests {
         // changed the checkbox before the run's first event arrives.
         let mut view = WorkflowRunViewData::empty("repo", "Fix");
         view.budget_guard.pause_when_reached = false;
-        view.budget_guard.spent_cents = 40;
+        view.budget_guard.spent_micros = 400_000;
         let started = RunnerEvent::RunStarted {
             run_id: "run-1".to_owned(),
             run_number: 1,
@@ -3034,11 +3042,11 @@ mod tests {
         assert_eq!(
             view.budget_guard,
             BudgetGuardState {
-                spent_cents: 0,
+                spent_micros: 0,
                 limit_cents: 700,
                 pause_when_reached: false,
                 cost_is_estimate: false,
-                estimated_cents: 0,
+                estimated_micros: 0,
             }
         );
     }
