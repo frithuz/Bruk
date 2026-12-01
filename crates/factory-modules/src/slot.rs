@@ -181,6 +181,24 @@ impl ModuleHostSlot {
         self.inner.changed.notify_all();
     }
 
+    /// [`ModuleHost::cancel_all_sessions`] on every host in the slot, for when Bruk quits: the
+    /// one that is up and one being replaced. Returns how many sessions it asked.
+    pub fn cancel_all_sessions(&self) -> usize {
+        let hosts = {
+            let state = lock(&self.inner.state);
+            let host = match &state.host {
+                HostState::Ready(host) => Some(Arc::clone(host)),
+                _ => None,
+            };
+            [host, state.replacing.clone()]
+        };
+        hosts
+            .into_iter()
+            .flatten()
+            .map(|host| host.cancel_all_sessions())
+            .sum()
+    }
+
     /// Shuts every host in the slot down, for when Bruk quits. Work waiting for a host, and work
     /// that asks later, gets none, and a start still loading shuts its host down when it ends.
     pub fn shutdown(&self) {

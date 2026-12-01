@@ -470,6 +470,21 @@ impl ModuleHost {
         self.shared.redactors.set_app(redactor);
     }
 
+    /// Asks the agent of every open session to stop its turn, as Stop does (`session/cancel`, or
+    /// stopping the processes of an agent that can't cancel), without waiting for any of them,
+    /// and returns how many it asked. For when Bruk quits: it stops what is left of the agents
+    /// next, and [`ModuleHost::shutdown`] then closes the sessions.
+    pub fn cancel_all_sessions(&self) -> usize {
+        let sessions: Vec<_> = lock(&self.sessions)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        sessions
+            .iter()
+            .filter(|session| session.cancel_unless_closed())
+            .count()
+    }
+
     /// Closes every open session, then shuts the modules down in reverse load order. Called when
     /// Bruk quits, and when the host is dropped. Later calls do nothing.
     pub fn shutdown(&self) {

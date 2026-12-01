@@ -1,0 +1,104 @@
+//! What quitting Bruk does to the work still going. Quitting stops every child process Bruk
+//! started, so it gets a test binary of its own rather than running beside other tests' runs.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+
+use common::*;
+
+/// Whether the process `pid` is still there.
+fn running(pid: &str) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[test]
+fn quitting_during_a_run_saves_it_as_stopped_and_stops_what_its_step_started() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("runner-repo");
+    let pid_file = temp.path().join("sleep.pid");
+
+    std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
+    std::fs::write(
+        repo_dir.join(".agents/bruk/workflows/long-check.yaml"),
+        format!(
+            "id: long-check\nname: Long Check\ndescription: Runs a shell step that outlasts the test\ntriggers:\n  work_queue: false\n  ad_hoc: true\nnodes:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: 'sleep 30 & echo $! > {}; wait'\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+
+    let mut app = start_with_db(db_path.clone());
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "runner-repo").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'runner-repo'").unwrap();
+
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("Long Check").unwrap();
+    app.press("id:wfo-row-long-check").unwrap();
+    app.press("id:wfo-inspector-adhoc").unwrap();
+    app.wait_for("id:wfo-adhoc-input").unwrap();
+    app.type_text("id:wfo-adhoc-input", "Wait for a while")
+        .unwrap();
+    app.press("id:wfo-adhoc-start").unwrap();
+
+    // The step's command is running, with a process of its own in the background.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let pid = loop {
+        let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+        if !pid.trim().is_empty() {
+            break pid.trim().to_owned();
+        }
+        assert!(Instant::now() < deadline, "the shell step never started");
+        app.idle(Duration::from_millis(100)).unwrap();
+    };
+    assert!(running(&pid));
+    app.idle(Duration::from_millis(300)).unwrap();
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    assert!(db.list_all_workflow_runs().unwrap().is_empty());
+
+    // Quitting runs the app's quit listeners, as quitting Bruk or its updater's restart does.
+    drop(app);
+
+    let runs = db.list_all_workflow_runs().unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let run = &runs[0];
+    assert_eq!(run.workflow_id, "long-check");
+    assert_eq!(run.run_number, 1);
+    assert_eq!(run.status, factory_core::RunExecutionState::Stopped);
+    assert_eq!(
+        run.summary,
+        "Stopped 'Long Check': Bruk quit before the run finished"
+    );
+    assert!(run.finished_at.is_some());
+    assert_eq!(
+        run.view.execution_state,
+        factory_core::RunExecutionState::Stopped
+    );
+    assert_eq!(
+        run.view.steps[0].status,
+        factory_core::RunStepStatus::Stopped
+    );
+
+    // What the step started went with Bruk, the background process included.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while running(&pid) {
+        assert!(
+            Instant::now() < deadline,
+            "quitting left the step's background process running"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

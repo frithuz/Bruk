@@ -790,6 +790,37 @@ pub(crate) struct SessionInner {
 }
 
 impl SessionInner {
+    /// [`HostSession::cancel`].
+    pub(crate) fn cancel(&self) -> Result<(), HostError> {
+        self.stop_requested.store(true, Ordering::SeqCst);
+        // Nobody needs to answer a question of a turn that is stopping.
+        self.callbacks.stop_questions();
+        if !self.agent.descriptor.capabilities.supports_cancel {
+            self.processes.terminate_session(&self.token);
+            return Ok(());
+        }
+        guard("cancelling a turn", || self.session.cancel())
+            .map_err(AgentError::from)
+            .and_then(|result| result)
+            .map_err(|err| HostError::Agent(self.callbacks.redact_error(err)))
+    }
+
+    /// [`SessionInner::cancel`], logging what fails, unless the session is closed. Whether it
+    /// asked the agent.
+    pub(crate) fn cancel_unless_closed(&self) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        if let Err(err) = self.cancel() {
+            log::warn!(
+                target: "bruk::modules",
+                "{} session.cancel_failed error={err}",
+                self.callbacks.label
+            );
+        }
+        true
+    }
+
     pub(crate) fn close(&self) {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
@@ -986,18 +1017,7 @@ impl HostSession {
     /// Asks the agent to stop the running turn (Stop). An agent that can't cancel a turn has its
     /// processes stopped instead.
     pub fn cancel(&self) -> Result<(), HostError> {
-        let inner = &self.inner;
-        inner.stop_requested.store(true, Ordering::SeqCst);
-        // Nobody needs to answer a question of a turn that is stopping.
-        inner.callbacks.stop_questions();
-        if !inner.agent.descriptor.capabilities.supports_cancel {
-            inner.processes.terminate_session(&inner.token);
-            return Ok(());
-        }
-        guard("cancelling a turn", || inner.session.cancel())
-            .map_err(AgentError::from)
-            .and_then(|result| result)
-            .map_err(|err| HostError::Agent(inner.callbacks.redact_error(err)))
+        self.inner.cancel()
     }
 
     /// Stop, and if the turn is still running after `grace`, stops the agent's processes.

@@ -29,7 +29,7 @@ use factory_types::{McpOrigin, ProjectMcpFile};
 use serde_json::json;
 
 use crate::{
-    HostError, HostSession, MAX_REFUSAL_RECOVERIES, ModuleHost, ModuleHostConfig,
+    HostError, HostSession, MAX_REFUSAL_RECOVERIES, ModuleHost, ModuleHostConfig, ModuleHostSlot,
     SessionEnvironment, SessionRequest, TurnError, lock,
 };
 
@@ -56,6 +56,8 @@ struct FakeAgent {
     prompts: Arc<Mutex<Vec<PromptRequest>>>,
     children: Mutex<Vec<Box<dyn PipedProcess>>>,
     status_calls: AtomicU32,
+    /// How many times a session's turn was cancelled.
+    cancels: Arc<AtomicU32>,
 }
 
 impl FakeAgent {
@@ -81,6 +83,7 @@ impl FakeAgent {
             prompts: Arc::default(),
             children: Mutex::new(Vec::new()),
             status_calls: AtomicU32::new(0),
+            cancels: Arc::default(),
         }
     }
 }
@@ -128,6 +131,7 @@ impl AgentProvider for FakeAgent {
             number: AtomicU32::new(0),
             working_dir,
             closed: AtomicBool::new(false),
+            cancels: Arc::clone(&self.cancels),
         }))
     }
 }
@@ -139,6 +143,7 @@ struct FakeSession {
     number: AtomicU32,
     working_dir: PathBuf,
     closed: AtomicBool,
+    cancels: Arc<AtomicU32>,
 }
 
 impl AgentSession for FakeSession {
@@ -162,6 +167,7 @@ impl AgentSession for FakeSession {
     }
 
     fn cancel(&self) -> Result<(), AgentError> {
+        self.cancels.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1563,6 +1569,57 @@ fn shutting_down_closes_sessions_and_modules() {
         ),
         Err(HostError::ShutDown)
     ));
+}
+
+#[test]
+fn quitting_cancels_every_open_session_and_leaves_closing_them_to_shutdown() {
+    let f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new().with_cancel(true),
+        Arc::new(end_turn),
+    ));
+    let (first, _) = open(&f, request(&f, SandboxMode::WorkspaceWrite));
+    let (second, _) = open(&f, request(&f, SandboxMode::WorkspaceWrite));
+    let (closed, _) = open(&f, request(&f, SandboxMode::WorkspaceWrite));
+    closed.close();
+    let Fixture {
+        home: _home,
+        host,
+        agent,
+        shutdowns,
+    } = f;
+    let slot = ModuleHostSlot::running(Arc::new(host));
+
+    // Each session still open is asked to stop its turn, once, and stays open.
+    assert_eq!(slot.cancel_all_sessions(), 2);
+    assert_eq!(agent.cancels.load(Ordering::SeqCst), 2);
+    assert!(!first.is_closed() && !second.is_closed());
+
+    slot.shutdown();
+    assert!(first.is_closed() && second.is_closed());
+    assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+    assert_eq!(slot.cancel_all_sessions(), 0);
+}
+
+#[test]
+fn quitting_stops_the_processes_of_an_agent_that_cant_cancel() {
+    let mut agent = FakeAgent::new("fake", AgentCapabilities::new(), Arc::new(end_turn));
+    agent.spawn_on_open = true;
+    let f = host_with(agent);
+    let (session, _) = open(&f, request(&f, SandboxMode::WorkspaceWrite));
+
+    assert_eq!(f.host.cancel_all_sessions(), 1);
+    assert_eq!(f.agent.cancels.load(Ordering::SeqCst), 0);
+    let child = lock(&f.agent.children).pop().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "quitting left the agent's process running"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!session.is_closed());
 }
 
 #[test]

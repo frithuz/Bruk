@@ -94,8 +94,9 @@ use secrecy::{ExposeSecret, SecretString};
 
 #[derive(Default)]
 struct RunnerRegistry {
-    /// Control handles of runs that are still going, by run id.
-    active_runs: BTreeMap<String, RunControlHandle>,
+    /// Runs that are still going, by run id. A run's record is saved by whichever takes it out:
+    /// its end, or Bruk quitting during it ([`stop_runs_for_quit`]).
+    active_runs: BTreeMap<String, ActiveRun>,
     /// Gates that runs wait at for the user, by gate id.
     gates_by_id: BTreeMap<String, PendingGate>,
     /// Questions runs' agents wait on in the Inbox (a host to reach, a command to run outside
@@ -111,6 +112,91 @@ struct RunnerRegistry {
     /// when it finishes, so the database alone would give overlapping runs the same number (and
     /// branch).
     next_run_numbers: BTreeMap<std::path::PathBuf, u32>,
+}
+
+/// A run that is still going.
+#[derive(Clone)]
+struct ActiveRun {
+    control: RunControlHandle,
+    record: ActiveRunRecord,
+}
+
+/// What a run's record holds that its view doesn't, kept while the run goes: a run's record is
+/// only written when it ends, so one Bruk quits during gets its record from this
+/// ([`stop_runs_for_quit`]).
+#[derive(Clone)]
+struct ActiveRunRecord {
+    /// The database of the Bruk the run was started in.
+    db: Option<Arc<Mutex<ProjectDatabase>>>,
+    project_id: ProjectId,
+    project_name: String,
+    workflow_id: String,
+    workflow_name: String,
+    run_number: u32,
+    issue_number: Option<u32>,
+    /// The provider the record names when the run's view names none.
+    default_provider: String,
+    started_at: i64,
+    started: std::time::Instant,
+    /// The tokens the run's finished steps used.
+    tokens: u64,
+}
+
+impl ActiveRunRecord {
+    /// The record of run `run_id` when Bruk quits `duration_ms` into it, from what its `view`
+    /// shows so far: stopped, and the step it was at with it.
+    fn interrupted_by_quit(
+        &self,
+        run_id: &str,
+        mut view: WorkflowRunViewData,
+        duration_ms: u64,
+        now: i64,
+    ) -> PersistedWorkflowRun {
+        let summary = format!(
+            "Stopped '{}': Bruk quit before the run finished",
+            self.workflow_name
+        );
+        view.stop();
+        let spent = view.budget_guard.clone();
+        apply_runner_event_to_view_data(
+            &mut view,
+            &RunnerEvent::RunFinished {
+                status: RunExecutionState::Stopped,
+                total_duration_ms: duration_ms,
+                total_tokens: self.tokens,
+                total_cost_cents: spent.spent_cents,
+                cost_is_estimate: spent.cost_is_estimate,
+                estimated_cost_cents: spent.estimated_cents,
+                summary: summary.clone(),
+                error: None,
+            },
+            spent.limit_cents,
+        );
+        let provider = if view.active_provider_name.trim().is_empty() {
+            self.default_provider.clone()
+        } else {
+            view.active_provider_name.clone()
+        };
+        PersistedWorkflowRun {
+            id: run_id.to_owned(),
+            project_id: self.project_id,
+            project_name: self.project_name.clone(),
+            workflow_id: self.workflow_id.clone(),
+            workflow_name: self.workflow_name.clone(),
+            run_number: self.run_number,
+            status: RunExecutionState::Stopped,
+            provider,
+            issue_number: self.issue_number,
+            branch_name: view.branch_name.clone(),
+            total_tokens: self.tokens,
+            total_cost_cents: spent.spent_cents,
+            duration_ms,
+            summary,
+            view,
+            started_at: self.started_at,
+            finished_at: Some(now),
+        }
+    }
 }
 
 impl RunnerRegistry {
@@ -1695,7 +1781,7 @@ impl AppState {
             .ok()?
             .active_runs
             .get(run_id)
-            .cloned()
+            .map(|run| run.control.clone())
     }
 
     fn active_workflow_run_clone(&self) -> WorkflowRunViewData {
@@ -1999,9 +2085,102 @@ pub fn module_host() -> Option<Arc<factory_modules::ModuleHost>> {
     MODULE_HOST.current()
 }
 
-/// Closes every agent module session and shuts the modules down, for when Bruk quits.
-pub fn shutdown_module_host() {
+/// How long what Bruk started gets to exit after `SIGTERM` when Bruk quits or restarts for an
+/// update, before `SIGKILL`: short, so that the quit's work fits in the
+/// [`QUIT_TIMEOUT`](nsh_core::element::desktop::QUIT_TIMEOUT) the engine gives it.
+const QUIT_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Ends the work still going when Bruk quits, or restarts to install an update, in the time the
+/// quit has. Runs still going stop and are saved as stopped by the quit ([`stop_runs_for_quit`]).
+/// Every open agent session, a run's or a chat's, is asked to stop its turn (`session/cancel`),
+/// then every process Bruk started, agents included, gets `SIGTERM` with its whole process
+/// group, and `SIGKILL` once [`QUIT_GRACE`] has passed. The sessions then close and the modules
+/// shut down, with no agent left to wait for. Chats need nothing saved: a turn cut short is
+/// settled when they next load.
+pub fn shut_down_for_quit() {
+    let saved = stop_runs_for_quit();
+    let cancelled = MODULE_HOST.cancel_all_sessions();
+    let killed = factory_types::terminate_all_children(QUIT_GRACE);
     MODULE_HOST.shutdown();
+    log::info!(
+        target: "bruk::app",
+        "app.quit runs_saved={saved} sessions_cancelled={cancelled} children_killed={killed}"
+    );
+}
+
+/// Stops the runs of this Bruk that are still going as it quits, and saves each one's record,
+/// stopped, with what its view shows so far: a run's record is otherwise only written when it
+/// ends, so it would be lost. Returns how many it saved.
+///
+/// It takes the runs out of the runs still going first. A run's record is saved by whichever
+/// takes the run out, so the end each run reports once it has stopped (which says it was
+/// stopped by the operator) saves nothing over this one ([`spawn_real_workflow_run`]).
+fn stop_runs_for_quit() -> usize {
+    let Some(db) = state().with_untracked(|s| s.db.clone()) else {
+        return 0;
+    };
+    // One process can hold more than one Bruk (tests do): only the runs started in this one's
+    // database are its to stop.
+    let mut runs: Vec<(String, ActiveRun)> = Vec::new();
+    if let Ok(mut reg) = runner_registry().lock() {
+        reg.active_runs.retain(|run_id, run| {
+            let ours = run
+                .record
+                .db
+                .as_ref()
+                .is_some_and(|run_db| Arc::ptr_eq(run_db, &db));
+            if ours {
+                runs.push((run_id.clone(), run.clone()));
+            }
+            !ours
+        });
+    }
+    if runs.is_empty() {
+        return 0;
+    }
+    for (_, run) in &runs {
+        run.control.stop();
+    }
+    let now = current_unix_seconds();
+    let records: Vec<PersistedWorkflowRun> = state().with_untracked(|s| {
+        runs.iter()
+            .map(|(run_id, run)| {
+                let record = &run.record;
+                let key = (record.project_name.clone(), record.workflow_name.clone());
+                let view = if s.workflow_run_slots.get(&key) == Some(run_id) {
+                    s.workflow_runs_detail.get(&key)
+                } else {
+                    s.background_run_views.get(run_id)
+                };
+                let view = view.cloned().unwrap_or_else(|| {
+                    let mut view =
+                        WorkflowRunViewData::empty(&record.project_name, &record.workflow_name);
+                    view.run_number = record.run_number;
+                    view
+                });
+                let duration_ms =
+                    u64::try_from(record.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                record.interrupted_by_quit(run_id, view, duration_ms, now)
+            })
+            .collect()
+    });
+    let Ok(db) = db.lock() else {
+        return 0;
+    };
+    records
+        .iter()
+        .filter(|record| match db.save_workflow_run(record) {
+            Ok(()) => true,
+            Err(err) => {
+                log::error!(
+                    target: "bruk::storage",
+                    "db.save_workflow_run_failed run_id={} err={err}",
+                    record.id
+                );
+                false
+            }
+        })
+        .count()
 }
 
 /// Retries outstanding secret deletion tombstones on a background thread so Keychain I/O
@@ -11645,10 +11824,11 @@ fn spawn_real_workflow_run(
                 sandbox_network: settings.sandbox_network.clone(),
             },
             started_at,
+            s.db.clone(),
         ))
     });
 
-    let Some((request, started_at)) = setup else {
+    let Some((request, started_at, db)) = setup else {
         log::warn!(
             target: "bruk::workflow",
             "workflow.launch.unresolved project={project_name:?} workflow={workflow_id_or_name:?}"
@@ -11709,9 +11889,28 @@ fn spawn_real_workflow_run(
     let default_branch = request.default_branch.clone();
     let ssh_auth_sock = request.ssh_auth_sock.clone();
 
+    let record = ActiveRunRecord {
+        db,
+        project_id,
+        project_name: proj_name.clone(),
+        workflow_id: wf_id.clone(),
+        workflow_name: wf_name.clone(),
+        run_number,
+        issue_number,
+        default_provider: default_provider_label.clone(),
+        started_at,
+        started: std::time::Instant::now(),
+        tokens: 0,
+    };
     let (control, rx) = spawn_workflow_run(request);
     if let Ok(mut reg) = runner_registry().lock() {
-        reg.active_runs.insert(run_id.clone(), control.clone());
+        reg.active_runs.insert(
+            run_id.clone(),
+            ActiveRun {
+                control: control.clone(),
+                record,
+            },
+        );
     }
 
     state().update(|s| {
@@ -11763,6 +11962,12 @@ fn spawn_real_workflow_run(
                 };
 
                 let is_finished = matches!(event, RunnerEvent::RunFinished { .. });
+                if let RunnerEvent::StepFinished { tokens_used, .. } = &event
+                    && let Ok(mut reg) = runner_registry().lock()
+                    && let Some(run) = reg.active_runs.get_mut(&run_id)
+                {
+                    run.record.tokens = run.record.tokens.saturating_add(*tokens_used);
+                }
                 if let RunnerEvent::RunStarted {
                     is_isolated_worktree: true,
                     ref worktree_path,
@@ -11995,10 +12200,18 @@ fn spawn_real_workflow_run(
                             started_at,
                             finished_at: Some(current_unix_seconds()),
                         };
+                        // The record is saved by whichever takes the run out of the runs still
+                        // going: its end, here, or Bruk quitting during it, which has saved it as
+                        // stopped because Bruk quit already (`stop_runs_for_quit`).
+                        let record_is_ours = runner_registry()
+                            .lock()
+                            .map_or(true, |mut reg| reg.active_runs.remove(&run_id).is_some());
                         if let Some(db_arc) = s.db.as_ref()
                             && let Ok(db) = db_arc.lock()
                         {
-                            if let Err(err) = db.save_workflow_run(&persisted) {
+                            if record_is_ours
+                                && let Err(err) = db.save_workflow_run(&persisted)
+                            {
                                 log::error!(
                                     target: "bruk::storage",
                                     "db.save_workflow_run_failed run_id={run_id} err={err}"
@@ -13728,6 +13941,62 @@ mod tests {
         assert_eq!(ad_hoc["prompt"], "Cut the v2.4 release");
         assert_eq!(ad_hoc["run.title"], "Cut the v2.4 release");
         assert!(!ad_hoc.contains_key("issue.number"));
+    }
+
+    #[test]
+    fn a_run_bruk_quits_during_is_recorded_as_stopped_with_what_it_had_done() {
+        use factory_workflows::RunStepStatus;
+
+        let record = ActiveRunRecord {
+            db: None,
+            project_id: 7,
+            project_name: "api-gateway".to_owned(),
+            workflow_id: "release-prep".to_owned(),
+            workflow_name: "Release prep".to_owned(),
+            run_number: 42,
+            issue_number: Some(12),
+            default_provider: "Claude".to_owned(),
+            started_at: 1_000,
+            started: std::time::Instant::now(),
+            tokens: 1_234,
+        };
+        let view = WorkflowRunViewData::sample_release_prep();
+        assert_eq!(view.execution_state, RunExecutionState::Running);
+        assert_eq!(view.steps[2].status, RunStepStatus::Running);
+
+        let run = record.interrupted_by_quit("run-1-1", view, 242_000, 1_242);
+        assert_eq!(run.id, "run-1-1");
+        assert_eq!(run.status, RunExecutionState::Stopped);
+        assert_eq!(
+            run.summary,
+            "Stopped 'Release prep': Bruk quit before the run finished"
+        );
+        assert_eq!(
+            (run.project_id, run.workflow_id.as_str(), run.run_number),
+            (7, "release-prep", 42)
+        );
+        assert_eq!(
+            (run.total_tokens, run.total_cost_cents, run.duration_ms),
+            (1_234, 84, 242_000)
+        );
+        assert_eq!((run.started_at, run.finished_at), (1_000, Some(1_242)));
+        assert_eq!(run.issue_number, Some(12));
+        assert_eq!(run.provider, "Codex");
+        assert_eq!(run.branch_name, "release/2.8");
+        // The saved view shows the run, and the step it was at, stopped.
+        assert_eq!(run.view.execution_state, RunExecutionState::Stopped);
+        assert_eq!(run.view.steps[2].status, RunStepStatus::Stopped);
+        assert_eq!(run.view.steps[0].status, RunStepStatus::Done);
+        assert_eq!(run.view.subtitle, run.summary);
+        assert_eq!(run.view.total_elapsed, "4:02");
+        assert_eq!(run.view.budget_guard.spent_cents, 84);
+
+        // A run whose view names no provider yet is recorded with the project's default.
+        let mut starting = WorkflowRunViewData::empty("api-gateway", "Release prep");
+        starting.execution_state = RunExecutionState::Running;
+        let run = record.interrupted_by_quit("run-1-2", starting, 0, 1_000);
+        assert_eq!(run.provider, "Claude");
+        assert_eq!(run.view.execution_state, RunExecutionState::Stopped);
     }
 
     #[test]
