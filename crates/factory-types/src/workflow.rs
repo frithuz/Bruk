@@ -329,28 +329,31 @@ pub struct DiffFileChange {
 }
 
 /// Parses a unified git diff string into structured [`DiffFileChange`] entries.
+///
+/// A file's path is the one it has after the change, without git's `b/` prefix: from its
+/// `rename to` or `copy to` line, else its `+++` line, else its `diff --git` header. Paths
+/// with spaces come out whole, and paths git quotes (`"b/caf\303\251.txt"`) are decoded.
+/// `---` and `+++` lines are file headers only before the file's first `@@` hunk; in a
+/// hunk they are a removed or added line that starts with `--` or `++`.
 pub fn parse_unified_diff(raw: &str) -> Vec<DiffFileChange> {
     let mut files = Vec::new();
     let mut current: Option<DiffFileChange> = None;
+    // Whether the current file's first hunk has started. Before it, every line is a header.
+    let mut in_hunks = false;
 
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             if let Some(prev) = current.take() {
                 files.push(prev);
             }
-            let path = rest
-                .split_whitespace()
-                .nth(1)
-                .map(|p| p.strip_prefix("b/").unwrap_or(p))
-                .unwrap_or(rest)
-                .to_owned();
             current = Some(DiffFileChange {
-                path,
+                path: diff_header_path(rest),
                 additions: 0,
                 deletions: 0,
                 hunk_header: String::new(),
                 lines: Vec::new(),
             });
+            in_hunks = false;
             continue;
         }
         let Some(file) = current.as_mut() else {
@@ -360,14 +363,13 @@ pub fn parse_unified_diff(raw: &str) -> Vec<DiffFileChange> {
             if file.hunk_header.is_empty() {
                 file.hunk_header = line.to_owned();
             }
+            in_hunks = true;
             continue;
         }
-        if line.starts_with("+++ ")
-            || line.starts_with("--- ")
-            || line.starts_with("index ")
-            || line.starts_with("new file ")
-            || line.starts_with("deleted file ")
-        {
+        if !in_hunks {
+            if let Some(path) = extended_header_path(line) {
+                file.path = path;
+            }
             continue;
         }
         if let Some(added) = line.strip_prefix('+') {
@@ -400,4 +402,290 @@ pub fn parse_unified_diff(raw: &str) -> Vec<DiffFileChange> {
         files.push(last);
     }
     files
+}
+
+/// The path after the change named by a `diff --git a/<old> b/<new>` header, `rest` being
+/// what follows `diff --git `.
+///
+/// git quotes a path with special characters but not one with spaces, so an unquoted header
+/// is split where both halves name the same path. A rename's unquoted header can't always be
+/// split that way: it is split at the first ` b/`, and the `rename to` line that follows
+/// corrects it.
+fn diff_header_path(rest: &str) -> String {
+    let new = if let Some((_, after_old)) = unquote_git_path(rest) {
+        after_old.strip_prefix(' ').unwrap_or(after_old)
+    } else if let Some(quote) = rest.find('"') {
+        // An unquoted path holds no quote, so the new path is the quoted one.
+        &rest[quote..]
+    } else if let Some(path) = same_path_twice(rest) {
+        return path.to_owned();
+    } else {
+        rest.find(" b/").map_or(rest, |space| &rest[space + 1..])
+    };
+    let path = unquote_git_path(new).map_or_else(|| new.to_owned(), |(path, _)| path);
+    match path.strip_prefix("b/") {
+        Some(stripped) => stripped.to_owned(),
+        None => path,
+    }
+}
+
+/// The path in an unquoted `a/<path> b/<path>` header, the same path on both sides.
+fn same_path_twice(rest: &str) -> Option<&str> {
+    if rest.len().is_multiple_of(2) {
+        return None;
+    }
+    let (old, new) = rest.split_at_checked(rest.len() / 2)?;
+    let new = new.strip_prefix(' ')?;
+    let path = new.strip_prefix("b/").unwrap_or(new);
+    (old.strip_prefix("a/").unwrap_or(old) == path).then_some(path)
+}
+
+/// The path after the change named by a line in a file's headers, before its first hunk:
+/// `rename to <path>`, `copy to <path>` or `+++ b/<path>`. A deleted file's `+++ /dev/null`
+/// names none.
+fn extended_header_path(line: &str) -> Option<String> {
+    if let Some(name) = line
+        .strip_prefix("rename to ")
+        .or_else(|| line.strip_prefix("copy to "))
+    {
+        return Some(git_path(name));
+    }
+    let name = line.strip_prefix("+++ ")?;
+    if name == "/dev/null" {
+        return None;
+    }
+    let path = git_path(name);
+    Some(match path.strip_prefix("b/") {
+        Some(stripped) => stripped.to_owned(),
+        None => path,
+    })
+}
+
+/// A path git wrote at the end of a header line: decoded when quoted, and otherwise without
+/// the tab git adds after a path that has a space in it.
+fn git_path(name: &str) -> String {
+    match unquote_git_path(name) {
+        Some((path, _)) => path,
+        None => name.strip_suffix('\t').unwrap_or(name).to_owned(),
+    }
+}
+
+/// Decodes the path git quoted at the start of `text`, as it does a path with a quote, a
+/// backslash, a control character or (with the default `core.quotePath`) a non-ASCII byte:
+/// `"..."` with C escapes and octal bytes. Returns the path and what follows its closing
+/// quote, or `None` when `text` doesn't start with a quoted path.
+fn unquote_git_path(text: &str) -> Option<(String, &str)> {
+    let body = text.strip_prefix('"')?;
+    let bytes = body.as_bytes();
+    let mut path = Vec::new();
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        at += 1;
+        match byte {
+            b'"' => return Some((String::from_utf8_lossy(&path).into_owned(), &body[at..])),
+            b'\\' => {
+                let &escaped = bytes.get(at)?;
+                at += 1;
+                path.push(match escaped {
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b't' => b'\t',
+                    b'n' => b'\n',
+                    b'v' => 0x0b,
+                    b'f' => 0x0c,
+                    b'r' => b'\r',
+                    b'"' | b'\\' => escaped,
+                    // Three octal digits, at most \377.
+                    b'0'..=b'3' => {
+                        let digits = bytes.get(at - 1..at + 2)?;
+                        at += 2;
+                        digits.iter().try_fold(0u8, |value, &digit| {
+                            matches!(digit, b'0'..=b'7').then(|| value * 8 + (digit - b'0'))
+                        })?
+                    }
+                    _ => return None,
+                });
+            }
+            _ => path.push(byte),
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(files: &[DiffFileChange]) -> Vec<&str> {
+        files.iter().map(|file| file.path.as_str()).collect()
+    }
+
+    fn texts(file: &DiffFileChange) -> Vec<(DiffLineKind, &str)> {
+        file.lines
+            .iter()
+            .map(|line| (line.kind, line.text.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn paths_with_spaces_come_out_whole() {
+        // As git prints them: a tab after a `---` or `+++` path that has a space.
+        let raw = [
+            "diff --git a/empty new.txt b/empty new.txt",
+            "new file mode 100644",
+            "index 0000000..e69de29",
+            "diff --git a/old name.txt b/new name.txt",
+            "similarity index 100%",
+            "rename from old name.txt",
+            "rename to new name.txt",
+            "diff --git a/docs b/notes.md b/notes.md",
+            "similarity index 90%",
+            "rename from docs b/notes.md",
+            "rename to notes.md",
+            "index 1111111..2222222 100644",
+            "--- a/docs b/notes.md\t",
+            "+++ b/notes.md",
+            "@@ -1 +1 @@",
+            "-old",
+            "+new",
+            "diff --git a/to delete.txt b/to delete.txt",
+            "deleted file mode 100644",
+            "index 286c5f5..0000000",
+            "--- a/to delete.txt\t",
+            "+++ /dev/null",
+            "@@ -1 +0,0 @@",
+            "-gone",
+            "diff --git a/src dir/with space.rs b/src dir/with space.rs",
+            "index 83eb7df..77f4ef5 100644",
+            "--- a/src dir/with space.rs\t",
+            "+++ b/src dir/with space.rs\t",
+            "@@ -1,2 +1,2 @@",
+            " keep",
+            "-before",
+            "+after",
+        ]
+        .join("\n");
+
+        let files = parse_unified_diff(&raw);
+
+        assert_eq!(
+            paths(&files),
+            [
+                "empty new.txt",
+                "new name.txt",
+                "notes.md",
+                "to delete.txt",
+                "src dir/with space.rs",
+            ]
+        );
+        let notes = &files[2];
+        assert_eq!((notes.additions, notes.deletions), (1, 1));
+        let deleted = &files[3];
+        assert_eq!((deleted.additions, deleted.deletions), (0, 1));
+        let edited = &files[4];
+        assert_eq!((edited.additions, edited.deletions), (1, 1));
+        assert_eq!(edited.hunk_header, "@@ -1,2 +1,2 @@");
+        assert_eq!(
+            texts(edited),
+            [
+                (DiffLineKind::Context, "keep"),
+                (DiffLineKind::Removed, "before"),
+                (DiffLineKind::Added, "after"),
+            ]
+        );
+    }
+
+    #[test]
+    fn lines_that_start_like_file_headers_inside_a_hunk_are_content() {
+        let raw = [
+            "diff --git a/notes.md b/notes.md",
+            "index 83eb7df..77f4ef5 100644",
+            "--- a/notes.md",
+            "+++ b/notes.md",
+            "@@ -1,4 +1,4 @@",
+            " keep",
+            "--- removed",
+            "-++ old",
+            "+++ added",
+            "+-- also",
+            " end",
+            "@@ -10,2 +10,2 @@",
+            "--- b/notes.md",
+            "+++ b/other.md",
+            "\\ No newline at end of file",
+        ]
+        .join("\n");
+
+        let files = parse_unified_diff(&raw);
+
+        assert_eq!(paths(&files), ["notes.md"]);
+        let file = &files[0];
+        assert_eq!((file.additions, file.deletions), (3, 3));
+        assert_eq!(file.hunk_header, "@@ -1,4 +1,4 @@");
+        assert_eq!(
+            texts(file),
+            [
+                (DiffLineKind::Context, "keep"),
+                (DiffLineKind::Removed, "-- removed"),
+                (DiffLineKind::Removed, "++ old"),
+                (DiffLineKind::Added, "++ added"),
+                (DiffLineKind::Added, "-- also"),
+                (DiffLineKind::Context, "end"),
+                (DiffLineKind::Removed, "-- b/notes.md"),
+                (DiffLineKind::Added, "++ b/other.md"),
+            ]
+        );
+    }
+
+    #[test]
+    fn quoted_paths_are_decoded() {
+        // As git prints them with the default `core.quotePath`, then with it off.
+        let raw = [
+            r#"diff --git "a/caf\303\251.txt" "b/caf\303\251.txt""#,
+            "index f2ad6c7..4bcfe98 100644",
+            r#"--- "a/caf\303\251.txt""#,
+            r#"+++ "b/caf\303\251.txt""#,
+            "@@ -1 +1 @@",
+            "-c",
+            "+d",
+            r#"diff --git "a/tab\tname.txt" "b/tab\tname.txt""#,
+            "new file mode 100644",
+            "index 0000000..e69de29",
+            r#"diff --git a/plain.txt "b/plain\303\251.txt""#,
+            "similarity index 100%",
+            "rename from plain.txt",
+            r#"rename to "plain\303\251.txt""#,
+            r#"diff --git "a/say \"hi\" \\ bye.txt" "b/say \"hi\" \\ bye.txt""#,
+            "index 1111111..2222222 100644",
+            concat!(r#"--- "a/say \"hi\" \\ bye.txt""#, "\t"),
+            concat!(r#"+++ "b/say \"hi\" \\ bye.txt""#, "\t"),
+            "@@ -1 +1 @@",
+            "-hi",
+            "+bye",
+            "diff --git a/café two.txt b/café two.txt",
+            "new file mode 100644",
+            "index 0000000..e69de29",
+            "diff --git a/plain.txt b/plainé.txt",
+            "similarity index 100%",
+            "rename from plain.txt",
+            "rename to plainé.txt",
+        ]
+        .join("\n");
+
+        let files = parse_unified_diff(&raw);
+
+        assert_eq!(
+            paths(&files),
+            [
+                "café.txt",
+                "tab\tname.txt",
+                "plainé.txt",
+                r#"say "hi" \ bye.txt"#,
+                "café two.txt",
+                "plainé.txt",
+            ]
+        );
+        assert_eq!((files[0].additions, files[0].deletions), (1, 1));
+        assert_eq!((files[3].additions, files[3].deletions), (1, 1));
+    }
 }
