@@ -1858,6 +1858,37 @@ impl AppState {
             .map(|run| run.control.clone())
     }
 
+    /// Puts a run that has just started in its workflow's run view. A run of the workflow that is
+    /// still going keeps its own view (and its events keep going there) instead of sharing this
+    /// one. Only a run someone started to watch (`open_run_view`) opens the run view on itself; a
+    /// run started in the background, as the work queue starts them, leaves the run view that is
+    /// open, and its selected step and tab, where they are.
+    fn give_started_run_its_view(
+        &mut self,
+        run_key: &(String, String),
+        run_id: &str,
+        view: WorkflowRunViewData,
+        open_run_view: bool,
+    ) {
+        if let Some(previous) = self
+            .workflow_run_slots
+            .insert(run_key.clone(), run_id.to_owned())
+            && let Some(previous_view) = self.workflow_runs_detail.remove(run_key)
+            && runner_registry()
+                .lock()
+                .is_ok_and(|reg| reg.active_runs.contains_key(&previous))
+        {
+            self.background_run_views.insert(previous, previous_view);
+        }
+        self.workflow_runs_detail.insert(run_key.clone(), view);
+        if open_run_view {
+            self.active_workflow_run_key = run_key.clone();
+            self.workflow_run_selected_step = 0;
+            self.workflow_run_tab = RunDetailTab::Output;
+            self.active_view = ActiveView::WorkflowRun;
+        }
+    }
+
     fn active_workflow_run_clone(&self) -> WorkflowRunViewData {
         let (ref project, ref workflow) = self.active_workflow_run_key;
         self.workflow_runs_detail
@@ -12318,22 +12349,8 @@ fn spawn_real_workflow_run(
         // The Budget Guard starts with the project's budget and whether the run waits there.
         initial_view.budget_guard.limit_cents = budget_limit_cents;
         initial_view.budget_guard.pause_when_reached = pause_on_budget_limit;
-        // This run takes over the workflow's run view. A run of the workflow that is still going
-        // keeps its own view (and its events keep going there) instead of sharing this one.
-        if let Some(previous) = s.workflow_run_slots.insert(run_key.clone(), run_id.clone())
-            && let Some(previous_view) = s.workflow_runs_detail.remove(&run_key)
-            && runner_registry()
-                .lock()
-                .is_ok_and(|reg| reg.active_runs.contains_key(&previous))
-        {
-            s.background_run_views.insert(previous, previous_view);
-        }
-        s.workflow_runs_detail.insert(run_key.clone(), initial_view);
-        s.active_workflow_run_key = run_key.clone();
-        s.workflow_run_selected_step = 0;
-        s.workflow_run_tab = RunDetailTab::Output;
+        s.give_started_run_its_view(&run_key, &run_id, initial_view, open_run_view);
         if open_run_view {
-            s.active_view = ActiveView::WorkflowRun;
             s.status_message = Some(format!("Started run #{run_number} ({wf_name})"));
         }
     });
@@ -15321,6 +15338,46 @@ mod tests {
             demo_mode_switch_waits(true, 3, 1),
             "Demo Mode can't be turned on while 3 workflow runs and a chat reply are still going. Stop them or let them finish, then try again."
         );
+    }
+
+    #[test]
+    fn a_run_started_in_the_background_leaves_the_open_run_view_alone() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let mut s = state_for(&db_path);
+        let review = ("web".to_owned(), "Review".to_owned());
+        let fix = ("web".to_owned(), "Fix".to_owned());
+        s.active_view = ActiveView::WorkflowRun;
+        s.active_workflow_run_key = review.clone();
+        s.workflow_run_selected_step = 2;
+        s.workflow_run_tab = RunDetailTab::Diff;
+
+        // The work queue starts a run of another workflow: the run view stays on what was open,
+        // at the step and tab it was at.
+        let mut queued = WorkflowRunViewData::empty("web", "Fix");
+        queued.run_number = 7;
+        s.give_started_run_its_view(&fix, "run-background-view-queued", queued, false);
+        assert_eq!(s.active_view, ActiveView::WorkflowRun);
+        assert_eq!(s.active_workflow_run_key, review);
+        assert_eq!(s.workflow_run_selected_step, 2);
+        assert_eq!(s.workflow_run_tab, RunDetailTab::Diff);
+        // The run still has its workflow's view, for when someone opens it.
+        assert_eq!(
+            s.workflow_run_slots.get(&fix).map(String::as_str),
+            Some("run-background-view-queued")
+        );
+        assert_eq!(s.workflow_runs_detail[&fix].run_number, 7);
+
+        // A run someone starts to watch opens the run view on itself, from its first step.
+        s.active_view = ActiveView::Workflows;
+        let mut started = WorkflowRunViewData::empty("web", "Fix");
+        started.run_number = 8;
+        s.give_started_run_its_view(&fix, "run-background-view-started", started, true);
+        assert_eq!(s.active_view, ActiveView::WorkflowRun);
+        assert_eq!(s.active_workflow_run_key, fix);
+        assert_eq!(s.workflow_run_selected_step, 0);
+        assert_eq!(s.workflow_run_tab, RunDetailTab::Output);
+        assert_eq!(s.active_workflow_run_clone().run_number, 8);
     }
 
     #[test]
