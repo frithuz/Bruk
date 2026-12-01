@@ -599,7 +599,7 @@ fn registered_project_without_demo_mode_shows_clean_empty_project_views() {
 
     // Dashboard now shows empty card states for the tracked project without fake telemetry.
     app.press_key("mod+shift+d").unwrap();
-    app.wait_for("No token usage recorded yet").unwrap();
+    app.wait_for("No token usage in this period").unwrap();
     assert!(app.screen().shows("my-service"));
     assert!(app.screen().shows("No provider usage recorded yet."));
     assert!(!app.screen().shows("api-gateway"));

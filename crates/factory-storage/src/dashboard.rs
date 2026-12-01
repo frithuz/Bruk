@@ -1,12 +1,18 @@
 //! Dashboard analytics, telemetry snapshots, inbox items, and machine status models.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeDelta, TimeZone};
 use serde::{Deserialize, Serialize};
 
 pub use factory_types::ProjectColor;
 
-use factory_types::model::{Project, RunStatus, WorkflowRun};
+use factory_github::work_queue::is_ad_hoc_number;
+use factory_types::model::Project;
+use factory_types::{ProviderKind, micros_to_cents};
+use factory_workflows::workflow_run::RunExecutionState;
+
+use crate::storage::{ChatUsageRecord, PersistedWorkflowRun};
 
 /// Time bucket granularity for the dashboard overview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -110,7 +116,7 @@ pub struct HighTokenRun {
 }
 
 /// Summary of human-in-the-loop response latency and wait impact.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct WaitMetrics {
     pub median_answer_minutes: u32,
     pub longest_wait_minutes: u32,
@@ -262,16 +268,31 @@ struct PeriodData {
     date_range_label: String,
     issues_delta_prev: i32,
     prs_delta_prev: i32,
-    tokens_delta_pct: i32,
+    /// `None` when the period before used no tokens but this one did.
+    tokens_delta_pct: Option<i32>,
     billed_cost_cents: u64,
     working_time_tenths_hours: u32,
     chart_max_tokens: u64,
     buckets: Vec<(String, Vec<(String, u64)>)>,
     providers: Vec<ProviderUsage>,
     project_rows: Vec<ProjectActivityRow>,
+    /// Every run and chat of the period, most tokens first: the Dashboard shows the top five of
+    /// those its project filter keeps.
     highest_token_runs: Vec<HighTokenRun>,
     wait_metrics: WaitMetrics,
     insights: Vec<DashboardInsight>,
+    /// What each project used, for a live period. The sample has no such breakdown, so a
+    /// project filter scales its period by the project's share of the tokens instead.
+    per_project: Option<BTreeMap<String, ProjectUsage>>,
+}
+
+/// What one project used in a live period, beyond its row: for the Dashboard filtered to it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ProjectUsage {
+    billed_cost_micros: u64,
+    duration_ms: u64,
+    /// Tokens by provider.
+    providers: BTreeMap<String, u64>,
 }
 
 /// Multi-period telemetry store powering the Dashboard landing screen.
@@ -279,6 +300,9 @@ struct PeriodData {
 pub struct DashboardDataset {
     weekly: Vec<PeriodData>,
     monthly: Vec<PeriodData>,
+    /// The day a live dataset's periods were worked out on (`None` for the sample and an empty
+    /// dataset, which have no calendar to fall behind).
+    built_on: Option<NaiveDate>,
 }
 
 impl Default for DashboardDataset {
@@ -290,16 +314,6 @@ impl Default for DashboardDataset {
 impl DashboardDataset {
     /// Creates an empty dataset with no mocked telemetry or historical sample periods.
     pub fn empty() -> Self {
-        let empty_wait = WaitMetrics {
-            median_answer_minutes: 0,
-            longest_wait_minutes: 0,
-            total_waiting_tenths_hours: 0,
-            requests_answered: 0,
-            permissions: 0,
-            questions: 0,
-            reviews: 0,
-            timed_out: 0,
-        };
         Self {
             weekly: vec![PeriodData {
                 offset: 0,
@@ -307,7 +321,7 @@ impl DashboardDataset {
                 date_range_label: "No activity yet".to_owned(),
                 issues_delta_prev: 0,
                 prs_delta_prev: 0,
-                tokens_delta_pct: 0,
+                tokens_delta_pct: Some(0),
                 billed_cost_cents: 0,
                 working_time_tenths_hours: 0,
                 chart_max_tokens: 0,
@@ -315,8 +329,9 @@ impl DashboardDataset {
                 providers: Vec::new(),
                 project_rows: Vec::new(),
                 highest_token_runs: Vec::new(),
-                wait_metrics: empty_wait.clone(),
+                wait_metrics: WaitMetrics::default(),
                 insights: Vec::new(),
+                per_project: None,
             }],
             monthly: vec![PeriodData {
                 offset: 0,
@@ -324,7 +339,7 @@ impl DashboardDataset {
                 date_range_label: "No activity yet".to_owned(),
                 issues_delta_prev: 0,
                 prs_delta_prev: 0,
-                tokens_delta_pct: 0,
+                tokens_delta_pct: Some(0),
                 billed_cost_cents: 0,
                 working_time_tenths_hours: 0,
                 chart_max_tokens: 0,
@@ -332,219 +347,75 @@ impl DashboardDataset {
                 providers: Vec::new(),
                 project_rows: Vec::new(),
                 highest_token_runs: Vec::new(),
-                wait_metrics: empty_wait,
+                wait_metrics: WaitMetrics::default(),
                 insights: Vec::new(),
+                per_project: None,
             }],
+            built_on: None,
         }
     }
 
     /// Aggregates real persisted workflow runs into live Dashboard telemetry.
-    pub fn from_persisted_runs(runs: &[crate::storage::PersistedWorkflowRun]) -> Self {
+    pub fn from_persisted_runs(runs: &[PersistedWorkflowRun]) -> Self {
         Self::from_usage(runs, &[])
     }
 
-    /// Aggregates persisted workflow runs and chat usage into live Dashboard telemetry: every
-    /// token and cent the agents used, whether a workflow or a chat spent it.
-    pub fn from_usage(
-        runs: &[crate::storage::PersistedWorkflowRun],
-        chats: &[crate::storage::PersistedChatUsage],
+    /// Aggregates persisted workflow runs and chat usage into live Dashboard telemetry, a week
+    /// or a month at a time by the local calendar: every token and cent the agents used, whether
+    /// a workflow or a chat spent it.
+    pub fn from_usage(runs: &[PersistedWorkflowRun], chats: &[ChatUsageRecord]) -> Self {
+        Self::from_usage_at(runs, chats, &Local::now())
+    }
+
+    /// [`DashboardDataset::from_usage`] as of `now`, by the calendar of `now`'s time zone. A run
+    /// counts in the week and the month it started in, a chat turn in those it was recorded in,
+    /// and anything stamped after `now` in the current ones. The periods go back to the oldest
+    /// record's, with offset `0` the current week or month.
+    pub fn from_usage_at<Tz: TimeZone>(
+        runs: &[PersistedWorkflowRun],
+        chats: &[ChatUsageRecord],
+        now: &DateTime<Tz>,
     ) -> Self {
         if runs.is_empty() && chats.is_empty() {
             return Self::empty();
         }
-
-        #[derive(Default)]
-        struct ProjectTally {
-            succeeded: u32,
-            failed: u32,
-            runs: u32,
-            chats: u32,
-            tokens: u64,
-            cost_micros: u64,
-            cost_is_estimate: bool,
-        }
-
-        // Costs add up in millionths of a dollar, as runs and chats keep them, and are rounded
-        // to cents only once they're totalled.
-        let mut total_cost_micros = 0u64;
-        // The part of `total_cost_micros` worked out from list prices: the rest was billed.
-        let mut estimated_cost_micros = 0u64;
-        let mut total_duration_ms = 0u64;
-        let mut by_provider: BTreeMap<String, u64> = BTreeMap::new();
-        let mut by_project: BTreeMap<String, ProjectTally> = BTreeMap::new();
-
-        for run in runs {
-            let guard = &run.view.budget_guard;
-            total_cost_micros = total_cost_micros.saturating_add(run.total_cost_micros);
-            estimated_cost_micros = estimated_cost_micros
-                .saturating_add(guard.estimated_micros.min(run.total_cost_micros));
-            total_duration_ms = total_duration_ms.saturating_add(run.duration_ms);
-            let prov_key = if run.provider.trim().is_empty() {
-                "Claude".to_owned()
-            } else {
-                run.provider.clone()
-            };
-            *by_provider.entry(prov_key).or_insert(0) += run.total_tokens;
-
-            let proj = by_project.entry(run.project_name.clone()).or_default();
-            match run.status {
-                factory_workflows::workflow_run::RunExecutionState::Succeeded => {
-                    proj.succeeded += 1
-                }
-                factory_workflows::workflow_run::RunExecutionState::Failed
-                | factory_workflows::workflow_run::RunExecutionState::Stopped => proj.failed += 1,
-                _ => {}
-            }
-            proj.runs += 1;
-            proj.tokens = proj.tokens.saturating_add(run.total_tokens);
-            proj.cost_micros = proj.cost_micros.saturating_add(run.total_cost_micros);
-            proj.cost_is_estimate |= guard.cost_is_estimate;
-        }
-        for chat in chats {
-            total_cost_micros = total_cost_micros.saturating_add(chat.cost_micros);
-            estimated_cost_micros = estimated_cost_micros
-                .saturating_add(chat.estimated_cost_micros.min(chat.cost_micros));
-            *by_provider
-                .entry(chat.provider.label().to_owned())
-                .or_insert(0) += chat.tokens;
-            let proj = by_project.entry(chat.project_name.clone()).or_default();
-            proj.chats += 1;
-            proj.tokens = proj.tokens.saturating_add(chat.tokens);
-            proj.cost_micros = proj.cost_micros.saturating_add(chat.cost_micros);
-            proj.cost_is_estimate |= chat.cost_is_estimate;
-        }
-
-        let project_rows: Vec<ProjectActivityRow> = by_project
-            .iter()
-            .map(|(name, tally)| ProjectActivityRow {
-                project_name: name.clone(),
-                source: "Local runner".to_owned(),
-                color: ProjectColor::for_project_name(name),
-                issues_resolved: tally.succeeded,
-                prs_merged: 0,
-                runs: tally.runs,
-                succeeded: tally.succeeded,
-                failed: tally.failed,
-                est_cost_cents: factory_types::micros_to_cents(tally.cost_micros),
-                cost_is_estimate: tally.cost_is_estimate,
-                chats: tally.chats,
-            })
-            .collect();
-
-        let providers: Vec<ProviderUsage> = by_provider
-            .into_iter()
-            .map(|(name, tokens)| ProviderUsage {
-                provider_name: name,
-                tokens,
-            })
-            .collect();
-
-        let mut heaviest: Vec<HighTokenRun> = runs
-            .iter()
-            .map(|run| HighTokenRun {
-                rank: 0,
-                title: format!("{} #{}", run.workflow_name, run.run_number),
-                project_name: run.project_name.clone(),
-                subtitle: run.provider.clone(),
-                tokens: run.total_tokens,
-                est_cost_cents: factory_types::micros_to_cents(run.total_cost_micros),
-                cost_is_estimate: run.view.budget_guard.cost_is_estimate,
-                duration_minutes: ((run.duration_ms as f64 / 60_000.0).ceil() as u32).max(1),
-                outcome_note: run.summary.clone(),
-                is_chat: false,
-            })
-            .chain(chats.iter().map(|chat| {
-                let replies = match chat.turns {
-                    1 => "1 reply".to_owned(),
-                    n => format!("{n} replies"),
-                };
-                HighTokenRun {
-                    rank: 0,
-                    title: chat.title.clone(),
-                    project_name: chat.project_name.clone(),
-                    subtitle: format!("Chat · {}", chat.provider.label()),
-                    tokens: chat.tokens,
-                    est_cost_cents: factory_types::micros_to_cents(chat.cost_micros),
-                    cost_is_estimate: chat.cost_is_estimate,
-                    duration_minutes: 0,
-                    outcome_note: if chat.deleted {
-                        format!("{replies} · deleted")
-                    } else {
-                        replies
-                    },
-                    is_chat: true,
-                }
-            }))
-            .collect();
-        heaviest.sort_by_key(|item| std::cmp::Reverse(item.tokens));
-        let highest_token_runs: Vec<HighTokenRun> = heaviest
-            .into_iter()
-            .take(5)
-            .enumerate()
-            .map(|(idx, mut item)| {
-                item.rank = (idx + 1) as u8;
-                item
-            })
-            .collect();
-
-        let bucket_entries: Vec<(String, u64)> = by_project
-            .iter()
-            .map(|(name, tally)| (name.clone(), tally.tokens))
-            .collect();
-        let total_tokens: u64 = bucket_entries.iter().map(|(_, t)| *t).sum();
-        let chart_max = total_tokens.max(1000);
-        let working_tenths = if total_duration_ms == 0 {
-            0
-        } else {
-            ((total_duration_ms as f64 / 360_000.0).round() as u32).max(1)
+        let today = now.date_naive();
+        let zone = now.timezone();
+        let day_of = |at: i64| {
+            zone.timestamp_opt(at, 0)
+                .earliest()
+                .map_or(today, |time| time.date_naive().min(today))
         };
-
-        let empty_wait = WaitMetrics {
-            median_answer_minutes: 0,
-            longest_wait_minutes: 0,
-            total_waiting_tenths_hours: 0,
-            requests_answered: 0,
-            permissions: 0,
-            questions: 0,
-            reviews: 0,
-            timed_out: 0,
+        let run_days: Vec<NaiveDate> = runs.iter().map(|run| day_of(run.started_at)).collect();
+        let turn_days: Vec<NaiveDate> = chats.iter().map(|turn| day_of(turn.recorded_at)).collect();
+        let periods = |granularity| {
+            LiveCalendar { granularity, today }.periods(runs, &run_days, chats, &turn_days)
         };
-        let plural =
-            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-        let date_range_label = match (runs.len(), chats.len()) {
-            (runs, 0) => plural(runs, "recorded run", "recorded runs"),
-            (0, chats) => plural(chats, "chat", "chats"),
-            (runs, chats) => format!(
-                "{} · {}",
-                plural(runs, "recorded run", "recorded runs"),
-                plural(chats, "chat", "chats")
-            ),
-        };
-        let period = PeriodData {
-            offset: 0,
-            period_label: "This week".to_owned(),
-            date_range_label,
-            issues_delta_prev: 0,
-            prs_delta_prev: 0,
-            tokens_delta_pct: 0,
-            billed_cost_cents: factory_types::micros_to_cents(
-                total_cost_micros.saturating_sub(estimated_cost_micros),
-            ),
-            working_time_tenths_hours: working_tenths,
-            chart_max_tokens: chart_max,
-            buckets: vec![("Recent".to_owned(), bucket_entries)],
-            providers,
-            project_rows,
-            highest_token_runs,
-            wait_metrics: empty_wait,
-            insights: Vec::new(),
-        };
-        let mut monthly = period.clone();
-        monthly.period_label = "This month".to_owned();
         Self {
-            weekly: vec![period],
-            monthly: vec![monthly],
+            weekly: periods(DashboardGranularity::Week),
+            monthly: periods(DashboardGranularity::Month),
+            built_on: Some(today),
         }
+    }
+
+    /// A live dataset built on an earlier day than today, whose weeks and months may no longer
+    /// be the calendar's, so it needs building again before it's shown.
+    pub fn is_out_of_date(&self) -> bool {
+        self.built_on
+            .is_some_and(|day| day != Local::now().date_naive())
+    }
+
+    /// The oldest and newest period offsets `granularity` has, to step between.
+    pub fn period_offsets(&self, granularity: DashboardGranularity) -> (i32, i32) {
+        let periods = match granularity {
+            DashboardGranularity::Week => &self.weekly,
+            DashboardGranularity::Month => &self.monthly,
+        };
+        let offsets = periods.iter().map(|period| period.offset);
+        (
+            offsets.clone().min().unwrap_or(0),
+            offsets.max().unwrap_or(0),
+        )
     }
 
     /// Creates a rich multi-period dataset matching the reference dashboard layout.
@@ -557,6 +428,7 @@ impl DashboardDataset {
                 Self::this_week_in_progress(),
             ],
             monthly: vec![Self::month_october(), Self::month_november()],
+            built_on: None,
         }
     }
 
@@ -686,12 +558,12 @@ impl DashboardDataset {
         names
     }
 
-    /// Computes a view-ready [`DashboardSnapshot`] for `query`, merging live registered projects and runs.
+    /// Computes a view-ready [`DashboardSnapshot`] for `query`, listing every registered project
+    /// in the current period whether or not it has done anything yet.
     pub fn snapshot(
         &self,
         query: &DashboardQuery,
         tracked_projects: &[Project],
-        live_runs: &[WorkflowRun],
     ) -> DashboardSnapshot {
         let periods = match query.granularity {
             DashboardGranularity::Week => &self.weekly,
@@ -709,7 +581,7 @@ impl DashboardDataset {
         let filter = query.project_filter.as_deref();
         let filter_label = filter.unwrap_or("All projects").to_owned();
 
-        // Build project rows, merging any live runs and extra tracked projects for the primary period.
+        // Build project rows, adding tracked projects with nothing recorded to the primary period.
         let mut rows: Vec<ProjectActivityRow> = period.project_rows.clone();
         if period.offset == 0 {
             for project in tracked_projects {
@@ -727,16 +599,6 @@ impl DashboardDataset {
                         cost_is_estimate: false,
                         chats: 0,
                     });
-                }
-            }
-            for run in live_runs {
-                if let Some(row) = rows.iter_mut().find(|r| r.project_name == run.project_name) {
-                    row.runs += 1;
-                    match run.status {
-                        RunStatus::Succeeded => row.succeeded += 1,
-                        RunStatus::Failed => row.failed += 1,
-                        _ => {}
-                    }
                 }
             }
         }
@@ -817,19 +679,36 @@ impl DashboardDataset {
         } else {
             total_tokens as f64 / period_all_tokens as f64
         };
+        // A live period knows what the filtered project itself used; the sample can only scale
+        // its whole period by the project's share of the tokens.
+        let project_usage = match (filter, &period.per_project) {
+            (Some(name), Some(projects)) => Some(projects.get(name).cloned().unwrap_or_default()),
+            _ => None,
+        };
+        let scaled = |value: f64| (value * share_ratio).round();
 
-        let providers: Vec<ProviderUsage> = period
-            .providers
-            .iter()
-            .map(|p| ProviderUsage {
-                provider_name: p.provider_name.clone(),
-                tokens: if filter.is_some() {
-                    ((p.tokens as f64) * share_ratio).round() as u64
-                } else {
-                    p.tokens
-                },
-            })
-            .collect();
+        let providers: Vec<ProviderUsage> = match &project_usage {
+            Some(usage) => usage
+                .providers
+                .iter()
+                .map(|(name, tokens)| ProviderUsage {
+                    provider_name: name.clone(),
+                    tokens: *tokens,
+                })
+                .collect(),
+            None => period
+                .providers
+                .iter()
+                .map(|p| ProviderUsage {
+                    provider_name: p.provider_name.clone(),
+                    tokens: if filter.is_some() {
+                        scaled(p.tokens as f64) as u64
+                    } else {
+                        p.tokens
+                    },
+                })
+                .collect(),
+        };
 
         let issues_resolved: u32 = rows.iter().map(|r| r.issues_resolved).sum();
         let prs_merged: u32 = rows.iter().map(|r| r.prs_merged).sum();
@@ -837,15 +716,16 @@ impl DashboardDataset {
         let succeeded_runs: u32 = rows.iter().map(|r| r.succeeded).sum();
         let failed_runs: u32 = rows.iter().map(|r| r.failed).sum();
         let est_cost_cents: u64 = rows.iter().map(|r| r.est_cost_cents).sum();
-        let billed_cost_cents = if filter.is_some() {
-            ((period.billed_cost_cents as f64) * share_ratio).round() as u64
-        } else {
-            period.billed_cost_cents
-        };
-        let working_time_tenths_hours = if filter.is_some() {
-            ((period.working_time_tenths_hours as f64) * share_ratio).round() as u32
-        } else {
-            period.working_time_tenths_hours
+        let (billed_cost_cents, working_time_tenths_hours) = match &project_usage {
+            Some(usage) => (
+                micros_to_cents(usage.billed_cost_micros),
+                tenths_of_hours(usage.duration_ms),
+            ),
+            None if filter.is_some() => (
+                scaled(period.billed_cost_cents as f64) as u64,
+                scaled(period.working_time_tenths_hours as f64) as u32,
+            ),
+            None => (period.billed_cost_cents, period.working_time_tenths_hours),
         };
 
         let period_unit = match query.granularity {
@@ -884,13 +764,14 @@ impl DashboardDataset {
         let provider_footnote = if providers.is_empty() && billed_cost_cents == 0 {
             "No provider usage recorded yet.".to_owned()
         } else {
-            "Claude, Codex and Antigravity use your subscriptions.".to_owned()
+            "Billed leaves out costs worked out from list prices, which are marked ~.".to_owned()
         };
 
         let highest_token_runs: Vec<HighTokenRun> = period
             .highest_token_runs
             .iter()
             .filter(|run| filter.is_none_or(|f| f == run.project_name))
+            .take(5)
             .enumerate()
             .map(|(idx, run)| {
                 let mut cloned = run.clone();
@@ -981,7 +862,7 @@ impl DashboardDataset {
             date_range_label: "Mon Nov 9 – Sun Nov 15, 2026".to_owned(),
             issues_delta_prev: 4,
             prs_delta_prev: 2,
-            tokens_delta_pct: 12,
+            tokens_delta_pct: Some(12),
             billed_cost_cents: 890,
             working_time_tenths_hours: 315,
             chart_max_tokens: 5_000_000,
@@ -1163,6 +1044,7 @@ impl DashboardDataset {
                     project_name: Some("api-gateway".to_owned()),
                 },
             ],
+            per_project: None,
         }
     }
 
@@ -1173,7 +1055,7 @@ impl DashboardDataset {
             date_range_label: "Mon Nov 2 – Sun Nov 8, 2026".to_owned(),
             issues_delta_prev: 1,
             prs_delta_prev: 1,
-            tokens_delta_pct: 6,
+            tokens_delta_pct: Some(6),
             billed_cost_cents: 740,
             working_time_tenths_hours: 274,
             chart_max_tokens: 5_000_000,
@@ -1352,6 +1234,7 @@ impl DashboardDataset {
                     project_name: Some("mobile-app".to_owned()),
                 },
             ],
+            per_project: None,
         }
     }
 
@@ -1362,7 +1245,7 @@ impl DashboardDataset {
             date_range_label: "Mon Oct 26 – Sun Nov 1, 2026".to_owned(),
             issues_delta_prev: -1,
             prs_delta_prev: 0,
-            tokens_delta_pct: -4,
+            tokens_delta_pct: Some(-4),
             billed_cost_cents: 680,
             working_time_tenths_hours: 252,
             chart_max_tokens: 5_000_000,
@@ -1506,6 +1389,7 @@ impl DashboardDataset {
                 detail: "Zero retries needed across nightly dependency and lint sweeps.".to_owned(),
                 project_name: None,
             }],
+            per_project: None,
         }
     }
 
@@ -1516,7 +1400,7 @@ impl DashboardDataset {
             date_range_label: "Mon Nov 16 – Sun Nov 22, 2026".to_owned(),
             issues_delta_prev: -5,
             prs_delta_prev: -4,
-            tokens_delta_pct: -28,
+            tokens_delta_pct: Some(-28),
             billed_cost_cents: 590,
             working_time_tenths_hours: 218,
             chart_max_tokens: 5_000_000,
@@ -1674,6 +1558,7 @@ impl DashboardDataset {
                 detail: "Answering the two api-gateway items will unblock queued runs.".to_owned(),
                 project_name: Some("api-gateway".to_owned()),
             }],
+            per_project: None,
         }
     }
 
@@ -1684,7 +1569,7 @@ impl DashboardDataset {
             date_range_label: "Sun Nov 1 – Mon Nov 30, 2026".to_owned(),
             issues_delta_prev: 9,
             prs_delta_prev: 7,
-            tokens_delta_pct: 18,
+            tokens_delta_pct: Some(18),
             billed_cost_cents: 2910,
             working_time_tenths_hours: 1059,
             chart_max_tokens: 20_000_000,
@@ -1844,6 +1729,7 @@ impl DashboardDataset {
                     project_name: Some("api-gateway".to_owned()),
                 },
             ],
+            per_project: None,
         }
     }
 
@@ -1854,7 +1740,7 @@ impl DashboardDataset {
             date_range_label: "Thu Oct 1 – Sat Oct 31, 2026".to_owned(),
             issues_delta_prev: 5,
             prs_delta_prev: 4,
-            tokens_delta_pct: 9,
+            tokens_delta_pct: Some(9),
             billed_cost_cents: 2420,
             working_time_tenths_hours: 894,
             chart_max_tokens: 20_000_000,
@@ -1974,7 +1860,454 @@ impl DashboardDataset {
                 detail: "Median operator response dropped from 10 min to 8 min.".to_owned(),
                 project_name: None,
             }],
+            per_project: None,
         }
+    }
+}
+
+/// How the live Dashboard splits time: into weeks from Monday, a bar a day, or calendar months, a
+/// bar for each seven days from the 1st. Periods count back from the one `today` is in.
+#[derive(Debug, Clone, Copy)]
+struct LiveCalendar {
+    granularity: DashboardGranularity,
+    today: NaiveDate,
+}
+
+impl LiveCalendar {
+    /// How many periods before the current one `day` falls (`0` in the current one).
+    fn offset_of(self, day: NaiveDate) -> i32 {
+        match self.granularity {
+            DashboardGranularity::Week => {
+                ((week_start(day) - week_start(self.today)).num_days() / 7) as i32
+            }
+            DashboardGranularity::Month => month_index(day) - month_index(self.today),
+        }
+    }
+
+    /// Which bar of its period `day` falls in.
+    fn bucket_of(self, day: NaiveDate) -> usize {
+        match self.granularity {
+            DashboardGranularity::Week => day.weekday().num_days_from_monday() as usize,
+            DashboardGranularity::Month => (day.day0() / 7) as usize,
+        }
+    }
+
+    /// The first and last days of the period at `offset`.
+    fn days(self, offset: i32) -> (NaiveDate, NaiveDate) {
+        match self.granularity {
+            DashboardGranularity::Week => {
+                let first = week_start(self.today) + TimeDelta::weeks(offset.into());
+                (first, first + TimeDelta::days(6))
+            }
+            DashboardGranularity::Month => {
+                let month = month_index(self.today) + offset;
+                let first = month_start(month);
+                let last = month_start(month + 1).pred_opt().unwrap_or(first);
+                (first, last)
+            }
+        }
+    }
+
+    fn bucket_labels(self, offset: i32) -> Vec<String> {
+        match self.granularity {
+            DashboardGranularity::Week => ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+                .map(str::to_owned)
+                .to_vec(),
+            DashboardGranularity::Month => {
+                let (_, last) = self.days(offset);
+                (1..=last.day().div_ceil(7))
+                    .map(|week| format!("Wk {week}"))
+                    .collect()
+            }
+        }
+    }
+
+    fn period_label(self, offset: i32) -> String {
+        match (self.granularity, offset) {
+            (DashboardGranularity::Week, 0) => "This week".to_owned(),
+            (DashboardGranularity::Week, -1) => "Last week".to_owned(),
+            (DashboardGranularity::Week, _) => format!("{} weeks ago", -offset),
+            (DashboardGranularity::Month, _) => self.days(offset).0.format("%B %Y").to_string(),
+        }
+    }
+
+    /// `Mon Nov 30 – Sun Dec 6, 2026`, with both years when the period spans two.
+    fn date_range_label(self, offset: i32) -> String {
+        let (first, last) = self.days(offset);
+        if first.year() == last.year() {
+            format!(
+                "{} – {}, {}",
+                first.format("%a %b %-d"),
+                last.format("%a %b %-d"),
+                last.year()
+            )
+        } else {
+            format!(
+                "{} – {}",
+                first.format("%a %b %-d, %Y"),
+                last.format("%a %b %-d, %Y")
+            )
+        }
+    }
+
+    /// Every period from the oldest record's through the current one, oldest first. `run_days`
+    /// and `turn_days` are the local days `runs` started and `turns` were recorded on.
+    fn periods(
+        self,
+        runs: &[PersistedWorkflowRun],
+        run_days: &[NaiveDate],
+        turns: &[ChatUsageRecord],
+        turn_days: &[NaiveDate],
+    ) -> Vec<PeriodData> {
+        let oldest = run_days
+            .iter()
+            .chain(turn_days)
+            .map(|day| self.offset_of(*day))
+            .min()
+            .unwrap_or(0)
+            .min(0);
+        let mut tallies: Vec<PeriodTally> = (oldest..=0)
+            .map(|offset| PeriodTally::new(self.bucket_labels(offset).len()))
+            .collect();
+        let index = |day: &NaiveDate| (self.offset_of(*day) - oldest) as usize;
+        for (run, day) in runs.iter().zip(run_days) {
+            tallies[index(day)].add_run(run, self.bucket_of(*day));
+        }
+        for (turn, day) in turns.iter().zip(turn_days) {
+            tallies[index(day)].add_chat_turn(turn, self.bucket_of(*day));
+        }
+        let mut previous = PeriodTotals::default();
+        tallies
+            .into_iter()
+            .zip(oldest..=0)
+            .map(|(tally, offset)| {
+                let (period, totals) = tally.finish(self, offset, &previous);
+                previous = totals;
+                period
+            })
+            .collect()
+    }
+}
+
+/// The Monday of `day`'s week.
+fn week_start(day: NaiveDate) -> NaiveDate {
+    day - TimeDelta::days(day.weekday().num_days_from_monday().into())
+}
+
+/// Months since the start of year 0, so that consecutive months differ by one.
+fn month_index(day: NaiveDate) -> i32 {
+    day.year() * 12 + day.month0() as i32
+}
+
+/// The first day of the month [`month_index`] gives `index`.
+fn month_start(index: i32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(index.div_euclid(12), index.rem_euclid(12) as u32 + 1, 1)
+        .unwrap_or(NaiveDate::MIN)
+}
+
+/// `ms` in tenths of an hour, at least one tenth for any time at all.
+fn tenths_of_hours(ms: u64) -> u32 {
+    if ms == 0 {
+        0
+    } else {
+        ((ms as f64 / 360_000.0).round() as u32).max(1)
+    }
+}
+
+/// One project's share of a live period.
+#[derive(Default)]
+struct ProjectTally {
+    runs: u32,
+    succeeded: u32,
+    failed: u32,
+    /// The issues the period's succeeded runs resolved, each once however many runs it took.
+    issues: BTreeSet<u32>,
+    chats: u32,
+    tokens: u64,
+    // Costs add up in millionths of a dollar, as runs and chats keep them, and are rounded to
+    // cents only once they're totalled.
+    cost_micros: u64,
+    /// The part of `cost_micros` worked out from list prices: the rest was billed.
+    estimated_micros: u64,
+    cost_is_estimate: bool,
+    duration_ms: u64,
+    /// Tokens by provider.
+    providers: BTreeMap<String, u64>,
+}
+
+impl ProjectTally {
+    fn add_usage(
+        &mut self,
+        provider: &str,
+        tokens: u64,
+        cost_micros: u64,
+        estimated_micros: u64,
+        cost_is_estimate: bool,
+    ) {
+        self.tokens = self.tokens.saturating_add(tokens);
+        self.cost_micros = self.cost_micros.saturating_add(cost_micros);
+        self.estimated_micros = self
+            .estimated_micros
+            .saturating_add(estimated_micros.min(cost_micros));
+        self.cost_is_estimate |= cost_is_estimate;
+        let used = self.providers.entry(provider.to_owned()).or_insert(0);
+        *used = used.saturating_add(tokens);
+    }
+}
+
+/// One chat's turns in a live period.
+struct ChatTally {
+    title: String,
+    project_name: String,
+    /// The agent of the chat's latest turn in the period.
+    provider: ProviderKind,
+    tokens: u64,
+    cost_micros: u64,
+    cost_is_estimate: bool,
+    turns: u32,
+    deleted: bool,
+}
+
+/// What a live period's runs and chat turns add up to, before it becomes a [`PeriodData`].
+struct PeriodTally {
+    projects: BTreeMap<String, ProjectTally>,
+    chats: BTreeMap<String, ChatTally>,
+    runs: Vec<HighTokenRun>,
+    /// Tokens by project in each of the period's bars.
+    buckets: Vec<BTreeMap<String, u64>>,
+}
+
+/// What the period after this one measures its changes against.
+#[derive(Default)]
+struct PeriodTotals {
+    issues_resolved: u32,
+    tokens: u64,
+}
+
+impl PeriodTally {
+    fn new(buckets: usize) -> Self {
+        Self {
+            projects: BTreeMap::new(),
+            chats: BTreeMap::new(),
+            runs: Vec::new(),
+            buckets: vec![BTreeMap::new(); buckets],
+        }
+    }
+
+    fn add_tokens(&mut self, bucket: usize, project_name: &str, tokens: u64) {
+        if let Some(bucket) = self.buckets.get_mut(bucket) {
+            let used = bucket.entry(project_name.to_owned()).or_insert(0);
+            *used = used.saturating_add(tokens);
+        }
+    }
+
+    fn add_run(&mut self, run: &PersistedWorkflowRun, bucket: usize) {
+        let provider = if run.provider.trim().is_empty() {
+            "Claude"
+        } else {
+            run.provider.as_str()
+        };
+        let guard = &run.view.budget_guard;
+        let project = self.projects.entry(run.project_name.clone()).or_default();
+        project.runs += 1;
+        match run.status {
+            RunExecutionState::Succeeded => {
+                project.succeeded += 1;
+                // Only a run of an issue resolves one: an ad-hoc run's number isn't an issue's.
+                if let Some(issue) = run.issue_number.filter(|n| !is_ad_hoc_number(*n)) {
+                    project.issues.insert(issue);
+                }
+            }
+            RunExecutionState::Failed | RunExecutionState::Stopped => project.failed += 1,
+            _ => {}
+        }
+        project.add_usage(
+            provider,
+            run.total_tokens,
+            run.total_cost_micros,
+            guard.estimated_micros,
+            guard.cost_is_estimate,
+        );
+        project.duration_ms = project.duration_ms.saturating_add(run.duration_ms);
+        self.add_tokens(bucket, &run.project_name, run.total_tokens);
+        self.runs.push(HighTokenRun {
+            rank: 0,
+            title: format!("{} #{}", run.workflow_name, run.run_number),
+            project_name: run.project_name.clone(),
+            subtitle: run.provider.clone(),
+            tokens: run.total_tokens,
+            est_cost_cents: micros_to_cents(run.total_cost_micros),
+            cost_is_estimate: guard.cost_is_estimate,
+            duration_minutes: ((run.duration_ms as f64 / 60_000.0).ceil() as u32).max(1),
+            outcome_note: run.summary.clone(),
+            is_chat: false,
+        });
+    }
+
+    fn add_chat_turn(&mut self, turn: &ChatUsageRecord, bucket: usize) {
+        let estimated_micros = if turn.cost_is_estimate {
+            turn.cost_micros
+        } else {
+            0
+        };
+        self.projects
+            .entry(turn.project_name.clone())
+            .or_default()
+            .add_usage(
+                turn.provider.label(),
+                turn.tokens,
+                turn.cost_micros,
+                estimated_micros,
+                turn.cost_is_estimate,
+            );
+        self.add_tokens(bucket, &turn.project_name, turn.tokens);
+        let chat = self
+            .chats
+            .entry(turn.chat_id.clone())
+            .or_insert_with(|| ChatTally {
+                title: turn.title.clone(),
+                project_name: turn.project_name.clone(),
+                provider: turn.provider,
+                tokens: 0,
+                cost_micros: 0,
+                cost_is_estimate: false,
+                turns: 0,
+                deleted: turn.deleted,
+            });
+        chat.provider = turn.provider;
+        chat.tokens = chat.tokens.saturating_add(turn.tokens);
+        chat.cost_micros = chat.cost_micros.saturating_add(turn.cost_micros);
+        chat.cost_is_estimate |= turn.cost_is_estimate;
+        chat.turns += 1;
+    }
+
+    fn finish(
+        self,
+        calendar: LiveCalendar,
+        offset: i32,
+        previous: &PeriodTotals,
+    ) -> (PeriodData, PeriodTotals) {
+        let Self {
+            mut projects,
+            chats,
+            runs,
+            buckets,
+        } = self;
+        for chat in chats.values() {
+            if let Some(project) = projects.get_mut(&chat.project_name) {
+                project.chats += 1;
+            }
+        }
+
+        let mut heaviest = runs;
+        heaviest.extend(chats.into_values().map(|chat| {
+            let replies = match chat.turns {
+                1 => "1 reply".to_owned(),
+                n => format!("{n} replies"),
+            };
+            HighTokenRun {
+                rank: 0,
+                title: chat.title,
+                project_name: chat.project_name,
+                subtitle: format!("Chat · {}", chat.provider.label()),
+                tokens: chat.tokens,
+                est_cost_cents: micros_to_cents(chat.cost_micros),
+                cost_is_estimate: chat.cost_is_estimate,
+                duration_minutes: 0,
+                outcome_note: if chat.deleted {
+                    format!("{replies} · deleted")
+                } else {
+                    replies
+                },
+                is_chat: true,
+            }
+        }));
+        heaviest.sort_by_key(|item| std::cmp::Reverse(item.tokens));
+
+        let mut providers: BTreeMap<String, u64> = BTreeMap::new();
+        let (mut tokens, mut cost_micros, mut estimated_micros, mut duration_ms) =
+            (0u64, 0u64, 0u64, 0u64);
+        for project in projects.values() {
+            for (name, used) in &project.providers {
+                let total = providers.entry(name.clone()).or_insert(0);
+                *total = total.saturating_add(*used);
+            }
+            tokens = tokens.saturating_add(project.tokens);
+            cost_micros = cost_micros.saturating_add(project.cost_micros);
+            estimated_micros = estimated_micros.saturating_add(project.estimated_micros);
+            duration_ms = duration_ms.saturating_add(project.duration_ms);
+        }
+        let issues_resolved: u32 = projects.values().map(|p| p.issues.len() as u32).sum();
+        let project_rows = projects
+            .iter()
+            .map(|(name, tally)| ProjectActivityRow {
+                project_name: name.clone(),
+                source: "Local runner".to_owned(),
+                color: ProjectColor::for_project_name(name),
+                issues_resolved: tally.issues.len() as u32,
+                prs_merged: 0,
+                runs: tally.runs,
+                succeeded: tally.succeeded,
+                failed: tally.failed,
+                est_cost_cents: micros_to_cents(tally.cost_micros),
+                cost_is_estimate: tally.cost_is_estimate,
+                chats: tally.chats,
+            })
+            .collect();
+        let per_project = projects
+            .into_iter()
+            .map(|(name, tally)| {
+                let usage = ProjectUsage {
+                    billed_cost_micros: tally.cost_micros.saturating_sub(tally.estimated_micros),
+                    duration_ms: tally.duration_ms,
+                    providers: tally.providers,
+                };
+                (name, usage)
+            })
+            .collect();
+        let buckets = calendar
+            .bucket_labels(offset)
+            .into_iter()
+            .zip(buckets)
+            .map(|(label, used)| (label, used.into_iter().filter(|(_, t)| *t > 0).collect()))
+            .collect();
+        let tokens_delta_pct = if previous.tokens == 0 {
+            (tokens == 0).then_some(0)
+        } else {
+            Some(((tokens as f64 / previous.tokens as f64 - 1.0) * 100.0).round() as i32)
+        };
+
+        let period = PeriodData {
+            offset,
+            period_label: calendar.period_label(offset),
+            date_range_label: calendar.date_range_label(offset),
+            issues_delta_prev: issues_resolved as i32 - previous.issues_resolved as i32,
+            prs_delta_prev: 0,
+            tokens_delta_pct,
+            billed_cost_cents: micros_to_cents(cost_micros.saturating_sub(estimated_micros)),
+            working_time_tenths_hours: tenths_of_hours(duration_ms),
+            chart_max_tokens: 0,
+            buckets,
+            providers: providers
+                .into_iter()
+                .map(|(provider_name, tokens)| ProviderUsage {
+                    provider_name,
+                    tokens,
+                })
+                .collect(),
+            project_rows,
+            highest_token_runs: heaviest,
+            wait_metrics: WaitMetrics::default(),
+            insights: Vec::new(),
+            per_project: Some(per_project),
+        };
+        (
+            period,
+            PeriodTotals {
+                issues_resolved,
+                tokens,
+            },
+        )
     }
 }
 
@@ -2054,7 +2387,10 @@ fn format_count_delta(delta: i32, unit: &str) -> String {
     }
 }
 
-fn format_pct_delta(pct: i32, unit: &str) -> String {
+fn format_pct_delta(pct: Option<i32>, unit: &str) -> String {
+    let Some(pct) = pct else {
+        return format!("Up from none the {unit} before");
+    };
     match pct.cmp(&0) {
         std::cmp::Ordering::Greater => format!("Up {pct}% on the {unit} before"),
         std::cmp::Ordering::Less => format!("Down {}% on the {unit} before", -pct),
@@ -2080,21 +2416,32 @@ fn nice_chart_ceiling(peak: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use chrono::{FixedOffset, Utc};
+    use factory_github::work_queue::FIRST_AD_HOC_NUMBER;
+    use factory_workflows::workflow_run::WorkflowRunViewData;
+
     use super::*;
 
-    #[test]
-    fn estimated_costs_are_marked_and_left_out_of_what_was_billed() {
-        use factory_types::ProviderKind;
-        use factory_workflows::workflow_run::{RunExecutionState, WorkflowRunViewData};
+    /// Wednesday 2 December 2026 at noon, UTC.
+    fn now() -> DateTime<FixedOffset> {
+        FixedOffset::east_opt(0)
+            .unwrap()
+            .with_ymd_and_hms(2026, 12, 2, 12, 0, 0)
+            .unwrap()
+    }
 
-        use crate::storage::{PersistedChatUsage, PersistedWorkflowRun};
-        // A run with a billed Claude step (10 cents) and an estimated Codex step (30 cents).
-        let mut view = WorkflowRunViewData::empty("", "");
-        view.budget_guard.spent_micros = 400_000;
-        view.budget_guard.cost_is_estimate = true;
-        view.budget_guard.estimated_micros = 300_000;
-        let run = |id: &str, project: &str, view: WorkflowRunViewData| PersistedWorkflowRun {
-            id: id.to_owned(),
+    /// Noon UTC on `day` of `month`, 2026.
+    fn noon(month: u32, day: u32) -> i64 {
+        Utc.with_ymd_and_hms(2026, month, day, 12, 0, 0)
+            .unwrap()
+            .timestamp()
+    }
+
+    /// A succeeded two-minute Claude run of `project`, started at `started_at`, whose cost was
+    /// all billed.
+    fn run(project: &str, started_at: i64, tokens: u64, cost_micros: u64) -> PersistedWorkflowRun {
+        PersistedWorkflowRun {
+            id: format!("run-{project}-{started_at}"),
             project_id: 1,
             project_name: project.to_owned(),
             workflow_id: "fix".to_owned(),
@@ -2104,37 +2451,104 @@ mod tests {
             provider: "Claude".to_owned(),
             issue_number: None,
             branch_name: String::new(),
-            total_tokens: 10_000,
-            total_cost_micros: 400_000,
+            total_tokens: tokens,
+            total_cost_micros: cost_micros,
             duration_ms: 120_000,
             summary: "Done".to_owned(),
-            view,
-            started_at: 1,
-            finished_at: Some(2),
-        };
-        // A chat on a Claude subscription: all of it at list prices.
-        let chat = PersistedChatUsage {
-            chat_id: "a".to_owned(),
-            project_name: "web".to_owned(),
-            title: "Chat a".to_owned(),
-            provider: ProviderKind::Claude,
-            tokens: 25_000,
-            cost_micros: 120_000,
-            turns: 2,
-            last_recorded_at: 3,
+            view: WorkflowRunViewData::empty("", ""),
+            started_at,
+            finished_at: Some(started_at + 120),
+        }
+    }
+
+    /// One turn of chat `id` in `project`, recorded at `recorded_at`, whose cost was billed.
+    fn turn(
+        id: &str,
+        project: &str,
+        provider: ProviderKind,
+        tokens: u64,
+        cost_micros: u64,
+        recorded_at: i64,
+    ) -> ChatUsageRecord {
+        ChatUsageRecord {
+            chat_id: id.to_owned(),
+            project_name: project.to_owned(),
+            title: format!("Chat {id}"),
+            provider,
+            tokens,
+            cost_micros,
+            cost_is_estimate: false,
+            recorded_at,
             deleted: false,
+        }
+    }
+
+    fn period(
+        dataset: &DashboardDataset,
+        granularity: DashboardGranularity,
+        period_offset: i32,
+    ) -> DashboardSnapshot {
+        dataset.snapshot(
+            &DashboardQuery {
+                granularity,
+                period_offset,
+                project_filter: None,
+            },
+            &[],
+        )
+    }
+
+    fn filtered(dataset: &DashboardDataset, project: &str) -> DashboardSnapshot {
+        dataset.snapshot(
+            &DashboardQuery {
+                project_filter: Some(project.to_owned()),
+                ..DashboardQuery::default()
+            },
+            &[],
+        )
+    }
+
+    fn bucket_totals(snap: &DashboardSnapshot) -> Vec<(&str, u64)> {
+        snap.buckets
+            .iter()
+            .map(|b| (b.label.as_str(), b.total_tokens))
+            .collect()
+    }
+
+    #[test]
+    fn estimated_costs_are_marked_and_left_out_of_what_was_billed() {
+        // A run with a billed Claude step (10 cents) and an estimated Codex step (30 cents).
+        let mut estimated = run("api", noon(12, 1), 10_000, 400_000);
+        let guard = &mut estimated.view.budget_guard;
+        guard.spent_micros = 400_000;
+        guard.cost_is_estimate = true;
+        guard.estimated_micros = 300_000;
+        let billed = run("api", noon(12, 1), 10_000, 400_000);
+        // A chat on a Claude subscription: all of it at list prices.
+        let chat_turn = || ChatUsageRecord {
             cost_is_estimate: true,
-            estimated_cost_micros: 120_000,
+            ..turn(
+                "a",
+                "web",
+                ProviderKind::Claude,
+                12_500,
+                60_000,
+                noon(12, 2),
+            )
         };
-        let runs = [
-            run("estimated", "api", view),
-            run("billed", "api", WorkflowRunViewData::empty("", "")),
-        ];
-        let dataset = DashboardDataset::from_usage(&runs, &[chat]);
-        let snap = dataset.snapshot(&DashboardQuery::default(), &[], &[]);
+        let dataset = DashboardDataset::from_usage_at(
+            &[estimated, billed],
+            &[chat_turn(), chat_turn()],
+            &now(),
+        );
+        let snap = dataset.snapshot(&DashboardQuery::default(), &[]);
 
         assert_eq!(snap.est_cost_cents, 92);
         assert_eq!(snap.billed_cost_cents, 92 - 30 - 12);
+        assert_eq!(
+            snap.provider_footnote,
+            "Billed leaves out costs worked out from list prices, which are marked ~."
+        );
         let rows: Vec<(&str, u64, bool)> = snap
             .project_rows
             .iter()
@@ -2164,31 +2578,10 @@ mod tests {
 
     #[test]
     fn runs_costing_fractions_of_a_cent_add_up_before_they_are_rounded() {
-        use factory_workflows::workflow_run::{RunExecutionState, WorkflowRunViewData};
-
-        use crate::storage::PersistedWorkflowRun;
         // Three runs of four tenths of a cent each: none comes to a whole cent on its own.
-        let run = |id: &str| PersistedWorkflowRun {
-            id: id.to_owned(),
-            project_id: 1,
-            project_name: "api".to_owned(),
-            workflow_id: "triage".to_owned(),
-            workflow_name: "Triage".to_owned(),
-            run_number: 1,
-            status: RunExecutionState::Succeeded,
-            provider: "Claude".to_owned(),
-            issue_number: None,
-            branch_name: String::new(),
-            total_tokens: 1_000,
-            total_cost_micros: 4_000,
-            duration_ms: 1_000,
-            summary: "Done".to_owned(),
-            view: WorkflowRunViewData::empty("", ""),
-            started_at: 1,
-            finished_at: Some(2),
-        };
-        let dataset = DashboardDataset::from_persisted_runs(&[run("a"), run("b"), run("c")]);
-        let snap = dataset.snapshot(&DashboardQuery::default(), &[], &[]);
+        let runs = [noon(11, 30), noon(12, 1), noon(12, 2)].map(|at| run("api", at, 1_000, 4_000));
+        let dataset = DashboardDataset::from_usage_at(&runs, &[], &now());
+        let snap = dataset.snapshot(&DashboardQuery::default(), &[]);
 
         assert_eq!(snap.est_cost_cents, 1);
         assert_eq!(snap.billed_cost_cents, 1);
@@ -2197,53 +2590,37 @@ mod tests {
 
     #[test]
     fn chat_usage_counts_toward_every_dashboard_total() {
-        use factory_types::ProviderKind;
-        use factory_workflows::workflow_run::{RunExecutionState, WorkflowRunViewData};
-
-        use crate::storage::{PersistedChatUsage, PersistedWorkflowRun};
-        let run = PersistedWorkflowRun {
-            id: "run-1".to_owned(),
-            project_id: 1,
-            project_name: "api".to_owned(),
-            workflow_id: "fix".to_owned(),
-            workflow_name: "Fix issue".to_owned(),
-            run_number: 1,
-            status: RunExecutionState::Succeeded,
-            provider: "Claude".to_owned(),
-            issue_number: None,
-            branch_name: String::new(),
-            total_tokens: 10_000,
-            total_cost_micros: 400_000,
-            duration_ms: 120_000,
-            summary: "Done".to_owned(),
-            view: WorkflowRunViewData::empty("", ""),
-            started_at: 1,
-            finished_at: Some(2),
+        let fix = run("api", noon(12, 1), 10_000, 400_000);
+        let deleted = |tokens| ChatUsageRecord {
+            deleted: true,
+            ..turn("b", "web", ProviderKind::Codex, tokens, 0, noon(12, 2))
         };
-        let chat =
-            |id: &str, project: &str, provider, tokens, cost_micros, deleted| PersistedChatUsage {
-                chat_id: id.to_owned(),
-                project_name: project.to_owned(),
-                title: format!("Chat {id}"),
-                provider,
-                tokens,
-                cost_micros,
-                turns: 2,
-                last_recorded_at: 3,
-                deleted,
-                cost_is_estimate: false,
-                estimated_cost_micros: 0,
-            };
-        let chats = vec![
-            chat("a", "api", ProviderKind::Claude, 25_000, 120_000, false),
-            chat("b", "web", ProviderKind::Codex, 4_000, 0, true),
+        let turns = vec![
+            turn(
+                "a",
+                "api",
+                ProviderKind::Claude,
+                12_500,
+                60_000,
+                noon(11, 30),
+            ),
+            turn(
+                "a",
+                "api",
+                ProviderKind::Claude,
+                12_500,
+                60_000,
+                noon(12, 1),
+            ),
+            deleted(1_500),
+            deleted(2_500),
         ];
-        let dataset = DashboardDataset::from_usage(&[run], &chats);
-        let snap = dataset.snapshot(&DashboardQuery::default(), &[], &[]);
+        let dataset = DashboardDataset::from_usage_at(&[fix], &turns, &now());
+        let snap = dataset.snapshot(&DashboardQuery::default(), &[]);
 
         assert_eq!(snap.total_tokens, 39_000);
         assert_eq!(snap.billed_cost_cents, 52);
-        assert_eq!(snap.date_range_label, "1 recorded run · 2 chats");
+        assert_eq!(snap.date_range_label, "Mon Nov 30 – Sun Dec 6, 2026");
         let providers: Vec<(&str, u64)> = snap
             .providers
             .iter()
@@ -2256,41 +2633,343 @@ mod tests {
             .map(|r| (r.project_name.as_str(), r.runs, r.chats, r.est_cost_cents))
             .collect();
         assert_eq!(rows, vec![("api", 1, 1, 52), ("web", 0, 1, 0)]);
-        let heaviest: Vec<(u8, &str, bool, &str)> = snap
+        let heaviest: Vec<(u8, &str, bool, &str, &str)> = snap
             .highest_token_runs
             .iter()
-            .map(|r| (r.rank, r.title.as_str(), r.is_chat, r.outcome_note.as_str()))
+            .map(|r| {
+                (
+                    r.rank,
+                    r.title.as_str(),
+                    r.is_chat,
+                    r.subtitle.as_str(),
+                    r.outcome_note.as_str(),
+                )
+            })
             .collect();
         assert_eq!(
             heaviest,
             vec![
-                (1, "Chat a", true, "2 replies"),
-                (2, "Fix issue #1", false, "Done"),
-                (3, "Chat b", true, "2 replies · deleted"),
+                (1, "Chat a", true, "Chat · Claude", "2 replies"),
+                (2, "Fix issue #1", false, "Claude", "Done"),
+                (3, "Chat b", true, "Chat · Codex", "2 replies · deleted"),
             ]
         );
 
         // Filtering to a project keeps only its share.
-        let web = dataset.snapshot(
-            &DashboardQuery {
-                project_filter: Some("web".to_owned()),
-                ..DashboardQuery::default()
-            },
-            &[],
-            &[],
-        );
-        assert_eq!(web.total_tokens, 4_000);
+        assert_eq!(filtered(&dataset, "web").total_tokens, 4_000);
         assert!(
-            DashboardDataset::from_usage(&[], &[])
-                .snapshot(&DashboardQuery::default(), &[], &[])
+            DashboardDataset::from_usage_at(&[], &[], &now())
+                .snapshot(&DashboardQuery::default(), &[])
                 .is_empty()
         );
     }
 
     #[test]
+    fn runs_and_chat_turns_count_in_the_week_and_month_they_happened() {
+        let runs = [
+            run("api", noon(11, 30), 1_000, 0),
+            run("api", noon(11, 24), 2_000, 0),
+            run("web", noon(10, 31), 4_000, 0),
+        ];
+        let turns = [
+            turn("a", "web", ProviderKind::Claude, 500, 0, noon(11, 26)),
+            turn("b", "api", ProviderKind::Claude, 300, 0, noon(12, 1)),
+        ];
+        let dataset = DashboardDataset::from_usage_at(&runs, &turns, &now());
+        let week = |offset| period(&dataset, DashboardGranularity::Week, offset);
+        let month = |offset| period(&dataset, DashboardGranularity::Month, offset);
+
+        // Weeks run Monday to Sunday, back to the oldest record's.
+        assert_eq!(dataset.period_offsets(DashboardGranularity::Week), (-5, 0));
+        let this_week = week(0);
+        assert_eq!(this_week.period_label, "This week");
+        assert_eq!(this_week.date_range_label, "Mon Nov 30 – Sun Dec 6, 2026");
+        assert_eq!((this_week.total_runs, this_week.total_tokens), (1, 1_300));
+        assert_eq!(
+            bucket_totals(&this_week),
+            vec![
+                ("Mon", 1_000),
+                ("Tue", 300),
+                ("Wed", 0),
+                ("Thu", 0),
+                ("Fri", 0),
+                ("Sat", 0),
+                ("Sun", 0)
+            ]
+        );
+        assert_eq!(this_week.tokens_delta_text, "Down 48% on the week before");
+        assert!(this_week.can_step_prev && !this_week.can_step_next);
+
+        let last_week = week(-1);
+        assert_eq!(last_week.period_label, "Last week");
+        assert_eq!(last_week.date_range_label, "Mon Nov 23 – Sun Nov 29, 2026");
+        let rows: Vec<(&str, u32, u32)> = last_week
+            .project_rows
+            .iter()
+            .map(|r| (r.project_name.as_str(), r.runs, r.chats))
+            .collect();
+        assert_eq!(rows, vec![("api", 1, 0), ("web", 0, 1)]);
+        assert_eq!(last_week.total_tokens, 2_500);
+        assert_eq!(last_week.tokens_delta_text, "Up from none the week before");
+
+        let quiet_week = week(-3);
+        assert_eq!(quiet_week.period_label, "3 weeks ago");
+        assert_eq!(quiet_week.date_range_label, "Mon Nov 9 – Sun Nov 15, 2026");
+        assert_eq!(quiet_week.total_tokens, 0);
+        assert_eq!(quiet_week.buckets.len(), 7);
+        assert_eq!(quiet_week.tokens_delta_text, "Flat on the week before");
+
+        let oldest = week(-5);
+        assert_eq!(oldest.date_range_label, "Mon Oct 26 – Sun Nov 1, 2026");
+        assert_eq!(oldest.total_tokens, 4_000);
+        assert_eq!(oldest.buckets[5].total_tokens, 4_000);
+        assert!(!oldest.can_step_prev);
+
+        // Months are the calendar's, a bar for each seven days from the 1st.
+        assert_eq!(dataset.period_offsets(DashboardGranularity::Month), (-2, 0));
+        let december = month(0);
+        assert_eq!(december.period_label, "December 2026");
+        assert_eq!(december.date_range_label, "Tue Dec 1 – Thu Dec 31, 2026");
+        assert_eq!(
+            bucket_totals(&december),
+            vec![
+                ("Wk 1", 300),
+                ("Wk 2", 0),
+                ("Wk 3", 0),
+                ("Wk 4", 0),
+                ("Wk 5", 0)
+            ]
+        );
+        assert_eq!(december.tokens_delta_text, "Down 91% on the month before");
+        let november = month(-1);
+        assert_eq!(november.period_label, "November 2026");
+        assert_eq!(november.total_runs, 2);
+        assert_eq!(
+            bucket_totals(&november),
+            vec![
+                ("Wk 1", 0),
+                ("Wk 2", 0),
+                ("Wk 3", 0),
+                ("Wk 4", 2_500),
+                ("Wk 5", 1_000)
+            ]
+        );
+        let october = month(-2);
+        assert_eq!(october.date_range_label, "Thu Oct 1 – Sat Oct 31, 2026");
+        assert_eq!(october.total_tokens, 4_000);
+
+        // A registered project with nothing recorded is listed in the current period only.
+        let docs = Project {
+            id: 9,
+            name: "docs".to_owned(),
+            root_path: "/src/docs".into(),
+            default_branch: "main".to_owned(),
+            description: String::new(),
+        };
+        let listed = |offset| {
+            dataset
+                .snapshot(
+                    &DashboardQuery {
+                        period_offset: offset,
+                        ..DashboardQuery::default()
+                    },
+                    std::slice::from_ref(&docs),
+                )
+                .project_rows
+                .iter()
+                .any(|r| r.project_name == "docs")
+        };
+        assert!(listed(0));
+        assert!(!listed(-1));
+    }
+
+    #[test]
+    fn days_follow_the_local_time_zone() {
+        // Sunday 29 November at 10 pm in New York is already Monday in UTC.
+        let late_sunday = Utc
+            .with_ymd_and_hms(2026, 11, 30, 3, 0, 0)
+            .unwrap()
+            .timestamp();
+        let runs = [run("api", late_sunday, 1_000, 0)];
+        let new_york = now().with_timezone(&FixedOffset::west_opt(5 * 3_600).unwrap());
+
+        let local = DashboardDataset::from_usage_at(&runs, &[], &new_york);
+        assert_eq!(period(&local, DashboardGranularity::Week, 0).total_runs, 0);
+        assert_eq!(period(&local, DashboardGranularity::Week, -1).total_runs, 1);
+        assert_eq!(
+            period(&local, DashboardGranularity::Month, -1).total_runs,
+            1
+        );
+
+        let utc = DashboardDataset::from_usage_at(&runs, &[], &now());
+        assert_eq!(period(&utc, DashboardGranularity::Week, 0).total_runs, 1);
+    }
+
+    #[test]
+    fn periods_spanning_two_years_and_short_months_are_labelled_by_their_days() {
+        let new_year = LiveCalendar {
+            granularity: DashboardGranularity::Week,
+            today: NaiveDate::from_ymd_opt(2027, 1, 1).unwrap(),
+        };
+        assert_eq!(
+            new_year.date_range_label(0),
+            "Mon Dec 28, 2026 – Sun Jan 3, 2027"
+        );
+        assert_eq!(new_year.period_label(-2), "2 weeks ago");
+        let february = LiveCalendar {
+            granularity: DashboardGranularity::Month,
+            today: NaiveDate::from_ymd_opt(2027, 3, 15).unwrap(),
+        };
+        assert_eq!(february.period_label(-1), "February 2027");
+        assert_eq!(
+            february.date_range_label(-1),
+            "Mon Feb 1 – Sun Feb 28, 2027"
+        );
+        assert_eq!(february.bucket_labels(-1), ["Wk 1", "Wk 2", "Wk 3", "Wk 4"]);
+        assert_eq!(february.period_label(-3), "December 2026");
+    }
+
+    #[test]
+    fn future_records_count_in_the_current_period() {
+        // A clock set wrong once stamps a run next year.
+        let runs = [run("api", noon(12, 1) + 365 * 86_400, 1_000, 0)];
+        let dataset = DashboardDataset::from_usage_at(&runs, &[], &now());
+        assert_eq!(dataset.period_offsets(DashboardGranularity::Week), (0, 0));
+        assert_eq!(
+            period(&dataset, DashboardGranularity::Week, 0).total_runs,
+            1
+        );
+    }
+
+    #[test]
+    fn issues_resolved_counts_each_issue_once() {
+        let at = noon(12, 1);
+        let of_issue = |project: &str, issue: Option<u32>, status| PersistedWorkflowRun {
+            issue_number: issue,
+            status,
+            ..run(project, at, 100, 0)
+        };
+        let runs = [
+            of_issue("api", Some(7), RunExecutionState::Succeeded),
+            of_issue("api", Some(7), RunExecutionState::Succeeded),
+            of_issue("api", Some(9), RunExecutionState::Failed),
+            of_issue(
+                "api",
+                Some(FIRST_AD_HOC_NUMBER),
+                RunExecutionState::Succeeded,
+            ),
+            of_issue("api", None, RunExecutionState::Succeeded),
+            of_issue("web", Some(7), RunExecutionState::Succeeded),
+        ];
+        let dataset = DashboardDataset::from_usage_at(&runs, &[], &now());
+        let snap = dataset.snapshot(&DashboardQuery::default(), &[]);
+
+        assert_eq!(snap.issues_resolved, 2);
+        assert_eq!(snap.issues_delta_text, "2 more than the week before");
+        assert_eq!(
+            (snap.total_runs, snap.succeeded_runs, snap.failed_runs),
+            (6, 5, 1)
+        );
+        let rows: Vec<(&str, u32, u32)> = snap
+            .project_rows
+            .iter()
+            .map(|r| (r.project_name.as_str(), r.issues_resolved, r.succeeded))
+            .collect();
+        assert_eq!(rows, vec![("api", 1, 4), ("web", 1, 1)]);
+    }
+
+    #[test]
+    fn highest_token_runs_are_the_top_five_of_the_filtered_project() {
+        let mut runs: Vec<PersistedWorkflowRun> = (1..=6)
+            .map(|n| run("big", noon(12, 1), 10_000 * n, 0))
+            .collect();
+        runs.push(run("small", noon(12, 1), 100, 0));
+        runs.push(run("small", noon(12, 2), 200, 0));
+        let dataset = DashboardDataset::from_usage_at(&runs, &[], &now());
+
+        let everything = dataset.snapshot(&DashboardQuery::default(), &[]);
+        let top: Vec<(u8, &str, u64)> = everything
+            .highest_token_runs
+            .iter()
+            .map(|r| (r.rank, r.project_name.as_str(), r.tokens))
+            .collect();
+        assert_eq!(
+            top,
+            vec![
+                (1, "big", 60_000),
+                (2, "big", 50_000),
+                (3, "big", 40_000),
+                (4, "big", 30_000),
+                (5, "big", 20_000)
+            ]
+        );
+
+        let small = filtered(&dataset, "small");
+        let top: Vec<(u8, u64)> = small
+            .highest_token_runs
+            .iter()
+            .map(|r| (r.rank, r.tokens))
+            .collect();
+        assert_eq!(top, vec![(1, 200), (2, 100)]);
+    }
+
+    #[test]
+    fn a_filtered_view_counts_the_projects_own_cost_time_and_providers() {
+        // api's Claude run was billed; web's Codex chat was priced from the list.
+        let runs = [run("api", noon(12, 1), 10_000, 400_000)];
+        let turns = [ChatUsageRecord {
+            cost_is_estimate: true,
+            ..turn(
+                "a",
+                "web",
+                ProviderKind::Codex,
+                30_000,
+                900_000,
+                noon(12, 2),
+            )
+        }];
+        let dataset = DashboardDataset::from_usage_at(&runs, &turns, &now());
+        let providers = |snap: &DashboardSnapshot| -> Vec<(String, u64)> {
+            snap.providers
+                .iter()
+                .map(|p| (p.provider_name.clone(), p.tokens))
+                .collect()
+        };
+
+        let everything = dataset.snapshot(&DashboardQuery::default(), &[]);
+        assert_eq!(everything.billed_cost_cents, 40);
+        assert_eq!(everything.working_time_tenths_hours, 1);
+
+        let web = filtered(&dataset, "web");
+        assert_eq!(web.billed_cost_cents, 0);
+        assert_eq!(web.working_time_tenths_hours, 0);
+        assert_eq!(providers(&web), vec![("Codex".to_owned(), 30_000)]);
+
+        let api = filtered(&dataset, "api");
+        assert_eq!(api.billed_cost_cents, 40);
+        assert_eq!(api.working_time_tenths_hours, 1);
+        assert_eq!(providers(&api), vec![("Claude".to_owned(), 10_000)]);
+
+        let unknown = filtered(&dataset, "docs");
+        assert_eq!((unknown.billed_cost_cents, unknown.total_tokens), (0, 0));
+        assert!(unknown.providers.is_empty());
+    }
+
+    #[test]
+    fn a_dataset_built_on_an_earlier_day_is_out_of_date() {
+        let long_ago = FixedOffset::east_opt(0)
+            .unwrap()
+            .with_ymd_and_hms(2020, 1, 1, 12, 0, 0)
+            .unwrap();
+        let runs = [run("api", long_ago.timestamp(), 1_000, 0)];
+        assert!(DashboardDataset::from_usage_at(&runs, &[], &long_ago).is_out_of_date());
+        assert!(!DashboardDataset::empty().is_out_of_date());
+    }
+
+    #[test]
     fn default_last_week_snapshot_matches_reference_metrics() {
         let dataset = DashboardDataset::sample();
-        let snap = dataset.snapshot(&DashboardQuery::default(), &[], &[]);
+        let snap = dataset.snapshot(&DashboardQuery::default(), &[]);
 
         assert_eq!(snap.period_label, "Last week");
         assert_eq!(snap.date_range_label, "Mon Nov 9 – Sun Nov 15, 2026");
@@ -2347,7 +3026,7 @@ mod tests {
             period_offset: 0,
             project_filter: Some("api-gateway".to_owned()),
         };
-        let snap = dataset.snapshot(&query, &[], &[]);
+        let snap = dataset.snapshot(&query, &[]);
 
         assert_eq!(snap.filter_label, "api-gateway");
         assert_eq!(snap.issues_resolved, 9);
@@ -2370,11 +3049,14 @@ mod tests {
                 project_filter: None,
             },
             &[],
-            &[],
         );
         assert_eq!(month_snap.period_label, "November 2026");
         assert_eq!(month_snap.buckets.len(), 4);
         assert!(month_snap.can_step_prev);
         assert!(!month_snap.can_step_next);
+        // The period buttons step through the periods the sample has.
+        assert_eq!(dataset.period_offsets(DashboardGranularity::Week), (-2, 1));
+        assert_eq!(dataset.period_offsets(DashboardGranularity::Month), (-1, 0));
+        assert!(!dataset.is_out_of_date());
     }
 }

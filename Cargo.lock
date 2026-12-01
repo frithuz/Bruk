@@ -1224,6 +1224,7 @@ dependencies = [
 name = "factory-storage"
 version = "0.0.0"
 dependencies = [
+ "chrono",
  "factory-chat",
  "factory-config",
  "factory-github",

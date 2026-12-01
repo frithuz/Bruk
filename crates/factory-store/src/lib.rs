@@ -1257,7 +1257,7 @@ impl AppState {
                 let usage = db
                     .as_ref()
                     .and_then(|arc| arc.lock().ok())
-                    .and_then(|guard| guard.list_chat_usage().ok())
+                    .and_then(|guard| guard.list_chat_usage_records().ok())
                     .unwrap_or_default();
                 span.finish(format!("count={}", usage.len()));
                 usage
@@ -2983,6 +2983,11 @@ pub fn open_dashboard() {
     state().update(|s| {
         s.active_view = ActiveView::Dashboard;
         s.status_message = None;
+        // Bruk left open past midnight would otherwise keep showing yesterday's weeks and
+        // months until a run or chat next changed them.
+        if !s.demo_mode && s.dashboard_dataset.is_out_of_date() {
+            s.refresh_dashboard_dataset();
+        }
     });
 }
 
@@ -4054,7 +4059,7 @@ impl AppState {
             };
             DashboardDataset::from_usage(
                 &db.list_all_workflow_runs().unwrap_or_default(),
-                &db.list_chat_usage().unwrap_or_default(),
+                &db.list_chat_usage_records().unwrap_or_default(),
             )
         };
         self.dashboard_dataset = dataset;
@@ -7237,8 +7242,7 @@ pub fn dashboard_snapshot() -> DashboardSnapshot {
         } else {
             s.factory.projects()
         };
-        s.dashboard_dataset
-            .snapshot(&query, tracked, s.factory.runs())
+        s.dashboard_dataset.snapshot(&query, tracked)
     })
 }
 
@@ -7257,14 +7261,7 @@ pub fn set_dashboard_granularity(granularity: DashboardGranularity) {
 
 pub fn step_dashboard_period(delta: i32) {
     state().update(|s| {
-        if !s.demo_mode {
-            s.dashboard_period_offset = 0;
-            return;
-        }
-        let (min_offset, max_offset) = match s.dashboard_granularity {
-            DashboardGranularity::Week => (-2, 1),
-            DashboardGranularity::Month => (-1, 0),
-        };
+        let (min_offset, max_offset) = s.dashboard_dataset.period_offsets(s.dashboard_granularity);
         let next = (s.dashboard_period_offset + delta).clamp(min_offset, max_offset);
         s.dashboard_period_offset = next;
     });
@@ -12483,7 +12480,7 @@ fn spawn_real_workflow_run(
                                 );
                             }
                             if let Ok(all_runs) = db.list_all_workflow_runs() {
-                                let chat_usage = db.list_chat_usage().unwrap_or_default();
+                                let chat_usage = db.list_chat_usage_records().unwrap_or_default();
                                 s.dashboard_dataset =
                                     DashboardDataset::from_usage(&all_runs, &chat_usage);
                             }

@@ -125,7 +125,9 @@ pub use step_context::{
     StepContextBundle, StepContextError, SubagentContextSpec, TemplateContext,
     compile_step_context, default_step_runtime_dir,
 };
-pub use storage::{PersistedChatUsage, PersistedWorkflowRun, ProjectDatabase, StorageError};
+pub use storage::{
+    ChatUsageRecord, PersistedChatUsage, PersistedWorkflowRun, ProjectDatabase, StorageError,
+};
 pub use work_queue::{
     GitHubIntakeDiff, IntakeRule, ProjectWorkQueue, ProjectWorkflowSummary, UnmatchedIssue,
     WorkQueueError, WorkQueueItem, WorkQueueStage, WorkQueueViewMode,

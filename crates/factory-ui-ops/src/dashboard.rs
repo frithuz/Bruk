@@ -311,7 +311,8 @@ fn tokens_per_day_card(snap: &DashboardSnapshot, show_table: bool) -> impl IntoE
         legend = legend.child(legend_item(&project.project_name, project.color));
     }
 
-    let has_buckets = !snap.buckets.is_empty();
+    // A live period always has its days or weeks, used or not.
+    let has_buckets = snap.total_tokens > 0;
     let toggle_label = if show_table {
         "Show chart"
     } else {
@@ -375,7 +376,7 @@ fn tokens_per_day_card(snap: &DashboardSnapshot, show_table: bool) -> impl IntoE
                 .justify_center()
                 .gap(px(4.0))
                 .child(
-                    text("No token usage recorded yet")
+                    text("No token usage in this period")
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette::text_secondary()),

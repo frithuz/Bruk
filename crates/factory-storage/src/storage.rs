@@ -1148,6 +1148,41 @@ impl ProjectDatabase {
         Ok(out)
     }
 
+    /// Every turn's usage record, deleted chats' included, oldest first, so the Dashboard can
+    /// count each in the week or month it was recorded in. Each names its chat as of the chat's
+    /// latest turn.
+    pub fn list_chat_usage_records(&self) -> Result<Vec<ChatUsageRecord>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT u.chat_id, l.project_name, l.chat_title, u.provider, u.tokens, u.cost_micros,
+                    u.cost_is_estimate, u.recorded_at,
+                    EXISTS (SELECT 1 FROM chat_sessions s WHERE s.id = u.chat_id)
+             FROM chat_usage u
+             JOIN (SELECT chat_id, MAX(id) AS last_id FROM chat_usage GROUP BY chat_id) t
+                 ON t.chat_id = u.chat_id
+             JOIN chat_usage l ON l.id = t.last_id
+             ORDER BY u.recorded_at, u.id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let provider_raw: String = row.get(3)?;
+            Ok(ChatUsageRecord {
+                chat_id: row.get(0)?,
+                project_name: row.get(1)?,
+                title: row.get(2)?,
+                provider: serde_json::from_str(&provider_raw).unwrap_or(ProviderKind::Claude),
+                tokens: row.get::<_, i64>(4)?.max(0) as u64,
+                cost_micros: row.get::<_, i64>(5)?.max(0) as u64,
+                cost_is_estimate: row.get::<_, bool>(6)?,
+                recorded_at: row.get(7)?,
+                deleted: !row.get::<_, bool>(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     // -----------------------------------------------------------------------------------------
     // Secrets metadata, db_instance_id, path-change guard, two-store consistency & migration
     // -----------------------------------------------------------------------------------------
@@ -2152,6 +2187,24 @@ pub struct PersistedChatUsage {
     pub estimated_cost_micros: u64,
 }
 
+/// What one turn of a chat used, and when it was recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatUsageRecord {
+    pub chat_id: String,
+    pub project_name: String,
+    /// The chat's name as of its latest turn.
+    pub title: String,
+    /// The agent the turn ran on.
+    pub provider: ProviderKind,
+    pub tokens: u64,
+    pub cost_micros: u64,
+    /// `cost_micros` was worked out from list prices rather than billed.
+    pub cost_is_estimate: bool,
+    pub recorded_at: i64,
+    /// The chat itself was deleted; its usage still counts.
+    pub deleted: bool,
+}
+
 /// A run whose status or view no longer parses still lists, as stopped or with an empty view,
 /// and says so in the log.
 fn map_workflow_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedWorkflowRun> {
@@ -2310,10 +2363,63 @@ mod tests {
                 },
             ]
         );
+        // Each turn's record, oldest first, for counting in the week it was recorded in.
+        let records = reopened.list_chat_usage_records().unwrap();
+        let turns: Vec<_> = records
+            .iter()
+            .map(|r| {
+                (
+                    r.chat_id.as_str(),
+                    r.title.as_str(),
+                    r.provider,
+                    r.tokens,
+                    r.cost_micros,
+                    r.cost_is_estimate,
+                    r.recorded_at,
+                    r.deleted,
+                )
+            })
+            .collect();
+        assert_eq!(
+            turns,
+            vec![
+                (
+                    "chat-1",
+                    "Where is auth handled?",
+                    ProviderKind::Claude,
+                    1_000,
+                    20_000,
+                    true,
+                    31,
+                    false
+                ),
+                (
+                    "chat-1",
+                    "Where is auth handled?",
+                    ProviderKind::Claude,
+                    500,
+                    5_000,
+                    false,
+                    32,
+                    false
+                ),
+                (
+                    "chat-2",
+                    "Review my branch",
+                    ProviderKind::Codex,
+                    4_000,
+                    0,
+                    false,
+                    33,
+                    true
+                ),
+            ]
+        );
 
         assert!(reopened.delete_project(project.id).unwrap());
         assert!(reopened.list_chat_sessions().unwrap().is_empty());
         assert!(reopened.list_chat_usage().unwrap().is_empty());
+        assert!(reopened.list_chat_usage_records().unwrap().is_empty());
     }
 
     #[test]

@@ -129,6 +129,12 @@ from list prices rather than billed. Such estimates (a Claude subscription's usa
 Claude through Amazon Bedrock or Google Vertex AI, or Bruk's price list for Codex and Antigravity) are shown with a `~` in the chat's header, the
 run's Budget Guard and the Dashboard, whose "billed" figure leaves them out.
 
+The Dashboard shows one week (Monday to Sunday) or one month at a time by the local calendar,
+back to the first recorded run or chat: a run counts in the period it started in, and a chat turn
+in the one it was recorded in. **Issues resolved** counts each issue once however many of its
+runs succeeded, and leaves out ad-hoc runs. Filtered to one project, the billed cost, working
+time and providers are that project's own.
+
 ## Network access and sandbox escapes
 
 A workspace-write step or chat can ask for more than its sandbox gives: Claude's command sandbox asks before a command first reaches a host, and Codex asks to run a

@@ -8,6 +8,7 @@ publish.workspace = true
 doctest = false
 
 [dependencies]
+chrono.workspace = true
 factory-chat.workspace = true
 factory-config.workspace = true
 factory-github.workspace = true
