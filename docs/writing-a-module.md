@@ -663,7 +663,9 @@ everything it started.
 
 Errors are `AgentError`s, and Bruk acts on the variant: `NotInstalled` and `AuthRequired` offer the
 fix, `QuotaExceeded` says when to try again, and `McpServerFailed` with `blocks_session` offers to
-start again without that server. An MCP server that fails without stopping the session is an
+start again without that server. A session that didn't open in time while MCP servers were still
+starting is `McpServersStalled`, naming the servers the agent hadn't reported started or failed;
+Bruk offers to start again without all of them. An MCP server that fails without stopping the session is an
 `McpServerStatus` event with `McpServerState::Failed` instead; report `McpServerState::Ready`
 once a server starts, which clears the last error Bruk shows for it straight away.
 
@@ -778,7 +780,10 @@ What the client does:
   `session/cancel`; **close** sends `session/close` and, by default, stops the agent.
 - **Errors** become structured `AgentError`s: `-32000` and sign-in wording are `AuthRequired`, quota
   wording is `QuotaExceeded`, an error naming one of the session's MCP servers while opening is
-  `McpServerFailed` with `blocks_session`, and an agent that exits is `ProcessFailed` with its exit code.
+  `McpServerFailed` with `blocks_session`, an open the agent doesn't answer within
+  `ClientOptions::request_timeout` (60 s) while it starts MCP servers is `McpServersStalled` with the
+  servers it hadn't reported started or failed (a plain `Timeout` when there are none), and an agent
+  that exits is `ProcessFailed` with its exit code.
   `classify_error` runs first for anything an agent words its own way.
 
 #### Sandbox modes
@@ -988,8 +993,9 @@ refusal included, as the step's tokens and cost, keeping `cost_is_estimate` (a c
 estimated from its price list is one too). Report a server
 that fails to start with `McpServerStatus` (or `AgentError::McpServerFailed`): a server the
 step names, or one with `blocks_session`, stops the step's turn (or keeps it from being
-prompted), and the step waits for the user, who can start it again in a new session without
-that server (Start Without It) or stop the run. The tokens of every session the step opened
+prompted), as do the servers of an `AgentError::McpServersStalled`, and the step waits for the
+user, who can start it again in a new session without those servers (Start Without It) or stop
+the run. The tokens of every session the step opened
 count toward it.
 
 Chats work the same way, one session per message: a new session for a chat's first message, and

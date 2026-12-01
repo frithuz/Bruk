@@ -197,6 +197,7 @@ struct Config {
     legacy_status: Option<Value>,
     failing_mcp_server: Option<String>,
     notice_mcp_server: Option<String>,
+    hanging_mcp_server: Option<String>,
     terminal_login: Option<TerminalLogin>,
     stderr_on_start: Vec<String>,
     turn: TurnHandler,
@@ -303,6 +304,7 @@ impl FakeAcpAgent {
                     legacy_status: None,
                     failing_mcp_server: None,
                     notice_mcp_server: None,
+                    hanging_mcp_server: None,
                     terminal_login: None,
                     stderr_on_start: Vec::new(),
                     turn: Arc::new(echo),
@@ -386,10 +388,18 @@ impl FakeAcpAgent {
         self.configure(|config| config.failing_mcp_server = Some(name.into()))
     }
 
-    /// `session/new` sends a notice that this MCP server failed to start, as Claude does.
+    /// `session/new`, `session/load` and `session/resume` send a notice that this MCP server
+    /// failed to start, as Claude does.
     #[must_use]
     pub fn with_mcp_notice(self, name: impl Into<String>) -> Self {
         self.configure(|config| config.notice_mcp_server = Some(name.into()))
+    }
+
+    /// `session/new`, `session/load` and `session/resume` never answer when the session asks for
+    /// this MCP server, as an agent waiting for a server that hangs while it starts.
+    #[must_use]
+    pub fn with_hanging_mcp_server(self, name: impl Into<String>) -> Self {
+        self.configure(|config| config.hanging_mcp_server = Some(name.into()))
     }
 
     #[must_use]
@@ -1194,18 +1204,34 @@ impl Proc {
             world.sessions.insert(session_id.clone(), record.clone());
             session_id
         };
+        self.notice_mcp_server(config, &session_id, &servers);
+        if Self::hangs(config, &servers) {
+            return;
+        }
+        self.respond(id, Self::session_answer(config, Some(&session_id), &record));
+    }
+
+    /// The notice that the configured MCP server failed to start, when the session asks for it.
+    fn notice_mcp_server(&self, config: &Config, session_id: &str, servers: &[String]) {
         if let Some(name) = &config.notice_mcp_server
             && servers.contains(name)
         {
             self.update(
-                &session_id,
+                session_id,
                 json!({
                     "sessionUpdate": "notice", "severity": "warning",
                     "title": format!("MCP server \"{name}\" failed to start"),
                 }),
             );
         }
-        self.respond(id, Self::session_answer(config, Some(&session_id), &record));
+    }
+
+    /// Whether opening a session with `servers` waits forever for the hanging one.
+    fn hangs(config: &Config, servers: &[String]) -> bool {
+        config
+            .hanging_mcp_server
+            .as_ref()
+            .is_some_and(|name| servers.contains(name))
     }
 
     fn reopen(&self, config: &Config, method: &str, id: &Value, params: &Value) {
@@ -1225,6 +1251,11 @@ impl Proc {
             session.mode = None;
             session.clone()
         };
+        let servers = Self::server_names(params);
+        self.notice_mcp_server(config, &session_id, &servers);
+        if Self::hangs(config, &servers) {
+            return;
+        }
         if method == "session/load" {
             for (role, text) in &record.history {
                 let kind = if role == "user" {

@@ -119,6 +119,9 @@ struct State {
     turn: Option<Turn>,
     /// The agent was seen in another mode than the session's since it was last put back.
     mode_drift_reported: bool,
+    /// The MCP servers the agent reported started or failed, so an open it doesn't answer in
+    /// time names only the others.
+    mcp_reported: HashSet<String>,
 }
 
 impl State {
@@ -327,6 +330,16 @@ impl SessionCore {
             acp::SessionUpdate::CurrentModeUpdate(_) | acp::SessionUpdate::ConfigOptionUpdate(_)
         ) {
             events.extend(self.mode_drift(state));
+        }
+        for event in &events {
+            if let AgentEvent::McpServerStatus {
+                server_name,
+                state: McpServerState::Ready | McpServerState::Failed,
+                ..
+            } = event
+            {
+                state.mcp_reported.insert(server_name.clone());
+            }
         }
         self.emit(events);
     }
@@ -773,7 +786,10 @@ impl AcpConnection {
     ///   warning when the agent reports switching.
     ///
     /// `cancel` covers opening only. Errors while opening name a failing MCP server as
-    /// [`AgentError::McpServerFailed`] with `blocks_session` set.
+    /// [`AgentError::McpServerFailed`] with `blocks_session` set. An open the agent doesn't
+    /// answer within [`ClientOptions::request_timeout`](super::ClientOptions::request_timeout)
+    /// while it starts MCP servers names the ones it hadn't reported started or failed, as
+    /// [`AgentError::McpServersStalled`], since one of them may be what holds it up.
     pub fn open_session(
         self: &Arc<Self>,
         request: &SessionStartRequest,
@@ -805,6 +821,10 @@ impl AcpConnection {
 
         let (servers, server_warnings) = content::mcp_servers(&request.mcp_servers, info, &label);
         warnings.extend(server_warnings);
+        let started_servers: Vec<String> = servers
+            .iter()
+            .filter_map(|server| server["name"].as_str().map(str::to_owned))
+            .collect();
         let mut params = Map::new();
         params.insert("cwd".to_owned(), json!(request.working_dir));
         params.insert("mcpServers".to_owned(), Value::Array(servers));
@@ -874,6 +894,7 @@ impl AcpConnection {
                 ),
                 turn: None,
                 mode_drift_reported: false,
+                mcp_reported: HashSet::new(),
             }),
             permissions: Arc::default(),
         });
@@ -907,7 +928,10 @@ impl AcpConnection {
                     self.options.cancel_grace,
                 )
             })
-            .map_err(|err| self.agent_error(err, method, &core.mcp_servers, true));
+            .map_err(|err| match err {
+                CallError::TimedOut(after) => self.open_timed_out(after, &started_servers, &core),
+                err => self.agent_error(err, method, &core.mcp_servers, true),
+            });
         let answer = match answer {
             Ok(answer) => answer,
             Err(err) => {
@@ -963,6 +987,40 @@ impl AcpConnection {
         }
         lock(&core.state).phase = Phase::Open;
         Ok(session)
+    }
+
+    /// The error for an open the agent didn't answer within `after`: the MCP servers it was given
+    /// that it hadn't reported started or failed, one of which may be what held it up, or a plain
+    /// timeout when there are none.
+    fn open_timed_out(
+        &self,
+        after: Duration,
+        servers: &[String],
+        core: &SessionCore,
+    ) -> AgentError {
+        let after_secs = Some(after.as_secs());
+        let stalled: Vec<String> = {
+            let state = lock(&core.state);
+            servers
+                .iter()
+                .filter(|name| !state.mcp_reported.contains(*name))
+                .cloned()
+                .collect()
+        };
+        if stalled.is_empty() {
+            return AgentError::Timeout { after_secs };
+        }
+        self.shared.log(
+            LogLevel::Warn,
+            &format!(
+                "didn't open the session within {} s while MCP servers {stalled:?} were starting",
+                after.as_secs()
+            ),
+        );
+        AgentError::McpServersStalled {
+            server_names: stalled,
+            after_secs,
+        }
     }
 
     fn close_after_failed_open(&self, options: &SessionOptions) {

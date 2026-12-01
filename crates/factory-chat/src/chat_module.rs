@@ -19,7 +19,7 @@ use std::{
 
 use factory_config::mcp::{
     McpFailureTracker, McpProblem, McpRuntimeFailure, ResolvedMcpSet, load_project_mcp,
-    runtime_problem, start_failure_reason,
+    runtime_problem, stalled_start_reason, start_failure_reason,
 };
 use factory_module_api::{
     AgentProviderId, CancelToken,
@@ -637,17 +637,31 @@ pub(crate) fn run_module_turn(
             if control.is_stopped() {
                 return Ok((ChatSessionStatus::Stopped, None));
             }
-            if let HostError::Agent(AgentError::McpServerFailed {
-                server_name,
-                message,
-                blocks_session,
-            }) = &err
-            {
-                transcript.mcp_failure(
+            match &err {
+                HostError::Agent(AgentError::McpServerFailed {
+                    server_name,
+                    message,
+                    blocks_session,
+                }) => transcript.mcp_failure(
                     server_name.clone(),
                     start_failure_reason(Some(message)),
                     *blocks_session,
-                );
+                ),
+                // The session didn't open while these were starting: any of them may be what
+                // held it up, so the chat can send the message again without them.
+                HostError::Agent(AgentError::McpServersStalled {
+                    server_names,
+                    after_secs,
+                }) => {
+                    for server in server_names {
+                        transcript.mcp_failure(
+                            server.clone(),
+                            stalled_start_reason(*after_secs),
+                            true,
+                        );
+                    }
+                }
+                _ => {}
             }
             if let Some(reason) = transcript.mcp_blocking_reason() {
                 return Ok(failed(&reason));

@@ -22,6 +22,16 @@ pub enum AgentError {
         message: String,
         blocks_session: bool,
     },
+    /// The session didn't open in time while these MCP servers were still starting (the agent
+    /// hadn't reported them started or failed), so one of them may be what held it up. The
+    /// session didn't start, and the host can offer to start it again without them.
+    #[error("{}", stalled_message(.server_names, *.after_secs))]
+    McpServersStalled {
+        server_names: Vec<String>,
+        /// How long the session was given to open.
+        #[serde(default)]
+        after_secs: Option<u64>,
+    },
     #[error("{message}")]
     QuotaExceeded {
         message: String,
@@ -64,6 +74,22 @@ impl AgentError {
             message: message.into(),
         }
     }
+}
+
+/// What [`AgentError::McpServersStalled`] says: "the session didn't open within 60 s while MCP
+/// servers `a` and `b` were starting".
+fn stalled_message(server_names: &[String], after_secs: Option<u64>) -> String {
+    let within = after_secs.map_or_else(String::new, |secs| format!(" within {secs} s"));
+    let quoted: Vec<String> = server_names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect();
+    let (servers, were) = match quoted.split_last() {
+        Some((last, [])) => (format!("server {last}"), "was"),
+        Some((last, rest)) => (format!("servers {} and {last}", rest.join(", ")), "were"),
+        None => ("servers".to_owned(), "were"),
+    };
+    format!("the session didn't open{within} while MCP {servers} {were} starting")
 }
 
 impl From<ProcessError> for AgentError {
@@ -146,5 +172,28 @@ mod tests {
             serde_json::to_value(&err).unwrap()["kind"],
             "mcp_server_failed"
         );
+    }
+
+    #[test]
+    fn stalled_servers_are_named_in_the_message() {
+        let one = AgentError::McpServersStalled {
+            server_names: vec!["docs".into()],
+            after_secs: Some(60),
+        };
+        assert_eq!(
+            one.to_string(),
+            "the session didn't open within 60 s while MCP server `docs` was starting"
+        );
+        let three = AgentError::McpServersStalled {
+            server_names: vec!["a".into(), "b".into(), "c".into()],
+            after_secs: None,
+        };
+        assert_eq!(
+            three.to_string(),
+            "the session didn't open while MCP servers `a`, `b` and `c` were starting"
+        );
+        let value = serde_json::to_value(&three).unwrap();
+        assert_eq!(value["kind"], "mcp_servers_stalled");
+        assert_eq!(serde_json::from_value::<AgentError>(value).unwrap(), three);
     }
 }

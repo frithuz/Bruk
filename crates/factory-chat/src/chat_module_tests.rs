@@ -1244,6 +1244,74 @@ fn a_server_that_keeps_the_session_from_starting_fails_the_turn_until_left_out()
 }
 
 #[test]
+fn servers_still_starting_when_the_session_gave_up_opening_fail_the_turn_until_left_out() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Here it is."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    // The agent never answered the open while it started `slow` and `stuck`.
+    let check: Arc<OpenCheck> = Arc::new(|request: &SessionStartRequest| {
+        request
+            .mcp_servers
+            .iter()
+            .any(|server| server.name == "slow")
+            .then(|| AgentError::McpServersStalled {
+                server_names: vec!["slow".into(), "stuck".into()],
+                after_secs: Some(60),
+            })
+    });
+    let (host, rec) = fake_host_opening(temp.path(), caps(), script, Some(check));
+    let mut req = request(temp.path(), modules(&host));
+    write_mcp(
+        &req,
+        r#"{"mcpServers":{"slow":{"command":"sleep"},"stuck":{"command":"cat"},"ok":{"command":"sh"}}}"#,
+    );
+
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Failed);
+    let (_, error) = finished(&events);
+    let error = error.unwrap();
+    assert!(
+        error.contains(
+            "MCP server 'slow' (.agents/mcp_config.json) was still starting when the session gave up opening after 60 s"
+        ),
+        "{error}"
+    );
+    assert!(error.contains("'stuck'"), "{error}");
+    assert!(lock(&rec.prompts).is_empty());
+    let mut chat = session();
+    apply(&mut chat, &events);
+    let banners: Vec<(Option<String>, bool, bool)> = chat
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            ChatEntry::McpProblem {
+                problem,
+                start_failure,
+            } => Some((problem.server.clone(), problem.blocking, *start_failure)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        banners,
+        [
+            (Some("slow".to_owned()), true, true),
+            (Some("stuck".to_owned()), true, true),
+        ],
+        "a red banner the chat can start without, for each"
+    );
+
+    // Start without them: the chat leaves them out from then on.
+    req.mcp_left_out = vec!["slow".to_owned(), "stuck".to_owned()];
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    let starts = lock(&rec.starts).clone();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(server_names(&starts[1]), ["ok"]);
+}
+
+#[test]
 fn a_server_the_agent_reports_ready_clears_its_errors_at_once() {
     let temp = tempfile::tempdir().unwrap();
     let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {

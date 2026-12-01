@@ -1094,6 +1094,65 @@ fn a_session_a_server_keeps_from_starting_waits_then_starts_without_it() {
 }
 
 #[test]
+fn a_session_that_doesnt_open_while_servers_start_waits_then_starts_without_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".agents")).unwrap();
+    fs::write(
+        repo.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"slow":{"command":"sleep"},"stuck":{"command":"cat"},"ok":{"command":"sh"}}}"#,
+    )
+    .unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Worked."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    // The agent never answered the open while it started `slow` and `stuck`, and said nothing
+    // about either, so either could be holding it up.
+    let check: Arc<OpenCheck> = Arc::new(|request: &SessionStartRequest| {
+        request
+            .mcp_servers
+            .iter()
+            .any(|server| server.name == "slow")
+            .then(|| AgentError::McpServersStalled {
+                server_names: vec!["slow".into(), "stuck".into()],
+                after_secs: Some(60),
+            })
+    });
+    let (host, rec) = fake_host_opening(temp.path(), caps(), script, Some(check));
+    let req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |control, event| {
+        if let RunnerEvent::McpServersBlocked { gate_id, .. } = event {
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+    });
+
+    assert_eq!(
+        blocked(&events),
+        [(0, vec!["slow".to_owned(), "stuck".to_owned()])]
+    );
+    let problems = mcp_problems(&events);
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    for problem in &problems {
+        assert!(problem.blocking, "nothing ran without it: {problem:?}");
+        assert_eq!(
+            problem.reason,
+            "was still starting when the session gave up opening after 60 s"
+        );
+    }
+    let starts = lock(&rec.starts).clone();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(server_names(&starts[1]), ["ok"]);
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+}
+
+#[test]
 fn stop_while_a_step_waits_for_a_server_stops_the_run() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");

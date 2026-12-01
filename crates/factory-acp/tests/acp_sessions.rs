@@ -99,6 +99,35 @@ fn connect_with(agent: &FakeAcpAgent, adapter: Arc<dyn AcpAdapter>) -> Arc<AcpCo
     .expect("the fake agent starts")
 }
 
+/// A connection that gives the agent `timeout` to answer each setup request, opening a session
+/// included.
+fn connect_with_timeout(agent: &FakeAcpAgent, timeout: Duration) -> Arc<AcpConnection> {
+    let options = ClientOptions::new("1.2.3")
+        .with_session_notices(true)
+        .with_request_timeout(timeout)
+        .with_cancel_grace(Duration::from_millis(200))
+        .with_shutdown_grace(Duration::from_millis(200));
+    AcpConnection::spawn(
+        &agent.context(),
+        ProcessSpec::new("fake-agent"),
+        options,
+        Arc::new(TestAdapter),
+        &CancelToken::new(),
+    )
+    .expect("the fake agent starts")
+}
+
+fn stdio_server(name: &str) -> McpServerConfig {
+    McpServerConfig::new(
+        name,
+        McpServerTransport::Stdio {
+            command: format!("{name}-mcp"),
+            args: Vec::new(),
+            env: Default::default(),
+        },
+    )
+}
+
 fn request(sandbox: SandboxMode) -> SessionStartRequest {
     SessionStartRequest::new("/w/project", sandbox, SessionEnvToken::new("run-1/step-1"))
 }
@@ -987,6 +1016,102 @@ fn a_failing_mcp_server_blocks_the_session_by_name() {
             Err(AgentError::McpServerFailed { server_name, blocks_session: true, .. }) if server_name == "broken"
         ),
         "{result:?}"
+    );
+}
+
+#[test]
+fn an_open_held_up_while_servers_start_names_them_so_the_host_can_start_without_them() {
+    let agent = FakeAcpAgent::new().with_hanging_mcp_server("slow");
+    let connection = connect_with_timeout(&agent, Duration::from_millis(300));
+    let request = request(SandboxMode::ReadOnly)
+        .with_mcp_server(stdio_server("slow"))
+        .with_mcp_server(stdio_server("quick"));
+    let started = Instant::now();
+    let result = connection.open_session(
+        &request,
+        Arc::new(RecordingSessionCallbacks::new()),
+        SessionOptions::new(),
+        &CancelToken::new(),
+    );
+    // Either could be the one holding it up: the agent said nothing about either.
+    assert_eq!(
+        result.err(),
+        Some(AgentError::McpServersStalled {
+            server_names: vec!["slow".into(), "quick".into()],
+            after_secs: Some(0),
+        })
+    );
+    assert!(started.elapsed() < WAIT);
+    eventually("the agent is stopped", || connection.has_ended());
+    assert!(
+        agent
+            .log()
+            .contains("MCP servers [\"slow\", \"quick\"] were starting"),
+        "the log says which servers were starting"
+    );
+
+    // Started again without them, the session opens.
+    let connection = connect_with_timeout(&agent, Duration::from_millis(300));
+    let request = self::request(SandboxMode::ReadOnly).with_mcp_server(stdio_server("quick"));
+    open(
+        &connection,
+        &request,
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+}
+
+#[test]
+fn an_open_that_times_out_leaves_out_servers_the_agent_reported() {
+    let agent = FakeAcpAgent::new()
+        .with_mcp_notice("linear")
+        .with_hanging_mcp_server("slow");
+    agent.add_session("old-1", &[("user", "hi")], 0.0);
+    let connection = connect_with_timeout(&agent, Duration::from_millis(300));
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let reopen = request(SandboxMode::ReadOnly)
+        .with_resume_session_id("old-1")
+        .with_mcp_server(stdio_server("linear"))
+        .with_mcp_server(stdio_server("slow"));
+    let result = connection.open_session(
+        &reopen,
+        callbacks.clone(),
+        SessionOptions::new(),
+        &CancelToken::new(),
+    );
+    // `linear` said it failed, so it isn't what the agent is waiting for.
+    assert_eq!(
+        result.err(),
+        Some(AgentError::McpServersStalled {
+            server_names: vec!["slow".into()],
+            after_secs: Some(0),
+        })
+    );
+    assert!(callbacks.events().iter().any(|event| matches!(
+        event,
+        AgentEvent::McpServerStatus { server_name, state: McpServerState::Failed, .. }
+            if server_name == "linear"
+    )));
+
+    // With nothing left starting, it's a plain timeout.
+    let agent = FakeAcpAgent::new()
+        .with_mcp_notice("slow")
+        .with_hanging_mcp_server("slow");
+    agent.add_session("old-1", &[("user", "hi")], 0.0);
+    let connection = connect_with_timeout(&agent, Duration::from_millis(300));
+    let reopen = request(SandboxMode::ReadOnly)
+        .with_resume_session_id("old-1")
+        .with_mcp_server(stdio_server("slow"));
+    let result = connection.open_session(
+        &reopen,
+        Arc::new(RecordingSessionCallbacks::new()),
+        SessionOptions::new(),
+        &CancelToken::new(),
+    );
+    assert_eq!(
+        result.err(),
+        Some(AgentError::Timeout {
+            after_secs: Some(0)
+        })
     );
 }
 

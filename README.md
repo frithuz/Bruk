@@ -218,7 +218,9 @@ otherwise the agent carries on without it.
 
 **Start without it.** A server an agent couldn't start that stops the work (one an agent or
 step names, or one that keeps its whole session from starting, as with Antigravity) can be left
-out instead. A workflow step waits, paused, with **Start Without It**, which starts the step again without that server, and
+out instead. So can the servers an agent was still starting when its session didn't open within
+a minute: Bruk names each one it hadn't heard back about, since any of them may be what held it
+up. A workflow step waits, paused, with **Start Without It**, which starts the step again without that server, and
 **Stop Run**. A chat's red banner has **Start Without It**, which leaves the server out of that
 chat from then on and sends the message again; when the agent went on without a server, **Leave
 It Out** keeps the chat's later turns from waiting for it. A server an agent can't reach over its
@@ -233,8 +235,9 @@ naming the line, and a server an agent failed to start shows the last error each
 reported, until that agent starts it again or reports it ready.
 
 Every agent gets the servers in its session, with each `${VAR}` already filled in from its
-environment, so all three agents get the same servers whichever file they came from; none of
-them reads the MCP file itself.
+environment (in a server's command and URL as in its arguments, env variables and headers), so
+all three agents get the same servers whichever file they came from; none of them reads the MCP
+file itself.
 
 ## Prerequisites
 

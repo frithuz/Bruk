@@ -826,9 +826,9 @@ fn server_texts(def: &McpServerDef) -> Vec<&str> {
 // Agents over ACP
 // ---------------------------------------------------------------------------------------------
 
-/// The servers of `set` as an ACP session takes them, with every `${VAR}` in their env, args
-/// and headers filled in from `env`: the environment the agent already gets (the project's
-/// variables and its "Agent and steps" secrets).
+/// The servers of `set` as an ACP session takes them, with every `${VAR}` in their command,
+/// args, env, URL and headers filled in from `env`: the environment the agent already gets (the
+/// project's variables and its "Agent and steps" secrets).
 ///
 /// Names match case-insensitively, like secrets, with an exact match first. A
 /// `${VAR:-default}` whose name isn't set gets its default; any other name that isn't set stays
@@ -860,7 +860,7 @@ pub fn acp_session_servers(
                     args,
                     env: vars,
                 } => McpServerTransport::Stdio {
-                    command: command.clone(),
+                    command: fill(command),
                     args: args.iter().map(|a| fill(a)).collect(),
                     env: fill_map(vars),
                 },
@@ -869,11 +869,11 @@ pub fn acp_session_servers(
                     headers,
                     sse: true,
                 } => McpServerTransport::Sse {
-                    url: url.clone(),
+                    url: fill(url),
                     headers: fill_map(headers),
                 },
                 McpTransport::Http { url, headers, .. } => McpServerTransport::Http {
-                    url: url.clone(),
+                    url: fill(url),
                     headers: fill_map(headers),
                 },
             };
@@ -899,6 +899,15 @@ pub fn start_failure_reason(message: Option<&str>) -> String {
     match message.map(str::trim).filter(|message| !message.is_empty()) {
         Some(message) => format!("failed to start: {message}"),
         None => "failed to start or connect".to_owned(),
+    }
+}
+
+/// What a server the agent was still starting when its session gave up waiting to open says
+/// (`AgentError::McpServersStalled`), as a fragment that reads after the server's name.
+pub fn stalled_start_reason(after_secs: Option<u64>) -> String {
+    match after_secs {
+        Some(secs) => format!("was still starting when the session gave up opening after {secs} s"),
+        None => "was still starting when the session gave up opening".to_owned(),
     }
 }
 
@@ -1315,6 +1324,65 @@ mod tests {
     }
 
     #[test]
+    fn acp_servers_get_variables_in_their_command_and_url_too() {
+        let (servers, _) = parse_mcp_json(
+            r#"{"mcpServers":{
+                "s":{"command":"${TOOLS_DIR}/bin/${tool:-mcp-server}","args":["--port=${PORT}"]},
+                "h":{"url":"https://${MCP_HOST}/mcp?team=${team_id}"},
+                "old":{"type":"sse","url":"${SSE_URL:-https://fallback/sse}"},
+                "left":{"command":"${NOT_SET}/run"}
+            }}"#,
+        )
+        .unwrap();
+        let set = resolve_mcp_servers(&loaded(ProjectMcpFile::AgentsMcpConfig, servers), &[]);
+        let env = BTreeMap::from([
+            ("TOOLS_DIR".to_owned(), "/opt/tools".to_owned()),
+            ("PORT".to_owned(), "8080".to_owned()),
+            ("MCP_HOST".to_owned(), "mcp.example.com".to_owned()),
+            ("TEAM_ID".to_owned(), "t1".to_owned()),
+        ]);
+        let sessions = acp_session_servers(&set, &env);
+        let by_name = |name: &str| {
+            sessions
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.transport.clone())
+                .unwrap()
+        };
+        let McpServerTransport::Stdio { command, args, .. } = by_name("s") else {
+            panic!("expected stdio");
+        };
+        assert_eq!(command, "/opt/tools/bin/mcp-server");
+        assert_eq!(args, ["--port=8080"]);
+        let McpServerTransport::Http { url, .. } = by_name("h") else {
+            panic!("expected http");
+        };
+        assert_eq!(url, "https://mcp.example.com/mcp?team=t1");
+        let McpServerTransport::Sse { url, .. } = by_name("old") else {
+            panic!("expected sse");
+        };
+        assert_eq!(url, "https://fallback/sse");
+        let McpServerTransport::Stdio { command, .. } = by_name("left") else {
+            panic!("expected stdio");
+        };
+        assert_eq!(command, "${NOT_SET}/run", "unknown names stay as written");
+
+        // A variable in the command or URL that isn't set is a problem before the agent starts,
+        // as one in the args, env or headers is.
+        let mut set = set;
+        let lookup = |name: &str| {
+            env.iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone())
+        };
+        preflight_mcp_servers(&mut set, &lookup);
+        assert_eq!(names(&set), ["h", "old", "s"]);
+        assert_eq!(set.problems.len(), 1, "{:?}", set.problems);
+        assert_eq!(set.problems[0].server.as_deref(), Some("left"));
+        assert_eq!(set.problems[0].fix, McpFix::SetEnvVar("NOT_SET".into()));
+    }
+
+    #[test]
     fn runtime_failures_are_reported_once_and_only_for_bruk_servers() {
         let project = loaded(
             ProjectMcpFile::AgentsMcpConfig,
@@ -1394,5 +1462,13 @@ mod tests {
             "failed to start or connect"
         );
         assert_eq!(start_failure_reason(None), "failed to start or connect");
+        assert_eq!(
+            stalled_start_reason(Some(60)),
+            "was still starting when the session gave up opening after 60 s"
+        );
+        assert_eq!(
+            stalled_start_reason(None),
+            "was still starting when the session gave up opening"
+        );
     }
 }

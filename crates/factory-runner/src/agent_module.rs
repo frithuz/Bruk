@@ -14,7 +14,7 @@ use std::{
 
 use factory_config::mcp::{
     McpFailureTracker, McpProblem, McpRuntimeFailure, ResolvedMcpSet, runtime_problem,
-    start_failure_reason,
+    stalled_start_reason, start_failure_reason,
 };
 use factory_module_api::{
     AgentProviderId, CancelToken,
@@ -619,18 +619,33 @@ fn run_session(
     let session = match opened {
         Ok(session) => Arc::new(session),
         Err(err) => {
-            if let HostError::Agent(AgentError::McpServerFailed {
-                server_name,
-                message,
-                blocks_session,
-            }) = &err
-            {
-                transcript.mcp_failure(
+            match &err {
+                HostError::Agent(AgentError::McpServerFailed {
+                    server_name,
+                    message,
+                    blocks_session,
+                }) => transcript.mcp_failure(
                     cursor,
                     server_name.clone(),
                     start_failure_reason(Some(message)),
                     *blocks_session,
-                );
+                ),
+                // The session didn't open while these were starting: any of them may be what
+                // held it up, so the step can start again without them.
+                HostError::Agent(AgentError::McpServersStalled {
+                    server_names,
+                    after_secs,
+                }) => {
+                    for server in server_names {
+                        transcript.mcp_failure(
+                            cursor,
+                            server.clone(),
+                            stalled_start_reason(*after_secs),
+                            true,
+                        );
+                    }
+                }
+                _ => {}
             }
             transcript.finish(cursor, false);
             return SessionEnd::NotOpened(err);

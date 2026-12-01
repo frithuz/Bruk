@@ -13,7 +13,9 @@
 //! `session/close`, and pushes `auth/status_update`s. Each turn runs a closure the test chooses,
 //! with a [`FakeTurn`] to stream updates, ask for permission, switch modes by itself, wait for
 //! Stop or for steering, and end the turn with usage, with an error, or with a cost reported only
-//! after the answer. A terminal sign-in command can be faked too ([`TerminalLogin`]).
+//! after the answer. Opening a session can fail over an MCP server it asks for, report that the
+//! server failed to start, or never answer while it waits for the server. A terminal sign-in
+//! command can be faked too ([`TerminalLogin`]).
 //!
 //! ```ignore
 //! let agent = FakeAcpAgent::new().on_prompt(|turn| {
