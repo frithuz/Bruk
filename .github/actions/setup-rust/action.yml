@@ -64,6 +64,8 @@ runs:
       if: inputs.install-nextest == 'true'
       shell: bash
       env:
+        # The version and checksums scripts/nextest.sh pins for `task test`; change them together
+        # (scripts/tests/test_nextest.py checks that they agree).
         NEXTEST_VERSION: "0.9.152"
       run: |
         case "${RUNNER_OS}-${RUNNER_ARCH}" in

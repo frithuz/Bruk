@@ -287,6 +287,7 @@ class PlanTests(TempDirTestCase):
         for path in (
             "Cargo.lock",
             ".cargo/config.toml",
+            ".config/nextest.toml",
             "scripts/ci-affected-crates.py",
             ".github/actions/setup-rust/action.yml",
         ):

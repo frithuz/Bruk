@@ -79,15 +79,24 @@ tasks:
       - bash scripts/apply-macos-icon.sh ".nsh/out/Bruk.app" "assets/Bruk.icon"
 
   test:
-    desc: Run all unit tests and headless Native Shell UI tests
+    desc: Run all unit tests and headless Native Shell UI tests, listing failures only (VERBOSE=1, DEBUG=1 for more)
+    # Shared by the test tasks. They list only the tests that fail; VERBOSE lists every test, and
+    # DEBUG also shows what passing tests printed. Set either on the command line or in the
+    # environment (`task test VERBOSE=1`, `DEBUG=1 task test:core`). These are task vars rather
+    # than global ones because global vars don't see variables given on the command line.
+    # The nextest profiles are in .config/nextest.toml, and scripts/nextest.sh pins the nextest version.
+    vars: &test-output-vars
+      NEXTEST_PROFILE_ARGS: '{{if .DEBUG}}--profile debug{{else if .VERBOSE}}--profile verbose{{end}}'
+      UNITTEST_VERBOSITY: '{{if or .DEBUG .VERBOSE}}-v{{else}}-q{{end}}'
     cmds:
-      - cargo test --workspace {{.CLI_ARGS}}
+      - bash scripts/nextest.sh run --workspace {{.NEXTEST_PROFILE_ARGS}} {{.CLI_ARGS}}
 
   test:core:
-    desc: Run non-UI domain, agent module and SQLite storage tests
+    desc: Run non-UI domain, agent module and SQLite storage tests, listing failures only (VERBOSE=1, DEBUG=1 for more)
+    vars: *test-output-vars
     cmds:
       - >-
-        cargo test
+        bash scripts/nextest.sh run
         -p factory-types
         -p factory-flags
         -p factory-module-api
@@ -104,17 +113,20 @@ tasks:
         -p factory-chat
         -p factory-runner
         -p factory-storage
+        {{.NEXTEST_PROFILE_ARGS}}
         {{.CLI_ARGS}}
 
   test:ui:
-    desc: Run factory-app headless Native Shell UI flow tests
+    desc: Run factory-app headless Native Shell UI flow tests, listing failures only (VERBOSE=1, DEBUG=1 for more)
+    vars: *test-output-vars
     cmds:
-      - cargo test -p factory-app --tests {{.CLI_ARGS}}
+      - bash scripts/nextest.sh run -p factory-app --tests {{.NEXTEST_PROFILE_ARGS}} {{.CLI_ARGS}}
 
   test:scripts:
-    desc: Run the tests of the CI and release scripts in scripts/ (needs python3, git, bash; jq for stamp-version.sh)
+    desc: Run the tests of the CI and release scripts in scripts/, listing failures only (VERBOSE=1 for more; needs python3, git, bash; jq for stamp-version.sh)
+    vars: *test-output-vars
     cmds:
-      - python3 -m unittest discover -s scripts/tests -t scripts/tests {{.CLI_ARGS}}
+      - python3 -m unittest discover -s scripts/tests -t scripts/tests {{.UNITTEST_VERBOSITY}} {{.CLI_ARGS}}
 
   check:
     desc: Type-check all workspace targets without linking

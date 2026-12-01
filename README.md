@@ -314,6 +314,8 @@ task package:run     # Build and launch .nsh/out/Bruk.app
 task package:universal # Build a universal (arm64 + x86_64) macOS .app bundle
 ```
 
+The test tasks list only the tests that fail, with their output, and end with a summary that counts the rest. Set `VERBOSE=1` to list every test, or `DEBUG=1` to also see what each passing test printed, on the command line or in the environment: `task test VERBOSE=1`, `DEBUG=1 task test:core`. Arguments after `--` go to the test runner, such as a test name filter: `task test -- chat`. The Rust test tasks run [cargo-nextest](https://nexte.st), the runner CI uses, through `scripts/nextest.sh`: on first use it downloads nextest's prebuilt binary, at the version pinned in the script and checked against its SHA-256, into `target/nextest`, so there is nothing to install. Run it directly with what `cargo nextest` takes, such as `scripts/nextest.sh run -p factory-chat`. Its settings are in [.config/nextest.toml](.config/nextest.toml), so CI also reports only failures, and `--profile verbose` or `--profile debug` show more.
+
 ### Build flags
 
 Work that is not ready to ship sits behind build flags declared in `crates/factory-flags` (currently `machines`, `pending-settings` for settings nothing acts on yet, `run-pause` for pausing runs and agents, and `workflow-overview-actions` for the Workflows overview's Import, Export, Duplicate and draft actions, plus `unreleased` for all of them). Flags are Cargo features and are off by default, so `task package` and release builds hide the flagged areas. `task run` turns `unreleased` on; override it with `BRUK_FEATURES`:
@@ -328,7 +330,7 @@ Direct Cargo / Native Shell commands also work:
 
 ```sh
 cargo run
-cargo test --workspace
+scripts/nextest.sh run --workspace   # what task test runs; cargo test --workspace works too, but lists every test
 nsh run --target macos
 nsh package --target macos
 ```
