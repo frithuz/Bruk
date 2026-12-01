@@ -36,7 +36,8 @@ use factory_secrets::{
 };
 use factory_types::{
     DiffFileChange, ExitField, ExitOperator, IssueSourceAuthMode, LoopExhaustedAction,
-    LoopRepeatMode, ProjectId, ProjectSandboxMode, ProviderKind, terminate_process_tree,
+    LoopRepeatMode, ProjectId, ProjectSandboxMode, ProviderKind, format_cost_cents,
+    format_dollars_cents, terminate_process_tree,
 };
 use factory_workflows::{
     definitions::{
@@ -131,7 +132,13 @@ pub struct WorkflowRunRequest {
     /// `SSH_AUTH_SOCK` for pushing the run's branch (Preferences › Advanced), when configured.
     pub ssh_auth_sock: Option<String>,
     pub runtime_root: Option<PathBuf>,
+    /// The project's per-run budget. Once an agent step brings the run's cost to it, the run
+    /// waits at a budget gate when `pause_on_budget_limit` says so. `0` is no budget.
     pub budget_limit_cents: u64,
+    /// Whether the run waits for approval once its cost reaches `budget_limit_cents`: the
+    /// project's "Pause run when per-run budget reaches 100%". The run's Budget Guard can change
+    /// it for the run through [`RunControlHandle::set_budget_pause`].
+    pub pause_on_budget_limit: bool,
     /// The module host that runs every agent step.
     pub agent_modules: AgentModules,
     /// How workspace-write steps answer network requests and sandbox escapes: the project's
@@ -162,6 +169,9 @@ struct ControlShared {
     gate: Mutex<GateSlot>,
     gate_cv: Condvar,
     steering_queue: Mutex<Vec<String>>,
+    /// Whether the run waits at its budget, when the run's Budget Guard has said so; `None`
+    /// leaves it to the run's request (`WorkflowRunRequest::pause_on_budget_limit`).
+    budget_pause: Mutex<Option<bool>>,
 }
 
 /// Thread-safe handle used by the UI or tests to stop, steer, or unblock approval gates.
@@ -187,6 +197,7 @@ impl RunControlHandle {
                 gate: Mutex::new(GateSlot::default()),
                 gate_cv: Condvar::new(),
                 steering_queue: Mutex::new(Vec::new()),
+                budget_pause: Mutex::new(None),
             }),
         }
     }
@@ -249,6 +260,27 @@ impl RunControlHandle {
                 .expect("steering mutex poisoned");
             q.push(trimmed.to_owned());
         }
+    }
+
+    /// Turns waiting at the run's budget on or off for this run, whatever the project's setting
+    /// it started with. The run looks at it after each agent step, so a run already over its
+    /// budget stops at the next one once it's turned on.
+    pub fn set_budget_pause(&self, pause: bool) {
+        *self
+            .shared
+            .budget_pause
+            .lock()
+            .expect("budget pause mutex poisoned") = Some(pause);
+    }
+
+    /// Whether the run waits at its budget: what [`Self::set_budget_pause`] last said, or
+    /// `requested` (the project's setting) when it hasn't been called.
+    fn budget_pause_or(&self, requested: bool) -> bool {
+        self.shared
+            .budget_pause
+            .lock()
+            .expect("budget pause mutex poisoned")
+            .unwrap_or(requested)
     }
 
     fn drain_steering(&self) -> Vec<String> {
@@ -426,6 +458,29 @@ pub enum RunnerEvent {
         base_branch: String,
         diff_summary: Vec<ReviewFileStat>,
     },
+    /// The agent step `step_index` brought the run's cost to its per-run budget, and the run
+    /// waits for the user before it goes on: [`RunControlHandle::resolve_gate`] with `gate_id`
+    /// and `GateDecision::Approve` lets it carry on without asking again, and anything else
+    /// stops it.
+    BudgetReached {
+        gate_id: String,
+        step_index: usize,
+        step_title: String,
+        spent_cents: u64,
+        limit_cents: u64,
+        /// Some of `spent_cents` was worked out from list prices rather than billed.
+        cost_is_estimate: bool,
+        branch_name: String,
+        base_branch: String,
+        diff_summary: Vec<ReviewFileStat>,
+    },
+    /// The run no longer waits at its budget: it carries on (`approved`) or stops. The step
+    /// that brought it there shows how it finished (`status`) again.
+    BudgetDecided {
+        step_index: usize,
+        status: RunStepStatus,
+        approved: bool,
+    },
     RunFinished {
         status: RunExecutionState,
         total_duration_ms: u64,
@@ -555,6 +610,7 @@ pub fn execute_workflow_blocking(
         total_cost_cents: 0,
         cost_is_estimate: false,
         estimated_cost_cents: 0,
+        went_past_budget: false,
         secrets_cache: RunSecretsCache::new(),
         redactor: SecretRedactor::empty(),
         run_secrets: Vec::new(),
@@ -663,6 +719,8 @@ struct ExecutionCursor<'a> {
     cost_is_estimate: bool,
     /// How much of `total_cost_cents` was worked out from list prices.
     estimated_cost_cents: u64,
+    /// The user let the run go past its budget, so it doesn't wait there again.
+    went_past_budget: bool,
     /// Per-run secret cache; cleared and zeroized on ApprovalGate suspension.
     secrets_cache: RunSecretsCache,
     /// Structured redactor built from all resolved secrets used in this run (`run_secrets`). It
@@ -951,7 +1009,7 @@ fn execute_agent_step(
             sandbox: None,
         },
     )?;
-    agent_module::execute_module_step(
+    let capture = agent_module::execute_module_step(
         cursor,
         step,
         ctx,
@@ -962,7 +1020,126 @@ fn execute_agent_step(
         started,
         attempt,
         max_attempts,
+    )?;
+    // Only a finished agent step knows what it cost, so this is where the budget is checked.
+    let status = if capture.exit_code == 0 {
+        RunStepStatus::Done
+    } else {
+        RunStepStatus::Failed
+    };
+    wait_at_budget(cursor, &step.name, step_index, status)?;
+    Ok(capture)
+}
+
+/// "Budget reached ($5.12 of $5.00)", with a `~` on a total that's partly an estimate.
+pub fn budget_reached_title(spent_cents: u64, limit_cents: u64, cost_is_estimate: bool) -> String {
+    format!(
+        "Budget reached ({} of {})",
+        format_cost_cents(spent_cents, cost_is_estimate),
+        format_dollars_cents(limit_cents)
     )
+}
+
+/// After an agent step: once the run's cost has reached its budget, waits for the user when the
+/// run is to wait there (the project's setting, or what the run's Budget Guard changed it to)
+/// and the user hasn't let it go past its budget already. Approve carries on, and the run
+/// doesn't ask again; anything else stops the run. `step_status` is how the step finished.
+fn wait_at_budget(
+    cursor: &mut ExecutionCursor<'_>,
+    step_title: &str,
+    step_index: usize,
+    step_status: RunStepStatus,
+) -> Result<(), RunnerError> {
+    let limit_cents = cursor.request.budget_limit_cents;
+    let spent_cents = cursor.total_cost_cents;
+    if cursor.went_past_budget
+        || limit_cents == 0
+        || spent_cents < limit_cents
+        || !cursor
+            .control
+            .budget_pause_or(cursor.request.pause_on_budget_limit)
+    {
+        return Ok(());
+    }
+    let title = budget_reached_title(spent_cents, limit_cents, cursor.cost_is_estimate);
+    let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
+        step_index,
+        entry: StepTranscriptEntry::Notice {
+            message: format!("{title}. The run waits for your approval before it goes on."),
+        },
+    });
+
+    let (_, diff_summary) = gate_diffs(cursor);
+    let gate_id = format!("budget-{}-{step_index}", cursor.request.run_id);
+    // Open the gate before announcing it: listeners may resolve it as soon as they hear of it.
+    cursor.control.open_gate(&gate_id);
+    let _ = cursor.tx.send(RunnerEvent::BudgetReached {
+        gate_id: gate_id.clone(),
+        step_index,
+        step_title: step_title.to_owned(),
+        spent_cents,
+        limit_cents,
+        cost_is_estimate: cursor.cost_is_estimate,
+        branch_name: cursor.branch_name.to_owned(),
+        base_branch: cursor.request.default_branch.clone(),
+        diff_summary,
+    });
+    // As at an approval gate, no decrypted secret waits in memory for the user.
+    cursor.secrets_cache.clear_and_zeroize();
+    log::info!(
+        "workflow.budget.reached run_id={} gate_id={gate_id} spent_cents={spent_cents} limit_cents={limit_cents} estimate={}",
+        cursor.request.run_id,
+        cursor.cost_is_estimate,
+    );
+
+    let waited = Instant::now();
+    let decision = cursor.control.wait_for_gate();
+    let approved = matches!(decision, GateDecision::Approve { .. }) && !cursor.control.is_stopped();
+    log::info!(
+        "workflow.budget.decided run_id={} gate_id={gate_id} approved={approved} wait_ms={}",
+        cursor.request.run_id,
+        waited.elapsed().as_millis(),
+    );
+    let entry = match decision {
+        GateDecision::Approve { note } if approved => StepTranscriptEntry::UserSteering {
+            message: match note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                Some(note) => format!("Approved going past the budget: {note}"),
+                None => "Approved going past the budget.".to_owned(),
+            },
+        },
+        _ => StepTranscriptEntry::Notice {
+            message: "The run stopped at its budget.".to_owned(),
+        },
+    };
+    let _ = cursor
+        .tx
+        .send(RunnerEvent::TranscriptAppended { step_index, entry });
+    let _ = cursor.tx.send(RunnerEvent::BudgetDecided {
+        step_index,
+        status: step_status,
+        approved,
+    });
+    if !approved {
+        return Err(RunnerError::Stopped);
+    }
+    cursor.went_past_budget = true;
+    Ok(())
+}
+
+/// What the run has changed so far, redacted: the files' diffs, and their summary for a gate's
+/// Inbox item.
+fn gate_diffs(cursor: &ExecutionCursor<'_>) -> (Vec<DiffFileChange>, Vec<ReviewFileStat>) {
+    let mut diffs = collect_git_diffs(cursor.working_dir);
+    cursor.redactor.redact_diffs(&mut diffs);
+    let summary = diffs
+        .iter()
+        .map(|d| ReviewFileStat {
+            path: d.path.clone(),
+            additions: d.additions as u32,
+            deletions: d.deletions as u32,
+        })
+        .collect();
+    (diffs, summary)
 }
 
 /// What the step inspector shows about an agent step's agent.
@@ -1434,16 +1611,7 @@ fn execute_approval_gate(
         git_info: Box::new(current_git_info(cursor)),
     });
 
-    let mut diffs = collect_git_diffs(cursor.working_dir);
-    cursor.redactor.redact_diffs(&mut diffs);
-    let diff_summary: Vec<ReviewFileStat> = diffs
-        .iter()
-        .map(|d| ReviewFileStat {
-            path: d.path.clone(),
-            additions: d.additions as u32,
-            deletions: d.deletions as u32,
-        })
-        .collect();
+    let (diffs, diff_summary) = gate_diffs(cursor);
     let _ = cursor.tx.send(RunnerEvent::DiffUpdated { diffs });
 
     let gate_id = format!("gate-{}-{step_index}", cursor.request.run_id);
@@ -2438,6 +2606,9 @@ fn find_composite_cycle(
 /// The step callout shown while the step's agent waits for a permission answer.
 const PERMISSION_CALLOUT: &str = "Waiting for your answer";
 
+/// The callout of the step that brought the run to its budget, while the run waits there.
+const BUDGET_CALLOUT: &str = "Budget reached";
+
 /// Applies a [`RunnerEvent`] directly onto a [`WorkflowRunViewData`] model for live UI rendering.
 pub fn apply_runner_event_to_view_data(
     view: &mut WorkflowRunViewData,
@@ -2462,10 +2633,12 @@ pub fn apply_runner_event_to_view_data(
                 .unwrap_or("worktree")
                 .to_owned();
             view.subtitle = format!("Running on {branch_name}");
+            // Whether the run waits at its budget stays as the view has it: the project's
+            // setting when the run's view was made, or what its Budget Guard changed it to.
             view.budget_guard = BudgetGuardState {
                 spent_cents: 0,
                 limit_cents: budget_limit_cents,
-                pause_when_reached: true,
+                pause_when_reached: view.budget_guard.pause_when_reached,
                 cost_is_estimate: false,
                 estimated_cents: 0,
             };
@@ -2644,6 +2817,45 @@ pub fn apply_runner_event_to_view_data(
                 step.next_callout = Some(("Review required".to_owned(), prompt.clone()));
             }
         }
+        RunnerEvent::BudgetReached {
+            step_index,
+            spent_cents,
+            limit_cents,
+            cost_is_estimate,
+            ..
+        } => {
+            view.execution_state = RunExecutionState::NeedsApproval;
+            if let Some(step) = view.steps.get_mut(*step_index) {
+                step.status = RunStepStatus::NeedsApproval;
+                step.next_callout = Some((
+                    BUDGET_CALLOUT.to_owned(),
+                    format!(
+                        "The run has spent {} of its {} budget. Approve to let it carry on without asking again, or stop it.",
+                        format_cost_cents(*spent_cents, *cost_is_estimate),
+                        format_dollars_cents(*limit_cents)
+                    ),
+                ));
+            }
+        }
+        RunnerEvent::BudgetDecided {
+            step_index,
+            status,
+            approved,
+        } => {
+            if *approved {
+                view.execution_state = RunExecutionState::Running;
+            }
+            if let Some(step) = view.steps.get_mut(*step_index) {
+                step.status = *status;
+                if step
+                    .next_callout
+                    .as_ref()
+                    .is_some_and(|(title, _)| title == BUDGET_CALLOUT)
+                {
+                    step.next_callout = None;
+                }
+            }
+        }
         RunnerEvent::RunFinished {
             status,
             total_duration_ms,
@@ -2796,6 +3008,46 @@ mod tests {
     }
 
     #[test]
+    fn the_budget_title_says_what_the_run_spent_of_its_budget() {
+        assert_eq!(
+            budget_reached_title(612, 500, false),
+            "Budget reached ($6.12 of $5.00)"
+        );
+        assert_eq!(
+            budget_reached_title(500, 500, true),
+            "Budget reached (~$5.00 of $5.00)"
+        );
+    }
+
+    #[test]
+    fn a_run_starting_keeps_whether_its_budget_guard_waits_at_the_budget() {
+        // The store makes the run's view with the project's setting, and the user may have
+        // changed the checkbox before the run's first event arrives.
+        let mut view = WorkflowRunViewData::empty("repo", "Fix");
+        view.budget_guard.pause_when_reached = false;
+        view.budget_guard.spent_cents = 40;
+        let started = RunnerEvent::RunStarted {
+            run_id: "run-1".to_owned(),
+            run_number: 1,
+            branch_name: "agent/fix".to_owned(),
+            worktree_path: PathBuf::from("/tmp/run-1/worktree"),
+            is_isolated_worktree: true,
+            steps: Vec::new(),
+        };
+        apply_runner_event_to_view_data(&mut view, &started, 700);
+        assert_eq!(
+            view.budget_guard,
+            BudgetGuardState {
+                spent_cents: 0,
+                limit_cents: 700,
+                pause_when_reached: false,
+                cost_is_estimate: false,
+                estimated_cents: 0,
+            }
+        );
+    }
+
+    #[test]
     fn a_gate_takes_only_its_first_decision() {
         let control = RunControlHandle::new();
         control.open_gate("gate-1");
@@ -2878,6 +3130,7 @@ mod tests {
             ssh_auth_sock: None,
             runtime_root: Some(runtime_root),
             budget_limit_cents: 500,
+            pause_on_budget_limit: true,
             agent_modules: AgentModules::none(),
             sandbox_network: SandboxNetworkPolicy::default(),
         }

@@ -272,6 +272,12 @@ impl BudgetGuardState {
     pub fn formatted_limit(&self) -> String {
         format_cents(self.limit_cents)
     }
+
+    /// The run has spent its whole budget, or more: a run that doesn't wait at its budget goes
+    /// on past it.
+    pub fn is_reached(&self) -> bool {
+        self.limit_cents > 0 && self.spent_cents >= self.limit_cents
+    }
 }
 
 /// Sidebar Deploy Watch module status entry.
@@ -1197,6 +1203,7 @@ mod tests {
         assert_eq!(guard.formatted_spent(), "~$1.20");
         assert_eq!(guard.formatted_limit(), "$5.00");
         assert!(guard.estimate_note().unwrap().contains("list prices"));
+        assert!(!guard.is_reached());
 
         // Runs saved before estimates were kept read as billed.
         let saved: BudgetGuardState = serde_json::from_value(serde_json::json!({
@@ -1208,6 +1215,20 @@ mod tests {
             (0, "$0.84".to_owned())
         );
         assert_eq!(saved.estimate_note(), None);
+    }
+
+    #[test]
+    fn the_budget_is_reached_once_the_run_has_spent_all_of_it() {
+        let guard = |spent_cents, limit_cents| BudgetGuardState {
+            spent_cents,
+            limit_cents,
+            ..BudgetGuardState::default()
+        };
+        assert!(!guard(499, 500).is_reached());
+        assert!(guard(500, 500).is_reached());
+        assert!(guard(612, 500).is_reached());
+        assert_eq!(guard(612, 500).ratio(), 1.0);
+        assert!(!guard(612, 0).is_reached(), "no budget is never reached");
     }
 
     #[test]

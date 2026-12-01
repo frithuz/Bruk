@@ -2840,7 +2840,7 @@ fn agents_and_limits_tab() -> impl IntoElement {
                             .child(card_divider())
                             .child(toggle_row(
                                 "Pause run when per-run budget reaches 100%",
-                                "Ask for approval in Inbox before continuing past the per-run cap.",
+                                "Once an agent step brings a run's cost to the per-run cap, the run waits for approval in the Inbox before it goes on. A run's Budget Guard can change this for that run.",
                                 settings.pause_on_budget_limit,
                                 store::toggle_project_pause_on_budget,
                             ))

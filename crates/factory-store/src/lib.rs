@@ -44,9 +44,9 @@ use factory_config::{
     AttentionRequest, AttentionRequestBody, AttentionRequestKind, BrukHome, DefaultLandingView,
     FontPreference, HomeEnvironment, HomeError, HomeResolution, InboxFilter, InboxState,
     InitRepositoryOptions, PermissionDetail, PermissionRiskTag, PreferencesTab, ProjectSettings,
-    ProjectSettingsTab, ReviewDetail, SandboxRequestAnswer, SecretProblemDetail, clone_repository,
-    display_with_tilde, init_local_repository, parse_clone_source, project_dir_name,
-    resolve_new_repository_destination, validate_branch_name,
+    ProjectSettingsTab, ReviewDetail, ReviewFileStat, SandboxRequestAnswer, SecretProblemDetail,
+    clone_repository, display_with_tilde, init_local_repository, parse_clone_source,
+    project_dir_name, resolve_new_repository_destination, validate_branch_name,
 };
 use factory_github::{
     AGENT_WORKING_LABEL, GitHubAuth, GitHubFilterClause, IntakeRule, ProjectWorkQueue,
@@ -60,7 +60,7 @@ use factory_machines::{
 };
 use factory_runner::{
     GateDecision, PermissionAnswer, PermissionPrompt, RunControlHandle, RunnerEvent,
-    WorkflowRunRequest, apply_runner_event_to_view_data, spawn_workflow_run,
+    WorkflowRunRequest, apply_runner_event_to_view_data, budget_reached_title, spawn_workflow_run,
 };
 use factory_secrets::{
     CancellationToken, ChatSecretsCache, CommandManagerConfig, EnvScope, Exposure, InternalPurpose,
@@ -131,10 +131,111 @@ struct PendingGate {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GateKind {
-    /// An approval gate step, which also has an item in the Inbox.
+    /// An approval gate step, or the run's budget, which also has an item in the Inbox.
     Review,
     /// A step whose agent couldn't start MCP servers the step needs.
     McpServers,
+}
+
+/// What the Inbox item of a gate a run waits at for approval says: an approval gate step's, or
+/// the run's budget's. Approving it there, or from the run's view, lets the run carry on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReviewGate {
+    gate_id: String,
+    title: String,
+    prompt: String,
+    status_pill: &'static str,
+    /// Why the run waits, beside its branch.
+    paused_at: &'static str,
+    branch_name: String,
+    base_branch: String,
+    files: Vec<ReviewFileStat>,
+}
+
+impl ReviewGate {
+    /// The gate `event` says a run waits at, if it's one.
+    fn from_event(event: &RunnerEvent) -> Option<Self> {
+        match event {
+            RunnerEvent::ApprovalRequested {
+                gate_id,
+                step_title,
+                prompt,
+                branch_name,
+                base_branch,
+                diff_summary,
+                ..
+            } => Some(Self {
+                gate_id: gate_id.clone(),
+                title: step_title.clone(),
+                prompt: prompt.clone(),
+                status_pill: "Waiting for review",
+                paused_at: "Workflow paused at approval gate",
+                branch_name: branch_name.clone(),
+                base_branch: base_branch.clone(),
+                files: diff_summary.clone(),
+            }),
+            RunnerEvent::BudgetReached {
+                gate_id,
+                step_title,
+                spent_cents,
+                limit_cents,
+                cost_is_estimate,
+                branch_name,
+                base_branch,
+                diff_summary,
+                ..
+            } => Some(Self {
+                gate_id: gate_id.clone(),
+                title: budget_reached_title(*spent_cents, *limit_cents, *cost_is_estimate),
+                prompt: format!(
+                    "Step '{step_title}' brought the run's cost to the project's per-run budget. Approve to let the run carry on without asking again, or stop it."
+                ),
+                status_pill: "Waiting at the budget",
+                paused_at: "Run paused at its per-run budget",
+                branch_name: branch_name.clone(),
+                base_branch: base_branch.clone(),
+                files: diff_summary.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The gate's Inbox item, for run `run_number` of `workflow_name` in `project_name`.
+    fn attention_request(
+        self,
+        project_name: &str,
+        workflow_name: &str,
+        run_number: u32,
+    ) -> AttentionRequest {
+        AttentionRequest {
+            id: self.gate_id,
+            kind: AttentionRequestKind::Review,
+            agent: AgentBadge::Claude,
+            project_name: project_name.to_owned(),
+            workflow_name: workflow_name.to_owned(),
+            context_label: workflow_name.to_owned(),
+            run_number,
+            machine_name: "This Mac".to_owned(),
+            inbox_title: self.title.clone(),
+            inbox_subtitle: self.prompt.clone(),
+            menubar_title: format!("{project_name} · {}", self.title),
+            menubar_subtitle: format!("{workflow_name} #{run_number}"),
+            waiting_minutes: 0,
+            past_reminder_threshold: false,
+            status_pill: self.status_pill.to_owned(),
+            why_text: self.prompt.clone(),
+            deadline_badge: None,
+            timeout_footer: "Waiting for operator decision".to_owned(),
+            note_placeholder: "Optional review note…".to_owned(),
+            body: AttentionRequestBody::Review(ReviewDetail {
+                summary: self.prompt,
+                branch: self.branch_name,
+                base_branch: self.base_branch,
+                tests_summary: self.paused_at.to_owned(),
+                files: self.files,
+            }),
+        }
+    }
 }
 
 /// Hands out the run number for a new run of the project at `project_root`: the database's next
@@ -2978,12 +3079,27 @@ pub fn steer_workflow_run_step(instruction: &str) -> bool {
     sent
 }
 
+/// Turns the shown run's Budget Guard checkbox over, and tells the run if it's still going: it
+/// then waits at its budget, or doesn't, whatever the project's setting.
 pub fn toggle_workflow_run_budget_pause() {
+    let mut change = None;
     state().update(|s| {
+        let control = s.active_run_control();
         let (project, workflow) = s.active_workflow_run_key.clone();
         let run = s.ensure_workflow_run_mut(&project, &workflow);
         run.toggle_budget_pause();
+        let pause = run.budget_guard.pause_when_reached;
+        log::info!(
+            target: "bruk::workflow",
+            "workflow.run.budget_pause project={project:?} workflow={workflow:?} run_number={} pause={pause} live={}",
+            run.run_number,
+            control.is_some()
+        );
+        change = control.map(|control| (control, pause));
     });
+    if let Some((control, pause)) = change {
+        control.set_budget_pause(pause);
+    }
 }
 
 pub fn approve_workflow_run_review_gate() {
@@ -7210,6 +7326,9 @@ pub fn inbox_stop_exhausted_run() {
         }
     });
     if let Some(id) = closed_id {
+        // Stop Run on a gate's item (an approval gate's, or the run's budget's) stops the run
+        // waiting there, rather than leaving it waiting with nothing in the Inbox to decide it.
+        resolve_runner_gate_by_id(&id, GateDecision::Stop);
         nsh_core::element::close_notification(id);
     }
 }
@@ -11439,6 +11558,7 @@ fn spawn_real_workflow_run(
                 secret_resolver,
                 runtime_root,
                 budget_limit_cents: settings.per_run_budget_cents,
+                pause_on_budget_limit: settings.pause_on_budget_limit,
                 agent_modules: s.agent_modules(),
                 sandbox_network: settings.sandbox_network.clone(),
             },
@@ -11501,6 +11621,7 @@ fn spawn_real_workflow_run(
     let wf_name = request.workflow.name.clone();
     let default_provider_label = request.default_provider.label().to_owned();
     let budget_limit_cents = request.budget_limit_cents;
+    let pause_on_budget_limit = request.pause_on_budget_limit;
     let run_key = (proj_name.clone(), wf_name.clone());
     let project_root = request.project_root.clone();
     let default_branch = request.default_branch.clone();
@@ -11516,6 +11637,9 @@ fn spawn_real_workflow_run(
         initial_view.run_number = run_number;
         initial_view.execution_state = RunExecutionState::Running;
         initial_view.subtitle = format!("Starting run #{run_number}…");
+        // The Budget Guard starts with the project's budget and whether the run waits there.
+        initial_view.budget_guard.limit_cents = budget_limit_cents;
+        initial_view.budget_guard.pause_when_reached = pause_on_budget_limit;
         // This run takes over the workflow's run view. A run of the workflow that is still going
         // keeps its own view (and its events keep going there) instead of sharing this one.
         if let Some(previous) = s.workflow_run_slots.insert(run_key.clone(), run_id.clone())
@@ -11716,19 +11840,10 @@ fn spawn_real_workflow_run(
                     }
                     _ => {}
                 }
-                if let RunnerEvent::ApprovalRequested {
-                    ref gate_id,
-                    ref step_title,
-                    ref prompt,
-                    ref branch_name,
-                    ref base_branch,
-                    ref diff_summary,
-                    ..
-                } = event
-                {
+                if let Some(gate) = ReviewGate::from_event(&event) {
                     if let Ok(mut reg) = runner_registry().lock() {
                         reg.gates_by_id.insert(
-                            gate_id.clone(),
+                            gate.gate_id.clone(),
                             PendingGate {
                                 control: control_for_gates.clone(),
                                 run_id: run_id.clone(),
@@ -11736,34 +11851,7 @@ fn spawn_real_workflow_run(
                             },
                         );
                     }
-                    let req = AttentionRequest {
-                        id: gate_id.clone(),
-                        kind: AttentionRequestKind::Review,
-                        agent: AgentBadge::Claude,
-                        project_name: proj_name.clone(),
-                        workflow_name: wf_name.clone(),
-                        context_label: wf_name.clone(),
-                        run_number,
-                        machine_name: "This Mac".to_owned(),
-                        inbox_title: step_title.clone(),
-                        inbox_subtitle: prompt.clone(),
-                        menubar_title: format!("{proj_name} · {step_title}"),
-                        menubar_subtitle: format!("{wf_name} #{run_number}"),
-                        waiting_minutes: 0,
-                        past_reminder_threshold: false,
-                        status_pill: "Waiting for review".to_owned(),
-                        why_text: prompt.clone(),
-                        deadline_badge: None,
-                        timeout_footer: "Waiting for operator decision".to_owned(),
-                        note_placeholder: "Optional review note…".to_owned(),
-                        body: AttentionRequestBody::Review(ReviewDetail {
-                            summary: prompt.clone(),
-                            branch: branch_name.clone(),
-                            base_branch: base_branch.clone(),
-                            tests_summary: "Workflow paused at approval gate".to_owned(),
-                            files: diff_summary.clone(),
-                        }),
-                    };
+                    let req = gate.attention_request(&proj_name, &wf_name, run_number);
                     state().update(|s| {
                         s.inbox.pending.insert(0, req);
                         if s.inbox_selected_id.is_none() {
@@ -13639,6 +13727,64 @@ mod tests {
                 .iter()
                 .all(|tag| !tag.is_warning && tag.has_globe)
         );
+    }
+
+    #[test]
+    fn a_run_at_its_budget_waits_in_the_inbox_like_a_review_gate() {
+        let event = RunnerEvent::BudgetReached {
+            gate_id: "budget-run-1-2".to_owned(),
+            step_index: 2,
+            step_title: "Implement".to_owned(),
+            spent_cents: 612,
+            limit_cents: 500,
+            cost_is_estimate: true,
+            branch_name: "agent/fix".to_owned(),
+            base_branch: "main".to_owned(),
+            diff_summary: vec![ReviewFileStat {
+                path: "src/lib.rs".to_owned(),
+                additions: 3,
+                deletions: 1,
+            }],
+        };
+        let req = ReviewGate::from_event(&event)
+            .expect("a budget gate")
+            .attention_request("api", "Fix issue", 4);
+        assert_eq!(req.id, "budget-run-1-2", "decided through its own gate id");
+        assert_eq!(req.kind, AttentionRequestKind::Review);
+        assert_eq!(req.inbox_title, "Budget reached (~$6.12 of $5.00)");
+        assert!(
+            req.why_text.contains("Step 'Implement'"),
+            "{}",
+            req.why_text
+        );
+        assert_eq!(req.status_pill, "Waiting at the budget");
+        let AttentionRequestBody::Review(detail) = &req.body else {
+            panic!("{:?}", req.body);
+        };
+        assert_eq!(
+            (detail.branch.as_str(), detail.base_branch.as_str()),
+            ("agent/fix", "main")
+        );
+        assert_eq!(detail.files.len(), 1);
+
+        // An approval gate step's item is as it was.
+        let gate = ReviewGate::from_event(&RunnerEvent::ApprovalRequested {
+            gate_id: "gate-run-1-3".to_owned(),
+            step_index: 3,
+            step_title: "Review".to_owned(),
+            prompt: "Ship it?".to_owned(),
+            branch_name: "agent/fix".to_owned(),
+            base_branch: "main".to_owned(),
+            diff_summary: Vec::new(),
+        })
+        .unwrap()
+        .attention_request("api", "Fix issue", 4);
+        assert_eq!(
+            (gate.inbox_title.as_str(), gate.why_text.as_str()),
+            ("Review", "Ship it?")
+        );
+        assert_eq!(gate.status_pill, "Waiting for review");
+        assert!(ReviewGate::from_event(&RunnerEvent::StepResumed { step_index: 0 }).is_none());
     }
 
     #[test]

@@ -362,6 +362,7 @@ fn module_request(
         ssh_auth_sock: None,
         runtime_root: Some(runtime_root),
         budget_limit_cents: 500,
+        pause_on_budget_limit: true,
         agent_modules,
         sandbox_network: SandboxNetworkPolicy::default(),
     }
@@ -1934,4 +1935,231 @@ fn a_steps_network_and_sandbox_questions_wait_for_answers_from_the_inbox() {
             .any(|n| n.contains("Bruk refused") && n.contains("the user denied running")),
         "{notes:?}"
     );
+}
+
+/// A fake turn that costs `cost_micros`, as Claude reports its cost.
+fn turns_costing(cost_micros: u64) -> Arc<Script> {
+    Arc::new(move |turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Done."));
+        Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(
+            UsageReport::new(UsageScope::Turn)
+                .with_input_tokens(1_000)
+                .with_cost_micros(cost_micros),
+        ))
+    })
+}
+
+/// The budget gates a run waited at: the step that brought it there, what it had spent, and its
+/// budget.
+fn budget_gates(events: &[RunnerEvent]) -> Vec<(usize, u64, u64)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::BudgetReached {
+                step_index,
+                spent_cents,
+                limit_cents,
+                ..
+            } => Some((*step_index, *spent_cents, *limit_cents)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_run_waits_at_its_budget_and_once_approved_carries_on_without_asking_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, rec) = fake_host(temp.path(), caps(), turns_costing(3_000_000));
+    let req = module_request(
+        &repo,
+        vec![
+            agent_step("one", None, "First", &[]),
+            agent_step("two", None, "Second", &[]),
+            agent_step("three", None, "Third", &[]),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let mut view = WorkflowRunViewData::empty("repo", "Work");
+    let mut waiting = None;
+    let events = run_with(req, |control, event| {
+        apply_runner_event_to_view_data(&mut view, event, 500);
+        if let RunnerEvent::BudgetReached { gate_id, .. } = event {
+            let step = &view.steps[1];
+            waiting = Some((
+                view.execution_state,
+                step.status,
+                step.next_callout.clone(),
+                lock(&rec.prompts).len(),
+            ));
+            // An approval for another gate of the run doesn't decide this one.
+            assert!(
+                !control.resolve_gate("gate-run-module-1", GateDecision::Approve { note: None })
+            );
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+    });
+
+    let (status, error, total_cents, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert_eq!(total_cents, 900);
+    // $3.00, then $6.00 of $5.00: the run waits once, and not again at $9.00.
+    assert_eq!(budget_gates(&events), [(1, 600, 500)]);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RunnerEvent::BudgetReached { gate_id, .. } if gate_id == "budget-run-module-1"
+    )));
+    let (state, step_status, callout, prompts) = waiting.expect("the run waited at its budget");
+    assert_eq!(
+        (state, step_status, prompts),
+        (
+            RunExecutionState::NeedsApproval,
+            RunStepStatus::NeedsApproval,
+            2
+        ),
+        "the third step waits"
+    );
+    let (title, body) = callout.unwrap();
+    assert_eq!(title, "Budget reached");
+    assert!(body.contains("$6.00 of its $5.00 budget"), "{body}");
+    assert_eq!(lock(&rec.prompts).len(), 3);
+    assert!(notices(&events, 1).iter().any(|notice| notice
+        == "Budget reached ($6.00 of $5.00). The run waits for your approval before it goes on."));
+    assert!(transcript(&events, 1).iter().any(|entry| matches!(
+        entry,
+        StepTranscriptEntry::UserSteering { message } if message == "Approved going past the budget."
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RunnerEvent::BudgetDecided {
+            step_index: 1,
+            status: RunStepStatus::Done,
+            approved: true,
+        }
+    )));
+    assert_eq!(view.execution_state, RunExecutionState::Succeeded);
+    assert_eq!(view.steps[1].status, RunStepStatus::Done);
+    assert_eq!(view.steps[1].next_callout, None);
+    assert_eq!(view.budget_guard.spent_cents, 900);
+    assert!(view.budget_guard.is_reached());
+}
+
+#[test]
+fn stopping_a_run_at_its_budget_runs_nothing_more() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, rec) = fake_host(temp.path(), caps(), turns_costing(6_000_000));
+    let req = module_request(
+        &repo,
+        vec![
+            agent_step("one", None, "First", &[]),
+            agent_step("two", None, "Second", &[]),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let mut view = WorkflowRunViewData::empty("repo", "Work");
+    let events = run_with(req, |control, event| {
+        apply_runner_event_to_view_data(&mut view, event, 500);
+        if let RunnerEvent::BudgetReached { gate_id, .. } = event {
+            assert!(control.resolve_gate(gate_id, GateDecision::RequestChanges { note: None }));
+        }
+    });
+
+    assert_eq!(run_finished(&events).0, RunExecutionState::Stopped);
+    assert_eq!(budget_gates(&events), [(0, 600, 500)]);
+    assert_eq!(lock(&rec.prompts).len(), 1, "the second step never ran");
+    assert_eq!(step_finished(&events, 0).0, RunStepStatus::Done);
+    assert!(
+        notices(&events, 0)
+            .iter()
+            .any(|notice| notice == "The run stopped at its budget.")
+    );
+    assert_eq!(view.execution_state, RunExecutionState::Stopped);
+    assert_eq!(view.steps[0].status, RunStepStatus::Done);
+    assert_eq!(view.steps[0].next_callout, None);
+}
+
+#[test]
+fn a_run_that_doesnt_wait_at_its_budget_goes_past_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, rec) = fake_host(temp.path(), caps(), turns_costing(6_000_000));
+    let mut req = module_request(
+        &repo,
+        vec![
+            agent_step("one", None, "First", &[]),
+            agent_step("two", None, "Second", &[]),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    req.pause_on_budget_limit = false;
+    let mut view = WorkflowRunViewData::empty("repo", "Work");
+    view.budget_guard.pause_when_reached = false;
+    let events = run_with(req, |_, event| {
+        apply_runner_event_to_view_data(&mut view, event, 500);
+    });
+
+    let (status, error, total_cents, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert_eq!(total_cents, 1_200);
+    assert!(budget_gates(&events).is_empty());
+    assert_eq!(lock(&rec.prompts).len(), 2);
+    // The Budget Guard shows the run over its budget.
+    assert!(!view.budget_guard.pause_when_reached);
+    assert!(view.budget_guard.is_reached());
+    assert_eq!(view.budget_guard.ratio(), 1.0);
+}
+
+#[test]
+fn the_budget_guard_decides_whether_its_run_waits_at_the_budget() {
+    for (project_says, guard_says) in [(false, true), (true, false)] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        // Each turn costs $6.00, once the test lets it finish.
+        let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+            turn.wait_for_release(Duration::from_secs(10));
+            Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(
+                UsageReport::new(UsageScope::Turn)
+                    .with_input_tokens(1_000)
+                    .with_cost_micros(6_000_000),
+            ))
+        });
+        let (host, rec) = fake_host(temp.path(), caps(), script);
+        let mut req = module_request(
+            &repo,
+            vec![
+                agent_step("one", None, "First", &[]),
+                agent_step("two", None, "Second", &[]),
+            ],
+            temp.path().join("rt"),
+            modules(&host),
+        );
+        req.pause_on_budget_limit = project_says;
+        let events = run_with(req, |control, event| match event {
+            // The user changes the Budget Guard's checkbox while the first step runs.
+            RunnerEvent::StepStarted { step_index: 0, .. } => {
+                control.set_budget_pause(guard_says);
+                rec.release.store(true, Ordering::SeqCst);
+            }
+            RunnerEvent::BudgetReached { .. } => control.stop(),
+            _ => {}
+        });
+
+        if guard_says {
+            assert_eq!(budget_gates(&events), [(0, 600, 500)]);
+            assert_eq!(run_finished(&events).0, RunExecutionState::Stopped);
+            assert_eq!(lock(&rec.prompts).len(), 1);
+        } else {
+            assert!(budget_gates(&events).is_empty());
+            assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+            assert_eq!(lock(&rec.prompts).len(), 2);
+        }
+    }
 }

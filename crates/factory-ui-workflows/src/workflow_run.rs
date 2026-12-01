@@ -1756,6 +1756,12 @@ fn inspector_outputs_section(step: &RunStepDetail) -> impl IntoElement {
 fn budget_guard_card(run: &WorkflowRunViewData) -> impl IntoElement {
     let guard = &run.budget_guard;
     let fill_fraction = guard.ratio().clamp(0.04, 1.0);
+    // A run that doesn't wait at its budget goes on past it, and the bar says it's over.
+    let fill_color = if guard.is_reached() {
+        palette::review_amber()
+    } else {
+        palette::nav_active_bg()
+    };
     let checked = guard.pause_when_reached;
 
     let mut card = view()
@@ -1807,7 +1813,7 @@ fn budget_guard_card(run: &WorkflowRunViewData) -> impl IntoElement {
                         .h_full()
                         .w(relative(fill_fraction))
                         .rounded_full()
-                        .bg(palette::nav_active_bg()),
+                        .bg(fill_color),
                 ),
         );
     if let Some(note) = guard.estimate_note() {
