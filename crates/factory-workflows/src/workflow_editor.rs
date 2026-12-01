@@ -1442,8 +1442,9 @@ impl WorkflowEditorDocument {
         }
     }
 
-    /// Converts this editor document back into a serializable [`WorkflowDef`] for
-    /// `.agents/bruk/workflows/<id>.yaml`.
+    /// Converts this editor document back into a serializable [`WorkflowDef`] to save in
+    /// `.agents/bruk/workflows/`, keeping the origin it was opened from so it's saved back to
+    /// that file.
     ///
     /// A document opened from a workflow keeps what the editor doesn't edit (its inputs, intake
     /// labels and id, and each step's settings the editor doesn't show), and writes back steps

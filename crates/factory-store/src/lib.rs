@@ -83,12 +83,12 @@ use factory_types::{
     current_unix_seconds, expand_tilde,
 };
 use factory_workflows::{
-    AgentDef, AgentTaskStepDef, BrukCatalog, CatalogLoadOptions, CompositeDef, DefinitionOrigin,
-    DeployWatchEntry, DryRunExecutor, EditorSelection, FactoryState, ProjectWorkflowsOverview,
-    RecentRunStatus, RunDetailTab, RunExecutionState, RunOutcomeDot, SkillDef, StepTypeKind,
-    ValidationReport, WorkflowDef, WorkflowEditorDocument, WorkflowNodeDef, WorkflowRecentRun,
-    WorkflowRunViewData, WorkflowTemplateKind, WorkflowTriggersDef, WorkflowsFilter, WorkflowsSort,
-    sync_project_workflows_from_catalog,
+    AgentDef, AgentTaskStepDef, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, CatalogLoadOptions,
+    CompositeDef, DefinitionOrigin, DeployWatchEntry, DryRunExecutor, EditorSelection,
+    FactoryState, ProjectWorkflowsOverview, RecentRunStatus, RunDetailTab, RunExecutionState,
+    RunOutcomeDot, SkillDef, StepTypeKind, ValidationReport, WorkflowDef, WorkflowEditorDocument,
+    WorkflowNodeDef, WorkflowRecentRun, WorkflowRunViewData, WorkflowTemplateKind,
+    WorkflowTriggersDef, WorkflowsFilter, WorkflowsSort, sync_project_workflows_from_catalog,
 };
 use secrecy::{ExposeSecret, SecretString};
 
@@ -3423,9 +3423,18 @@ pub fn edit_active_workflow() {
             .find(|w| w.name.eq_ignore_ascii_case(&workflow_name));
         let key = if let Some(entry) = overview_entry {
             let wf_id = entry.id.clone();
-            let key = (project.clone(), wf_id);
+            let key = (project.clone(), wf_id.clone());
+            // A real project's workflow opens from its definition, as it does from the Workflows
+            // page, so saving writes it back to the file it came from.
+            let catalog = if demo { None } else { s.catalogs.get(&project) };
             s.workflow_editors.entry(key.clone()).or_insert_with(|| {
-                WorkflowEditorDocument::from_overview_entry_with_demo(&project, &entry, demo)
+                if let Some(cat) = catalog
+                    && let Some(wf_def) = cat.resolve_workflow(&wf_id)
+                {
+                    WorkflowEditorDocument::from_workflow_def(&project, wf_def, cat)
+                } else {
+                    WorkflowEditorDocument::from_overview_entry_with_demo(&project, &entry, demo)
+                }
             });
             key
         } else {
@@ -11301,7 +11310,8 @@ pub fn delete_overview_workflow(id: &str) {
             && let Some(project_root) = s.project_root_by_name(&project)
         {
             let catalog = s.active_catalog_clone();
-            if let Some(wf) = catalog.resolve_workflow(&id_owned)
+            let workflow = catalog.resolve_workflow(&id_owned);
+            if let Some(wf) = workflow
                 && wf.origin.is_read_only()
             {
                 s.status_message = Some(format!(
@@ -11312,20 +11322,34 @@ pub fn delete_overview_workflow(id: &str) {
                 s.workflows_more_menu_open = false;
                 return;
             }
-            match BrukCatalog::delete_project_workflow(&project_root, &id_owned) {
+            // The file the workflow was loaded from, whatever it's named.
+            let deleted = match workflow {
+                Some(wf) => BrukCatalog::delete_project_workflow(&project_root, wf),
+                None => Ok(false),
+            };
+            match deleted {
                 Ok(true) => {
                     s.workflow_editors
                         .remove(&(project.clone(), id_owned.clone()));
                     s.reload_catalog_for_project(&project);
                     s.workflows_more_menu_open = false;
-                    let reverted = s
+                    let remaining = s
                         .active_catalog_clone()
                         .resolve_workflow(&id_owned)
-                        .map(|wf| wf.origin.badge_label());
-                    s.status_message = Some(match reverted {
-                        Some(layer) => format!(
-                            "Removed project override for '{id_owned}' (reverted to {layer})"
+                        .map(|wf| wf.origin.clone());
+                    s.status_message = Some(match remaining {
+                        Some(origin) if origin.is_read_only() => format!(
+                            "Removed project override for '{id_owned}' (reverted to {})",
+                            origin.badge_label()
                         ),
+                        // Another file in the project used the same id.
+                        Some(origin) => {
+                            let other = origin
+                                .display_path(BRUK_WORKFLOWS_SUBDIR, &format!("{id_owned}.yaml"));
+                            format!(
+                                "Deleted a file for workflow '{id_owned}'; {other} still defines it"
+                            )
+                        }
                         None => {
                             format!("Deleted workflow '{id_owned}' from .agents/bruk/workflows/")
                         }
@@ -11737,22 +11761,23 @@ pub fn save_workflow_editor() {
                 .is_some_and(DefinitionOrigin::is_read_only);
             match BrukCatalog::save_project_workflow(&project_root, &wf_def) {
                 Ok(saved_path) => {
-                    let doc = s.ensure_workflow_editor_mut();
-                    doc.origin = Some(DefinitionOrigin::Project {
+                    let origin = DefinitionOrigin::Project {
                         file_path: saved_path,
-                    });
+                    };
+                    let wf_id = wf_def.id.clone();
+                    let saved_to =
+                        origin.display_path(BRUK_WORKFLOWS_SUBDIR, &format!("{wf_id}.yaml"));
+                    let doc = s.ensure_workflow_editor_mut();
+                    doc.origin = Some(origin);
                     doc.mark_saved();
                     let wf_name = doc.workflow_name.clone();
-                    let wf_id = wf_def.id.clone();
                     s.reload_catalog_for_project(&project);
                     s.workflows_selected_id = Some(wf_id.clone());
                     s.workflow_editor_validation = None;
                     s.status_message = Some(if was_copy_on_edit {
-                        format!(
-                            "Saved project override '{wf_name}' to .agents/bruk/workflows/{wf_id}.yaml"
-                        )
+                        format!("Saved project override '{wf_name}' to {saved_to}")
                     } else {
-                        format!("Saved '{wf_name}' to .agents/bruk/workflows/{wf_id}.yaml")
+                        format!("Saved '{wf_name}' to {saved_to}")
                     });
                 }
                 Err(err) => {

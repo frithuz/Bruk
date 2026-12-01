@@ -181,7 +181,17 @@ impl DefinitionOrigin {
     }
 
     /// Relative display path for project settings & inspector footers.
+    ///
+    /// A definition loaded from a file shows that file's name; `file_name` stands in for a
+    /// built-in, or a definition that has no file yet.
     pub fn display_path(&self, kind_subdir: &str, file_name: &str) -> String {
+        let file_name = match self {
+            Self::BuiltIn => None,
+            Self::Module { file_path, .. } | Self::Project { file_path } => {
+                file_path.file_name().and_then(|name| name.to_str())
+            }
+        }
+        .unwrap_or(file_name);
         match self {
             Self::BuiltIn => format!("builtin/{kind_subdir}/{file_name}"),
             Self::Module { name, .. } => format!("{name}/{kind_subdir}/{file_name}"),
@@ -1236,6 +1246,11 @@ impl BrukCatalog {
 
         // Workflows: `<root>/workflows/*.yaml` or `*.yml`
         let workflows_dir = root.join(BRUK_WORKFLOWS_SUBDIR);
+        // The files that define each workflow id in this layer, in load order. A later file
+        // replaces an earlier one with the same id, so an id that more than one file uses is
+        // reported. Replacing a workflow from an earlier layer is how overrides work, so that
+        // isn't.
+        let mut workflow_files: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
         for file_path in sorted_files_with_extensions(&workflows_dir, &["yaml", "yml"]) {
             let fallback_id = file_stem_or_empty(&file_path);
             let display = file_path.display().to_string();
@@ -1246,7 +1261,14 @@ impl BrukCatalog {
                     make_origin(file_path.clone()),
                     &display,
                 ) {
-                    Ok(workflow) => self.insert_workflow(workflow),
+                    Ok(workflow) => {
+                        workflow_files
+                            .entry(workflow.id.clone())
+                            .or_insert_with(|| (workflow.canonical_id(), Vec::new()))
+                            .1
+                            .push(display);
+                        self.insert_workflow(workflow);
+                    }
                     Err(err) => self.load_diagnostics.push(CatalogDiagnostic {
                         severity: DiagnosticSeverity::Error,
                         subject: display,
@@ -1259,6 +1281,25 @@ impl BrukCatalog {
                     message: format!("Could not read workflow file: {err}"),
                 }),
             }
+        }
+        for (id, (canonical, files)) in workflow_files {
+            // Only an id that more than one file uses.
+            let [_, .., loaded] = files.as_slice() else {
+                continue;
+            };
+            log::warn!(
+                "catalog.duplicate_workflow_id id={id:?} loaded={loaded} files={}",
+                files.len()
+            );
+            self.load_diagnostics.push(CatalogDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                subject: canonical,
+                message: format!(
+                    "Workflow id '{id}' is used by more than one file: {}. Bruk loads {loaded} and \
+                     ignores the others; give each workflow its own id.",
+                    files.join(", ")
+                ),
+            });
         }
     }
 
@@ -1793,7 +1834,9 @@ impl BrukCatalog {
         }
     }
 
-    /// Writes a workflow YAML file into `<project_root>/.agents/bruk/workflows/<id>.yaml`.
+    /// Writes a workflow YAML file into `<project_root>/.agents/bruk/workflows/`: back to the
+    /// project file it was loaded from, or to `<id>.yaml` for a new workflow or a project
+    /// override of a built-in or definition pack workflow.
     pub fn save_project_workflow(
         project_root: impl AsRef<Path>,
         workflow: &WorkflowDef,
@@ -1802,15 +1845,13 @@ impl BrukCatalog {
         // A file the catalog would refuse to load isn't written.
         check_step_ids(&workflow.nodes)?;
         check_shell_steps(&workflow.nodes)?;
-        let dir = project_root
-            .as_ref()
-            .join(BRUK_CONFIG_DIR)
-            .join(BRUK_WORKFLOWS_SUBDIR);
+        let dir = project_workflows_dir(project_root.as_ref());
         fs::create_dir_all(&dir).map_err(|source| CatalogError::WriteFile {
             path: dir.clone(),
             source,
         })?;
-        let file_path = dir.join(format!("{}.yaml", workflow.id));
+        let file_path = project_workflow_file(&dir, &workflow.origin)
+            .unwrap_or_else(|| dir.join(format!("{}.yaml", workflow.id)));
         let yaml = workflow.to_yaml()?;
         fs::write(&file_path, yaml).map_err(|source| CatalogError::WriteFile {
             path: file_path.clone(),
@@ -1824,34 +1865,30 @@ impl BrukCatalog {
         Ok(file_path)
     }
 
-    /// Removes a project-local workflow file `<project_root>/.agents/bruk/workflows/<id>.yaml`.
+    /// Removes the file in `<project_root>/.agents/bruk/workflows/` that `workflow` was loaded
+    /// from. Returns `false`, removing nothing, when it isn't one of the project's workflow files
+    /// or the file is already gone.
     pub fn delete_project_workflow(
         project_root: impl AsRef<Path>,
-        workflow_id: &str,
+        workflow: &WorkflowDef,
     ) -> Result<bool, CatalogError> {
-        validate_identifier(workflow_id)?;
-        let dir = project_root
-            .as_ref()
-            .join(BRUK_CONFIG_DIR)
-            .join(BRUK_WORKFLOWS_SUBDIR);
-        let mut removed = false;
-        for ext in ["yaml", "yml"] {
-            let file_path = dir.join(format!("{workflow_id}.{ext}"));
-            if file_path.is_file() {
-                fs::remove_file(&file_path).map_err(|source| CatalogError::WriteFile {
-                    path: file_path,
-                    source,
-                })?;
-                removed = true;
-            }
+        let dir = project_workflows_dir(project_root.as_ref());
+        let Some(file_path) = project_workflow_file(&dir, &workflow.origin) else {
+            return Ok(false);
+        };
+        if !file_path.is_file() {
+            return Ok(false);
         }
-        if removed {
-            log::info!(
-                "catalog.workflow_deleted id={workflow_id:?} dir={}",
-                dir.display()
-            );
-        }
-        Ok(removed)
+        fs::remove_file(&file_path).map_err(|source| CatalogError::WriteFile {
+            path: file_path.clone(),
+            source,
+        })?;
+        log::info!(
+            "catalog.workflow_deleted id={:?} path={}",
+            workflow.id,
+            file_path.display()
+        );
+        Ok(true)
     }
 
     /// Writes an agent Markdown file into `<project_root>/.agents/bruk/agents/<id>.md`.
@@ -1876,6 +1913,28 @@ impl BrukCatalog {
         })?;
         Ok(file_path)
     }
+}
+
+/// `<project_root>/.agents/bruk/workflows`, where the project's own workflows live.
+fn project_workflows_dir(project_root: &Path) -> PathBuf {
+    project_root
+        .join(BRUK_CONFIG_DIR)
+        .join(BRUK_WORKFLOWS_SUBDIR)
+}
+
+/// The file a workflow from `origin` was loaded from, when it's one of the workflow files the
+/// catalog reads from `dir`; `None` for a built-in or definition pack workflow, or a path that
+/// points anywhere else.
+fn project_workflow_file(dir: &Path, origin: &DefinitionOrigin) -> Option<PathBuf> {
+    let DefinitionOrigin::Project { file_path } = origin else {
+        return None;
+    };
+    let is_workflow_file = file_path.parent() == Some(dir)
+        && file_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+    is_workflow_file.then(|| file_path.clone())
 }
 
 /// Refuses a workflow or composite with a step, inside loops and their fallbacks too, whose id
@@ -2547,9 +2606,221 @@ mod tests {
         assert_eq!(loaded.nodes.len(), 2);
         assert!(matches!(loaded.origin, DefinitionOrigin::Project { .. }));
 
-        assert!(BrukCatalog::delete_project_workflow(&project, "audit-repo").unwrap());
+        assert!(BrukCatalog::delete_project_workflow(&project, loaded).unwrap());
         let reloaded = BrukCatalog::load_for_project(&project);
         assert!(reloaded.resolve_workflow("audit-repo").is_none());
+    }
+
+    const SHIP_WORKFLOW_YAML: &str = "id: ship\nname: Ship\nnodes:\n  - kind: shell_command\n    id: test\n    name: Test\n    command: cargo test\n";
+
+    #[test]
+    fn a_workflow_is_saved_back_to_the_file_it_was_loaded_from() {
+        let temp = TempDir::new().unwrap();
+        let workflows = temp
+            .path()
+            .join(BRUK_CONFIG_DIR)
+            .join(BRUK_WORKFLOWS_SUBDIR);
+        fs::create_dir_all(&workflows).unwrap();
+        let source = workflows.join("release.yml");
+        fs::write(&source, SHIP_WORKFLOW_YAML).unwrap();
+        let catalog = BrukCatalog::load_for_project(temp.path());
+        let mut workflow = catalog.resolve_workflow("ship").unwrap().clone();
+        workflow.name = "Ship it".to_owned();
+
+        let saved = BrukCatalog::save_project_workflow(temp.path(), &workflow).unwrap();
+
+        assert_eq!(saved, source);
+        assert!(!workflows.join("ship.yaml").exists());
+        let reloaded = BrukCatalog::load_for_project(temp.path());
+        assert_eq!(reloaded.load_diagnostics, []);
+        let ship = reloaded.resolve_workflow("ship").unwrap();
+        assert_eq!(ship.name, "Ship it");
+        assert_eq!(
+            ship.origin,
+            DefinitionOrigin::Project {
+                file_path: source.clone()
+            }
+        );
+        assert_eq!(
+            ship.origin.display_path(BRUK_WORKFLOWS_SUBDIR, "ship.yaml"),
+            ".agents/bruk/workflows/release.yml"
+        );
+    }
+
+    #[test]
+    fn deleting_a_workflow_removes_the_file_it_was_loaded_from() {
+        let temp = TempDir::new().unwrap();
+        let workflows = temp
+            .path()
+            .join(BRUK_CONFIG_DIR)
+            .join(BRUK_WORKFLOWS_SUBDIR);
+        fs::create_dir_all(&workflows).unwrap();
+        fs::write(workflows.join("release.yaml"), SHIP_WORKFLOW_YAML).unwrap();
+        let catalog = BrukCatalog::load_for_project(temp.path());
+
+        let builtin = catalog.resolve_workflow("fix-issue").unwrap();
+        assert!(!BrukCatalog::delete_project_workflow(temp.path(), builtin).unwrap());
+        let ship = catalog.resolve_workflow("ship").unwrap();
+        assert!(BrukCatalog::delete_project_workflow(temp.path(), ship).unwrap());
+
+        assert!(!workflows.join("release.yaml").exists());
+        assert!(
+            BrukCatalog::load_for_project(temp.path())
+                .resolve_workflow("ship")
+                .is_none()
+        );
+        assert!(!BrukCatalog::delete_project_workflow(temp.path(), ship).unwrap());
+    }
+
+    #[test]
+    fn a_workflow_from_a_file_outside_the_project_workflows_is_neither_written_nor_deleted_there() {
+        let temp = TempDir::new().unwrap();
+        let project = temp.path().join("repo");
+        let elsewhere = temp.path().join("elsewhere.yaml");
+        fs::write(&elsewhere, SHIP_WORKFLOW_YAML).unwrap();
+        let mut workflow = WorkflowDef::parse_yaml(
+            "ship",
+            SHIP_WORKFLOW_YAML,
+            DefinitionOrigin::Project {
+                file_path: elsewhere.clone(),
+            },
+            "elsewhere.yaml",
+        )
+        .unwrap();
+        workflow.name = "Ship it".to_owned();
+
+        assert!(!BrukCatalog::delete_project_workflow(&project, &workflow).unwrap());
+        let saved = BrukCatalog::save_project_workflow(&project, &workflow).unwrap();
+
+        assert_eq!(
+            saved,
+            project
+                .join(BRUK_CONFIG_DIR)
+                .join(BRUK_WORKFLOWS_SUBDIR)
+                .join("ship.yaml")
+        );
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), SHIP_WORKFLOW_YAML);
+    }
+
+    #[test]
+    fn two_files_in_one_layer_with_the_same_workflow_id_are_reported() {
+        let temp = TempDir::new().unwrap();
+        let project = temp.path().join("repo");
+        let module_dir = temp.path().join("acme-module");
+        let module_workflows = module_dir.join(BRUK_WORKFLOWS_SUBDIR);
+        let project_bruk = project.join(BRUK_CONFIG_DIR);
+        let project_workflows = project_bruk.join(BRUK_WORKFLOWS_SUBDIR);
+        fs::create_dir_all(&module_workflows).unwrap();
+        fs::create_dir_all(&project_workflows).unwrap();
+        fs::write(
+            project_bruk.join(BRUK_MANIFEST_FILE),
+            format!(
+                "schema_version: 1\nmodules:\n  - name: acme\n    source:\n      path: {}\n",
+                module_dir.display()
+            ),
+        )
+        .unwrap();
+        // The definition pack and the project each override the built-in `fix-issue` and define
+        // `ship` once, which is how layers work.
+        let fix_issue = "id: fix-issue\nname: Fix\nnodes:\n  - kind: shell_command\n    id: test\n    name: Test\n    command: cargo test\n";
+        fs::write(module_workflows.join("fix-issue.yaml"), fix_issue).unwrap();
+        fs::write(project_workflows.join("fix-issue.yaml"), fix_issue).unwrap();
+        fs::write(module_workflows.join("ship.yaml"), SHIP_WORKFLOW_YAML).unwrap();
+        // Two project files use `ship` too.
+        fs::write(project_workflows.join("deploy.yaml"), SHIP_WORKFLOW_YAML).unwrap();
+        fs::write(
+            project_workflows.join("ship.yml"),
+            SHIP_WORKFLOW_YAML.replace("name: Ship", "name: Ship from yml"),
+        )
+        .unwrap();
+        // Two definition pack files use `release`.
+        let release = "id: release\nname: Release\nnodes:\n  - kind: shell_command\n    id: tag\n    name: Tag\n    command: git tag\n";
+        fs::write(module_workflows.join("release.yaml"), release).unwrap();
+        fs::write(module_workflows.join("tag.yaml"), release).unwrap();
+
+        let catalog = BrukCatalog::load_for_project(&project);
+
+        let duplicates: Vec<_> = catalog
+            .load_diagnostics
+            .iter()
+            .map(|d| (d.severity, d.subject.as_str(), d.message.as_str()))
+            .collect();
+        let deploy = project_workflows.join("deploy.yaml");
+        let ship_yml = project_workflows.join("ship.yml");
+        let release_yaml = module_workflows.join("release.yaml");
+        let tag_yaml = module_workflows.join("tag.yaml");
+        assert_eq!(
+            duplicates,
+            [
+                (
+                    DiagnosticSeverity::Warning,
+                    "acme/release",
+                    format!(
+                        "Workflow id 'release' is used by more than one file: {}, {}. Bruk loads {} \
+                         and ignores the others; give each workflow its own id.",
+                        release_yaml.display(),
+                        tag_yaml.display(),
+                        tag_yaml.display()
+                    )
+                    .as_str()
+                ),
+                (
+                    DiagnosticSeverity::Warning,
+                    "project/ship",
+                    format!(
+                        "Workflow id 'ship' is used by more than one file: {}, {}. Bruk loads {} \
+                         and ignores the others; give each workflow its own id.",
+                        deploy.display(),
+                        ship_yml.display(),
+                        ship_yml.display()
+                    )
+                    .as_str()
+                ),
+            ]
+        );
+        assert_eq!(
+            catalog.resolve_workflow("ship").unwrap().name,
+            "Ship from yml"
+        );
+        assert_eq!(
+            catalog
+                .resolve_workflow("fix-issue")
+                .unwrap()
+                .canonical_id(),
+            "project/fix-issue"
+        );
+    }
+
+    #[test]
+    fn a_definitions_display_path_names_the_file_it_was_loaded_from() {
+        let project = DefinitionOrigin::Project {
+            file_path: PathBuf::from("/repo/.agents/bruk/workflows/release.yml"),
+        };
+        let module = DefinitionOrigin::Module {
+            name: "acme".to_owned(),
+            source: "../acme".to_owned(),
+            file_path: PathBuf::from("/acme/workflows/deploy.yaml"),
+        };
+        let unsaved = DefinitionOrigin::Project {
+            file_path: PathBuf::new(),
+        };
+
+        assert_eq!(
+            project.display_path("workflows", "ship.yaml"),
+            ".agents/bruk/workflows/release.yml"
+        );
+        assert_eq!(
+            module.display_path("workflows", "ship.yaml"),
+            "acme/workflows/deploy.yaml"
+        );
+        assert_eq!(
+            unsaved.display_path("workflows", "ship.yaml"),
+            ".agents/bruk/workflows/ship.yaml"
+        );
+        assert_eq!(
+            DefinitionOrigin::BuiltIn.display_path("workflows", "ship.yaml"),
+            "builtin/workflows/ship.yaml"
+        );
     }
 
     #[test]

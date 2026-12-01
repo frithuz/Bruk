@@ -1412,6 +1412,83 @@ fn real_project_loads_layered_agents_bruk_catalog_and_copy_on_edit_saves_yaml() 
 }
 
 #[test]
+fn a_project_workflow_is_saved_and_deleted_by_the_file_it_was_loaded_from() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("release-repo");
+    let workflows = repo_dir.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    // The file isn't named after the workflow's id.
+    let source = workflows.join("release.yml");
+    std::fs::write(
+        &source,
+        "id: ship\nname: Ship\ndescription: Runs one shell step\ntriggers:\n  work_queue: false\n  ad_hoc: true\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "--quiet", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "init"]);
+
+    let mut app = start_with_db(db_path);
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "release-repo").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'release-repo'").unwrap();
+
+    // The Workflows page names the file the workflow came from.
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("Ship").unwrap();
+    app.press("id:wfo-row-ship").unwrap();
+    app.wait_for(".agents/bruk/workflows/release.yml").unwrap();
+
+    // Run it, then edit it from its run and save: the edit goes back to `release.yml`.
+    app.press("id:wfo-inspector-adhoc").unwrap();
+    app.wait_for("id:wfo-adhoc-input").unwrap();
+    app.type_text("id:wfo-adhoc-input", "Ship it").unwrap();
+    app.press("id:wfo-adhoc-start").unwrap();
+    app.wait_for("Completed 'Ship' (1 step)").unwrap();
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.press("id:wfo-row-ship").unwrap();
+    app.press("id:wfo-recent-run-1").unwrap();
+    app.press("role:button[Edit Workflow]").unwrap();
+    app.wait_for("id:wfe-origin-badge").unwrap();
+    app.press("id:wfe-header-save").unwrap();
+    app.wait_for("Saved 'Ship' to .agents/bruk/workflows/release.yml")
+        .unwrap();
+    assert!(source.is_file());
+    assert!(!workflows.join("ship.yaml").exists());
+
+    // Deleting it removes `release.yml`.
+    app.press("id:wfe-header-back").unwrap();
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.press("id:wfo-row-ship").unwrap();
+    app.press("id:wfo-inspector-more").unwrap();
+    app.press("id:wfo-action-delete").unwrap();
+    app.wait_for("Deleted workflow 'ship' from .agents/bruk/workflows/")
+        .unwrap();
+    assert!(!source.exists());
+}
+
+#[test]
 fn real_workflow_run_executes_shell_and_approval_gate_via_inbox_and_persists_to_sqlite() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
