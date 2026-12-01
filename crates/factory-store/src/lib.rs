@@ -2702,6 +2702,11 @@ pub fn clone_and_register_project() {
             "" => source.suggested_name.clone(),
             typed => typed.to_owned(),
         };
+        // Checked before cloning, so a taken name doesn't leave a clone no project uses.
+        if let Err(message) = s.check_new_project_name(&name) {
+            s.registration_error = Some(message);
+            return;
+        }
         let destination = s
             .preferences
             .general
@@ -2836,6 +2841,11 @@ pub fn create_local_repository_project() {
         let name = s.create_name_input.trim().to_owned();
         if name.is_empty() {
             s.registration_error = Some("enter a project name".to_owned());
+            return;
+        }
+        // Checked before creating, so a taken name doesn't leave a repository no project uses.
+        if let Err(message) = s.check_new_project_name(&name) {
+            s.registration_error = Some(message);
             return;
         }
         let default_projects_dir = match s.home.as_ref().and(s.projects_dir()) {
@@ -3610,17 +3620,30 @@ pub fn register_project(name: &str, path: &str) -> bool {
 
 fn register_project_with_branch(name: &str, path: &str, default_branch: &str) -> bool {
     let mut created = false;
-    state().update(|s| {
-        let Some(db_arc) = s.db.as_ref() else {
-            s.registration_error = Some("SQLite database is not available.".to_owned());
-            return;
+    state().update(|s| created = s.register_project_with_branch(name, path, default_branch));
+    created
+}
+
+impl AppState {
+    /// Persists a new project in SQLite and adds it to the state, selected, with fresh
+    /// settings, queue and workflows. False, with the reason in `registration_error`, when it
+    /// can't be registered.
+    fn register_project_with_branch(
+        &mut self,
+        name: &str,
+        path: &str,
+        default_branch: &str,
+    ) -> bool {
+        let Some(db_arc) = self.db.as_ref() else {
+            self.registration_error = Some("SQLite database is not available.".to_owned());
+            return false;
         };
 
         let result = match db_arc.lock() {
             Ok(db) => db.register_project(name, path, default_branch, ""),
             Err(_) => {
-                s.registration_error = Some("SQLite database lock poisoned.".to_owned());
-                return;
+                self.registration_error = Some("SQLite database lock poisoned.".to_owned());
+                return false;
             }
         };
 
@@ -3630,13 +3653,24 @@ fn register_project_with_branch(name: &str, path: &str, default_branch: &str) ->
                 let saved_name = project.name.clone();
                 let saved_path = project.root_path.display().to_string();
                 let saved_branch = project.default_branch.clone();
-                let demo = s.demo_mode;
-                if s.using_sample_projects {
-                    s.factory = FactoryState::with_projects(vec![project]);
-                    s.using_sample_projects = false;
-                    s.expanded_projects.clear();
+                let demo = self.demo_mode;
+                if self.using_sample_projects {
+                    // Demo Mode's sample projects go, and with them everything kept for them by
+                    // name, so none of it passes to a real project of the same name.
+                    let sample_names: Vec<String> = self
+                        .factory
+                        .projects()
+                        .iter()
+                        .map(|p| p.name.clone())
+                        .collect();
+                    for sample in &sample_names {
+                        self.forget_project_state(sample);
+                    }
+                    self.factory = FactoryState::with_projects(vec![project]);
+                    self.using_sample_projects = false;
+                    self.expanded_projects.clear();
                 } else {
-                    s.factory.insert_project(project);
+                    self.factory.insert_project(project);
                 }
                 let (initial_settings, initial_catalog) = if demo {
                     (
@@ -3648,14 +3682,14 @@ fn register_project_with_branch(name: &str, path: &str, default_branch: &str) ->
                     if let Some(detected) = detect_git_remote_info(Path::new(&saved_path)) {
                         clean.apply_detected_git_remote(&detected);
                     }
-                    let catalog = load_catalog(s.home.as_ref(), Path::new(&saved_path));
+                    let catalog = load_catalog(self.home.as_ref(), Path::new(&saved_path));
                     sync_project_workflows_from_catalog(&mut clean, &catalog);
                     (clean, Some(catalog))
                 };
                 if !demo
                     && (!initial_settings.github_repo.trim().is_empty()
                         || !initial_settings.git_remote.trim().is_empty())
-                    && let Some(db_arc) = s.db.as_ref()
+                    && let Some(db_arc) = self.db.as_ref()
                     && let Ok(db) = db_arc.lock()
                     && let Err(err) = db.save_project_settings(id, &initial_settings)
                 {
@@ -3675,7 +3709,7 @@ fn register_project_with_branch(name: &str, path: &str, default_branch: &str) ->
                 };
                 if !demo
                     && !initial_queue.repo_slug.trim().is_empty()
-                    && let Some(db_arc) = s.db.as_ref()
+                    && let Some(db_arc) = self.db.as_ref()
                     && let Ok(db) = db_arc.lock()
                     && let Err(err) = db.save_project_work_queue(id, &initial_queue)
                 {
@@ -3684,33 +3718,32 @@ fn register_project_with_branch(name: &str, path: &str, default_branch: &str) ->
                         "db.save_work_queue_failed project_id={id} project={saved_name:?} err={err}"
                     );
                 }
-                s.work_queues
-                    .entry(saved_name.clone())
-                    .or_insert(initial_queue);
+                self.work_queues.insert(saved_name.clone(), initial_queue);
                 if let Some(catalog) = initial_catalog {
-                    s.workflows_overviews.insert(
+                    self.workflows_overviews.insert(
                         saved_name.clone(),
                         ProjectWorkflowsOverview::from_catalog(&saved_name, &catalog),
                     );
-                    s.catalogs.insert(saved_name.clone(), catalog);
+                    self.catalogs.insert(saved_name.clone(), catalog);
                 } else {
-                    s.workflows_overviews
-                        .entry(saved_name.clone())
-                        .or_insert_with(|| ProjectWorkflowsOverview::for_project(&saved_name));
+                    self.catalogs.remove(&saved_name);
+                    self.workflows_overviews.insert(
+                        saved_name.clone(),
+                        ProjectWorkflowsOverview::for_project(&saved_name),
+                    );
                 }
-                s.project_settings
-                    .entry(saved_name.clone())
-                    .or_insert(initial_settings);
-                s.selected_project = Some(id);
-                s.expanded_projects.insert(id);
-                s.selected_run = None;
-                s.work_queue_selected_issue = None;
-                s.workflows_selected_id = None;
-                s.sync_selected_issue_for_active_project();
-                s.sync_selected_workflow_overview_for_active_project();
-                s.registration_error = None;
-                s.status_message = Some(format!("Registered project '{saved_name}'"));
-                created = true;
+                self.project_settings
+                    .insert(saved_name.clone(), initial_settings);
+                self.selected_project = Some(id);
+                self.expanded_projects.insert(id);
+                self.selected_run = None;
+                self.work_queue_selected_issue = None;
+                self.workflows_selected_id = None;
+                self.sync_selected_issue_for_active_project();
+                self.sync_selected_workflow_overview_for_active_project();
+                self.registration_error = None;
+                self.status_message = Some(format!("Registered project '{saved_name}'"));
+                true
             }
             Err(err) => {
                 let message = err.to_string();
@@ -3718,25 +3751,56 @@ fn register_project_with_branch(name: &str, path: &str, default_branch: &str) ->
                     target: "bruk::projects",
                     "project.register_failed name={name:?} path={path} err={message}"
                 );
-                s.registration_error = Some(message.clone());
-                s.status_message = Some(message);
+                self.registration_error = Some(message.clone());
+                self.status_message = Some(message);
+                false
             }
         }
-    });
-    created
+    }
+
+    /// Whether a tracked project already has `name` (project names are unique, ignoring case).
+    /// Demo Mode's sample projects don't count: the first real project replaces them.
+    fn project_name_taken(&self, name: &str) -> bool {
+        let name = name.trim();
+        !self.using_sample_projects
+            && self
+                .factory
+                .projects()
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Refuses a name a tracked project has, before anything is cloned or created for it.
+    fn check_new_project_name(&self, name: &str) -> Result<(), String> {
+        if self.project_name_taken(name) {
+            Err(StorageError::DuplicateProjectName(name.trim().to_owned()).to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Drops what is kept for a project by name, for a project removed, or one that isn't
+    /// there any more (Demo Mode's samples), so a project added later under the name starts
+    /// fresh.
+    fn forget_project_state(&mut self, name: &str) {
+        self.project_settings.remove(name);
+        self.work_queues.remove(name);
+        self.catalogs.remove(name);
+        self.workflows_overviews.remove(name);
+        self.workflow_editors
+            .retain(|(project, _), _| project != name);
+        self.workflow_runs_detail
+            .retain(|(project, _), _| project != name);
+        self.workflow_run_slots
+            .retain(|(project, _), _| project != name);
+    }
 }
 
 /// `wanted`, or `wanted (2)`, `wanted (3)`, … when a project already uses that name (project
 /// names are unique, ignoring case).
 fn unused_project_name(wanted: &str) -> String {
     state().with_untracked(|s| {
-        let taken = |candidate: &str| {
-            !s.using_sample_projects
-                && s.factory
-                    .projects()
-                    .iter()
-                    .any(|p| p.name.eq_ignore_ascii_case(candidate))
-        };
+        let taken = |candidate: &str| s.project_name_taken(candidate);
         if !taken(wanted) {
             return wanted.to_owned();
         }
@@ -3810,15 +3874,7 @@ pub fn remove_project(id: ProjectId) {
         s.factory.remove_project(id);
         // Per-project state is kept by name; a project added later under this name starts fresh.
         if let Some(name) = project_name.as_deref() {
-            s.project_settings.remove(name);
-            s.work_queues.remove(name);
-            s.catalogs.remove(name);
-            s.workflows_overviews.remove(name);
-            s.workflow_editors.retain(|(project, _), _| project != name);
-            s.workflow_runs_detail
-                .retain(|(project, _), _| project != name);
-            s.workflow_run_slots
-                .retain(|(project, _), _| project != name);
+            s.forget_project_state(name);
         }
         let removed_chats: Vec<String> = s
             .chat_sessions
@@ -4511,6 +4567,7 @@ impl AppState {
             session.worktree = Some(ChatWorktree {
                 path: worktree_dir,
                 branch: chat_worktree_branch(&branch_prefix, &session.title, &chat_id),
+                pruned: false,
             });
         }
         session.apply_event(&ChatEvent::TurnStarted, now);
@@ -5311,9 +5368,18 @@ pub fn add_chat_attachment_uris(uris: &[String]) {
     }
 }
 
-/// Attaches pasted bytes (a screenshot) by saving them to a file of their own first.
+/// Attaches pasted bytes (a screenshot) by saving them to a file of their own first. Bytes
+/// larger than an attachment may be aren't saved at all.
 pub fn add_pasted_chat_attachment(name: &str, data: &[u8]) {
-    let dir = std::env::temp_dir().join("bruk-pasted");
+    let dir = pasted_attachments_dir();
+    let now = current_unix_seconds();
+    let waiting: Vec<std::path::PathBuf> = state().with_untracked(|s| {
+        s.chat_pending_attachments
+            .iter()
+            .map(|a| a.path.clone())
+            .collect()
+    });
+    remove_stale_pasted_attachments(&dir, now, &waiting);
     let seq = chat_registry()
         .lock()
         .map(|mut reg| {
@@ -5321,28 +5387,102 @@ pub fn add_pasted_chat_attachment(name: &str, data: &[u8]) {
             reg.seq
         })
         .unwrap_or(0);
+    let path = match save_pasted_attachment(&dir, name, data, now, seq) {
+        Ok(path) => path,
+        Err(message) => {
+            set_status_message(message);
+            return;
+        }
+    };
+    add_chat_attachments(vec![path.clone()]);
+    // One that couldn't be attached after all isn't kept.
+    if !state().with_untracked(|s| s.chat_pending_attachments.iter().any(|a| a.path == path)) {
+        remove_pasted_attachment(&dir, &path);
+    }
+}
+
+/// Where pasted bytes wait as files until the message they go with copies them into its chat.
+fn pasted_attachments_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("bruk-pasted")
+}
+
+/// How long a pasted file no message took is kept: a paste left in the composer, or one from
+/// a Bruk that quit before sending it.
+const PASTED_ATTACHMENT_MAX_AGE_SECS: i64 = 24 * 60 * 60;
+
+/// Saves pasted bytes as `dir/<now>-<seq>/<name>` (a folder of its own keeps the file's name,
+/// which the chat shows), unless there are more of them than an attachment may have.
+fn save_pasted_attachment(
+    dir: &std::path::Path,
+    name: &str,
+    data: &[u8],
+    now: i64,
+    seq: u64,
+) -> Result<std::path::PathBuf, String> {
     let name = std::path::Path::new(name)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| "pasted".to_owned());
-    // Its own folder keeps the file's name, which the chat shows.
-    let path = dir
-        .join(format!("{}-{seq}", current_unix_seconds()))
-        .join(&name);
-    let written = path
-        .parent()
-        .map(std::fs::create_dir_all)
-        .unwrap_or(Ok(()))
-        .and_then(|_| std::fs::write(&path, data));
-    match written {
-        Ok(()) => add_chat_attachments(vec![path]),
-        Err(err) => set_status_message(format!("Couldn't attach the pasted {name}: {err}")),
+    if data.len() as u64 > CHAT_ATTACHMENT_MAX_BYTES {
+        return Err(format!(
+            "Couldn't attach: the pasted {name} is larger than {}.",
+            format_bytes(CHAT_ATTACHMENT_MAX_BYTES)
+        ));
+    }
+    let folder = dir.join(format!("{now}-{seq}"));
+    let path = folder.join(&name);
+    std::fs::create_dir_all(&folder)
+        .and_then(|()| std::fs::write(&path, data))
+        .map_err(|err| {
+            let _ = std::fs::remove_dir_all(&folder);
+            format!("Couldn't attach the pasted {name}: {err}")
+        })?;
+    Ok(path)
+}
+
+/// Deletes a pasted file once nothing needs it (taken out of the composer, or copied into its
+/// chat), with the folder it was saved in. Files anywhere else are left alone.
+fn remove_pasted_attachment(dir: &std::path::Path, path: &std::path::Path) {
+    if let Some(folder) = path.parent()
+        && folder.parent() == Some(dir)
+        && let Err(err) = std::fs::remove_dir_all(folder)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!(
+            target: "bruk::chat",
+            "chat.pasted_attachment.remove_failed path={} err={err}",
+            folder.display()
+        );
+    }
+}
+
+/// Deletes the pasted files saved more than a day before `now`, except those in `waiting`.
+fn remove_stale_pasted_attachments(
+    dir: &std::path::Path,
+    now: i64,
+    waiting: &[std::path::PathBuf],
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let folder = entry.path();
+        let saved_at = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.split_once('-'))
+            .and_then(|(saved_at, _)| saved_at.parse::<i64>().ok());
+        let stale = saved_at.is_some_and(|at| now - at > PASTED_ATTACHMENT_MAX_AGE_SECS);
+        if stale && !waiting.iter().any(|path| path.starts_with(&folder)) {
+            let _ = std::fs::remove_dir_all(&folder);
+        }
     }
 }
 
 pub fn remove_chat_attachment(path: &std::path::Path) {
     state().update(|s| s.chat_pending_attachments.retain(|a| a.path != path));
+    remove_pasted_attachment(&pasted_attachments_dir(), path);
 }
 
 /// The local path of a `file:` URL (percent-decoded); `None` for other URLs.
@@ -5383,6 +5523,14 @@ fn hex_digit(b: u8) -> Option<u8> {
 }
 
 fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
+    // Pasted files the turn copies into the chat, which nothing needs once it has ended.
+    let pasted_dir = pasted_attachments_dir();
+    let pasted: Vec<std::path::PathBuf> = request
+        .attachments
+        .iter()
+        .map(|upload| upload.source.clone())
+        .filter(|source| source.parent().and_then(Path::parent) == Some(pasted_dir.as_path()))
+        .collect();
     let (control, rx) = spawn_chat_turn(request);
     if let Ok(mut reg) = chat_registry().lock() {
         reg.active.insert(chat_id.clone(), control.clone());
@@ -5505,6 +5653,9 @@ fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                     refresh_chat_git_status(chat_id.clone());
                     break;
                 }
+            }
+            for source in &pasted {
+                remove_pasted_attachment(&pasted_dir, source);
             }
             if let Ok(mut reg) = chat_registry().lock()
                 && reg
@@ -6412,7 +6563,7 @@ pub fn prune_merged_worktrees() {
                             // it a Worktree chat's next turn would run in the project checkout.
                             // Its next message starts a new worktree, and until then the
                             // ownership check keeps prune away from the stale record.
-                            chat.archived_at.get_or_insert(now);
+                            chat.mark_worktree_pruned(now);
                             s.persist_chat(&candidate.chat_id);
                             s.chat_git_status.remove(&candidate.chat_id);
                             s.chat_git_errors.remove(&candidate.chat_id);
@@ -10546,12 +10697,18 @@ pub fn set_project_default_branch(branch: &str) {
     });
 }
 
+/// Changes the project's branch prefix, unless git wouldn't take a branch named with it; then
+/// the prefix stays as it was and Project Settings says why.
 pub fn set_project_branch_prefix(prefix: &str) {
-    let prefix = prefix.to_owned();
-    state().update(|s| {
-        s.ensure_project_settings_mut().branch_prefix = prefix;
-        s.persist_active_project_settings();
-    });
+    state().update(
+        |s| match s.ensure_project_settings_mut().set_branch_prefix(prefix) {
+            Ok(()) => {
+                s.project_settings_error = None;
+                s.persist_active_project_settings();
+            }
+            Err(err) => s.project_settings_error = Some(err.to_string()),
+        },
+    );
 }
 
 pub fn toggle_project_isolated_worktrees() {
@@ -15019,6 +15176,93 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_first_real_project_takes_nothing_from_a_sample_of_the_same_name() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("factory.db");
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        let mut prefs = AppPreferences::empty();
+        prefs.demo_mode = true;
+        db.save_preferences(&prefs).unwrap();
+        let mut s = state_for(&db_path);
+        assert!(s.using_sample_projects);
+        let samples: Vec<String> = s
+            .factory
+            .projects()
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        assert!(samples.contains(&"api-gateway".to_owned()));
+        // Sample names aren't taken: the first real project replaces them.
+        assert_eq!(s.check_new_project_name("api-gateway"), Ok(()));
+
+        let real = temp.path().join("api-gateway");
+        let real_path = real.display().to_string();
+        assert!(s.register_project_with_branch("api-gateway", &real_path, "trunk"));
+        assert!(!s.using_sample_projects);
+        let names = |keys: Vec<&String>| keys.into_iter().cloned().collect::<Vec<_>>();
+        assert_eq!(names(s.project_settings.keys().collect()), ["api-gateway"]);
+        assert_eq!(names(s.work_queues.keys().collect()), ["api-gateway"]);
+        assert_eq!(
+            names(s.workflows_overviews.keys().collect()),
+            ["api-gateway"]
+        );
+        let settings = &s.project_settings["api-gateway"];
+        assert_eq!(settings.root_path, real_path);
+        assert_eq!(settings.default_branch, "trunk");
+
+        // Now the name is taken, whatever its case, before anything is cloned or created.
+        assert_eq!(
+            s.check_new_project_name(" API-Gateway "),
+            Err(
+                "a project named 'API-Gateway' is already registered; pick another name".to_owned()
+            )
+        );
+        assert_eq!(s.check_new_project_name("mobile-app"), Ok(()));
+    }
+
+    #[test]
+    fn pasted_files_are_limited_and_cleaned_up() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("bruk-pasted");
+        let now = 1_000_000;
+
+        let shot = save_pasted_attachment(&dir, "../shot.png", b"png", now, 1).unwrap();
+        assert_eq!(shot, dir.join(format!("{now}-1")).join("shot.png"));
+        assert_eq!(std::fs::read(&shot).unwrap(), b"png");
+
+        // Too large to attach: nothing is written.
+        let huge = vec![0u8; CHAT_ATTACHMENT_MAX_BYTES as usize + 1];
+        let err = save_pasted_attachment(&dir, "dump.bin", &huge, now, 2).unwrap_err();
+        assert_eq!(
+            err,
+            "Couldn't attach: the pasted dump.bin is larger than 100 MB."
+        );
+        assert!(!dir.join(format!("{now}-2")).exists());
+
+        // Removed with its folder once nothing needs it; files elsewhere stay.
+        let elsewhere = temp.path().join("mine.txt");
+        std::fs::write(&elsewhere, "keep").unwrap();
+        remove_pasted_attachment(&dir, &elsewhere);
+        assert!(elsewhere.exists());
+        remove_pasted_attachment(&dir, &shot);
+        assert!(!shot.parent().unwrap().exists());
+        remove_pasted_attachment(&dir, &shot);
+
+        // Left over from earlier: a day old, they go, except one still waiting to be sent.
+        let day = PASTED_ATTACHMENT_MAX_AGE_SECS;
+        let old = save_pasted_attachment(&dir, "old.png", b"1", now - day - 1, 3).unwrap();
+        let waiting = save_pasted_attachment(&dir, "wait.png", b"2", now - day - 1, 4).unwrap();
+        let recent = save_pasted_attachment(&dir, "new.png", b"3", now - day + 60, 5).unwrap();
+        let other = dir.join("not-ours");
+        std::fs::create_dir_all(&other).unwrap();
+        remove_stale_pasted_attachments(&dir, now, std::slice::from_ref(&waiting));
+        assert!(!old.parent().unwrap().exists());
+        assert!(waiting.exists());
+        assert!(recent.exists());
+        assert!(other.exists());
+    }
+
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .args(args)
@@ -15071,7 +15315,11 @@ mod tests {
             WorktreePruneCandidate {
                 chat_id: name.to_owned(),
                 title: name.to_owned(),
-                worktree: ChatWorktree { path, branch },
+                worktree: ChatWorktree {
+                    path,
+                    branch,
+                    pruned: false,
+                },
             }
         };
         let prune = |candidate: &WorktreePruneCandidate| {

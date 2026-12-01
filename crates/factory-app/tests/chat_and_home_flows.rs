@@ -121,15 +121,12 @@ fn clones_repository_into_bruk_folder_registers_it_and_keeps_clone_on_remove() {
     assert_eq!(projects[0].root_path, clone);
     assert_eq!(projects[0].default_branch, "trunk");
 
-    // Cloning into an occupied folder is refused with guidance.
+    // A name a project already has is refused before anything is cloned.
     app.type_text("id:register-clone-source", &origin_str)
         .unwrap();
     app.press("role:button[Clone Repository]").unwrap();
-    app.wait_for(&format!(
-        "'{}' already exists. Link it as an existing clone or choose another project name.",
-        clone.display()
-    ))
-    .unwrap();
+    app.wait_for("a project named 'billing-api' is already registered; pick another name")
+        .unwrap();
 
     // Removing the project leaves the clone on disk.
     app.press("role:button[Remove]").unwrap();
@@ -139,6 +136,14 @@ fn clones_repository_into_bruk_folder_registers_it_and_keeps_clone_on_remove() {
     ))
     .unwrap();
     assert!(clone.join("README.md").is_file());
+
+    // Cloning into the folder it left is refused with guidance.
+    app.press("role:button[Clone Repository]").unwrap();
+    app.wait_for(&format!(
+        "'{}' already exists. Link it as an existing clone or choose another project name.",
+        clone.display()
+    ))
+    .unwrap();
 }
 
 #[test]
@@ -268,8 +273,15 @@ fn creates_new_local_repository_in_bruk_folder_and_custom_location() {
             .success()
     );
 
-    // Creating a second repository with the same name in the same location is refused.
+    // A second repository with the same name is refused before anything is created, and so
+    // is one whose name gives the same folder.
     app.type_text("id:register-create-name", "local-tool")
+        .unwrap();
+    app.press("id:register-create-submit").unwrap();
+    app.wait_for("a project named 'local-tool' is already registered; pick another name")
+        .unwrap();
+    app.clear("id:register-create-name").unwrap();
+    app.type_text("id:register-create-name", "local tool")
         .unwrap();
     app.press("id:register-create-submit").unwrap();
     app.wait_for(&format!(

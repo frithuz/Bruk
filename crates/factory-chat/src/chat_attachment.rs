@@ -9,7 +9,7 @@
 
 use std::{
     collections::BTreeSet,
-    fs,
+    fs, io,
     io::Read,
     path::{Path, PathBuf},
 };
@@ -26,6 +26,10 @@ pub const INLINE_IMAGE_MAX_BYTES: u64 = 3_750_000;
 /// The largest text file whose contents an agent module gets inline; larger ones are passed
 /// by link and path only.
 pub const INLINE_TEXT_MAX_BYTES: u64 = 64 * 1024;
+/// The longest file name macOS and most other file systems take, in bytes.
+const MAX_FILE_NAME_BYTES: usize = 255;
+/// Room a copy's name keeps for the `-N` [`unique_path`] adds when its name is taken.
+const UNIQUE_SUFFIX_BYTES: usize = 8;
 
 /// A file attached to a user message, as stored with the transcript.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,11 +139,7 @@ pub fn plan_chat_attachments(
             return Err(format!("{name} is a folder; attach the files inside it"));
         }
         if meta.len() > CHAT_ATTACHMENT_MAX_BYTES {
-            return Err(format!(
-                "{name} is {}; attachments can be up to {}",
-                format_bytes(meta.len()),
-                format_bytes(CHAT_ATTACHMENT_MAX_BYTES)
-            ));
+            return Err(too_large(&name, meta.len()));
         }
         let path = unique_path(&dir, &safe_file_name(&name), &mut taken);
         uploads.push(ChatAttachmentUpload {
@@ -155,7 +155,16 @@ pub fn plan_chat_attachments(
     Ok(uploads)
 }
 
-/// Copies each attachment to the chat's folder (skipping ones already there).
+fn too_large(name: &str, bytes: u64) -> String {
+    format!(
+        "{name} is {}; attachments can be up to {}",
+        format_bytes(bytes),
+        format_bytes(CHAT_ATTACHMENT_MAX_BYTES)
+    )
+}
+
+/// Copies each attachment to the chat's folder (skipping ones already there). A file that grew
+/// past [`CHAT_ATTACHMENT_MAX_BYTES`] since it was checked isn't copied.
 pub(crate) fn stage_chat_attachments(uploads: &[ChatAttachmentUpload]) -> Result<(), String> {
     for upload in uploads {
         let target = &upload.attachment.path;
@@ -166,10 +175,41 @@ pub(crate) fn stage_chat_attachments(uploads: &[ChatAttachmentUpload]) -> Result
             fs::create_dir_all(parent)
                 .map_err(|err| format!("Couldn't create {}: {err}", parent.display()))?;
         }
-        fs::copy(&upload.source, target)
-            .map_err(|err| format!("Couldn't attach {}: {err}", upload.attachment.name))?;
+        copy_attachment(&upload.source, target, &upload.attachment.name)?;
     }
     Ok(())
+}
+
+/// Copies `source` to `target`, reading no more of it than an attachment may have, so the
+/// limit holds for what is copied and not only for what was checked. Nothing is left at
+/// `target` when it fails.
+fn copy_attachment(source: &Path, target: &Path, name: &str) -> Result<(), String> {
+    let couldnt = |err: io::Error| format!("Couldn't attach {name}: {err}");
+    let mut file = fs::File::open(source).map_err(couldnt)?;
+    let meta = file.metadata().map_err(couldnt)?;
+    if !meta.is_file() {
+        return Err(format!("{name} is a folder; attach the files inside it"));
+    }
+    if meta.len() > CHAT_ATTACHMENT_MAX_BYTES {
+        return Err(too_large(name, meta.len()));
+    }
+    let copied = fs::File::create(target).and_then(|mut out| {
+        io::copy(
+            &mut (&mut file).take(CHAT_ATTACHMENT_MAX_BYTES + 1),
+            &mut out,
+        )
+    });
+    match copied {
+        Ok(bytes) if bytes <= CHAT_ATTACHMENT_MAX_BYTES => Ok(()),
+        Ok(bytes) => {
+            let _ = fs::remove_file(target);
+            Err(too_large(name, bytes))
+        }
+        Err(err) => {
+            let _ = fs::remove_file(target);
+            Err(couldnt(err))
+        }
+    }
 }
 
 /// The message as the agent gets it: the user's text, then a list of what is attached and
@@ -221,7 +261,9 @@ fn display_name(path: &Path) -> String {
         .unwrap_or_else(|| "file".to_owned())
 }
 
-/// A name that is safe as one path component.
+/// A name that is safe as one path component, short enough for the file system with the
+/// number [`unique_path`] may add. A long name loses the end of its stem, keeping its
+/// extension, and is cut between characters.
 fn safe_file_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -231,21 +273,40 @@ fn safe_file_name(name: &str) -> String {
             c => c,
         })
         .collect();
-    let cleaned = cleaned.trim().trim_start_matches('.').to_owned();
+    let cleaned = cleaned.trim().trim_start_matches('.');
     if cleaned.is_empty() {
-        "file".to_owned()
+        return "file".to_owned();
+    }
+    let max = MAX_FILE_NAME_BYTES - UNIQUE_SUFFIX_BYTES;
+    if cleaned.len() <= max {
+        return cleaned.to_owned();
+    }
+    let (stem, extension) = split_extension(cleaned);
+    // An extension too long to be one is cut with the rest.
+    let (stem, extension) = if extension.len() <= max / 2 {
+        (stem, extension)
     } else {
-        cleaned
+        (cleaned, "")
+    };
+    let mut cut = max - extension.len();
+    while !stem.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{extension}", &stem[..cut])
+}
+
+/// `name` split before its last `.`, unless that starts it.
+fn split_extension(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
+        _ => (name, ""),
     }
 }
 
 /// `dir/name`, or `dir/name-2.ext`, `-3`, … when a file of that name exists or this batch
 /// already took it.
 fn unique_path(dir: &Path, name: &str, taken: &mut BTreeSet<String>) -> PathBuf {
-    let (stem, extension) = match name.rfind('.') {
-        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
-        _ => (name, ""),
-    };
+    let (stem, extension) = split_extension(name);
     let mut candidate = name.to_owned();
     let mut n = 2;
     while taken.contains(&candidate) || dir.join(&candidate).exists() {
@@ -373,5 +434,60 @@ mod tests {
         assert_eq!(safe_file_name(".hidden"), "hidden");
         assert_eq!(safe_file_name("   "), "file");
         assert_eq!(format_bytes(5 * 1024 * 1024 + 300_000), "5.3 MB");
+    }
+
+    #[test]
+    fn long_file_names_are_cut_between_characters_with_room_for_a_number() {
+        let max = MAX_FILE_NAME_BYTES - UNIQUE_SUFFIX_BYTES;
+        let short = format!("{}.png", "a".repeat(max - 4));
+        assert_eq!(safe_file_name(&short), short);
+
+        let long = safe_file_name(&format!("{}.png", "a".repeat(300)));
+        assert_eq!(long.len(), max);
+        assert!(long.ends_with("aa.png"), "{long}");
+        // Two bytes a character: the cut can't fall inside one.
+        let accented = safe_file_name(&format!("{}.txt", "é".repeat(200)));
+        assert!(accented.len() <= max, "{}", accented.len());
+        assert!(accented.ends_with("é.txt"), "{accented}");
+        // An "extension" that long is just more name.
+        let dotted = safe_file_name(&format!("x.{}", "y".repeat(300)));
+        assert_eq!(dotted.len(), max);
+        assert!(dotted.starts_with("x.yyy"), "{dotted}");
+
+        // A taken name's number still fits.
+        let temp = TempDir::new().unwrap();
+        let mut taken = BTreeSet::from([long.clone()]);
+        let numbered = unique_path(temp.path(), &long, &mut taken);
+        let numbered = numbered.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(numbered.ends_with("a-2.png"), "{numbered}");
+        assert!(numbered.len() <= MAX_FILE_NAME_BYTES);
+    }
+
+    #[test]
+    fn a_file_that_grew_past_the_limit_after_it_was_checked_is_not_copied() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("dump.bin");
+        fs::write(&source, b"small").unwrap();
+        let chat = temp.path().join("chat");
+        let uploads = plan_chat_attachments(&chat, std::slice::from_ref(&source)).unwrap();
+
+        // It grows before the message is sent (sparse, so this is quick).
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_len(CHAT_ATTACHMENT_MAX_BYTES + 1)
+            .unwrap();
+        let err = stage_chat_attachments(&uploads).unwrap_err();
+        assert!(err.contains("attachments can be up to 100 MB"), "{err}");
+        assert!(!uploads[0].attachment.path.exists());
+
+        // Back within the limit, it copies.
+        fs::write(&source, b"small again").unwrap();
+        stage_chat_attachments(&uploads).unwrap();
+        assert_eq!(
+            fs::read(&uploads[0].attachment.path).unwrap(),
+            b"small again"
+        );
     }
 }

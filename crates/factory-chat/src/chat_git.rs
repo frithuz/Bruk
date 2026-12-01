@@ -1287,16 +1287,50 @@ fn collect_uncommitted_diffs(
                 continue;
             }
             let full_path = working_dir.join(&rel);
-            if !full_path.is_file() {
-                continue;
-            }
-            let diff = build_untracked_file_diff(&rel, &full_path);
+            let diff = match new_entry(&full_path) {
+                Some(NewEntry::File) => build_untracked_file_diff(&rel, &full_path),
+                Some(NewEntry::Symlink(target)) => build_untracked_symlink_diff(&rel, &target),
+                None => continue,
+            };
             untracked_paths.insert(rel);
             diffs.push(diff);
         }
     }
 
     (diffs, untracked_paths)
+}
+
+/// What git keeps of a new path: a file, or a symbolic link as the path it points at (a file, a
+/// folder or nothing). Folders, nested repositories among them, aren't entries of their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NewEntry {
+    File,
+    Symlink(PathBuf),
+}
+
+/// The entry at `path`, without following a symbolic link; `None` for a folder or a path that
+/// can't be read.
+fn new_entry(path: &Path) -> Option<NewEntry> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        fs::read_link(path).ok().map(NewEntry::Symlink)
+    } else {
+        meta.is_file().then_some(NewEntry::File)
+    }
+}
+
+/// A new symbolic link as git shows one: a single line, the path it points at.
+fn build_untracked_symlink_diff(rel_path: &str, target: &Path) -> DiffFileChange {
+    DiffFileChange {
+        path: rel_path.to_owned(),
+        additions: 1,
+        deletions: 0,
+        hunk_header: "@@ -0,0 +1 @@ (new symbolic link)".to_owned(),
+        lines: vec![DiffLine {
+            kind: DiffLineKind::Added,
+            text: target.to_string_lossy().into_owned(),
+        }],
+    }
 }
 
 fn build_untracked_file_diff(rel_path: &str, full_path: &Path) -> DiffFileChange {
@@ -1406,8 +1440,8 @@ fn run_git_diff(working_dir: &Path, diff_args: &[&str]) -> Vec<DiffFileChange> {
     parse_unified_diff(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Every untracked, not ignored file in `working_dir`. The status keeps only the first
-/// [`MAX_UNTRACKED_FILES`] of them, for its preview.
+/// Every untracked, not ignored file and symbolic link in `working_dir`. The status keeps only
+/// the first [`MAX_UNTRACKED_FILES`] of them, for its preview.
 fn list_untracked_files(working_dir: &Path) -> Result<Vec<String>, ChatGitError> {
     let output = Command::new("git")
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
@@ -1425,8 +1459,39 @@ fn list_untracked_files(working_dir: &Path) -> Result<Vec<String>, ChatGitError>
         .split(|&b| b == 0)
         .filter(|entry| !entry.is_empty())
         .map(|entry| String::from_utf8_lossy(entry).into_owned())
-        .filter(|rel| working_dir.join(rel).is_file())
+        .filter(|rel| new_entry(&working_dir.join(rel)).is_some())
         .collect())
+}
+
+/// What a new path holds, compared without following symbolic links: a file's bytes, or the
+/// path a link points at. `None` when nothing is there or it can't be read.
+#[derive(PartialEq, Eq)]
+enum EntryContents {
+    File(Vec<u8>),
+    Symlink(PathBuf),
+}
+
+fn entry_contents(path: &Path) -> Option<EntryContents> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        fs::read_link(path).ok().map(EntryContents::Symlink)
+    } else {
+        fs::read(path).ok().map(EntryContents::File)
+    }
+}
+
+/// Copies a new path from the worktree to the checkout: a file's contents, or a symbolic link
+/// as a link to the same path (dangling or a folder's included), as git would check it out.
+fn copy_new_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match new_entry(src) {
+        Some(NewEntry::Symlink(target)) => {
+            if fs::read_link(dst).is_ok_and(|existing| existing == target) {
+                return Ok(());
+            }
+            std::os::unix::fs::symlink(&target, dst)
+        }
+        _ => fs::copy(src, dst).map(|_| ()),
+    }
 }
 
 fn apply_uncommitted_worktree_changes(
@@ -1462,8 +1527,9 @@ fn apply_uncommitted_worktree_changes(
     for rel in &untracked {
         let src = worktree_dir.join(rel);
         let dst = project_root.join(rel);
-        if dst.exists() {
-            let same = fs::read(&src).ok() == fs::read(&dst).ok();
+        // A dangling link in the checkout is in the way too.
+        if fs::symlink_metadata(&dst).is_ok() {
+            let same = entry_contents(&src) == entry_contents(&dst);
             if !same {
                 return Err(ChatGitError::CommandFailed(format!(
                     "'{rel}' already exists with different contents in the project checkout."
@@ -1495,7 +1561,7 @@ fn apply_uncommitted_worktree_changes(
                 ))
             })?;
         }
-        fs::copy(&src, &dst).map_err(|err| {
+        copy_new_entry(&src, &dst).map_err(|err| {
             ChatGitError::CommandFailed(format!("couldn't copy '{rel}' to checkout: {err}"))
         })?;
     }
@@ -1857,6 +1923,70 @@ mod tests {
                 format!("{n}\n")
             );
         }
+    }
+
+    #[test]
+    fn applies_new_symbolic_links_as_links_dangling_and_folder_ones_included() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        let worktree = temp.path().join("wt");
+        init_git_repo(&repo);
+        add_worktree(&repo, &worktree, "agent/chat-links");
+
+        fs::create_dir_all(worktree.join("docs")).unwrap();
+        fs::write(worktree.join("docs/guide.md"), "guide\n").unwrap();
+        symlink("README.md", worktree.join("readme-link")).unwrap();
+        symlink("missing.txt", worktree.join("dangling")).unwrap();
+        symlink("docs", worktree.join("docs-link")).unwrap();
+        // The checkout already has the same link, which stays as it is.
+        symlink("README.md", repo.join("readme-link")).unwrap();
+
+        let status = inspect_chat_git_status(&worktree, Some("main"), true).unwrap();
+        for path in ["readme-link", "dangling", "docs-link", "docs/guide.md"] {
+            assert!(
+                status.untracked_paths.contains(path),
+                "{path}: {:?}",
+                status.untracked_paths
+            );
+        }
+        let dangling = status
+            .uncommitted_diffs
+            .iter()
+            .find(|diff| diff.path == "dangling")
+            .unwrap();
+        assert_eq!(dangling.additions, 1);
+        assert_eq!(dangling.lines[0].text, "missing.txt");
+
+        let applied =
+            apply_chat_worktree_to_checkout(&repo, &worktree, Some("main"), None).unwrap();
+        assert_eq!(applied.files_applied, 4);
+        for (link, target) in [
+            ("readme-link", "README.md"),
+            ("dangling", "missing.txt"),
+            ("docs-link", "docs"),
+        ] {
+            assert_eq!(
+                fs::read_link(repo.join(link)).unwrap(),
+                Path::new(target),
+                "{link}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(repo.join("docs/guide.md")).unwrap(),
+            "guide\n"
+        );
+
+        // A file in the checkout where the worktree has a link is in the way, even one holding
+        // what the link points at.
+        symlink("README.md", worktree.join("clash")).unwrap();
+        fs::write(repo.join("clash"), "hello\n").unwrap();
+        let err = apply_chat_worktree_to_checkout(&repo, &worktree, Some("main"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'clash' already exists"), "{err}");
+        assert_eq!(fs::read_to_string(repo.join("clash")).unwrap(), "hello\n");
     }
 
     #[test]

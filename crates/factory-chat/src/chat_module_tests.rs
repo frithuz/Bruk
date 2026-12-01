@@ -1032,6 +1032,7 @@ fn worktree_chats_get_their_own_branch_and_folder() {
         Some(ChatWorktree {
             path: worktree.clone(),
             branch: "agent/chat-explain-2".to_owned(),
+            pruned: false,
         })
     );
     assert!(worktree.join("README.md").is_file());

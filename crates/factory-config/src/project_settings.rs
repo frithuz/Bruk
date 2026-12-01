@@ -11,7 +11,9 @@ use factory_github::github_intake::{
 };
 use factory_types::{ProviderKind, SecretId, format_dollars_cents};
 
-use crate::{mcp::McpServerDef, sandbox_policy::SandboxNetworkPolicy};
+use crate::{
+    bruk_home::validate_branch_name, mcp::McpServerDef, sandbox_policy::SandboxNetworkPolicy,
+};
 
 /// Left-rail navigation sections inside the Project Settings window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -152,6 +154,8 @@ pub enum ProjectSettingsError {
     DuplicateRuleCondition(String),
     #[error("runs at once must be a whole number between 1 and 16")]
     InvalidConcurrency,
+    #[error("branch prefix '{0}' doesn't make a valid git branch name, as in '{0}chat-sample'")]
+    InvalidBranchPrefix(String),
     #[error("variable name cannot be empty")]
     EmptyEnvKey,
     #[error("environment variable '{0}' already exists")]
@@ -953,6 +957,18 @@ impl ProjectSettings {
         Ok(())
     }
 
+    /// Updates `branch_prefix` from a text field value, when git takes a branch named with it
+    /// (`<prefix>chat-sample`, as a chat's would be; the prefix alone, such as the default
+    /// `agent/`, needn't be a branch name). A blank prefix stands for the default.
+    pub fn set_branch_prefix(&mut self, value: &str) -> Result<(), ProjectSettingsError> {
+        let prefix = value.trim();
+        if !prefix.is_empty() && validate_branch_name(&format!("{prefix}chat-sample")).is_err() {
+            return Err(ProjectSettingsError::InvalidBranchPrefix(prefix.to_owned()));
+        }
+        self.branch_prefix = value.to_owned();
+        Ok(())
+    }
+
     /// Steps `max_concurrent_runs` up or down within `1..=16`.
     pub fn step_max_concurrent_runs(&mut self, delta: i32) {
         self.max_concurrent_runs = (self.max_concurrent_runs as i32 + delta).clamp(1, 16) as u32;
@@ -1143,6 +1159,33 @@ mod tests {
         // Fallback row cannot be removed.
         let fallback_id = settings.intake_rules[2].id;
         assert!(!settings.remove_intake_rule(fallback_id));
+    }
+
+    #[test]
+    fn branch_prefixes_must_make_valid_branch_names() {
+        let mut settings = ProjectSettings::empty("api", "/tmp/api", "main");
+        // The prefix alone needn't be a branch name: the default ends in a slash.
+        for good in ["agent/", "bot-", "team/bot/", "", "  ", "agent/ "] {
+            settings.set_branch_prefix(good).unwrap();
+            assert_eq!(settings.branch_prefix, good);
+        }
+        settings.set_branch_prefix("agent/").unwrap();
+        for bad in [
+            "agent//", "a b/", "x..y", "-x", "/x", "x.lock/", "ok/.dot", "a~b", "a@{", "x:y",
+        ] {
+            assert_eq!(
+                settings.set_branch_prefix(bad),
+                Err(ProjectSettingsError::InvalidBranchPrefix(
+                    bad.trim().to_owned()
+                )),
+                "{bad}"
+            );
+            assert_eq!(settings.branch_prefix, "agent/");
+        }
+        assert_eq!(
+            ProjectSettingsError::InvalidBranchPrefix("a b/".to_owned()).to_string(),
+            "branch prefix 'a b/' doesn't make a valid git branch name, as in 'a b/chat-sample'"
+        );
     }
 
     #[test]

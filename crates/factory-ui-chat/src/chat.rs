@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 use factory_chat::{
     ChatAttachment, ChatContextKind, ChatContextUsage, ChatEntry, ChatGitStatus, ChatNoticeTone,
-    ChatSessionSummary, ChatToolStatus, ChatWorkspace, format_bytes,
+    ChatSessionSummary, ChatToolStatus, ChatWorkspace, ChatWorktree, format_bytes,
 };
 use factory_storage::format_tokens;
 use factory_types::{
@@ -228,20 +228,29 @@ fn chat_list_panel(active_id: Memo<Option<String>>) -> impl IntoElement {
         )
 }
 
-/// The project's archived chats, folded away under their count; unfolded while one is open.
+/// The project's archived chats, folded away under their count; unfolded while one is open,
+/// unless folded by hand while it's open.
 fn archived_chats_section(
     archived: Memo<Vec<ChatSessionSummary>>,
     active_id: Memo<Option<String>>,
 ) -> impl IntoElement {
     let unfolded = signal(false);
+    // The archived chat that was open when the section was folded by hand.
+    let folded_over = signal(None::<String>);
     let viewing_archived = move || {
         active_id.with(|active| {
             active
-                .as_deref()
-                .is_some_and(|id| archived.with(|chats| chats.iter().any(|chat| chat.id == id)))
+                .clone()
+                .filter(|id| archived.with(|chats| chats.iter().any(|chat| &chat.id == id)))
         })
     };
-    let open = move || unfolded.get() || viewing_archived();
+    let open = move || {
+        archived_section_open(
+            unfolded.get(),
+            viewing_archived().as_deref(),
+            folded_over.get().as_deref(),
+        )
+    };
 
     view()
         .pt(px(10.0))
@@ -251,8 +260,13 @@ fn archived_chats_section(
                 .test_id("chat-archived-toggle")
                 .accessibility_label("Archived chats")
                 .on_press(move || {
-                    let now_open = !(unfolded.get_untracked() || viewing_archived());
-                    unfolded.set(now_open);
+                    let (now_unfolded, now_folded_over) = press_archived_toggle(
+                        unfolded.get_untracked(),
+                        viewing_archived(),
+                        folded_over.get_untracked().as_deref(),
+                    );
+                    unfolded.set(now_unfolded);
+                    folded_over.set(now_folded_over);
                 })
                 .flex_row()
                 .items_center()
@@ -282,6 +296,26 @@ fn archived_chats_section(
                 move |chat, _| chat_list_row(chat, active_id),
             ))
         }))
+}
+
+/// Whether the archived chats show: unfolded by hand, or one of them is open and the section
+/// wasn't folded while it was.
+fn archived_section_open(unfolded: bool, viewing: Option<&str>, folded_over: Option<&str>) -> bool {
+    unfolded || viewing.is_some_and(|id| folded_over != Some(id))
+}
+
+/// Pressing the Archived toggle flips whether the section shows: it returns whether it's then
+/// unfolded by hand, and the open archived chat it was folded over, if any.
+fn press_archived_toggle(
+    unfolded: bool,
+    viewing: Option<String>,
+    folded_over: Option<&str>,
+) -> (bool, Option<String>) {
+    if archived_section_open(unfolded, viewing.as_deref(), folded_over) {
+        (false, viewing)
+    } else {
+        (true, None)
+    }
 }
 
 fn chat_list_row(
@@ -1317,11 +1351,15 @@ fn archived_chat_banner(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement 
                 .border_color(palette::border_color())
                 .bg(palette::card_inset_bg())
                 .child(
-                    text(move || meta.get().map(|m| archived_note(&m)).unwrap_or_default())
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(12.0))
-                        .text_color(palette::text_secondary()),
+                    text(move || {
+                        meta.get()
+                            .map(|m| archived_note(m.archived_at, m.workspace, m.worktree.as_ref()))
+                            .unwrap_or_default()
+                    })
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(12.0))
+                    .text_color(palette::text_secondary()),
                 )
                 .child(
                     button()
@@ -1372,26 +1410,33 @@ fn archive_button(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement {
         .child(icons::archive_box(palette::text_muted()))
 }
 
-fn archived_note(meta: &ActiveChatMeta) -> String {
-    let when = match meta.archived_at.map(relative_time).as_deref() {
+fn archived_note(
+    archived_at: Option<i64>,
+    workspace: ChatWorkspace,
+    worktree: Option<&ChatWorktree>,
+) -> String {
+    let when = match archived_at.map(relative_time).as_deref() {
         Some("now") | None => "just now".to_owned(),
         Some(ago) => format!("{ago} ago"),
     };
-    match meta.worktree.as_ref() {
-        // Pruned once its branch merged.
-        Some(worktree) if meta.workspace == ChatWorkspace::Worktree && !worktree.path.exists() => {
-            format!(
-                "Archived {when}: branch {} merged, so its worktree and branch were cleaned up. \
-                 Unarchive to keep chatting; the next message starts a new worktree.",
-                worktree.branch
-            )
-        }
-        Some(worktree) if meta.workspace == ChatWorkspace::Worktree => format!(
+    match worktree.filter(|_| workspace == ChatWorkspace::Worktree) {
+        Some(worktree) if worktree.path.exists() => format!(
             "Archived {when}. Its worktree on {} stays until the branch merges and is pruned. \
              Unarchive to keep chatting.",
             worktree.branch
         ),
-        _ => format!("Archived {when}. Unarchive to keep chatting."),
+        Some(worktree) if worktree.pruned => format!(
+            "Archived {when}: branch {} merged, so its worktree and branch were cleaned up. \
+             Unarchive to keep chatting; the next message starts a new worktree.",
+            worktree.branch
+        ),
+        // Planned for a first turn that never made it, removed outside Bruk, or pruned before
+        // Bruk marked pruned worktrees.
+        Some(_) => format!(
+            "Archived {when}. It has no worktree now. Unarchive to keep chatting; the next \
+             message makes one."
+        ),
+        None => format!("Archived {when}. Unarchive to keep chatting."),
     }
 }
 
@@ -4242,4 +4287,79 @@ fn chat_diff_file_card(
     }
 
     card
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_archived_chats_fold_and_unfold_while_one_is_open() {
+        let open = |state: &(bool, Option<String>), viewing: Option<&str>| {
+            archived_section_open(state.0, viewing, state.1.as_deref())
+        };
+        let press = |state: &(bool, Option<String>), viewing: Option<&str>| {
+            press_archived_toggle(state.0, viewing.map(str::to_owned), state.1.as_deref())
+        };
+
+        // Folded until pressed, and pressing flips it.
+        let mut state = (false, None);
+        assert!(!open(&state, None));
+        state = press(&state, None);
+        assert!(open(&state, None));
+        state = press(&state, None);
+        assert!(!open(&state, None));
+
+        // Opening an archived chat unfolds them, and pressing folds them again.
+        assert!(open(&state, Some("a")));
+        state = press(&state, Some("a"));
+        assert!(!open(&state, Some("a")));
+        state = press(&state, Some("a"));
+        assert!(open(&state, Some("a")));
+        state = press(&state, Some("a"));
+        assert!(!open(&state, Some("a")));
+        // Another archived chat opening unfolds them; leaving it for a chat that isn't
+        // archived folds them.
+        assert!(open(&state, Some("b")));
+        assert!(!open(&state, None));
+    }
+
+    #[test]
+    fn the_archived_banner_says_what_became_of_the_worktree() {
+        let here = ChatWorktree {
+            path: std::env::temp_dir(),
+            branch: "agent/chat-here".to_owned(),
+            pruned: false,
+        };
+        let never_made = ChatWorktree {
+            path: std::env::temp_dir().join("bruk-test-worktree-never-made"),
+            branch: "agent/chat-planned".to_owned(),
+            pruned: false,
+        };
+        let pruned = ChatWorktree {
+            branch: "agent/chat-merged".to_owned(),
+            pruned: true,
+            ..never_made.clone()
+        };
+        let note =
+            |worktree: &ChatWorktree| archived_note(None, ChatWorkspace::Worktree, Some(worktree));
+
+        assert_eq!(
+            note(&here),
+            "Archived just now. Its worktree on agent/chat-here stays until the branch merges \
+             and is pruned. Unarchive to keep chatting."
+        );
+        assert_eq!(
+            note(&pruned),
+            "Archived just now: branch agent/chat-merged merged, so its worktree and branch were \
+             cleaned up. Unarchive to keep chatting; the next message starts a new worktree."
+        );
+        let note = note(&never_made);
+        assert!(!note.contains("merged"), "{note}");
+        assert!(note.contains("no worktree now"), "{note}");
+        assert_eq!(
+            archived_note(None, ChatWorkspace::Checkout, Some(&pruned)),
+            "Archived just now. Unarchive to keep chatting."
+        );
+    }
 }

@@ -193,6 +193,10 @@ impl ChatWorkspace {
 pub struct ChatWorktree {
     pub path: PathBuf,
     pub branch: String,
+    /// Its folder and branch were removed once the branch merged. The record stays, for the
+    /// archived chat to say so, until a later message makes a new worktree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pruned: bool,
 }
 
 /// What the provider last reported as its session's running totals. Codex reports a thread's
@@ -667,6 +671,15 @@ impl ChatSession {
         self.archived_at.is_some()
     }
 
+    /// Archives the chat (unless it is already) once its worktree and branch were removed
+    /// because the branch merged, and marks its worktree record so.
+    pub fn mark_worktree_pruned(&mut self, now: i64) {
+        self.archived_at.get_or_insert(now);
+        if let Some(worktree) = self.worktree.as_mut() {
+            worktree.pruned = true;
+        }
+    }
+
     /// Whether the chat has a worktree of its own (created, or planned for its first turn).
     pub fn worktree_in_use(&self) -> Option<&ChatWorktree> {
         self.worktree
@@ -761,6 +774,7 @@ impl ChatSession {
                 self.worktree = Some(ChatWorktree {
                     path: path.clone(),
                     branch: branch.clone(),
+                    pruned: false,
                 });
             }
             ChatEvent::McpProblem(problem) => {
@@ -1637,6 +1651,9 @@ pub fn chat_worktree_branch(prefix: &str, title: &str, chat_id: &str) -> String 
 
 /// Creates the chat's worktree on a new branch from `HEAD` unless it exists. Returns the branch
 /// when it created one: a name already taken gets a number (`-2`, `-3`, …).
+///
+/// Which names are taken comes from asking git for each branch, not from reading its error
+/// messages, which are in the user's language.
 fn ensure_chat_worktree(setup: &ChatWorktreeSetup) -> Result<Option<String>, String> {
     if setup.path.join(".git").exists() {
         return Ok(None);
@@ -1658,35 +1675,57 @@ fn ensure_chat_worktree(setup: &ChatWorktreeSetup) -> Result<Option<String>, Str
             .map_err(|err| format!("couldn't create {}: {err}", parent.display()))?;
     }
     let path = setup.path.to_string_lossy().into_owned();
-    let mut last_error = String::new();
-    for attempt in 1..=5 {
-        let branch = if attempt == 1 {
-            setup.branch.clone()
-        } else {
-            format!("{}-{attempt}", setup.branch)
-        };
-        match git_in(
-            &setup.project_root,
-            &["worktree", "add", "-b", &branch, &path, "HEAD"],
-        ) {
-            Ok(_) => {
-                log::info!(
-                    "chat.worktree.created branch={branch} path={}",
-                    setup.path.display()
-                );
-                return Ok(Some(branch));
-            }
-            Err(err) if err.contains("a branch named") => last_error = err,
-            Err(err) => {
-                log::error!(
-                    "chat.worktree.create_failed branch={branch} path={} err={err}",
-                    setup.path.display()
-                );
-                return Err(err);
-            }
+    let branch = unused_branch_name(&setup.project_root, &setup.branch);
+    match git_in(
+        &setup.project_root,
+        &["worktree", "add", "-b", &branch, &path, "HEAD"],
+    ) {
+        Ok(_) => {
+            log::info!(
+                "chat.worktree.created branch={branch} path={}",
+                setup.path.display()
+            );
+            Ok(Some(branch))
+        }
+        Err(err) => {
+            log::error!(
+                "chat.worktree.create_failed branch={branch} path={} err={err}",
+                setup.path.display()
+            );
+            Err(err)
         }
     }
-    Err(last_error)
+}
+
+/// `wanted`, or `wanted-2`, `wanted-3`, … when `repo` already has a branch by that name (left
+/// from an earlier chat of the same title, or someone else's).
+fn unused_branch_name(repo: &Path, wanted: &str) -> String {
+    let taken = |name: &str| {
+        Command::new("git")
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{name}"),
+            ])
+            .current_dir(repo)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    if !taken(wanted) {
+        return wanted.to_owned();
+    }
+    (2..1000)
+        .map(|n| format!("{wanted}-{n}"))
+        .find(|name| !taken(name))
+        .unwrap_or_else(|| {
+            let millis = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or_default();
+            format!("{wanted}-{millis}")
+        })
 }
 
 /// Removes a chat's worktree folder and git's record of it. The branch, and any commits on it,
@@ -2244,5 +2283,89 @@ mod tests {
             chat_worktree_branch("agent/", &"word ".repeat(40), "chat-1").len()
                 <= "agent/chat-".len() + BRANCH_SLUG_MAX_CHARS
         );
+    }
+
+    #[test]
+    fn a_pruned_worktree_stays_marked_until_a_new_one_is_made() {
+        let mut chat = session();
+        chat.workspace = ChatWorkspace::Worktree;
+        let path = PathBuf::from("/tmp/chat-1/worktree");
+        chat.apply_event(
+            &ChatEvent::WorktreeReady {
+                path: path.clone(),
+                branch: "agent/chat-fix".to_owned(),
+            },
+            101,
+        );
+        let saved = serde_json::to_value(&chat.worktree).unwrap();
+        assert_eq!(saved.get("pruned"), None);
+
+        chat.mark_worktree_pruned(200);
+        assert_eq!(chat.archived_at, Some(200));
+        let worktree = chat.worktree.clone().unwrap();
+        assert!(worktree.pruned);
+        assert_eq!(worktree.branch, "agent/chat-fix");
+        let saved = serde_json::to_value(&worktree).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ChatWorktree>(saved).unwrap(),
+            worktree
+        );
+        // Chats saved before Bruk recorded it read as not pruned.
+        let older: ChatWorktree =
+            serde_json::from_str(r#"{"path":"/tmp/w","branch":"agent/chat-x"}"#).unwrap();
+        assert!(!older.pruned);
+
+        // Archived already: it keeps when.
+        chat.mark_worktree_pruned(300);
+        assert_eq!(chat.archived_at, Some(200));
+        // The worktree its next message makes is a new one.
+        chat.apply_event(
+            &ChatEvent::WorktreeReady {
+                path,
+                branch: "agent/chat-fix".to_owned(),
+            },
+            400,
+        );
+        assert!(!chat.worktree.unwrap().pruned);
+    }
+
+    #[test]
+    fn worktree_branches_skip_names_git_has_and_report_other_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.name", "Test User"],
+            &["config", "user.email", "test@example.com"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-m", "initial commit"],
+            &["branch", "agent/chat-fix"],
+            &["branch", "agent/chat-fix-2"],
+        ] {
+            git_in(&repo, args).unwrap();
+        }
+        assert_eq!(
+            unused_branch_name(&repo, "agent/chat-new"),
+            "agent/chat-new"
+        );
+        assert_eq!(
+            unused_branch_name(&repo, "agent/chat-fix"),
+            "agent/chat-fix-3"
+        );
+
+        let setup = |name: &str, branch: &str| ChatWorktreeSetup {
+            project_root: repo.clone(),
+            path: temp.path().join(name),
+            branch: branch.to_owned(),
+        };
+        assert_eq!(
+            ensure_chat_worktree(&setup("fix", "agent/chat-fix")),
+            Ok(Some("agent/chat-fix-3".to_owned()))
+        );
+        // Any other failure comes back as git reports it.
+        let err = ensure_chat_worktree(&setup("bad", "agent/chat..bad")).unwrap_err();
+        assert!(err.contains("agent/chat..bad"), "{err}");
+        assert!(!temp.path().join("bad").join(".git").exists());
     }
 }
