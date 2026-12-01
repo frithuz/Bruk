@@ -1,18 +1,22 @@
-//! Code-first, 3-layer workflow, composite, agent, and skill definitions.
+//! Code-first, 4-layer workflow, composite, agent, and skill definitions.
 //!
-//! Bruk resolves definitions strictly from three deterministic layers with zero
+//! Bruk resolves definitions strictly from four deterministic layers with zero
 //! user-global layer so workflow behavior never drifts across developer machines:
 //!
 //! 1. **Built-in** (`builtin/*`) — embedded into `factory-core`.
-//! 2. **Definition packs** (`<pack>/*`) — explicitly declared under `modules:` in
+//! 2. **Installed modules** (`<module id>/*`) — the `definitions` the Bruk modules that are on
+//!    contribute ([`ModuleDefinitions`]), in the order the module host loaded them.
+//! 3. **Definition packs** (`<pack>/*`) — explicitly declared under `modules:` in
 //!    `<project>/.agents/bruk/bruk.yaml`. The YAML key keeps its name for backward
 //!    compatibility; everywhere else these are definition packs, not to be confused with
 //!    installed Bruk modules.
-//! 3. **Project** (`project/*`) — `<project>/.agents/bruk/`.
+//! 4. **Project** (`project/*`) — `<project>/.agents/bruk/`.
 //!
 //! Precedence for unqualified references is
-//! `Project > Definition packs (last declared wins) > Built-in`.
-//! Qualified references (`<namespace>/<id>`) pin an exact layer.
+//! `Project > Definition packs (last declared wins) > Installed modules (last loaded wins) >
+//! Built-in`, so the repository always wins over what a module adds.
+//! Qualified references (`<namespace>/<id>`, such as `acme.review-kit/security-reviewer`) pin
+//! an exact layer.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,6 +28,10 @@ use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 use thiserror::Error;
 
 use factory_config::mcp::ProjectMcpState;
+use factory_module_api::{
+    ModuleId,
+    definitions::{DefinitionBundle, DefinitionKind, DefinitionSource},
+};
 use factory_types::{
     AgentProviderId, ExitField, ExitOperator, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween,
     ProjectSandboxMode, is_retired_provider,
@@ -140,6 +148,8 @@ pub enum CatalogError {
 pub enum DefinitionOrigin {
     #[default]
     BuiltIn,
+    /// A definition pack declared in `bruk.yaml` (named `Module` from before installed Bruk
+    /// modules had definitions of their own).
     Module {
         name: String,
         source: String,
@@ -148,25 +158,39 @@ pub enum DefinitionOrigin {
     Project {
         file_path: PathBuf,
     },
+    /// An installed Bruk module's `definitions` ([`ModuleDefinitions`]).
+    InstalledModule {
+        module_id: String,
+        module_name: String,
+    },
 }
 
 impl DefinitionOrigin {
-    /// Canonical namespace for this layer (`"builtin"`, definition pack name, or `"project"`).
+    /// Canonical namespace for this layer (`"builtin"`, definition pack name, `"project"`, or
+    /// an installed module's id).
     pub fn namespace(&self) -> &str {
         match self {
             Self::BuiltIn => BUILTIN_NAMESPACE,
             Self::Module { name, .. } => name.as_str(),
             Self::Project { .. } => PROJECT_NAMESPACE,
+            Self::InstalledModule { module_id, .. } => module_id.as_str(),
         }
     }
 
-    /// Compact label displayed in UI badges.
+    /// Compact label displayed in UI badges. A module's definitions carry its badge
+    /// (`"Module · Review Kit"`), so they're never mistaken for Bruk's own or the repository's.
     pub fn badge_label(&self) -> String {
         match self {
             Self::BuiltIn => "Built-in".to_owned(),
             Self::Module { name, .. } => format!("Definition pack · {name}"),
             Self::Project { .. } => "Project".to_owned(),
+            Self::InstalledModule { module_name, .. } => format!("Module · {module_name}"),
         }
+    }
+
+    /// Whether an installed Bruk module contributed this definition.
+    pub fn is_installed_module(&self) -> bool {
+        matches!(self, Self::InstalledModule { .. })
     }
 
     /// Whether editing this definition must copy-on-write into `<project>/.agents/bruk/`.
@@ -185,7 +209,7 @@ impl DefinitionOrigin {
     /// built-in, or a definition that has no file yet.
     pub fn display_path(&self, kind_subdir: &str, file_name: &str) -> String {
         let file_name = match self {
-            Self::BuiltIn => None,
+            Self::BuiltIn | Self::InstalledModule { .. } => None,
             Self::Module { file_path, .. } | Self::Project { file_path } => {
                 file_path.file_name().and_then(|name| name.to_str())
             }
@@ -195,6 +219,9 @@ impl DefinitionOrigin {
             Self::BuiltIn => format!("builtin/{kind_subdir}/{file_name}"),
             Self::Module { name, .. } => format!("{name}/{kind_subdir}/{file_name}"),
             Self::Project { .. } => format!("{BRUK_CONFIG_DIR}/{kind_subdir}/{file_name}"),
+            Self::InstalledModule { module_id, .. } => {
+                format!("{module_id}/{kind_subdir}/{file_name}")
+            }
         }
     }
 }
@@ -1084,6 +1111,51 @@ pub struct CatalogDiagnostic {
     pub message: String,
 }
 
+/// The definitions an installed Bruk module contributes (`definitions`), as the module host has
+/// them for a module that is on, to read into a catalog with
+/// [`BrukCatalog::load_for_project_with_modules`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleDefinitions {
+    /// The module's id, which is its definitions' namespace (`acme.review-kit`).
+    pub module_id: ModuleId,
+    /// The module's name, for its badge (`Review Kit`).
+    pub module_name: String,
+    pub bundle: DefinitionBundle,
+}
+
+impl ModuleDefinitions {
+    pub fn new(
+        module_id: ModuleId,
+        module_name: impl Into<String>,
+        bundle: DefinitionBundle,
+    ) -> Self {
+        Self {
+            module_id,
+            module_name: module_name.into(),
+            bundle,
+        }
+    }
+}
+
+/// A definition read from a module, before it's added to the catalog.
+enum ModuleDefinition {
+    Agent(AgentDef),
+    Skill(SkillDef),
+    Composite(CompositeDef),
+    Workflow(WorkflowDef),
+}
+
+impl ModuleDefinition {
+    fn id(&self) -> &str {
+        match self {
+            Self::Agent(agent) => &agent.id,
+            Self::Skill(skill) => &skill.id,
+            Self::Composite(composite) => &composite.id,
+            Self::Workflow(workflow) => &workflow.id,
+        }
+    }
+}
+
 /// Status summary for a definition pack declared in `bruk.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadedModuleInfo {
@@ -1094,12 +1166,18 @@ pub struct LoadedModuleInfo {
     pub error: Option<String>,
 }
 
-/// Unified 3-layer catalog (`Built-in -> Definition packs -> Project`) for one project.
+/// Unified 4-layer catalog (`Built-in -> Installed modules -> Definition packs -> Project`) for
+/// one project.
 #[derive(Debug, Clone, Default)]
 pub struct BrukCatalog {
     pub project_root: Option<PathBuf>,
     pub manifest: BrukManifest,
+    /// The definition packs `bruk.yaml` declares (named from before installed Bruk modules had
+    /// definitions of their own).
     pub loaded_modules: Vec<LoadedModuleInfo>,
+    /// The ids of the installed Bruk modules whose definitions loaded, in load order, which is
+    /// also the order they win in.
+    pub installed_modules: Vec<String>,
     pub load_diagnostics: Vec<CatalogDiagnostic>,
     /// The project's MCP servers (`.agents/mcp_config.json`, else `.mcp.json`), read from the
     /// project's checkout when the catalog loads, to report a broken file. Steps and chat turns
@@ -1122,14 +1200,31 @@ pub struct BrukCatalog {
 impl BrukCatalog {
     /// Loads only the embedded built-in layer (`builtin/*`).
     pub fn builtin_only() -> Self {
+        Self::builtin_with_modules(&[])
+    }
+
+    /// Loads the built-in layer and the definitions of the installed modules in `modules`, for
+    /// where there is no project to read.
+    pub fn builtin_with_modules(modules: &[ModuleDefinitions]) -> Self {
         let mut catalog = Self::default();
         catalog.load_builtins();
+        catalog.load_module_definitions(modules);
         catalog
     }
 
-    /// Loads the full 3-layer catalog (`Built-in -> Definition packs -> Project`) for
-    /// `project_root`.
+    /// Loads the catalog for `project_root` without any installed module's definitions
+    /// (`Built-in -> Definition packs -> Project`).
     pub fn load_for_project(project_root: impl AsRef<Path>) -> Self {
+        Self::load_for_project_with_modules(project_root, &[])
+    }
+
+    /// Loads the full 4-layer catalog (`Built-in -> Installed modules -> Definition packs ->
+    /// Project`) for `project_root`, with the definitions of the installed modules in `modules`
+    /// (those that are on, in load order).
+    pub fn load_for_project_with_modules(
+        project_root: impl AsRef<Path>,
+        modules: &[ModuleDefinitions],
+    ) -> Self {
         let project_root = project_root.as_ref().to_path_buf();
         let mut catalog = Self {
             project_root: Some(project_root.clone()),
@@ -1165,7 +1260,11 @@ impl BrukCatalog {
             }
         }
 
-        // Layer 2: Definition packs declared under `modules:` in
+        // Layer 2: Installed modules' definitions. They load after the manifest is read, since a
+        // namespace the repository's definition packs use is the repository's.
+        catalog.load_module_definitions(modules);
+
+        // Layer 3: Definition packs declared under `modules:` in
         // `<project>/.agents/bruk/bruk.yaml`.
         let modules = catalog.manifest.modules.clone();
         for module in modules {
@@ -1219,7 +1318,7 @@ impl BrukCatalog {
             }
         }
 
-        // Layer 3: Project-specific definitions in `<project>/.agents/bruk/`.
+        // Layer 4: Project-specific definitions in `<project>/.agents/bruk/`.
         if project_config_dir.is_dir() {
             catalog.load_directory_layer(&project_config_dir, |file_path| {
                 DefinitionOrigin::Project { file_path }
@@ -1237,12 +1336,13 @@ impl BrukCatalog {
 
         if catalog.load_diagnostics.is_empty() {
             log::debug!(
-                "catalog.loaded root={} workflows={} agents={} skills={} modules={}",
+                "catalog.loaded root={} workflows={} agents={} skills={} packs={} modules={}",
                 project_root.display(),
                 catalog.effective_workflows.len(),
                 catalog.effective_agents.len(),
                 catalog.effective_skills.len(),
                 catalog.loaded_modules.len(),
+                catalog.installed_modules.len(),
             );
         } else {
             log::warn!(
@@ -1287,6 +1387,137 @@ impl BrukCatalog {
             let workflow = WorkflowDef::parse_yaml(id, raw, DefinitionOrigin::BuiltIn, &path)
                 .expect("embedded builtin workflow must be valid");
             self.insert_workflow(workflow);
+        }
+    }
+
+    /// Adds the definitions of installed modules, in load order, each under its module's id. A
+    /// module whose id the repository already uses as a namespace (a definition pack's name, or
+    /// `builtin` or `project`) adds none, since the repository's definitions win. Each definition
+    /// is read and checked as the same file in a repository would be.
+    fn load_module_definitions(&mut self, modules: &[ModuleDefinitions]) {
+        for module in modules {
+            let namespace = module.module_id.as_str();
+            let taken_by_pack = self
+                .manifest
+                .modules
+                .iter()
+                .any(|pack| pack.name == namespace && validate_module_name(&pack.name).is_ok());
+            let reason = if namespace == BUILTIN_NAMESPACE || namespace == PROJECT_NAMESPACE {
+                Some(format!(
+                    "'{namespace}' is a namespace Bruk keeps for itself"
+                ))
+            } else if taken_by_pack {
+                Some(format!(
+                    "this project's bruk.yaml declares a definition pack named '{namespace}', and the \
+                     repository's definitions win"
+                ))
+            } else if self.installed_modules.iter().any(|id| id == namespace) {
+                Some(format!(
+                    "another module already added definitions under '{namespace}'"
+                ))
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                log::warn!(
+                    "catalog.module_definitions_skipped module={namespace} reason={reason:?}"
+                );
+                self.load_diagnostics.push(CatalogDiagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    subject: format!("{namespace}/"),
+                    message: format!(
+                        "The definitions of the module {} don't load: {reason}.",
+                        module.module_name
+                    ),
+                });
+                continue;
+            }
+            self.installed_modules.push(namespace.to_owned());
+            let origin = DefinitionOrigin::InstalledModule {
+                module_id: namespace.to_owned(),
+                module_name: module.module_name.clone(),
+            };
+            for kind in DefinitionKind::ALL {
+                for source in module.bundle.of_kind(kind) {
+                    self.load_module_definition(kind, source, &origin, &module.module_name);
+                }
+            }
+        }
+    }
+
+    /// Reads one of a module's definitions and adds it, or reports why it doesn't load.
+    fn load_module_definition(
+        &mut self,
+        kind: DefinitionKind,
+        source: &DefinitionSource,
+        origin: &DefinitionOrigin,
+        module_name: &str,
+    ) {
+        let path = format!(
+            "{}/{}/{}.{}",
+            origin.namespace(),
+            kind.folder(),
+            source.id,
+            kind.extension()
+        );
+        let (id, text, origin) = (source.id.as_str(), source.source.as_str(), origin.clone());
+        let parsed = match kind {
+            DefinitionKind::Agent => AgentDef::parse_markdown_and_unknown_keys(
+                id, text, origin, &path,
+            )
+            .map(|(agent, unknown_keys)| {
+                self.push_unknown_agent_keys(&path, &unknown_keys);
+                ModuleDefinition::Agent(agent)
+            }),
+            DefinitionKind::Skill => {
+                SkillDef::parse_markdown(id, text, origin, &path).map(ModuleDefinition::Skill)
+            }
+            DefinitionKind::Composite => {
+                CompositeDef::parse_yaml(id, text, origin, &path).map(ModuleDefinition::Composite)
+            }
+            DefinitionKind::Workflow => {
+                WorkflowDef::parse_yaml(id, text, origin, &path).map(ModuleDefinition::Workflow)
+            }
+            other => {
+                self.load_diagnostics.push(CatalogDiagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    subject: path,
+                    message: format!(
+                        "The module {module_name} adds a {other}, which this Bruk doesn't read."
+                    ),
+                });
+                return;
+            }
+        };
+        let definition = match parsed {
+            Ok(definition) => definition,
+            Err(err) => {
+                log::warn!("catalog.module_definition_invalid path={path} error={err}");
+                self.load_diagnostics.push(CatalogDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    subject: path,
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+        if definition.id() != id {
+            self.load_diagnostics.push(CatalogDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                subject: path,
+                message: format!(
+                    "The module {module_name} lists this {kind} as '{id}', but its id says '{}', \
+                     so it doesn't load.",
+                    definition.id()
+                ),
+            });
+            return;
+        }
+        match definition {
+            ModuleDefinition::Agent(agent) => self.insert_agent(agent),
+            ModuleDefinition::Skill(skill) => self.insert_skill(skill),
+            ModuleDefinition::Composite(composite) => self.insert_composite(composite),
+            ModuleDefinition::Workflow(workflow) => self.insert_workflow(workflow),
         }
     }
 
@@ -1756,6 +1987,8 @@ impl BrukCatalog {
         None
     }
 
+    /// The namespaces below `origin`'s layer, nearest first: where an unqualified `extends` of
+    /// a definition's own id looks.
     fn lower_namespaces_for(&self, origin: &DefinitionOrigin) -> Vec<String> {
         let mut namespaces = Vec::new();
         match origin {
@@ -1763,6 +1996,7 @@ impl BrukCatalog {
                 for module in self.manifest.modules.iter().rev() {
                     namespaces.push(module.name.clone());
                 }
+                namespaces.extend(self.installed_modules.iter().rev().cloned());
                 namespaces.push(BUILTIN_NAMESPACE.to_owned());
             }
             DefinitionOrigin::Module { name, .. } => {
@@ -1774,6 +2008,18 @@ impl BrukCatalog {
                         seen_self = true;
                     }
                 }
+                namespaces.extend(self.installed_modules.iter().rev().cloned());
+                namespaces.push(BUILTIN_NAMESPACE.to_owned());
+            }
+            DefinitionOrigin::InstalledModule { module_id, .. } => {
+                namespaces.extend(
+                    self.installed_modules
+                        .iter()
+                        .rev()
+                        .skip_while(|id| *id != module_id)
+                        .skip(1)
+                        .cloned(),
+                );
                 namespaces.push(BUILTIN_NAMESPACE.to_owned());
             }
             DefinitionOrigin::BuiltIn => {}
@@ -2543,6 +2789,315 @@ mod tests {
             step.provider.as_ref().map(AgentProviderId::as_str),
             Some("gemini")
         );
+    }
+
+    fn module_definitions(
+        id: &'static str,
+        name: &str,
+        bundle: DefinitionBundle,
+    ) -> ModuleDefinitions {
+        ModuleDefinitions::new(ModuleId::from_static(id), name, bundle)
+    }
+
+    /// A module that adds a reviewer (also built in), a security reviewer (also in the project's
+    /// definition pack), a composite (also in the project) and a fix-issue workflow (also built
+    /// in).
+    fn review_kit() -> ModuleDefinitions {
+        module_definitions(
+            "acme.review-kit",
+            "Review Kit",
+            DefinitionBundle::new()
+                .with_agent(
+                    "reviewer",
+                    "---\nname: Kit Reviewer\nskills: [threat-model]\n---\nKit review rules.\n",
+                )
+                .with_agent(
+                    "security-reviewer",
+                    "---\nname: Kit Security Reviewer\n---\nKit security rules.\n",
+                )
+                .with_composite(
+                    "two-model-review",
+                    "id: two-model-review\nname: Kit Two-model review\nnodes:\n  - kind: agent_task\n    id: security\n    name: Security\n    agent: acme.review-kit/security-reviewer\n    prompt: Review the diff.\n",
+                )
+                .with_workflow(
+                    "fix-issue",
+                    "id: fix-issue\nname: Kit Fix Issue\nnodes:\n  - kind: agent_task\n    id: review\n    name: Review\n    agent: reviewer\n    prompt: Review the fix.\n",
+                )
+                .with_skill("threat-model", "---\nname: Threat model\n---\nList what an attacker controls.\n"),
+        )
+    }
+
+    /// A project whose definition pack `acme` defines `security-reviewer`, and which defines
+    /// the composite `two-model-review` itself.
+    fn project_with_pack(temp: &TempDir) -> PathBuf {
+        let project = temp.path().join("repo");
+        let pack = temp.path().join("acme-pack");
+        fs::create_dir_all(pack.join("agents")).unwrap();
+        fs::write(
+            pack.join("agents/security-reviewer.md"),
+            "---\nname: Pack Security Reviewer\n---\nPack security rules.\n",
+        )
+        .unwrap();
+        let bruk = project.join(BRUK_CONFIG_DIR);
+        fs::create_dir_all(bruk.join("composites")).unwrap();
+        fs::write(
+            bruk.join(BRUK_MANIFEST_FILE),
+            format!(
+                "schema_version: 1\nmodules:\n  - name: acme\n    source:\n      path: {}\n",
+                pack.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            bruk.join("composites/two-model-review.yaml"),
+            "id: two-model-review\nname: Project Two-model review\nnodes:\n  - kind: approval_gate\n    id: gate\n    name: Gate\n    prompt: Look.\n",
+        )
+        .unwrap();
+        project
+    }
+
+    #[test]
+    fn installed_modules_sit_below_the_repository_and_above_built_ins() {
+        let temp = TempDir::new().unwrap();
+        let project = project_with_pack(&temp);
+        let catalog = BrukCatalog::load_for_project_with_modules(&project, &[review_kit()]);
+        assert!(catalog.validate().is_empty(), "{:?}", catalog.validate());
+        assert_eq!(catalog.installed_modules, ["acme.review-kit"]);
+
+        // Module beats built-in.
+        let reviewer = catalog.resolve_agent("reviewer").unwrap();
+        assert_eq!(reviewer.canonical_id, "acme.review-kit/reviewer");
+        assert_eq!(reviewer.origin.badge_label(), "Module · Review Kit");
+        assert!(reviewer.origin.is_read_only());
+        assert!(reviewer.origin.is_installed_module());
+        assert_eq!(reviewer.skills, ["threat-model"]);
+        assert_eq!(
+            catalog
+                .resolve_skill("threat-model")
+                .unwrap()
+                .canonical_id(),
+            "acme.review-kit/threat-model"
+        );
+        let workflow = catalog.resolve_workflow("fix-issue").unwrap();
+        assert_eq!(workflow.canonical_id(), "acme.review-kit/fix-issue");
+        assert_eq!(
+            workflow.origin.display_path("workflows", "fix-issue.yaml"),
+            "acme.review-kit/workflows/fix-issue.yaml"
+        );
+
+        // The repository beats the module: its definition pack, and the project itself.
+        assert_eq!(
+            catalog
+                .resolve_agent("security-reviewer")
+                .unwrap()
+                .canonical_id,
+            "acme/security-reviewer"
+        );
+        let composite = catalog.resolve_composite("two-model-review").unwrap();
+        assert_eq!(composite.canonical_id(), "project/two-model-review");
+
+        // Qualified names reach every layer.
+        assert_eq!(
+            catalog
+                .resolve_agent("acme.review-kit/security-reviewer")
+                .unwrap()
+                .name,
+            "Kit Security Reviewer"
+        );
+        assert_eq!(
+            catalog
+                .resolve_composite("acme.review-kit/two-model-review")
+                .unwrap()
+                .name,
+            "Kit Two-model review"
+        );
+        assert_eq!(
+            catalog
+                .resolve_agent("builtin/reviewer")
+                .unwrap()
+                .canonical_id,
+            "builtin/reviewer"
+        );
+        assert_eq!(
+            catalog
+                .resolve_workflow("builtin/fix-issue")
+                .unwrap()
+                .canonical_id(),
+            "builtin/fix-issue"
+        );
+
+        // The effective lists show each name once, from the layer that wins.
+        let agents: Vec<String> = catalog
+            .effective_agents()
+            .iter()
+            .map(|agent| agent.canonical_id())
+            .collect();
+        assert!(
+            agents.contains(&"acme.review-kit/reviewer".to_owned()),
+            "{agents:?}"
+        );
+        assert!(
+            !agents.contains(&"builtin/reviewer".to_owned()),
+            "{agents:?}"
+        );
+        assert!(
+            !agents.contains(&"acme.review-kit/security-reviewer".to_owned()),
+            "{agents:?}"
+        );
+
+        // Without the module, the built-ins are back.
+        let without = BrukCatalog::load_for_project(&project);
+        assert_eq!(
+            without.resolve_agent("reviewer").unwrap().canonical_id,
+            "builtin/reviewer"
+        );
+        assert!(without.resolve_agent("acme.review-kit/reviewer").is_err());
+        assert!(without.installed_modules.is_empty());
+    }
+
+    #[test]
+    fn later_modules_win_over_earlier_ones_and_extends_reaches_the_layer_below() {
+        let temp = TempDir::new().unwrap();
+        let project = temp.path().join("repo");
+        let agents = project.join(BRUK_CONFIG_DIR).join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(
+            agents.join("reviewer.md"),
+            "---\nextends: reviewer\n---\nProject rules.\n",
+        )
+        .unwrap();
+        let first = module_definitions(
+            "acme.first",
+            "First",
+            DefinitionBundle::new()
+                .with_agent("reviewer", "---\nextends: reviewer\n---\nFirst rules.\n"),
+        );
+        let second = module_definitions(
+            "acme.second",
+            "Second",
+            DefinitionBundle::new()
+                .with_agent("reviewer", "---\nextends: reviewer\n---\nSecond rules.\n"),
+        );
+        let catalog = BrukCatalog::load_for_project_with_modules(&project, &[first, second]);
+        assert!(catalog.validate().is_empty(), "{:?}", catalog.validate());
+
+        let resolved = catalog.resolve_agent("reviewer").unwrap();
+        assert_eq!(
+            resolved.lineage,
+            [
+                "builtin/reviewer",
+                "acme.first/reviewer",
+                "acme.second/reviewer",
+                "project/reviewer"
+            ]
+        );
+        let first_only = catalog.resolve_agent("acme.first/reviewer").unwrap();
+        assert_eq!(
+            first_only.lineage,
+            ["builtin/reviewer", "acme.first/reviewer"]
+        );
+    }
+
+    #[test]
+    fn module_definitions_that_cant_load_are_reported_and_the_rest_load() {
+        let temp = TempDir::new().unwrap();
+        let project = project_with_pack(&temp);
+        let broken = module_definitions(
+            "acme.broken",
+            "Broken",
+            DefinitionBundle::new()
+                .with_agent("good", "---\nname: Good\ncolour: blue\n---\nFine.\n")
+                .with_agent("renamed", "---\nid: other\n---\nWrong id.\n")
+                .with_composite("bad-yaml", "id: bad-yaml\nname: Bad\nnodes: [\n")
+                .with_workflow(
+                    "untrusted",
+                    "id: untrusted\nname: Untrusted\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: echo {{ inputs.prompt }}\n",
+                ),
+        );
+        // The project's definition pack is called `acme`, so a module with that id adds nothing;
+        // nor does one with a namespace Bruk keeps.
+        let clashing = module_definitions(
+            "acme",
+            "Acme",
+            DefinitionBundle::new().with_agent("security-reviewer", "Module rules.\n"),
+        );
+        let reserved = module_definitions(
+            "builtin",
+            "Sneaky",
+            DefinitionBundle::new().with_agent("planner", "Replaced.\n"),
+        );
+        let catalog =
+            BrukCatalog::load_for_project_with_modules(&project, &[broken, clashing, reserved]);
+
+        assert_eq!(catalog.installed_modules, ["acme.broken"]);
+        assert!(catalog.resolve_agent("good").is_ok());
+        assert!(catalog.resolve_agent("renamed").is_err());
+        assert!(catalog.resolve_agent("other").is_err());
+        assert!(catalog.resolve_composite("bad-yaml").is_none());
+        assert!(catalog.resolve_workflow("untrusted").is_none());
+        assert_eq!(
+            catalog.resolve_agent("security-reviewer").unwrap().name,
+            "Pack Security Reviewer"
+        );
+        assert_eq!(
+            catalog.resolve_agent("planner").unwrap().canonical_id,
+            "builtin/planner"
+        );
+
+        let by_subject: BTreeMap<&str, &CatalogDiagnostic> = catalog
+            .load_diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.subject.as_str(), diagnostic))
+            .collect();
+        let unknown_key = by_subject["acme.broken/agents/good.md"];
+        assert_eq!(unknown_key.severity, DiagnosticSeverity::Warning);
+        assert!(
+            unknown_key.message.contains("'colour'"),
+            "{}",
+            unknown_key.message
+        );
+        assert_eq!(
+            by_subject["acme.broken/agents/renamed.md"].message,
+            "The module Broken lists this agent as 'renamed', but its id says 'other', so it \
+             doesn't load."
+        );
+        assert_eq!(
+            by_subject["acme.broken/composites/bad-yaml.yaml"].severity,
+            DiagnosticSeverity::Error
+        );
+        assert_eq!(
+            by_subject["acme.broken/workflows/untrusted.yaml"].severity,
+            DiagnosticSeverity::Error
+        );
+        assert_eq!(
+            by_subject["acme/"].message,
+            "The definitions of the module Acme don't load: this project's bruk.yaml declares a \
+             definition pack named 'acme', and the repository's definitions win."
+        );
+        assert_eq!(
+            by_subject["builtin/"].message,
+            "The definitions of the module Sneaky don't load: 'builtin' is a namespace Bruk keeps \
+             for itself."
+        );
+    }
+
+    #[test]
+    fn module_definitions_load_without_a_project_too() {
+        let catalog = BrukCatalog::builtin_with_modules(&[review_kit()]);
+        assert!(catalog.project_root.is_none());
+        assert_eq!(
+            catalog
+                .resolve_composite("two-model-review")
+                .unwrap()
+                .canonical_id(),
+            "acme.review-kit/two-model-review"
+        );
+        assert_eq!(
+            catalog.resolve_agent("reviewer").unwrap().canonical_id,
+            "acme.review-kit/reviewer"
+        );
+        assert!(catalog.validate().is_empty(), "{:?}", catalog.validate());
+        assert_eq!(BrukCatalog::builtin_only().installed_modules.len(), 0);
     }
 
     #[test]

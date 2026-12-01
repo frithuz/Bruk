@@ -30,6 +30,7 @@ use factory_module_api::{
         SignInRequest, StopReason, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind, UsageReport,
         UsageScope,
     },
+    definitions::DefinitionBundle,
     services::SettingsScope,
     settings::{
         Field, FieldCondition, FieldKind, InfoRow, Notice, NoticeTone, SelectChoice, SettingAction,
@@ -2839,4 +2840,135 @@ fn preferences_modules_lists_the_modules_turns_them_off_and_draws_their_settings
     app.press("id:prefs-tab-providers").unwrap();
     app.wait_for_within("id:prefs-claude-module-install", WAIT)
         .unwrap();
+}
+
+// ---- A module's definitions ------------------------------------------------------------------
+
+/// A module that adds nothing but definitions: an agent, a composite that runs it, and a workflow
+/// that uses the composite.
+struct ReviewKitModule;
+
+fn review_kit() -> DefinitionBundle {
+    DefinitionBundle::new()
+        .with_agent(
+            "security-reviewer",
+            "---\nname: Security reviewer\ndescription: Looks for injection\nprovider: claude\n---\n\nReview the diff.\n",
+        )
+        .with_composite(
+            "two-model-review",
+            "id: two-model-review\nname: Two-model review\ndescription: Two agents review the diff\nnodes:\n  - kind: agent_task\n    id: security\n    name: Security review\n    agent: security-reviewer\n    prompt: Review the diff.\n",
+        )
+        .with_workflow(
+            "security-sweep",
+            "id: security-sweep\nname: Security sweep\nnodes:\n  - kind: composite\n    id: review\n    name: Review\n    uses: two-model-review\n",
+        )
+}
+
+impl Module for ReviewKitModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(
+            ModuleId::from_static("acme.review-kit"),
+            "Review Kit",
+            "0.1.0",
+        )
+        .with_description("Agents and composites for reviewing changes.")
+        .with_definitions(review_kit().manifest())
+    }
+
+    fn definitions(&self) -> Option<DefinitionBundle> {
+        Some(review_kit())
+    }
+}
+
+#[test]
+fn a_modules_definitions_join_the_project_with_its_badge_until_it_is_turned_off() {
+    let fake = Fake::ready();
+    let _serial = with_modules(vec![
+        Arc::new(FakeModule(fake.clone())),
+        Arc::new(ReviewKitModule),
+    ]);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("kit-repo");
+    init_repo(&repo_dir);
+    let mut app = start_with_claude(db_path);
+
+    // A new chat can pick the module's agent, which says whose it is.
+    open_chats_for(&mut app, "kit-repo", &repo_dir);
+    press_until(
+        &mut app,
+        "id:chat-new-agent",
+        "role:option[Security reviewer (Module · Review Kit)]",
+    );
+    app.press("role:option[Security reviewer (Module · Review Kit)]")
+        .unwrap();
+    app.wait_for_gone("role:option[Security reviewer (Module · Review Kit)]", WAIT)
+        .unwrap();
+    assert!(app.shows("Security reviewer (Module · Review Kit)"));
+
+    // The module's workflow is on the Workflows page beside Bruk's, with the module's badge.
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for_within("kit-repo · 3 workflows · 0 running", WAIT)
+        .unwrap();
+    assert!(app.screen().shows("Security sweep"));
+    assert!(app.screen().shows("Module · Review Kit"));
+    assert!(app.screen().shows("Built-in"));
+
+    // Its agent and composite are in the editor's palette, with the badge too.
+    app.press("id:wfo-row-security-sweep").unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for("id:wfe-origin-badge").unwrap();
+    app.wait_for("id:wfe-palette-catalog-agent-security-reviewer")
+        .unwrap();
+    assert!(
+        app.screen()
+            .matches("id:wfe-palette-catalog-comp-two-model-review")
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .shows("Module · Review Kit · Looks for injection")
+    );
+    assert!(
+        app.screen()
+            .shows("Module · Review Kit · Two agents review the diff")
+    );
+    app.press("id:wfe-header-validate").unwrap();
+    app.wait_for("Valid workflow — 1 steps, ready to run.")
+        .unwrap();
+    app.press("id:wfe-validation-dismiss").unwrap();
+    app.press("id:wfe-header-back").unwrap();
+    app.wait_for("id:wfo-row-security-sweep").unwrap();
+
+    // Preferences › Modules says what it adds; turning it off takes it all away.
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-tab-modules").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for_within("id:prefs-module-row-acme-review-kit", WAIT)
+        .unwrap();
+    app.press("id:prefs-module-row-acme-review-kit").unwrap();
+    app.wait_for("id:prefs-module-acme-review-kit-contributes")
+        .unwrap();
+    assert!(app.screen().shows(
+        "Agents: security-reviewer · Composites: two-model-review · Workflows: security-sweep"
+    ));
+    app.press("id:prefs-module-acme-review-kit-switch").unwrap();
+    app.wait_for_within("id:prefs-module-acme-review-kit-off", WAIT)
+        .unwrap();
+    app.press_key("mod+w").unwrap();
+    app.wait_for_within("kit-repo · 2 workflows · 0 running", WAIT)
+        .unwrap();
+    assert!(!app.screen().shows("Security sweep"));
+    assert!(!app.screen().shows("Module · Review Kit"));
+
+    // And back on.
+    app.press_key("mod+,").unwrap();
+    app.wait_for_within("id:prefs-module-acme-review-kit-switch", WAIT)
+        .unwrap();
+    app.press("id:prefs-module-acme-review-kit-switch").unwrap();
+    app.wait_for_within("Turned Review Kit on.", WAIT).unwrap();
+    app.press_key("mod+w").unwrap();
+    app.wait_for_within("kit-repo · 3 workflows · 0 running", WAIT)
+        .unwrap();
+    assert!(app.screen().shows("Security sweep"));
 }

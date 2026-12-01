@@ -61,10 +61,10 @@ pub use definitions::{
     BRUK_WORKFLOWS_SUBDIR, BUILTIN_NAMESPACE, BrukCatalog, BrukManifest, CatalogDiagnostic,
     CatalogError, CommentOnIssueStepDef, CompositeDef, CompositeStepDef, ConditionStepDef,
     DefinitionOrigin, DefinitionRef, DiagnosticSeverity, InputParamDef, LoadedModuleInfo,
-    LoopExitConditionDef, LoopNodeDef, ModuleDecl, ModuleSource, OpenPullRequestStepDef,
-    PROJECT_NAMESPACE, ResolvedAgent, SetIssueStatusStepDef, ShellCommandStepDef, SkillDef,
-    WorkflowDef, WorkflowNodeDef, WorkflowTriggersDef, sync_project_workflows_from_catalog,
-    validate_identifier,
+    LoopExitConditionDef, LoopNodeDef, ModuleDecl, ModuleDefinitions, ModuleSource,
+    OpenPullRequestStepDef, PROJECT_NAMESPACE, ResolvedAgent, SetIssueStatusStepDef,
+    ShellCommandStepDef, SkillDef, WorkflowDef, WorkflowNodeDef, WorkflowTriggersDef,
+    sync_project_workflows_from_catalog, validate_identifier,
 };
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
 pub use github_intake::{

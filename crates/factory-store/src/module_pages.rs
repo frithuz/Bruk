@@ -351,6 +351,10 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
                 for agent in &info.manifest.contributions.agent_providers {
                     crate::agent_pages::agent_module_switched(agent);
                 }
+                // Its agents, composites, workflows and skills join or leave every catalog.
+                if !info.manifest.contributions.definitions.is_empty() {
+                    crate::workflows_overview::reload_catalogs_for_modules();
+                }
             }
         }
     });

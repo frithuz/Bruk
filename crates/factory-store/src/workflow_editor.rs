@@ -277,6 +277,30 @@ pub fn add_workflow_editor_catalog_composite(composite_id: &str) {
     });
 }
 
+/// Adds an agent task for the catalog agent `agent_id` (one a module adds, from the palette).
+pub fn add_workflow_editor_catalog_agent(agent_id: &str) {
+    let agent_id = agent_id.to_owned();
+    batch(|| {
+        core().with_untracked(|core| {
+            shell().update(|shell| {
+                workflows().with_untracked(|workflows| {
+                    workflow_editors().update(|editors| {
+                        let catalog = workflows.active_catalog_clone(core);
+                        if let Some(agent) = catalog.raw_agent(&agent_id).cloned() {
+                            let doc = editors.ensure_workflow_editor_mut(core);
+                            doc.add_catalog_agent(&agent, &catalog);
+                            editors.workflow_editor_inspector_visible = true;
+                            editors.workflow_editor_validation = None;
+                            shell.status_message =
+                                Some(format!("Added agent '{}' to workflow", agent.name));
+                        }
+                    })
+                })
+            })
+        })
+    });
+}
+
 pub fn update_workflow_editor_step_agent(step_id: &str, agent_ref: Option<&str>) {
     let step_id = step_id.to_owned();
     let agent_owned = agent_ref.map(str::to_owned);

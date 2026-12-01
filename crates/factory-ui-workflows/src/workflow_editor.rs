@@ -9,7 +9,7 @@ use factory_workflows::{
     EditorLoopBlock, EditorNode, EditorSelection, EditorStep, LoopExitCondition, PaletteCategory,
     StepTypeKind, WorkflowEditorDocument,
 };
-use nsh_base::{SelectItem, SelectValue, button, input, select};
+use nsh_base::{ButtonElement, SelectItem, SelectValue, button, input, select};
 use nsh_core::prelude::*;
 
 use factory_store as store;
@@ -337,9 +337,10 @@ fn left_step_palette() -> impl IntoElement {
             let mut list = view().px(px(12.0)).pb(px(18.0)).gap(px(14.0));
             let mut matched_any = false;
 
+            let q = query.trim().to_ascii_lowercase();
             for category in PaletteCategory::ALL {
-                if *category == PaletteCategory::Composites && !store::demo_mode() {
-                    let q = query.trim().to_ascii_lowercase();
+                // The project's composites, Bruk's and those modules add, from the catalog.
+                if *category == PaletteCategory::Composites {
                     let catalog_composites: Vec<_> = store::active_catalog_composites()
                         .into_iter()
                         .filter(|c| {
@@ -377,8 +378,24 @@ fn left_step_palette() -> impl IntoElement {
                     .copied()
                     .filter(|kind| kind.category() == *category && kind.matches_query(&query))
                     .collect();
+                // Agents modules add join Bruk's own, with the module's badge.
+                let module_agents: Vec<_> = if *category == PaletteCategory::Agents {
+                    store::active_catalog_agents()
+                        .into_iter()
+                        .filter(|agent| agent.origin.is_installed_module())
+                        .filter(|agent| {
+                            q.is_empty()
+                                || agent.name.to_ascii_lowercase().contains(&q)
+                                || agent.id.to_ascii_lowercase().contains(&q)
+                                || agent.description.to_ascii_lowercase().contains(&q)
+                                || "agents".contains(&q)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
 
-                if items.is_empty() {
+                if items.is_empty() && module_agents.is_empty() {
                     continue;
                 }
                 matched_any = true;
@@ -394,6 +411,15 @@ fn left_step_palette() -> impl IntoElement {
                 for kind in items {
                     let is_highlighted = highlighted == Some(kind);
                     section = section.child(palette_step_card(kind, is_highlighted));
+                }
+                for agent in module_agents {
+                    let subtitle = if agent.description.is_empty() {
+                        agent.origin.badge_label()
+                    } else {
+                        format!("{} · {}", agent.origin.badge_label(), agent.description)
+                    };
+                    section =
+                        section.child(catalog_agent_palette_card(agent.id, agent.name, subtitle));
                 }
                 list = list.child(section);
             }
@@ -415,10 +441,53 @@ fn left_step_palette() -> impl IntoElement {
 fn catalog_composite_palette_card(id: String, title: String, subtitle: String) -> impl IntoElement {
     let test_id = format!("wfe-palette-catalog-comp-{id}");
     let id_for_press = id.clone();
-    button()
-        .test_id(&test_id)
-        .accessibility_label(format!("Add composite {title}"))
-        .on_press(move || store::add_workflow_editor_catalog_composite(&id_for_press))
+    catalog_palette_card(
+        button()
+            .test_id(&test_id)
+            .accessibility_label(format!("Add composite {title}"))
+            .on_press(move || store::add_workflow_editor_catalog_composite(&id_for_press)),
+        icons::composite_grid(palette::text_muted()),
+        title,
+        subtitle,
+    )
+}
+
+/// An agent a module adds, in the palette's Agents section.
+fn catalog_agent_palette_card(id: String, title: String, subtitle: String) -> impl IntoElement {
+    let test_id = format!("wfe-palette-catalog-agent-{id}");
+    let id_for_press = id.clone();
+    catalog_palette_card(
+        button()
+            .test_id(&test_id)
+            .accessibility_label(format!("Add agent {title}"))
+            .on_press(move || store::add_workflow_editor_catalog_agent(&id_for_press)),
+        text(monogram(&title))
+            .text_size(px(10.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(palette::text_muted()),
+        title,
+        subtitle,
+    )
+}
+
+/// The first letters of a name's first two words (`"Security reviewer"` → `"SR"`).
+fn monogram(name: &str) -> String {
+    name.split_whitespace()
+        .filter_map(|word| word.chars().next())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+/// A palette card for something from the catalog: `badge` in its square, then its title and
+/// subtitle.
+fn catalog_palette_card(
+    button: ButtonElement,
+    badge: impl IntoElement,
+    title: String,
+    subtitle: String,
+) -> impl IntoElement {
+    button
         .rounded(px(8.5))
         .border_1()
         .border_color(palette::border_color())
@@ -441,7 +510,7 @@ fn catalog_composite_palette_card(id: String, title: String, subtitle: String) -
                         .items_center()
                         .justify_center()
                         .bg(palette::editor_palette_badge_bg())
-                        .child(icons::composite_grid(palette::text_muted())),
+                        .child(badge),
                 )
                 .child(
                     view()

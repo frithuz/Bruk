@@ -1,9 +1,14 @@
 //! The module host that runs the agent modules, and the checks of the agents added in Preferences
 //! when Bruk starts.
 
-use std::sync::{Arc, LazyLock};
+use std::{
+    path::Path,
+    sync::{Arc, LazyLock},
+};
 
+use factory_modules::HostState;
 use factory_types::AgentProviderId;
+use factory_workflows::{BrukCatalog, ModuleDefinitions};
 
 use crate::secrets::secrets;
 use crate::state::core;
@@ -77,13 +82,44 @@ pub(crate) fn start_module_host() {
             );
             slot.started(start, host);
         });
-    if let Err(err) = spawned {
-        log::warn!(target: "bruk::modules", "host.start_failed error={err}");
-        slot.failed(
-            start,
-            format!("Bruk couldn't start a thread for them: {err}"),
-        );
+    match spawned {
+        // The catalogs read while the folder opened were read before the host was up, so they
+        // have none of its modules' definitions.
+        Ok(_) => crate::workflows_overview::reload_catalogs_once_modules_start(),
+        Err(err) => {
+            log::warn!(target: "bruk::modules", "host.start_failed error={err}");
+            slot.failed(
+                start,
+                format!("Bruk couldn't start a thread for them: {err}"),
+            );
+        }
     }
+}
+
+/// The definitions (`definitions`) of the modules that are on, from the module host that is up,
+/// without waiting: none while it starts. Every catalog is read again once it has started
+/// ([`crate::workflows_overview::reload_catalogs_once_modules_start`]).
+pub(crate) fn module_definitions() -> Vec<ModuleDefinitions> {
+    match MODULE_HOST.state() {
+        HostState::Ready(host) => host
+            .definitions()
+            .into_iter()
+            .map(|(manifest, bundle)| ModuleDefinitions::new(manifest.id, manifest.name, bundle))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A project's catalog, with the definitions of the modules that are on below the repository's
+/// own.
+pub(crate) fn load_catalog(project_root: &Path) -> BrukCatalog {
+    BrukCatalog::load_for_project_with_modules(project_root, &module_definitions())
+}
+
+/// Bruk's built-in definitions and those of the modules that are on, where there's no project's
+/// catalog to read (Demo Mode, or no project selected).
+pub(crate) fn builtin_catalog() -> BrukCatalog {
+    BrukCatalog::builtin_with_modules(&module_definitions())
 }
 
 /// Where the module host is kept. The runner, chats and agent settings pages take the host from

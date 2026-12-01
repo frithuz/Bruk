@@ -173,20 +173,28 @@ pub fn chat_provider_options() -> Vec<AgentProviderId> {
     })
 }
 
-/// The selected project's agents as `(reference, name)`.
+/// The selected project's agents as `(reference, name)`. An agent a module adds carries the
+/// module's badge (`"Security reviewer (Module · Review Kit)"`).
 pub fn chat_agent_options() -> Vec<(String, String)> {
     let agents = |catalog: &BrukCatalog| -> Vec<(String, String)> {
         catalog
             .effective_agents()
             .into_iter()
-            .map(|agent| (agent.id.clone(), agent.name.clone()))
+            .map(|agent| {
+                let name = if agent.origin.is_installed_module() {
+                    format!("{} ({})", agent.name, agent.origin.badge_label())
+                } else {
+                    agent.name.clone()
+                };
+                (agent.id.clone(), name)
+            })
             .collect()
     };
     core().with(|core| {
         workflows().with(
             |workflows| match workflows.catalogs.get(&core.selected_project_name()) {
                 Some(catalog) => agents(catalog),
-                None => agents(&BrukCatalog::builtin_only()),
+                None => agents(&crate::host::builtin_catalog()),
             },
         )
     })

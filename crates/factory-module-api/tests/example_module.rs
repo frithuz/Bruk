@@ -20,6 +20,7 @@ use factory_module_api::{
         SignInRequest, StopReason, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind, UsageReport,
         UsageScope, WorkspaceSideEffects,
     },
+    definitions::{DefinitionBundle, DefinitionKind},
     services::{
         ActionTarget, Checksum, DownloadRequest, HttpError, HttpRequest, Notification,
         NotificationAction, ProcessEnvMode, ProcessError, ProcessOutput, ProcessSpec,
@@ -1133,4 +1134,104 @@ fn a_listed_settings_pane_has_to_come_with_a_handler() {
         panic!("a module without the settings handler its manifest lists loaded");
     };
     assert!(err.to_string().contains("settings pane"), "{err}");
+}
+
+// ---- A module with definitions ---------------------------------------------------------------
+
+/// A module that contributes nothing but definitions (`definitions`): an agent, a composite that
+/// runs it, and a skill the agent uses, written as a repository would write them under
+/// `.agents/bruk/`. A real module keeps them in files and reads them with `include_str!`.
+struct ReviewKitModule {
+    /// Return a workflow the manifest doesn't list, to check the host notices.
+    extra_workflow: bool,
+}
+
+fn review_kit() -> DefinitionBundle {
+    DefinitionBundle::new()
+        .with_agent(
+            "security-reviewer",
+            "---\n\
+             name: Security reviewer\n\
+             description: Reviews a diff for security problems\n\
+             provider: claude\n\
+             skills: [threat-model]\n\
+             ---\n\n\
+             Review the diff for injection, secrets and unsafe defaults.\n",
+        )
+        .with_composite(
+            "two-model-review",
+            "id: two-model-review\n\
+             name: Two-model review\n\
+             description: Two agents review the diff\n\
+             nodes:\n\
+             \x20 - kind: agent_task\n\
+             \x20   id: security\n\
+             \x20   name: Security review\n\
+             \x20   agent: security-reviewer\n\
+             \x20   prompt: Review the diff.\n",
+        )
+        .with_skill(
+            "threat-model",
+            "---\nname: Threat model\n---\n\nList what an attacker controls.\n",
+        )
+}
+
+impl Module for ReviewKitModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(
+            ModuleId::from_static("acme.review-kit"),
+            "Review Kit",
+            "0.1.0",
+        )
+        .with_description("Agents and composites for reviewing changes.")
+        .with_definitions(review_kit().manifest())
+    }
+
+    fn definitions(&self) -> Option<DefinitionBundle> {
+        let bundle = review_kit();
+        Some(if self.extra_workflow {
+            bundle.with_workflow("deploy", "id: deploy\nname: Deploy\n")
+        } else {
+            bundle
+        })
+    }
+}
+
+#[test]
+fn a_definitions_module_loads_with_what_its_manifest_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = ReviewKitModule {
+        extra_workflow: false,
+    };
+    let host = TestHost::for_module(&module, dir.path());
+    assert!(host.load(&module).unwrap().is_empty());
+    // Definitions are data: the module needs no capability to contribute them.
+    assert!(module.manifest().capabilities.is_empty());
+
+    let bundle = module.definitions().unwrap();
+    assert_eq!(bundle.len(), 3);
+    let agents = bundle.of_kind(DefinitionKind::Agent);
+    assert_eq!(agents[0].id, "security-reviewer");
+    assert!(
+        agents[0]
+            .source
+            .starts_with("---\nname: Security reviewer\n")
+    );
+    assert!(bundle.of_kind(DefinitionKind::Workflow).is_empty());
+}
+
+#[test]
+fn the_host_refuses_definitions_the_manifest_does_not_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = ReviewKitModule {
+        extra_workflow: true,
+    };
+    let host = TestHost::for_module(&module, dir.path());
+    let Err(err) = host.load(&module) else {
+        panic!("a module returning a workflow its manifest doesn't list loaded");
+    };
+    assert_eq!(
+        err.to_string(),
+        "module `acme.review-kit` returns the workflow `deploy`, which its manifest doesn't list"
+    );
 }

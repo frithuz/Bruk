@@ -5,15 +5,17 @@ calls it through them, and in return Bruk gives it host services for everything 
 machine. Bruk's own agents (Claude, Codex and Antigravity) are written as modules this way, each in
 its own crate, and compiled into the app. Modules from outside Bruk will use the same API.
 
-This guide covers version 0.2 of the module API. It has two contribution points:
+This guide covers version 0.2 of the module API. It has three contribution points:
 
 - **agent providers** (`agent.provider`): an agent Bruk can install, sign in to, configure and run
   sessions with;
 - **settings panes** (`settings.pane`): a page of settings under the module in Preferences ›
-  Modules, drawn by Bruk from a schema the module describes.
+  Modules, drawn by Bruk from a schema the module describes;
+- **definitions** (`definitions`): agents, composites, workflows and skills, written as data, that
+  Bruk adds to every project's catalog below the repository's own.
 
-Most examples come from the agent modules. For complete modules with tests (an agent, and a module
-with only a settings pane), see
+Most examples come from the agent modules. For complete modules with tests (an agent, a module
+with only a settings pane, and one with only definitions), see
 [`crates/factory-module-api/tests/example_module.rs`](../crates/factory-module-api/tests/example_module.rs),
 and for a real agent, the Claude module in [`crates/factory-module-claude`](../crates/factory-module-claude).
 
@@ -33,6 +35,7 @@ Run `cargo doc -p factory-module-api --open` for the reference documentation of 
   - [Sessions](#sessions)
 - [Settings panes](#settings-panes)
   - [Picking one of Bruk's secrets](#picking-one-of-bruks-secrets)
+- [Definitions](#definitions)
 - [Testing](#testing)
 - [Compatibility](#compatibility)
 - [What Bruk does for every module](#what-bruk-does-for-every-module)
@@ -128,18 +131,19 @@ can be turned on.
 2. It calls `Module::init` once, with a `ModuleContext`. The context carries the module's id,
    facts about the host (`HostInfo`: Bruk's version, the OS and architecture) and the host
    services. It is cheap to clone, so keep a copy if the module needs it later.
-3. It asks for each contribution point the module contributes to: `Module::agent_providers` and
-   `Module::settings_handler`. What they return has to match the manifest's `contributions`:
-   exactly the agent provider ids it lists, and a settings handler exactly when it lists a
-   settings pane (`with_settings_pane()`).
+3. It asks for each contribution point the module contributes to: `Module::agent_providers`,
+   `Module::settings_handler` and `Module::definitions`. What they return has to match the
+   manifest's `contributions`: exactly the agent provider ids it lists, a settings handler exactly
+   when it lists a settings pane (`with_settings_pane()`), and exactly the definitions it lists
+   (`with_definitions(...)`).
 4. When the module is turned off or Bruk quits, Bruk closes every session the module opened and
    calls `Module::shutdown`.
 
 People can turn any module off in Preferences › Modules, where Bruk lists each module with its
 version, description, the capabilities it asks for and what it contributes. A module that is off
 is still checked as far as its manifest when Bruk starts, but isn't initialised, and contributes
-nothing: its agents can't run (a step or chat that asks for one says the module is off) and its
-settings pane isn't shown. Turning it on runs steps 2 and 3; turning it off runs step 4, and Bruk
+nothing: its agents can't run (a step or chat that asks for one says the module is off), its
+settings pane isn't shown, and its definitions aren't in any project's catalog. Turning it on runs steps 2 and 3; turning it off runs step 4, and Bruk
 refuses while one of its agents has a session open or is opening one, installing or signing in.
 Its settings are kept either way, and Bruk remembers the choice in `bruk.db`.
 
@@ -980,6 +984,83 @@ when someone picks a secret on its page, so it can't reach Bruk's other secrets,
 the value from everything the module logs or reports once it has been read. Don't keep the value:
 people can replace it in Preferences › Secrets at any time. A secret picker can't have a default.
 
+## Definitions
+
+A module can add definitions (`definitions`) to every project's catalog: agents, composites,
+workflows and skills, written exactly as a repository writes them under `.agents/bruk/`. They're
+data, with no code in them: Bruk reads each one as it reads the same file in a repository, with
+the same checks (unknown keys, step ids, shell steps that take untrusted text), and a module needs
+no capability to add them. A module that only adds definitions needs no agent, and no `init`.
+
+Keep the files in the crate and list each with its id, the file name a repository would give it
+without its extension:
+
+```rust
+use factory_module_api::definitions::DefinitionBundle;
+
+fn review_kit() -> DefinitionBundle {
+    DefinitionBundle::new()
+        .with_agent(
+            "security-reviewer",
+            include_str!("../definitions/agents/security-reviewer.md"),
+        )
+        .with_composite(
+            "two-model-review",
+            include_str!("../definitions/composites/two-model-review.yaml"),
+        )
+        .with_skill("threat-model", include_str!("../definitions/skills/threat-model.md"))
+}
+
+impl Module for ReviewKitModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static("acme.review-kit"), "Review Kit", "0.1.0")
+            .with_description("Agents and composites for reviewing changes.")
+            .with_definitions(review_kit().manifest())
+    }
+
+    fn definitions(&self) -> Option<DefinitionBundle> {
+        Some(review_kit())
+    }
+}
+```
+
+| Kind | Written as | A repository keeps it in |
+|---|---|---|
+| `with_agent` | Markdown with YAML frontmatter | `.agents/bruk/agents/<id>.md` |
+| `with_composite` | YAML | `.agents/bruk/composites/<id>.yaml` |
+| `with_workflow` | YAML | `.agents/bruk/workflows/<id>.yaml` |
+| `with_skill` | Markdown with YAML frontmatter | `.agents/bruk/skills/<id>.md` |
+
+The manifest lists the ids (`with_definitions`, which `DefinitionBundle::manifest` builds for
+you), and `Module::definitions` returns exactly those, each once; Bruk refuses a module whose two
+lists differ. Ids are lowercase letters, digits, `-` and `_`, as in a repository, and an `id:`
+inside a file has to say the same as the id it's listed with. One id may name one definition of
+each kind.
+
+While the module is on, its definitions are in every project's catalog under its id
+(`acme.review-kit/security-reviewer`), below the repository's own:
+
+`Project > definition packs (bruk.yaml) > installed modules > built-in`
+
+So **the repository always wins**. An unqualified name (`security-reviewer`) that the project or
+one of its definition packs also defines means theirs, and the module's is reached by its
+qualified name; a name only the module defines means the module's, and one it shares with Bruk's
+built-ins (`reviewer`) means the module's over Bruk's. Between modules, the one loaded later wins.
+A definition's unqualified `extends` of its own id reaches the layer below it, so a project's
+`reviewer` with `extends: reviewer` builds on the module's, which can build on Bruk's. References
+inside a module's definitions follow the same rules, so qualify the ones that must reach the
+module's own (`agent: acme.review-kit/security-reviewer`). A module whose id is the name of a
+project's definition pack, or `builtin` or `project`, adds nothing to that project's catalog.
+
+Bruk shows a module's definitions with its badge ("Module · Review Kit"): workflows on the Workflows
+page, agents and composites in the workflow editor's palette (under Agents and Composites), and
+agents wherever one is picked. They're read-only: saving one of its workflows from the editor writes
+a copy into the project, which then wins. A definition that doesn't load is reported with the
+project's other catalog problems, named `<module id>/<folder>/<id>.<extension>`, and the module's
+other definitions load anyway. Turning the module off takes its definitions out of every catalog,
+and turning it on puts them back. Preferences › Modules lists them under what the module
+contributes.
+
 ## Testing
 
 `factory_module_api::testing::TestHost` gives a module real host services backed by fakes, so a
@@ -1003,8 +1084,8 @@ fn reports_the_installed_version() {
 }
 ```
 
-`TestHost::load` loads the module as Bruk does (manifest, API version, `init`, and the providers
-and settings handler against the manifest). The fakes behind `host.context()`:
+`TestHost::load` loads the module as Bruk does (manifest, API version, `init`, and the providers,
+settings handler and definitions against the manifest). The fakes behind `host.context()`:
 
 | Fake | What it does |
 |---|---|

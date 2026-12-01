@@ -1,7 +1,9 @@
 //! The Workflows page of a project: its catalog of workflows, agents, composites and skills, and
 //! creating, importing, editing and deleting workflows.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
+
+use factory_modules::HOST_START_LIMIT;
 
 use factory_types::{ProjectId, default_provider};
 use factory_workflows::{
@@ -11,6 +13,8 @@ use factory_workflows::{
 };
 use nsh_core::prelude::*;
 
+use crate::host::{builtin_catalog, load_catalog, module_host_slot};
+use crate::jobs::run_in_background;
 use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::runs::spawn::spawn_real_workflow_run;
 use crate::shell::{ActiveView, open_project_workflow, shell};
@@ -92,7 +96,7 @@ impl Workflows {
         self.catalogs
             .get(&name)
             .cloned()
-            .unwrap_or_else(BrukCatalog::builtin_only)
+            .unwrap_or_else(builtin_catalog)
     }
 
     pub(crate) fn reload_catalog_for_project(
@@ -106,8 +110,19 @@ impl Workflows {
         }
         let catalog = core
             .project_root_by_name(project_name)
-            .map(BrukCatalog::load_for_project)
-            .unwrap_or_else(BrukCatalog::builtin_only);
+            .map_or_else(builtin_catalog, |root| load_catalog(&root));
+        self.apply_catalog(core, settings_state, project_name, catalog);
+    }
+
+    /// Keeps `catalog` as `project_name`'s, with its Workflows page and the workflows its
+    /// settings list.
+    fn apply_catalog(
+        &mut self,
+        core: &Core,
+        settings_state: &mut ProjectSettingsState,
+        project_name: &str,
+        catalog: BrukCatalog,
+    ) {
         let overview = ProjectWorkflowsOverview::from_catalog(project_name, &catalog);
         if let Some(settings) = settings_state.project_settings.get_mut(project_name) {
             sync_project_workflows_from_catalog(settings, &catalog);
@@ -379,6 +394,83 @@ pub fn reload_active_project_catalog() {
             })
         })
     });
+}
+
+/// Reads every project's catalog again once the module host has started, when one of the modules
+/// that are on adds definitions: the catalogs read while Bruk opened the folder were read before
+/// the host was up, so they have none.
+pub(crate) fn reload_catalogs_once_modules_start() {
+    let slot = module_host_slot();
+    run_in_background(
+        move || {
+            slot.wait(HOST_START_LIMIT, &|| false)
+                .is_ok_and(|host| !host.definitions().is_empty())
+        },
+        |has_definitions| {
+            if has_definitions == Ok(true) {
+                reload_catalogs_for_modules();
+            }
+        },
+    );
+}
+
+/// Reads every project's catalog again on a worker thread, with the definitions of the modules
+/// that are on now: after a module that adds definitions was turned on or off, or the module host
+/// started. Demo Mode keeps no project catalogs; it reads Bruk's built-in one, modules included,
+/// where it's shown.
+pub(crate) fn reload_catalogs_for_modules() {
+    let projects: Vec<(String, PathBuf)> = core().with_untracked(|core| {
+        if core.demo_mode {
+            return Vec::new();
+        }
+        core.factory
+            .projects()
+            .iter()
+            .map(|project| (project.name.clone(), project.root_path.clone()))
+            .collect()
+    });
+    if projects.is_empty() {
+        return;
+    }
+    run_in_background(
+        move || {
+            let modules = crate::host::module_definitions();
+            projects
+                .into_iter()
+                .map(|(name, root)| {
+                    let catalog = BrukCatalog::load_for_project_with_modules(&root, &modules);
+                    (name, catalog)
+                })
+                .collect::<Vec<_>>()
+        },
+        |loaded| {
+            let Ok(loaded) = loaded else {
+                return;
+            };
+            log::info!(
+                target: "bruk::modules",
+                "catalogs.reloaded_for_modules projects={}",
+                loaded.len()
+            );
+            batch(|| {
+                core().with_untracked(|core| {
+                    if core.demo_mode {
+                        return;
+                    }
+                    project_settings().update(|settings| {
+                        workflows().update(|workflows| {
+                            for (name, catalog) in loaded {
+                                // A project removed while they were read stays removed.
+                                if core.project_root_by_name(&name).is_some() {
+                                    workflows.apply_catalog(core, settings, &name, catalog);
+                                }
+                            }
+                        })
+                    })
+                })
+            });
+        },
+    );
 }
 
 pub fn active_catalog_agents() -> Vec<AgentDef> {
