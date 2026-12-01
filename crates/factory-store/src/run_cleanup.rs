@@ -19,7 +19,8 @@ use std::{
 
 use factory_chat::{
     MergedBranchCleanup, chat_branch_merge_evidence, delete_merged_branch, fetch_base_branch,
-    verify_chat_worktree, worktree_has_submodules, worktree_has_uncommitted_changes,
+    remote_branch_tip, verify_chat_worktree, worktree_has_submodules,
+    worktree_has_uncommitted_changes,
 };
 use factory_runner::RUN_WORKTREE_DIR;
 use factory_workflows::RunExecutionState;
@@ -283,18 +284,7 @@ fn pushed_copy(
     if !known_remote || !tracked {
         return Ok(None);
     }
-    let remote_ref = format!("refs/heads/{branch}");
-    let listed = git_with_ssh(
-        project_root,
-        &["ls-remote", &remote, &remote_ref],
-        ssh_auth_sock,
-    )?;
-    let Some(remote_tip) = listed
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .find(|(_, name)| name.trim() == remote_ref)
-        .map(|(sha, _)| sha.trim().to_owned())
-    else {
+    let Some(remote_tip) = remote_branch_tip(project_root, &remote, branch, ssh_auth_sock)? else {
         return Ok(None);
     };
     let has_tip = remote_tip == tip
@@ -483,20 +473,14 @@ fn git_common_dir(dir: &Path) -> Result<PathBuf, String> {
     Ok(fs::canonicalize(&path).unwrap_or(path))
 }
 
-/// Runs git in `dir` without a terminal, returning trimmed stdout, or the end of stderr.
+/// Runs git in `dir` without a terminal, returning trimmed stdout, or the end of stderr. For
+/// local calls: the ones that talk to a remote go through `factory_chat`, which bounds them.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    git_with_ssh(dir, args, None)
-}
-
-fn git_with_ssh(dir: &Path, args: &[&str], ssh_auth_sock: Option<&str>) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0");
-    if let Some(sock) = ssh_auth_sock.map(str::trim).filter(|s| !s.is_empty()) {
-        cmd.env("SSH_AUTH_SOCK", sock);
-    }
     let out = cmd
         .output()
         .map_err(|err| format!("couldn't run git: {err}"))?;

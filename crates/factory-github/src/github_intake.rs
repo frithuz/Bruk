@@ -17,12 +17,14 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use factory_secrets::SecretRedactor;
+use factory_types::{ChildCommand, ChildOutput};
 
 /// Default executable filename searched on `PATH`.
 #[cfg(windows)]
@@ -35,6 +37,11 @@ pub const GH_BINARY_NAME: &str = "gh";
 /// traffic, request headers included, to stderr, and `gh` falls back to the older `DEBUG` when
 /// `GH_DEBUG` is unset, so both are kept away from every `gh` Bruk spawns.
 pub const GH_DEBUG_ENV_VARS: [&str; 2] = ["GH_DEBUG", "DEBUG"];
+
+/// How long one `gh` call made here may take. Each waits on GitHub, and one that stops
+/// answering would otherwise hold a sync, or a run labeling or commenting on its issue, until
+/// Bruk quits.
+const GH_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Label added to GitHub issues while an agent run is active.
 pub const AGENT_WORKING_LABEL: &str = "agent-working";
@@ -980,13 +987,16 @@ pub fn disable_gh_debug_output(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-fn build_gh_command(binary: &Path, auth: &GitHubAuth) -> Result<Command, GitHubIntakeError> {
-    let mut cmd = Command::new(binary);
-    disable_gh_debug_output(&mut cmd);
-    cmd.env("GH_PROMPT_DISABLED", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+/// `gh` without a terminal, its prompts or its verbose output, authenticated with `auth`, and
+/// stopped with everything it started once [`GH_CALL_TIMEOUT`] passes.
+fn build_gh_command(binary: &Path, auth: &GitHubAuth) -> Result<ChildCommand, GitHubIntakeError> {
+    let mut cmd = ChildCommand::new(binary)
+        .env("GH_PROMPT_DISABLED", "1")
+        .timeout(GH_CALL_TIMEOUT)
+        .new_session();
+    for var in GH_DEBUG_ENV_VARS {
+        cmd = cmd.env_remove(var);
+    }
 
     match auth {
         GitHubAuth::GitHubCli => {}
@@ -995,11 +1005,20 @@ fn build_gh_command(binary: &Path, auth: &GitHubAuth) -> Result<Command, GitHubI
             if trimmed.is_empty() {
                 return Err(GitHubIntakeError::MissingToken);
             }
-            cmd.env("GH_TOKEN", trimmed);
+            cmd = cmd.env("GH_TOKEN", trimmed);
         }
     }
 
     Ok(cmd)
+}
+
+/// Runs a `gh` call from [`build_gh_command`] to the end. Not being able to start it, or its
+/// deadline passing, is an error naming `command`; how it exited is left to the caller.
+fn run_gh(cmd: &ChildCommand, command: &str) -> Result<ChildOutput, GitHubIntakeError> {
+    cmd.run().map_err(|err| GitHubIntakeError::CommandFailed {
+        command: command.to_owned(),
+        message: err.to_string(),
+    })
 }
 
 /// Turns a failed `gh` run into an error. The output is redacted first, since the error is
@@ -1390,28 +1409,23 @@ fn gh_api_get(
     fields: &[(&str, &str)],
 ) -> Result<String, GitHubIntakeError> {
     let command = format!("gh api {endpoint}");
-    let mut cmd = build_gh_command(gh, auth)?;
-    cmd.args(["api", "--method", "GET", endpoint]);
+    let mut cmd = build_gh_command(gh, auth)?.args(["api", "--method", "GET", endpoint]);
     for (key, value) in fields {
         // `-f` takes the value as it is; `-F` would read a file for a value starting with `@`.
-        cmd.arg("-f").arg(format!("{key}={value}"));
+        cmd = cmd.arg("-f").arg(format!("{key}={value}"));
     }
-    let output = cmd.output().map_err(|err| {
-        log::error!("github.api.spawn_failed endpoint={endpoint} err={err}");
-        GitHubIntakeError::CommandFailed {
-            command: command.clone(),
-            message: err.to_string(),
-        }
+    let output = run_gh(&cmd, &command).inspect_err(|err| {
+        log::error!("github.api.run_failed endpoint={endpoint} err={err}");
     })?;
-    if !output.status.success() {
+    if !output.success() {
         return Err(classify_gh_failure(
             &command,
-            &String::from_utf8_lossy(&output.stderr),
-            &String::from_utf8_lossy(&output.stdout),
+            &output.stderr_text(),
+            &output.stdout_text(),
             &auth.redactor(),
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout_text().into_owned())
 }
 
 /// Adds a label to a GitHub issue via `gh issue edit --add-label`.
@@ -1424,8 +1438,7 @@ pub fn add_github_issue_label(
 ) -> Result<(), GitHubIntakeError> {
     let normalized_repo = normalize_github_repo_slug(repo)?;
     let gh = resolve_gh_binary(path_env)?;
-    let mut cmd = build_gh_command(&gh, auth)?;
-    cmd.args([
+    let cmd = build_gh_command(&gh, auth)?.args([
         "issue",
         "edit",
         &issue_number.to_string(),
@@ -1435,18 +1448,13 @@ pub fn add_github_issue_label(
         label.trim(),
     ]);
 
-    let output = cmd
-        .output()
-        .map_err(|err| GitHubIntakeError::CommandFailed {
-            command: "gh issue edit".to_owned(),
-            message: err.to_string(),
-        })?;
+    let output = run_gh(&cmd, "gh issue edit")?;
 
-    if !output.status.success() {
+    if !output.success() {
         let err = classify_gh_failure(
             "gh issue edit",
-            &String::from_utf8_lossy(&output.stderr),
-            &String::from_utf8_lossy(&output.stdout),
+            &output.stderr_text(),
+            &output.stdout_text(),
             &auth.redactor(),
         );
         log::warn!(
@@ -1472,8 +1480,7 @@ pub fn remove_github_issue_label(
 ) -> Result<(), GitHubIntakeError> {
     let normalized_repo = normalize_github_repo_slug(repo)?;
     let gh = resolve_gh_binary(path_env)?;
-    let mut cmd = build_gh_command(&gh, auth)?;
-    cmd.args([
+    let cmd = build_gh_command(&gh, auth)?.args([
         "issue",
         "edit",
         &issue_number.to_string(),
@@ -1483,18 +1490,13 @@ pub fn remove_github_issue_label(
         label.trim(),
     ]);
 
-    let output = cmd
-        .output()
-        .map_err(|err| GitHubIntakeError::CommandFailed {
-            command: "gh issue edit".to_owned(),
-            message: err.to_string(),
-        })?;
+    let output = run_gh(&cmd, "gh issue edit")?;
 
-    if !output.status.success() {
+    if !output.success() {
         let err = classify_gh_failure(
             "gh issue edit",
-            &String::from_utf8_lossy(&output.stderr),
-            &String::from_utf8_lossy(&output.stdout),
+            &output.stderr_text(),
+            &output.stdout_text(),
             &auth.redactor(),
         );
         log::warn!(
@@ -1520,8 +1522,7 @@ pub fn comment_on_github_issue(
 ) -> Result<(), GitHubIntakeError> {
     let normalized_repo = normalize_github_repo_slug(repo)?;
     let gh = resolve_gh_binary(path_env)?;
-    let mut cmd = build_gh_command(&gh, auth)?;
-    cmd.args([
+    let cmd = build_gh_command(&gh, auth)?.args([
         "issue",
         "comment",
         &issue_number.to_string(),
@@ -1531,18 +1532,13 @@ pub fn comment_on_github_issue(
         body,
     ]);
 
-    let output = cmd
-        .output()
-        .map_err(|err| GitHubIntakeError::CommandFailed {
-            command: "gh issue comment".to_owned(),
-            message: err.to_string(),
-        })?;
+    let output = run_gh(&cmd, "gh issue comment")?;
 
-    if !output.status.success() {
+    if !output.success() {
         let err = classify_gh_failure(
             "gh issue comment",
-            &String::from_utf8_lossy(&output.stderr),
-            &String::from_utf8_lossy(&output.stdout),
+            &output.stderr_text(),
+            &output.stdout_text(),
             &auth.redactor(),
         );
         log::warn!("github.comment.failed repo={normalized_repo} issue=#{issue_number} err={err}");
@@ -2144,12 +2140,47 @@ exit 0
             &GitHubAuth::PersonalToken("ghp_token_1234567890".to_owned()),
         )
         .unwrap();
-        let envs: Vec<_> = cmd.get_envs().collect();
         for var in GH_DEBUG_ENV_VARS {
-            assert!(
-                envs.contains(&(OsStr::new(var), None)),
-                "{var} is not removed: {envs:?}"
-            );
+            assert!(cmd.removes_var(var), "{var} is not removed: {cmd:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh_commands_give_up_when_github_stops_answering() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+        use tempfile::TempDir;
+
+        let cmd = build_gh_command(Path::new("gh"), &GitHubAuth::GitHubCli).unwrap();
+        let debug = format!("{cmd:?}");
+        assert!(
+            debug.contains(&format!("timeout: Some({GH_CALL_TIMEOUT:?})")),
+            "{debug}"
+        );
+
+        let temp = TempDir::new().unwrap();
+        let gh = temp.path().join("gh");
+        fs::write(
+            &gh,
+            "#!/bin/sh
+sleep 30
+",
+        )
+        .unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        let hanging = build_gh_command(&gh, &GitHubAuth::GitHubCli)
+            .unwrap()
+            .timeout(Duration::from_millis(300));
+        let started = Instant::now();
+        let err = run_gh(&hanging, "gh api").unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10), "{err}");
+        match err {
+            GitHubIntakeError::CommandFailed { command, message } => {
+                assert_eq!(command, "gh api");
+                assert!(message.contains("didn't finish within 300ms"), "{message}");
+            }
+            other => panic!("expected CommandFailed, got {other}"),
         }
     }
 

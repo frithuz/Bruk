@@ -8,20 +8,24 @@
 
 use std::{
     collections::BTreeSet,
-    ffi::OsString,
+    env,
+    ffi::{OsStr, OsString},
     fs,
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use factory_github::github_intake::{GitHubAuth, disable_gh_debug_output, resolve_gh_binary};
+use factory_github::github_intake::{
+    GH_DEBUG_ENV_VARS, GitHubAuth, disable_gh_debug_output, resolve_gh_binary,
+};
 use factory_secrets::SecretRedactor;
 use factory_types::{
-    DiffFileChange, DiffLine, DiffLineKind, SSH_AUTH_SOCK_ENV, parse_unified_diff,
+    ChildCommand, DiffFileChange, DiffLine, DiffLineKind, SSH_AUTH_SOCK_ENV, parse_unified_diff,
 };
 
 /// Maximum number of untracked files expanded into diff cards.
@@ -32,6 +36,26 @@ const MAX_UNTRACKED_PREVIEW_BYTES: usize = 64 * 1024;
 const MAX_DIFF_PREVIEW_LINES: usize = 120;
 /// Maximum commits listed in the worktree/branch summary.
 const MAX_COMMITS_LISTED: usize = 50;
+
+/// How long the `git fetch` that brings the base branch up to date may take. It waits on the
+/// remote, and one that stops answering would otherwise hold Prune Merged Worktrees, and the
+/// chats it is checking, until Bruk quits.
+const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+
+/// How long `git ls-remote` and `git push --delete` may take, for the same reason as
+/// [`GIT_FETCH_TIMEOUT`].
+const GIT_REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long the `gh pr list` that asks GitHub for a branch's merged pull request may take, for
+/// the same reason as [`GIT_FETCH_TIMEOUT`].
+const GH_PR_LIST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What git takes the command it runs ssh with from, ahead of `core.sshCommand` and `GIT_SSH`.
+const GIT_SSH_COMMAND_ENV: &str = "GIT_SSH_COMMAND";
+
+/// What [`batch_mode_ssh_command`] adds to the ssh command: ssh fails instead of asking for a
+/// passphrase, a password, or whether to trust a host key.
+const SSH_BATCH_MODE: &str = "-o BatchMode=yes";
 
 /// Errors returned by chat git operations.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -574,6 +598,7 @@ pub fn fetch_base_branch(
         project_root,
         &["fetch", "--quiet", "--no-tags", "origin", &refspec],
         ssh_auth_sock,
+        GIT_FETCH_TIMEOUT,
     )
     .map(|_| ())
 }
@@ -791,18 +816,7 @@ fn delete_remote_branch_at(
     ssh_auth_sock: Option<&str>,
 ) -> RemoteBranchCleanup {
     let remote_ref = format!("refs/heads/{branch}");
-    let remote_tip = git_remote_command(
-        project_root,
-        &["ls-remote", remote, &remote_ref],
-        ssh_auth_sock,
-    )
-    .map(|out| {
-        out.lines()
-            .filter_map(|line| line.split_once('\t'))
-            .find(|(_, name)| name.trim() == remote_ref)
-            .map(|(sha, _)| sha.trim().to_owned())
-    });
-    match remote_tip {
+    match remote_branch_tip(project_root, remote, branch, ssh_auth_sock) {
         Err(err) => RemoteBranchCleanup::Failed(err),
         Ok(None) => {
             // Forget a stale remote-tracking ref of a branch the remote already deleted.
@@ -825,6 +839,7 @@ fn delete_remote_branch_at(
                 project_root,
                 &["push", "--quiet", remote, "--delete", &remote_ref],
                 ssh_auth_sock,
+                GIT_REMOTE_TIMEOUT,
             ) {
                 Ok(_) => {
                     log::info!(
@@ -842,31 +857,105 @@ fn delete_remote_branch_at(
     }
 }
 
-/// Runs a git command that talks to a remote, never stopping to ask for credentials.
+/// The commit `branch` is at on `remote`, asked of the remote with `git ls-remote`, or
+/// `Ok(None)` when the remote has no such branch. Like every call here that talks to a remote,
+/// it never stops to ask for credentials or about a host key, and gives up after a minute.
+pub fn remote_branch_tip(
+    project_root: &Path,
+    remote: &str,
+    branch: &str,
+    ssh_auth_sock: Option<&str>,
+) -> Result<Option<String>, String> {
+    let remote_ref = format!("refs/heads/{branch}");
+    let listed = git_remote_command(
+        project_root,
+        &["ls-remote", remote, &remote_ref],
+        ssh_auth_sock,
+        GIT_REMOTE_TIMEOUT,
+    )?;
+    Ok(listed
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .find(|(_, name)| name.trim() == remote_ref)
+        .map(|(sha, _)| sha.trim().to_owned()))
+}
+
+/// Runs a git command that talks to a remote. It never stops to ask for credentials: git
+/// doesn't prompt, ssh runs in batch mode, and neither has a terminal to ask on. Once `timeout`
+/// passes, git and everything it started are stopped.
 fn git_remote_command(
     dir: &Path,
     args: &[&str],
     ssh_auth_sock: Option<&str>,
+    timeout: Duration,
 ) -> Result<String, String> {
-    let mut cmd = Command::new("git");
-    cmd.args(args)
+    let mut cmd = ChildCommand::new("git")
+        .args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null());
+        .timeout(timeout)
+        .new_session();
+    if let Some(ssh_command) = git_ssh_command_for(dir) {
+        cmd = cmd.env(GIT_SSH_COMMAND_ENV, ssh_command);
+    }
     if let Some(sock) = ssh_auth_sock.map(str::trim).filter(|s| !s.is_empty()) {
-        cmd.env(SSH_AUTH_SOCK_ENV, sock);
+        cmd = cmd.env(SSH_AUTH_SOCK_ENV, sock);
     }
     let output = cmd
-        .output()
-        .map_err(|err| format!("couldn't run git: {err}"))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .run()
+        .map_err(|err| format!("couldn't run git {}: {err}", args[0]))?;
+    if output.success() {
+        Ok(output.stdout_text().trim().to_owned())
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(last_lines(&stderr, 3)
+        Err(last_lines(&output.stderr_text(), 3)
             .map(|text| text.trim_start_matches("fatal: ").to_owned())
             .unwrap_or_else(|| format!("git {} failed", args.join(" "))))
     }
+}
+
+/// [`batch_mode_ssh_command`] for a git call in `dir`, from Bruk's environment and, when that
+/// sets no ssh command, the repository's `core.sshCommand`.
+fn git_ssh_command_for(dir: &Path) -> Option<OsString> {
+    let inherited = env::var_os(GIT_SSH_COMMAND_ENV);
+    let configured = if inherited.as_deref().is_some_and(is_set) {
+        None
+    } else {
+        git_output(dir, &["config", "--get", "core.sshCommand"]).ok()
+    };
+    batch_mode_ssh_command(
+        inherited.as_deref(),
+        configured.as_deref(),
+        env::var_os("GIT_SSH").as_deref(),
+    )
+}
+
+/// The `GIT_SSH_COMMAND` for a git call that talks to a remote, so ssh fails rather than wait
+/// for an answer nobody can give: the ssh command git would use anyway (the inherited
+/// `GIT_SSH_COMMAND`, or else `core.sshCommand`) with `-o BatchMode=yes` added, so the user's
+/// own command and its options still apply, or `ssh -o BatchMode=yes` when neither is set.
+/// `None` when only `GIT_SSH` names the ssh program, which can be one that takes no `-o` (such
+/// as PuTTY's `plink`), so git is left to run it as it is.
+fn batch_mode_ssh_command(
+    inherited: Option<&OsStr>,
+    configured: Option<&str>,
+    git_ssh: Option<&OsStr>,
+) -> Option<OsString> {
+    let mut command = match inherited
+        .filter(|command| is_set(command))
+        .or(configured.map(OsStr::new).filter(|command| is_set(command)))
+    {
+        Some(command) => command.to_os_string(),
+        None if git_ssh.is_some_and(is_set) => return None,
+        None => OsString::from("ssh"),
+    };
+    command.push(" ");
+    command.push(SSH_BATCH_MODE);
+    Some(command)
+}
+
+/// Whether an ssh command or program setting holds more than whitespace.
+fn is_set(value: &OsStr) -> bool {
+    !value.to_string_lossy().trim().is_empty()
 }
 
 /// Whether `dir` has modified, staged, or untracked (not ignored) files.
@@ -1032,9 +1121,8 @@ fn merged_pull_request_url(
     tip: &str,
     github: &GitHubPullRequestLookup,
 ) -> Option<String> {
-    let mut cmd = Command::new(&github.gh_binary);
-    disable_gh_debug_output(&mut cmd);
-    cmd.current_dir(project_root)
+    let mut cmd = ChildCommand::new(&github.gh_binary)
+        .current_dir(project_root)
         .args([
             "pr",
             "list",
@@ -1050,19 +1138,29 @@ fn merged_pull_request_url(
             "url,headRefOid,baseRefName",
         ])
         .env("GH_PROMPT_DISABLED", "1")
-        .stdin(Stdio::null());
+        .timeout(GH_PR_LIST_TIMEOUT)
+        .new_session();
+    for var in GH_DEBUG_ENV_VARS {
+        cmd = cmd.env_remove(var);
+    }
     if let Some(path_env) = github.path_env.as_ref() {
-        cmd.env("PATH", path_env);
+        cmd = cmd.env("PATH", path_env);
     }
     if let GitHubAuth::PersonalToken(token) = &github.github_auth {
-        cmd.env("GH_TOKEN", token);
+        cmd = cmd.env("GH_TOKEN", token);
     }
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
-        let stderr = github
-            .github_auth
-            .redactor()
-            .redact(&String::from_utf8_lossy(&output.stderr));
+    let output = match cmd.run() {
+        Ok(output) => output,
+        Err(err) => {
+            log::debug!(
+                target: "bruk::chat",
+                "chat.git.pr_lookup_failed branch={branch} err={err}"
+            );
+            return None;
+        }
+    };
+    if !output.success() {
+        let stderr = github.github_auth.redactor().redact(&output.stderr_text());
         log::debug!(
             target: "bruk::chat",
             "chat.git.pr_lookup_failed branch={branch} err={}",
@@ -2384,6 +2482,110 @@ mod tests {
             )
         );
         assert!(git_ref_exists(&bare, "refs/heads/release"));
+    }
+
+    #[test]
+    fn adds_batch_mode_to_the_ssh_command_git_would_use() {
+        let batch = |inherited: Option<&str>, configured: Option<&str>, git_ssh: Option<&str>| {
+            batch_mode_ssh_command(
+                inherited.map(OsStr::new),
+                configured,
+                git_ssh.map(OsStr::new),
+            )
+            .map(|command| command.to_string_lossy().into_owned())
+        };
+        assert_eq!(
+            batch(None, None, None).as_deref(),
+            Some("ssh -o BatchMode=yes")
+        );
+        // The user's own command, and its options, still apply.
+        assert_eq!(
+            batch(Some("ssh -i ~/.ssh/work"), Some("ssh -p 2222"), None).as_deref(),
+            Some("ssh -i ~/.ssh/work -o BatchMode=yes")
+        );
+        assert_eq!(
+            batch(None, Some("ssh -p 2222"), Some("/usr/bin/ssh")).as_deref(),
+            Some("ssh -p 2222 -o BatchMode=yes")
+        );
+        assert_eq!(
+            batch(Some("  "), None, None).as_deref(),
+            Some("ssh -o BatchMode=yes")
+        );
+        // A program named by GIT_SSH may take no `-o`, so it's left as it is.
+        assert_eq!(batch(None, None, Some("/opt/putty/plink")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_calls_run_ssh_in_batch_mode_and_give_up_on_a_silent_remote() {
+        if env::var_os(GIT_SSH_COMMAND_ENV).is_some() {
+            // Git would run the inherited command, not the repository's.
+            eprintln!("skipped: {GIT_SSH_COMMAND_ENV} is set");
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_git_repo(&repo);
+        git_output(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "ssh://git@bruk.invalid/acme/demo.git",
+            ],
+        )
+        .unwrap();
+        // The user's own ssh command, named `ssh` so git takes it for OpenSSH.
+        let bin = temp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let ssh = bin.join("ssh");
+        let ssh_log = temp.path().join("ssh.log");
+        let write_ssh = |body: &str| {
+            fs::write(
+                &ssh,
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> '{}'\n{body}\n",
+                    ssh_log.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        git_output(
+            &repo,
+            &[
+                "config",
+                "core.sshCommand",
+                &format!("'{}' -o ConnectTimeout=5", ssh.display()),
+            ],
+        )
+        .unwrap();
+
+        write_ssh("echo 'Host key verification failed.' >&2\nexit 255");
+        assert!(remote_branch_tip(&repo, "origin", "agent/chat-x", None).is_err());
+        let args = fs::read_to_string(&ssh_log).unwrap();
+        assert!(
+            args.starts_with("-o ConnectTimeout=5 -o BatchMode=yes "),
+            "the user's command keeps its options and gains batch mode: {args}"
+        );
+        assert!(args.contains("bruk.invalid"), "{args}");
+
+        // A remote that never answers is given up on, and ssh stopped with git.
+        write_ssh("exec sleep 30");
+        let started = std::time::Instant::now();
+        let err = git_remote_command(
+            &repo,
+            &["ls-remote", "origin"],
+            None,
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10), "{err}");
+        assert_eq!(
+            err,
+            "couldn't run git ls-remote: `git` didn't finish within 300ms"
+        );
     }
 
     #[test]

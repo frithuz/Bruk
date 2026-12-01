@@ -25,5 +25,5 @@ pub use chat_git::{
     MergedBranchCleanup, RemoteBranchCleanup, apply_chat_worktree_to_checkout,
     chat_branch_merge_evidence, commit_chat_changes, delete_merged_branch, fetch_base_branch,
     inspect_chat_git_status, open_chat_pull_request, open_dir_in_terminal, open_url_in_browser,
-    verify_chat_worktree, worktree_has_uncommitted_changes,
+    remote_branch_tip, verify_chat_worktree, worktree_has_uncommitted_changes,
 };
