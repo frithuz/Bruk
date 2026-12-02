@@ -148,6 +148,11 @@ works:
   (`<branch prefix>chat-<title>`). The checkout is left alone. Deleting the chat removes the worktree,
   including uncommitted changes; the branch and its commits stay.
 
+A model picked for a new chat goes only to the agent it was picked for: once the new chat's agent
+changes, whether another one is picked or not (its module turned off in Preferences › Modules, the
+agent removed in Settings › Providers, a project with another default agent selected), the model
+goes back to Default, and stays there when that agent comes back.
+
 **Prune Merged Worktrees** on the project page removes the worktree of every chat whose branch
 has merged into the project's default branch, deletes that branch, and archives those chats. A
 branch counts as merged

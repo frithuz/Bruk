@@ -120,11 +120,11 @@ impl Chats {
                 if let Some(reason) = core.no_chat_agent() {
                     return Err(reason.message());
                 }
-                // Nor one that would be frozen, or need signing in, from its first message.
+                // Nor one that would be frozen, or need signing in, from its first message. A
+                // model picked for another agent isn't this one's.
                 let provider = self.resolved_chat_new_provider(core, settings);
-                if let Some(refusal) =
-                    new_chat_refusal(core, &provider, self.chat_new_model.as_deref())
-                {
+                let model = self.resolved_chat_new_model(core, settings);
+                if let Some(refusal) = new_chat_refusal(core, &provider, model.as_deref()) {
                     return Err(refusal);
                 }
                 let seq = chat_registry()
@@ -155,7 +155,7 @@ impl Chats {
                     now,
                 );
                 session.workspace = self.resolved_chat_new_workspace(core);
-                session.model = self.chat_new_model.clone();
+                session.model = model;
                 session.reasoning_effort = self.resolved_chat_new_effort(core, settings);
                 self.chat_sessions.insert(id.clone(), session);
                 self.chat_selected.insert(pid, id.clone());

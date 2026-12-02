@@ -953,7 +953,8 @@ fn model_picker() -> impl IntoElement {
                 format!("Default ({})", store::chat_default_model_label()),
             )];
             let options = store::chat_model_options();
-            // A model picked before the agent's module listed its models stays choosable.
+            // A model picked for this agent before its module listed its models stays
+            // choosable. One picked for another agent is never shown here (BRUK-103).
             if let Some(current) = store::chat_new_model()
                 && !options.iter().any(|(value, _)| *value == current)
             {

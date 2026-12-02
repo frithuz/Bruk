@@ -21,7 +21,7 @@ use factory_runner::{PermissionPrompt, RunControlHandle, RunnerEvent};
 use factory_secrets::MemoryStore;
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
 use factory_types::{
-    AgentProviderId, AppearanceMode, ClaudeModelOption, Project, ProjectSandboxMode,
+    AgentProviderId, AppearanceMode, ClaudeModelOption, Project, ProjectId, ProjectSandboxMode,
 };
 use factory_workflows::{
     BrukCatalog, DefinitionOrigin, RunDetailTab, RunExecutionState, WorkflowDef, WorkflowNodeDef,
@@ -646,6 +646,154 @@ fn a_new_chat_offers_the_effort_levels_its_agents_settings_page_has() {
         .preferences
         .set_agent_module_efforts(&AgentProviderId::from_static("antigravity"), Vec::new());
     assert!(s.chats.chat_effort_options(&s.core, &s.settings).is_empty());
+}
+
+/// The state for a model picked for a new chat (BRUK-103): Claude and Codex added, the projects
+/// `web`, whose default agent is Claude, and `api`, whose default is Codex, with `web` selected.
+fn picked_model_state(temp: &TempDir) -> (AppState, ProjectId, ProjectId) {
+    use factory_config::ProjectSettings;
+
+    let db_path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let web = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let api = db
+        .register_project("api", temp.path().join("api"), "main", "")
+        .unwrap();
+    let mut s = state_for(&db_path);
+    s.core
+        .preferences
+        .add_agent_account(&AgentProviderId::from_static("claude"));
+    s.core
+        .preferences
+        .add_agent_account(&AgentProviderId::from_static("codex"));
+    let root = |name: &str| temp.path().join(name).display().to_string();
+    let mut web_settings = ProjectSettings::empty("web", &root("web"), "main");
+    web_settings.default_provider = AgentProviderId::from_static("claude");
+    let mut api_settings = ProjectSettings::empty("api", &root("api"), "main");
+    api_settings.default_provider = AgentProviderId::from_static("codex");
+    s.settings
+        .project_settings
+        .insert("web".to_owned(), web_settings);
+    s.settings
+        .project_settings
+        .insert("api".to_owned(), api_settings);
+    s.core.selected_project = Some(web.id);
+    (s, web.id, api.id)
+}
+
+/// A model picked for a new chat goes to the agent it was picked for and no other (BRUK-103).
+/// Picked for Claude before Claude's module listed any models, it's Claude's; a new chat whose
+/// agent is Codex because another project is selected has Default, and starts without it; picking
+/// another agent drops it.
+#[test]
+fn a_model_picked_for_one_agent_goes_to_no_other() {
+    let temp = TempDir::new().unwrap();
+    let (mut s, web, api) = picked_model_state(&temp);
+    let claude = AgentProviderId::from_static("claude");
+    let codex = AgentProviderId::from_static("codex");
+    let provider = |s: &AppState| s.chats.resolved_chat_new_provider(&s.core, &s.settings);
+    let model = |s: &AppState| s.chats.resolved_chat_new_model(&s.core, &s.settings);
+
+    // Picked for Claude, web's agent, before Claude's module listed any models: it stays Claude's.
+    assert!(
+        s.core
+            .preferences
+            .agent_account_for(&claude)
+            .unwrap()
+            .available_models
+            .is_empty()
+    );
+    s.chats
+        .choose_chat_new_model(&s.core, &s.settings, Some("claude-picked".to_owned()));
+    assert_eq!(provider(&s), claude);
+    assert_eq!(model(&s).as_deref(), Some("claude-picked"));
+    // A blank one is Default.
+    s.chats
+        .choose_chat_new_model(&s.core, &s.settings, Some("  ".to_owned()));
+    assert_eq!(s.chats.chat_new_model, None);
+    s.chats
+        .choose_chat_new_model(&s.core, &s.settings, Some("claude-picked".to_owned()));
+
+    // In api, whose default is Codex, the new chat has Default, and it starts without Claude's
+    // model.
+    s.core.selected_project = Some(api);
+    assert_eq!(provider(&s), codex);
+    assert_eq!(model(&s), None);
+    let _ = s.chats.begin_chat_turn(
+        &s.core,
+        &s.settings,
+        &s.workflows,
+        &s.secrets,
+        "Hello there",
+        &[],
+        1,
+    );
+    let started: Vec<_> = s.chats.chat_sessions.values().collect();
+    assert_eq!(started.len(), 1, "a chat started");
+    assert_eq!(started[0].provider, codex);
+    assert_eq!(started[0].model, None);
+    assert_eq!(s.chats.chat_new_model, None);
+
+    // Picking another agent drops it, as before.
+    s.core.selected_project = Some(web);
+    s.chats.chat_selected.clear();
+    s.chats
+        .choose_chat_new_model(&s.core, &s.settings, Some("claude-picked".to_owned()));
+    s.chats
+        .choose_chat_new_provider(&s.core, &s.settings, codex.clone());
+    assert_eq!(s.chats.chat_new_model, None);
+}
+
+/// A new chat's model goes back to Default once its agent changes without anyone picking another
+/// one, and doesn't come back with its agent (BRUK-103): a project with another default agent
+/// selected, and the agent removed in Settings › Providers. A model picked for the agent it's on
+/// stays.
+#[test]
+fn a_new_chats_model_goes_back_to_default_once_its_agent_changes_on_its_own() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let temp = TempDir::new().unwrap();
+    let (loaded, web, api) = picked_model_state(&temp);
+    let claude = AgentProviderId::from_static("claude");
+    let codex = AgentProviderId::from_static("codex");
+    let (owner, ()) = create_root(crate::watch_chat_new_model_agent);
+    update_app_state(|s| s.set(loaded));
+    crate::set_chat_new_model(Some("claude-picked".to_owned()));
+    assert_eq!(crate::chat_new_model().as_deref(), Some("claude-picked"));
+
+    // Something else changing leaves it be.
+    crate::toggle_chat_context();
+    assert_eq!(crate::chat_new_model().as_deref(), Some("claude-picked"));
+
+    // api's default agent is Codex: Default, and back in web, Claude's new chat has Default too.
+    update_app_state(|s| s.core.selected_project = Some(api));
+    assert_eq!(crate::chat_new_provider(), codex);
+    assert_eq!(crate::chat_new_model(), None);
+    update_app_state(|s| s.core.selected_project = Some(web));
+    assert_eq!(crate::chat_new_provider(), claude);
+    assert_eq!(crate::chat_new_model(), None);
+
+    // Claude removed, the new chat is Codex's with Default; added again, it's Claude's, still
+    // with Default.
+    crate::set_chat_new_model(Some("claude-picked".to_owned()));
+    update_app_state(|s| {
+        s.core.preferences.remove_agent_account(&claude).unwrap();
+    });
+    assert_eq!(crate::chat_new_provider(), codex);
+    assert_eq!(crate::chat_new_model(), None);
+    update_app_state(|s| {
+        s.core.preferences.add_agent_account(&claude);
+    });
+    assert_eq!(crate::chat_new_provider(), claude);
+    assert_eq!(crate::chat_new_model(), None);
+
+    // Picked for Codex once it's the agent, it's Codex's.
+    update_app_state(|s| s.core.selected_project = Some(api));
+    crate::set_chat_new_model(Some("gpt-picked".to_owned()));
+    assert_eq!(crate::chat_new_model().as_deref(), Some("gpt-picked"));
+    owner.dispose();
 }
 
 /// A chat whose agent isn't added is frozen and sends nothing, and Start Fresh opens a new chat in

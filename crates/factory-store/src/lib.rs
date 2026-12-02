@@ -64,7 +64,7 @@ pub use chats::composer::{
     chat_new_provider, chat_new_sandbox, chat_new_workspace, chat_no_agent, chat_provider_options,
     chat_worktree_available, effort_label, set_active_chat_sandbox, set_chat_new_agent,
     set_chat_new_effort, set_chat_new_model, set_chat_new_provider, set_chat_new_sandbox,
-    set_chat_new_workspace,
+    set_chat_new_workspace, watch_chat_new_model_agent,
 };
 pub use chats::git::{
     ActiveChatChanges, ChatGitSummary, active_chat_changes, apply_active_chat_to_checkout,

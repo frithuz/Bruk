@@ -177,7 +177,67 @@ impl Core {
     }
 }
 
+/// A model picked for the next new chat, with the agent it was picked for: only that agent gets
+/// it (BRUK-103).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PickedModel {
+    pub(crate) provider: AgentProviderId,
+    pub(crate) model: String,
+}
+
 impl Chats {
+    /// The picked model, while the next new chat's agent is the one it was picked for. A model
+    /// picked before that agent's module listed its models counts too.
+    pub(crate) fn resolved_chat_new_model(
+        &self,
+        core: &Core,
+        settings: &ProjectSettingsState,
+    ) -> Option<String> {
+        let picked = self.chat_new_model.as_ref()?;
+        (picked.provider == self.resolved_chat_new_provider(core, settings))
+            .then(|| picked.model.clone())
+    }
+
+    /// Picks `model` for the next new chat, for the agent it uses now; `None` (or a blank one)
+    /// goes back to Default.
+    pub(crate) fn choose_chat_new_model(
+        &mut self,
+        core: &Core,
+        settings: &ProjectSettingsState,
+        model: Option<String>,
+    ) {
+        self.chat_new_model = model
+            .filter(|m| !m.trim().is_empty())
+            .map(|model| PickedModel {
+                provider: self.resolved_chat_new_provider(core, settings),
+                model,
+            });
+    }
+
+    /// Drops the picked model once the next new chat's agent isn't the one it was picked for,
+    /// which happens without anyone picking another agent: its module turned off, the agent
+    /// removed in Settings › Providers, a project with another default agent selected. Dropped,
+    /// it doesn't come back with that agent. Whether there was one to drop.
+    pub(crate) fn drop_chat_new_model_of_another_agent(
+        &mut self,
+        core: &Core,
+        settings: &ProjectSettingsState,
+    ) -> bool {
+        if self.chat_new_model.is_none() || self.resolved_chat_new_model(core, settings).is_some() {
+            return false;
+        }
+        if let Some(picked) = self.chat_new_model.take() {
+            log::info!(
+                target: "bruk::chat",
+                "chat.new_model_dropped model={} picked_for={} provider={}",
+                picked.model,
+                picked.provider.label(),
+                self.resolved_chat_new_provider(core, settings).label()
+            );
+        }
+        true
+    }
+
     /// Sets the provider for the next new chat; a model or effort picked for another provider
     /// is dropped.
     pub(crate) fn choose_chat_new_provider(
@@ -336,12 +396,57 @@ pub fn chat_default_model_label() -> String {
     })
 }
 
+/// The model picked for the next new chat, while its agent is the one it was picked for; `None`
+/// is Default.
 pub fn chat_new_model() -> Option<String> {
-    chats().with(|s| s.chat_new_model.clone())
+    core().with(|core| {
+        chats().with(|chats| {
+            project_settings().with(|settings| chats.resolved_chat_new_model(core, settings))
+        })
+    })
 }
 
+/// Picks the model for the next new chat, for the agent it uses now; `None` is Default.
 pub fn set_chat_new_model(model: Option<String>) {
-    chats().update(|s| s.chat_new_model = model.filter(|m| !m.trim().is_empty()));
+    batch(|| {
+        core().with_untracked(|core| {
+            project_settings().with_untracked(|settings| {
+                chats().update(|chats| chats.choose_chat_new_model(core, settings, model))
+            })
+        })
+    });
+}
+
+/// Puts the next new chat's model back to Default once its agent changes without anyone picking
+/// another one (its module turned off in Preferences › Modules, the agent removed in Settings ›
+/// Providers, a project with another default agent selected), as picking another agent does, so
+/// a model picked for one agent never goes to another and doesn't come back with its agent
+/// (BRUK-103). Call it once, from inside the window.
+pub fn watch_chat_new_model_agent() {
+    effect(move || {
+        let stale = core().with(|core| {
+            chats().with(|chats| {
+                project_settings().with(|settings| {
+                    chats.chat_new_model.is_some()
+                        && chats.resolved_chat_new_model(core, settings).is_none()
+                })
+            })
+        });
+        if !stale {
+            return;
+        }
+        untracked(|| {
+            batch(|| {
+                core().with_untracked(|core| {
+                    project_settings().with_untracked(|settings| {
+                        chats().update(|chats| {
+                            chats.drop_chat_new_model_of_another_agent(core, settings);
+                        })
+                    })
+                })
+            })
+        });
+    });
 }
 
 /// Effort levels the next new chat's agent offers, as `(value, name)`: the ones its settings page

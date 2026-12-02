@@ -44,8 +44,9 @@ pub(crate) struct Chats {
     /// What the next new chat uses; `None` follows the agent, then the project's settings.
     pub(crate) chat_new_provider: Option<AgentProviderId>,
     pub(crate) chat_new_agent: Option<String>,
-    /// Model for the next new chat; `None` keeps the agent's, project's or provider's default.
-    pub(crate) chat_new_model: Option<String>,
+    /// Model for the next new chat, with the agent it was picked for, which alone gets it; `None`
+    /// keeps the agent's, project's or provider's default.
+    pub(crate) chat_new_model: Option<crate::chats::composer::PickedModel>,
     /// Reasoning effort for the next new chat; `None` keeps the agent's or provider's.
     pub(crate) chat_new_effort: Option<String>,
     pub(crate) chat_new_sandbox: Option<ProjectSandboxMode>,

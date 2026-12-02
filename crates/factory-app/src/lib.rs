@@ -197,6 +197,8 @@ fn app_surface() -> impl IntoElement {
     factory_store::watch_run_access();
     // Work queue issues held back for a workflow that can't run start once it can (BRUK-106).
     factory_store::watch_held_back_work();
+    // A new chat's model goes back to Default once its agent changes on its own (BRUK-103).
+    factory_store::watch_chat_new_model_agent();
     // Quitting and the updater's restart both come here. This Bruk counts as open until its
     // quit is done, so that another one quitting in the same process (tests run several) leaves
     // what this one started alone.

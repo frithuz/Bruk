@@ -116,6 +116,7 @@ struct OpenedSession {
     additional_dirs: Vec<PathBuf>,
     /// The earlier session it reopens.
     resumed: Option<String>,
+    model: Option<String>,
     reasoning_effort: Option<String>,
 }
 
@@ -570,6 +571,7 @@ impl AgentProvider for FakeAgent {
             working_dir: request.working_dir.clone(),
             additional_dirs: request.additional_dirs.clone(),
             resumed: request.resume_session_id.clone(),
+            model: request.model.clone(),
             reasoning_effort: request.reasoning_effort.clone(),
         });
         Ok(Arc::new(FakeChatSession {
@@ -4084,6 +4086,99 @@ fn an_issue_for_a_workflow_whose_agent_is_signed_out_waits_until_its_signed_in()
         .unwrap();
     app.press_window_close("preferences").unwrap();
     wait_started_by_itself(&mut app, &db_path, &fake);
+}
+
+/// Picks Fake Model 9, the model Claude's module lists, for the open new chat, which is Claude's.
+fn pick_fake_model_9(app: &mut Headless) {
+    app.wait_for_within("id:chat-new-provider-claude", WAIT)
+        .unwrap();
+    press_until(app, "id:chat-new-model", "role:option[Fake Model 9]");
+    app.press("role:option[Fake Model 9]").unwrap();
+    app.wait_for_gone("role:option[Fake Model 9]", WAIT)
+        .unwrap();
+    assert!(app.shows("Fake Model 9"));
+}
+
+/// The model each session `fake` opened was given, in order. With none picked, it's the one the
+/// module's settings page is set to: Opus, in the fakes.
+fn session_models(fake: &Fake) -> Vec<Option<String>> {
+    fake.state()
+        .sessions
+        .iter()
+        .map(|session| session.model.clone())
+        .collect()
+}
+
+/// A model picked for a new chat goes to the agent it was picked for and no other (BRUK-103).
+/// Claude's module turned off with a Claude model picked, the new chat is Codex's with Default, and
+/// Codex is given no model; Claude's module back on, the new chat is Claude's again, still with
+/// Default rather than the model dropped for Codex. Picked while Claude can run, Claude gets it.
+#[test]
+fn a_model_picked_for_an_agent_whose_module_is_turned_off_goes_back_to_default() {
+    let default = "Default (provider default)";
+    let opus = || Some("opus".to_owned());
+    let claude = Fake::ready();
+    claude.state().models = vec![SelectChoice::new("fake-model-9", "Fake Model 9")];
+    let codex = Fake::ready_as("codex", "Codex");
+    let _serial = with_fakes(&[&claude, &codex]);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("model-off");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    add_agents(
+        &db_path,
+        &[
+            AgentProviderId::from_static("claude"),
+            AgentProviderId::from_static("codex"),
+        ],
+    );
+    let mut app = start_with_db(db_path.clone());
+    wait_until(&mut app, "checking Claude at launch", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+    open_chats_for(&mut app, "model-off", &repo_dir);
+    pick_fake_model_9(&mut app);
+
+    // Claude's module turned off: the new chat is Codex's, its model back to Default.
+    switch_agent_module(&mut app, "claude", "Claude", false);
+    app.wait_for_gone("id:chat-new-provider-claude", WAIT)
+        .unwrap();
+    assert!(app.screen().matches("id:chat-new-provider-codex").unwrap());
+    app.wait_for_within(default, WAIT).unwrap();
+    assert!(!app.shows("Fake Model 9"));
+
+    // Back on, the new chat is Claude's again, with Default still: the model isn't brought back,
+    // and Claude's first chat has the one its module is set to.
+    switch_agent_module(&mut app, "claude", "Claude", true);
+    app.wait_for_within("id:chat-new-provider-claude", WAIT)
+        .unwrap();
+    assert!(app.shows(default));
+    assert!(!app.shows("Fake Model 9"));
+    send_and_wait(&mut app, &claude, "First", 1);
+    assert_eq!(session_models(&claude), [opus()]);
+
+    // Picked again, and Claude's module turned off: the message goes to Codex, with the model its
+    // module is set to.
+    app.press("id:chat-new-btn").unwrap();
+    pick_fake_model_9(&mut app);
+    switch_agent_module(&mut app, "claude", "Claude", false);
+    app.wait_for_gone("id:chat-new-provider-claude", WAIT)
+        .unwrap();
+    app.wait_for_within(default, WAIT).unwrap();
+    send_and_wait(&mut app, &codex, "Second", 1);
+    assert_eq!(session_models(&codex), [opus()]);
+    assert_eq!(claude.prompt_texts(), ["First"]);
+
+    // Picked while Claude can run, Claude gets it.
+    switch_agent_module(&mut app, "claude", "Claude", true);
+    app.wait_for_within("id:chat-new-btn", WAIT).unwrap();
+    app.press("id:chat-new-btn").unwrap();
+    pick_fake_model_9(&mut app);
+    send_and_wait(&mut app, &claude, "Third", 2);
+    assert_eq!(
+        session_models(&claude),
+        [opus(), Some("fake-model-9".to_owned())]
+    );
 }
 
 // ---- A module's definitions ------------------------------------------------------------------
