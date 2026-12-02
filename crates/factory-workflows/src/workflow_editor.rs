@@ -4,19 +4,23 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+use factory_module_api::{settings::SettingsSchema, steps::StepTypeDescriptor};
 use factory_types::{AgentProviderId, ProviderLabel};
 
 use crate::{
     definitions::{
         AgentDef, AgentTaskStepDef, ApprovalGateStepDef, BrukCatalog, CommentOnIssueStepDef,
         CompositeDef, CompositeStepDef, ConditionStepDef, DefinitionOrigin, LoopExitConditionDef,
-        LoopNodeDef, OpenPullRequestStepDef, SetIssueStatusStepDef, ShellCommandStepDef,
-        WorkflowDef, WorkflowNodeDef, WorkflowTriggersDef, invalid_step_ids,
+        LoopNodeDef, ModuleStepDef, OpenPullRequestStepDef, SetIssueStatusStepDef,
+        ShellCommandStepDef, WorkflowDef, WorkflowNodeDef, WorkflowTriggersDef,
+        invalid_module_steps, invalid_step_ids,
     },
     shell_safety::{ShellStepProblem, shell_step_problems, shell_step_problems_with_catalog},
     workflows_overview::{
         WorkflowOverviewEntry, WorkflowStepGroup, WorkflowStepPreview, WorkflowTriggerKind,
+        module_step_actor,
     },
 };
 
@@ -68,9 +72,11 @@ pub enum StepTypeKind {
     CompositeReviewAndOpenPr,
     CommentOnIssue,
     SetIssueStatus,
-    /// Was `extension_post_update` before Extensions were renamed to Modules.
-    #[serde(alias = "extension_post_update")]
-    ModulePostUpdate,
+    /// A step of a type a module contributes (`step.type`); [`EditorStep::module_step`] says
+    /// which. The palette offers each type a module that is on contributes, rather than this
+    /// kind on its own. Reads the made-up "Post update" step the palette used to offer, too.
+    #[serde(alias = "extension_post_update", alias = "module_post_update")]
+    ModuleStep,
 }
 
 impl StepTypeKind {
@@ -86,7 +92,6 @@ impl StepTypeKind {
         Self::CompositeReviewAndOpenPr,
         Self::CommentOnIssue,
         Self::SetIssueStatus,
-        Self::ModulePostUpdate,
     ];
 
     pub fn category(self) -> PaletteCategory {
@@ -99,7 +104,7 @@ impl StepTypeKind {
                 PaletteCategory::Composites
             }
             Self::CommentOnIssue | Self::SetIssueStatus => PaletteCategory::Issues,
-            Self::ModulePostUpdate => PaletteCategory::FromModules,
+            Self::ModuleStep => PaletteCategory::FromModules,
         }
     }
 
@@ -116,7 +121,7 @@ impl StepTypeKind {
             Self::CompositeReviewAndOpenPr => "Review and open PR",
             Self::CommentOnIssue => "Comment on issue",
             Self::SetIssueStatus => "Set issue status",
-            Self::ModulePostUpdate => "Post update",
+            Self::ModuleStep => "Module step",
         }
     }
 
@@ -133,7 +138,7 @@ impl StepTypeKind {
             Self::CompositeReviewAndOpenPr => "Repository · diff → pr_url",
             Self::CommentOnIssue => "Uses the project's issue source",
             Self::SetIssueStatus => "Label or column",
-            Self::ModulePostUpdate => "Chat Notifier",
+            Self::ModuleStep => "From a module",
         }
     }
 
@@ -150,7 +155,7 @@ impl StepTypeKind {
             Self::CompositeFixUntilTestsPass | Self::CompositeReviewAndOpenPr => None,
             Self::CommentOnIssue => Some("Co"),
             Self::SetIssueStatus => Some("St"),
-            Self::ModulePostUpdate => Some("CN"),
+            Self::ModuleStep => Some("Md"),
         }
     }
 
@@ -174,7 +179,7 @@ impl StepTypeKind {
             Self::CompositeReviewAndOpenPr => "Composite",
             Self::CommentOnIssue => "Issue source",
             Self::SetIssueStatus => "Issue source",
-            Self::ModulePostUpdate => "Chat Notifier",
+            Self::ModuleStep => "Module",
         }
     }
 
@@ -191,7 +196,7 @@ impl StepTypeKind {
             Self::CompositeReviewAndOpenPr => "wfe-palette-comp-review-pr",
             Self::CommentOnIssue => "wfe-palette-comment-issue",
             Self::SetIssueStatus => "wfe-palette-set-issue-status",
-            Self::ModulePostUpdate => "wfe-palette-post-update",
+            Self::ModuleStep => "wfe-palette-module-step",
         }
     }
 
@@ -250,6 +255,91 @@ pub struct EditorStep {
     /// MCP servers the step needs (`mcp:`), kept so saving from the editor doesn't drop them.
     #[serde(default)]
     pub mcp: Vec<String>,
+    /// For a module step (`StepTypeKind::ModuleStep`): its step type and inputs.
+    #[serde(default)]
+    pub module_step: Option<EditorModuleStep>,
+}
+
+/// What a module step runs (`step.type`), and the values of its inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorModuleStep {
+    /// The step type, as `<module id>/<step type id>`.
+    pub uses: String,
+    /// The step's `with:`: its inputs' values, as set in the step inspector.
+    #[serde(default)]
+    pub with: BTreeMap<String, Value>,
+}
+
+/// A step type a module that is on contributes (`step.type`), as the editor offers it in the
+/// palette, draws its inspector form, and checks the steps that use it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModuleStepType {
+    /// What a step's `uses:` names it by: `<module id>/<step type id>`.
+    pub uses: String,
+    /// The module it comes from, for its badge.
+    pub module_name: String,
+    pub descriptor: StepTypeDescriptor,
+    /// The step inspector's form.
+    pub schema: SettingsSchema,
+}
+
+impl ModuleStepType {
+    /// The palette card's test id: `wfe-palette-module-step-<uses>`, with anything that isn't a
+    /// letter or a digit as `-` (`wfe-palette-module-step-acme-chat-post`).
+    pub fn palette_test_id(&self) -> String {
+        let slug: String = self
+            .uses
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        format!("wfe-palette-module-step-{slug}")
+    }
+
+    /// What the palette card says under the title: the module's badge, then the type's subtitle.
+    pub fn palette_subtitle(&self) -> String {
+        let badge = format!("Module · {}", self.module_name);
+        if self.descriptor.subtitle.trim().is_empty() {
+            badge
+        } else {
+            format!("{badge} · {}", self.descriptor.subtitle)
+        }
+    }
+
+    /// Whether the palette's filter `query` matches the type.
+    pub fn matches_query(&self, query: &str) -> bool {
+        let q = query.trim().to_ascii_lowercase();
+        q.is_empty()
+            || [
+                self.descriptor.title.as_str(),
+                self.descriptor.subtitle.as_str(),
+                self.module_name.as_str(),
+                self.uses.as_str(),
+                PaletteCategory::FromModules.label(),
+            ]
+            .iter()
+            .any(|text| text.to_ascii_lowercase().contains(&q))
+    }
+
+    /// Problems with a step's `with:` for this type, as running it would find them, except that a
+    /// value with a `{{ }}` expression is only known once the run renders it, so only whether it
+    /// is there is checked.
+    pub fn input_problems(&self, with: &BTreeMap<String, Value>) -> Vec<String> {
+        let templated = |id: &str| {
+            with.get(id)
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("{{"))
+        };
+        match self.descriptor.prepare_inputs(&self.schema, with) {
+            Ok(_) => Vec::new(),
+            Err(problems) => problems
+                .into_iter()
+                .filter(|problem| {
+                    !templated(&problem.field) || self.descriptor.input(&problem.field).is_none()
+                })
+                .map(|problem| problem.to_string())
+                .collect(),
+        }
+    }
 }
 
 /// Fallback branch card rendered beside the main flow when a loop runs out of attempts.
@@ -355,6 +445,25 @@ pub struct ValidationReport {
     pub issues: Vec<String>,
 }
 
+impl ValidationReport {
+    /// Adds `issues` (each once), and says the workflow isn't valid when there are any.
+    pub fn add_issues(&mut self, issues: impl IntoIterator<Item = String>) {
+        for issue in issues {
+            if !self.issues.contains(&issue) {
+                self.issues.push(issue);
+            }
+        }
+        if !self.issues.is_empty() {
+            self.is_valid = false;
+            self.summary = format!(
+                "Found {} validation issue{}.",
+                self.issues.len(),
+                if self.issues.len() == 1 { "" } else { "s" }
+            );
+        }
+    }
+}
+
 /// Complete editable workflow document backing the Visual Workflow Editor page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowEditorDocument {
@@ -414,6 +523,7 @@ impl WorkflowEditorDocument {
                     composite_ref: None,
                     skills: Vec::new(),
                     mcp: Vec::new(),
+                    module_step: None,
                 }),
                 EditorNode::Loop(EditorLoopBlock {
                     id: "loop-fix-tests".to_owned(),
@@ -448,6 +558,7 @@ impl WorkflowEditorDocument {
                             composite_ref: None,
                             skills: Vec::new(),
                             mcp: Vec::new(),
+                            module_step: None,
                         },
                         EditorStep {
                             id: "step-run-tests".to_owned(),
@@ -460,6 +571,7 @@ impl WorkflowEditorDocument {
                             composite_ref: None,
                             skills: Vec::new(),
                             mcp: Vec::new(),
+                            module_step: None,
                         },
                     ],
                 }),
@@ -474,6 +586,7 @@ impl WorkflowEditorDocument {
                     composite_ref: None,
                     skills: Vec::new(),
                     mcp: Vec::new(),
+                    module_step: None,
                 }),
                 EditorNode::Step(EditorStep {
                     id: "step-open-pr".to_owned(),
@@ -486,6 +599,7 @@ impl WorkflowEditorDocument {
                     composite_ref: None,
                     skills: Vec::new(),
                     mcp: Vec::new(),
+                    module_step: None,
                 }),
                 EditorNode::Step(EditorStep {
                     id: "step-comment-issue".to_owned(),
@@ -498,6 +612,7 @@ impl WorkflowEditorDocument {
                     composite_ref: None,
                     skills: Vec::new(),
                     mcp: Vec::new(),
+                    module_step: None,
                 }),
             ],
             selected: EditorSelection::Loop("loop-fix-tests".to_owned()),
@@ -568,6 +683,7 @@ impl WorkflowEditorDocument {
                         composite_ref: None,
                         skills: Vec::new(),
                         mcp: Vec::new(),
+                        module_step: None,
                     }));
                 }
                 WorkflowStepGroup::Loop { title, steps, .. } => {
@@ -592,6 +708,7 @@ impl WorkflowEditorDocument {
                             composite_ref: None,
                             skills: Vec::new(),
                             mcp: Vec::new(),
+                            module_step: None,
                         });
                     }
                     let exit_step_id = inner_steps
@@ -755,6 +872,18 @@ impl WorkflowEditorDocument {
         None
     }
 
+    /// The step type (`uses`) of the selected step, when it's a module step, for the palette to
+    /// highlight its card.
+    pub fn highlighted_module_step(&self) -> Option<String> {
+        match &self.selected {
+            EditorSelection::Step(step_id) => self
+                .find_step(step_id)
+                .and_then(|step| step.module_step.as_ref())
+                .map(|module| module.uses.clone()),
+            _ => None,
+        }
+    }
+
     /// Returns the currently highlighted palette step type matching the active selection.
     pub fn highlighted_palette_kind(&self) -> Option<StepTypeKind> {
         match &self.selected {
@@ -868,6 +997,7 @@ impl WorkflowEditorDocument {
                         composite_ref: None,
                         skills: Vec::new(),
                         mcp: Vec::new(),
+                        module_step: None,
                     },
                     EditorStep {
                         id: step_b_id,
@@ -880,6 +1010,7 @@ impl WorkflowEditorDocument {
                         composite_ref: None,
                         skills: Vec::new(),
                         mcp: Vec::new(),
+                        module_step: None,
                     },
                 ],
             }));
@@ -900,6 +1031,7 @@ impl WorkflowEditorDocument {
             composite_ref: None,
             skills: Vec::new(),
             mcp: Vec::new(),
+            module_step: None,
         }));
         self.selected = EditorSelection::Step(step_id.clone());
         self.has_unsaved_changes = true;
@@ -1195,6 +1327,11 @@ impl WorkflowEditorDocument {
                 .iter()
                 .map(shell_step_issue),
         );
+        issues.extend(invalid_module_steps(&workflow.nodes).into_iter().map(|(id, uses)| {
+            format!(
+                "Step '{id}' uses '{uses}', which isn't a module's step type ('<module id>/<step type id>')."
+            )
+        }));
 
         let is_valid = issues.is_empty();
         let summary = if is_valid {
@@ -1500,6 +1637,7 @@ impl WorkflowEditorDocument {
             composite_ref: Some(composite.id.clone()),
             skills: Vec::new(),
             mcp: Vec::new(),
+            module_step: None,
         }));
         self.selected = EditorSelection::Step(step_id.clone());
         self.has_unsaved_changes = true;
@@ -1536,10 +1674,86 @@ impl WorkflowEditorDocument {
             composite_ref: None,
             skills: Vec::new(),
             mcp: Vec::new(),
+            module_step: None,
         }));
         self.selected = EditorSelection::Step(step_id.clone());
         self.has_unsaved_changes = true;
         step_id
+    }
+
+    /// Appends a step of the step type a module contributes (`step.type`) to the workflow spine
+    /// and selects it. It starts with no inputs set: the form's defaults apply until they are.
+    pub fn add_module_step(&mut self, step_type: &ModuleStepType) -> String {
+        let id_num = self.next_id_counter;
+        self.next_id_counter += 1;
+        let step_id = format!("step-{id_num}");
+        self.nodes.push(EditorNode::Step(EditorStep {
+            id: step_id.clone(),
+            name: step_type.descriptor.title.clone(),
+            kind: StepTypeKind::ModuleStep,
+            actor_badge: module_step_actor(&step_type.uses),
+            subtitle: None,
+            detail: step_type.descriptor.subtitle.clone(),
+            agent_ref: None,
+            composite_ref: None,
+            skills: Vec::new(),
+            mcp: Vec::new(),
+            module_step: Some(EditorModuleStep {
+                uses: step_type.uses.clone(),
+                with: BTreeMap::new(),
+            }),
+        }));
+        self.selected = EditorSelection::Step(step_id.clone());
+        self.has_unsaved_changes = true;
+        step_id
+    }
+
+    /// Sets the module step `step_id`'s input `input` to `value`, or clears it (`None`) so the
+    /// form's default applies.
+    pub fn set_module_step_input(&mut self, step_id: &str, input: &str, value: Option<Value>) {
+        let Some(module) = self
+            .find_step_mut(step_id)
+            .and_then(|step| step.module_step.as_mut())
+        else {
+            return;
+        };
+        let changed = match value.filter(|value| !value.is_null()) {
+            Some(value) => module.with.insert(input.to_owned(), value.clone()) != Some(value),
+            None => module.with.remove(input).is_some(),
+        };
+        if changed {
+            self.has_unsaved_changes = true;
+        }
+    }
+
+    /// Problems with the module steps for the step types modules that are on contribute: a step
+    /// whose type none of them provides, and inputs that don't fit their type.
+    pub fn module_step_issues(&self, step_types: &[ModuleStepType]) -> Vec<String> {
+        let mut issues = Vec::new();
+        for node in &self.nodes {
+            let steps: &[EditorStep] = match node {
+                EditorNode::Step(s) => std::slice::from_ref(s),
+                EditorNode::Loop(lp) => &lp.steps,
+            };
+            for step in steps {
+                let Some(module) = step.module_step.as_ref() else {
+                    continue;
+                };
+                match step_types.iter().find(|t| t.uses == module.uses.trim()) {
+                    Some(step_type) => issues.extend(
+                        step_type
+                            .input_problems(&module.with)
+                            .into_iter()
+                            .map(|problem| format!("Step '{}': {problem}.", step.name)),
+                    ),
+                    None => issues.push(format!(
+                        "Step '{}' uses the step type '{}', which no module that is on provides.",
+                        step.name, module.uses
+                    )),
+                }
+            }
+        }
+        issues
     }
 
     /// Assigns or clears the agent reference for an agent step.
@@ -1683,6 +1897,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
                 composite_ref: None,
                 skills: step.skills.clone(),
                 mcp: step.mcp.clone(),
+                module_step: None,
             }
         }
         WorkflowNodeDef::ShellCommand(step) => {
@@ -1702,6 +1917,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
                 composite_ref: None,
                 skills: Vec::new(),
                 mcp: Vec::new(),
+                module_step: None,
             }
         }
         WorkflowNodeDef::ApprovalGate(step) => EditorStep {
@@ -1715,6 +1931,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             composite_ref: None,
             skills: Vec::new(),
             mcp: Vec::new(),
+            module_step: None,
         },
         WorkflowNodeDef::Composite(step) => {
             let comp = catalog.resolve_composite(&step.uses);
@@ -1737,6 +1954,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
                 composite_ref: Some(step.uses.clone()),
                 skills: Vec::new(),
                 mcp: Vec::new(),
+                module_step: None,
             }
         }
         WorkflowNodeDef::CommentOnIssue(step) => EditorStep {
@@ -1750,6 +1968,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             composite_ref: None,
             skills: Vec::new(),
             mcp: Vec::new(),
+            module_step: None,
         },
         WorkflowNodeDef::SetIssueStatus(step) => EditorStep {
             id: step.id.clone(),
@@ -1762,6 +1981,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             composite_ref: None,
             skills: Vec::new(),
             mcp: Vec::new(),
+            module_step: None,
         },
         WorkflowNodeDef::OpenPullRequest(step) => EditorStep {
             id: step.id.clone(),
@@ -1774,6 +1994,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             composite_ref: None,
             skills: Vec::new(),
             mcp: Vec::new(),
+            module_step: None,
         },
         WorkflowNodeDef::Condition(step) => EditorStep {
             id: step.id.clone(),
@@ -1786,6 +2007,23 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             composite_ref: None,
             skills: Vec::new(),
             mcp: Vec::new(),
+            module_step: None,
+        },
+        WorkflowNodeDef::ModuleStep(step) => EditorStep {
+            id: step.id.clone(),
+            name: step.name.clone(),
+            kind: StepTypeKind::ModuleStep,
+            actor_badge: module_step_actor(&step.uses),
+            subtitle: None,
+            detail: String::new(),
+            agent_ref: None,
+            composite_ref: None,
+            skills: Vec::new(),
+            mcp: Vec::new(),
+            module_step: Some(EditorModuleStep {
+                uses: step.uses.clone(),
+                with: step.with.clone(),
+            }),
         },
         WorkflowNodeDef::Loop(lp) => EditorStep {
             id: lp.id.clone(),
@@ -1798,6 +2036,7 @@ fn editor_step_from_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> Edito
             composite_ref: None,
             skills: Vec::new(),
             mcp: Vec::new(),
+            module_step: None,
         },
     }
 }
@@ -1841,6 +2080,7 @@ fn rename_workflow_node(node: &mut WorkflowNodeDef, name: &str) {
         WorkflowNodeDef::SetIssueStatus(s) => &mut s.name,
         WorkflowNodeDef::OpenPullRequest(s) => &mut s.name,
         WorkflowNodeDef::Condition(s) => &mut s.name,
+        WorkflowNodeDef::ModuleStep(s) => &mut s.name,
     };
     *slot = name.to_owned();
 }
@@ -2023,11 +2263,21 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
             name: step.name.clone(),
             prompt: step.detail.clone(),
         }),
-        StepTypeKind::CommentOnIssue | StepTypeKind::ModulePostUpdate => {
-            WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
+        StepTypeKind::CommentOnIssue => WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
+            id: step.id.clone(),
+            name: step.name.clone(),
+            body: step.detail.clone(),
+        }),
+        StepTypeKind::ModuleStep => {
+            let module = step.module_step.clone();
+            WorkflowNodeDef::ModuleStep(ModuleStepDef {
                 id: step.id.clone(),
                 name: step.name.clone(),
-                body: step.detail.clone(),
+                uses: module
+                    .as_ref()
+                    .map(|module| module.uses.clone())
+                    .unwrap_or_default(),
+                with: module.map(|module| module.with).unwrap_or_default(),
             })
         }
         StepTypeKind::SetIssueStatus => WorkflowNodeDef::SetIssueStatus(SetIssueStatusStepDef {
@@ -2134,6 +2384,8 @@ fn slugify_kebab(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::workflows_overview::ProjectWorkflowsOverview;
 
@@ -2377,7 +2629,7 @@ mod tests {
         assert!(report.is_valid);
         assert!(report.summary.contains("6 steps"));
 
-        let new_id = doc.add_from_palette(StepTypeKind::ModulePostUpdate);
+        let new_id = doc.add_from_palette(StepTypeKind::ApprovalGate);
         assert_eq!(doc.total_step_count(), 7);
         assert_eq!(doc.selected, EditorSelection::Step(new_id.clone()));
         assert_eq!(doc.step_number(&new_id), Some(7));
@@ -2450,9 +2702,10 @@ mod tests {
             serde_json::from_str::<PaletteCategory>(r#""from_extensions""#).unwrap(),
             PaletteCategory::FromModules
         );
+        // The made-up "Post update" step reads as a module step.
         assert_eq!(
             serde_json::from_str::<StepTypeKind>(r#""extension_post_update""#).unwrap(),
-            StepTypeKind::ModulePostUpdate
+            StepTypeKind::ModuleStep
         );
         assert_eq!(PaletteCategory::FromModules.label(), "From modules");
     }
@@ -2460,9 +2713,174 @@ mod tests {
     #[test]
     fn palette_search_filters_by_title_subtitle_and_category() {
         assert!(StepTypeKind::CodexTask.matches_query("codex"));
-        assert!(StepTypeKind::ModulePostUpdate.matches_query("chat notifier"));
         assert!(StepTypeKind::ApprovalGate.matches_query("control"));
         assert!(!StepTypeKind::ClaudeTask.matches_query("chat notifier"));
+        // Bruk offers no module steps of its own: the palette's From modules lists only what
+        // modules that are on contribute.
+        assert!(
+            !StepTypeKind::ALL
+                .iter()
+                .any(|kind| kind.category() == PaletteCategory::FromModules)
+        );
+        let post = post_step_type();
+        assert!(post.matches_query("chat notifier"));
+        assert!(post.matches_query("post"));
+        assert!(post.matches_query("from modules"));
+        assert!(!post.matches_query("codex"));
+        assert_eq!(
+            post.palette_test_id(),
+            "wfe-palette-module-step-acme-chat-post"
+        );
+        assert_eq!(
+            post.palette_subtitle(),
+            "Module · Chat Notifier · Posts a message to a channel"
+        );
+    }
+
+    fn post_step_type() -> ModuleStepType {
+        use factory_module_api::{
+            StepTypeId,
+            steps::{StepPort, StepValueType},
+        };
+        let descriptor =
+            StepTypeDescriptor::new(StepTypeId::from_static("post"), "Post update", "PU")
+                .with_subtitle("Posts a message to a channel")
+                .with_input(StepPort::text("channel", "Channel").with_required(true))
+                .with_input(StepPort::text("message", "Message"))
+                .with_input(StepPort::new("retries", "Retries", StepValueType::Integer))
+                .with_output(StepPort::text("message_id", "Message id"));
+        ModuleStepType {
+            uses: "acme.chat/post".to_owned(),
+            module_name: "Chat Notifier".to_owned(),
+            schema: descriptor.default_schema(),
+            descriptor,
+        }
+    }
+
+    #[test]
+    fn a_module_step_is_added_from_the_palette_and_saved_with_its_inputs() {
+        let mut doc = WorkflowEditorDocument::sample_fix_issue("api-gateway");
+        let post = post_step_type();
+        let id = doc.add_module_step(&post);
+        assert_eq!(doc.selected, EditorSelection::Step(id.clone()));
+        assert_eq!(
+            doc.highlighted_module_step().as_deref(),
+            Some("acme.chat/post")
+        );
+        let step = doc.find_step(&id).unwrap();
+        assert_eq!(step.kind, StepTypeKind::ModuleStep);
+        assert_eq!(step.name, "Post update");
+        assert_eq!(step.actor_badge, "Module · acme.chat/post");
+
+        // A required input left empty is a problem; a templated one is only known at run time.
+        assert_eq!(
+            doc.module_step_issues(std::slice::from_ref(&post)),
+            ["Step 'Post update': channel is required."]
+        );
+        doc.mark_saved();
+        doc.set_module_step_input(&id, "channel", Some(json!("#builds")));
+        assert!(doc.has_unsaved_changes);
+        doc.set_module_step_input(&id, "retries", Some(json!("{{ inputs.retries }}")));
+        doc.set_module_step_input(&id, "message", Some(json!("x")));
+        doc.set_module_step_input(&id, "message", None);
+        assert!(
+            doc.module_step_issues(std::slice::from_ref(&post))
+                .is_empty()
+        );
+        doc.set_module_step_input(&id, "retries", Some(json!("many")));
+        assert_eq!(
+            doc.module_step_issues(std::slice::from_ref(&post)),
+            ["Step 'Post update': retries has to be a whole number."]
+        );
+        doc.set_module_step_input(&id, "retries", Some(json!(2)));
+
+        let workflow = doc.to_workflow_def();
+        let WorkflowNodeDef::ModuleStep(saved) = workflow.nodes.last().unwrap() else {
+            panic!("expected a module step");
+        };
+        assert_eq!(saved.uses, "acme.chat/post");
+        assert_eq!(
+            saved.with,
+            [
+                ("channel".to_owned(), json!("#builds")),
+                ("retries".to_owned(), json!(2)),
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert!(doc.validate().is_valid);
+
+        // Without the module, the step names a type nothing provides.
+        assert_eq!(
+            doc.module_step_issues(&[]),
+            [
+                "Step 'Post update' uses the step type 'acme.chat/post', which no module that is on provides."
+            ]
+        );
+        let mut report = doc.validate();
+        report.add_issues(doc.module_step_issues(&[]));
+        assert!(!report.is_valid);
+        assert_eq!(report.summary, "Found 1 validation issue.");
+    }
+
+    #[test]
+    fn a_module_step_in_a_workflow_file_opens_and_saves_back_unchanged() {
+        let raw = "id: notify\nname: Notify\nnodes:\n  - kind: module_step\n    id: post\n    name: Tell the channel\n    uses: acme.chat/post\n    with:\n      channel: \"#builds\"\n      message: \"Plan: {{ steps.plan.output }}\"\n      retries: 2\n";
+        let workflow =
+            WorkflowDef::parse_yaml("notify", raw, DefinitionOrigin::BuiltIn, "notify.yaml")
+                .unwrap();
+        let WorkflowNodeDef::ModuleStep(step) = &workflow.nodes[0] else {
+            panic!("expected a module step");
+        };
+        assert_eq!(step.with["retries"], json!(2));
+        assert_eq!(step.step_type().unwrap().1, "post");
+
+        let mut doc = WorkflowEditorDocument::from_workflow_def(
+            "api",
+            &workflow,
+            &BrukCatalog::builtin_only(),
+        );
+        let editor_step = doc.find_step("post").unwrap();
+        assert_eq!(editor_step.kind, StepTypeKind::ModuleStep);
+        assert_eq!(editor_step.module_step.as_ref().unwrap().with.len(), 3);
+        assert_eq!(doc.to_workflow_def().nodes, workflow.nodes);
+        assert!(doc.module_step_issues(&[post_step_type()]).is_empty());
+
+        doc.update_step_name("post", "Post it");
+        let WorkflowNodeDef::ModuleStep(renamed) = &doc.to_workflow_def().nodes[0] else {
+            panic!("expected a module step");
+        };
+        assert_eq!(renamed.name, "Post it");
+        assert_eq!(renamed.with, step.with);
+
+        let yaml = doc.to_workflow_def().to_yaml().unwrap();
+        let back =
+            WorkflowDef::parse_yaml("notify", &yaml, DefinitionOrigin::BuiltIn, "notify.yaml")
+                .unwrap();
+        assert_eq!(back.nodes, doc.to_workflow_def().nodes);
+    }
+
+    #[test]
+    fn a_module_step_must_name_a_modules_step_type() {
+        for uses in ["post", "acme.chat/", "Acme/post", "acme.chat/post/now"] {
+            let raw = format!(
+                "id: notify\nname: Notify\nnodes:\n  - kind: module_step\n    id: post\n    name: Post\n    uses: {uses}\n"
+            );
+            let err =
+                WorkflowDef::parse_yaml("notify", &raw, DefinitionOrigin::BuiltIn, "notify.yaml")
+                    .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "module step 'post' uses '{uses}', which isn't a module's step type: write it as '<module id>/<step type id>'"
+                )
+            );
+        }
+        let typo = "id: notify\nname: Notify\nnodes:\n  - kind: module_step\n    id: post\n    name: Post\n    uses: acme.chat/post\n    width: {}\n";
+        assert!(
+            WorkflowDef::parse_yaml("notify", typo, DefinitionOrigin::BuiltIn, "notify.yaml")
+                .is_err()
+        );
     }
 
     #[test]

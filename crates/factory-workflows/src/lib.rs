@@ -16,10 +16,11 @@ pub use definitions::{
     BRUK_WORKFLOWS_SUBDIR, BUILTIN_NAMESPACE, BrukCatalog, BrukManifest, CatalogDiagnostic,
     CatalogError, CommentOnIssueStepDef, CompositeDef, CompositeStepDef, ConditionStepDef,
     DefinitionOrigin, DefinitionRef, DiagnosticSeverity, InputParamDef, LoadedModuleInfo,
-    LoopExitConditionDef, LoopNodeDef, ModuleDecl, ModuleDefinitions, ModuleSource,
+    LoopExitConditionDef, LoopNodeDef, ModuleDecl, ModuleDefinitions, ModuleSource, ModuleStepDef,
     OpenPullRequestStepDef, PROJECT_NAMESPACE, ResolvedAgent, SetIssueStatusStepDef,
     ShellCommandStepDef, SkillDef, WorkflowDef, WorkflowNodeDef, WorkflowTriggersDef,
-    check_step_ids, invalid_step_ids, sync_project_workflows_from_catalog, validate_identifier,
+    check_step_ids, invalid_module_steps, invalid_step_ids, sync_project_workflows_from_catalog,
+    validate_identifier,
 };
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
 pub use shell_safety::{ShellStepProblem, shell_step_problems, shell_step_problems_with_catalog};
@@ -28,10 +29,10 @@ pub use step_context::{
     compile_step_context, default_step_runtime_dir,
 };
 pub use workflow_editor::{
-    EditorFallbackStep, EditorLoopBlock, EditorNode, EditorRevision, EditorSelection, EditorStep,
-    EditorTriggerConfig, ExitField, ExitOperator, LoopExhaustedAction, LoopExitCondition,
-    LoopRepeatMode, LoopWaitBetween, PaletteCategory, StepTypeKind, ValidationReport,
-    WorkflowEditorDocument,
+    EditorFallbackStep, EditorLoopBlock, EditorModuleStep, EditorNode, EditorRevision,
+    EditorSelection, EditorStep, EditorTriggerConfig, ExitField, ExitOperator, LoopExhaustedAction,
+    LoopExitCondition, LoopRepeatMode, LoopWaitBetween, ModuleStepType, PaletteCategory,
+    StepTypeKind, ValidationReport, WorkflowEditorDocument,
 };
 pub use workflow_run::{
     AttemptBanner, BudgetGuardState, CoverageFileRow, DeployWatchEntry, DiffFileChange, DiffLine,
@@ -43,5 +44,5 @@ pub use workflows_overview::{
     ProjectWorkflowsOverview, RecentRunStatus, RunOutcomeDot, WorkflowNowTone,
     WorkflowOverviewEntry, WorkflowRecentRun, WorkflowStepGroup, WorkflowStepPreview,
     WorkflowTemplateKind, WorkflowTriggerKind, WorkflowTriggerLine, WorkflowsFilter,
-    WorkflowsOverviewError, WorkflowsSort,
+    WorkflowsOverviewError, WorkflowsSort, module_step_actor,
 };

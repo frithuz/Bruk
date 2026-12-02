@@ -140,6 +140,10 @@ pub enum CatalogError {
     AgentExtendsNotFound { agent: String, base: String },
     #[error(transparent)]
     ShellStep(#[from] ShellStepProblem),
+    #[error(
+        "module step '{step}' uses '{uses}', which isn't a module's step type: write it as '<module id>/<step type id>'"
+    )]
+    InvalidModuleStep { step: String, uses: String },
 }
 
 /// Which layer supplied a definition.
@@ -852,6 +856,28 @@ pub struct OpenPullRequestStepDef {
     pub draft: Option<bool>,
 }
 
+/// A step of a type a Bruk module contributes (`step.type`), run by that module.
+///
+/// `uses` names the type as `<module id>/<step type id>` (`acme.chat/post`), and `with` sets its
+/// inputs. Text in `with` is rendered (`{{ steps.plan.output }}`) before the module gets it, as
+/// data: it never reaches a shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleStepDef {
+    pub id: String,
+    pub name: String,
+    pub uses: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub with: BTreeMap<String, serde_json::Value>,
+}
+
+impl ModuleStepDef {
+    /// The module and step type `uses` names, when it's `<module id>/<step type id>`.
+    pub fn step_type(&self) -> Option<(ModuleId, factory_module_api::StepTypeId)> {
+        factory_module_api::steps::split_step_type_uses(&self.uses)
+    }
+}
+
 /// Conditional guard step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -875,6 +901,8 @@ pub enum WorkflowNodeDef {
     SetIssueStatus(SetIssueStatusStepDef),
     OpenPullRequest(OpenPullRequestStepDef),
     Condition(ConditionStepDef),
+    /// A step of a type a module contributes (`step.type`).
+    ModuleStep(ModuleStepDef),
 }
 
 impl WorkflowNodeDef {
@@ -889,6 +917,7 @@ impl WorkflowNodeDef {
             Self::SetIssueStatus(s) => &s.id,
             Self::OpenPullRequest(s) => &s.id,
             Self::Condition(s) => &s.id,
+            Self::ModuleStep(s) => &s.id,
         }
     }
 
@@ -903,6 +932,7 @@ impl WorkflowNodeDef {
             Self::SetIssueStatus(s) => &s.name,
             Self::OpenPullRequest(s) => &s.name,
             Self::Condition(s) => &s.name,
+            Self::ModuleStep(s) => &s.name,
         }
     }
 }
@@ -984,6 +1014,7 @@ impl CompositeDef {
         validate_identifier(&parsed.id)?;
         check_step_ids(&parsed.nodes)?;
         check_shell_steps(&parsed.nodes)?;
+        check_module_steps(&parsed.nodes)?;
         if parsed.name.trim().is_empty() {
             parsed.name = title_case_slug(&parsed.id);
         }
@@ -1076,6 +1107,7 @@ impl WorkflowDef {
         validate_identifier(&parsed.id)?;
         check_step_ids(&parsed.nodes)?;
         check_shell_steps(&parsed.nodes)?;
+        check_module_steps(&parsed.nodes)?;
         if parsed.name.trim().is_empty() {
             parsed.name = title_case_slug(&parsed.id);
         }
@@ -2233,11 +2265,14 @@ impl BrukCatalog {
                         );
                     }
                 }
+                // Which modules are on is the host's to know; `uses` was checked when the file
+                // loaded, and the runner says which module a missing step type needs.
                 WorkflowNodeDef::ApprovalGate(_)
                 | WorkflowNodeDef::CommentOnIssue(_)
                 | WorkflowNodeDef::SetIssueStatus(_)
                 | WorkflowNodeDef::OpenPullRequest(_)
-                | WorkflowNodeDef::Condition(_) => {}
+                | WorkflowNodeDef::Condition(_)
+                | WorkflowNodeDef::ModuleStep(_) => {}
             }
         }
     }
@@ -2253,6 +2288,7 @@ impl BrukCatalog {
         // A file the catalog would refuse to load isn't written.
         check_step_ids(&workflow.nodes)?;
         check_shell_steps(&workflow.nodes)?;
+        check_module_steps(&workflow.nodes)?;
         let dir = project_workflows_dir(project_root.as_ref());
         fs::create_dir_all(&dir).map_err(|source| CatalogError::WriteFile {
             path: dir.clone(),
@@ -2376,6 +2412,41 @@ pub fn invalid_step_ids(nodes: &[WorkflowNodeDef]) -> Vec<&str> {
     let mut invalid = Vec::new();
     walk(nodes, &mut invalid);
     invalid
+}
+
+/// The module steps in `nodes`, inside loops and their fallbacks too, whose `uses` isn't
+/// `<module id>/<step type id>`, as `(step id, uses)`, in order.
+pub fn invalid_module_steps(nodes: &[WorkflowNodeDef]) -> Vec<(&str, &str)> {
+    fn walk<'a>(nodes: &'a [WorkflowNodeDef], invalid: &mut Vec<(&'a str, &'a str)>) {
+        for node in nodes {
+            match node {
+                WorkflowNodeDef::ModuleStep(step) if step.step_type().is_none() => {
+                    invalid.push((&step.id, &step.uses));
+                }
+                WorkflowNodeDef::Loop(lp) => {
+                    walk(&lp.steps, invalid);
+                    if let Some(fallback) = lp.fallback.as_deref() {
+                        walk(std::slice::from_ref(fallback), invalid);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut invalid = Vec::new();
+    walk(nodes, &mut invalid);
+    invalid
+}
+
+/// Refuses a workflow or composite with a module step whose `uses` can't name a step type.
+fn check_module_steps(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
+    match invalid_module_steps(nodes).first() {
+        Some((step, uses)) => Err(CatalogError::InvalidModuleStep {
+            step: (*step).to_owned(),
+            uses: (*uses).to_owned(),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Refuses a workflow or composite whose shell steps, read on their own, can't run safely: a

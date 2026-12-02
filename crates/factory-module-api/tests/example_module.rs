@@ -10,7 +10,7 @@ use std::{
 
 use factory_module_api::{
     AgentProviderId, CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId,
-    ModuleManifest, ModuleSettingsHandler, NoProgress, ProgressSink,
+    ModuleManifest, ModuleSettingsHandler, NoProgress, ProgressSink, StepTypeId,
     agent::{
         AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthEvent, AuthEventSink, AuthMethod, AuthMethodKind,
@@ -30,8 +30,13 @@ use factory_module_api::{
         Field, FieldCondition, FieldKind, FieldProblem, InfoRow, Notice, NoticeTone, SelectChoice,
         SettingAction, SettingActionOutcome, SettingsMap, SettingsSchema, SettingsSection,
     },
+    steps::{
+        StepExecOutcome, StepExecRequest, StepLogLevel, StepLogSink, StepPort, StepStatus,
+        StepTypeDescriptor, StepValueType, WorkflowStepHandler, step_type_uses,
+    },
     testing::{
-        HttpFixture, RecordingAuthEvents, RecordingProgress, RecordingSessionCallbacks, TestHost,
+        HttpFixture, RecordingAuthEvents, RecordingProgress, RecordingSessionCallbacks,
+        RecordingStepLog, TestHost,
     },
 };
 use serde_json::json;
@@ -1233,5 +1238,230 @@ fn the_host_refuses_definitions_the_manifest_does_not_list() {
     assert_eq!(
         err.to_string(),
         "module `acme.review-kit` returns the workflow `deploy`, which its manifest doesn't list"
+    );
+}
+
+// ---- A module with a workflow step type --------------------------------------------------------
+
+/// A module that contributes one workflow step type (`step.type`): *Post update*, which posts a
+/// message to a chat channel with the team's `chat` command, signed in with a token the project
+/// keeps among its "Agent and steps" secrets.
+struct ChatModule {
+    /// Give the step's form a field that isn't one of its inputs, to check the host notices.
+    stray_field: bool,
+}
+
+struct PostUpdate {
+    stray_field: bool,
+}
+
+fn post_step_id() -> StepTypeId {
+    StepTypeId::from_static("post")
+}
+
+impl WorkflowStepHandler for PostUpdate {
+    fn descriptor(&self) -> StepTypeDescriptor {
+        StepTypeDescriptor::new(post_step_id(), "Post update", "PU")
+            .with_subtitle("Posts a message to a chat channel")
+            .with_input(
+                StepPort::text("channel", "Channel")
+                    .with_required(true)
+                    .with_description("Where to post, such as #builds"),
+            )
+            .with_input(StepPort::text("message", "Message").with_required(true))
+            .with_input(StepPort::new("urgent", "Urgent", StepValueType::Bool))
+            .with_output(StepPort::text("message_id", "Message id"))
+    }
+
+    fn settings_schema(&self, _ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
+        let mut section = SettingsSection::new("post", "Post update")
+            .with_item(
+                Field::new("channel", "Channel", FieldKind::text())
+                    .with_required(true)
+                    .with_default(json!("#builds")),
+            )
+            .with_item(
+                Field::new(
+                    "message",
+                    "Message",
+                    FieldKind::Text {
+                        placeholder: Some("{{ steps.plan.output }}".to_owned()),
+                        multiline: true,
+                    },
+                )
+                .with_required(true),
+            )
+            .with_item(Field::new("urgent", "Mention the channel", FieldKind::Bool));
+        if self.stray_field {
+            section = section.with_item(Field::new("colour", "Colour", FieldKind::text()));
+        }
+        Ok(SettingsSchema::new().with_section(section))
+    }
+
+    fn execute(
+        &self,
+        ctx: &ModuleContext,
+        request: StepExecRequest,
+        log: &dyn StepLogSink,
+        cancel: &CancelToken,
+    ) -> Result<StepExecOutcome, ModuleError> {
+        let channel = request.text_input("channel").unwrap_or("#builds");
+        let message = request.text_input("message").unwrap_or_default();
+        let mut args = vec![
+            "post".to_owned(),
+            "--channel".to_owned(),
+            channel.to_owned(),
+        ];
+        if request.bool_input("urgent") == Some(true) {
+            args.push("--here".to_owned());
+        }
+        log.info(&format!("Posting to {channel}"));
+        // The project's CHAT_TOKEN reaches the command through the step's environment; the module
+        // never holds it.
+        let spec = ProcessSpec::new("chat")
+            .with_args(args)
+            .with_current_dir(request.working_dir.clone())
+            .with_env_mode(ProcessEnvMode::Session(request.env_token.clone()))
+            .with_stdin_bytes(message.as_bytes().to_vec())
+            .with_timeout_secs(60);
+        let output = ctx.process().run(spec, cancel).map_err(|err| match err {
+            ProcessError::Cancelled => ModuleError::Cancelled,
+            other => ModuleError::from(other),
+        })?;
+        if !output.success() {
+            log.error(output.stderr.trim());
+            return Ok(StepExecOutcome::failed(format!(
+                "Couldn't post to {channel}: {}",
+                output.stderr.trim()
+            )));
+        }
+        let id = output.stdout.trim().trim_start_matches("id=").to_owned();
+        Ok(
+            StepExecOutcome::succeeded(format!("Posted to {channel}"))
+                .with_output("message_id", id),
+        )
+    }
+}
+
+impl Module for ChatModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static("acme.chat"), "Chat", "0.1.0")
+            .with_description("Workflow steps that post to the team's chat.")
+            .with_capability(Capability::process())
+            .with_step_type(post_step_id())
+    }
+
+    fn step_handlers(&self) -> Vec<Arc<dyn WorkflowStepHandler>> {
+        vec![Arc::new(PostUpdate {
+            stray_field: self.stray_field,
+        })]
+    }
+}
+
+#[test]
+fn a_step_type_module_loads_and_its_form_fits_its_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = ChatModule { stray_field: false };
+    let host = TestHost::for_module(&module, dir.path());
+    assert!(host.load(&module).unwrap().is_empty());
+    assert_eq!(
+        step_type_uses(&module.manifest().id, &post_step_id()),
+        "acme.chat/post"
+    );
+
+    let post = host.step_handlers(&module).unwrap().remove(0);
+    let descriptor = post.descriptor();
+    let schema = post.settings_schema(&host.context()).unwrap();
+    descriptor.check_schema(&schema).unwrap();
+    // What Bruk does with a step's `with:` before the step runs.
+    let with: SettingsMap = [
+        ("message".to_owned(), json!("Plan ready")),
+        ("urgent".to_owned(), json!("true")),
+    ]
+    .into_iter()
+    .collect();
+    let inputs = descriptor.prepare_inputs(&schema, &with).unwrap();
+    assert_eq!(inputs["channel"], json!("#builds"));
+    assert_eq!(inputs["urgent"], json!(true));
+    let problems = descriptor
+        .prepare_inputs(
+            &schema,
+            &[("channel".to_owned(), json!(" "))].into_iter().collect(),
+        )
+        .unwrap_err();
+    let problems: Vec<String> = problems.iter().map(ToString::to_string).collect();
+    assert_eq!(problems, ["channel is required", "message is required"]);
+}
+
+#[test]
+fn a_step_runs_with_the_session_environment_and_reports_its_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = ChatModule { stray_field: false };
+    let host = TestHost::for_module(&module, dir.path());
+    let post = host.step_handlers(&module).unwrap().remove(0);
+    let token = host
+        .environment()
+        .add_session(&[("TEAM", "core")], &[("CHAT_TOKEN", "xoxb-0123456789")]);
+    host.process().stub(
+        "chat",
+        ["post", "--channel", "#builds", "--here"],
+        ProcessOutput::ok("id=m-42\n"),
+    );
+
+    let request = StepExecRequest::new("notify", token.clone())
+        .with_step_name("Tell the channel")
+        .with_inputs(
+            [
+                ("channel".to_owned(), json!("#builds")),
+                ("message".to_owned(), json!("Plan ready")),
+                ("urgent".to_owned(), json!(true)),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .with_working_dir(dir.path());
+    let log = RecordingStepLog::new();
+    let outcome = post
+        .execute(&host.context(), request.clone(), &log, &CancelToken::new())
+        .unwrap();
+
+    assert!(outcome.is_success());
+    assert_eq!(outcome.summary, "Posted to #builds");
+    assert_eq!(outcome.outputs["message_id"], "m-42");
+    assert_eq!(log.messages(), ["Posting to #builds"]);
+    let spec = host.process().specs().remove(0);
+    assert_eq!(spec.env_mode, ProcessEnvMode::Session(token.clone()));
+    assert_eq!(spec.stdin_bytes.as_deref(), Some(&b"Plan ready"[..]));
+    let env = host.process().resolve_env(&spec).unwrap();
+    assert_eq!(
+        env.get("CHAT_TOKEN").map(String::as_str),
+        Some("xoxb-0123456789")
+    );
+
+    // A post the service refuses is a step that failed, not one that couldn't run.
+    host.process().stub(
+        "chat",
+        ["post", "--channel", "#builds", "--here"],
+        ProcessOutput::failed(1, "channel is archived\n"),
+    );
+    let log = RecordingStepLog::new();
+    let failed = post
+        .execute(&host.context(), request, &log, &CancelToken::new())
+        .unwrap();
+    assert_eq!(failed.status, StepStatus::Failed);
+    assert_eq!(log.at(StepLogLevel::Error), ["channel is archived"]);
+}
+
+#[test]
+fn the_host_refuses_a_step_form_with_a_field_that_is_not_an_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = ChatModule { stray_field: true };
+    let host = TestHost::for_module(&module, dir.path());
+    let Err(err) = host.load(&module) else {
+        panic!("a step type whose form edits something other than its inputs loaded");
+    };
+    assert_eq!(
+        err.to_string(),
+        "the form of step type `post` has the field `colour`, which isn't one of its inputs"
     );
 }

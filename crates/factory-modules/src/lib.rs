@@ -32,6 +32,10 @@
 //!   stop, so an abandoned browser or device-code login never keeps an agent signing in until
 //!   Bruk restarts. What it shows is redacted, kept for [`ModuleHost::sign_in_progress`], and
 //!   pages the agent didn't open are opened in the browser.
+//! - **Workflow step types.** [`ModuleHost::run_step`] runs a step of a module's step type
+//!   (`step.type`) for the runner: its inputs prepared and checked first, its environment behind
+//!   a token good only for the call, and the run's secrets removed from its log, outcome and
+//!   error.
 //! - **Everything else an agent does** (status, settings pages, installs) goes through the host
 //!   too, to the module that provides it.
 //!
@@ -70,6 +74,9 @@ mod sign_in;
 #[cfg(test)]
 mod sign_in_tests;
 mod slot;
+mod steps;
+#[cfg(test)]
+mod steps_tests;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -97,6 +104,7 @@ pub use sign_in::{BrowserOpener, SignInProgress};
 pub use slot::{
     HOST_START_LIMIT, HostStart, HostState, HostWaitError, ModuleHostSlot, STARTING_AGENTS,
 };
+pub use steps::{StepRunRequest, StepTypeInfo};
 pub use workspace::ReadOnlyCheck;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

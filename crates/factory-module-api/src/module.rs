@@ -8,6 +8,7 @@ use crate::{
     definitions::DefinitionBundle,
     issues::IssueSourceProvider,
     settings::{FieldProblem, SettingActionOutcome, SettingsMap, SettingsSchema},
+    steps::WorkflowStepHandler,
 };
 
 /// A Bruk module.
@@ -21,8 +22,8 @@ use crate::{
 /// 2. [`Module::init`], once, with the module's [`ModuleContext`]. Keep a clone of the context
 ///    if the module needs host services later.
 /// 3. One method per contribution point, such as [`Module::agent_providers`],
-///    [`Module::settings_handler`], [`Module::definitions`] and [`Module::issue_sources`]. What
-///    they return has to match [`ModuleManifest::contributions`].
+///    [`Module::settings_handler`], [`Module::definitions`], [`Module::issue_sources`] and
+///    [`Module::step_handlers`]. What they return has to match [`ModuleManifest::contributions`].
 /// 4. [`Module::shutdown`], once, when the module is turned off or Bruk quits, after every
 ///    session it opened has been closed.
 ///
@@ -69,6 +70,14 @@ pub trait Module: Send + Sync {
     /// [`ContributionManifest::issue_sources`](crate::ContributionManifest::issue_sources): issue
     /// trackers a project can take its work from. See [`issues`](crate::issues). Since API 0.2.
     fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
+        Vec::new()
+    }
+
+    /// The module's workflow step types (`step.type`), one per id in
+    /// [`ContributionManifest::step_types`](crate::ContributionManifest::step_types): steps
+    /// workflows can run, offered in the Workflow Editor's palette under *From modules*. See
+    /// [`steps`](crate::steps). Since API 0.2.
+    fn step_handlers(&self) -> Vec<Arc<dyn WorkflowStepHandler>> {
         Vec::new()
     }
 }

@@ -2,12 +2,14 @@
 //! left step-types palette, centered visual flow canvas with loop & fallback branch,
 //! and contextual right-hand inspector matching `13 WorkflowEditor.png`.
 
+use factory_config::PreferencesTab;
 use factory_types::{
     ExitField, ExitOperator, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween,
 };
+use factory_ui_common::settings_form::{SettingsForm, SettingsFormState};
 use factory_workflows::{
-    EditorLoopBlock, EditorNode, EditorSelection, EditorStep, LoopExitCondition, PaletteCategory,
-    StepTypeKind, WorkflowEditorDocument,
+    EditorLoopBlock, EditorNode, EditorSelection, EditorStep, LoopExitCondition, ModuleStepType,
+    PaletteCategory, StepTypeKind, WorkflowEditorDocument,
 };
 use nsh_base::{ButtonElement, SelectItem, SelectValue, button, input, select};
 use nsh_core::prelude::*;
@@ -332,7 +334,9 @@ fn left_step_palette() -> impl IntoElement {
         )
         .child(scroll().flex_1().child(dynamic(|| {
             let query = store::workflow_editor_palette_search();
-            let highlighted = store::active_workflow_editor().highlighted_palette_kind();
+            let doc = store::active_workflow_editor();
+            let highlighted = doc.highlighted_palette_kind();
+            let highlighted_module_step = doc.highlighted_module_step();
 
             let mut list = view().px(px(12.0)).pb(px(18.0)).gap(px(14.0));
             let mut matched_any = false;
@@ -368,6 +372,32 @@ fn left_step_palette() -> impl IntoElement {
                             comp.name,
                             format!("{} · {}", comp.origin.badge_label(), comp.description),
                         ));
+                    }
+                    list = list.child(section);
+                    continue;
+                }
+                // The step types modules that are on contribute, with the module's badge.
+                if *category == PaletteCategory::FromModules {
+                    let module_steps: Vec<ModuleStepType> = store::module_step_types()
+                        .into_iter()
+                        .filter(|step_type| step_type.matches_query(&query))
+                        .collect();
+                    if module_steps.is_empty() {
+                        continue;
+                    }
+                    matched_any = true;
+                    let mut section = view().gap(px(6.0)).child(
+                        text(category.label())
+                            .px(px(2.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::text_muted()),
+                    );
+                    for step_type in module_steps {
+                        let is_highlighted =
+                            highlighted_module_step.as_deref() == Some(step_type.uses.as_str());
+                        section =
+                            section.child(module_step_palette_card(step_type, is_highlighted));
                     }
                     list = list.child(section);
                     continue;
@@ -525,6 +555,87 @@ fn catalog_palette_card(
                         )
                         .child(
                             text(subtitle)
+                                .text_size(px(10.5))
+                                .text_color(palette::text_muted()),
+                        ),
+                ),
+        )
+}
+
+/// A step type a module contributes (`step.type`), in the palette's From modules section, with
+/// the module's badge.
+fn module_step_palette_card(step_type: ModuleStepType, is_highlighted: bool) -> impl IntoElement {
+    let uses = step_type.uses.clone();
+    let title = step_type.descriptor.title.clone();
+    let monogram = step_type.descriptor.monogram.trim().to_owned();
+    button()
+        .test_id(&step_type.palette_test_id())
+        .accessibility_label(format!("Add {title} step"))
+        .on_press(move || store::add_workflow_editor_module_step(&uses))
+        .rounded(px(8.5))
+        .border_1()
+        .border_color(if is_highlighted {
+            palette::card_selected_border()
+        } else {
+            palette::border_color()
+        })
+        .bg(if is_highlighted {
+            palette::editor_loop_bg()
+        } else {
+            palette::card_bg()
+        })
+        .hover(move |s| {
+            if is_highlighted {
+                s
+            } else {
+                s.bg(palette::subtle_surface_bg())
+            }
+        })
+        .active(|s| s.opacity(0.85))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(9.0))
+                .px(px(9.0))
+                .py(px(8.0))
+                .child(
+                    view()
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(6.5))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .bg(if is_highlighted {
+                            palette::editor_loop_pill_bg()
+                        } else {
+                            palette::editor_palette_badge_bg()
+                        })
+                        .child(
+                            text(monogram)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if is_highlighted {
+                                    palette::link_blue()
+                                } else {
+                                    palette::text_secondary()
+                                }),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(1.5))
+                        .child(
+                            text(title)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::text_primary()),
+                        )
+                        .child(
+                            text(step_type.palette_subtitle())
                                 .text_size(px(10.5))
                                 .text_color(palette::text_muted()),
                         ),
@@ -2248,6 +2359,9 @@ fn step_inspector(step_id: &str) -> impl IntoElement {
     let id_detail_lbl = step_id.to_owned();
     let id_detail_val = step_id.to_owned();
     let id_detail_chg = step_id.to_owned();
+    let id_detail_cond = step_id.to_owned();
+    let id_module_cond = step_id.to_owned();
+    let id_module = step_id.to_owned();
     let id_agent_cond = step_id.to_owned();
     let id_agent_lbl = step_id.to_owned();
     let id_agent_val = step_id.to_owned();
@@ -2271,10 +2385,15 @@ fn step_inspector(step_id: &str) -> impl IntoElement {
                     text(move || {
                         let doc = store::active_workflow_editor();
                         let num = doc.step_number(&id_hdr).unwrap_or(1);
-                        let kind_label = doc
-                            .find_step(&id_hdr)
-                            .map(|s| s.kind.title())
-                            .unwrap_or("Step");
+                        let step = doc.find_step(&id_hdr);
+                        // A module step is called what its step type is.
+                        let kind_label = match step.and_then(|s| s.module_step.as_ref()) {
+                            Some(module) => store::module_step_type(&module.uses).map_or_else(
+                                || StepTypeKind::ModuleStep.title().to_owned(),
+                                |step_type| step_type.descriptor.title,
+                            ),
+                            None => step.map_or("Step", |s| s.kind.title()).to_owned(),
+                        };
                         format!("Step {num} · {kind_label}")
                     })
                     .text_size(px(12.0))
@@ -2337,42 +2456,52 @@ fn step_inspector(step_id: &str) -> impl IntoElement {
                                 ),
                         ),
                 )
-                .child(
-                    view()
-                        .gap(px(6.0))
-                        .child(
-                            text(move || {
-                                let is_shell = store::active_workflow_editor()
-                                    .find_step(&id_detail_lbl)
-                                    .is_some_and(|s| s.kind == StepTypeKind::ShellCommand);
-                                if is_shell { "Command" } else { "Instructions" }
-                            })
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette::text_muted()),
-                        )
-                        .child(
-                            input()
-                                .test_id("wfe-step-detail")
-                                .value(move || {
-                                    store::active_workflow_editor()
-                                        .find_step(&id_detail_val)
-                                        .map(|s| s.detail.clone())
-                                        .unwrap_or_default()
-                                })
-                                .on_change(move |next: &str| {
-                                    store::update_workflow_editor_step_detail(&id_detail_chg, next);
-                                })
-                                .h(px(32.0))
-                                .px(px(10.0))
-                                .rounded(px(7.0))
-                                .border_1()
-                                .border_color(palette::border_color())
-                                .bg(palette::control_bg())
-                                .text_size(px(12.0))
-                                .text_color(palette::text_primary()),
-                        ),
-                )
+                .child(when(
+                    move || !is_module_step(&id_detail_cond),
+                    move || {
+                        let lbl = id_detail_lbl.clone();
+                        let val = id_detail_val.clone();
+                        let chg = id_detail_chg.clone();
+                            view()
+                                .gap(px(6.0))
+                                .child(
+                                    text(move || {
+                                        let is_shell = store::active_workflow_editor()
+                                            .find_step(&lbl)
+                                            .is_some_and(|s| s.kind == StepTypeKind::ShellCommand);
+                                        if is_shell { "Command" } else { "Instructions" }
+                                    })
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette::text_muted()),
+                                )
+                                .child(
+                                    input()
+                                        .test_id("wfe-step-detail")
+                                        .value(move || {
+                                            store::active_workflow_editor()
+                                                .find_step(&val)
+                                                .map(|s| s.detail.clone())
+                                                .unwrap_or_default()
+                                        })
+                                        .on_change(move |next: &str| {
+                                            store::update_workflow_editor_step_detail(&chg, next);
+                                        })
+                                        .h(px(32.0))
+                                        .px(px(10.0))
+                                        .rounded(px(7.0))
+                                        .border_1()
+                                        .border_color(palette::border_color())
+                                        .bg(palette::control_bg())
+                                        .text_size(px(12.0))
+                                        .text_color(palette::text_primary()),
+                                )
+                    },
+                ))
+                .child(when(
+                    move || is_module_step(&id_module_cond),
+                    move || module_step_inputs(id_module.clone()),
+                ))
                 .child(when(
                     move || {
                         store::active_workflow_editor()
@@ -2529,6 +2658,94 @@ fn step_inspector(step_id: &str) -> impl IntoElement {
                         ),
                 ),
         )
+}
+
+/// Whether the step `step_id` is a module step (`step.type`).
+fn is_module_step(step_id: &str) -> bool {
+    store::active_workflow_editor()
+        .find_step(step_id)
+        .is_some_and(|step| step.module_step.is_some())
+}
+/// The inputs of a module step (`step.type`), on a form Bruk draws from its step type's schema,
+/// and what the steps after it can read. A step whose type no module that is on provides says so.
+fn module_step_inputs(step_id: String) -> impl IntoElement {
+    let form = SettingsFormState::new();
+    dynamic(move || {
+        let doc = store::active_workflow_editor();
+        let Some(module) = doc
+            .find_step(&step_id)
+            .and_then(|step| step.module_step.clone())
+        else {
+            return view().into_element();
+        };
+        let Some(step_type) = store::module_step_type(&module.uses) else {
+            return view()
+                .test_id("wfe-module-step-missing")
+                .px(px(10.0))
+                .py(px(9.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::card_inset_bg())
+                .child(
+                    text(format!(
+                        "No module that is on provides the step type \u{201c}{}\u{201d}. Turn its module on in Preferences \u{203a} Modules to edit this step; until then it fails when the workflow reaches it.",
+                        module.uses
+                    ))
+                    .text_size(px(12.0))
+                    .text_color(palette::text_secondary()),
+                )
+                .into_element();
+        };
+        let outputs: Vec<String> = std::iter::once("output".to_owned())
+            .chain(
+                step_type
+                    .descriptor
+                    .outputs
+                    .iter()
+                    .map(|port| port.id.clone()),
+            )
+            .map(|output| format!("steps.{step_id}.{output}"))
+            .collect();
+        let change_id = step_id.clone();
+        let mut section = view().gap(px(10.0));
+        if step_type.schema.is_empty() {
+            section = section.child(
+                text("This step type has nothing to set.")
+                    .text_size(px(12.0))
+                    .text_color(palette::text_muted()),
+            );
+        } else {
+            section = section.child(
+                SettingsForm::new(
+                    "wfe-module-step",
+                    step_type.schema.clone(),
+                    module.with.clone().into_iter().collect(),
+                    form,
+                )
+                .secret_choices(store::pickable_secrets())
+                .on_manage_secrets(|| store::open_preferences_tab(PreferencesTab::Secrets))
+                .on_change(move |field: &str, value| {
+                    store::set_workflow_editor_module_step_input(&change_id, field, value);
+                })
+                .render(),
+            );
+        }
+        section
+            .child(
+                view()
+                    .gap(px(4.0))
+                    .child(inspector_field_label("Outputs"))
+                    .child(
+                        text(outputs.join(", "))
+                            .test_id("wfe-module-step-outputs")
+                            .app_class("font-mono")
+                            .text_size(px(11.5))
+                            .text_color(palette::text_muted()),
+                    ),
+            )
+            .into_element()
+    })
 }
 
 fn fallback_inspector(loop_id: &str) -> impl IntoElement {

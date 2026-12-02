@@ -12,7 +12,8 @@
 //!
 //! [`TestHost::for_module`] also enforces the module's declared capabilities the way Bruk does, so
 //! a test fails when the manifest forgets one. [`RecordingSessionCallbacks`] collects a session's
-//! events and answers its permission requests with a policy the test chooses.
+//! events and answers its permission requests with a policy the test chooses, and
+//! [`RecordingStepLog`] keeps what a workflow step type logs.
 //!
 //! [`ProcessSpec`]: crate::services::ProcessSpec
 
@@ -25,6 +26,7 @@ mod notification;
 mod process;
 mod secrets;
 mod settings;
+mod steps;
 mod storage;
 
 use std::{
@@ -41,12 +43,13 @@ pub use notification::MemoryNotificationService;
 pub use process::{FakeProcessService, ProcessCall};
 pub use secrets::MemorySecretsService;
 pub use settings::MemorySettingsStore;
+pub use steps::RecordingStepLog;
 pub use storage::TempStorageService;
 
 use self::gate::{Gate, Gated};
 use crate::{
     Capability, HostInfo, HostServices, Module, ModuleContext, ModuleError, ModuleId,
-    agent::AgentProvider, issues::IssueSourceProvider,
+    agent::AgentProvider, issues::IssueSourceProvider, steps::WorkflowStepHandler,
 };
 
 /// Checks that the issue sources `module` returns are exactly the ones its manifest lists, each
@@ -80,6 +83,53 @@ fn check_issue_sources(module: &dyn Module) -> Result<(), ModuleError> {
         });
     }
     Ok(())
+}
+
+/// Checks that the step types `module` returns are exactly the ones its manifest lists, each once,
+/// with valid descriptors, and that each one's form fits it, as Bruk checks them when the module
+/// is turned on.
+fn check_step_types(
+    module: &dyn Module,
+    ctx: &ModuleContext,
+) -> Result<Vec<Arc<dyn WorkflowStepHandler>>, ModuleError> {
+    let manifest = module.manifest();
+    let invalid = |message: String| ModuleError::InvalidManifest { message };
+    let mut declared: BTreeSet<_> = manifest.contributions.step_types.iter().collect();
+    let mut returned = BTreeSet::new();
+    let handlers = module.step_handlers();
+    for handler in &handlers {
+        let descriptor = handler.descriptor();
+        let id = descriptor.id.clone();
+        if !returned.insert(id.clone()) {
+            return Err(invalid(format!(
+                "module `{}` returns step type `{id}` twice",
+                manifest.id
+            )));
+        }
+        if !declared.remove(&id) {
+            return Err(invalid(format!(
+                "module `{}` returns step type `{id}`, which its manifest doesn't list",
+                manifest.id
+            )));
+        }
+        descriptor
+            .validate()
+            .map_err(|err| invalid(err.to_string()))?;
+        let schema = handler.settings_schema(ctx)?;
+        schema
+            .validate()
+            .map_err(|err| invalid(format!("the form of step type `{id}` is malformed: {err}")))?;
+        descriptor
+            .check_schema(&schema)
+            .map_err(|err| invalid(err.to_string()))?;
+    }
+    if let Some(missing) = declared.into_iter().next() {
+        return Err(invalid(format!(
+            "module `{}` lists step type `{missing}` but doesn't return it",
+            manifest.id
+        )));
+    }
+    Ok(handlers)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -168,8 +218,9 @@ impl TestHost {
     /// [`Module::init`], and checks that the agent providers it returns are exactly the ones its
     /// manifest lists, that it returns a settings handler exactly when its manifest lists a
     /// settings pane, that the definitions it returns are exactly the ones its manifest lists
-    /// ([`DefinitionsManifest::check`](crate::definitions::DefinitionsManifest::check)), and that
-    /// the issue sources it returns are exactly the ones its manifest lists.
+    /// ([`DefinitionsManifest::check`](crate::definitions::DefinitionsManifest::check)), that the
+    /// issue sources it returns are exactly the ones its manifest lists, and that the step types it
+    /// returns are too, each with a valid descriptor and a form that fits it.
     pub fn load(&self, module: &dyn Module) -> Result<Vec<Arc<dyn AgentProvider>>, ModuleError> {
         let manifest = module.manifest();
         manifest.validate()?;
@@ -244,6 +295,7 @@ impl TestHost {
             .definitions
             .check(&manifest.id, module.definitions().as_ref())?;
         check_issue_sources(module)?;
+        check_step_types(module, &self.context())?;
         Ok(providers)
     }
 
@@ -259,6 +311,15 @@ impl TestHost {
     ) -> Result<Vec<Arc<dyn IssueSourceProvider>>, ModuleError> {
         check_issue_sources(module)?;
         Ok(module.issue_sources())
+    }
+
+    /// The step types `module` returns, checked as [`TestHost::load`] checks them (against its
+    /// manifest, and each form against its descriptor). Doesn't call [`Module::init`].
+    pub fn step_handlers(
+        &self,
+        module: &dyn Module,
+    ) -> Result<Vec<Arc<dyn WorkflowStepHandler>>, ModuleError> {
+        check_step_types(module, &self.context())
     }
 
     /// The module's folder, `<temp_root>/modules/<module id>/`.

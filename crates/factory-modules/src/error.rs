@@ -19,6 +19,18 @@ pub enum HostError {
     /// No loaded module provides this issue source (`issues.backend`).
     #[error("no module provides the issue source `{0}`")]
     UnknownIssueSource(String),
+    /// No loaded module provides the step type a workflow's `uses:` names (`step.type`).
+    #[error("no module provides the step type `{0}`")]
+    UnknownStepType(String),
+    /// A workflow step's inputs don't fit its step type, so it didn't run.
+    #[error(
+        "the inputs of this {step_type} step don't fit it: {}",
+        problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
+    )]
+    InvalidStepInputs {
+        step_type: String,
+        problems: Vec<FieldProblem>,
+    },
     /// No module with this id is loaded.
     #[error("no module `{0}` is loaded")]
     UnknownModule(String),

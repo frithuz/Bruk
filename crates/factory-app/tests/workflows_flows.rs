@@ -793,9 +793,11 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     assert!(!app.screen().shows("Two-model review"));
     assert!(app.screen().shows("Issues"));
     assert!(app.screen().shows("Set issue status"));
-    assert!(app.screen().shows("From modules"));
-    assert!(app.screen().shows("Post update"));
-    assert!(app.screen().shows("Chat Notifier"));
+    // From modules lists the step types modules that are on contribute; Bruk's own contribute
+    // none, so there's no made-up one.
+    assert!(!app.screen().shows("From modules"));
+    assert!(!app.screen().shows("Post update"));
+    assert!(!app.screen().shows("Chat Notifier"));
 
     // Verify center visual workflow canvas matches 13 WorkflowEditor.png.
     assert!(app.screen().shows("Starts from"));
@@ -851,9 +853,9 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     assert!(app.screen().shows("Go to step: Report failure"));
 
     // Filter the step palette and clear it back.
-    app.type_text("id:wfe-palette-search", "Chat Notifier")
+    app.type_text("id:wfe-palette-search", "Waits for a person")
         .unwrap();
-    assert!(app.screen().shows("Post update"));
+    assert!(app.screen().shows("Approval gate"));
     assert!(!app.screen().shows("Claude in the project"));
     app.clear("id:wfe-palette-search").unwrap();
     app.wait_for("Claude in the project").unwrap();
@@ -884,9 +886,9 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     assert!(!app.screen().shows("Unsaved changes"));
 
     // Adding a step from the palette marks unsaved changes again and switches the inspector.
-    app.press("id:wfe-palette-post-update").unwrap();
+    app.press("id:wfe-palette-approval-gate").unwrap();
     app.wait_for("Unsaved changes").unwrap();
-    assert!(app.screen().shows("Step 7 · Post update"));
+    assert!(app.screen().shows("Step 7 · Approval gate"));
 
     // Select the fallback card to inspect it, then return to Workflows via the back button.
     app.press("id:wfe-node-fallback").unwrap();

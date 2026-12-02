@@ -28,6 +28,7 @@ mod runs;
 mod secrets;
 mod shell;
 mod state;
+mod step_types;
 mod updater;
 mod work_queue;
 mod workflow_editor;
@@ -232,6 +233,7 @@ pub use state::{
     PathLookup, init_default, init_with_database_path, init_with_database_path_and_path_lookup,
     init_with_home_environment,
 };
+pub use step_types::{StepTypeInfo, module_step_type, module_step_types};
 pub use updater::{
     check_bruk_update, check_for_updates, current_app_version, dismiss_updater_banner,
     download_available_update, install_and_restart_update, open_update_download_url,
@@ -252,21 +254,22 @@ pub use work_queue::{
 pub use workflow_editor::{
     active_workflow_editor, add_workflow_editor_catalog_agent,
     add_workflow_editor_catalog_composite, add_workflow_editor_exit_condition,
-    add_workflow_editor_step, close_workflow_editor, dismiss_workflow_editor_validation,
-    launch_editor_ad_hoc_run, open_workflow_editor_for_selected_overview,
-    open_workflow_editor_from_overview, open_workflows_from_editor,
-    remove_workflow_editor_exit_condition, remove_workflow_editor_step, save_workflow_editor,
-    select_workflow_editor_node, set_workflow_editor_ad_hoc_open,
+    add_workflow_editor_module_step, add_workflow_editor_step, close_workflow_editor,
+    dismiss_workflow_editor_validation, launch_editor_ad_hoc_run,
+    open_workflow_editor_for_selected_overview, open_workflow_editor_from_overview,
+    open_workflows_from_editor, remove_workflow_editor_exit_condition, remove_workflow_editor_step,
+    save_workflow_editor, select_workflow_editor_node, set_workflow_editor_ad_hoc_open,
     set_workflow_editor_loop_max_attempts, set_workflow_editor_loop_name,
     set_workflow_editor_loop_on_exhausted, set_workflow_editor_loop_repeat,
-    set_workflow_editor_loop_wait, set_workflow_editor_palette_search,
-    toggle_workflow_editor_history, toggle_workflow_editor_inspector,
-    toggle_workflow_editor_loop_discard_changes, toggle_workflow_editor_loop_pass_previous,
-    toggle_workflow_editor_trigger_ad_hoc, toggle_workflow_editor_trigger_work_queue,
-    update_workflow_editor_exit_condition, update_workflow_editor_fallback_name,
-    update_workflow_editor_step_agent, update_workflow_editor_step_detail,
-    update_workflow_editor_step_name, update_workflow_editor_step_skills, validate_workflow_editor,
-    workflow_editor_ad_hoc_open, workflow_editor_history_open, workflow_editor_inspector_visible,
+    set_workflow_editor_loop_wait, set_workflow_editor_module_step_input,
+    set_workflow_editor_palette_search, toggle_workflow_editor_history,
+    toggle_workflow_editor_inspector, toggle_workflow_editor_loop_discard_changes,
+    toggle_workflow_editor_loop_pass_previous, toggle_workflow_editor_trigger_ad_hoc,
+    toggle_workflow_editor_trigger_work_queue, update_workflow_editor_exit_condition,
+    update_workflow_editor_fallback_name, update_workflow_editor_step_agent,
+    update_workflow_editor_step_detail, update_workflow_editor_step_name,
+    update_workflow_editor_step_skills, validate_workflow_editor, workflow_editor_ad_hoc_open,
+    workflow_editor_history_open, workflow_editor_inspector_visible,
     workflow_editor_palette_search, workflow_editor_validation,
 };
 pub use workflows_overview::{

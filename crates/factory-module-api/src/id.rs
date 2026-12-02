@@ -168,6 +168,13 @@ id_type! {
     IssueSourceId
 }
 
+id_type! {
+    /// Identifies a workflow step type (`step.type`) within its module, such as `post`. A
+    /// workflow names the step type as `<module id>/<step type id>`
+    /// ([`step_type_uses`](crate::steps::step_type_uses)), so two modules may use the same id.
+    StepTypeId
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
