@@ -1,0 +1,114 @@
+# Issue sources
+
+A module can contribute an issue source (`issues.backend`): an issue tracker a project takes its
+work from. Each source is a choice under Project Settings › Issues & intake, with the module named
+on its card. A project that picks it gets the source's settings page there, which Bruk draws from
+the `SettingsSchema` the source returns for that project and stores per project
+(`SettingsScope::Project`); the Work Queue then syncs the project's open issues from it, and the
+workflow steps *Comment on issue* and *Set issue status*, and the `agent-working` label, go
+through it to the run's issue. GitHub Issues is Bruk's own module source
+(`crates/factory-module-github`).
+
+Implement `issues::IssueSourceProvider`, list its id in the manifest, and return it from
+`Module::issue_sources`:
+
+```rust
+use factory_module_api::issues::{
+    Issue, IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject,
+    IssueSourceDescriptor, IssueSourceProvider, standard,
+};
+
+struct Boards;
+
+impl IssueSourceProvider for Boards {
+    fn descriptor(&self) -> IssueSourceDescriptor {
+        IssueSourceDescriptor::new(IssueSourceId::from_static("boards"), "Boards", "Bd")
+            .with_description("Cards from one board")
+    }
+
+    fn filter_qualifiers(&self) -> Vec<IssueFilterQualifier> {
+        vec![IssueFilterQualifier::new(standard::LABEL, "Has label", "Card label")]
+    }
+
+    fn settings_schema(
+        &self,
+        _ctx: &ModuleContext,
+        _project: &IssueProject,
+    ) -> Result<SettingsSchema, ModuleError> {
+        Ok(SettingsSchema::new().with_section(
+            SettingsSection::new("board", "Boards")
+                .with_item(Field::new("board", "Board", FieldKind::text()).with_required(true))
+                .with_item(Field::new("token", "Token", FieldKind::secret_picker()).with_required(true)),
+        ))
+    }
+
+    fn list_issues(
+        &self,
+        ctx: &ModuleContext,
+        project: &IssueProject,
+        filters: &[IssueFilterClause],
+        cancel: &CancelToken,
+    ) -> Result<IssueList, ModuleError> {
+        let board = project.text_setting("board").unwrap_or_default();
+        let token = ctx.secrets().get_picked(project.text_setting("token").unwrap_or_default())?;
+        // ... ask the tracker, applying `filters` where it can ...
+        Ok(IssueList::new(board, cards).with_server_filtered(true))
+    }
+
+    // comment_on_issue, update_labels, and set_status when the tracker has states.
+}
+
+impl Module for BoardsModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static("acme.boards"), "Boards", "0.1.0")
+            .with_capability(Capability::network(["api.boards.example"]))
+            .with_capability(Capability::Secrets)
+            .with_issue_source(IssueSourceId::from_static("boards"))
+    }
+
+    fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
+        vec![Arc::new(Boards)]
+    }
+}
+```
+
+Source ids are unique across modules, as agent ids are: Bruk refuses a module whose source another
+module already provides, or whose manifest and `issue_sources` disagree. Every call gets the
+project in `IssueProject`: Bruk's id for it, its name and folder, its `origin` remote's URL (for
+settings to start from, as GitHub's repository does), and the values on the source's settings page
+for it, defaults filled in. A secret picker field lets people pick a token from Bruk's secrets; read
+it with `get_picked` when it's needed. A module with two sources shares one settings map per project
+between them, so their field ids must differ.
+
+| Method | Called for |
+|---|---|
+| `settings_schema`, `validate_settings` | The settings page, and checking values before Bruk saves them |
+| `test_and_sync` | *Test & Sync* on the settings page: say what's wrong with the settings, then list as `list_issues` does |
+| `list_issues` | The Work Queue's sync: the open issues that pass the project's intake filters |
+| `comment_on_issue` | *Comment on issue* steps |
+| `update_labels` | *Set issue status* steps' labels, and the `agent-working` label while a run works on an issue |
+| `set_status` | *Set issue status* steps' `status:`, in the tracker's own words (GitHub: `open`, `closed`, `not_planned`) |
+
+Bruk calls them from worker threads while the module is on, holding the module busy, so it can't
+be turned off under a sync. Errors are shown to people with the secrets the module read removed.
+An `Issue` has a number below `ISSUE_NUMBER_LIMIT` (Bruk calls it `#<number>`), a URL, labels,
+assignees, the author and milestone, comment count and dates, and `author_trusted`: whether
+whoever opened it has a say over the project. Projects can queue only trusted authors' issues,
+since anyone who can open an issue writes what the agent reads. Return `with_complete(false)` when
+the list stopped short of every match, and Bruk takes nothing out of the queue because the list
+lacks it.
+
+## Filters
+
+Intake filters narrow what becomes work, and intake rules route issues to workflows; both are
+lists of `IssueFilterClause`s, with qualifiers from your `filter_qualifiers`, which the editors
+offer in that order. Bruk passes a project's filters to `list_issues`; apply the ones the tracker
+can and set `with_server_filtered(true)` when you did.
+
+Bruk checks the *standard qualifiers* (`issues::standard`) on the issues you return, and evaluates
+intake rules with them: `label`, `assignee`, `author`, `milestone`, `mentions`, `no`,
+`in_title`, `in_body`, `text`, `comments`, `created`, `updated`, and `raw_query` for a search
+expression made of those. Offer one of these ids and it gets Bruk's checks and wording ("has label
+bug", "Missing label bug"). A qualifier of your own (GitHub's `involves`) works in filters, which
+you apply, but only you can check it, so a rule that uses one never matches; give it a `summary`
+and `negated_summary` (`"involves {value}"`) so it reads well.

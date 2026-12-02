@@ -63,8 +63,7 @@
 //! # Testing
 //!
 //! [`testing::TestHost`] provides scripted and in-memory host services, so module crates can be
-//! unit-tested without the app. `docs/writing-a-module.md` walks through writing and testing a
-//! module.
+//! unit-tested without the app. `man/modules/` walks through writing and testing a module.
 
 #[macro_use]
 mod macros;

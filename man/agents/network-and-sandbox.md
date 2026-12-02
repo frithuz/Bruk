@@ -1,0 +1,27 @@
+# Network access and sandbox escapes
+
+A workspace-write step or chat can ask for more than its sandbox gives: Claude's command sandbox asks before a command first reaches a host, and Codex asks to run a
+command outside its sandbox when the sandbox blocked it (network access, or a write outside the
+workspace). Approving a Codex escalation runs the command with **no sandbox at all**, not just
+with the access it lacked. Antigravity has no command sandbox, so every command it asks to run
+counts as one outside the sandbox: under the default policy it can't run commands in a
+workspace-write step, and its session says so when it starts. Codex's own `network_access` and
+`writable_roots` settings no longer apply: a Codex command that needs the network asks to leave
+the sandbox like any other. **Project Settings › Agents & limits › Network & sandbox escapes**
+decides what Bruk does:
+
+- **Other hosts**: a host the sandbox asks to reach is reached without asking when it's one of the
+  project's **trusted hosts** (a name like `registry.npmjs.org`, or `*.example.com` for every
+  name under one); any other host is denied (the default) or asked about.
+- **Commands outside the sandbox**: denied (the default) or asked about.
+- **Answer within**: how long a question waits (10 minutes unless changed) before it's denied.
+
+A question for a workflow step goes to the Inbox, with a notification, and the step waits for it;
+one for a chat shows in the reply. Both show the host, or the whole command with a warning that
+allowing it removes the sandbox for that command, and offer only **Allow Once** and **Deny**: Bruk
+never offers or picks an agent's "allow always" options (Codex's "don't ask again" and command
+rules included), and doesn't ask about a request whose agent offers nothing else. Each question
+has an id of its own, so an answer left over from another one can't decide it, and an answer that
+comes after its wait ran out, or after Stop, changes nothing. A denied request is refused as any
+other; Codex, whose turn ends when it's refused, is told to carry on without it. Read-only steps
+and chats never ask: they deny both. Full access allows everything.

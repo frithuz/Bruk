@@ -1,0 +1,267 @@
+# Agent sessions
+
+`open_session` starts a session for a workflow step or a chat turn, or loads an earlier one when
+`resume_session_id` is set. The `SessionStartRequest` has everything the agent needs: the working
+directory and any extra readable folders, whether that directory is a worktree Bruk made, the
+`SandboxMode`, the Bruk agent's instructions, the model and reasoning effort, the MCP servers to
+start (already chosen and with every `${VAR}` filled in, so treat them as secret: their `Debug`
+output hides values; a read-only session only gets the ones the Bruk agent or step names), the Bruk agent's tool lists (`tool_policy`, see below), and the session's
+`SessionEnvToken`.
+
+The session reports through the `AgentSessionCallbacks` it is given, which it keeps until it is
+closed. `AgentSession::prompt` runs one turn and blocks until the turn ends; along the way the
+session sends `AgentEvent`s:
+
+- `MessageChunk` and `ThoughtChunk` as the reply and the agent's reasoning stream in, each block
+  ended by `MessageBoundary` or `ThoughtBoundary`;
+- `ToolCallStarted` and `ToolCallUpdated`, with the files they touch and their diffs;
+- `PlanUpdated`, `Usage`, `ModeChanged`, `ConfigOptionsUpdated`, `McpServerStatus` and `Warning`.
+
+**Send a boundary when a block is complete, and not otherwise.** Bruk redacts secrets from the
+message and thought streams as they arrive, and has to hold back the end of each stream in case a
+secret continues in the next chunk. It only flushes a stream at its boundary (and when the turn
+ends). Tool calls, usage and the other events never flush, so they can be sent at any time.
+
+Before the agent does something that needs permission, call
+`AgentSessionCallbacks::request_permission` with a `PermissionRequest` (what kind of tool, the
+command, the files and diffs, and the options the agent offers) and pass Bruk's
+`PermissionDecision` back to the agent. Bruk decides from the session's `SandboxMode` and the
+project's network policy, or asks the user (the call blocks meanwhile, so make it off the thread
+that reads the agent's messages), and never chooses an "always" option. A module never answers a
+permission request itself.
+
+Bruk decides from the request's fields, never from `raw_input`, whose shape is each agent's own,
+so fill in the ones that apply:
+
+- `network_host` when the agent asks to reach a host. Claude's sandbox asks per host, as an
+  `other` tool call with the host in its input.
+- `escapes_sandbox` when approving runs the command outside the agent's sandbox altogether rather
+  than inside it with more access. A Codex `workspace-write` escalation runs completely
+  unsandboxed once approved. An agent with no command sandbox at all (Antigravity) marks every
+  command, so the project's sandbox-escape policy decides each one. Bruk does the same for any
+  agent whose module leaves `supports_command_sandbox` off, and warns at the start of a
+  workspace-write session when that policy denies them.
+- `tool_name` when the agent says which tool it's using, as Claude names it (`Bash`, `Edit`,
+  `mcp__linear__create_issue`). Claude's adapter puts it in `toolCall._meta.claudeCode.toolName`.
+  Leave it out of network requests. In a read-only session Bruk refuses an MCP tool whose server
+  the session didn't start, which it can only tell when the tool is named.
+
+```rust
+// Claude's sandbox asking to reach a host.
+let request = PermissionRequest::new(&call_id, &title, ToolKind::Other)
+    .with_raw_input(raw_input.clone())
+    .with_network_host(host);
+```
+
+Bruk refuses every `ToolKind::SwitchMode` request, in every mode, full access included
+(`ToolKind::always_refused`): the step's or chat's mode decides what the agent may do, so the
+agent can't switch itself into another one. Claude's "Approve Plan" is one, since it offers
+`bypassPermissions`. Report them as `SwitchMode` all the same, so Bruk can tell.
+
+## Tool lists
+
+A Bruk agent's definition can restrict its tools (`tools.allow` and `tools.deny`), written with
+Claude's tool names and rule syntax (`Bash`, `Bash(git log:*)`, `mcp__linear`). They reach the
+module as `SessionStartRequest::tool_policy` (a `ToolPolicy`). Bruk refuses every permission
+request they rule out, in every mode: by `tool_name` when the request has one, and by its
+`ToolKind` otherwise (`ToolPolicy::check_kind`: an edit is refused when a deny rule names `Edit`,
+`Write` or `NotebookEdit`, or when the allow list names none of them). The step's context already
+leaves out the MCP servers the lists rule out entirely.
+
+That only covers what the agent asks about first. So a module also:
+
+- passes the lists to an agent that takes them, which covers the tools that don't ask
+  (`factory_acp::tools::claude::denied_tools` goes into Claude's `permissions.deny`: the deny
+  rules, and the built-in tools the allow list says nothing about);
+- says, when a session starts, what its agent still can't be held to: what it does without asking,
+  and rules Bruk can't check for it. The ACP client sends the adapter's `tool_policy_warning` as a
+  `Warning` on `session/new`; `factory_acp::tools::gaps_by_kind` works it out for an agent that
+  doesn't name its tools, from the kinds it asks about first in the session's mode.
+
+`cancel` and `steer` are called from another thread while `prompt` runs; `cancel` asks the agent
+to stop the turn, and `prompt` then returns `StopReason::Cancelled`. `close` ends the session and
+everything it started.
+
+Errors are `AgentError`s, and Bruk acts on the variant: `NotInstalled` and `AuthRequired` offer the
+fix, `QuotaExceeded` says when to try again, and `McpServerFailed` with `blocks_session` offers to
+start again without that server. A session that didn't open in time while MCP servers were still
+starting is `McpServersStalled`, naming the servers the agent hadn't reported started or failed;
+Bruk offers to start again without all of them. An MCP server that fails without stopping the session is an
+`McpServerStatus` event with `McpServerState::Failed` instead; report `McpServerState::Ready`
+once a server starts, which clears the last error Bruk shows for it straight away.
+
+## Sessions over ACP
+
+`factory_acp::client` implements all of this for an agent that speaks ACP v1, on the official SDK
+(`agent-client-protocol`). The agent module describes what its agent does differently in an
+`AcpAdapter`, whose hooks all default to the protocol's own behaviour, and forwards
+`open_session`:
+
+```rust
+use factory_acp::{
+    client::{AcpAdapter, AcpConnection, ClientOptions, SessionOpen, SessionOptions, merge_json},
+    instructions::{self, RepoInstructions},
+    sandbox::claude::ClaudeSandbox,
+};
+
+struct Claude {
+    sandbox: ClaudeSandbox,
+}
+
+impl AcpAdapter for Claude {
+    fn label(&self) -> &str {
+        "Claude"
+    }
+
+    // On every session/new, session/load and session/resume: none of the user's or the repo's
+    // settings, hooks or MCP servers, and no auto memory.
+    fn session_meta(&self, open: &SessionOpen<'_>) -> Map<String, Value> {
+        let mut meta = json!({
+            "claudeCode": { "options": {
+                "settingSources": [],
+                "strictMcpConfig": true,
+                "settings": { "autoMemoryEnabled": false },
+            } }
+        });
+        merge_json(&mut meta, Value::Object(self.sandbox.session_meta(open.request)));
+        meta.as_object().cloned().unwrap_or_default()
+    }
+
+    // Set after every open (the session fails if the agent refuses it), and again before any turn
+    // that finds the agent in another mode.
+    fn session_mode(&self, request: &SessionStartRequest) -> Option<String> {
+        Some(self.sandbox.session_mode(request.sandbox_mode).to_owned())
+    }
+
+    // network_host for the sandbox's per-host requests, escapes_sandbox for unsandboxed commands.
+    fn refine_permission(&self, _raw: &Value, request: PermissionRequest) -> PermissionRequest {
+        self.sandbox.refine_permission(request)
+    }
+
+    // settingSources: [] keeps Claude from loading the repo's CLAUDE.md, so Bruk reads it.
+    fn repo_instructions(&self) -> RepoInstructions {
+        RepoInstructions::read(instructions::CLAUDE_FILES)
+    }
+}
+
+fn open_session(
+    &self,
+    ctx: &ModuleContext,
+    request: SessionStartRequest,
+    callbacks: Arc<dyn AgentSessionCallbacks>,
+    cancel: &CancelToken,
+) -> Result<Arc<dyn AgentSession>, AgentError> {
+    let options = ClientOptions::for_host(ctx.host())
+        .with_terminal_auth(true)
+        .with_session_notices(true);
+    let adapter = Arc::new(Claude { sandbox: ClaudeSandbox::new(true) });
+    let connection = AcpConnection::spawn(ctx, self.agent_spec(ctx, &request)?, options, adapter, cancel)?;
+    Ok(connection.open_session(&request, callbacks, SessionOptions::new(), cancel)?)
+}
+```
+
+What the client does:
+
+- **The process** is started through `ProcessService::spawn_piped`, so process groups, deadlines
+  and Stop apply, and its stdin and stdout are handed to the SDK. Each connection runs on a worker
+  thread of its own; every call blocks the calling thread instead. `clientInfo.name` is always
+  `bruk`. Lines the agent prints on stderr are logged (`stray_line_level` drops or demotes them)
+  and the last few go into the error when it exits.
+- **Opening** uses `session/new`; reopening uses `session/resume` when no history is wanted and the
+  agent offers it, and `session/load` otherwise, dropping what it replays unless
+  `replay_history` is set. Every open passes the MCP servers the agent can reach, the extra folders,
+  Bruk's instructions and the repository's when the adapter has Bruk read them (ACP's
+  `systemPrompt` append by default; Antigravity overrides `apply_system_prompt`) and the adapter's
+  `_meta`, then sets the mode, the model, the effort and
+  the other options with `session/set_config_option` (`config_settings`), because Codex puts them
+  back to the defaults on every reopen. A setting for the mode option never replaces the adapter's
+  mode, and a turn that finds the agent in another mode (one it switched itself into, with a
+  warning) puts it back first, so the step's mode always wins.
+- **Events** follow the redaction rules above: a boundary when the other stream starts, when a new
+  message starts, when a tool call starts, and when the turn ends. A notice naming one of the
+  session's MCP servers becomes its `McpServerStatus`; anything an agent reports its own way goes
+  through an `EventFilter` from `event_filter` (Codex's failed `mcp__<name>__startup` tool call).
+- **Permission requests** are filled in from the tool call they're about (`refine_permission`
+  adds what only the agent's input says), and run off the connection's thread while the host
+  decides. Claude's `allow-with-updates` and Codex's
+  `allow_for_session` and `accept_execpolicy_amendment` are reported as `AllowAlways`, so Bruk never
+  picks them. Stop answers the ones still waiting as cancelled.
+- **Usage**: each turn's `UsageReport` has the prompt answer's tokens, each counted once (input
+  without the cached ones, output without the reasoning ones, read off the total when the adapter's
+  `input_tokens` doesn't say), the context window from `usage_update`, the model, and the change
+  in the running cost, which carries on across reopens; `cost_is_estimate` marks list-price costs.
+  A turn that fails, times out or isn't answered after Stop still reports what the session saw
+  (the answer's tokens when it answered, the context window and the change in the running cost).
+  An adapter whose agent reports costs (`reports_cost`, Claude) has a turn with no cost by its
+  answer wait up to `ClientOptions::usage_grace` for the `usage_update` that brings it.
+  An agent that reports no cost (Codex, Antigravity) gets none, and the host prices its tokens. Pass the total the module kept
+  (`AcpSession::cost_total_micros`) as `SessionOptions::cost_baseline_micros` when reopening a
+  session whose agent doesn't report it while reopening.
+- **Steering** sends `_session/steering` with the adapter's `steering_meta`; **cancel** sends
+  `session/cancel`; **close** sends `session/close` and, by default, stops the agent.
+- **Errors** become structured `AgentError`s: `-32000` and sign-in wording are `AuthRequired`, quota
+  wording is `QuotaExceeded`, an error naming one of the session's MCP servers while opening is
+  `McpServerFailed` with `blocks_session`, an open the agent doesn't answer within
+  `ClientOptions::request_timeout` (60 s) while it starts MCP servers is `McpServersStalled` with the
+  servers it hadn't reported started or failed (a plain `Timeout` when there are none), and an agent
+  that exits is `ProcessFailed` with its exit code.
+  `classify_error` runs first for anything an agent words its own way.
+
+## Sandbox modes
+
+Bruk's permission policy is the same for every agent, but agents differ in what they ask about
+before acting. `factory_acp::sandbox` maps each `SandboxMode` onto the agent's own modes so the
+policy sees what it has to decide, and the agent's own sandbox stops the rest:
+
+| Bruk mode | Claude (`sandbox::claude`) | Codex (`sandbox::codex`) | Antigravity (`sandbox::antigravity`) |
+|---|---|---|---|
+| Read-only | `default`, with `Edit`, `Write` and `NotebookEdit` denied and the command sandbox keeping the workspace read-only | `read-only` | `default`; Bruk reverts whatever changes anyway |
+| Workspace write | `acceptEdits` with the command sandbox on, `default` without it | `workspace-write` | `default`, so every edit asks and Bruk keeps them inside the working directory, and every command is a sandbox escape |
+| Full access | `default` with the command sandbox off; Bruk allows each request once | `agent-full-access` | `yolo` |
+
+- **Claude.** Write `sandbox::claude::config_settings()` to `<CLAUDE_CONFIG_DIR>/settings.json`:
+  only that file turns off `auto` (a classifier approves actions) and `bypassPermissions`, and
+  makes sessions start in `default`. `ClaudeSandbox::session_meta` adds the session's command
+  sandbox, the tools its mode and tool lists deny, and `allowDangerouslySkipPermissions: false` to
+  `_meta.claudeCode.options`. When the tool lists allow only some commands, sandboxed commands ask
+  first too, so Bruk can check each one.
+  Pass `ClaudeSandbox::new(false)` when the command sandbox doesn't work on the machine: commands
+  then count as escaping it, and Bruk refuses them outside full access. `plan` is never used.
+- **Codex.** Start the adapter with `sandbox::codex::INITIAL_MODE_ENV` (`INITIAL_AGENT_MODE=read-only`)
+  so no session ever starts in `agent`, where a reviewer model approves writes outside the
+  workspace. `codex::refine_permission` marks every `execute` request `escapes_sandbox`: Codex
+  only asks to run a command outside its sandbox, with none at all once approved. Declare
+  `refusal_cancels_turn`, since refusing ends the whole turn.
+- **Antigravity.** It has no read-only mode or command sandbox, and not every write asks, so leave
+  `enforces_read_only` off and let Bruk check read-only steps. `antigravity::refine_permission`
+  marks every `execute` request `escapes_sandbox`, so the project's sandbox-escape policy decides
+  each command: denied unless the project asks.
+
+## Repository instructions
+
+The isolation that keeps a repository's settings, hooks and MCP servers away from Claude and Codex
+also keeps out its instructions: `settingSources: []` leaves out `CLAUDE.md`, and the `untrusted`
+workspace leaves out `AGENTS.md`. So when a session includes them
+(`SessionStartRequest::include_repo_instructions`, on by default), the client reads the file and
+adds it to the system prompt after Bruk's own instructions, each in its own tagged block
+(`<bruk_instructions>`, then `<repository_instructions file="CLAUDE.md">`). The adapter's
+`repo_instructions` says which files, from `factory_acp::instructions`:
+
+| Agent | `repo_instructions` |
+|---|---|
+| Claude | `RepoInstructions::read(CLAUDE_FILES)`: `CLAUDE.md`, else `.claude/CLAUDE.md` |
+| Codex | `RepoInstructions::read(CODEX_FILES)`: `AGENTS.override.md`, else `AGENTS.md` |
+| Antigravity | `RepoInstructions::loaded_by_agent(ANTIGRAVITY_FILES)`: its server loads `GEMINI.md` and `AGENTS.md` from the workspace itself, and nothing turns that off |
+
+- Only the first of the files that the working directory has is read, and only from the working
+  directory: not its parent folders, the home folder or the agent's config folder. Settings files
+  and hooks are never read.
+- A link is followed only to a file inside the working directory (`CLAUDE.md` linking to
+  `AGENTS.md` is fine). One that leads out of it is left out with a warning, so nothing from
+  outside the workspace reaches the model. Only regular files are read.
+- At most 32 KiB (`DEFAULT_MAX_BYTES`, Codex's own `project_doc_max_bytes`; `with_max_bytes`
+  changes it). A longer file is cut on a character boundary, with a warning in the transcript and
+  a note in the prompt saying where the rest is.
+- The file is read again on every `session/new`, `session/load` and `session/resume`.
+- A session that leaves them out reads nothing, and gets Bruk's instructions alone. Antigravity's
+  sessions get a warning that they have them anyway.

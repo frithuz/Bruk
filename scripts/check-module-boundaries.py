@@ -216,7 +216,7 @@ def main() -> int:
             print(f"  - {problem}", file=sys.stderr)
         print(
             "Module crates build against factory-module-api alone, as an external module "
-            "would; see docs/writing-a-module.md.",
+            "would; see man/modules/crate.md.",
             file=sys.stderr,
         )
         return 1

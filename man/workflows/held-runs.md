@@ -1,0 +1,38 @@
+# Held runs
+
+A workflow run stops before its next step, rather than failing when it gets there, as soon as a
+step it could still reach uses an agent or model that can't be reached: every step ahead counts,
+those behind conditions, in loops and in a loop's fallback included, with each step's agent and
+model as the step, its agent definition and the project's settings resolve them. Bruk reads that
+the way it freezes a chat (see [Chats](../chats/README.md#frozen-chats)): the run is **Frozen** when a step's agent isn't
+added in Settings › Providers, its module is turned off in Preferences › Modules or didn't load,
+or its module no longer lists the step's model, and it **Needs sign-in** when the agent's last
+check found it signed out or not installed. A run that loses access while it's open (running, or
+waiting at a gate) finishes the step it's on and stops before the next one. While Bruk starts its
+modules at launch, runs wait for them rather than stopping.
+
+A held run keeps its finished steps, their outputs and its worktree, saved with its record
+(`workflow_runs.hold_json` in `bruk.db`), so it is still there after Bruk restarts, and its work
+queue item stays in progress. The run view says which step it stopped before and what can't be
+reached, the Workflows page lists it among the workflow's recent runs, the sidebar's Workflows
+entry counts it, and an Inbox item opens it. It doesn't go on by itself: once everything it needs
+is reachable again, **Resume** goes on from the step it stopped before (or starts it, if it never
+started), with the workflow it started with. **Restart Fresh** starts a new run of the workflow
+for the same issue (or with the same task, for an ad-hoc run) and stops the held one, leaving its
+worktree as it is. **Stop Run** ends it, as it would any run. While an agent it needs is signed
+out, it offers only that agent's page in Settings › Providers (and Stop Run), and opening the run
+checks the agent again.
+
+### Held-back workflows
+
+A workflow with a step that a run of it would be held for, read the same way, starts no new run
+at all, however the run would start. The Workflows page marks it **Frozen** or **Needs sign-in**,
+and its inspector, like the workflow editor, names the step and what to fix, with what gives it
+back (adding the agent, Open Modules, or the agent's page). **Ad-hoc Run** is unavailable there
+until it can run, and a run started any other way (Restart Fresh, Start Next Queued Issue) is
+refused, saying why. Work queue issues routed to it stay in Ready for agents, marked as held back:
+**Start Now** waits, the issue's inspector says why, and a sync that starts matching work by
+itself passes them over. In a project that starts matching work by itself (Project Settings ›
+Issues & intake), they start on their own once everything the workflow needs is reachable again,
+as many as the project runs at once; otherwise they wait for Start Now as before. All of it
+follows access being lost and coming back while Bruk is open.

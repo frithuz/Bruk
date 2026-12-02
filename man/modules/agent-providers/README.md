@@ -1,0 +1,84 @@
+# Agent providers
+
+An agent provider implements `AgentProvider`. Only `descriptor`, `status` and `open_session` are
+required. The other methods (`settings_schema`, `invoke_setting_action`, `install_or_update`,
+`pin_version`, `rollback_version`, `sign_in`, `sign_out`) default to "not supported" or an empty
+settings page.
+
+The shapes follow the Agent Client Protocol (sessions, prompt turns, streamed updates, tool calls
+and permission requests), so an ACP agent maps onto them directly, but nothing in the API depends on
+an ACP crate. The three built-in agents share that mapping in `factory-acp`.
+
+## Describing the agent
+
+`descriptor` says who the agent is and what it supports. Bruk hides what an agent can't do and
+works around the rest:
+
+```rust
+fn descriptor(&self) -> AgentDescriptor {
+    AgentDescriptor::new(AgentProviderId::from_static("antigravity"), "Antigravity", "Ag")
+        .with_description("Google's Antigravity, through the ACP Registry's antigravity-acp server.")
+        .with_capabilities(
+            AgentCapabilities::new()
+                .with_session_load(true)
+                .with_cancel(true)
+                .with_mcp_stdio(true)
+                .with_context_window(true)
+                .with_prompt(PromptCapabilities::new().with_images(true)),
+        )
+        .with_side_effects(
+            WorkspaceSideEffects::new()
+                .with_git_exclude_path("skills/system/run-workflow/SKILL.md")
+                .with_user_checkout_warning(
+                    "Antigravity writes skills/system/run-workflow/SKILL.md into the folder it works in.",
+                ),
+        )
+        .with_caveat(Notice::new(
+            "shared-login",
+            NoticeTone::Info,
+            "Signs in machine-wide",
+            "Antigravity keeps its sign-in in your login keychain, shared with other apps that run this server.",
+        ))
+}
+```
+
+A few capabilities change what Bruk does:
+
+- `enforces_read_only`: leave it off unless the agent itself keeps a read-only session from
+  changing files. When it's off, Bruk checks the workspace after a read-only step and reverts what
+  changed.
+- `supports_command_sandbox`: set it only when the agent runs commands in a sandbox of its own.
+  When it's off, Bruk counts every command the agent asks to run as a sandbox escape, which the
+  project's policy denies in workspace-write sessions unless it asks.
+- `supports_cancel`: when it's off, Stop ends the agent's process instead of asking it to stop.
+- `refusal_cancels_turn`: set it when refusing a permission request ends the whole turn with
+  `StopReason::Cancelled`, because the agent offers no other way to refuse (Codex). Bruk then tells
+  a turn its policy ended from one the user stopped, and prompts again so the agent carries on
+  without what was refused.
+- `supports_cost_reporting` and `supports_context_window`: whether `UsageReport`s carry a cost
+  and the context window's size, which decide what the budget and context displays show. Set
+  `UsageReport::cost_is_estimate` when the cost is worked out from list prices rather than billed
+  (Claude's totals for subscription logins), so Bruk shows it as an estimate. When the agent
+  reports no cost, leave `cost_micros` as `None` (never a zero) and name the `model`: the host
+  works the cost out from Bruk's price list (`factory_modules::pricing`) and marks it an
+  estimate, or leaves it unknown for a model the list doesn't have. Count each token once, so
+  they can be priced: `input_tokens` without the cached tokens, and `output_tokens` without the
+  reasoning ones. A turn that fails still counts: send what it used as a `UsageScope::Turn`
+  report before `prompt` returns the error, and the step or chat adds it to its total.
+- `supports_mcp_stdio`, `supports_mcp_http`, `supports_mcp_sse`: Bruk only passes the agent MCP
+  servers it can start. Each one it can't (an SSE server for Codex) is a problem of the step or
+  chat before the session opens (`uses SSE, which Codex doesn't support`), with the server's last
+  error in Project Settings › MCP servers; only that server is left out, and a step or agent that
+  names it stops and offers to start without it.
+- `side_effects.git_exclude_paths`: files the agent writes into the workspace, which Bruk adds to a
+  worktree's `.git/info/exclude` so they don't show up as changes.
+- `side_effects.user_checkout_warning`: what to tell people before the agent runs in their own
+  checkout, where nothing hides those files. The host doesn't start such a session until the
+  request says the warning was seen (`HostError::CheckoutWarning`).
+
+## More on agent providers
+
+- [Status, installing and updating](installing.md), including agents from the ACP Registry and from npm
+- [Signing in](signing-in.md), including signing in over ACP
+- [Settings](settings.md)
+- [Sessions](sessions.md): tool lists, sessions over ACP, sandbox modes and repository instructions

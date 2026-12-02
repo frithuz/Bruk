@@ -1,0 +1,39 @@
+# Building
+
+## Platform targets
+
+- macOS 14 or later. macOS is the only platform the app targets.
+- Releases are built for Apple silicon (arm64), signed and notarized. A universal (arm64 and x86_64)
+  bundle can be packaged locally.
+- The domain and module crates don't depend on AppKit, and CI tests them on Linux as well as macOS.
+
+## Tools
+
+- Xcode Command Line Tools.
+- Rust, at the version pinned in `rust-toolchain.toml`, through `rustup`.
+- [Task](https://taskfile.dev), which runs the project's tasks; `task` lists them, and `task ci` runs
+  what CI runs.
+- The [Native Shell](https://nsh.dev) CLI, only to package the `.app` bundle or run through `nsh`.
+  The Taskfile pins its version.
+- Python 3, for the CI and release scripts and their tests.
+
+Tests run on [cargo-nextest](https://nexte.st), which `scripts/nextest.sh` downloads at a pinned,
+checksummed version, so there's nothing to install for it.
+
+## Build flags
+
+Work that isn't ready to ship sits behind build flags: Cargo features declared in
+`crates/factory-flags`, off by default, so release builds hide the flagged areas. `unreleased` turns
+them all on for development.
+
+## Tests
+
+Besides unit tests, `factory-app` has headless UI tests that drive the app without a window. Git in
+tests, and in anything a test starts, never reads your global or system git config; a test that
+needs a git setting sets it in its own repository. Headless tests don't start the system logger;
+run from a terminal with `RUST_LOG` set, the app also echoes matching log records to stderr.
+
+## Commits and releases
+
+A commit can carry a `Version-Bump` trailer (`Major`, `Minor` or `Patch`) with one or more
+`Changelog` trailers; CI checks them, and releases take their version and release notes from them.

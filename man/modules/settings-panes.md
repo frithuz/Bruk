@@ -1,0 +1,93 @@
+# Settings panes
+
+A module can have a settings pane (`settings.pane`): a page under it in Preferences › Modules, for
+settings that belong to the module rather than to one of its agents, such as an endpoint, a default
+model, or which of Bruk's secrets to call an API with. A module that only adds a pane needs no
+agent at all.
+
+List the pane in the manifest with `with_settings_pane()`, and return a `ModuleSettingsHandler`
+from `Module::settings_handler`. The handler is the contract of an agent's settings page:
+`settings_schema` describes the page as a `SettingsSchema` (see [Settings](agent-providers/settings.md)), and
+`invoke_setting_action` runs its buttons. `validate_settings` is called before Bruk saves, with the
+pane's values (defaults filled in, each already fitting its field), for checks the schema can't make
+by itself, such as two fields that only make sense together; return a `FieldProblem` per field
+that's wrong.
+
+```rust
+impl Module for WebhookModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static("acme.webhook"), "Webhook", "0.3.0")
+            .with_description("Posts run results to a webhook.")
+            .with_capability(Capability::Settings)
+            .with_capability(Capability::Secrets)
+            .with_capability(Capability::network(["api.example.com"]))
+            .with_settings_pane()
+    }
+
+    fn settings_handler(&self) -> Option<Arc<dyn ModuleSettingsHandler>> {
+        Some(Arc::new(WebhookSettings))
+    }
+}
+
+impl ModuleSettingsHandler for WebhookSettings {
+    fn settings_schema(&self, _ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
+        Ok(SettingsSchema::new().with_section(
+            SettingsSection::new("endpoint", "Endpoint")
+                .with_item(Field::new("enabled", "Post results", FieldKind::Bool).with_default(false))
+                .with_item(
+                    Field::new("token", "Token", FieldKind::secret_picker())
+                        .with_required(true)
+                        .with_visible_when(FieldCondition::equals("enabled", true)),
+                )
+                .with_item(SettingAction::new("test", "Test Connection")),
+        ))
+    }
+
+    fn validate_settings(
+        &self,
+        _ctx: &ModuleContext,
+        values: &SettingsMap,
+    ) -> Result<Vec<FieldProblem>, ModuleError> {
+        // ... cross-field checks; an empty list lets Bruk save.
+        Ok(Vec::new())
+    }
+}
+```
+
+Bruk draws the pane with the same controls as an agent's page, saves each change once it fits its
+field and passes `validate_settings` (showing what doesn't under its field), and stores the values
+through the module's `SettingsStore` under `SettingsScope::Global`, so the module reads them with
+`ctx.settings().load(SettingsScope::Global)`. Ask for `Capability::Settings`. A module with both a
+pane and agents shares one settings map between them, so keep their field ids apart. An action that
+returns `RefreshSchema` or `RefreshStatus` has Bruk ask for the pane again.
+
+## Picking one of Bruk's secrets
+
+A `FieldKind::SecretPicker` field lets people pick one of the secrets Bruk keeps (Preferences ›
+Secrets: the app's "Agent and steps" secrets and its GitHub tokens) from a list of their names, so
+an API key is never typed into, or shown on, the module's page. The field's value is the picked
+secret's reference, an opaque string; read the secret it stands for when it's needed:
+
+```rust
+fn invoke_setting_action(
+    &self,
+    ctx: &ModuleContext,
+    _action_id: &str,
+    values: &SettingsMap,
+) -> Result<SettingActionOutcome, ModuleError> {
+    let reference = values.get("token").and_then(|value| value.as_str())
+        .ok_or_else(|| ModuleError::invalid_input("pick a token first"))?;
+    let token = ctx.secrets().get_picked(reference)?
+        .ok_or_else(|| ModuleError::invalid_input("the token was deleted: pick another"))?;
+    let request = HttpRequest::get("https://api.example.com/v1/status")
+        .with_header("Authorization", format!("Bearer {}", token.expose()));
+    ctx.http().get(request, &CancelToken::new())?.error_for_status()?;
+    Ok(SettingActionOutcome::Ok)
+}
+```
+
+`get_picked` needs `Capability::Secrets`, returns `None` once the secret has been deleted, and reads
+the value from the Keychain or the secret manager it comes from. A module only learns a reference
+when someone picks a secret on its page, so it can't reach Bruk's other secrets, and Bruk removes
+the value from everything the module logs or reports once it has been read. Don't keep the value:
+people can replace it in Preferences › Secrets at any time. A secret picker can't have a default.

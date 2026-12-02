@@ -1,0 +1,46 @@
+# Architecture
+
+Bruk is a Rust workspace of crates under `crates/`, built into one macOS app with
+[Native Shell](https://nsh.dev) (`nsh.json` is its manifest).
+
+## Layers
+
+- **App**: `factory-desktop` is the binary and the workspace's default member; it starts
+  `factory-app`, the AppKit application, with its fonts, icon and build flags. `factory-store` holds
+  the app's state, and the views are `factory-ui-kit`, `factory-ui-common` (which also draws modules'
+  settings and views), `factory-ui-chat`, `factory-ui-workflows`, `factory-ui-ops` and
+  `factory-ui-preferences`.
+- **Domain**: `factory-types`, `factory-config` (the Bruk folder), `factory-secrets`,
+  `factory-workflows` (the workflow engine), `factory-runner` (runs steps), `factory-chat`,
+  `factory-storage` (SQLite persistence), `factory-github` and `factory-machines`. None of them
+  depends on the UI or AppKit, so they build and test on Linux too. `factory-core` re-exports them
+  under one name for the app's headless UI tests.
+- **Modules**: `factory-module-api` is the API a module implements, `factory-modules` is the host
+  that loads modules and gives them host services, and `factory-acp` is the shared Agent Client
+  Protocol client the agent modules use. The built-in modules are `factory-module-claude`,
+  `-codex`, `-antigravity`, `-github` and `-openrouter`.
+- **Support**: build flags (`factory-flags`), system logging (`factory-logging`), self-update
+  (`factory-updater`) and fonts (`factory-fonts`).
+
+## Everything goes through modules
+
+Every agent and integration is a module, in every build. The runner and chat see only the module
+API: they reach agents through the module host, which stands between modules and the rest of Bruk.
+The host checks manifests and capabilities, provides processes, folders, downloads, settings and
+Keychain secrets, removes secrets from everything a module says, answers agents' permission
+requests from the sandbox mode and the project's network policy, and checks read-only steps. Work
+takes the host when it reaches an agent, not when it's queued, so work started while modules load,
+or while a host for another Bruk folder starts, waits for it.
+
+## Boundaries
+
+- `factory-module-api` depends on no other `factory-*` crate.
+- `factory-acp` and the module crates (`factory-module-*`) depend only on `factory-module-api` (and
+  `factory-acp`), as a module from outside Bruk would.
+- `scripts/check-module-boundaries.py` enforces both in CI.
+
+## Data
+
+All state lives in the Bruk folder: `bruk.db` (SQLite) beside the projects Bruk cloned, run and chat
+worktrees, and each module's folders. The user-facing description is in
+[the manual](../man/projects/README.md).
