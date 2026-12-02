@@ -1,6 +1,6 @@
 //! Native macOS Preferences window (`⌘,`) with tabbed settings and provider account management.
 
-use factory_config::{AgentAccount, DefaultLandingView, PreferencesTab};
+use factory_config::{AgentAccount, AppPreferences, DefaultLandingView, PreferencesTab};
 use factory_machines::{
     CoreUpdatePolicy, MachineAgentKind, MachineConnectionStatus, MachinePlatform, MachineRecord,
     SchemaCompatibility,
@@ -237,11 +237,9 @@ fn providers_tab() -> impl IntoElement {
                     .child(providers_detail_column(active_editor, module_ui)),
             )
             .child(
-                text(
-                    "Bruk runs Claude, Codex and Antigravity through its agent modules, installing and updating each agent itself.",
-                )
-                .text_size(px(12.0))
-                .text_color(palette::text_muted()),
+                text(|| agents_footer(&store::offered_agents()))
+                    .text_size(px(12.0))
+                    .text_color(palette::text_muted()),
             ),
     )
 }
@@ -256,7 +254,8 @@ fn providers_left_rail(
         .gap(px(10.0))
         .child(dynamic(move || {
             let prefs = store::preferences();
-            let selected_id = store::selected_provider_id();
+            let accounts = listed_agent_accounts(&prefs);
+            let selected_id = shown_agent_id(&accounts, &store::selected_provider_id());
 
             let mut card = view()
                 .rounded(px(10.0))
@@ -266,7 +265,6 @@ fn providers_left_rail(
                 .p(px(10.0))
                 .gap(px(10.0));
 
-            let accounts = prefs.agent_accounts();
             if accounts.is_empty() {
                 return card
                     .child(
@@ -279,10 +277,10 @@ fn providers_left_rail(
                             .text_color(palette::text_primary()),
                     )
                     .child(
-                        text(format!(
-                            "Add {} with Add Account.",
-                            agent_names_or(&store::offered_agents())
-                        ))
+                        text(match agent_names(&store::offered_agents(), "or") {
+                            Some(names) => format!("Add {names} with Add Account."),
+                            None => NO_AGENT_MODULE_ON.to_owned(),
+                        })
                         .px(px(6.0))
                         .pb(px(4.0))
                         .text_size(px(12.0))
@@ -347,7 +345,17 @@ fn providers_left_rail(
                                 .bg(palette::card_bg())
                                 .p(px(4.0))
                                 .gap(px(2.0));
-                            for provider in store::offered_agents() {
+                            let offered = store::offered_agents();
+                            if offered.is_empty() {
+                                menu = menu.child(
+                                    text(NO_AGENT_MODULE_ON)
+                                        .px(px(9.0))
+                                        .py(px(6.0))
+                                        .text_size(px(12.0))
+                                        .text_color(palette::text_muted()),
+                                );
+                            }
+                            for provider in offered {
                                 let added = prefs.agent_account_for(&provider).is_some();
                                 let label = if added {
                                     format!("Show {}", provider.label())
@@ -371,13 +379,50 @@ fn providers_left_rail(
         )
 }
 
-/// `agents`' names as a list ending in "or": `Claude, Codex or Antigravity`.
-fn agent_names_or(agents: &[AgentProviderId]) -> String {
+/// What Settings › Providers says when every agent module is turned off, leaving no agent to add.
+const NO_AGENT_MODULE_ON: &str =
+    "Turn on an agent module in Preferences \u{203a} Modules to add its agent.";
+
+/// The added agents Settings › Providers lists, in the order they were added: not those whose
+/// module is turned off, which stay added for when it's on again.
+fn listed_agent_accounts(prefs: &AppPreferences) -> Vec<&AgentAccount> {
+    prefs
+        .agent_accounts()
+        .into_iter()
+        .filter(|account| !store::agent_turned_off(&account.provider))
+        .collect()
+}
+
+/// The id of the listed agent whose page shows: the one selected, or the first when that one
+/// isn't listed. Empty when none is.
+fn shown_agent_id(accounts: &[&AgentAccount], selected: &str) -> String {
+    accounts
+        .iter()
+        .find(|account| account.id == selected)
+        .or_else(|| accounts.first())
+        .map(|account| account.id.clone())
+        .unwrap_or_default()
+}
+
+/// `agents`' names as a list ending in `conjunction`: `Claude, Codex or Antigravity`. `None`
+/// for no agents.
+fn agent_names(agents: &[AgentProviderId], conjunction: &str) -> Option<String> {
     let names: Vec<String> = agents.iter().map(ProviderLabel::label).collect();
-    match names.split_last() {
-        None => "an agent".to_owned(),
-        Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+    let (last, rest) = names.split_last()?;
+    Some(if rest.is_empty() {
+        last.clone()
+    } else {
+        format!("{} {conjunction} {last}", rest.join(", "))
+    })
+}
+
+/// The note under Settings › Providers: the agents on offer, which Bruk runs through their modules.
+fn agents_footer(offered: &[AgentProviderId]) -> String {
+    match agent_names(offered, "and") {
+        Some(names) => format!(
+            "Bruk runs {names} through its agent modules, installing and updating each agent itself."
+        ),
+        None => "Bruk runs agents through its agent modules, which are all turned off.".to_owned(),
     }
 }
 
@@ -519,10 +564,11 @@ fn providers_detail_column(
         .gap(px(14.0))
         .child(dynamic(move || {
             let prefs = store::preferences();
-            let selected_id = store::selected_provider_id();
-            let account = prefs
-                .agent_account(&selected_id)
-                .or_else(|| prefs.agent_accounts().first().copied())
+            let accounts = listed_agent_accounts(&prefs);
+            let shown = shown_agent_id(&accounts, &store::selected_provider_id());
+            let account = accounts
+                .into_iter()
+                .find(|account| account.id == shown)
                 .cloned();
             match account {
                 Some(account) => agent_detail_pane(&account, active_editor, module_ui),
@@ -547,9 +593,14 @@ fn agents_empty_pane() -> impl IntoElement {
                         .text_color(palette::text_primary()),
                 )
                 .child(
-                    text("Choose Add Account, then Claude, Codex or Antigravity. Bruk installs the agent and signs it in from its page here.")
-                        .text_size(px(12.0))
-                        .text_color(palette::text_muted()),
+                    text(match agent_names(&store::offered_agents(), "or") {
+                        Some(names) => format!(
+                            "Choose Add Account, then {names}. Bruk installs the agent and signs it in from its page here."
+                        ),
+                        None => NO_AGENT_MODULE_ON.to_owned(),
+                    })
+                    .text_size(px(12.0))
+                    .text_color(palette::text_muted()),
                 ),
         )
 }

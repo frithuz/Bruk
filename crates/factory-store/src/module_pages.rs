@@ -347,6 +347,10 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
             });
             if switched.is_ok() {
                 load_modules_page();
+                // Its agents leave Settings › Providers while it's off, and come back when it's on.
+                if !info.manifest.contributions.agent_providers.is_empty() {
+                    crate::agent_pages::refresh_turned_off_agents();
+                }
                 // The agents' pages and rows say whether they can run now.
                 for agent in &info.manifest.contributions.agent_providers {
                     crate::agent_pages::agent_module_switched(agent);

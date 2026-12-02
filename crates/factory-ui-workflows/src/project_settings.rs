@@ -1924,7 +1924,8 @@ fn providers_tab() -> impl IntoElement {
                     .bg(palette::segmented_track_bg())
                     .gap(px(2.0));
                 // Added or the default, in the order Bruk's modules offer them; one whose module
-                // isn't loaded comes last.
+                // isn't loaded, or the default when its module is turned off, comes last. An added
+                // agent whose module is turned off isn't offered, as Preferences doesn't list it.
                 let mut choices: Vec<AgentProviderId> = store::offered_agents()
                     .into_iter()
                     .filter(|provider| {
@@ -1935,7 +1936,8 @@ fn providers_tab() -> impl IntoElement {
                 let added = prefs
                     .agent_accounts()
                     .into_iter()
-                    .map(|account| &account.provider);
+                    .map(|account| &account.provider)
+                    .filter(|provider| !store::agent_turned_off(provider));
                 for provider in added.chain([&settings.default_provider]) {
                     if !choices.contains(provider) {
                         choices.push(provider.clone());
@@ -1995,7 +1997,12 @@ fn providers_tab() -> impl IntoElement {
                     )
                     .child({
                         let mut accounts_card = grouped_card("Available accounts");
-                        let accounts = prefs.agent_accounts();
+                        // As Preferences lists them: not those whose module is turned off.
+                        let accounts: Vec<_> = prefs
+                            .agent_accounts()
+                            .into_iter()
+                            .filter(|account| !store::agent_turned_off(&account.provider))
+                            .collect();
                         if accounts.is_empty() {
                             accounts_card = accounts_card.child(card_divider()).child(static_row(
                                 "Agents",

@@ -2764,7 +2764,7 @@ fn preferences_modules_lists_the_modules_turns_them_off_and_draws_their_settings
         .unwrap()
         .insert_secret_row(&token)
         .unwrap();
-    let mut app = open_module_page(db_path);
+    let mut app = open_module_page(db_path.clone());
 
     app.press("id:prefs-tab-modules").unwrap();
     app.wait_for_within("id:prefs-module-row-test-claude", WAIT)
@@ -2822,20 +2822,40 @@ fn preferences_modules_lists_the_modules_turns_them_off_and_draws_their_settings
     }
     assert!(read_back, "the module didn't read back what was saved");
 
-    // Turning the fake Claude module off makes its agent unavailable, and its page says why.
+    // Turning the fake Claude module off takes Claude off Settings › Providers and out of Add
+    // Account. (Codex and Antigravity have no module here, so they aren't turned off.)
     app.press("id:prefs-module-row-test-claude").unwrap();
     app.wait_for("id:prefs-module-test-claude-switch").unwrap();
     app.press("id:prefs-module-test-claude-switch").unwrap();
     app.wait_for_within("id:prefs-module-test-claude-off", WAIT)
         .unwrap();
     app.press("id:prefs-tab-providers").unwrap();
-    app.wait_for_within(
-        "Claude runs through the Fake Claude module, which is turned off. Turn it on in Preferences \u{203a} Modules.",
-        WAIT,
-    )
-    .unwrap();
+    app.wait_for_within("id:prefs-agents-empty", WAIT).unwrap();
+    assert!(!app.screen().matches("role:button[Claude]").unwrap());
+    assert!(
+        !app.screen()
+            .matches("id:prefs-claude-module-install")
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .shows("Add Codex or Antigravity with Add Account.")
+    );
+    assert!(app.screen().shows(
+        "Bruk runs Codex and Antigravity through its agent modules, installing and updating each agent itself."
+    ));
+    app.press("role:button[Add Account]").unwrap();
+    app.wait_for("role:button[Add Codex]").unwrap();
+    assert!(app.screen().shows("Add Antigravity"));
+    assert!(!app.screen().shows("Add Claude"));
+    assert!(!app.screen().shows("Show Claude"));
+    app.press("role:button[Add Account]").unwrap();
+    // It stays added, for when its module is back on.
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let saved = db.load_preferences().unwrap().unwrap();
+    assert!(saved.agent_account("claude").is_some());
 
-    // And back on.
+    // Back on, Claude is listed again with its page.
     app.press("id:prefs-tab-modules").unwrap();
     app.wait_for_within("id:prefs-module-test-claude-switch", WAIT)
         .unwrap();
@@ -2844,6 +2864,82 @@ fn preferences_modules_lists_the_modules_turns_them_off_and_draws_their_settings
     app.press("id:prefs-tab-providers").unwrap();
     app.wait_for_within("id:prefs-claude-module-install", WAIT)
         .unwrap();
+    assert!(app.screen().matches("role:button[Claude]").unwrap());
+    assert!(!app.screen().shows("No agents yet"));
+}
+
+/// How many agents Project Settings › Providers lists under Available accounts.
+fn project_settings_accounts(screen: &nsh_testing::Screen) -> usize {
+    screen
+        .texts()
+        .iter()
+        .filter(|t| t.ends_with(" \u{b7} Inherited from Preferences"))
+        .count()
+}
+
+#[test]
+fn project_settings_leaves_out_an_agent_whose_module_is_turned_off() {
+    let fake = Fake::ready();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let repo_dir = temp.path().join("off-agent");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let mut app = start_with_claude(temp.path().join("factory.db"));
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "off-agent").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'off-agent'").unwrap();
+
+    // Claude is listed while its module is on.
+    app.press_key("mod+shift+,").unwrap();
+    press_until(&mut app, "id:ps-tab-providers", "Available accounts");
+    app.wait_until("Project Settings to list Claude", WAIT, |screen| {
+        project_settings_accounts(screen) == 1
+    })
+    .unwrap();
+
+    // Turned off, it leaves Available accounts. The default provider picker still shows it, as
+    // the project's default.
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-tab-modules").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for_within("id:prefs-module-row-test-claude", WAIT)
+        .unwrap();
+    app.press("id:prefs-module-row-test-claude").unwrap();
+    app.wait_for("id:prefs-module-test-claude-switch").unwrap();
+    app.press("id:prefs-module-test-claude-switch").unwrap();
+    app.wait_for_within("id:prefs-module-test-claude-off", WAIT)
+        .unwrap();
+    app.press_window_close("preferences").unwrap();
+    app.wait_until("Project Settings to leave Claude out", WAIT, |screen| {
+        project_settings_accounts(screen) == 0
+    })
+    .unwrap();
+    assert!(
+        app.screen()
+            .shows("None added yet \u{b7} Add one in Preferences")
+    );
+    assert!(app.screen().matches("role:button[Claude]").unwrap());
+
+    // Turned back on, it's listed again.
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-tab-modules").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for_within("id:prefs-module-row-test-claude", WAIT)
+        .unwrap();
+    app.press("id:prefs-module-row-test-claude").unwrap();
+    app.wait_for("id:prefs-module-test-claude-switch").unwrap();
+    app.press("id:prefs-module-test-claude-switch").unwrap();
+    app.wait_for_within("Turned Fake Claude on.", WAIT).unwrap();
+    app.press_window_close("preferences").unwrap();
+    app.wait_until("Project Settings to list Claude again", WAIT, |screen| {
+        project_settings_accounts(screen) == 1
+    })
+    .unwrap();
 }
 
 // ---- A module's definitions ------------------------------------------------------------------
