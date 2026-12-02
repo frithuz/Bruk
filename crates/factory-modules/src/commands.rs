@@ -13,6 +13,7 @@ use factory_module_api::{
         CommandContribution, CommandOutcome, CommandRequest, MenuItemContribution,
         StatusBarItemContribution, ToolbarItemContribution, command_ref,
     },
+    views::ViewContribution,
 };
 
 use crate::{
@@ -32,6 +33,8 @@ pub struct ModuleChrome {
     pub menu_items: Vec<MenuItemContribution>,
     pub toolbar_items: Vec<ToolbarItemContribution>,
     pub statusbar_items: Vec<StatusBarItemContribution>,
+    /// The module's views, which its status bar items may open.
+    pub views: Vec<ViewContribution>,
 }
 
 impl ModuleChrome {
@@ -44,7 +47,13 @@ impl ModuleChrome {
             menu_items: contributions.menu_items.clone(),
             toolbar_items: contributions.toolbar_items.clone(),
             statusbar_items: contributions.statusbar_items.clone(),
+            views: contributions.views.clone(),
         }
+    }
+
+    /// The view `id` of this module.
+    pub fn view(&self, id: &str) -> Option<&ViewContribution> {
+        self.views.iter().find(|view| view.id.as_str() == id)
     }
 
     /// The command `id` of this module.

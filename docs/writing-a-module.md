@@ -5,7 +5,7 @@ calls it through them, and in return Bruk gives it host services for everything 
 machine. Bruk's own agents (Claude, Codex and Antigravity) are written as modules this way, each in
 its own crate, and compiled into the app. Modules from outside Bruk will use the same API.
 
-This guide covers version 0.3 of the module API. It has nine contribution points:
+This guide covers version 0.3 of the module API. It has ten contribution points:
 
 - **agent providers** (`agent.provider`): an agent Bruk can install, sign in to, configure and run
   sessions with;
@@ -23,12 +23,18 @@ This guide covers version 0.3 of the module API. It has nine contribution points
 - **menu items**, **toolbar items** and **status bar items** (`menu.item`, `toolbar.item`,
   `statusbar.item`): items in the *From modules* group of the `View`, `Project`, `Workflow` and
   `Run` menus, buttons at the trailing end of the window's header toolbar, and short texts in its
-  footer bar, each running one of the module's commands, drawn by Bruk from the manifest.
+  footer bar, each running one of the module's commands, drawn by Bruk from the manifest;
+- **views**: declarative documents of texts, lists, metrics, tables, progress bars, badges,
+  callouts, Markdown, code and controls, which Bruk draws with its own controls where the module
+  puts them (a status bar item's popover), which can show what Bruk's window shows (the selected
+  project, the open run, its steps, output and changes), and which the module can have drawn again
+  when its state changes.
 
 Most examples come from the agent modules. For complete modules with tests (an agent, a module
 with only a settings pane, one with only definitions, one with a workflow step type, and one with
 commands and window chrome), see
 [`crates/factory-module-api/tests/example_module.rs`](../crates/factory-module-api/tests/example_module.rs),
+for a module with a view, [`crates/factory-module-api/tests/views_module.rs`](../crates/factory-module-api/tests/views_module.rs),
 and for a real agent, the Claude module in [`crates/factory-module-claude`](../crates/factory-module-claude);
 for a real issue source, the GitHub module in [`crates/factory-module-github`](../crates/factory-module-github);
 for a real step type with a settings pane, the OpenRouter module in
@@ -61,6 +67,12 @@ Run `cargo doc -p factory-module-api --open` for the reference documentation of 
   - [Where they apply: `when`](#where-they-apply-when)
   - [Keyboard shortcuts](#keyboard-shortcuts)
   - [Running a command](#running-a-command)
+- [Views](#views)
+  - [What a view can show](#what-a-view-can-show)
+  - [Drawing a view](#drawing-a-view)
+  - [Controls](#controls)
+  - [Drawing it again](#drawing-it-again)
+  - [Reading what the window shows](#reading-what-the-window-shows)
 - [Testing](#testing)
 - [Compatibility](#compatibility)
 - [What Bruk does for every module](#what-bruk-does-for-every-module)
@@ -144,6 +156,7 @@ runs, in tests as well.
 | `Capability::AgentEnvironment` | read a session's variables and secrets | rarely needed; see [Host services](#host-services) |
 | `Capability::Notifications` | post macOS notifications and Inbox › Setup items | "Codex needs Node.js 22 or later" |
 | `Capability::Secrets` | keep secrets of its own in the Keychain, and read the ones people pick for it from Bruk's | the API key Claude signs in with |
+| `Capability::WorkspaceRead` | read what Bruk's window shows: the selected project, the open run, its steps, their output and its changes (since 0.3) | views that show a run; see [Reading what the window shows](#reading-what-the-window-shows) |
 
 Ask for as little as you can. Modules from outside Bruk will show this list to people before they
 can be turned on.
@@ -158,13 +171,14 @@ can be turned on.
    services. It is cheap to clone, so keep a copy if the module needs it later.
 3. It asks for each contribution point the module contributes to: `Module::agent_providers`,
    `Module::settings_handler`, `Module::definitions`, `Module::issue_sources`,
-   `Module::step_handlers` and `Module::command_handler`. What they return has to match the
+   `Module::step_handlers`, `Module::command_handler` and `Module::view_provider`. What they
+   return has to match the
    manifest's `contributions`: exactly the agent provider ids it lists, a settings handler exactly
    when it lists a settings pane (`with_settings_pane()`), exactly the definitions it lists
    (`with_definitions(...)`), exactly the issue sources and step types it lists
-   (`with_issue_source(...)`, `with_step_type(...)`), and a command handler exactly when it lists
-   commands (`with_command(...)`). Menu, toolbar and status bar items are data in the manifest
-   alone.
+   (`with_issue_source(...)`, `with_step_type(...)`), a command handler exactly when it lists
+   commands (`with_command(...)`), and a view provider exactly when it lists views
+   (`with_view(...)`). Menu, toolbar and status bar items are data in the manifest alone.
 4. When the module is turned off or Bruk quits, Bruk closes every session the module opened and
    calls `Module::shutdown`.
 
@@ -173,10 +187,10 @@ version, description, the capabilities it asks for and what it contributes. A mo
 is still checked as far as its manifest when Bruk starts, but isn't initialised, and contributes
 nothing: its agents can't run (a step or chat that asks for one says the module is off), its
 settings pane isn't shown, its definitions aren't in any project's catalog, its step types
-aren't in the palette, and its commands, menu items, toolbar items and status bar items leave the
-window. Turning it on runs steps 2 and 3; turning it off runs step 4, and Bruk refuses while one of
-its agents has a session open or is opening one, installing or signing in, or one of its steps or
-commands is running.
+aren't in the palette, and its commands, menu items, toolbar items and status bar items (and so
+its views) leave the window. Turning it on runs steps 2 and 3; turning it off runs step 4, and Bruk refuses while one of
+its agents has a session open or is opening one, installing or signing in, or one of its steps,
+commands or views is running.
 Its settings are kept either way, and Bruk remembers the choice in `bruk.db`.
 
 Every call into a module also gets the `ModuleContext`, so most modules never store it.
@@ -203,6 +217,8 @@ they land, secrets are removed from log lines.
 | `ctx.log()` | `log`, `error`, `warn`, `info`, `debug` |
 | `ctx.notifications()` | `notify`, `clear` |
 | `ctx.secrets()` | `get`, `set`, `delete`, `get_picked` |
+| `ctx.workspace()` | `selected_project`, `active_run`, `selected_step`, `step_output`, `run_diff` (see [Reading what the window shows](#reading-what-the-window-shows)) |
+| `ctx.ui_refresh()` | `refresh_view` (see [Drawing it again](#drawing-it-again)) |
 
 **Processes.** Describe a process with `ProcessSpec` and choose its environment with
 `ProcessEnvMode`. `Minimal` gives the child only `PATH`, `HOME`, `LANG` and `TMPDIR`, plus what
@@ -1476,7 +1492,7 @@ Where each one shows:
 | `command` | The command palette (⌘K, from any page), under *From modules* with the module's name, after Bruk's own commands. People find it by its title, description, keywords or the module's name. | Left out of the palette; its shortcut does nothing. |
 | `menu.item` | The *From modules* group at the bottom of the `View`, `Project`, `Workflow` or `Run` menu (`ModuleMenu`), with its command's shortcut. Modules can't add items anywhere else, and the group only shows when a module has items in it. | Dimmed, as Bruk's own items are. |
 | `toolbar.item` | A button at the trailing end of the window's header toolbar (and the Workflow Editor's), with an optional icon (`IconRef`), the module's badge, and a tooltip naming the module. It runs a command (`ToolbarItemContribution::button`) or opens a menu of them (`ToolbarItemContribution::menu`). | Hidden. |
-| `statusbar.item` | A short text (at most 40 characters, one line), with an optional icon, in the window's footer bar, which shows on every page while a module has an item there. Pressing it runs its command, if it has one. | Hidden. |
+| `statusbar.item` | A short text (at most 40 characters, one line), with an optional icon, in the window's footer bar, which shows on every page while a module has an item there. Pressing it runs its command, if it has one, or opens its [view](#views) in a popover above it. | Hidden. |
 
 Every item runs one of the module's own commands, and `ModuleManifest::validate` refuses an item
 that names a command the module doesn't list, a menu that runs the same command twice, an id used
@@ -1484,8 +1500,9 @@ twice, a missing or long title, or two of the module's commands asking for the s
 Titles are at most 60 characters. Preferences › Modules lists a module's commands, with the
 shortcut Bruk kept for each, and where its items go.
 
-A status bar item's text is fixed for now; a later API version lets a module update it, and open a
-popover drawn from a declarative view instead of running a command.
+A status bar item can open one of the module's [views](#views) in a popover above it instead of
+running a command (`with_view(...)`, with a view the module lists; never both). Its text is fixed
+for now; a later API version lets a module update it.
 
 ### Where they apply: `when`
 
@@ -1545,6 +1562,189 @@ quits.
 there too (`"Sync Deploy Status didn't finish: …"`). Bruk removes secrets from both. Bruk checks a
 command's `when` before running it, so it never runs where it doesn't apply.
 
+## Views
+
+A view is something a module shows inside Bruk's window, written as data: a
+`views::ViewDocument`, a list of `views::ViewNode`s, which Bruk draws with its own controls. A
+module never draws anything itself and never depends on Bruk's UI, so its views look like the rest
+of Bruk (light and dark, Atkinson Hyperlegible, VoiceOver labels on every part) and carry Bruk's
+module badge.
+
+The manifest lists the module's views (`with_view(...)`), and something that shows them: in API
+0.3, a status bar item that opens one in a popover above it (`with_view(...)` on the item, in place
+of a command). Sidebar sections, run view tabs and step inspector panels build on the same views.
+`Module::view_provider` returns the `views::ViewProvider` that draws them, exactly when the
+manifest lists some:
+
+```rust
+use factory_module_api::{
+    StatusBarItemId, ViewId,
+    commands::StatusBarItemContribution,
+    views::{
+        Badge, Button, ButtonStyle, KeyValue, KeyValueList, Metric, Metrics, Table, TableColumn,
+        TableRow, Text, TextStyle, Toggle, Tone, ViewAction, ViewActionOutcome, ViewActionValue,
+        ViewContribution, ViewDocument, ViewProvider, ViewRequest,
+    },
+};
+
+fn manifest() -> ModuleManifest {
+    let coverage = ViewId::from_static("coverage");
+    ModuleManifest::new(ModuleId::from_static("acme.coverage"), "Coverage Watch", "1.0.0")
+        // To read the open run and its changes.
+        .with_capability(Capability::WorkspaceRead)
+        .with_view(ViewContribution::new(coverage.clone(), "Coverage"))
+        .with_statusbar_item(
+            StatusBarItemContribution::new(StatusBarItemId::from_static("coverage"), "Coverage 87%")
+                .with_view(coverage),
+        )
+}
+
+struct CoverageView {
+    state: Arc<Mutex<State>>,
+}
+
+impl ViewProvider for CoverageView {
+    fn render_view(
+        &self,
+        ctx: &ModuleContext,
+        _request: &ViewRequest,
+    ) -> Result<ViewDocument, ModuleError> {
+        let state = self.state.lock().unwrap();
+        let mut document = ViewDocument::new()
+            .with_node(Text::new("Coverage").with_style(TextStyle::Heading))
+            .with_node(Badge::new("Above threshold").with_tone(Tone::Success));
+        if let Some(run) = ctx.workspace().active_run()? {
+            let diff = ctx.workspace().run_diff()?.unwrap_or_default();
+            let mut table = Table::new([TableColumn::new("File"), TableColumn::new("Covered")]);
+            for file in &diff.files {
+                table = table.with_row(TableRow::new([file.path.clone(), covered(&file.path)]));
+            }
+            document = document
+                .with_node(KeyValueList::new().with_item(KeyValue::new("Run", format!("#{}", run.run_number))))
+                .with_node(Metrics::new().with_item(Metric::new("Files changed", diff.files.len().to_string())))
+                .with_node(table);
+        }
+        Ok(document
+            .with_node(Toggle::new("watch", "Watch this project", state.watching))
+            .with_node(Button::new("sync", "Sync Now").with_style(ButtonStyle::Primary)))
+    }
+
+    fn on_view_action(
+        &self,
+        ctx: &ModuleContext,
+        action: ViewAction,
+    ) -> Result<ViewActionOutcome, ModuleError> {
+        match (action.action_id.as_str(), action.value) {
+            ("watch", ViewActionValue::Toggle { on }) => {
+                self.state.lock().unwrap().watching = on;
+                // Bruk asks for the view again.
+                Ok(ViewActionOutcome::refresh())
+            }
+            ("sync", ViewActionValue::Press) => {
+                sync(ctx)?;
+                Ok(ViewActionOutcome::refresh().with_message("Coverage synced."))
+            }
+            (other, _) => Err(ModuleError::unsupported(format!("the action `{other}`"))),
+        }
+    }
+}
+```
+
+### What a view can show
+
+| Node | Draws | Notes |
+|---|---|---|
+| `Stack` | Its children one after another, down (`Stack::vertical`) or across (`Stack::horizontal`, wrapping when narrow) | Stacks nest up to 8 deep. |
+| `KeyValueList` | Labels and their values, a pair to a row | A value can be monospace, or toned. |
+| `Metrics` | Figures side by side, each with a label and an optional line under it | |
+| `Table` | Rows of cells under column titles | At most 8 columns and 200 rows; every row has a cell per column. A column can sit trailing (for numbers) or be monospace; a row can be toned; `with_empty_text` says what shows without rows. |
+| `ProgressBar` | How far something is: `completed` of `total` (`ProgressBar::new`), or under way with no known end (`ProgressBar::indeterminate`) | Its label is what VoiceOver says; `with_detail` replaces the percentage. |
+| `Badge` | A short label in a colored pill | One line. |
+| `Callout` | A box with a title and a body that calls attention to something | |
+| `Text` | Plain text: `Body`, `Heading` (VoiceOver announces it as one), `Secondary` or `Caption` | |
+| `Markdown` | Markdown, drawn as Bruk draws an agent's reply | Links open in the browser; raw HTML shows as text. |
+| `CodeBlock` | Text in the monospace font, as written | |
+| `Toggle` | A switch | Control. |
+| `Button` | A button: `Normal`, `Primary` or `Destructive` | Control. |
+| `Select` | A pop-up menu of options (`settings::SelectChoice`), showing the selected one | Control. |
+| `Divider` | A thin line | |
+
+Colors come from a `Tone` (`Neutral`, `Info`, `Success`, `Warning`, `Error`), never from the
+module: Bruk picks them for the window's appearance. `ViewDocument::validate` checks what Bruk
+checks before drawing a document: at most 400 nodes, texts no longer than 64 KiB, labels and titles
+present and on one line, every control with an `action_id` of its own (lowercase letters, digits,
+`.`, `-` and `_`), progress no further than its total, and every pop-up menu with options, each
+value once, showing one of them. A document that fails is shown as an error in the view's card.
+
+### Drawing a view
+
+Bruk calls `ViewProvider::render_view` from a worker thread, never the UI thread, while the module
+is on and counts as busy, each time the view is shown (each time its popover opens), and again
+while it shows when what the window shows changes (the selected project, the page, the open run,
+its selected step or where it is) or when the module asks. The `ViewRequest` names the view and
+carries the `CommandContext` of the moment, as a command's does. Keep it quick: do slow work on a
+thread of the module's own and draw what it last found.
+
+Bruk removes every live secret from the document before drawing it. While a view is drawn again,
+what it showed last stays on screen. A view that fails (an error, a panic, a document Bruk can't
+draw) shows the error and a *Try Again* button in its card, in place of the view or above what it
+showed last, and nothing else in the window is touched.
+
+### Controls
+
+Each control carries an `action_id`. When people use one, Bruk calls
+`ViewProvider::on_view_action` with a `ViewAction`: the view, the control's `action_id`, what they
+did (`ViewActionValue::Press` for a button, `Toggle { on }` with the state a switch would go to,
+`Select { value }` with the option chosen) and the window's `CommandContext`. Bruk first checks
+the action against the document people saw (`ViewDocument::check_action`), so a module only hears
+about controls the view showed, enabled, with a value that fits them. While one control's action is
+handled, the view's other controls wait.
+
+A control shows the state the document says (a switch on or off, the option a pop-up menu shows)
+until the module draws the view again, so keep that state in the module. Return the view drawn
+again with `ViewActionOutcome::render(document)`, or `ViewActionOutcome::refresh()` to have Bruk
+ask for it; `with_message` says something in Bruk's status line. An error shows in the view's card.
+
+### Drawing it again
+
+When the module's state changes in the background (a poll comes back, a deploy finishes), it asks
+Bruk to draw a view again through `ctx.ui_refresh().refresh_view(&view_id)`, from any thread. It
+needs no capability, since it only reaches the module's own views; a view the manifest doesn't list
+is an error. Requests that come close together are drawn once, and a view that shows nowhere is
+drawn the next time it is shown.
+
+```rust
+// In on_view_action: start a slow sync on a thread of the module's own, and say so at once.
+("sync", ViewActionValue::Press) => {
+    let ctx = ctx.clone();
+    let state = Arc::clone(&self.state);
+    std::thread::spawn(move || {
+        let report = fetch_coverage(&ctx);
+        state.lock().unwrap().report = report;
+        // Bruk draws the view again wherever it shows.
+        let _ = ctx.ui_refresh().refresh_view(&ViewId::from_static("coverage"));
+    });
+    Ok(ViewActionOutcome::refresh().with_message("Syncing coverage…"))
+}
+```
+
+### Reading what the window shows
+
+With `Capability::WorkspaceRead`, `ctx.workspace()` reads what Bruk's window shows, as snapshots:
+copies of what it showed when the module asked, which don't change afterwards.
+
+| Method | Gives |
+|---|---|
+| `selected_project()` | The project selected in the sidebar (`ProjectSnapshot`: id, name, checkout, default branch). |
+| `active_run()` | The run open in the run view, whatever page the window shows (`RunSnapshot`: project and workflow, number, state, branch, worktree, time and cost so far, the step it's on, and its steps). |
+| `selected_step()` | The step selected in the run view (`StepSnapshot`: number from 1, title, state, agent, provider, model, duration, inputs and outputs). |
+| `step_output(number)` | What a step of that run has done, as its Output tab shows it (`StepOutput`: the agent's messages, tool calls with their output, steering and Bruk's notices), up to 512 KiB, the newest kept. |
+| `run_diff()` | What that run changed, as its Diff tab shows it (`DiffSnapshot`: each file's path, counts and patch), up to 1 MiB of patches; every file is listed regardless. |
+
+Each answers `None` when there's nothing to give (no project selected, no run open). Bruk removes
+every live secret from what it gives. Read it in `render_view`, which Bruk calls again when the
+selection changes, rather than keeping a copy.
+
 ## Testing
 
 `factory_module_api::testing::TestHost` gives a module real host services backed by fakes, so a
@@ -1569,8 +1769,8 @@ fn reports_the_installed_version() {
 ```
 
 `TestHost::load` loads the module as Bruk does (manifest, API version, `init`, and the providers,
-settings handler, definitions, issue sources, step types and command handler against the manifest,
-each step type's form against its descriptor). The fakes behind `host.context()`:
+settings handler, definitions, issue sources, step types, command handler and view provider against
+the manifest, each step type's form against its descriptor). The fakes behind `host.context()`:
 
 | Fake | What it does |
 |---|---|
@@ -1581,6 +1781,8 @@ each step type's form against its descriptor). The fakes behind `host.context()`
 | `host.secrets()` | Secrets in memory, with the label each was kept with (`value`, `label`, `insert`), and the secrets people picked from Bruk's, by reference (`insert_picked`, `remove_picked`). |
 | `host.environment()` | Session environments you set up (`add_session` returns the token). |
 | `host.log()`, `host.notifications()` | Remember what was logged, posted and cleared. |
+| `host.workspace()` | What Bruk's window shows, as the test sets it: a selected project (`set_project`), an open run (`set_run`, selecting its current step), the selected step (`select_step`), a step's output (`set_step_output`) and the run's changes (`set_diff`). |
+| `host.ui_refresh()` | Remembers the views the module asked to draw again (`refreshed`, `take`), refusing views its manifest doesn't list. |
 
 For sessions, pass a `RecordingSessionCallbacks`: it keeps every event (`message_text()` joins the
 reply) and answers permission requests with `allowing_once()` (as Bruk does in full access, which
@@ -1621,6 +1823,23 @@ let request = CommandRequest::new(CommandId::from_static("rollback"), CommandSou
 let outcome = handler.run_command(&host.context(), request, &CancelToken::new()).unwrap();
 
 assert_eq!(outcome.message.as_deref(), Some("Rolled api back."));
+```
+
+For views, `host.view_provider(&module)` gives the provider, checked as `load` checks it.
+`host.render_view` asks for a view as Bruk does and checks the document it returns, and
+`host.view_action` uses a control of the document the test saw, checking the action first, and
+gives what Bruk would show next (the module's document, or the view asked for again):
+
+```rust
+let provider = host.view_provider(&module).unwrap().unwrap();
+host.workspace().set_run(Some(RunSnapshot::new("api", "Release prep", 42, RunState::Running)));
+let context = CommandContext::new(View::WorkflowRun);
+let shown = host.render_view(provider.as_ref(), ViewId::from_static("coverage"), context.clone()).unwrap();
+
+let toggle = ViewAction::new(ViewId::from_static("coverage"), "watch", ViewActionValue::Toggle { on: true }, context);
+let next = host.view_action(provider.as_ref(), &shown, toggle).unwrap().document.unwrap();
+
+assert!(matches!(next.control("watch"), Some(Control::Toggle(toggle)) if toggle.on));
 ```
 
 For an agent that speaks ACP, `factory_acp::testing::FakeAcpAgent` is a process service whose every
@@ -1666,6 +1885,11 @@ assert_eq!(agent.received("session/cancel").len(), 1);
 
 The module host (`crates/factory-modules`) does this for built-in modules and will do the same for
 modules from outside Bruk:
+
+- **Views.** Bruk checks every document a module draws before showing it, removes live secrets
+  from it, and shows it in a card with the module's badge. A view that fails shows its error in
+  that card, never taking anything else in the window with it. A control's action reaches the
+  module only when the view people saw showed that control, enabled, with a value that fits it.
 
 - **Redaction.** Bruk removes secret values from every event, tool input and output, diff,
   warning, error and log line a module sends, and from a workflow step's log, summary and

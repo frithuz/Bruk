@@ -1,6 +1,6 @@
 //! The module API: what a Bruk module implements, and the services Bruk offers it.
 //!
-//! A module adds behaviour to Bruk through contribution points. Version 0.3 has nine:
+//! A module adds behaviour to Bruk through contribution points. Version 0.3 has ten:
 //!
 //! - [`agent::AgentProvider`] (`agent.provider`): an agent Bruk can install, sign in to,
 //!   configure, and run sessions with;
@@ -18,7 +18,13 @@
 //! - `menu.item`, `toolbar.item` and `statusbar.item`: items that run those commands, in the
 //!   *From modules* group of the `View`, `Project`, `Workflow` and `Run` menus, at the trailing
 //!   end of the window's header toolbar, and in its footer bar, each shown where its
-//!   [`commands::When`] holds. Bruk draws them all from the manifest.
+//!   [`commands::When`] holds. Bruk draws them all from the manifest;
+//! - [`views::ViewProvider`] (views): declarative [`views::ViewDocument`]s of texts, lists,
+//!   metrics, tables, progress, callouts, Markdown, code and controls, which Bruk draws with its
+//!   own controls wherever the module puts them (a status bar item's popover), and whose controls
+//!   call the module back. [`services::WorkspaceReadService`] lets a view show what Bruk's
+//!   window shows (the selected project, the open run, its steps, output and changes), and
+//!   [`services::UiRefreshService`] has Bruk draw a view again when the module's state changes.
 //!
 //! Bruk's own agents (Claude, Codex, Antigravity) and its GitHub Issues source are modules built
 //! against this crate exactly as an external module would be, just compiled into the app.
@@ -28,8 +34,11 @@
 //! - This is the only Bruk crate a module depends on, and it depends on no other `factory-*`
 //!   crate.
 //! - A module reaches processes, the network, its storage, settings and own secrets, a session's
-//!   secrets, logging and notifications only through [`HostServices`]. The host checks each call
-//!   against the [`Capability`]s the module's [`ModuleManifest`] asks for.
+//!   secrets, logging, notifications and what Bruk's window shows only through [`HostServices`].
+//!   The host checks each call against the [`Capability`]s the module's [`ModuleManifest`] asks
+//!   for.
+//! - A module never draws anything and never depends on Bruk's UI: settings pages, window chrome
+//!   and views are all data Bruk draws with its own controls.
 //! - The host redacts secrets from everything a module reports and applies Bruk's sandbox policy
 //!   to its permission requests, so no module can skip either.
 //! - Traits are synchronous and object-safe (`Send + Sync`), with no async runtime to match. Long
@@ -71,13 +80,14 @@ pub mod settings;
 pub mod steps;
 pub mod testing;
 mod version;
+pub mod views;
 
 pub use cancel::{CancelRegistration, CancelToken};
 pub use context::{HostInfo, HostServices, ModuleContext};
 pub use error::ModuleError;
 pub use id::{
     AgentProviderId, CommandId, IdError, IssueSourceId, MAX_ID_LEN, ModuleId, StatusBarItemId,
-    StepTypeId, ToolbarItemId,
+    StepTypeId, ToolbarItemId, ViewId,
 };
 pub use manifest::{
     Capability, CapabilityRequest, ContributionManifest, ManifestError, ModuleManifest,

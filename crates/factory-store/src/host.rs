@@ -49,6 +49,8 @@ pub(crate) fn start_module_host() {
     let slot = module_host_slot();
     let start = slot.begin_start();
     let starting = slot.clone();
+    // Modules' requests to draw a view again come to this window's UI thread.
+    let view_refreshes = crate::module_views::start_view_refreshes();
     let spawned = std::thread::Builder::new()
         .name("bruk-module-host".to_owned())
         .spawn(move || {
@@ -86,6 +88,9 @@ pub(crate) fn start_module_host() {
                 crate::agent_pages::modules_to_load(),
             ));
             host.set_browser_opener(Some(crate::agent_pages::browser_opener()));
+            // Modules' views, and what modules with `workspace_read` read of the window.
+            host.set_view_refresh_sink(Some(view_refreshes));
+            host.set_workspace(Some(crate::workspace_read::WINDOW.clone()));
             // GitHub Issues was Bruk's own before it was a module: what each project set for it
             // becomes the module's settings for the project, once.
             crate::issue_sources::move_github_settings(&host, github_settings);

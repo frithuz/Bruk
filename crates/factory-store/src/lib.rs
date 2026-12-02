@@ -21,6 +21,7 @@ mod load;
 mod machines;
 mod mcp;
 mod module_pages;
+mod module_views;
 mod preferences;
 mod project_settings;
 mod projects;
@@ -35,6 +36,7 @@ mod work_queue;
 mod workflow_editor;
 mod workflows_overview;
 mod workspace;
+mod workspace_read;
 
 #[cfg(test)]
 mod tests;
@@ -138,6 +140,10 @@ pub use module_pages::{
     ModuleInfo, ModulePane, ModulesPage, ensure_modules_page, load_modules_page, modules_page,
     pickable_secrets, run_module_setting_action, select_module, set_module_enabled,
     set_module_setting,
+};
+pub use module_views::{
+    ModuleView, hide_module_view, module_view, redraw_module_view, show_module_view,
+    use_module_view_control,
 };
 pub use preferences::appearance::{
     close_font_picker, open_mono_font_picker, open_ui_font_picker, set_appearance_mode,
@@ -299,3 +305,4 @@ pub use workspace::{
     run_ids_for_selected_project, select_run, select_workflow, selected_run, selected_run_id,
     selected_workflow, selected_workflow_id, workflow_by_id, workflow_ids,
 };
+pub use workspace_read::watch_window_for_module_views;

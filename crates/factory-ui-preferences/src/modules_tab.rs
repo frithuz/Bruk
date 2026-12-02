@@ -499,6 +499,11 @@ fn capability_text(capability: &Capability) -> (String, String) {
             "Keeps secrets of its own in the Keychain, and reads the ones you pick for it."
                 .to_owned(),
         ),
+        Capability::WorkspaceRead => (
+            "See what Bruk shows",
+            "The selected project, the open run with its steps, their output and its changes."
+                .to_owned(),
+        ),
         other => return (other.name().to_owned(), String::new()),
     };
     (title.to_owned(), detail)
@@ -649,6 +654,19 @@ fn contributes_card(module: &ModuleInfo) -> impl IntoElement {
         card = card
             .child(card_divider())
             .child(value_row("Window", chrome, false));
+    }
+    if !contributions.views.is_empty() {
+        any = true;
+        let titles: Vec<&str> = contributions
+            .views
+            .iter()
+            .map(|view| view.title.as_str())
+            .collect();
+        card = card.child(card_divider()).child(value_row(
+            if titles.len() == 1 { "View" } else { "Views" },
+            titles.join(", "),
+            false,
+        ));
     }
     if !any {
         card = card

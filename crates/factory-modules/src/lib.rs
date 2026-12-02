@@ -40,6 +40,12 @@
 //!   toolbar items and status bar items of the modules that are on, and
 //!   [`ModuleHost::run_command`] runs a command with its module held busy and secrets removed
 //!   from what it says.
+//! - **Views.** [`ModuleHost::views`] lists the declarative views of the modules that are on;
+//!   [`ModuleHost::render_view`] and [`ModuleHost::view_action`] draw one and hand it what people
+//!   did with its controls, every document checked and stripped of secrets. Modules ask for a view
+//!   to be drawn again through the [`ViewRefreshSink`] Bruk's window sets, and read what the window
+//!   shows, behind the `workspace_read` capability, from the source it sets
+//!   ([`ModuleHost::set_workspace`]).
 //! - **Everything else an agent does** (status, settings pages, installs) goes through the host
 //!   too, to the module that provides it.
 //!
@@ -87,6 +93,9 @@ mod steps_tests;
 mod storage;
 #[cfg(test)]
 mod tests;
+mod views;
+#[cfg(test)]
+mod views_tests;
 mod workspace;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -113,6 +122,7 @@ pub use slot::{
     HOST_START_LIMIT, HostStart, HostState, HostWaitError, ModuleHostSlot, STARTING_AGENTS,
 };
 pub use steps::{StepRunRequest, StepTypeInfo};
+pub use views::{ModuleViews, ViewRefreshSink};
 pub use workspace::ReadOnlyCheck;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

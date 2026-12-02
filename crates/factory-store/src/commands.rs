@@ -7,7 +7,8 @@
 //! when none of Bruk's own commands ([`BUILTIN_SHORTCUTS`]) and no module loaded earlier uses it;
 //! one that is ignored is logged. Each item shows where its `when` holds for what the window shows
 //! ([`command_context`]), and a command runs on a worker thread, once at a time, saying what it
-//! did, or why it failed, in the status line.
+//! did, or why it failed, in the status line. A status bar item may open one of its module's
+//! views in a popover instead ([`crate::module_views`]).
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -175,6 +176,8 @@ pub struct ModuleStatusItem {
     pub icon: Option<IconRef>,
     /// The command pressing it runs, while that command applies.
     pub command: Option<String>,
+    /// The view pressing it opens in a popover: its id, and its title.
+    pub view: Option<(String, String)>,
 }
 
 #[derive(Clone, Default)]
@@ -452,6 +455,12 @@ pub fn module_statusbar_items() -> Vec<ModuleStatusItem> {
                             .as_ref()
                             .map(|command| command_ref(&module.module_id, command))
                             .filter(|reference| command_applies(&s.commands, reference, context)),
+                        view: item.view.as_ref().map(|view| {
+                            let title = module
+                                .view(view.as_str())
+                                .map_or_else(|| view.to_string(), |found| found.title.clone());
+                            (view.to_string(), title)
+                        }),
                     })
             })
             .collect()
@@ -492,6 +501,7 @@ pub fn run_module_command(reference: &str, source: CommandSource) {
         return;
     }
     let request = CommandRequest::new(id, source, context);
+    crate::workspace_read::capture_window();
     let title = command.title.clone();
     let reference = command.reference.clone();
     run_in_background(
@@ -536,6 +546,7 @@ pub(crate) fn refresh_module_commands() {
     let HostState::Ready(host) = module_host_slot().state() else {
         return;
     };
+    crate::module_views::refresh_module_views();
     let chrome = host.chrome();
     if state().with_untracked(|s| s.chrome != chrome) {
         let commands = resolve_commands(&chrome);
@@ -591,6 +602,7 @@ mod tests {
             menu_items: Vec::new(),
             toolbar_items: Vec::new(),
             statusbar_items: Vec::new(),
+            views: Vec::new(),
         }
     }
 

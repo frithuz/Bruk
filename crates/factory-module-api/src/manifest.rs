@@ -6,11 +6,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     API_VERSION, AgentProviderId, ApiVersion, CommandId, IssueSourceId, ModuleId, StepTypeId,
+    ViewId,
     commands::{
         CommandContribution, MenuItemContribution, StatusBarItemContribution,
         ToolbarItemContribution,
     },
     definitions::{DefinitionKind, DefinitionsManifest, is_definition_id},
+    views::ViewContribution,
 };
 
 /// A host resource a module asks for in its manifest. Built-in modules declare these too, and
@@ -51,6 +53,10 @@ pub enum Capability {
     /// and read the secrets people picked for it from Bruk's
     /// ([`SecretsService`](crate::services::SecretsService)).
     Secrets,
+    /// Read what Bruk's window shows: the selected project, the run open in the run view, its
+    /// selected step, a step's output and the run's changes
+    /// ([`WorkspaceReadService`](crate::services::WorkspaceReadService)). Since API 0.3.
+    WorkspaceRead,
 }
 
 impl Capability {
@@ -89,6 +95,7 @@ impl Capability {
             Self::AgentEnvironment => "agent_environment",
             Self::Notifications => "notifications",
             Self::Secrets => "secrets",
+            Self::WorkspaceRead => "workspace_read",
         }
     }
 
@@ -115,6 +122,7 @@ impl Capability {
                 (Self::AgentEnvironment, CapabilityRequest::AgentEnvironment) => true,
                 (Self::Notifications, CapabilityRequest::Notifications) => true,
                 (Self::Secrets, CapabilityRequest::Secrets) => true,
+                (Self::WorkspaceRead, CapabilityRequest::WorkspaceRead) => true,
                 _ => false,
             })
     }
@@ -132,6 +140,7 @@ pub enum CapabilityRequest<'a> {
     AgentEnvironment,
     Notifications,
     Secrets,
+    WorkspaceRead,
 }
 
 impl CapabilityRequest<'_> {
@@ -148,6 +157,7 @@ impl CapabilityRequest<'_> {
             Self::AgentEnvironment => "the `agent_environment` capability".to_owned(),
             Self::Notifications => "the `notifications` capability".to_owned(),
             Self::Secrets => "the `secrets` capability".to_owned(),
+            Self::WorkspaceRead => "the `workspace_read` capability".to_owned(),
         }
     }
 }
@@ -267,6 +277,16 @@ impl ModuleManifest {
         self
     }
 
+    /// Lists a view the module contributes, which the
+    /// [`ViewProvider`](crate::views::ViewProvider) that
+    /// [`Module::view_provider`](crate::Module::view_provider) returns draws. A view shows where
+    /// the module puts it (a status bar item's popover, say).
+    #[must_use]
+    pub fn with_view(mut self, view: ViewContribution) -> Self {
+        self.contributions.views.push(view);
+        self
+    }
+
     /// Whether the manifest's capabilities cover `request`.
     pub fn grants(&self, request: CapabilityRequest<'_>) -> bool {
         Capability::granted(&self.capabilities, request)
@@ -332,6 +352,7 @@ impl ModuleManifest {
             }
         }
         crate::commands::validate(&self.id, &self.contributions)?;
+        crate::views::validate(&self.id, &self.contributions)?;
         for capability in &self.capabilities {
             if let Capability::Network { hosts } = capability
                 && let Some(host) = hosts.iter().find(|host| !is_host_name(host))
@@ -369,8 +390,8 @@ fn is_host_name(host: &str) -> bool {
 ///
 /// Version 0.1 had one point, `agent.provider`; version 0.2 adds `settings.pane`,
 /// `definitions`, `issues.backend` and `step.type`; version 0.3 adds `command`, `menu.item`,
-/// `toolbar.item` and `statusbar.item`. Later API versions add fields here, each defaulting to
-/// empty, so older manifests stay valid.
+/// `toolbar.item`, `statusbar.item` and the views they and later points show. Later API versions
+/// add fields here, each defaulting to empty, so older manifests stay valid.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -413,9 +434,15 @@ pub struct ContributionManifest {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub toolbar_items: Vec<ToolbarItemContribution>,
     /// Short texts in the window's footer bar (`statusbar.item`), each running one of the
-    /// module's commands when pressed, if it has one. Since API 0.3.
+    /// module's commands, or opening one of its views in a popover, when pressed. Since API 0.3.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub statusbar_items: Vec<StatusBarItemContribution>,
+    /// The module's views: declarative [`ViewDocument`](crate::views::ViewDocument)s the
+    /// [`ViewProvider`](crate::views::ViewProvider) that
+    /// [`Module::view_provider`](crate::Module::view_provider) returns draws, shown where the
+    /// module's other contributions put them. See [`views`](crate::views). Since API 0.3.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<ViewContribution>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -434,6 +461,7 @@ impl ContributionManifest {
             && self.issue_sources.is_empty()
             && self.step_types.is_empty()
             && !self.has_chrome()
+            && self.views.is_empty()
     }
 
     /// Whether the module contributes commands, menu items, toolbar items or status bar items.
@@ -449,6 +477,11 @@ impl ContributionManifest {
         self.commands
             .iter()
             .find(|command| command.id.as_str() == id)
+    }
+
+    /// The view `id`, when the module lists it.
+    pub fn view(&self, id: &str) -> Option<&ViewContribution> {
+        self.views.iter().find(|view| view.id.as_str() == id)
     }
 }
 
@@ -522,6 +555,20 @@ pub enum ManifestError {
         module: ModuleId,
         item: String,
         message: String,
+    },
+    /// A view the manifest lists that isn't right.
+    #[error("module `{module}`: its view `{view}` {message}")]
+    InvalidView {
+        module: ModuleId,
+        view: ViewId,
+        message: String,
+    },
+    #[error("module `{module}`: its {item} opens the view `{view}`, which it doesn't list")]
+    UnknownView {
+        module: ModuleId,
+        /// The item, as people would name it (`"status bar item `deploys`"`).
+        item: String,
+        view: ViewId,
     },
 }
 

@@ -7,10 +7,11 @@ use factory_module_api::{
     CancelToken, Capability, CapabilityRequest, ModuleError, ModuleId, ProgressSink,
     secret::{SecretEnv, SecretString},
     services::{
-        DownloadOutcome, DownloadRequest, EnvironmentService, HttpError, HttpRequest, HttpResponse,
-        HttpService, Notification, NotificationService, PipedProcess, ProcessError, ProcessOutput,
-        ProcessService, ProcessSpec, SecretsService, SessionEnvToken, SettingsScope, SettingsStore,
-        StorageError, StorageService,
+        DiffSnapshot, DownloadOutcome, DownloadRequest, EnvironmentService, HttpError, HttpRequest,
+        HttpResponse, HttpService, Notification, NotificationService, PipedProcess, ProcessError,
+        ProcessOutput, ProcessService, ProcessSpec, ProjectSnapshot, RunSnapshot, SecretsService,
+        SessionEnvToken, SettingsScope, SettingsStore, StepOutput, StepSnapshot, StorageError,
+        StorageService, WorkspaceReadService,
     },
     settings::SettingsMap,
 };
@@ -214,5 +215,42 @@ impl<T: SecretsService> SecretsService for Gated<T> {
             .check(CapabilityRequest::Secrets)
             .map_err(ModuleError::denied)?;
         self.inner.get_picked(reference)
+    }
+}
+
+impl<T: WorkspaceReadService> WorkspaceReadService for Gated<T> {
+    fn selected_project(&self) -> Result<Option<ProjectSnapshot>, ModuleError> {
+        self.gate
+            .check(CapabilityRequest::WorkspaceRead)
+            .map_err(ModuleError::denied)?;
+        self.inner.selected_project()
+    }
+
+    fn active_run(&self) -> Result<Option<RunSnapshot>, ModuleError> {
+        self.gate
+            .check(CapabilityRequest::WorkspaceRead)
+            .map_err(ModuleError::denied)?;
+        self.inner.active_run()
+    }
+
+    fn selected_step(&self) -> Result<Option<StepSnapshot>, ModuleError> {
+        self.gate
+            .check(CapabilityRequest::WorkspaceRead)
+            .map_err(ModuleError::denied)?;
+        self.inner.selected_step()
+    }
+
+    fn step_output(&self, step: usize) -> Result<Option<StepOutput>, ModuleError> {
+        self.gate
+            .check(CapabilityRequest::WorkspaceRead)
+            .map_err(ModuleError::denied)?;
+        self.inner.step_output(step)
+    }
+
+    fn run_diff(&self) -> Result<Option<DiffSnapshot>, ModuleError> {
+        self.gate
+            .check(CapabilityRequest::WorkspaceRead)
+            .map_err(ModuleError::denied)?;
+        self.inner.run_diff()
     }
 }

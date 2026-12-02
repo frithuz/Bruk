@@ -9,11 +9,16 @@
 //! - [`TempStorageService`]: real folders under a temporary directory, laid out like Bruk's.
 //! - [`MemorySettingsStore`], [`FakeEnvironmentService`], [`MemoryLogService`],
 //!   [`MemoryNotificationService`] and [`MemorySecretsService`].
+//! - [`MemoryWorkspace`]: what Bruk's window shows (a selected project, an open run, its steps,
+//!   output and changes), as the test sets it.
+//! - [`RecordingUiRefresh`]: records the views the module asks Bruk to draw again.
 //!
 //! [`TestHost::for_module`] also enforces the module's declared capabilities the way Bruk does, so
 //! a test fails when the manifest forgets one. [`RecordingSessionCallbacks`] collects a session's
 //! events and answers its permission requests with a policy the test chooses, and
-//! [`RecordingStepLog`] keeps what a workflow step type logs.
+//! [`RecordingStepLog`] keeps what a workflow step type logs. [`TestHost::render_view`] and
+//! [`TestHost::view_action`] call a module's views as Bruk does, checking every document it
+//! returns.
 //!
 //! [`ProcessSpec`]: crate::services::ProcessSpec
 
@@ -28,6 +33,8 @@ mod secrets;
 mod settings;
 mod steps;
 mod storage;
+mod ui_refresh;
+mod workspace;
 
 use std::{
     collections::BTreeSet,
@@ -45,13 +52,48 @@ pub use secrets::MemorySecretsService;
 pub use settings::MemorySettingsStore;
 pub use steps::RecordingStepLog;
 pub use storage::TempStorageService;
+pub use ui_refresh::RecordingUiRefresh;
+pub use workspace::MemoryWorkspace;
 
 use self::gate::{Gate, Gated};
 use crate::{
-    Capability, HostInfo, HostServices, Module, ModuleContext, ModuleError, ModuleId,
-    agent::AgentProvider, commands::CommandHandler, issues::IssueSourceProvider,
+    Capability, HostInfo, HostServices, Module, ModuleContext, ModuleError, ModuleId, ViewId,
+    agent::AgentProvider,
+    commands::{CommandContext, CommandHandler},
+    issues::IssueSourceProvider,
     steps::WorkflowStepHandler,
+    views::{ViewAction, ViewActionOutcome, ViewDocument, ViewProvider, ViewRequest},
 };
+
+/// The view provider `module` returns, checked against its manifest: one exactly when it lists
+/// views.
+fn check_view_provider(module: &dyn Module) -> Result<Option<Arc<dyn ViewProvider>>, ModuleError> {
+    let manifest = module.manifest();
+    let provider = module.view_provider();
+    match (manifest.contributions.views.is_empty(), provider.is_some()) {
+        (false, false) => Err(ModuleError::InvalidManifest {
+            message: format!(
+                "module `{}` lists views but doesn't return a view provider",
+                manifest.id
+            ),
+        }),
+        (true, true) => Err(ModuleError::InvalidManifest {
+            message: format!(
+                "module `{}` returns a view provider, but its manifest lists no views",
+                manifest.id
+            ),
+        }),
+        _ => Ok(provider),
+    }
+}
+
+/// `document` once Bruk would draw it, or why it wouldn't.
+fn checked_document(view: &ViewId, document: ViewDocument) -> Result<ViewDocument, ModuleError> {
+    document.validate().map_err(|err| {
+        ModuleError::other(format!("the view `{view}` isn't one Bruk can draw: {err}"))
+    })?;
+    Ok(document)
+}
 
 /// The command handler `module` returns, checked against its manifest: one exactly when it lists
 /// commands.
@@ -177,6 +219,8 @@ pub struct TestHost {
     log: Arc<MemoryLogService>,
     notifications: Arc<MemoryNotificationService>,
     secrets: Arc<MemorySecretsService>,
+    workspace: Arc<MemoryWorkspace>,
+    ui_refresh: Arc<RecordingUiRefresh>,
 }
 
 impl TestHost {
@@ -201,13 +245,19 @@ impl TestHost {
             log: Arc::new(MemoryLogService::new()),
             notifications: Arc::new(MemoryNotificationService::new()),
             secrets: Arc::new(MemorySecretsService::new()),
+            workspace: Arc::new(MemoryWorkspace::new()),
+            ui_refresh: Arc::new(RecordingUiRefresh::new()),
         }
     }
 
-    /// A host for `module` that grants exactly the capabilities in its manifest.
+    /// A host for `module` that grants exactly the capabilities in its manifest, and refuses to
+    /// draw again views it doesn't list.
     pub fn for_module(module: &dyn Module, temp_root: impl AsRef<Path>) -> Self {
         let manifest = module.manifest();
-        Self::new(manifest.id, temp_root).with_capabilities(manifest.capabilities)
+        let host = Self::new(manifest.id, temp_root).with_capabilities(manifest.capabilities);
+        host.ui_refresh
+            .only(manifest.contributions.views.into_iter().map(|view| view.id));
+        host
     }
 
     /// Grants only `capabilities`; service calls they don't cover are refused, as in Bruk.
@@ -238,7 +288,9 @@ impl TestHost {
                 self.notifications.clone(),
                 gate.clone(),
             )))
-            .with_secrets(Arc::new(Gated::new(self.secrets.clone(), gate)));
+            .with_secrets(Arc::new(Gated::new(self.secrets.clone(), gate.clone())))
+            .with_workspace(Arc::new(Gated::new(self.workspace.clone(), gate)))
+            .with_ui_refresh(self.ui_refresh.clone());
         ModuleContext::new(self.module_id.clone(), self.host_info.clone(), services)
     }
 
@@ -248,8 +300,9 @@ impl TestHost {
     /// settings pane, that the definitions it returns are exactly the ones its manifest lists
     /// ([`DefinitionsManifest::check`](crate::definitions::DefinitionsManifest::check)), that the
     /// issue sources it returns are exactly the ones its manifest lists, that the step types it
-    /// returns are too, each with a valid descriptor and a form that fits it, and that it returns a
-    /// command handler exactly when its manifest lists commands.
+    /// returns are too, each with a valid descriptor and a form that fits it, that it returns a
+    /// command handler exactly when its manifest lists commands, and a view provider exactly when
+    /// it lists views.
     pub fn load(&self, module: &dyn Module) -> Result<Vec<Arc<dyn AgentProvider>>, ModuleError> {
         let manifest = module.manifest();
         manifest.validate()?;
@@ -326,6 +379,7 @@ impl TestHost {
         check_issue_sources(module)?;
         check_step_types(module, &self.context())?;
         check_command_handler(module)?;
+        check_view_provider(module)?;
         Ok(providers)
     }
 
@@ -360,6 +414,53 @@ impl TestHost {
         module: &dyn Module,
     ) -> Result<Option<Arc<dyn CommandHandler>>, ModuleError> {
         check_command_handler(module)
+    }
+
+    /// The view provider `module` returns, checked as [`TestHost::load`] checks it (one exactly
+    /// when its manifest lists views); `None` when it lists none. Doesn't call [`Module::init`].
+    pub fn view_provider(
+        &self,
+        module: &dyn Module,
+    ) -> Result<Option<Arc<dyn ViewProvider>>, ModuleError> {
+        check_view_provider(module)
+    }
+
+    /// Asks `provider` for the view `view` as Bruk does, with what the window shows in
+    /// `context`, and checks the document it returns ([`ViewDocument::validate`]): a document
+    /// Bruk wouldn't draw is an error.
+    pub fn render_view(
+        &self,
+        provider: &dyn ViewProvider,
+        view: ViewId,
+        context: CommandContext,
+    ) -> Result<ViewDocument, ModuleError> {
+        let request = ViewRequest::new(view.clone(), context);
+        let document = provider.render_view(&self.context(), &request)?;
+        checked_document(&view, document)
+    }
+
+    /// Uses a control of the view `shown` as people would: checks the action against `shown`
+    /// ([`ViewDocument::check_action`]), calls [`ViewProvider::on_view_action`], and gives what
+    /// Bruk would show next, its document always there (asked for again with
+    /// [`ViewProvider::render_view`] when the module didn't return one) and checked.
+    pub fn view_action(
+        &self,
+        provider: &dyn ViewProvider,
+        shown: &ViewDocument,
+        action: ViewAction,
+    ) -> Result<ViewActionOutcome, ModuleError> {
+        shown
+            .check_action(&action)
+            .map_err(|err| ModuleError::invalid_input(err.to_string()))?;
+        let view = action.view_id.clone();
+        let context = action.context.clone();
+        let mut outcome = provider.on_view_action(&self.context(), action)?;
+        let document = match outcome.document.take() {
+            Some(document) => checked_document(&view, document)?,
+            None => self.render_view(provider, view, context)?,
+        };
+        outcome.document = Some(document);
+        Ok(outcome)
     }
 
     /// The module's folder, `<temp_root>/modules/<module id>/`.
@@ -397,5 +498,13 @@ impl TestHost {
 
     pub fn secrets(&self) -> &MemorySecretsService {
         &self.secrets
+    }
+
+    pub fn workspace(&self) -> &MemoryWorkspace {
+        &self.workspace
+    }
+
+    pub fn ui_refresh(&self) -> &RecordingUiRefresh {
+        &self.ui_refresh
     }
 }

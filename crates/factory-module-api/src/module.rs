@@ -10,6 +10,7 @@ use crate::{
     issues::IssueSourceProvider,
     settings::{FieldProblem, SettingActionOutcome, SettingsMap, SettingsSchema},
     steps::WorkflowStepHandler,
+    views::ViewProvider,
 };
 
 /// A Bruk module.
@@ -24,8 +25,8 @@ use crate::{
 ///    if the module needs host services later.
 /// 3. One method per contribution point, such as [`Module::agent_providers`],
 ///    [`Module::settings_handler`], [`Module::definitions`], [`Module::issue_sources`] and
-///    [`Module::step_handlers`] and [`Module::command_handler`]. What they return has to match
-///    [`ModuleManifest::contributions`].
+///    [`Module::step_handlers`], [`Module::command_handler`] and [`Module::view_provider`]. What
+///    they return has to match [`ModuleManifest::contributions`].
 /// 4. [`Module::shutdown`], once, when the module is turned off or Bruk quits, after every
 ///    session it opened has been closed.
 ///
@@ -88,6 +89,13 @@ pub trait Module: Send + Sync {
     /// menu items, toolbar items and status bar items run them too. See
     /// [`commands`](crate::commands). Since API 0.3.
     fn command_handler(&self) -> Option<Arc<dyn CommandHandler>> {
+        None
+    }
+
+    /// What draws the module's views and handles their controls: `Some` exactly when
+    /// [`ContributionManifest::views`](crate::ContributionManifest::views) lists some. See
+    /// [`views`](crate::views). Since API 0.3.
+    fn view_provider(&self) -> Option<Arc<dyn ViewProvider>> {
         None
     }
 }
