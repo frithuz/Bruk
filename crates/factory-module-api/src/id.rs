@@ -175,6 +175,23 @@ id_type! {
     StepTypeId
 }
 
+id_type! {
+    /// Identifies a command (`command`) within its module, such as `sync-status`. Bruk names it
+    /// `<module id>/<command id>` ([`command_ref`](crate::commands::command_ref)), so two
+    /// modules may use the same id.
+    CommandId
+}
+
+id_type! {
+    /// Identifies a toolbar item (`toolbar.item`) within its module.
+    ToolbarItemId
+}
+
+id_type! {
+    /// Identifies a status bar item (`statusbar.item`) within its module.
+    StatusBarItemId
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

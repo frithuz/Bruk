@@ -272,6 +272,7 @@ fn header_actions_cluster() -> impl IntoElement {
                         .text_color(palette::nav_active_fg()),
                 ),
         )
+        .child(factory_ui_common::module_chrome::module_toolbar_items())
 }
 
 // --- Main Three-Pane Layout -------------------------------------------------------------

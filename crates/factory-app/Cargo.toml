@@ -21,10 +21,12 @@ factory-flags.workspace = true
 factory-fonts.workspace = true
 factory-github.workspace = true
 factory-logging.workspace = true
+factory-module-api.workspace = true
 factory-storage.workspace = true
 factory-store.workspace = true
 factory-types.workspace = true
 factory-ui-chat.workspace = true
+factory-ui-common.workspace = true
 factory-ui-kit.workspace = true
 factory-ui-ops.workspace = true
 factory-ui-preferences.workspace = true
@@ -37,7 +39,6 @@ nsh-core.workspace = true
 [dev-dependencies]
 factory-core.workspace = true
 factory-flags = { workspace = true, features = ["test-override"] }
-factory-module-api.workspace = true
 nsh-engine.workspace = true
 nsh-testing.workspace = true
 serde_json.workspace = true

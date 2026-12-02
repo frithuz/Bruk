@@ -22,7 +22,6 @@ pub fn workflow_run_view() -> impl IntoElement {
     let attempt_details_open = signal(false);
     let toggled_tool_cards = signal(BTreeSet::<(usize, usize)>::new());
     let collapsed_diff_files = signal(BTreeSet::<String>::new());
-    let command_query = signal(String::new());
 
     view()
         .flex_1()
@@ -35,9 +34,6 @@ pub fn workflow_run_view() -> impl IntoElement {
                 .flex_1()
                 .min_w(px(0.0))
                 .min_h(px(0.0))
-                .child(when(store::workflow_run_command_palette_open, move || {
-                    command_palette_bar(command_query)
-                }))
                 .child(scroll().flex_1().min_h(px(0.0)).child(dynamic(move || {
                     let run = store::active_workflow_run();
                     if run.is_empty() {
@@ -163,114 +159,6 @@ fn workflow_run_empty_state(run: &WorkflowRunViewData) -> impl IntoElement {
                         ),
                 ),
         )
-}
-
-// --- Command Palette Inline Sheet -------------------------------------------------------
-
-fn command_palette_bar(query: Signal<String>) -> impl IntoElement {
-    view()
-        .mx(px(22.0))
-        .mt(px(12.0))
-        .p(px(12.0))
-        .rounded(px(10.0))
-        .border_1()
-        .border_color(palette::card_selected_border())
-        .bg(palette::card_bg())
-        .gap(px(8.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(icons::search(palette::text_muted()))
-                .child(
-                    input()
-                        .test_id("wf-run-command-input")
-                        .value(move || query.get())
-                        .on_change(move |value: &str| query.set(value.to_owned()))
-                        .placeholder("Type a command or jump to a tab…")
-                        .flex_1()
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .bg(palette::subtle_surface_bg())
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    button()
-                        .accessibility_label("Close Command Palette")
-                        .on_press(|| store::set_workflow_run_command_palette_open(false))
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .child(
-                            text("Esc")
-                                .text_size(px(11.0))
-                                .text_color(palette::text_muted()),
-                        ),
-                ),
-        )
-        .child(dynamic(move || {
-            let filter = query.get().trim().to_ascii_lowercase();
-            let mut commands: Vec<(&str, &str, fn())> = vec![
-                ("Switch to Output tab", "⌘1", || {
-                    store::set_workflow_run_tab(RunDetailTab::Output);
-                    store::set_workflow_run_command_palette_open(false);
-                }),
-                ("Switch to Diff tab", "⌘2", || {
-                    store::set_workflow_run_tab(RunDetailTab::Diff);
-                    store::set_workflow_run_command_palette_open(false);
-                }),
-                ("Switch to Coverage tab", "⌘4", || {
-                    store::set_workflow_run_tab(RunDetailTab::Coverage);
-                    store::set_workflow_run_command_palette_open(false);
-                }),
-            ];
-            if factory_flags::run_pause() {
-                commands.push(("Pause or Resume Run", "⌘.", || {
-                    store::toggle_pause_workflow_run();
-                    store::set_workflow_run_command_palette_open(false);
-                }));
-            }
-            commands.push(("Toggle Step Inspector", "⌥⌘I", || {
-                store::toggle_workflow_run_inspector();
-                store::set_workflow_run_command_palette_open(false);
-            }));
-
-            let mut list = view().flex_row().flex_wrap().gap(px(6.0));
-            for (label, shortcut, action) in commands {
-                if !filter.is_empty() && !label.to_ascii_lowercase().contains(&filter) {
-                    continue;
-                }
-                list = list.child(
-                    button()
-                        .on_press(action)
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            text(label)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::text_primary()),
-                        )
-                        .child(
-                            text(shortcut)
-                                .text_size(px(11.0))
-                                .text_color(palette::text_muted()),
-                        ),
-                );
-            }
-            list
-        }))
 }
 
 // --- Run Header & Pipeline Strip --------------------------------------------------------

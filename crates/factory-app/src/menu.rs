@@ -5,7 +5,11 @@
 //! actions; unimplemented commands remain visible as disabled entries matching
 //! the reference menu specification.
 
+use std::collections::BTreeMap;
+
 use factory_config::{PreferencesTab, ProjectSettingsTab};
+use factory_module_api::commands::{CommandSource, ModuleMenu};
+use factory_store::ModuleMenuEntry;
 use factory_types::{ProjectId, RunStatus};
 use factory_workflows::{RunDetailTab, RunExecutionState, StepTypeKind};
 use nsh_core::{
@@ -23,29 +27,32 @@ use crate::store;
 /// Inline SVG puzzle-piece template icon for "From modules" section headers.
 const MODULES_ICON_URI: &str = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyMCAyMCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJibGFjayIgc3Ryb2tlLXdpZHRoPSIxLjUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBhdGggZD0iTTcuNSA0LjJhMS43IDEuNyAwIDAgMSAzLjQgMGgzLjNhMS4zIDEuMyAwIDAgMSAxLjMgMS4zdjMuM2ExLjcgMS43IDAgMCAxIDAgMy40djMuM2ExLjMgMS4zIDAgMCAxLTEuMyAxLjNINS41YTEuMyAxLjMgMCAwIDEtMS4zLTEuM1Y1LjVhMS4zIDEuMyAwIDAgMSAxLjMtMS4zaDJaIi8+PC9zdmc+";
 
-/// Minimal reactive slice of application state that affects the menu bar.
+/// Minimal reactive slice of application state that affects the menu bar (and the command
+/// palette's list of Bruk's own commands).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct MenuSnapshot {
-    demo_mode: bool,
-    sidebar_visible: bool,
-    is_full_screen: bool,
-    recent_projects: Vec<(ProjectId, String)>,
-    has_selected_project: bool,
-    on_work_queue: bool,
-    on_workflows: bool,
-    on_workflow_editor: bool,
-    on_workflow_run: bool,
-    inspector_visible: bool,
-    has_queued_issues: bool,
-    can_pause_run: bool,
-    workflow_run_paused: bool,
-    can_stop_run: bool,
-    can_approve_step: bool,
-    has_projects: bool,
-    updater_state: crate::updater::UpdaterState,
+pub(crate) struct MenuSnapshot {
+    pub(crate) demo_mode: bool,
+    pub(crate) sidebar_visible: bool,
+    pub(crate) is_full_screen: bool,
+    pub(crate) recent_projects: Vec<(ProjectId, String)>,
+    pub(crate) has_selected_project: bool,
+    pub(crate) on_work_queue: bool,
+    pub(crate) on_workflows: bool,
+    pub(crate) on_workflow_editor: bool,
+    pub(crate) on_workflow_run: bool,
+    pub(crate) inspector_visible: bool,
+    pub(crate) has_queued_issues: bool,
+    pub(crate) can_pause_run: bool,
+    pub(crate) workflow_run_paused: bool,
+    pub(crate) can_stop_run: bool,
+    pub(crate) can_approve_step: bool,
+    pub(crate) has_projects: bool,
+    pub(crate) updater_state: crate::updater::UpdaterState,
+    /// The modules' items for each menu's *From modules* group.
+    pub(crate) module_menus: BTreeMap<ModuleMenu, Vec<ModuleMenuEntry>>,
 }
 
-fn current_menu_snapshot() -> MenuSnapshot {
+pub(crate) fn current_menu_snapshot() -> MenuSnapshot {
     let demo_mode = store::demo_mode();
     let sidebar_visible = store::sidebar_visible();
     let is_full_screen = main_window()
@@ -109,6 +116,11 @@ fn current_menu_snapshot() -> MenuSnapshot {
         can_approve_step,
         has_projects,
         updater_state: store::updater_state(),
+        module_menus: ModuleMenu::ALL
+            .into_iter()
+            .map(|menu| (menu, store::module_menu_entries(menu)))
+            .filter(|(_, entries)| !entries.is_empty())
+            .collect(),
     }
 }
 
@@ -147,8 +159,7 @@ fn app_menu(snapshot: &MenuSnapshot) -> MenuItem {
             MenuItem::new("Settings…")
                 .shortcut("mod+,")
                 .on_select(store::open_preferences),
-            MenuItem::new("Modules…")
-                .on_select(|| store::open_preferences_tab(PreferencesTab::Modules)),
+            MenuItem::new("Modules…").on_select(open_modules_preferences),
             MenuItem::separator(),
             MenuItem::new("Demo Mode")
                 .checked(snapshot.demo_mode)
@@ -256,90 +267,84 @@ fn view_menu(snapshot: &MenuSnapshot) -> MenuItem {
     };
     let is_full_screen = snapshot.is_full_screen;
 
-    let has_inspector = snapshot.on_work_queue
-        || snapshot.on_workflows
-        || snapshot.on_workflow_editor
-        || snapshot.on_workflow_run;
+    let has_inspector = has_inspector(snapshot);
     let inspector_label = if has_inspector && snapshot.inspector_visible {
         "Hide Inspector"
     } else {
         "Show Inspector"
     };
 
-    MenuItem::submenu(
-        "View",
-        [
-            MenuItem::new(sidebar_label)
-                .shortcut("ctrl+cmd+s")
-                .on_select(store::toggle_sidebar),
-            MenuItem::new(inspector_label)
-                .shortcut("alt+mod+i")
-                .disabled(!has_inspector)
-                .on_select(toggle_active_inspector),
-            MenuItem::new("Command Palette")
-                .shortcut("mod+k")
-                .disabled(!snapshot.on_workflow_run)
-                .on_select(store::toggle_workflow_run_command_palette),
-            MenuItem::separator(),
-            MenuItem::new("Output")
-                .shortcut("mod+1")
-                .disabled(!snapshot.on_workflow_run)
-                .on_select(|| store::set_workflow_run_tab(RunDetailTab::Output)),
-            MenuItem::new("Diff")
-                .shortcut("mod+2")
-                .disabled(!snapshot.on_workflow_run)
-                .on_select(|| store::set_workflow_run_tab(RunDetailTab::Diff)),
-            MenuItem::new("Logs").shortcut("mod+3").disabled(true),
-            MenuItem::separator(),
-            MenuItem::new("Wrap Transcript Lines").disabled(true),
-            // Use `on_select` instead of `MenuRole::ToggleFullScreen` so AppKit's
-            // `windowsMenu` stays attached to the `Window` submenu.
-            MenuItem::new(full_screen_label)
-                .shortcut("ctrl+cmd+f")
-                .on_select(move || toggle_full_screen(is_full_screen)),
-            MenuItem::separator(),
-            from_modules_header(),
-            MenuItem::new("Coverage")
-                .shortcut("mod+4")
-                .disabled(!snapshot.on_workflow_run)
-                .on_select(|| store::set_workflow_run_tab(RunDetailTab::Coverage)),
-        ],
-    )
+    let mut items = vec![
+        MenuItem::new(sidebar_label)
+            .shortcut("ctrl+cmd+s")
+            .on_select(store::toggle_sidebar),
+        MenuItem::new(inspector_label)
+            .shortcut("alt+mod+i")
+            .disabled(!has_inspector)
+            .on_select(toggle_active_inspector),
+        MenuItem::new("Command Palette")
+            .shortcut("mod+k")
+            .on_select(store::toggle_command_palette),
+        MenuItem::separator(),
+        MenuItem::new("Output")
+            .shortcut("mod+1")
+            .disabled(!snapshot.on_workflow_run)
+            .on_select(|| store::set_workflow_run_tab(RunDetailTab::Output)),
+        MenuItem::new("Diff")
+            .shortcut("mod+2")
+            .disabled(!snapshot.on_workflow_run)
+            .on_select(|| store::set_workflow_run_tab(RunDetailTab::Diff)),
+        MenuItem::new("Logs").shortcut("mod+3").disabled(true),
+        MenuItem::separator(),
+        MenuItem::new("Wrap Transcript Lines").disabled(true),
+        // Use `on_select` instead of `MenuRole::ToggleFullScreen` so AppKit's
+        // `windowsMenu` stays attached to the `Window` submenu.
+        MenuItem::new(full_screen_label)
+            .shortcut("ctrl+cmd+f")
+            .on_select(move || toggle_full_screen(is_full_screen)),
+    ];
+    items.extend(from_modules_group(snapshot, ModuleMenu::View));
+    MenuItem::submenu("View", items)
+}
+
+/// Whether the page the window shows has an inspector to show or hide.
+pub(crate) fn has_inspector(snapshot: &MenuSnapshot) -> bool {
+    snapshot.on_work_queue
+        || snapshot.on_workflows
+        || snapshot.on_workflow_editor
+        || snapshot.on_workflow_run
 }
 
 fn project_menu(snapshot: &MenuSnapshot) -> MenuItem {
-    MenuItem::submenu(
-        "Project",
-        [
-            MenuItem::new("Work Queue")
-                .shortcut("mod+0")
-                .disabled(!snapshot.has_projects)
-                .on_select(open_work_queue_window),
-            MenuItem::new("Sync Issues")
-                .shortcut("mod+shift+i")
-                .disabled(!snapshot.has_projects)
-                .on_select(sync_project_issues),
-            MenuItem::new("Issue Source & Intake…")
-                .disabled(!snapshot.has_projects)
-                .on_select(|| {
-                    store::open_project_settings_tab(ProjectSettingsTab::IssuesAndIntake)
-                }),
-            MenuItem::separator(),
-            MenuItem::new("Project Settings…")
-                .shortcut("mod+shift+,")
-                .disabled(!snapshot.has_projects)
-                .on_select(store::open_project_settings),
-            MenuItem::new("Environment Variables…")
-                .disabled(!snapshot.has_projects)
-                .on_select(|| store::open_project_settings_tab(ProjectSettingsTab::Environment)),
-            MenuItem::new("Show in Finder")
-                .shortcut("alt+mod+o")
-                .disabled(!snapshot.has_selected_project)
-                .on_select(reveal_selected_project_in_finder),
-            MenuItem::separator(),
-            MenuItem::new("Archive Project…").disabled(true),
-        ],
-    )
+    let mut items = vec![
+        MenuItem::new("Work Queue")
+            .shortcut("mod+0")
+            .disabled(!snapshot.has_projects)
+            .on_select(open_work_queue_window),
+        MenuItem::new("Sync Issues")
+            .shortcut("mod+shift+i")
+            .disabled(!snapshot.has_projects)
+            .on_select(sync_project_issues),
+        MenuItem::new("Issue Source & Intake…")
+            .disabled(!snapshot.has_projects)
+            .on_select(|| store::open_project_settings_tab(ProjectSettingsTab::IssuesAndIntake)),
+        MenuItem::separator(),
+        MenuItem::new("Project Settings…")
+            .shortcut("mod+shift+,")
+            .disabled(!snapshot.has_projects)
+            .on_select(store::open_project_settings),
+        MenuItem::new("Environment Variables…")
+            .disabled(!snapshot.has_projects)
+            .on_select(|| store::open_project_settings_tab(ProjectSettingsTab::Environment)),
+        MenuItem::new("Show in Finder")
+            .shortcut("alt+mod+o")
+            .disabled(!snapshot.has_selected_project)
+            .on_select(reveal_selected_project_in_finder),
+        MenuItem::separator(),
+        MenuItem::new("Archive Project…").disabled(true),
+    ];
+    items.extend(from_modules_group(snapshot, ModuleMenu::Project));
+    MenuItem::submenu("Project", items)
 }
 
 fn workflow_menu(snapshot: &MenuSnapshot) -> MenuItem {
@@ -365,14 +370,10 @@ fn workflow_menu(snapshot: &MenuSnapshot) -> MenuItem {
                 .on_select(store::duplicate_selected_overview_workflow),
         );
     }
-    items.extend([
-        MenuItem::new("Version History…")
-            .disabled(!snapshot.on_workflow_editor)
-            .on_select(store::toggle_workflow_editor_history),
-        MenuItem::separator(),
-        from_modules_header(),
-        MenuItem::new("Post Update to Chat").disabled(true),
-    ]);
+    items.extend([MenuItem::new("Version History…")
+        .disabled(!snapshot.on_workflow_editor)
+        .on_select(store::toggle_workflow_editor_history)]);
+    items.extend(from_modules_group(snapshot, ModuleMenu::Workflow));
     MenuItem::submenu("Workflow", items)
 }
 
@@ -423,10 +424,8 @@ fn run_menu(snapshot: &MenuSnapshot) -> MenuItem {
             .shortcut("mod+y")
             .disabled(!snapshot.has_projects)
             .on_select(open_run_history),
-        MenuItem::separator(),
-        from_modules_header(),
-        MenuItem::new("Set Run Budget…").disabled(true),
     ]);
+    items.extend(from_modules_group(snapshot, ModuleMenu::Run));
     MenuItem::submenu("Run", items)
 }
 
@@ -480,6 +479,27 @@ fn from_modules_header() -> MenuItem {
         .disabled(true)
 }
 
+/// The *From modules* group at the bottom of `menu`: the items modules that are on add to it,
+/// under a header, each running its module's command; nothing when there are none. Modules can't
+/// add items anywhere else.
+fn from_modules_group(snapshot: &MenuSnapshot, menu: ModuleMenu) -> Vec<MenuItem> {
+    let Some(entries) = snapshot.module_menus.get(&menu).filter(|e| !e.is_empty()) else {
+        return Vec::new();
+    };
+    let mut items = vec![MenuItem::separator(), from_modules_header()];
+    for entry in entries {
+        let reference = entry.reference.clone();
+        let mut item = MenuItem::new(entry.title.clone())
+            .disabled(!entry.enabled)
+            .on_select(move || store::run_module_command(&reference, CommandSource::Menu));
+        if let Some(shortcut) = &entry.shortcut {
+            item = item.shortcut(shortcut.as_str());
+        }
+        items.push(item);
+    }
+    items
+}
+
 fn update_menu_item(state: &crate::updater::UpdaterState) -> MenuItem {
     use crate::updater::UpdaterState;
     match state {
@@ -521,12 +541,16 @@ fn update_menu_item(state: &crate::updater::UpdaterState) -> MenuItem {
 
 // --- Menu Action Handlers ---------------------------------------------------------------
 
-fn open_new_project() {
+pub(crate) fn open_modules_preferences() {
+    store::open_preferences_tab(PreferencesTab::Modules);
+}
+
+pub(crate) fn open_new_project() {
     store::open_register_project();
     main_window().focus();
 }
 
-fn open_project_dialog() {
+pub(crate) fn open_project_dialog() {
     let mut dialog = OpenDialog::folders()
         .title("Open Project Folder")
         .button_label("Open Project");
@@ -577,17 +601,17 @@ fn reveal_selected_project_in_finder() {
     });
 }
 
-fn open_run_history() {
+pub(crate) fn open_run_history() {
     store::open_workspace();
     main_window().focus();
 }
 
-fn open_dashboard_window() {
+pub(crate) fn open_dashboard_window() {
     store::open_dashboard();
     main_window().focus();
 }
 
-fn open_inbox_window() {
+pub(crate) fn open_inbox_window() {
     store::open_inbox();
 }
 
@@ -596,18 +620,18 @@ fn open_machines_window() {
     main_window().focus();
 }
 
-fn open_work_queue_window() {
+pub(crate) fn open_work_queue_window() {
     store::open_work_queue();
     main_window().focus();
 }
 
-fn sync_project_issues() {
+pub(crate) fn sync_project_issues() {
     store::open_work_queue();
     store::sync_work_queue();
     main_window().focus();
 }
 
-fn open_ad_hoc_run() {
+pub(crate) fn open_ad_hoc_run() {
     if store::active_view() == store::ActiveView::WorkflowEditor {
         store::set_workflow_editor_ad_hoc_open(true);
     } else {
@@ -616,12 +640,12 @@ fn open_ad_hoc_run() {
     main_window().focus();
 }
 
-fn open_new_workflow() {
+pub(crate) fn open_new_workflow() {
     store::open_new_workflow_drawer();
     main_window().focus();
 }
 
-fn open_new_chat() {
+pub(crate) fn open_new_chat() {
     store::start_new_chat();
     main_window().focus();
 }
@@ -631,7 +655,7 @@ fn open_import_workflow() {
     main_window().focus();
 }
 
-fn edit_active_workflow() {
+pub(crate) fn edit_active_workflow() {
     if store::active_view() == store::ActiveView::Workflows {
         store::open_workflow_editor_for_selected_overview();
     } else {
@@ -639,7 +663,7 @@ fn edit_active_workflow() {
     }
 }
 
-fn toggle_active_inspector() {
+pub(crate) fn toggle_active_inspector() {
     match store::active_view() {
         store::ActiveView::WorkflowRun => store::toggle_workflow_run_inspector(),
         store::ActiveView::WorkflowEditor => store::toggle_workflow_editor_inspector(),
@@ -649,7 +673,7 @@ fn toggle_active_inspector() {
     }
 }
 
-fn stop_active_run() {
+pub(crate) fn stop_active_run() {
     if store::active_view() == store::ActiveView::WorkflowRun {
         store::stop_workflow_run();
     } else {
@@ -657,7 +681,7 @@ fn stop_active_run() {
     }
 }
 
-fn approve_active_step() {
+pub(crate) fn approve_active_step() {
     if store::active_view() == store::ActiveView::WorkflowRun {
         store::approve_workflow_run_review_gate();
     } else {
@@ -666,10 +690,12 @@ fn approve_active_step() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use factory_module_api::commands::KeyShortcut;
+
     use super::*;
 
-    fn sample_snapshot() -> MenuSnapshot {
+    pub(crate) fn sample_snapshot() -> MenuSnapshot {
         MenuSnapshot {
             demo_mode: false,
             sidebar_visible: true,
@@ -688,7 +714,74 @@ mod tests {
             can_approve_step: false,
             has_projects: true,
             updater_state: crate::updater::UpdaterState::Idle,
+            module_menus: BTreeMap::new(),
         }
+    }
+
+    /// Every shortcut the menu bar binds, as its items write them.
+    fn menu_shortcuts(menu: &[MenuItem]) -> Vec<String> {
+        let debug = format!("{menu:?}");
+        debug
+            .split("shortcut: Some(\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn modules_never_get_a_shortcut_the_menu_bar_uses() {
+        let mut snap = sample_snapshot();
+        snap.on_workflow_run = true;
+        let reserved: Vec<String> = store::BUILTIN_SHORTCUTS
+            .iter()
+            .map(|shortcut| KeyShortcut::parse(shortcut).unwrap().as_str().to_owned())
+            .collect();
+        let shortcuts = menu_shortcuts(&build_application_menu(&snap));
+        assert!(shortcuts.len() > 30, "{shortcuts:?}");
+        for shortcut in shortcuts {
+            let normal = KeyShortcut::parse(&shortcut).unwrap();
+            assert!(
+                reserved.contains(&normal.as_str().to_owned()),
+                "{shortcut} is bound by the menu bar but missing from BUILTIN_SHORTCUTS"
+            );
+        }
+    }
+
+    #[test]
+    fn from_modules_groups_show_only_the_items_modules_add() {
+        let mut snap = sample_snapshot();
+        let menus = format!("{:?}", build_application_menu(&snap));
+        assert!(!menus.contains("From modules"), "{menus}");
+        for placeholder in ["Coverage", "Post Update to Chat", "Set Run Budget…"] {
+            assert!(!menus.contains(placeholder), "{placeholder} in {menus}");
+        }
+
+        snap.module_menus.insert(
+            ModuleMenu::Project,
+            vec![ModuleMenuEntry {
+                module_name: "Deploy Watch".to_owned(),
+                reference: "acme.deploy/sync".to_owned(),
+                title: "Sync Deploy Status".to_owned(),
+                shortcut: Some(KeyShortcut::parse("mod+shift+u").unwrap()),
+                enabled: true,
+            }],
+        );
+        let project = format!("{:?}", project_menu(&snap));
+        let header = project.find("From modules").expect(&project);
+        let item = project.find("Sync Deploy Status").expect(&project);
+        assert!(header < item, "{project}");
+        assert!(project.contains("shift+mod+u"), "{project}");
+        assert!(!format!("{:?}", view_menu(&snap)).contains("From modules"));
+        assert!(!format!("{:?}", run_menu(&snap)).contains("Sync Deploy Status"));
+    }
+
+    #[test]
+    fn the_command_palette_opens_from_every_page() {
+        let snap = sample_snapshot();
+        assert!(!snap.on_workflow_run);
+        let view = format!("{:?}", view_menu(&snap));
+        assert!(view.contains("Command Palette"), "{view}");
     }
 
     #[test]

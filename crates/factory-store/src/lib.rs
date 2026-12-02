@@ -7,6 +7,7 @@
 
 mod agent_pages;
 mod chats;
+mod commands;
 mod dashboard;
 mod database_move;
 mod demo;
@@ -75,6 +76,13 @@ pub use chats::{
     chat_mcp_offer, chat_summaries_for_project, delete_chat, deny_chat_permission,
     flush_chat_saves, open_chats_for_project, select_chat, start_chat_without_mcp_server,
     start_new_chat, toggle_chat_context, unarchive_chat,
+};
+pub use commands::{
+    BUILTIN_SHORTCUTS, ModuleCommand, ModuleMenuEntry, ModuleStatusItem, ModuleToolbarAction,
+    ModuleToolbarItem, available_module_commands, command_context, command_palette_open,
+    module_command, module_command_running, module_commands, module_menu_entries, module_shortcuts,
+    module_statusbar_items, module_toolbar_items, run_module_command, set_command_palette_open,
+    toggle_command_palette,
 };
 pub use dashboard::{
     dashboard_filter_options, dashboard_granularity, dashboard_project_filter, dashboard_snapshot,
@@ -195,12 +203,10 @@ pub use quit::{OpenBruk, shut_down_for_quit};
 pub use runs::view::{
     RunMcpGate, active_run_mcp_gate, active_workflow_run, active_workflow_run_key,
     active_workflow_run_state, approve_workflow_run_review_gate, deploy_watch_entries,
-    edit_active_workflow, select_workflow_run_step, set_workflow_run_command_palette_open,
-    set_workflow_run_tab, start_run_step_without_mcp_servers, steer_workflow_run_step,
-    stop_workflow_run, toggle_pause_workflow_run, toggle_workflow_run_budget_pause,
-    toggle_workflow_run_command_palette, toggle_workflow_run_inspector,
-    workflow_run_command_palette_open, workflow_run_inspector_visible, workflow_run_selected_step,
-    workflow_run_tab,
+    edit_active_workflow, select_workflow_run_step, set_workflow_run_tab,
+    start_run_step_without_mcp_servers, steer_workflow_run_step, stop_workflow_run,
+    toggle_pause_workflow_run, toggle_workflow_run_budget_pause, toggle_workflow_run_inspector,
+    workflow_run_inspector_visible, workflow_run_selected_step, workflow_run_tab,
 };
 pub use secrets::edit::{
     create_app_keychain_secret, create_app_manager_secret, create_github_pat_secret,

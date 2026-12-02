@@ -363,6 +363,11 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
                 if !info.manifest.contributions.step_types.is_empty() {
                     crate::step_types::refresh_step_types();
                 }
+                // Its commands, menu items, toolbar items and status bar items join or leave the
+                // window.
+                if info.manifest.contributions.has_chrome() {
+                    crate::commands::refresh_module_commands();
+                }
             }
         }
     });

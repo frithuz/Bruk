@@ -311,7 +311,6 @@ pub fn open_machine_session(project_name: &str, workflow_name: &str, run_number:
                     run_views.active_workflow_run_key = (project, workflow);
                     run_views.workflow_run_selected_step = step_index;
                     run_views.workflow_run_tab = RunDetailTab::Output;
-                    run_views.workflow_run_command_palette_open = false;
                     shell.active_view = ActiveView::WorkflowRun;
                     shell.status_message = None;
                 })

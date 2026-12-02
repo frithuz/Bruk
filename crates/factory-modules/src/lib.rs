@@ -36,6 +36,10 @@
 //!   (`step.type`) for the runner: its inputs prepared and checked first, its environment behind
 //!   a token good only for the call, and the run's secrets removed from its log, outcome and
 //!   error.
+//! - **Commands and window chrome.** [`ModuleHost::chrome`] lists the commands, menu items,
+//!   toolbar items and status bar items of the modules that are on, and
+//!   [`ModuleHost::run_command`] runs a command with its module held busy and secrets removed
+//!   from what it says.
 //! - **Everything else an agent does** (status, settings pages, installs) goes through the host
 //!   too, to the module that provides it.
 //!
@@ -47,6 +51,9 @@
 
 mod approval;
 mod builtin;
+mod commands;
+#[cfg(test)]
+mod commands_tests;
 mod effort;
 mod environment;
 mod error;
@@ -86,6 +93,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub use approval::{PermissionAnswer, PermissionPrompt, PermissionPrompter, PromptSettled};
 pub use builtin::{builtin_agent_descriptors, builtin_modules, offline_builtin_modules};
+pub use commands::ModuleChrome;
 pub use effort::{EFFORT_OPTION, EffortFit, effort_choices, fit_effort};
 pub use environment::SessionEnvironment;
 pub use error::HostError;

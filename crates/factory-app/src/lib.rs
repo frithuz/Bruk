@@ -5,6 +5,7 @@ pub use factory_logging::{boot_log, system_log};
 pub(crate) use factory_store as store;
 pub(crate) use factory_updater as updater;
 
+mod commands;
 mod menu;
 mod ui;
 

@@ -1,6 +1,6 @@
 //! The module API: what a Bruk module implements, and the services Bruk offers it.
 //!
-//! A module adds behaviour to Bruk through contribution points. Version 0.2 has five:
+//! A module adds behaviour to Bruk through contribution points. Version 0.3 has nine:
 //!
 //! - [`agent::AgentProvider`] (`agent.provider`): an agent Bruk can install, sign in to,
 //!   configure, and run sessions with;
@@ -12,7 +12,13 @@
 //!   work from, configured per project under Project Settings › Issues & intake;
 //! - [`steps::WorkflowStepHandler`] (`step.type`): a kind of workflow step, offered in the
 //!   Workflow Editor's palette under *From modules*, configured with a form drawn from a
-//!   [`settings::SettingsSchema`], and run by Bruk's workflow runner.
+//!   [`settings::SettingsSchema`], and run by Bruk's workflow runner;
+//! - [`commands::CommandHandler`] (`command`): commands in Bruk's command palette (⌘K), with a
+//!   keyboard shortcut if they like, which never takes one of Bruk's own;
+//! - `menu.item`, `toolbar.item` and `statusbar.item`: items that run those commands, in the
+//!   *From modules* group of the `View`, `Project`, `Workflow` and `Run` menus, at the trailing
+//!   end of the window's header toolbar, and in its footer bar, each shown where its
+//!   [`commands::When`] holds. Bruk draws them all from the manifest.
 //!
 //! Bruk's own agents (Claude, Codex, Antigravity) and its GitHub Issues source are modules built
 //! against this crate exactly as an external module would be, just compiled into the app.
@@ -50,6 +56,7 @@ mod macros;
 
 pub mod agent;
 mod cancel;
+pub mod commands;
 mod context;
 pub mod definitions;
 mod error;
@@ -68,7 +75,10 @@ mod version;
 pub use cancel::{CancelRegistration, CancelToken};
 pub use context::{HostInfo, HostServices, ModuleContext};
 pub use error::ModuleError;
-pub use id::{AgentProviderId, IdError, IssueSourceId, MAX_ID_LEN, ModuleId, StepTypeId};
+pub use id::{
+    AgentProviderId, CommandId, IdError, IssueSourceId, MAX_ID_LEN, ModuleId, StatusBarItemId,
+    StepTypeId, ToolbarItemId,
+};
 pub use manifest::{
     Capability, CapabilityRequest, ContributionManifest, ManifestError, ModuleManifest,
 };

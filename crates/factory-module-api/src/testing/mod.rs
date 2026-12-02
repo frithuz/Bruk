@@ -49,8 +49,36 @@ pub use storage::TempStorageService;
 use self::gate::{Gate, Gated};
 use crate::{
     Capability, HostInfo, HostServices, Module, ModuleContext, ModuleError, ModuleId,
-    agent::AgentProvider, issues::IssueSourceProvider, steps::WorkflowStepHandler,
+    agent::AgentProvider, commands::CommandHandler, issues::IssueSourceProvider,
+    steps::WorkflowStepHandler,
 };
+
+/// The command handler `module` returns, checked against its manifest: one exactly when it lists
+/// commands.
+fn check_command_handler(
+    module: &dyn Module,
+) -> Result<Option<Arc<dyn CommandHandler>>, ModuleError> {
+    let manifest = module.manifest();
+    let handler = module.command_handler();
+    match (
+        manifest.contributions.commands.is_empty(),
+        handler.is_some(),
+    ) {
+        (false, false) => Err(ModuleError::InvalidManifest {
+            message: format!(
+                "module `{}` lists commands but doesn't return a command handler",
+                manifest.id
+            ),
+        }),
+        (true, true) => Err(ModuleError::InvalidManifest {
+            message: format!(
+                "module `{}` returns a command handler, but its manifest lists no commands",
+                manifest.id
+            ),
+        }),
+        _ => Ok(handler),
+    }
+}
 
 /// Checks that the issue sources `module` returns are exactly the ones its manifest lists, each
 /// once.
@@ -219,8 +247,9 @@ impl TestHost {
     /// manifest lists, that it returns a settings handler exactly when its manifest lists a
     /// settings pane, that the definitions it returns are exactly the ones its manifest lists
     /// ([`DefinitionsManifest::check`](crate::definitions::DefinitionsManifest::check)), that the
-    /// issue sources it returns are exactly the ones its manifest lists, and that the step types it
-    /// returns are too, each with a valid descriptor and a form that fits it.
+    /// issue sources it returns are exactly the ones its manifest lists, that the step types it
+    /// returns are too, each with a valid descriptor and a form that fits it, and that it returns a
+    /// command handler exactly when its manifest lists commands.
     pub fn load(&self, module: &dyn Module) -> Result<Vec<Arc<dyn AgentProvider>>, ModuleError> {
         let manifest = module.manifest();
         manifest.validate()?;
@@ -296,6 +325,7 @@ impl TestHost {
             .check(&manifest.id, module.definitions().as_ref())?;
         check_issue_sources(module)?;
         check_step_types(module, &self.context())?;
+        check_command_handler(module)?;
         Ok(providers)
     }
 
@@ -320,6 +350,16 @@ impl TestHost {
         module: &dyn Module,
     ) -> Result<Vec<Arc<dyn WorkflowStepHandler>>, ModuleError> {
         check_step_types(module, &self.context())
+    }
+
+    /// The command handler `module` returns, checked as [`TestHost::load`] checks it (one exactly
+    /// when its manifest lists commands); `None` when it lists none. Doesn't call
+    /// [`Module::init`].
+    pub fn command_handler(
+        &self,
+        module: &dyn Module,
+    ) -> Result<Option<Arc<dyn CommandHandler>>, ModuleError> {
+        check_command_handler(module)
     }
 
     /// The module's folder, `<temp_root>/modules/<module id>/`.
