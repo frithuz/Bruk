@@ -342,6 +342,10 @@ fn preferences_say_where_a_module_shows_its_views() {
     let temp = TempDir::new().unwrap();
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     let wait = Duration::from_secs(10);
+    // Let Run Insights load before pressing ⌘,: its Coverage tab rebuilds the application menu,
+    // and a press that lands mid-rebuild chooses an item that's gone.
+    app.wait_for_within("Deploys for api-gateway", wait)
+        .unwrap();
 
     app.press_key("mod+,").unwrap();
     app.wait_for("id:prefs-tab-modules").unwrap();
