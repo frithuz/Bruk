@@ -1110,7 +1110,7 @@ pub(crate) fn execute_module_step(
 
 /// Says why a step that used tokens adds nothing to the run's cost: the agent reported none,
 /// and Bruk has no price for the model to estimate it from.
-fn uncounted_cost_notice(agent: &str, model: Option<&str>) -> String {
+pub(crate) fn uncounted_cost_notice(agent: &str, model: Option<&str>) -> String {
     match model {
         Some(model) => format!(
             "{agent} reported no cost for this step and Bruk has no price for {model}, so the run's cost leaves it out."

@@ -36,6 +36,13 @@
 //! `steps.<step id>.exit_code` is `0` when it succeeded and `1` when it failed. A failed step
 //! fails the run, unless it's in a loop, whose exit conditions decide.
 //!
+//! # Usage and cost
+//!
+//! A step that pays for what it does, such as a model call, says what it used with
+//! [`StepExecOutcome::with_usage`]: tokens by kind and, when the service reports it, the cost.
+//! Bruk adds it to the run's tokens and cost, shows it on the step, and checks the project's
+//! per-run budget once the step is done, as it does after an agent step.
+//!
 //! # Running
 //!
 //! Bruk calls [`WorkflowStepHandler::execute`] from the run's thread, while the module is on and
@@ -53,6 +60,7 @@ use serde_json::Value;
 
 use crate::{
     CancelToken, ModuleContext, ModuleError, ModuleId, StepTypeId,
+    agent::UsageReport,
     services::SessionEnvToken,
     settings::{Field, FieldKind, FieldProblem, SettingsMap, SettingsSchema, SettingsSection},
 };
@@ -591,6 +599,16 @@ pub struct StepExecOutcome {
     /// doesn't declare.
     #[serde(default)]
     pub outputs: BTreeMap<String, String>,
+    /// What the step used of a paid service, such as a model call's tokens and cost. Bruk adds
+    /// it to the run's tokens and cost, shows it on the step, and checks the project's per-run
+    /// budget after the step. Count each token once, as an agent's
+    /// [`UsageReport`] does (cached tokens apart from the input, reasoning apart from the
+    /// output), and leave [`UsageReport::cost_micros`] `None` when the service doesn't say what
+    /// it cost: Bruk then works it out from its price list for [`UsageReport::model`] and marks
+    /// it an estimate, or leaves it out of the run's cost for a model it has no price for. The
+    /// report's `scope` and context window mean nothing here. Since API 0.2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageReport>,
 }
 
 impl StepExecOutcome {
@@ -600,6 +618,7 @@ impl StepExecOutcome {
             status: StepStatus::Succeeded,
             summary: summary.into(),
             outputs: BTreeMap::new(),
+            usage: None,
         }
     }
 
@@ -609,6 +628,7 @@ impl StepExecOutcome {
             status: StepStatus::Failed,
             summary: summary.into(),
             outputs: BTreeMap::new(),
+            usage: None,
         }
     }
 
@@ -616,6 +636,14 @@ impl StepExecOutcome {
     #[must_use]
     pub fn with_output(mut self, id: impl Into<String>, value: impl Into<String>) -> Self {
         self.outputs.insert(id.into(), value.into());
+        self
+    }
+
+    /// Says what the step used: its tokens and, when the service reports it, its cost. See
+    /// [`StepExecOutcome::usage`].
+    #[must_use]
+    pub fn with_usage(mut self, usage: UsageReport) -> Self {
+        self.usage = Some(usage);
         self
     }
 
@@ -927,6 +955,21 @@ mod tests {
         assert!(StepExecOutcome::failed("No").status == StepStatus::Failed);
         let minimal: StepExecOutcome = serde_json::from_value(json!({})).unwrap();
         assert!(minimal.is_success());
+        assert_eq!(minimal.usage, None);
+
+        let paid = StepExecOutcome::succeeded("Answered").with_usage(
+            UsageReport::default()
+                .with_input_tokens(120)
+                .with_output_tokens(30)
+                .with_cost_micros(450)
+                .with_model("acme/small"),
+        );
+        let json = serde_json::to_value(&paid).unwrap();
+        assert_eq!(json["usage"]["input_tokens"], 120);
+        assert_eq!(json["usage"]["cost_micros"], 450);
+        let back: StepExecOutcome = serde_json::from_value(json).unwrap();
+        assert_eq!(back, paid);
+        assert_eq!(back.usage.unwrap().total_tokens(), 150);
 
         let descriptor: StepTypeDescriptor = serde_json::from_value(json!({
             "id": "post", "title": "Post update", "monogram": "PU",

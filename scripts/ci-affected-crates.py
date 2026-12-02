@@ -30,6 +30,7 @@ DOMAIN_CRATES = frozenset(
         "factory-module-codex",
         "factory-module-antigravity",
         "factory-module-github",
+        "factory-module-openrouter",
         "factory-modules",
         "factory-machines",
         "factory-github",

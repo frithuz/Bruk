@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use factory_module_api::{
     CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest,
     StepTypeId,
+    agent::UsageReport,
     services::SessionEnvToken,
     settings::{Field, FieldKind, SettingsSchema, SettingsSection},
     steps::{
@@ -32,6 +33,12 @@ enum Behaviour {
     Undeclared,
     Hold,
     WaitForCancel,
+    /// Answers with a thousand tokens in and a hundred out on `model`, at `cost` when it's
+    /// given.
+    Paid {
+        model: &'static str,
+        cost: Option<u64>,
+    },
 }
 
 #[derive(Default)]
@@ -146,6 +153,16 @@ impl WorkflowStepHandler for Post {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
                 Err(ModuleError::Cancelled)
+            }
+            Behaviour::Paid { model, cost } => {
+                let mut usage = UsageReport::default()
+                    .with_input_tokens(1_000)
+                    .with_output_tokens(100)
+                    .with_model(model);
+                if let Some(cost) = cost {
+                    usage = usage.with_cost_micros(cost);
+                }
+                Ok(StepExecOutcome::succeeded("Answered").with_usage(usage))
             }
         }
     }
@@ -516,6 +533,51 @@ fn a_module_cannot_be_turned_off_while_one_of_its_steps_runs() {
     release_tx.send(()).unwrap();
     assert_eq!(running.join().unwrap().unwrap().summary, "Held");
     host.set_module_enabled("acme.chat", false).unwrap();
+}
+
+#[test]
+fn usage_a_step_reports_without_a_cost_is_priced_from_the_price_list() {
+    let chat = Arc::new(ChatModule::new("acme.chat"));
+    let (_home, host) = host(Arc::new(MemorySettings::new()), vec![chat.clone()]);
+    let run = |behaviour| {
+        chat.post().behave(behaviour);
+        host.run_step(
+            "acme.chat/post",
+            request(json!({ "channel": "#a" })),
+            &Log::default(),
+            &CancelToken::new(),
+        )
+        .unwrap()
+        .usage
+        .unwrap()
+    };
+
+    // A cost the step reports stands, billed.
+    let billed = run(Behaviour::Paid {
+        model: "gpt-5.4",
+        cost: Some(1_234),
+    });
+    assert_eq!(billed.cost_micros, Some(1_234));
+    assert!(!billed.cost_is_estimate);
+
+    // Tokens alone are priced from Bruk's list for the model, as an estimate.
+    let priced = run(Behaviour::Paid {
+        model: "gpt-5.4",
+        cost: None,
+    });
+    let expected = crate::pricing::estimate_cost_micros("gpt-5.4", &priced).unwrap();
+    assert!(expected > 0);
+    assert_eq!(priced.cost_micros, Some(expected));
+    assert!(priced.cost_is_estimate);
+    assert_eq!(priced.total_tokens(), 1_100);
+
+    // A model the list doesn't have stays without a cost, never a made-up zero.
+    let unpriced = run(Behaviour::Paid {
+        model: "acme/unknown-model",
+        cost: None,
+    });
+    assert_eq!(unpriced.cost_micros, None);
+    assert!(!unpriced.cost_is_estimate);
 }
 
 #[test]

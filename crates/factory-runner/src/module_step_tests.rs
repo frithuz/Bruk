@@ -14,6 +14,7 @@ use factory_config::SandboxNetworkPolicy;
 use factory_module_api::{
     AgentProviderId, CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId,
     ModuleManifest, StepTypeId,
+    agent::UsageReport,
     steps::{
         StepExecOutcome, StepExecRequest, StepLogSink, StepPort, StepTypeDescriptor,
         WorkflowStepHandler,
@@ -35,7 +36,10 @@ use factory_workflows::{
 };
 use serde_json::json;
 
-use crate::{AgentModules, RunControlHandle, RunnerEvent, WorkflowRunRequest, spawn_workflow_run};
+use crate::{
+    AgentModules, GateDecision, RunControlHandle, RunnerEvent, WorkflowRunRequest,
+    spawn_workflow_run,
+};
 
 const API_KEY: &str = "sk_live_module_step_0123456789";
 
@@ -51,6 +55,10 @@ enum Behaviour {
     Fail,
     LeakKey,
     WaitForStop,
+    /// Answers having used 1,100 tokens of `acme/swift-1`, billed at $3.00.
+    Paid,
+    /// Answers having used 1,100 tokens of a model Bruk has no price for, without a cost.
+    PaidUnpriced,
 }
 
 struct FakePost {
@@ -102,6 +110,19 @@ impl WorkflowStepHandler for FakePost {
                 }
                 Err(ModuleError::Cancelled)
             }
+            Behaviour::Paid => Ok(StepExecOutcome::succeeded("Answered").with_usage(
+                UsageReport::default()
+                    .with_input_tokens(1_000)
+                    .with_output_tokens(100)
+                    .with_cost_micros(3_000_000)
+                    .with_model("acme/swift-1"),
+            )),
+            Behaviour::PaidUnpriced => Ok(StepExecOutcome::succeeded("Answered").with_usage(
+                UsageReport::default()
+                    .with_input_tokens(1_000)
+                    .with_output_tokens(100)
+                    .with_model("acme/unknown-model"),
+            )),
         }
     }
 }
@@ -578,4 +599,126 @@ fn stopping_a_run_stops_its_module_step() {
     );
     assert_eq!(finished(&events).0, RunExecutionState::Stopped);
     assert_eq!(step_finished(&events, 0).0, RunStepStatus::Stopped);
+}
+
+/// What each finished step used: its tokens, cost and whether that cost is an estimate.
+fn step_usage(events: &[RunnerEvent]) -> Vec<(usize, u64, u64, bool)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::StepFinished {
+                step_index,
+                tokens_used,
+                cost_micros,
+                cost_is_estimate,
+                ..
+            } => Some((*step_index, *tokens_used, *cost_micros, *cost_is_estimate)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn run_totals(events: &[RunnerEvent]) -> (u64, u64) {
+    events
+        .iter()
+        .find_map(|event| match event {
+            RunnerEvent::RunFinished {
+                total_tokens,
+                total_cost_micros,
+                ..
+            } => Some((*total_tokens, *total_cost_micros)),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn what_a_module_step_used_counts_toward_the_run_and_its_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, _post) = chat_host(temp.path(), Behaviour::Paid);
+    let mut req = request(
+        &repo,
+        vec![
+            post_step("one", json!({ "channel": "#a" })),
+            post_step("two", json!({ "channel": "#a" })),
+            post_step("three", json!({ "channel": "#a" })),
+        ],
+        temp.path().join("rt"),
+        &host,
+    );
+    req.budget_limit_cents = 500;
+    req.pause_on_budget_limit = true;
+
+    let mut gates = Vec::new();
+    let events = run_with(req, |control, event| {
+        if let RunnerEvent::BudgetReached {
+            gate_id,
+            step_index,
+            spent_micros,
+            ..
+        } = event
+        {
+            gates.push((*step_index, *spent_micros));
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+    });
+
+    assert_eq!(finished(&events).0, RunExecutionState::Succeeded);
+    assert_eq!(
+        step_usage(&events),
+        [
+            (0, 1_100, 3_000_000, false),
+            (1, 1_100, 3_000_000, false),
+            (2, 1_100, 3_000_000, false),
+        ]
+    );
+    assert_eq!(run_totals(&events), (3_300, 9_000_000));
+    // $3.00, then $6.00 of $5.00: the run waits once, and not again at $9.00.
+    assert_eq!(gates, [(1, 6_000_000)]);
+}
+
+#[test]
+fn a_module_step_whose_tokens_have_no_cost_says_the_run_leaves_them_out() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, _post) = chat_host(temp.path(), Behaviour::PaidUnpriced);
+    let mut req = request(
+        &repo,
+        vec![post_step("ask", json!({ "channel": "#a" }))],
+        temp.path().join("rt"),
+        &host,
+    );
+    // Nothing it cost is known, so the budget is never reached.
+    req.budget_limit_cents = 1;
+    req.pause_on_budget_limit = true;
+
+    let events = run_with(req, |_, _| {});
+
+    assert_eq!(finished(&events).0, RunExecutionState::Succeeded);
+    assert_eq!(step_usage(&events), [(0, 1_100, 0, false)]);
+    assert_eq!(run_totals(&events), (1_100, 0));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RunnerEvent::BudgetReached { .. }))
+    );
+    let notices: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::TranscriptAppended {
+                step_index: 0,
+                entry: StepTranscriptEntry::Notice { message },
+            } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notices.contains(
+            &"Chat reported no cost for this step and Bruk has no price for acme/unknown-model, so the run's cost leaves it out."
+        ),
+        "{notices:?}"
+    );
 }
