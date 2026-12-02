@@ -24,7 +24,10 @@
 //! ([`ToolPolicy`]): a tool a deny rule names, or one the allow list leaves out. A request is
 //! matched by [`PermissionRequest::tool_name`] when the module fills it in, and by its kind
 //! otherwise. Network requests ([`PermissionRequest::network_host`]) are left to the network
-//! policy.
+//! policy. The tools of an MCP server the agent or step names count as allowed even when the
+//! allow list doesn't mention the server, unless a deny rule rules them out: the host widens the
+//! lists with those servers before they get here ([`ToolPolicy::allowing_mcp_servers`],
+//! BRUK-108).
 //!
 //! The policy is the same for every agent. Each agent module runs its agent in the mode that
 //! asks about what the policy decides, and fills in [`PermissionRequest::network_host`] and

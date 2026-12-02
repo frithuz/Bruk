@@ -21,8 +21,8 @@ use factory_module_api::{
         AgentSessionCallbacks, AgentStatus, AuthStatus, FileDiff, InstallStatus, McpServerState,
         McpServerTransport, PermissionDecision, PermissionOption, PermissionOptionKind,
         PermissionRequest, PromptContent, PromptOutcome, PromptRequest, SandboxMode,
-        SessionStartRequest, StopReason, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind,
-        ToolPolicy, UsageReport, UsageScope,
+        SessionStartRequest, StopReason, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCheck,
+        ToolKind, ToolPolicy, UsageReport, UsageScope,
     },
 };
 use factory_modules::{
@@ -934,6 +934,71 @@ fn server_names(start: &SessionStartRequest) -> Vec<String> {
         .iter()
         .map(|server| server.name.clone())
         .collect()
+}
+
+#[test]
+fn a_step_gets_the_servers_it_names_whatever_its_agents_allow_list_and_says_which_it_left_out() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".agents")).unwrap();
+    fs::write(
+        repo.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"docs":{"command":"sh"},"other":{"command":"sh"}}}"#,
+    )
+    .unwrap();
+    let script: Arc<Script> =
+        Arc::new(|_turn: &Turn<'_>| Ok(PromptOutcome::new(StopReason::EndTurn)));
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    // The built-in implementer's allow list mentions no MCP server.
+    let req = module_request(
+        &repo,
+        vec![
+            agent_step("named", Some("implementer"), "Go", &["docs"]),
+            agent_step("unnamed", Some("implementer"), "Go", &[]),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |_, _| {});
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+    let mcp_notices = |step: usize| -> Vec<String> {
+        notices(&events, step)
+            .into_iter()
+            .filter(|notice| notice.contains("MCP"))
+            .collect()
+    };
+
+    let starts = lock(&rec.starts).clone();
+    assert_eq!(starts.len(), 2);
+    // The step that names `docs` gets it, and its tools are allowed.
+    assert_eq!(server_names(&starts[0]), ["docs"]);
+    assert_eq!(
+        starts[0].tool_policy.check("mcp__docs__search", None),
+        ToolCheck::Allowed
+    );
+    assert_eq!(
+        starts[0].tool_policy.check("Read", None),
+        ToolCheck::Allowed
+    );
+    assert_eq!(
+        starts[0].tool_policy.check("WebFetch", None),
+        ToolCheck::NotAllowed,
+        "the rest of the allow list stands"
+    );
+    assert!(mcp_notices(0).is_empty(), "{:?}", mcp_notices(0));
+    // The one that names none gets none, and says so.
+    assert!(server_names(&starts[1]).is_empty());
+    assert_eq!(
+        starts[1].tool_policy.check("mcp__docs__search", None),
+        ToolCheck::NotAllowed
+    );
+    assert_eq!(
+        mcp_notices(1),
+        [
+            "The agent's tool allow list doesn't mention the MCP servers `docs` and `other`, and no `mcp:` list names them, so this session starts without them."
+        ]
+    );
 }
 
 fn mcp_problems(events: &[RunnerEvent]) -> Vec<factory_types::McpProblem> {

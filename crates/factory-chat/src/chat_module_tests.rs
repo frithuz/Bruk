@@ -20,8 +20,8 @@ use factory_module_api::{
         AgentSessionCallbacks, AgentStatus, AuthStatus, InstallStatus, McpServerState,
         PermissionDecision, PermissionOption, PermissionOptionKind, PermissionRequest,
         PromptCapabilities, PromptContent, PromptOutcome, PromptRequest, SandboxMode,
-        SessionStartRequest, StopReason, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind,
-        UsageReport, UsageScope,
+        SessionStartRequest, StopReason, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCheck,
+        ToolKind, UsageReport, UsageScope,
     },
 };
 use factory_modules::{
@@ -29,7 +29,7 @@ use factory_modules::{
     PromptSettled, STARTING_AGENTS,
 };
 use factory_types::ProjectSandboxMode;
-use factory_workflows::definitions::BrukCatalog;
+use factory_workflows::definitions::{BRUK_CONFIG_DIR, BrukCatalog};
 
 use crate::{
     ChatAttachment, ChatAttachmentUpload, ChatEntry, ChatEvent, ChatNoticeTone, ChatSession,
@@ -1249,6 +1249,69 @@ fn server_names(start: &SessionStartRequest) -> Vec<String> {
 fn write_mcp(req: &ChatTurnRequest, json: &str) {
     fs::create_dir_all(req.working_dir.join(".agents")).unwrap();
     fs::write(req.working_dir.join(".agents/mcp_config.json"), json).unwrap();
+}
+
+#[test]
+fn a_chat_gets_the_servers_its_agent_names_whatever_its_allow_list_and_says_which_it_left_out() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Done."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = request(temp.path(), modules(&host));
+    write_mcp(
+        &req,
+        r#"{"mcpServers":{"docs":{"command":"sh"},"other":{"command":"sh"}}}"#,
+    );
+    let agents = req.working_dir.join(BRUK_CONFIG_DIR).join("agents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(
+        agents.join("docs-reader.md"),
+        "---\nid: docs-reader\nmcp:\n  - docs\ntools:\n  allow:\n    - Read\n---\nRead the docs.\n",
+    )
+    .unwrap();
+    req.catalog = BrukCatalog::load_for_project(&req.working_dir);
+    let mcp_notices = |events: &[ChatEvent]| -> Vec<String> {
+        notices(events)
+            .into_iter()
+            .filter(|notice| notice.contains("MCP"))
+            .collect()
+    };
+
+    // The agent names `docs` though its allow list doesn't mention it.
+    req.agent = Some("docs-reader".to_owned());
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    assert!(
+        mcp_notices(&events).is_empty(),
+        "{:?}",
+        mcp_notices(&events)
+    );
+
+    // The built-in implementer's allow list mentions no MCP server, and it names none.
+    req.agent = Some("implementer".to_owned());
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    assert_eq!(
+        mcp_notices(&events),
+        [
+            "The agent's tool allow list doesn't mention the MCP servers `docs` and `other`, and no `mcp:` list names them, so this session starts without them."
+        ]
+    );
+
+    let starts = lock(&rec.starts).clone();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(server_names(&starts[0]), ["docs"]);
+    assert_eq!(
+        starts[0].tool_policy.check("mcp__docs__search", None),
+        ToolCheck::Allowed
+    );
+    assert_eq!(
+        starts[0].tool_policy.check("Bash", Some("ls")),
+        ToolCheck::NotAllowed
+    );
+    assert!(server_names(&starts[1]).is_empty());
 }
 
 #[test]

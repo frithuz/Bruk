@@ -5,7 +5,8 @@
 //! - Only the skills explicitly referenced by that agent or step
 //! - Only the subagents explicitly declared by that agent
 //! - Only the project's MCP servers the agent and step allow, checked before the session opens,
-//!   less any the agent's tool lists keep it from entirely
+//!   less any the agent's tool lists keep it from entirely (a server the agent or step names counts
+//!   as allowed, so only a deny rule keeps one of those out)
 //!
 //! The agent's module opens the session with what the bundle holds; the module keeps the user's
 //! own agent configuration out of it.
@@ -427,15 +428,18 @@ pub fn compile_step_context(
         mcp.keep_named_only();
     }
     // A server whose every tool the agent's tool lists rule out doesn't start, whatever the agent:
-    // that's how agents that don't name their MCP tools are kept from them (BRUK-92).
-    let policy = ToolPolicy::from(&tools);
-    let ruled_out: Vec<String> = mcp
+    // that's how agents that don't name their MCP tools are kept from them (BRUK-92). A server the
+    // agent or step names counts as allowed, so only a deny rule keeps it out (BRUK-108). The
+    // servers the allow list leaves out are noted for the session to say so.
+    let policy = ToolPolicy::from(&tools).allowing_mcp_servers(&allowlist);
+    let (denied, not_allowed): (Vec<String>, Vec<String>) = mcp
         .servers
         .iter()
         .map(|server| server.def.name.clone())
         .filter(|name| policy.excludes_mcp_server(name))
-        .collect();
-    mcp.leave_out(&ruled_out);
+        .partition(|name| policy.denies_mcp_server(name));
+    mcp.leave_out(&denied);
+    mcp.leave_out_not_allowed(&not_allowed);
     let mut secret_problems = Vec::new();
     if let Some(resolved) = mcp_scope.resolved_secrets {
         secret_problems =
@@ -750,6 +754,71 @@ Work.
         // The allow list names one of `web`'s tools and none of `proj`'s.
         assert_eq!(names("reader"), ["web"]);
         assert_eq!(names("no-web"), ["proj"]);
+    }
+
+    #[test]
+    fn servers_the_agent_or_step_names_start_despite_the_allow_list_unless_denied() {
+        let temp = TempDir::new().unwrap();
+        let repo = mcp_repo(&temp);
+        fs::create_dir_all(repo.join(BRUK_CONFIG_DIR).join("agents")).unwrap();
+        fs::write(
+            repo.join(BRUK_CONFIG_DIR).join("agents/web-reader.md"),
+            "---\nid: web-reader\nmcp:\n  - web\ntools:\n  allow:\n    - Read\n---\nRead.\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join(BRUK_CONFIG_DIR).join("agents/no-web.md"),
+            "---\nid: no-web\ntools:\n  allow:\n    - Read\n  deny:\n    - mcp__web\n---\nRead.\n",
+        )
+        .unwrap();
+        let catalog = BrukCatalog::load_for_project(&repo);
+        let project = factory_config::mcp::load_project_mcp(&repo);
+        let env = mcp_env();
+        let compile = |agent: &str, mcp: &[&str]| {
+            let mut step = agent_step(AgentProviderId::from_static("claude"));
+            step.agent = Some(agent.to_owned());
+            step.mcp = mcp.iter().map(|name| (*name).to_owned()).collect();
+            let bundle = compile_step_context(
+                &catalog,
+                &step,
+                &TemplateContext::default(),
+                AgentProviderId::from_static("claude"),
+                ProjectSandboxMode::WorkspaceWrite,
+                None,
+                scope(&project, &env),
+            )
+            .unwrap();
+            assert_eq!(
+                bundle.tools,
+                catalog.resolve_agent(agent).unwrap().tools,
+                "the bundle keeps the agent's own lists"
+            );
+            let names: Vec<String> = bundle
+                .mcp
+                .servers
+                .iter()
+                .map(|server| server.def.name.clone())
+                .collect();
+            (names, bundle.mcp.not_allowed_left_out)
+        };
+
+        // The built-in implementer's allow list mentions no MCP server, but the step names one.
+        let (names, left_out) = compile("implementer", &["proj"]);
+        assert_eq!(names, ["proj"]);
+        assert!(left_out.is_empty(), "{left_out:?}");
+        // The agent's own `mcp:` list counts too.
+        let (names, left_out) = compile("web-reader", &[]);
+        assert_eq!(names, ["web"]);
+        assert!(left_out.is_empty(), "{left_out:?}");
+        // A deny rule about the whole server still keeps it out, named or not.
+        let (names, left_out) = compile("no-web", &["web", "proj"]);
+        assert_eq!(names, ["proj"]);
+        assert!(left_out.is_empty(), "{left_out:?}");
+        // Without an `mcp:` list, the allow list still leaves out the servers it doesn't
+        // mention, and the session is told which.
+        let (names, left_out) = compile("implementer", &[]);
+        assert!(names.is_empty(), "{names:?}");
+        assert_eq!(left_out, ["proj", "web"]);
     }
 
     #[test]

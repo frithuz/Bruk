@@ -66,7 +66,9 @@ module as `SessionStartRequest::tool_policy` (a `ToolPolicy`). Bruk refuses ever
 request they rule out, in every mode: by `tool_name` when the request has one, and by its
 `ToolKind` otherwise (`ToolPolicy::check_kind`: an edit is refused when a deny rule names `Edit`,
 `Write` or `NotebookEdit`, or when the allow list names none of them). The step's context already
-leaves out the MCP servers the lists rule out entirely.
+leaves out the MCP servers the lists rule out entirely. A server the agent's or step's `mcp:` list
+names counts as allowed whatever the allow list says, so only a deny rule keeps it out: the lists
+a module gets already allow its tools (`mcp__<server>__*`, from `ToolPolicy::allowing_mcp_servers`).
 
 That only covers what the agent asks about first. So a module also:
 

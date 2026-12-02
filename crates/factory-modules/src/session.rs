@@ -119,7 +119,8 @@ pub struct SessionRequest {
     /// those requests are refused.
     pub permission_prompter: Option<PromptChannel>,
     /// The agent's tool lists, from its definition: the host refuses what they rule out, and the
-    /// module passes them on to agents that take them.
+    /// module passes them on to agents that take them. The host counts the servers in
+    /// `mcp_servers` that the agent or step names as allowed by them (BRUK-108).
     pub tool_policy: ToolPolicy,
     /// How long a question waits for an answer before it's denied: the network policy's wait
     /// unless set otherwise.
@@ -1134,6 +1135,10 @@ impl ModuleHost {
     ///   servers the agent can't start, with a warning;
     /// - for a read-only session, leaves out the servers neither the agent nor the step names,
     ///   with a warning (BRUK-93);
+    /// - warns about the servers the step's context left out because the agent's tool allow list
+    ///   doesn't mention them and nothing names them, and counts the servers the agent or step
+    ///   names as allowed by the agent's tool lists, unless a deny rule rules them out, both in its
+    ///   own checks and in the lists it hands the module (BRUK-108);
     /// - for a workspace-write session with an agent that has no command sandbox, warns when the
     ///   project's policy denies sandbox escapes, since every command the agent asks to run counts
     ///   as one (BRUK-93);
@@ -1196,6 +1201,24 @@ impl ModuleHost {
                 listed(&mcp.unnamed_left_out)
             ));
         }
+        if !mcp.not_allowed_left_out.is_empty() {
+            let (servers, them) = match mcp.not_allowed_left_out.len() {
+                1 => ("server", "it"),
+                _ => ("servers", "them"),
+            };
+            warnings.push(format!(
+                "The agent's tool allow list doesn't mention the MCP {servers} {}, and no `mcp:` list names {them}, so this session starts without {them}.",
+                listed(&mcp.not_allowed_left_out)
+            ));
+        }
+        // The servers the agent or step names count as allowed by the agent's tool lists; only a
+        // deny rule keeps them out (BRUK-108).
+        let tool_policy = request.tool_policy.allowing_mcp_servers(
+            mcp.servers
+                .iter()
+                .filter(|server| server.required)
+                .map(|server| server.def.name.as_str()),
+        );
         let mut servers: Vec<McpServerConfig> = Vec::new();
         for server in acp_session_servers(&mcp, &request.environment.agent_env()) {
             if capabilities.supports_mcp(&server.transport) {
@@ -1228,7 +1251,7 @@ impl ModuleHost {
             sink,
             policy: PolicyContext::new(request.sandbox_mode, &request.working_dir)
                 .with_network_policy(request.network_policy.clone())
-                .with_tool_policy(request.tool_policy.clone())
+                .with_tool_policy(tool_policy.clone())
                 .with_mcp_servers(servers.iter().map(|server| server.name.clone())),
             label: label.clone(),
             agent_name: descriptor.name.clone(),
@@ -1275,7 +1298,7 @@ impl ModuleHost {
         start.reasoning_effort = request.reasoning_effort.clone();
         start.config_overrides = request.config_overrides.clone();
         start.mcp_servers = servers;
-        start.tool_policy = request.tool_policy.clone();
+        start.tool_policy = tool_policy;
         start.resume_session_id = request.resume_session_id.clone();
         start.replay_history = request.replay_history;
         start.timeout_secs = request.timeout_secs;

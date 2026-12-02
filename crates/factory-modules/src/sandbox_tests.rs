@@ -1665,3 +1665,147 @@ fn claude_calls_to_mcp_servers_a_read_only_session_didnt_start_are_refused() {
     let write = prompt(SandboxMode::WorkspaceWrite);
     assert_eq!(answers(&write), ["linear=allow-once", "github=allow-once"]);
 }
+
+// --- MCP servers an agent or step names, and tool allow lists (BRUK-108) ----------------------
+
+#[test]
+fn claude_calls_to_an_mcp_server_the_agent_or_step_names_are_allowed_whatever_the_allow_list() {
+    let f = fixture(Agent::Claude, |turn| {
+        let claude = [("allow-once", "allow_once"), ("reject", "reject_once")];
+        let calls = [
+            (
+                "get",
+                claude_tool("t1", "mcp__linear__get_issue", "other", json!({})),
+            ),
+            (
+                "delete",
+                claude_tool("t2", "mcp__linear__delete_issue", "other", json!({})),
+            ),
+            (
+                "github",
+                claude_tool("t3", "mcp__github__create_pr", "other", json!({})),
+            ),
+        ];
+        let text: Vec<String> = calls
+            .into_iter()
+            .map(|(what, call)| format!("{what}={}", ask(turn, call, &claude)))
+            .collect();
+        turn.message(&text.join(" "));
+        FakeTurnEnd::end_turn()
+    });
+    // `linear` is named and `github` isn't; the allow list mentions neither.
+    let servers = mcp_set(&[("linear", true), ("github", false)]);
+    let prompt = |mode: SandboxMode, lists: &ToolPolicy| {
+        let (session, events) = f.open(
+            f.request(mode)
+                .with_mcp_servers(servers.clone())
+                .with_tool_policy(lists.clone()),
+        );
+        let outcome = session
+            .prompt(PromptRequest::text("go"), &CancelToken::new())
+            .unwrap();
+        (outcome, warnings(&lock(&events)))
+    };
+
+    let lists = ToolPolicy::new(["Read"], ["mcp__linear__delete_issue"]);
+    for mode in [SandboxMode::WorkspaceWrite, SandboxMode::FullAccess] {
+        let (outcome, warned) = prompt(mode, &lists);
+        assert_eq!(
+            answers(&outcome),
+            ["get=allow-once", "delete=reject", "github=reject"],
+            "{mode:?}"
+        );
+        let reasons: Vec<&str> = outcome.refusals.iter().map(|r| r.reason.as_str()).collect();
+        assert_eq!(
+            reasons,
+            [
+                "the agent's tool list denies `mcp__linear__delete_issue`",
+                "the agent's tool list doesn't allow `mcp__github__create_pr`"
+            ],
+            "{mode:?}"
+        );
+        assert!(
+            !warned.iter().any(|w| w.contains("Bruk can't hold")),
+            "{mode:?}: {warned:?}"
+        );
+    }
+
+    // A deny rule about the whole server still wins.
+    let denied = ToolPolicy::new(["Read"], ["mcp__linear"]);
+    let (outcome, _) = prompt(SandboxMode::WorkspaceWrite, &denied);
+    assert_eq!(
+        answers(&outcome),
+        ["get=reject", "delete=reject", "github=reject"]
+    );
+    assert_eq!(
+        outcome.refusals[0].reason,
+        "the agent's tool list denies `mcp__linear`"
+    );
+}
+
+#[test]
+fn agents_that_dont_name_their_mcp_tools_get_lists_that_allow_the_named_servers() {
+    // Codex can't be held to rules about some of a server's tools; once a named server counts as
+    // allowed, a deny rule about one of its tools is one of those.
+    let f = fixture(Agent::Codex, |_turn| FakeTurnEnd::end_turn());
+    let (_session, events) = f.open(
+        f.request(SandboxMode::WorkspaceWrite)
+            .with_mcp_servers(mcp_set(&[("linear", true)]))
+            .with_tool_policy(ToolPolicy::new(
+                [
+                    "Read",
+                    "Glob",
+                    "Grep",
+                    "Bash",
+                    "Edit",
+                    "Write",
+                    "NotebookEdit",
+                    "WebFetch",
+                    "WebSearch",
+                ],
+                ["mcp__linear__delete_issue"],
+            )),
+    );
+    let warned = warnings(&lock(&events));
+    assert!(
+        matches!(
+            &warned[..],
+            [w] if w.contains("doesn't name its MCP tools, so Bruk can't apply `mcp__linear__delete_issue`")
+        ),
+        "{warned:?}"
+    );
+}
+
+#[test]
+fn sessions_say_which_mcp_servers_the_agents_allow_list_left_out() {
+    let f = fixture(Agent::Claude, |_turn| FakeTurnEnd::end_turn());
+    let mcp_warnings = |left_out: &[&str]| {
+        let mut servers = mcp_set(&[("linear", true)]);
+        servers.not_allowed_left_out = left_out.iter().map(|name| (*name).to_owned()).collect();
+        let (_session, events) = f.open(
+            f.request(SandboxMode::WorkspaceWrite)
+                .with_mcp_servers(servers),
+        );
+        warnings(&lock(&events))
+            .into_iter()
+            .filter(|w| w.contains("MCP"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        mcp_warnings(&["github"]),
+        [
+            "The agent's tool allow list doesn't mention the MCP server `github`, and no `mcp:` list names it, so this session starts without it."
+        ]
+    );
+    assert_eq!(
+        mcp_warnings(&["github", "notion"]),
+        [
+            "The agent's tool allow list doesn't mention the MCP servers `github` and `notion`, and no `mcp:` list names them, so this session starts without them."
+        ]
+    );
+    assert!(mcp_warnings(&[]).is_empty());
+    assert_eq!(
+        started_servers(&f.fake),
+        [vec!["linear"], vec!["linear"], vec!["linear"]]
+    );
+}

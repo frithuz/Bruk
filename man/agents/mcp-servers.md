@@ -35,6 +35,16 @@ reach nothing: Bruk lists them once in the Inbox, and each one's secret screen c
 **Narrowing.** An agent or step can name the servers it needs (`mcp: [linear]`); it then gets
 only those, the agent's and the step's lists together, and each of them has to work.
 
+**Tool lists.** An agent's tool allow list (`tools.allow`) leaves out the servers it doesn't
+mention (`mcp__linear`), unless something names them. The built-in agents' allow lists mention no
+servers, so a step with one of them and no `mcp:` list gets no servers. A server the agent's or
+step's `mcp:` list names counts as allowed whatever the allow list says: it starts, and the agent
+may use its tools. So `agent: implementer` with `mcp: [linear]` gets Linear. Two rules still
+apply to a named server: a deny rule about the whole server (`mcp__linear` or `mcp__linear__*`
+under `tools.deny`) keeps it out, and an allow list that mentions some of its tools
+(`mcp__linear__get_issue`) allows only those. When an allow list leaves a server out, the step's
+transcript or the chat says which servers the session started without.
+
 **Read-only steps and chats** only get the servers their agent or step names, and none without
 an `mcp:` list: MCP tools can change things, and not every agent asks before calling one. The
 session says which servers it started without. To use a server in a read-only step, name it in

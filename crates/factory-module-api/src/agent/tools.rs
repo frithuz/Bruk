@@ -243,6 +243,11 @@ pub enum ToolCheck {
 ///   check. Bruk's own checks can't tell what they apply to, so they leave a deny rule like that to
 ///   the agent, and treat an allow rule like that as allowing the whole tool.
 ///
+/// The MCP servers an agent's or step's `mcp:` list names count as allowed, even when the allow
+/// list doesn't mention them; only a deny rule keeps one out. The host widens a session's lists
+/// with them before it applies them or hands them to the module
+/// ([`ToolPolicy::allowing_mcp_servers`]).
+///
 /// Empty lists leave every tool to the sandbox mode.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -382,19 +387,56 @@ impl ToolPolicy {
     }
 
     /// Whether the lists keep the agent from every tool of the MCP server `server`, so its
-    /// session needn't start it: a deny rule about the whole server, or an allow list with no rule
-    /// that could be about any of its tools. Claude's spelling of the server's name counts too
-    /// ([`claude_mcp_server_name`]).
+    /// session needn't start it: a deny rule about the whole server ([`Self::denies_mcp_server`]),
+    /// or an allow list with no rule that could be about any of its tools. Claude's spelling of the
+    /// server's name counts too ([`claude_mcp_server_name`]).
     pub fn excludes_mcp_server(&self, server: &str) -> bool {
-        if self
-            .deny_rules()
-            .iter()
-            .any(|rule| rule.covers_whole_server(server))
-        {
+        if self.denies_mcp_server(server) {
             return true;
         }
         let allow = self.allow_rules();
         !allow.is_empty() && !allow.iter().any(|rule| rule.touches_server(server))
+    }
+
+    /// Whether a deny rule is about every tool of the MCP server `server`: `mcp__linear`,
+    /// `mcp__linear__*`, or a wildcard that takes in all of them (`mcp__*`).
+    pub fn denies_mcp_server(&self, server: &str) -> bool {
+        self.deny_rules()
+            .iter()
+            .any(|rule| rule.covers_whole_server(server))
+    }
+
+    /// The lists with the MCP servers `servers` allowed: the ones an agent's or a step's `mcp:`
+    /// list names, which count as allowed even when the allow list doesn't mention them
+    /// (BRUK-108). Each of them the allow list has no rule about gets one for all its tools
+    /// (`mcp__<server>__*`, as Claude spells the name). A server the allow list has rules about
+    /// keeps just those, and deny rules still win, so one that denies the whole server keeps it
+    /// out. An empty allow list already allows every tool, so it stays empty.
+    #[must_use]
+    pub fn allowing_mcp_servers<I, S>(&self, servers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut lists = self.clone();
+        if lists.allow_rules().is_empty() {
+            return lists;
+        }
+        for server in servers {
+            let server = server.as_ref();
+            if server.trim().is_empty()
+                || lists
+                    .allow_rules()
+                    .iter()
+                    .any(|rule| rule.touches_server(server))
+            {
+                continue;
+            }
+            lists
+                .allow
+                .push(format!("{MCP_PREFIX}{}__*", claude_mcp_server_name(server)));
+        }
+        lists
     }
 
     /// The rules about only some tools of the MCP server `server`, for agents that don't name
@@ -595,6 +637,57 @@ mod tests {
         // Claude's spelling of a server name with dots.
         assert!(!policy(&["mcp__my_db"], &[]).excludes_mcp_server("my.db"));
         assert_eq!(claude_mcp_server_name("my.db server"), "my_db_server");
+    }
+
+    #[test]
+    fn deny_rules_about_a_whole_server_deny_it() {
+        assert!(policy(&[], &["mcp__linear"]).denies_mcp_server("linear"));
+        assert!(policy(&[], &["mcp__*"]).denies_mcp_server("linear"));
+        assert!(!policy(&[], &["mcp__linear__delete_issue"]).denies_mcp_server("linear"));
+        assert!(
+            !policy(&["Read"], &[]).denies_mcp_server("linear"),
+            "an allow list that leaves a server out doesn't deny it"
+        );
+    }
+
+    #[test]
+    fn servers_an_mcp_list_names_count_as_allowed() {
+        let lists = policy(&["Read", "mcp__web__fetch"], &["mcp__denied"]);
+        let named = lists.allowing_mcp_servers(["linear", "web", "denied", "my.db"]);
+        assert_eq!(
+            named.allow,
+            [
+                "Read",
+                "mcp__web__fetch",
+                "mcp__linear__*",
+                "mcp__denied__*",
+                "mcp__my_db__*"
+            ],
+            "a server the allow list has rules about keeps just those"
+        );
+        assert!(!named.excludes_mcp_server("linear"));
+        assert!(!named.excludes_mcp_server("my.db"));
+        assert_eq!(
+            named.check("mcp__linear__create_issue", None),
+            ToolCheck::Allowed
+        );
+        assert_eq!(named.check("mcp__my_db__query", None), ToolCheck::Allowed);
+        assert_eq!(named.check("mcp__web__fetch", None), ToolCheck::Allowed);
+        assert_eq!(named.check("mcp__web__post", None), ToolCheck::NotAllowed);
+        // Deny rules still win.
+        assert!(named.excludes_mcp_server("denied"));
+        assert_eq!(
+            named.check("mcp__denied__x", None),
+            ToolCheck::Denied("mcp__denied".into())
+        );
+        // Servers nothing names stay out, and so do the built-in tools the allow list leaves out.
+        assert!(named.excludes_mcp_server("github"));
+        assert_eq!(named.check("mcp__github__x", None), ToolCheck::NotAllowed);
+        assert_eq!(named.check("Bash", Some("ls")), ToolCheck::NotAllowed);
+        // An empty allow list allows everything already.
+        let open = policy(&[], &["Bash"]).allowing_mcp_servers(["linear"]);
+        assert!(open.allow.is_empty());
+        assert_eq!(open.check("Edit", None), ToolCheck::Allowed);
     }
 
     #[test]

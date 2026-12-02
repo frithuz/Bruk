@@ -472,6 +472,10 @@ pub struct ResolvedMcpSet {
     /// Servers left out because the step or chat is read-only and neither its agent nor its step
     /// names them ([`ResolvedMcpSet::keep_named_only`]), for the session to say so.
     pub unnamed_left_out: Vec<String>,
+    /// Servers left out because the agent's tool allow list doesn't mention them and neither the
+    /// agent nor the step names them ([`ResolvedMcpSet::leave_out_not_allowed`]), for the session
+    /// to say so.
+    pub not_allowed_left_out: Vec<String>,
 }
 
 impl ResolvedMcpSet {
@@ -524,6 +528,18 @@ impl ResolvedMcpSet {
         for name in unnamed {
             if !self.unnamed_left_out.contains(&name) {
                 self.unnamed_left_out.push(name);
+            }
+        }
+    }
+
+    /// Leaves out the servers in `names`, which the agent's tool allow list doesn't mention, and
+    /// the problems about them, noting their names in [`Self::not_allowed_left_out`]. A server the
+    /// agent or step names counts as allowed (BRUK-108), so these are servers nothing names.
+    pub fn leave_out_not_allowed(&mut self, names: &[String]) {
+        self.leave_out(names);
+        for name in names {
+            if !self.not_allowed_left_out.contains(name) {
+                self.not_allowed_left_out.push(name.clone());
             }
         }
     }
@@ -1217,6 +1233,28 @@ mod tests {
         let mut set = resolve_mcp_servers(&project, &["b".into()]);
         set.keep_named_only();
         assert_eq!(names(&set), ["b"]);
+        assert!(set.unnamed_left_out.is_empty());
+    }
+
+    #[test]
+    fn servers_the_allow_list_leaves_out_are_noted_once_with_their_problems_gone() {
+        let project = loaded(
+            ProjectMcpFile::AgentsMcpConfig,
+            vec![stdio("a", "x"), stdio("b", "x")],
+        );
+        let mut set = resolve_mcp_servers(&project, &[]);
+        set.problems.push(McpProblem {
+            server: Some("a".to_owned()),
+            origin: None,
+            reason: "needs a variable".to_owned(),
+            fix: McpFix::None,
+            blocking: false,
+        });
+        set.leave_out_not_allowed(&["a".into()]);
+        set.leave_out_not_allowed(&["a".into()]);
+        assert_eq!(names(&set), ["b"]);
+        assert!(set.problems.is_empty(), "{:?}", set.problems);
+        assert_eq!(set.not_allowed_left_out, ["a"]);
         assert!(set.unnamed_left_out.is_empty());
     }
 

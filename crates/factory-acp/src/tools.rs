@@ -15,6 +15,9 @@
 //!
 //! Every agent is kept from the MCP servers the lists rule out entirely
 //! ([`ToolPolicy::excludes_mcp_server`]): the step's context leaves them out, so they never start.
+//! A server the agent's or step's `mcp:` list names counts as allowed, so only a deny rule keeps it
+//! out, and the lists a session gets already allow its tools
+//! ([`ToolPolicy::allowing_mcp_servers`], BRUK-108).
 
 use factory_module_api::agent::{SandboxMode, ToolKind, ToolPolicy, ToolRule, claude_tools_for};
 
