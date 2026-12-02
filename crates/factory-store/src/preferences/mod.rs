@@ -151,6 +151,19 @@ pub fn open_modules_preferences() {
     open_preferences_tab(PreferencesTab::Modules);
 }
 
+/// Opens Preferences on `provider`'s page in Settings › Providers, where it's installed and
+/// signed in.
+pub fn open_agent_page(provider: &AgentProviderId) {
+    open_providers_preferences();
+    select_provider(provider.as_str().to_owned());
+}
+
+/// Adds `provider` in Settings › Providers and opens Preferences on its page there, saying so.
+pub fn add_agent_in_providers(provider: &AgentProviderId) {
+    open_providers_preferences();
+    add_agent_account(provider);
+}
+
 pub fn open_preferences_tab(tab: PreferencesTab) {
     let tab = available_preferences_tab(tab);
     preferences_window().update(|s| {

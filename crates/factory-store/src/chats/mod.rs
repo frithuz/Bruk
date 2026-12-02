@@ -1,6 +1,7 @@
 //! Chats: the sessions of each project, opening and listing them, their permission prompts,
 //! deleting and archiving them.
 
+pub(crate) mod access;
 pub(crate) mod attachments;
 pub(crate) mod composer;
 pub(crate) mod git;
@@ -498,6 +499,7 @@ pub fn open_chats_for_project(id: ProjectId) {
         })
     });
     if let Some(chat_id) = selected_chat {
+        crate::chats::access::recheck_locked_chat_agent(&chat_id);
         refresh_chat_git_status(chat_id);
     }
 }
@@ -545,6 +547,7 @@ pub fn select_chat(id: &str) {
         })
     });
     if found {
+        crate::chats::access::recheck_locked_chat_agent(id);
         refresh_chat_git_status(id.to_owned());
     }
 }

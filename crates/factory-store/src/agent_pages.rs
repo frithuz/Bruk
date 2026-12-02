@@ -1293,57 +1293,117 @@ fn agents_provided_by(modules: &[Arc<dyn Module>]) -> Vec<AgentProviderId> {
     agents
 }
 
-/// The agents whose module is turned off in Preferences › Modules, as the module host that is up
-/// says: none until it has started. Settings › Providers and Project Settings leave them out, and
-/// an added one comes back as it was when its module is turned on again.
-#[derive(Clone, Default)]
-struct TurnedOffAgents(BTreeSet<AgentProviderId>);
+/// What the module host that is up says of the agents' modules: nothing until it has started.
+/// Settings › Providers and Project Settings leave out the agents whose module is turned off (an
+/// added one comes back as it was when its module is turned on again), and a chat whose agent no
+/// module that is on provides is frozen (BRUK-104).
+#[derive(Clone, Default, PartialEq)]
+struct ModuleAgents {
+    /// Read from a host that had started.
+    known: bool,
+    /// The agents a module that is turned off lists, and no module that is on provides, with that
+    /// module's name.
+    turned_off: BTreeMap<AgentProviderId, String>,
+    /// The agents the modules that are on provide.
+    provided: BTreeSet<AgentProviderId>,
+}
+
+/// Reads what the module host says of the agents' modules, as the UI follows it. Outside the UI
+/// (a unit test), nothing is known.
+fn module_agents<T>(read: impl FnOnce(&ModuleAgents) -> T) -> Option<T> {
+    try_global::<ModuleAgents>().map(|agents| agents.with(read))
+}
 
 fn turned_off_agents() -> BTreeSet<AgentProviderId> {
-    // Outside the UI (a unit test), no module is known to be off.
-    try_global::<TurnedOffAgents>()
-        .map(|agents| agents.with(|agents| agents.0.clone()))
-        .unwrap_or_default()
+    module_agents(|agents| agents.turned_off.keys().cloned().collect()).unwrap_or_default()
 }
 
 /// Whether `provider`'s module is turned off in Preferences › Modules, so Settings › Providers
 /// and Project Settings leave the agent out. Known once the module host has started.
 pub fn agent_turned_off(provider: &AgentProviderId) -> bool {
-    try_global::<TurnedOffAgents>()
-        .is_some_and(|agents| agents.with(|agents| agents.0.contains(provider)))
+    module_agents(|agents| agents.turned_off.contains_key(provider)).unwrap_or(false)
 }
 
-/// The agents the modules of `host` that are turned off list, but no module that is on provides.
-fn turned_off_in(host: &ModuleHost) -> BTreeSet<AgentProviderId> {
-    host.module_infos()
+/// Whether a module can run an agent, as the module host that is up says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AgentModuleReach {
+    /// The host hasn't started: work waits for it.
+    Unknown,
+    /// A module that is on provides the agent.
+    Provided,
+    /// The agent runs through the module named, which is turned off in Preferences › Modules.
+    TurnedOff(String),
+    /// No module the host loaded provides the agent.
+    Missing,
+}
+
+/// Whether a module can run `provider`, following modules being turned on and off.
+pub(crate) fn agent_module_reach(provider: &AgentProviderId) -> AgentModuleReach {
+    module_agents(|agents| {
+        if !agents.known {
+            AgentModuleReach::Unknown
+        } else if agents.provided.contains(provider) {
+            AgentModuleReach::Provided
+        } else if let Some(module) = agents.turned_off.get(provider) {
+            AgentModuleReach::TurnedOff(module.clone())
+        } else {
+            AgentModuleReach::Missing
+        }
+    })
+    .unwrap_or(AgentModuleReach::Unknown)
+}
+
+/// What `host` says of the agents' modules: the agents the modules that are on provide, and
+/// those the modules that are turned off list but no module that is on provides.
+fn module_agents_in(host: &ModuleHost) -> ModuleAgents {
+    let turned_off = host
+        .module_infos()
         .into_iter()
         .filter(|module| !module.enabled)
-        .flat_map(|module| module.manifest.contributions.agent_providers)
-        .filter(|agent| !host.provides(agent.as_str()))
-        .collect()
-}
-
-/// Reads which agents' modules are turned off from the host that is up, after it started or a
-/// module was turned on or off.
-pub(crate) fn refresh_turned_off_agents() {
-    let HostState::Ready(host) = module_host_slot().state() else {
-        return;
-    };
-    let turned_off = turned_off_in(&host);
-    let agents = global::<TurnedOffAgents>();
-    if agents.with_untracked(|agents| agents.0 != turned_off) {
-        agents.update(|agents| agents.0 = turned_off);
+        .flat_map(|module| {
+            let name = module.manifest.name;
+            module
+                .manifest
+                .contributions
+                .agent_providers
+                .into_iter()
+                .map(move |agent| (agent, name.clone()))
+        })
+        .filter(|(agent, _)| !host.provides(agent.as_str()))
+        .collect();
+    let provided = host
+        .agents()
+        .into_iter()
+        .map(|agent| agent.descriptor.id)
+        .collect();
+    ModuleAgents {
+        known: true,
+        turned_off,
+        provided,
     }
 }
 
-/// Reads which agents' modules are turned off once the module host has started.
-pub(crate) fn refresh_turned_off_agents_once_modules_start() {
+/// Reads what the host that is up says of the agents' modules, after it started or a module was
+/// turned on or off.
+pub(crate) fn refresh_module_agents() {
+    let HostState::Ready(host) = module_host_slot().state() else {
+        return;
+    };
+    let read = module_agents_in(&host);
+    let agents = global::<ModuleAgents>();
+    if agents.with_untracked(|agents| *agents != read) {
+        agents.update(|agents| *agents = read);
+    }
+}
+
+/// Reads what the module host says of the agents' modules once it has started.
+pub(crate) fn refresh_module_agents_once_modules_start() {
     let slot = module_host_slot();
     run_in_background(
         move || slot.wait(HOST_START_LIMIT, &|| false).is_ok(),
         |started| {
             if started == Ok(true) {
-                refresh_turned_off_agents();
+                refresh_module_agents();
             }
         },
     );
@@ -1435,11 +1495,18 @@ mod tests {
                 Arc::new(Listing("acme.idle", None)),
             ],
         );
-        // Codex isn't listed by any module the host loaded, so it isn't turned off either.
+        // Codex isn't listed by any module the host loaded, so it isn't turned off either, and
+        // no module that is on provides an agent.
+        let agents = module_agents_in(&host);
+        assert!(agents.known);
         assert_eq!(
-            turned_off_in(&host),
-            BTreeSet::from([AgentProviderId::from_static("claude")])
+            agents.turned_off,
+            BTreeMap::from([(
+                AgentProviderId::from_static("claude"),
+                "acme.off".to_owned()
+            )])
         );
+        assert!(agents.provided.is_empty());
     }
 
     #[test]

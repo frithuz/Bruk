@@ -1,0 +1,537 @@
+//! Whether a chat's agent and model can be reached (BRUK-104).
+//!
+//! A chat is **frozen** when its agent isn't added in Settings › Providers, its agent's module is
+//! turned off in Preferences › Modules or no module Bruk loaded provides it, or its agent's module
+//! no longer lists the chat's model. A chat **needs sign-in** when its agent's last check found it
+//! signed out or not installed. Either way its transcript stays readable, its composer is locked
+//! and it never sends; a frozen chat offers what gives it back and Start Fresh, and one that needs
+//! signing in only the agent's page. Both follow what they're read from (the agents added, the
+//! modules that are on, each agent's last check and the models it listed), so a chat unlocks by
+//! itself once access is back. While Bruk starts its modules nothing is locked for their sake:
+//! work waits for them, as it always has.
+
+use factory_chat::ChatSessionSummary;
+use factory_config::{AgentModuleCheck, ProjectSettings};
+use factory_types::{AgentProviderId, ProjectId, ProviderLabel};
+use nsh_core::prelude::*;
+
+use crate::agent_pages::{AgentModuleReach, agent_module_reach, refresh_agent_module_status};
+use crate::chats::{Chats, chats};
+use crate::project_settings::{ProjectSettingsState, project_settings};
+use crate::shell::{ActiveView, shell};
+use crate::state::{Core, core};
+
+/// Why a chat can't be sent to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatLock {
+    /// The chat's agent or model can't be reached.
+    Frozen(FrozenChat),
+    /// The agent's last check found it signed out or not installed: only signing in (or
+    /// installing it) on its page gives the chat back.
+    NeedsSignIn {
+        provider: AgentProviderId,
+        reason: SignInNeeded,
+    },
+}
+
+/// Why a chat is frozen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FrozenChat {
+    /// Its agent isn't added in Settings › Providers.
+    NotAdded(AgentProviderId),
+    /// Its agent runs through the module named, which is turned off in Preferences › Modules.
+    ModuleOff {
+        provider: AgentProviderId,
+        module: String,
+    },
+    /// No module Bruk loaded provides its agent.
+    NoModule(AgentProviderId),
+    /// Its agent's module no longer lists its model.
+    ModelGone {
+        provider: AgentProviderId,
+        model: String,
+    },
+}
+
+/// What the agent of a chat that needs signing in lacks, as its last check found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInNeeded {
+    SignedOut,
+    NotInstalled,
+    Installing,
+    InstallFailed,
+}
+
+impl SignInNeeded {
+    /// What a check found, when it keeps chats with the agent from being sent to.
+    fn from_check(check: &AgentModuleCheck) -> Option<Self> {
+        match check {
+            AgentModuleCheck::SignedOut { .. } => Some(Self::SignedOut),
+            AgentModuleCheck::NotInstalled => Some(Self::NotInstalled),
+            AgentModuleCheck::Installing => Some(Self::Installing),
+            AgentModuleCheck::InstallFailed { .. } => Some(Self::InstallFailed),
+            // An agent that can't say whether it's signed in may well be (Antigravity), and a
+            // check that failed says nothing about the agent: sending says what's wrong.
+            AgentModuleCheck::SignInUnknown { .. }
+            | AgentModuleCheck::Ready { .. }
+            | AgentModuleCheck::CheckFailed { .. } => None,
+        }
+    }
+}
+
+/// What a locked chat's banner offers to give the chat back, besides Start Fresh.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatLockAction {
+    /// Adds the agent in Settings › Providers and opens its page there.
+    AddAgent(AgentProviderId),
+    /// Opens Preferences › Modules.
+    OpenModules,
+    /// Opens the agent's page in Settings › Providers, to sign in or install it there.
+    OpenAgentPage(AgentProviderId, SignInNeeded),
+}
+
+impl ChatLockAction {
+    /// The banner button's label: `"Add Claude"`, `"Open Modules"`, `"Sign In"`.
+    pub fn label(&self) -> String {
+        match self {
+            Self::AddAgent(provider) => format!("Add {}", provider.label()),
+            Self::OpenModules => "Open Modules".to_owned(),
+            Self::OpenAgentPage(_, SignInNeeded::SignedOut) => "Sign In".to_owned(),
+            Self::OpenAgentPage(_, SignInNeeded::Installing) => "Show Progress".to_owned(),
+            Self::OpenAgentPage(_, SignInNeeded::NotInstalled | SignInNeeded::InstallFailed) => {
+                "Install".to_owned()
+            }
+        }
+    }
+}
+
+impl ChatLock {
+    /// The state's name, as the chat's header and the chat list show it.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Frozen(_) => "Frozen",
+            Self::NeedsSignIn { .. } => "Needs sign-in",
+        }
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        matches!(self, Self::Frozen(_))
+    }
+
+    /// What can't be reached, naming the agent or the model: `"Claude isn't signed in"`.
+    fn cause(&self) -> String {
+        match self {
+            Self::Frozen(FrozenChat::NotAdded(provider)) => format!(
+                "{} isn't added in Settings \u{203a} Providers",
+                provider.label()
+            ),
+            Self::Frozen(FrozenChat::ModuleOff { provider, module }) => format!(
+                "{} runs through the {module} module, which is turned off in Preferences \u{203a} Modules",
+                provider.label()
+            ),
+            Self::Frozen(FrozenChat::NoModule(provider)) => {
+                format!("No module Bruk loaded provides {}", provider.label())
+            }
+            Self::Frozen(FrozenChat::ModelGone { provider, model }) => {
+                format!("{} no longer offers the model {model}", provider.label())
+            }
+            Self::NeedsSignIn { provider, reason } => {
+                let name = provider.label();
+                match reason {
+                    SignInNeeded::SignedOut => format!("{name} isn't signed in"),
+                    SignInNeeded::NotInstalled => format!("{name} isn't installed"),
+                    SignInNeeded::Installing => format!("{name} is still installing"),
+                    SignInNeeded::InstallFailed => format!("{name} didn't install"),
+                }
+            }
+        }
+    }
+
+    /// Why the chat can't be sent to and what gives it back, as its banner and the status line
+    /// say it: `"Claude isn't signed in. Sign in on its page in Settings › Providers to keep
+    /// chatting."`
+    pub fn message(&self) -> String {
+        let cause = self.cause();
+        match self {
+            Self::Frozen(FrozenChat::NotAdded(_)) => {
+                format!("{cause}, so this chat is frozen. Add it to keep chatting, or start fresh.")
+            }
+            Self::Frozen(FrozenChat::ModuleOff { .. }) => format!(
+                "{cause}, so this chat is frozen. Turn the module on to keep chatting, or start fresh."
+            ),
+            Self::Frozen(FrozenChat::NoModule(_)) => format!(
+                "{cause}, so this chat is frozen. Preferences \u{203a} Modules says why a module didn't load. Or start fresh."
+            ),
+            Self::Frozen(FrozenChat::ModelGone { .. }) => format!(
+                "{cause} this chat uses, so it is frozen. Start fresh to go on with a model it offers."
+            ),
+            Self::NeedsSignIn { reason, .. } => match reason {
+                SignInNeeded::SignedOut => format!(
+                    "{cause}. Sign in on its page in Settings \u{203a} Providers to keep chatting."
+                ),
+                SignInNeeded::NotInstalled | SignInNeeded::InstallFailed => format!(
+                    "{cause}. Install it on its page in Settings \u{203a} Providers to keep chatting."
+                ),
+                SignInNeeded::Installing => {
+                    format!("{cause}. This chat goes on once it's installed.")
+                }
+            },
+        }
+    }
+
+    /// Why a new chat with this agent and model can't start, as the status line says it.
+    fn new_chat_message(&self) -> String {
+        let cause = self.cause();
+        match self {
+            // The model may have been picked for another agent before this one took over.
+            Self::Frozen(FrozenChat::ModelGone { provider, model }) => format!(
+                "{} doesn't offer the model {model}. Pick another model.",
+                provider.label()
+            ),
+            Self::Frozen(_) => format!("{cause}. Pick another agent."),
+            Self::NeedsSignIn { reason, .. } => match reason {
+                SignInNeeded::SignedOut => format!(
+                    "{cause}. Sign in on its page in Settings \u{203a} Providers to chat with it."
+                ),
+                SignInNeeded::NotInstalled | SignInNeeded::InstallFailed => format!(
+                    "{cause}. Install it on its page in Settings \u{203a} Providers to chat with it."
+                ),
+                SignInNeeded::Installing => format!("{cause}. Chat with it once it's installed."),
+            },
+        }
+    }
+
+    /// What the banner offers to give the chat back, besides Start Fresh: nothing gives back a
+    /// model its agent no longer lists.
+    pub fn action(&self) -> Option<ChatLockAction> {
+        match self {
+            Self::Frozen(FrozenChat::NotAdded(provider)) => {
+                Some(ChatLockAction::AddAgent(provider.clone()))
+            }
+            Self::Frozen(FrozenChat::ModuleOff { .. } | FrozenChat::NoModule(_)) => {
+                Some(ChatLockAction::OpenModules)
+            }
+            Self::Frozen(FrozenChat::ModelGone { .. }) => None,
+            Self::NeedsSignIn { provider, reason } => {
+                Some(ChatLockAction::OpenAgentPage(provider.clone(), *reason))
+            }
+        }
+    }
+
+    /// Whether the banner offers Start Fresh: a frozen chat does, one that needs signing in
+    /// doesn't.
+    pub fn offers_start_fresh(&self) -> bool {
+        self.is_frozen()
+    }
+
+    /// The agent to check again as the chat opens, when what locks the chat comes from its last
+    /// check, which may be out of date.
+    fn agent_to_check_again(&self) -> Option<&AgentProviderId> {
+        match self {
+            Self::NeedsSignIn { provider, .. }
+            | Self::Frozen(FrozenChat::ModelGone { provider, .. }) => Some(provider),
+            Self::Frozen(_) => None,
+        }
+    }
+}
+
+impl Core {
+    /// Why a chat with `provider` and `model` (`None`: the default) can't be sent to, if it
+    /// can't. Reads the agents added, what the module host says of their modules, each agent's
+    /// last check and the models it listed, so it follows each of them changing.
+    pub(crate) fn chat_lock(
+        &self,
+        provider: &AgentProviderId,
+        model: Option<&str>,
+    ) -> Option<ChatLock> {
+        let Some(account) = self.preferences.agent_account_for(provider) else {
+            return Some(ChatLock::Frozen(FrozenChat::NotAdded(provider.clone())));
+        };
+        match agent_module_reach(provider) {
+            // While Bruk starts its modules, work waits for them rather than freezing.
+            AgentModuleReach::Unknown => return None,
+            AgentModuleReach::TurnedOff(module) => {
+                return Some(ChatLock::Frozen(FrozenChat::ModuleOff {
+                    provider: provider.clone(),
+                    module,
+                }));
+            }
+            AgentModuleReach::Missing => {
+                return Some(ChatLock::Frozen(FrozenChat::NoModule(provider.clone())));
+            }
+            AgentModuleReach::Provided => {}
+        }
+        // A signed-out agent may list fewer models than it offers once signed in, so signing in
+        // comes before its models are trusted.
+        if let Some(reason) = self
+            .preferences
+            .agent_modules
+            .last_check(provider.as_str())
+            .and_then(SignInNeeded::from_check)
+        {
+            return Some(ChatLock::NeedsSignIn {
+                provider: provider.clone(),
+                reason,
+            });
+        }
+        let model = model.map(str::trim).filter(|model| !model.is_empty())?;
+        // Until the agent's module has listed its models, the chat's model is unknown, not gone.
+        let listed = &account.available_models;
+        (!listed.is_empty() && !listed.iter().any(|offered| offered.value == model)).then(|| {
+            ChatLock::Frozen(FrozenChat::ModelGone {
+                provider: provider.clone(),
+                model: model.to_owned(),
+            })
+        })
+    }
+
+    /// The agent Start Fresh gives the new chat for a frozen chat with `own`: its own when it can
+    /// run, else its project's default (`settings`), else the first agent added that can.
+    fn runnable_chat_provider(
+        &self,
+        settings: Option<&ProjectSettings>,
+        own: &AgentProviderId,
+    ) -> Option<AgentProviderId> {
+        let can_run = |provider: &AgentProviderId| {
+            self.chat_provider_allowed(provider) && self.chat_lock(provider, None).is_none()
+        };
+        std::iter::once(own.clone())
+            .chain(settings.map(|settings| settings.default_provider.clone()))
+            .chain(
+                self.preferences
+                    .agent_accounts()
+                    .into_iter()
+                    .map(|account| account.provider.clone()),
+            )
+            .find(can_run)
+    }
+}
+
+/// Why a new chat with `provider` and `model` can't start, if it can't: it would be locked from
+/// its first message.
+pub(crate) fn new_chat_refusal(
+    core: &Core,
+    provider: &AgentProviderId,
+    model: Option<&str>,
+) -> Option<String> {
+    core.chat_lock(provider, model)
+        .map(|lock| lock.new_chat_message())
+}
+
+/// Why the open chat can't be sent to, if it can't. An archived chat has a banner of its own.
+pub fn active_chat_lock() -> Option<ChatLock> {
+    core().with(|core| {
+        chats().with(|chats| {
+            let chat = chats
+                .active_chat_id(core)
+                .and_then(|id| chats.chat_sessions.get(id))
+                .filter(|chat| !chat.is_archived())?;
+            core.chat_lock(&chat.provider, chat.model.as_deref())
+        })
+    })
+}
+
+/// Why the chat a chat list row shows can't be sent to, if it can't (an archived one is just
+/// archived).
+pub fn chat_summary_lock(chat: &ChatSessionSummary) -> Option<ChatLock> {
+    if chat.archived_at.is_some() {
+        return None;
+    }
+    core().with(|core| core.chat_lock(&chat.provider, chat.model.as_deref()))
+}
+
+/// Checks the agent of the chat `chat_id` again when what locks the chat comes from the agent's
+/// last check (signed out, not installed, a model it no longer listed), which may be out of date.
+/// Called as the chat opens.
+pub(crate) fn recheck_locked_chat_agent(chat_id: &str) {
+    let provider = core().with_untracked(|core| {
+        chats().with_untracked(|chats| {
+            let chat = chats.chat_sessions.get(chat_id)?;
+            if chat.is_archived() {
+                return None;
+            }
+            core.chat_lock(&chat.provider, chat.model.as_deref())?
+                .agent_to_check_again()
+                .cloned()
+        })
+    });
+    if let Some(provider) = provider {
+        refresh_agent_module_status(&provider);
+    }
+}
+
+impl Chats {
+    /// Sets the composer up for a new chat in the project of the frozen chat `id`, with the
+    /// chat's access and workspace and an agent that can run: the chat's own (with its default
+    /// model) when it can, else the project's default or the first agent added that can. Leaves
+    /// the frozen chat as it is, and says which project the new chat is in.
+    pub(crate) fn prepare_fresh_chat(
+        &mut self,
+        core: &Core,
+        settings: &ProjectSettingsState,
+        id: &str,
+    ) -> Option<ProjectId> {
+        let chat = self.chat_sessions.get(id)?;
+        let pid = chat.project_id;
+        let provider = chat.provider.clone();
+        let (sandbox, workspace) = (chat.sandbox, chat.workspace);
+        let project_settings = core
+            .factory
+            .project(pid)
+            .and_then(|project| settings.project_settings.get(&project.name));
+        let runnable = core.runnable_chat_provider(project_settings, &provider);
+        log::info!(
+            target: "bruk::chat",
+            "chat.start_fresh chat_id={id} provider={} new_provider={}",
+            provider.label(),
+            runnable.as_ref().map_or_else(|| "none".to_owned(), ProviderLabel::label)
+        );
+        self.chat_selected.remove(&pid);
+        self.reset_chat_composer();
+        self.chat_new_sandbox = Some(sandbox);
+        self.chat_new_workspace = Some(workspace);
+        self.chat_new_provider = runnable;
+        Some(pid)
+    }
+}
+
+/// Opens a new chat in the project of the frozen chat `id` ([`Chats::prepare_fresh_chat`]). The
+/// frozen chat stays as it is.
+pub fn start_fresh_from_chat(id: &str) {
+    batch(|| {
+        core().update(|core| {
+            shell().update(|shell| {
+                chats().update(|chats| {
+                    project_settings().with_untracked(|settings| {
+                        let Some(pid) = chats.prepare_fresh_chat(core, settings, id) else {
+                            return;
+                        };
+                        core.selected_project = Some(pid);
+                        shell.expanded_projects.insert(pid);
+                        shell.active_view = ActiveView::Chat;
+                        shell.status_message = None;
+                    })
+                })
+            })
+        })
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claude() -> AgentProviderId {
+        AgentProviderId::from_static("claude")
+    }
+
+    #[test]
+    fn a_chat_needs_sign_in_while_its_agent_is_signed_out_or_not_installed() {
+        let version = || "1.2.0".to_owned();
+        let found = |check: AgentModuleCheck| SignInNeeded::from_check(&check);
+        assert_eq!(
+            found(AgentModuleCheck::SignedOut { version: version() }),
+            Some(SignInNeeded::SignedOut)
+        );
+        assert_eq!(
+            found(AgentModuleCheck::NotInstalled),
+            Some(SignInNeeded::NotInstalled)
+        );
+        assert_eq!(
+            found(AgentModuleCheck::Installing),
+            Some(SignInNeeded::Installing)
+        );
+        assert_eq!(
+            found(AgentModuleCheck::InstallFailed {
+                message: "boom".to_owned()
+            }),
+            Some(SignInNeeded::InstallFailed)
+        );
+        // An agent that can't say (Antigravity) may well be signed in, and a check that failed
+        // says nothing of the agent: sending says what's wrong.
+        assert_eq!(
+            found(AgentModuleCheck::SignInUnknown { version: version() }),
+            None
+        );
+        assert_eq!(
+            found(AgentModuleCheck::CheckFailed {
+                message: "boom".to_owned()
+            }),
+            None
+        );
+        assert_eq!(
+            found(AgentModuleCheck::Ready {
+                version: version(),
+                account: None,
+                plan: None,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn a_locked_chat_says_why_and_offers_only_what_gives_it_back() {
+        let signed_out = ChatLock::NeedsSignIn {
+            provider: claude(),
+            reason: SignInNeeded::SignedOut,
+        };
+        assert_eq!(signed_out.label(), "Needs sign-in");
+        assert_eq!(
+            signed_out.message(),
+            "Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to keep chatting."
+        );
+        assert_eq!(signed_out.action().unwrap().label(), "Sign In");
+        assert!(!signed_out.offers_start_fresh());
+        assert_eq!(signed_out.agent_to_check_again(), Some(&claude()));
+
+        let not_installed = ChatLock::NeedsSignIn {
+            provider: claude(),
+            reason: SignInNeeded::NotInstalled,
+        };
+        assert_eq!(
+            not_installed.message(),
+            "Claude isn't installed. Install it on its page in Settings \u{203a} Providers to keep chatting."
+        );
+        assert_eq!(not_installed.action().unwrap().label(), "Install");
+        assert_eq!(
+            not_installed.new_chat_message(),
+            "Claude isn't installed. Install it on its page in Settings \u{203a} Providers to chat with it."
+        );
+
+        let module_off = ChatLock::Frozen(FrozenChat::ModuleOff {
+            provider: claude(),
+            module: "Claude".to_owned(),
+        });
+        assert_eq!(
+            module_off.message(),
+            "Claude runs through the Claude module, which is turned off in Preferences \u{203a} Modules, so this chat is frozen. Turn the module on to keep chatting, or start fresh."
+        );
+        assert_eq!(module_off.action(), Some(ChatLockAction::OpenModules));
+        assert!(module_off.offers_start_fresh());
+        assert_eq!(module_off.agent_to_check_again(), None);
+
+        let missing = ChatLock::Frozen(FrozenChat::NoModule(claude()));
+        assert_eq!(missing.action(), Some(ChatLockAction::OpenModules));
+        assert_eq!(
+            missing.new_chat_message(),
+            "No module Bruk loaded provides Claude. Pick another agent."
+        );
+
+        // Nothing gives back a model the agent no longer lists: only Start Fresh.
+        let model_gone = ChatLock::Frozen(FrozenChat::ModelGone {
+            provider: claude(),
+            model: "claude-old".to_owned(),
+        });
+        assert_eq!(
+            model_gone.message(),
+            "Claude no longer offers the model claude-old this chat uses, so it is frozen. Start fresh to go on with a model it offers."
+        );
+        assert_eq!(model_gone.action(), None);
+        assert!(model_gone.offers_start_fresh());
+        assert_eq!(model_gone.agent_to_check_again(), Some(&claude()));
+        assert_eq!(
+            model_gone.new_chat_message(),
+            "Claude doesn't offer the model claude-old. Pick another model."
+        );
+    }
+}

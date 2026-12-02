@@ -186,8 +186,9 @@ can be turned on.
 People can turn any module off in Preferences › Modules, where Bruk lists each module with its
 version, description, the capabilities it asks for and what it contributes. A module that is off
 is still checked as far as its manifest when Bruk starts, but isn't initialised, and contributes
-nothing: its agents can't run (a step or chat that asks for one says the module is off) and leave
-Preferences › Providers and a new chat's agent picker, its settings pane isn't shown, its
+nothing: its agents can't run (a step that asks for one says the module is off, and a chat with
+one is frozen until the module is back on) and leave Preferences › Providers and a new chat's
+agent picker, its settings pane isn't shown, its
 definitions aren't in any project's catalog, its step types aren't in the palette, and its
 commands, menu items, toolbar items and status bar items (and so its views) leave the window.
 Turning it on runs steps 2 and 3; turning it off runs step 4, and Bruk refuses while one of
@@ -397,6 +398,13 @@ to know (at launch, when the agent's page opens, on Check Again, and after an in
 settings change), off the UI thread, and ignores answers that come back after a newer call, so it
 can run probes. The models fill the agent's model pickers, and what the call found is saved for
 the agent's row in Preferences › Providers.
+
+What the last call found also decides whether chats with the agent take messages. While it says
+the agent isn't installed (or is installing, or failed to install) or `AuthStatus::SignedOut`,
+those chats need sign-in and send nothing until a later call finds the agent ready;
+`AuthStatus::Unknown` leaves them alone. Once the models list isn't empty, a chat on a model
+that isn't in it is frozen, so list every model the agent takes, or none: an empty list leaves
+every model unknown rather than gone.
 
 When the agent isn't installed and the module can install it, return
 `InstallStatus::NotInstalled` with a `DownloadPreview`: what will be downloaded, from where, how

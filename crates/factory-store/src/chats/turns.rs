@@ -12,6 +12,7 @@ use factory_secrets::ChatSecretsCache;
 use factory_types::current_unix_seconds;
 use nsh_core::prelude::*;
 
+use crate::chats::access::new_chat_refusal;
 use crate::chats::attachments::{pasted_attachments_dir, remove_pasted_attachment};
 use crate::chats::git::refresh_chat_git_status;
 use crate::chats::{
@@ -119,6 +120,13 @@ impl Chats {
                 if let Some(reason) = core.no_chat_agent() {
                     return Err(reason.message());
                 }
+                // Nor one that would be frozen, or need signing in, from its first message.
+                let provider = self.resolved_chat_new_provider(core, settings);
+                if let Some(refusal) =
+                    new_chat_refusal(core, &provider, self.chat_new_model.as_deref())
+                {
+                    return Err(refusal);
+                }
                 let seq = chat_registry()
                     .lock()
                     .map(|mut reg| {
@@ -140,7 +148,7 @@ impl Chats {
                     id.clone(),
                     pid,
                     project.name.clone(),
-                    self.resolved_chat_new_provider(core, settings),
+                    provider,
                     agent,
                     agent_name,
                     self.resolved_chat_new_sandbox(core, settings),
@@ -170,7 +178,7 @@ impl Chats {
     }
 
     /// Records the user's message in `chat_id` and resolves the turn to run. Fails, recording
-    /// nothing, while the chat is replying, archived or being pruned.
+    /// nothing, while the chat is replying, archived, frozen, needs signing in or is being pruned.
     #[allow(clippy::too_many_arguments)]
     fn begin_turn_in_chat(
         &mut self,
@@ -211,6 +219,9 @@ impl Chats {
         }
         if session.is_archived() {
             return Err("This chat is archived. Unarchive it to keep chatting.".to_owned());
+        }
+        if let Some(lock) = core.chat_lock(&session.provider, session.model.as_deref()) {
+            return Err(lock.message());
         }
         if self.chats_pruning.contains(&chat_id) {
             return Err(CHAT_PRUNING.to_owned());
@@ -258,6 +269,9 @@ impl Chats {
         let chat = self.chat_sessions.get(&chat_id)?;
         if !chat.is_running() {
             return None;
+        }
+        if let Some(lock) = core.chat_lock(&chat.provider, chat.model.as_deref()) {
+            return Some(Err(lock.message()));
         }
         let agent = chat.agent_label();
         let Some(control) = running_chat_turn(&chat_id) else {
@@ -366,7 +380,7 @@ impl Chats {
 
     /// Sends the chat's last message again (Start without it), with its attachments as they
     /// were, without recording it a second time. Fails, recording nothing, while the chat is
-    /// replying, archived or being pruned.
+    /// replying, archived, frozen, needs signing in or is being pruned.
     pub(crate) fn retry_last_chat_turn(
         &mut self,
         core: &Core,
@@ -393,6 +407,9 @@ impl Chats {
         }
         if session.is_archived() {
             return Err("This chat is archived. Unarchive it to keep chatting.".to_owned());
+        }
+        if let Some(lock) = core.chat_lock(&session.provider, session.model.as_deref()) {
+            return Err(lock.message());
         }
         let (text, attachments) = session
             .entries
@@ -717,8 +734,9 @@ pub(crate) fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
 }
 
 /// Sends the messages a turn left behind (the user sent them while it replied, and the agent
-/// couldn't take them mid-turn) as the chat's next turn. After Stop or a failure they aren't
-/// sent: the chat says which ones the agent never got.
+/// couldn't take them mid-turn) as the chat's next turn. After Stop or a failure, or once the
+/// chat is frozen or needs signing in, they aren't sent: the chat says which ones the agent never
+/// got.
 fn send_messages_left_for_next_turn(chat_id: &str, messages: Vec<String>) {
     if messages.is_empty() {
         return;
@@ -740,6 +758,9 @@ fn send_messages_left_for_next_turn(chat_id: &str, messages: Vec<String>) {
             chat.status,
             ChatSessionStatus::Stopped | ChatSessionStatus::Failed
         ) || chat.is_archived()
+            || s.core
+                .chat_lock(&chat.provider, chat.model.as_deref())
+                .is_some()
         {
             let quoted: Vec<String> = messages
                 .iter()

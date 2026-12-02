@@ -3041,6 +3041,343 @@ fn a_new_chat_offers_only_the_agents_whose_module_is_on() {
     assert!(app.screen().matches("id:chat-new-provider-codex").unwrap());
 }
 
+// ---- Frozen chats and chats that need sign-in (BRUK-104) ------------------------------------
+
+/// The id of the one chat the app at `db_path` has saved.
+fn only_chat_id(db_path: &Path) -> String {
+    factory_store::flush_chat_saves();
+    let chats = ProjectDatabase::open(db_path)
+        .unwrap()
+        .list_chat_sessions()
+        .unwrap();
+    assert_eq!(chats.len(), 1, "one chat saved");
+    chats[0].id.clone()
+}
+
+/// Sends `text` in the open chat, and waits until `fake` has had `prompts` prompts and the
+/// reply has ended.
+fn send_and_wait(app: &mut Headless, fake: &Fake, text: &str, prompts: usize) {
+    app.wait_for_within("id:chat-composer-input", WAIT).unwrap();
+    app.type_text("id:chat-composer-input", text).unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    wait_until(app, "the agent getting the message", || {
+        let sent = fake.prompt_texts();
+        sent.len() == prompts && sent.last().is_some_and(|last| last.contains(text))
+    });
+    app.wait_for_within("id:chat-send-btn", WAIT).unwrap();
+}
+
+/// Waits until the open chat `chat_id` shows `label` ("Frozen", "Needs sign-in") in its header
+/// and its chat list row, with a banner saying `message` in place of its composer, and its
+/// transcript still there.
+fn wait_locked(app: &mut Headless, chat_id: &str, label: &str, message: &str) {
+    app.wait_for_within(message, WAIT).unwrap();
+    let screen = app.screen();
+    assert!(screen.matches("id:chat-locked-banner").unwrap());
+    assert!(
+        screen
+            .matches(&format!("id:chat-locked-pill >> text:{label}"))
+            .unwrap()
+    );
+    assert!(
+        screen
+            .matches(&format!("id:chat-row-{chat_id}-locked >> text:{label}"))
+            .unwrap()
+    );
+    assert!(!screen.matches("id:chat-composer-input").unwrap());
+    assert!(!screen.matches("id:chat-send-btn").unwrap());
+    assert!(screen.shows("Hello there"));
+    assert!(screen.shows("Hello without broken."));
+}
+
+/// Waits until the open chat `chat_id` takes messages again, marked neither in its header nor
+/// in the chat list.
+fn wait_unlocked(app: &mut Headless, chat_id: &str) {
+    app.wait_for_within("id:chat-composer-input", WAIT).unwrap();
+    app.wait_for_gone("id:chat-locked-banner", WAIT).unwrap();
+    let screen = app.screen();
+    assert!(!screen.matches("id:chat-locked-pill").unwrap());
+    assert!(
+        !screen
+            .matches(&format!("id:chat-row-{chat_id}-locked"))
+            .unwrap()
+    );
+}
+
+/// Checks Claude again from its page in Settings › Providers until the page says `found`, then
+/// closes Preferences.
+fn check_claude_again(app: &mut Headless, found: &str) {
+    app.press_key("mod+,").unwrap();
+    app.wait_for_within(CHECK, WAIT).unwrap();
+    // Claude is checked as its page opens; let that land before Check Again is pressed.
+    app.idle(Duration::from_millis(750)).unwrap();
+    press_until(app, CHECK, found);
+    app.press_window_close("preferences").unwrap();
+}
+
+/// Signs Claude out on its page in Settings › Providers, waits until the check after it is saved,
+/// and closes Preferences.
+fn sign_claude_out(app: &mut Headless, db_path: &Path) {
+    app.press_key("mod+,").unwrap();
+    app.wait_for_within("id:prefs-claude-module-sign-out", WAIT)
+        .unwrap();
+    app.idle(Duration::from_millis(750)).unwrap();
+    press_until(
+        app,
+        "id:prefs-claude-module-sign-out",
+        "id:prefs-claude-module-sign-out-confirm",
+    );
+    app.press("id:prefs-claude-module-sign-out-confirm")
+        .unwrap();
+    app.wait_for_within("Signed out of Claude.", WAIT).unwrap();
+    wait_until(app, "saving the check after signing out", || {
+        matches!(
+            saved_check(db_path),
+            Some(AgentModuleCheck::SignedOut { .. })
+        )
+    });
+    app.press_window_close("preferences").unwrap();
+}
+
+/// A chat whose agent's module is turned off freezes where it is open: its transcript stays, its
+/// composer gives way to a banner naming the module with Open Modules and Start Fresh, and the
+/// chat list marks it. Turned back on, it goes on without being opened again. Start Fresh opens a
+/// new chat with an agent that can run, and leaves the frozen one as it is.
+#[test]
+fn a_chat_freezes_while_its_agents_module_is_off_and_goes_on_once_its_back_on() {
+    let claude = Fake::ready();
+    let codex = Fake::ready_as("codex", "Codex");
+    let _serial = with_fakes(&[&claude, &codex]);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("frozen-module");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    add_agents(
+        &db_path,
+        &[
+            AgentProviderId::from_static("claude"),
+            AgentProviderId::from_static("codex"),
+        ],
+    );
+    let mut app = start_with_db(db_path.clone());
+    open_chats_for(&mut app, "frozen-module", &repo_dir);
+    app.wait_for_within("id:chat-new-provider-claude", WAIT)
+        .unwrap();
+    send_and_wait(&mut app, &claude, "Hello there", 1);
+    let chat_id = only_chat_id(&db_path);
+
+    let frozen = "Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules, so this chat is frozen. Turn the module on to keep chatting, or start fresh.";
+    switch_agent_module(&mut app, "claude", "Claude", false);
+    wait_locked(&mut app, &chat_id, "Frozen", frozen);
+    assert!(app.screen().matches("id:chat-start-fresh").unwrap());
+    // Open Modules goes where it's turned back on.
+    app.press("id:chat-locked-open-modules").unwrap();
+    app.wait_for_within("id:prefs-module-row-test-claude", WAIT)
+        .unwrap();
+    app.press_window_close("preferences").unwrap();
+
+    switch_agent_module(&mut app, "claude", "Claude", true);
+    wait_unlocked(&mut app, &chat_id);
+    send_and_wait(&mut app, &claude, "Still there?", 2);
+
+    // Off again, Start Fresh opens a new chat in the project with Codex, which can run.
+    switch_agent_module(&mut app, "claude", "Claude", false);
+    wait_locked(&mut app, &chat_id, "Frozen", frozen);
+    app.press("id:chat-start-fresh").unwrap();
+    app.wait_for_within("id:chat-new-provider-codex", WAIT)
+        .unwrap();
+    assert!(
+        app.screen()
+            .matches(&format!("id:chat-row-{chat_id}-locked"))
+            .unwrap()
+    );
+    send_and_wait(&mut app, &codex, "Fresh start", 1);
+    assert_eq!(claude.prompt_texts().len(), 2);
+}
+
+/// A chat whose agent is removed in Settings › Providers freezes, offering to add it again; added
+/// again from the chat, it goes on.
+#[test]
+fn a_chat_freezes_while_its_agent_is_removed_and_goes_on_once_its_added_again() {
+    let fake = Fake::ready();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("frozen-removed");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let mut app = start_with_claude(db_path.clone());
+    wait_until(&mut app, "checking Claude at launch", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+    open_chats_for(&mut app, "frozen-removed", &repo_dir);
+    send_and_wait(&mut app, &fake, "Hello there", 1);
+    let chat_id = only_chat_id(&db_path);
+
+    app.press_key("mod+,").unwrap();
+    app.wait_for_within("id:prefs-claude-remove", WAIT).unwrap();
+    app.idle(Duration::from_millis(750)).unwrap();
+    press_until(
+        &mut app,
+        "id:prefs-claude-remove",
+        "id:prefs-claude-confirm-remove",
+    );
+    app.press("id:prefs-claude-confirm-remove").unwrap();
+    app.wait_for_within("No agents yet", WAIT).unwrap();
+    app.press_window_close("preferences").unwrap();
+    wait_locked(
+        &mut app,
+        &chat_id,
+        "Frozen",
+        "Claude isn't added in Settings \u{203a} Providers, so this chat is frozen. Add it to keep chatting, or start fresh.",
+    );
+    assert!(app.screen().matches("id:chat-start-fresh").unwrap());
+
+    // Add Claude adds it in Settings › Providers, on its page, and the chat goes on.
+    app.press("id:chat-locked-add-agent").unwrap();
+    app.wait_for_within("Added Claude.", WAIT).unwrap();
+    app.press_window_close("preferences").unwrap();
+    wait_unlocked(&mut app, &chat_id);
+    send_and_wait(&mut app, &fake, "Back again", 2);
+}
+
+/// A chat whose model its agent's module stops listing freezes, offering only Start Fresh, which
+/// keeps the agent with its default model; listed again, the chat goes on.
+#[test]
+fn a_chat_freezes_once_its_agent_stops_listing_its_model_and_goes_on_once_its_listed_again() {
+    let both = || {
+        vec![
+            SelectChoice::new("fake-model-9", "Fake Model 9"),
+            SelectChoice::new("fake-model-8", "Fake Model 8"),
+        ]
+    };
+    let fake = Fake::ready();
+    fake.state().models = both();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("frozen-model");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let mut app = start_with_claude(db_path.clone());
+    wait_until(&mut app, "checking Claude at launch", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+    open_chats_for(&mut app, "frozen-model", &repo_dir);
+    press_until(&mut app, "id:chat-new-model", "role:option[Fake Model 9]");
+    app.press("role:option[Fake Model 9]").unwrap();
+    app.wait_for_gone("role:option[Fake Model 9]", WAIT)
+        .unwrap();
+    send_and_wait(&mut app, &fake, "Hello there", 1);
+    let chat_id = only_chat_id(&db_path);
+
+    let verified = "Verified Claude 1.2.0, signed in as me@example.com.";
+    let frozen = "Claude no longer offers the model fake-model-9 this chat uses, so it is frozen. Start fresh to go on with a model it offers.";
+    fake.state().models = vec![SelectChoice::new("fake-model-8", "Fake Model 8")];
+    check_claude_again(&mut app, verified);
+    wait_locked(&mut app, &chat_id, "Frozen", frozen);
+    // Nothing but Start Fresh: no module or agent to bring back.
+    assert!(app.screen().matches("id:chat-start-fresh").unwrap());
+    assert!(!app.screen().matches("id:chat-locked-open-modules").unwrap());
+    assert!(!app.screen().matches("id:chat-locked-add-agent").unwrap());
+
+    fake.state().models = both();
+    check_claude_again(&mut app, verified);
+    wait_unlocked(&mut app, &chat_id);
+
+    // Gone again, Start Fresh keeps Claude, which can still run.
+    fake.state().models = vec![SelectChoice::new("fake-model-8", "Fake Model 8")];
+    check_claude_again(&mut app, verified);
+    wait_locked(&mut app, &chat_id, "Frozen", frozen);
+    app.press("id:chat-start-fresh").unwrap();
+    app.wait_for_within("id:chat-new-provider-claude", WAIT)
+        .unwrap();
+    assert!(!app.screen().shows("Fake Model 9"));
+    send_and_wait(&mut app, &fake, "Fresh start", 2);
+}
+
+/// A chat whose agent is signed out needs sign-in: its composer is locked, and its banner offers
+/// only Claude's page, where signing in gives the chat back while it's open. Opening a chat that
+/// needs sign-in checks the agent again, since the last check may be out of date. An agent that
+/// isn't installed needs sign-in too, offering to install it.
+#[test]
+fn a_chat_needs_sign_in_while_its_agent_is_signed_out_and_goes_on_once_its_signed_in() {
+    let fake = Fake::ready();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("needs-sign-in");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let mut app = start_with_claude(db_path.clone());
+    wait_until(&mut app, "checking Claude at launch", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+    open_chats_for(&mut app, "needs-sign-in", &repo_dir);
+    send_and_wait(&mut app, &fake, "Hello there", 1);
+    let chat_id = only_chat_id(&db_path);
+
+    let needs = "Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to keep chatting.";
+    sign_claude_out(&mut app, &db_path);
+    wait_locked(&mut app, &chat_id, "Needs sign-in", needs);
+    assert!(!app.screen().matches("id:chat-start-fresh").unwrap());
+    assert!(
+        app.screen()
+            .matches("id:chat-locked-open-agent >> text:Sign In")
+            .unwrap()
+    );
+
+    // Sign In opens Claude's page; signing in there gives the chat back while it's open.
+    app.press("id:chat-locked-open-agent").unwrap();
+    app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
+        .unwrap();
+    app.idle(Duration::from_millis(750)).unwrap();
+    app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
+        .unwrap();
+    app.press("id:prefs-claude-module-sign-in-key").unwrap();
+    app.wait_for_within("Signed in to Claude as API key user.", WAIT)
+        .unwrap();
+    app.press_window_close("preferences").unwrap();
+    wait_unlocked(&mut app, &chat_id);
+    send_and_wait(&mut app, &fake, "Signed in again", 2);
+
+    // Signed out again, then back in outside Bruk: opening the chat checks Claude again, and the
+    // chat goes on.
+    sign_claude_out(&mut app, &db_path);
+    wait_locked(&mut app, &chat_id, "Needs sign-in", needs);
+    fake.state().account = Some("me@example.com".to_owned());
+    let calls = fake.state().status_calls;
+    app.press("id:chat-new-btn").unwrap();
+    app.wait_for_gone("id:chat-locked-banner", WAIT).unwrap();
+    press_until(
+        &mut app,
+        &format!("id:chat-row-{chat_id}"),
+        "Claude · 2 messages",
+    );
+    wait_until(&mut app, "checking Claude again as the chat opens", || {
+        fake.state().status_calls > calls
+    });
+    wait_unlocked(&mut app, &chat_id);
+
+    // Not installed, it needs sign-in too, offering to install it.
+    fake.state().installed = None;
+    check_claude_again(&mut app, "Claude isn\u{2019}t installed.");
+    wait_locked(
+        &mut app,
+        &chat_id,
+        "Needs sign-in",
+        "Claude isn't installed. Install it on its page in Settings \u{203a} Providers to keep chatting.",
+    );
+    assert!(
+        app.screen()
+            .matches("id:chat-locked-open-agent >> text:Install")
+            .unwrap()
+    );
+    fake.state().installed = Some("1.2.0".to_owned());
+    check_claude_again(
+        &mut app,
+        "Verified Claude 1.2.0, signed in as me@example.com.",
+    );
+    wait_unlocked(&mut app, &chat_id);
+}
+
 // ---- A module's definitions ------------------------------------------------------------------
 
 /// A module that adds nothing but definitions: an agent, a composite that runs it, and a workflow

@@ -347,9 +347,10 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
             });
             if switched.is_ok() {
                 load_modules_page();
-                // Its agents leave Settings › Providers while it's off, and come back when it's on.
+                // Its agents leave Settings › Providers while it's off, and come back when it's on;
+                // their chats freeze and unfreeze with it.
                 if !info.manifest.contributions.agent_providers.is_empty() {
-                    crate::agent_pages::refresh_turned_off_agents();
+                    crate::agent_pages::refresh_module_agents();
                 }
                 // The agents' pages and rows say whether they can run now.
                 for agent in &info.manifest.contributions.agent_providers {

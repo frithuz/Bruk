@@ -549,6 +549,8 @@ pub struct ChatSessionSummary {
     pub title: String,
     pub agent_label: String,
     pub provider: AgentProviderId,
+    /// The model picked when the chat started, when not the default.
+    pub model: Option<String>,
     pub status: ChatSessionStatus,
     pub preview: String,
     pub message_count: usize,
@@ -711,6 +713,7 @@ impl ChatSession {
             title: self.display_title(),
             agent_label: self.agent_label(),
             provider: self.provider.clone(),
+            model: self.model.clone(),
             status: self.status,
             preview: self.preview(),
             message_count: self.message_count(),

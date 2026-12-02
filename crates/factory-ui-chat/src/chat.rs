@@ -326,6 +326,9 @@ fn chat_list_row(
     let row_id = id.clone();
     let is_active = move || active_id.get().as_deref() == Some(row_id.as_str());
     let is_active_bg = is_active.clone();
+    // Frozen, or needing its agent signed in (BRUK-104).
+    let lock = computed(move || store::chat_summary_lock(&chat.get()));
+    let lock_id = format!("chat-row-{id}-locked");
 
     button()
         .test_id(&format!("chat-row-{id}"))
@@ -379,6 +382,10 @@ fn chat_list_row(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::text_primary()),
                         )
+                        .child(dynamic(move || match lock.get() {
+                            Some(lock) => lock_badge(&lock_id, &lock, true).into_element(),
+                            None => view().into_element(),
+                        }))
                         .child(
                             text(move || relative_time(chat.get().updated_at))
                                 .flex_shrink_0()
@@ -402,6 +409,31 @@ fn chat_list_row(
                     .text_size(px(11.0))
                     .text_color(palette::text_muted()),
                 ),
+        )
+}
+
+/// Says a chat is frozen or needs its agent signed in, as its row in the chat list and its header
+/// show it, in the warning colors so it stands out as much either way.
+fn lock_badge(test_id: &str, lock: &store::ChatLock, compact: bool) -> impl IntoElement {
+    let (px_x, py_y, size) = if compact {
+        (6.0, 1.5, 10.0)
+    } else {
+        (8.0, 3.5, 11.0)
+    };
+    view()
+        .test_id(test_id)
+        .flex_shrink_0()
+        .px(px(px_x))
+        .py(px(py_y))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(palette::pill_warning_border())
+        .bg(palette::pill_warning_bg())
+        .child(
+            text(lock.label())
+                .text_size(px(size))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::pill_warning_text()),
         )
 }
 
@@ -1054,6 +1086,9 @@ fn sandbox_picker(
 fn chat_conversation(draft: Signal<String>) -> impl IntoElement {
     let meta = computed(store::active_chat_meta);
     let rows = computed(store::active_chat_rows);
+    // Why the chat can't be sent to, if it can't (BRUK-104): its banner stands in for the
+    // composer until access is back.
+    let lock = computed(store::active_chat_lock);
     let scroller = element_ref();
     let following = signal(true);
 
@@ -1074,7 +1109,7 @@ fn chat_conversation(draft: Signal<String>) -> impl IntoElement {
     view()
         .flex_1()
         .min_h(px(0.0))
-        .child(chat_header(meta))
+        .child(chat_header(meta, lock))
         .child(
             view()
                 .flex_1()
@@ -1092,8 +1127,16 @@ fn chat_conversation(draft: Signal<String>) -> impl IntoElement {
                             move || {
                                 store::selected_project_id().is_some()
                                     && meta.get().is_some_and(|m| m.archived_at.is_none())
+                                    && lock.with(Option::is_none)
                             },
                             move || chat_composer(draft),
+                        ))
+                        .child(when(
+                            move || {
+                                meta.get().is_some_and(|m| m.archived_at.is_none())
+                                    && lock.with(Option::is_some)
+                            },
+                            move || locked_chat_banner(meta, lock),
                         ))
                         .child(when(
                             move || meta.get().is_some_and(|m| m.archived_at.is_some()),
@@ -1177,7 +1220,10 @@ fn transcript(
         )
 }
 
-fn chat_header(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement {
+fn chat_header(
+    meta: Memo<Option<ActiveChatMeta>>,
+    lock: Memo<Option<store::ChatLock>>,
+) -> impl IntoElement {
     let confirming_delete = signal(false);
 
     view()
@@ -1231,6 +1277,12 @@ fn chat_header(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement {
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
+                            .child(dynamic(move || match lock.get() {
+                                Some(lock) => {
+                                    lock_badge("chat-locked-pill", &lock, false).into_element()
+                                }
+                                None => view().into_element(),
+                            }))
                             .child(dynamic(move || match meta.get().and_then(|m| m.worktree) {
                                 Some(worktree) => {
                                     worktree_button(worktree.branch, worktree.path).into_element()
@@ -1408,6 +1460,106 @@ fn archived_chat_banner(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement 
                                 .text_color(palette::text_primary()),
                         ),
                 ),
+        )
+}
+
+/// Stands in for the composer of a chat that is frozen or needs its agent signed in (BRUK-104):
+/// why, naming the agent or the model, with what gives the chat back (adding the agent, Preferences
+/// › Modules, or the agent's page) and, for a frozen chat, Start Fresh. A reply that was running
+/// can still be stopped. It goes once access is back.
+fn locked_chat_banner(
+    meta: Memo<Option<ActiveChatMeta>>,
+    lock: Memo<Option<store::ChatLock>>,
+) -> impl IntoElement {
+    let running = move || meta.get().is_some_and(|m| m.status.is_running());
+    view()
+        .items_center()
+        .px(px(24.0))
+        .pt(px(6.0))
+        .pb(px(14.0))
+        .child(
+            view()
+                .test_id("chat-locked-banner")
+                .w_full()
+                .max_w(px(TRANSCRIPT_MAX_WIDTH))
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(14.0))
+                .py(px(11.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(palette::pill_warning_border())
+                .bg(palette::pill_warning_bg())
+                .child(icons::alert_circle(palette::pill_warning_text()))
+                .child(
+                    text(move || lock.get().map(|lock| lock.message()).unwrap_or_default())
+                        .test_id("chat-locked-message")
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .selectable(true)
+                        .text_size(px(12.0))
+                        .text_color(palette::text_primary()),
+                )
+                .child(dynamic(move || {
+                    let Some(lock) = lock.get() else {
+                        return view().into_element();
+                    };
+                    let mut actions = view().flex_row().items_center().gap(px(8.0));
+                    if let Some(action) = lock.action() {
+                        actions = actions.child(lock_action_button(action));
+                    }
+                    if lock.offers_start_fresh() {
+                        actions = actions.child(banner_button(
+                            "chat-start-fresh",
+                            "Start Fresh".to_owned(),
+                            move || {
+                                if let Some(meta) = meta.get_untracked() {
+                                    store::start_fresh_from_chat(&meta.id);
+                                }
+                            },
+                        ));
+                    }
+                    actions.into_element()
+                }))
+                .child(when(running, stop_button)),
+        )
+}
+
+/// The banner button that gives a locked chat back.
+fn lock_action_button(action: store::ChatLockAction) -> impl IntoElement {
+    let label = action.label();
+    let test_id = match &action {
+        store::ChatLockAction::AddAgent(_) => "chat-locked-add-agent",
+        store::ChatLockAction::OpenModules => "chat-locked-open-modules",
+        store::ChatLockAction::OpenAgentPage(..) => "chat-locked-open-agent",
+    };
+    banner_button(test_id, label, move || match &action {
+        store::ChatLockAction::AddAgent(provider) => store::add_agent_in_providers(provider),
+        store::ChatLockAction::OpenModules => store::open_modules_preferences(),
+        store::ChatLockAction::OpenAgentPage(provider, _) => store::open_agent_page(provider),
+    })
+}
+
+fn banner_button(test_id: &str, label: String, on_press: impl Fn() + 'static) -> impl IntoElement {
+    button()
+        .test_id(test_id)
+        .accessibility_label(label.clone())
+        .on_press(on_press)
+        .flex_shrink_0()
+        .px(px(11.0))
+        .py(px(5.0))
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::control_bg())
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .active(|s| s.opacity(0.8))
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::text_primary()),
         )
 }
 
@@ -3077,29 +3229,7 @@ fn chat_composer(draft: Signal<String>) -> impl IntoElement {
                         )
                         .child(dynamic(move || {
                             if running.get() {
-                                button()
-                                    .test_id("chat-stop-btn")
-                                    .accessibility_label("Stop")
-                                    .on_press(store::stop_active_chat)
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .px(px(12.0))
-                                    .py(px(6.5))
-                                    .rounded(px(8.0))
-                                    .border_1()
-                                    .border_color(palette::border_color())
-                                    .bg(palette::control_bg())
-                                    .hover(|s| s.bg(palette::subtle_surface_bg()))
-                                    .active(|s| s.opacity(0.85))
-                                    .child(icons::stop_square(palette::text_primary()))
-                                    .child(
-                                        text("Stop")
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette::text_primary()),
-                                    )
-                                    .into_element()
+                                stop_button().into_element()
                             } else {
                                 button()
                                     .test_id("chat-send-btn")
@@ -3154,6 +3284,33 @@ fn chat_composer(draft: Signal<String>) -> impl IntoElement {
                     .text_size(px(10.5))
                     .text_color(palette::text_muted()),
                 ),
+        )
+}
+
+/// Stops the open chat's running reply.
+fn stop_button() -> impl IntoElement {
+    button()
+        .test_id("chat-stop-btn")
+        .accessibility_label("Stop")
+        .on_press(store::stop_active_chat)
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(12.0))
+        .py(px(6.5))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::control_bg())
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .active(|s| s.opacity(0.85))
+        .child(icons::stop_square(palette::text_primary()))
+        .child(
+            text("Stop")
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_primary()),
         )
 }
 

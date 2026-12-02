@@ -9,18 +9,20 @@ use std::task::{Context, Poll, Waker};
 
 use factory_chat::{
     CHAT_ATTACHMENT_MAX_BYTES, ChatEvent, ChatSession, ChatSessionStatus, ChatTurnControl,
-    ChatWorktree,
+    ChatWorkspace, ChatWorktree,
 };
 use factory_config::{
-    AppPreferences, AttentionRequestBody, AttentionRequestKind, BrukHome, InboxState,
-    ReviewFileStat,
+    AgentModuleCheck, AppPreferences, AttentionRequestBody, AttentionRequestKind, BrukHome,
+    InboxState, ReviewFileStat,
 };
 use factory_github::{ProjectWorkQueue, WorkQueueStage, issue_task_prompt};
 use factory_module_api::settings::SelectChoice;
 use factory_runner::{PermissionPrompt, RunControlHandle, RunnerEvent};
 use factory_secrets::MemoryStore;
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
-use factory_types::{AgentProviderId, AppearanceMode, Project, ProjectSandboxMode};
+use factory_types::{
+    AgentProviderId, AppearanceMode, ClaudeModelOption, Project, ProjectSandboxMode,
+};
 use factory_workflows::{
     BrukCatalog, DefinitionOrigin, RunDetailTab, RunExecutionState, WorkflowDef, WorkflowNodeDef,
     WorkflowRunViewData,
@@ -28,6 +30,7 @@ use factory_workflows::{
 use nsh_core::element::{Runtime, create_root, effect};
 use tempfile::TempDir;
 
+use crate::chats::access::{ChatLock, ChatLockAction, FrozenChat};
 use crate::chats::attachments::{
     PASTED_ATTACHMENT_MAX_AGE_SECS, remove_pasted_attachment, remove_stale_pasted_attachments,
     save_pasted_attachment,
@@ -642,6 +645,119 @@ fn a_new_chat_offers_the_effort_levels_its_agents_settings_page_has() {
         .preferences
         .set_agent_module_efforts(&AgentProviderId::from_static("antigravity"), Vec::new());
     assert!(s.chats.chat_effort_options(&s.core, &s.settings).is_empty());
+}
+
+/// A chat whose agent isn't added is frozen and sends nothing, and Start Fresh opens a new chat in
+/// its project with its access and workspace and an agent that can run (BRUK-104). Until the
+/// module host has started, nothing is locked for a module's sake: an agent's module, its last
+/// check and the models it listed wait for the host.
+#[test]
+fn a_chat_whose_agent_isnt_added_is_frozen_sends_nothing_and_starts_fresh_with_one_that_can_run() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let project = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let mut s = state_for(&db_path);
+    let claude = AgentProviderId::from_static("claude");
+    let codex = AgentProviderId::from_static("codex");
+    s.core.preferences.add_agent_account(&codex);
+    let mut chat = ChatSession::new(
+        "chat-frozen",
+        project.id,
+        project.name.clone(),
+        claude.clone(),
+        None,
+        None,
+        ProjectSandboxMode::FullAccess,
+        0,
+    );
+    chat.workspace = ChatWorkspace::Worktree;
+    chat.model = Some("claude-gone".to_owned());
+    chat.push_user_message("Hello", 1);
+    s.chats.chat_sessions.insert("chat-frozen".to_owned(), chat);
+    s.core.selected_project = Some(project.id);
+    s.chats
+        .chat_selected
+        .insert(project.id, "chat-frozen".to_owned());
+
+    // Claude isn't added: the chat is frozen, offering to add it, and Start Fresh.
+    let lock = s
+        .core
+        .chat_lock(&claude, Some("claude-gone"))
+        .expect("frozen");
+    assert_eq!(lock, ChatLock::Frozen(FrozenChat::NotAdded(claude.clone())));
+    assert_eq!(lock.label(), "Frozen");
+    assert_eq!(
+        lock.message(),
+        "Claude isn't added in Settings \u{203a} Providers, so this chat is frozen. Add it to keep chatting, or start fresh."
+    );
+    assert_eq!(
+        lock.action(),
+        Some(ChatLockAction::AddAgent(claude.clone()))
+    );
+    assert_eq!(lock.action().unwrap().label(), "Add Claude");
+    assert!(lock.offers_start_fresh());
+
+    // It sends nothing: neither a new message nor the last one again is recorded or started.
+    let sent = s.chats.begin_chat_turn(
+        &s.core,
+        &s.settings,
+        &s.workflows,
+        &s.secrets,
+        "Still there?",
+        &[],
+        2,
+    );
+    assert_eq!(sent.map(|(id, _)| id), Err(lock.message()));
+    let retried = s.chats.retry_last_chat_turn(
+        &s.core,
+        &s.settings,
+        &s.workflows,
+        &s.secrets,
+        "chat-frozen",
+        2,
+    );
+    assert_eq!(retried.err(), Some(lock.message()));
+    let chat = &s.chats.chat_sessions["chat-frozen"];
+    assert_eq!(chat.message_count(), 1);
+    assert!(!chat.is_running());
+
+    // Codex is added. Before the host has started, its last check and its models wait for it.
+    s.core.preferences.agent_modules.record_check(
+        "codex",
+        AgentModuleCheck::SignedOut {
+            version: "1.0.0".to_owned(),
+        },
+    );
+    s.core.preferences.set_agent_module_models(
+        &codex,
+        vec![ClaudeModelOption {
+            value: "gpt-listed".to_owned(),
+            resolved_model: "gpt-listed".to_owned(),
+            display_name: "Listed".to_owned(),
+            description: String::new(),
+        }],
+    );
+    assert_eq!(s.core.chat_lock(&codex, Some("gpt-unlisted")), None);
+
+    // Start Fresh: a new chat in the project with the chat's access and workspace, and Codex,
+    // the agent that can run, with its default model. The frozen chat stays as it is.
+    assert_eq!(
+        s.chats
+            .prepare_fresh_chat(&s.core, &s.settings, "chat-frozen"),
+        Some(project.id)
+    );
+    assert_eq!(s.chats.chat_selected.get(&project.id), None);
+    assert_eq!(s.chats.chat_new_provider, Some(codex.clone()));
+    assert_eq!(
+        s.chats.chat_new_sandbox,
+        Some(ProjectSandboxMode::FullAccess)
+    );
+    assert_eq!(s.chats.chat_new_workspace, Some(ChatWorkspace::Worktree));
+    assert_eq!(s.chats.chat_new_model, None);
+    assert_eq!(s.chats.chat_sessions["chat-frozen"].message_count(), 1);
 }
 
 #[test]

@@ -50,6 +50,10 @@ pub use agent_pages::{
     rollback_agent_module_version, run_agent_module_action, set_agent_module_setting,
     sign_in_agent_module, sign_out_agent_module,
 };
+pub use chats::access::{
+    ChatLock, ChatLockAction, FrozenChat, SignInNeeded, active_chat_lock, chat_summary_lock,
+    start_fresh_from_chat,
+};
 pub use chats::attachments::{
     PendingChatAttachment, add_chat_attachment_uris, add_chat_attachments,
     add_pasted_chat_attachment, chat_pending_attachments, file_uri_to_path, remove_chat_attachment,
@@ -160,14 +164,15 @@ pub use preferences::machines::{
     update_prefs_machine_max_sessions, update_prefs_machine_ssh_key, update_prefs_machine_user,
 };
 pub use preferences::{
-    GeneralFlag, add_agent_account, clear_preferences_messages, close_preferences,
-    default_projects_dir_display, default_projects_dir_path, detected_ssh_auth_sock,
-    open_modules_preferences, open_preferences, open_preferences_tab, open_providers_preferences,
-    preferences, preferences_error, preferences_feedback, preferences_focused, preferences_open,
-    preferences_tab, remove_agent_account, reset_preferences_to_defaults, select_provider,
-    selected_provider_id, set_default_landing_view, set_default_projects_dir,
-    set_preferences_focused, set_preferences_tab, set_ssh_auth_sock, step_log_retention_days,
-    toggle_general_flag, toggle_keep_worktrees_on_failure, toggle_verbose_step_logs,
+    GeneralFlag, add_agent_account, add_agent_in_providers, clear_preferences_messages,
+    close_preferences, default_projects_dir_display, default_projects_dir_path,
+    detected_ssh_auth_sock, open_agent_page, open_modules_preferences, open_preferences,
+    open_preferences_tab, open_providers_preferences, preferences, preferences_error,
+    preferences_feedback, preferences_focused, preferences_open, preferences_tab,
+    remove_agent_account, reset_preferences_to_defaults, select_provider, selected_provider_id,
+    set_default_landing_view, set_default_projects_dir, set_preferences_focused,
+    set_preferences_tab, set_ssh_auth_sock, step_log_retention_days, toggle_general_flag,
+    toggle_keep_worktrees_on_failure, toggle_verbose_step_logs,
 };
 pub use project_settings::{
     active_project_settings, add_project_env_var, add_project_intake_filter,
