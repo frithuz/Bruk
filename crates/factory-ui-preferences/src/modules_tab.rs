@@ -618,12 +618,87 @@ fn contributes_card(module: &ModuleInfo) -> impl IntoElement {
             false,
         ));
     }
+    let contributions = &manifest.contributions;
+    if !contributions.commands.is_empty() {
+        any = true;
+        // With the shortcut Bruk kept for each, while the module is on.
+        let commands: Vec<String> = contributions
+            .commands
+            .iter()
+            .map(|command| {
+                let reference =
+                    factory_module_api::commands::command_ref(&manifest.id, &command.id);
+                match store::module_command(&reference).and_then(|kept| kept.shortcut_label()) {
+                    Some(shortcut) => format!("{} ({shortcut})", command.title),
+                    None => command.title.clone(),
+                }
+            })
+            .collect();
+        card = card.child(card_divider()).child(value_row(
+            if commands.len() == 1 {
+                "Command"
+            } else {
+                "Commands"
+            },
+            commands.join(", "),
+            false,
+        ));
+    }
+    if let Some(chrome) = chrome_summary(manifest) {
+        any = true;
+        card = card
+            .child(card_divider())
+            .child(value_row("Window", chrome, false));
+    }
     if !any {
         card = card
             .child(card_divider())
             .child(muted_row("Nothing Bruk shows yet."));
     }
     card
+}
+
+/// Where a module's menu items, toolbar items and status bar items go
+/// (`"Project menu: Sync Deploy Status · Toolbar: Deploys · Status bar: Deploys OK"`), or `None`
+/// when it adds none.
+fn chrome_summary(manifest: &ModuleManifest) -> Option<String> {
+    let contributions = &manifest.contributions;
+    let mut parts: Vec<String> = factory_module_api::commands::ModuleMenu::ALL
+        .into_iter()
+        .filter_map(|menu| {
+            let items: Vec<String> = contributions
+                .menu_items
+                .iter()
+                .filter(|item| item.menu == menu)
+                .map(|item| {
+                    item.title.clone().unwrap_or_else(|| {
+                        contributions.command(item.command.as_str()).map_or_else(
+                            || item.command.to_string(),
+                            |command| command.title.clone(),
+                        )
+                    })
+                })
+                .collect();
+            (!items.is_empty()).then(|| format!("{} menu: {}", menu.title(), items.join(", ")))
+        })
+        .collect();
+    if !contributions.toolbar_items.is_empty() {
+        let titles: Vec<&str> = contributions
+            .toolbar_items
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect();
+        parts.push(format!("Toolbar: {}", titles.join(", ")));
+    }
+    if !contributions.statusbar_items.is_empty() {
+        let texts: Vec<&str> = contributions
+            .statusbar_items
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect();
+        parts.push(format!("Status bar: {}", texts.join(", ")));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// What a module's `definitions` add to every project's catalog, kind by kind

@@ -33,7 +33,6 @@ pub(crate) struct RunViews {
     pub(crate) workflow_run_selected_step: usize,
     pub(crate) workflow_run_tab: RunDetailTab,
     pub(crate) workflow_run_inspector_visible: bool,
-    pub(crate) workflow_run_command_palette_open: bool,
     pub(crate) deploy_watch_entries: Vec<DeployWatchEntry>,
     /// Steps waiting for the user because their agent couldn't start MCP servers they need,
     /// by run id.
@@ -160,6 +159,18 @@ impl RunViews {
             None => RunExecutionState::Stopped,
         }
     }
+
+    /// The state of the run the run view shows, or `None` while it has no run yet, without
+    /// copying its view.
+    pub(crate) fn active_workflow_run_open_state(&self, core: &Core) -> Option<RunExecutionState> {
+        let (ref project, ref workflow) = self.active_workflow_run_key;
+        let shown = |view: &WorkflowRunViewData| (!view.is_empty()).then_some(view.execution_state);
+        match self.workflow_runs_detail.get(&self.active_workflow_run_key) {
+            Some(view) => shown(view),
+            None if core.demo_mode => shown(&WorkflowRunViewData::for_workflow(project, workflow)),
+            None => None,
+        }
+    }
 }
 
 pub fn active_workflow_run() -> WorkflowRunViewData {
@@ -170,6 +181,12 @@ pub fn active_workflow_run() -> WorkflowRunViewData {
 /// the run's view, steps and diffs and all.
 pub fn active_workflow_run_state() -> RunExecutionState {
     core().with(|core| run_views().with(|run_views| run_views.active_workflow_run_state(core)))
+}
+
+/// The state of the run the run view shows, or `None` while it has no run yet, for what needs
+/// only that.
+pub(crate) fn active_workflow_run_open_state() -> Option<RunExecutionState> {
+    core().with(|core| run_views().with(|run_views| run_views.active_workflow_run_open_state(core)))
 }
 
 pub fn active_workflow_run_key() -> (String, String) {
@@ -208,22 +225,6 @@ pub fn workflow_run_inspector_visible() -> bool {
 pub fn toggle_workflow_run_inspector() {
     run_views().update(|s| {
         s.workflow_run_inspector_visible = !s.workflow_run_inspector_visible;
-    });
-}
-
-pub fn workflow_run_command_palette_open() -> bool {
-    run_views().with(|s| s.workflow_run_command_palette_open)
-}
-
-pub fn toggle_workflow_run_command_palette() {
-    run_views().update(|s| {
-        s.workflow_run_command_palette_open = !s.workflow_run_command_palette_open;
-    });
-}
-
-pub fn set_workflow_run_command_palette_open(open: bool) {
-    run_views().update(|s| {
-        s.workflow_run_command_palette_open = open;
     });
 }
 

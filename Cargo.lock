@@ -989,6 +989,7 @@ dependencies = [
  "factory-store",
  "factory-types",
  "factory-ui-chat",
+ "factory-ui-common",
  "factory-ui-kit",
  "factory-ui-ops",
  "factory-ui-preferences",

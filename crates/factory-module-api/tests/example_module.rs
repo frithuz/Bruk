@@ -10,7 +10,8 @@ use std::{
 
 use factory_module_api::{
     AgentProviderId, CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId,
-    ModuleManifest, ModuleSettingsHandler, NoProgress, ProgressSink, StepTypeId,
+    ModuleManifest, ModuleSettingsHandler, NoProgress, ProgressSink, StatusBarItemId, StepTypeId,
+    ToolbarItemId,
     agent::{
         AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthEvent, AuthEventSink, AuthMethod, AuthMethodKind,
@@ -19,6 +20,11 @@ use factory_module_api::{
         PromptContent, PromptOutcome, PromptRequest, SandboxMode, SessionStartRequest,
         SignInRequest, StopReason, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind, UsageReport,
         UsageScope, WorkspaceSideEffects,
+    },
+    commands::{
+        CommandContext, CommandContribution, CommandHandler, CommandOutcome, CommandRequest,
+        CommandSource, KeyShortcut, MenuItemContribution, ModuleMenu, ProjectRef,
+        StatusBarItemContribution, ToolbarItemContribution, ToolbarMenuEntry, View, When,
     },
     definitions::{DefinitionBundle, DefinitionKind},
     services::{
@@ -1464,4 +1470,150 @@ fn the_host_refuses_a_step_form_with_a_field_that_is_not_an_input() {
         err.to_string(),
         "the form of step type `post` has the field `colour`, which isn't one of its inputs"
     );
+}
+
+// ---- A module with commands and window chrome ---------------------------------------------------
+
+/// Adds a command palette entry with a shortcut, a Project menu item, a toolbar menu and a status
+/// bar item, all running its two commands (`command`, `menu.item`, `toolbar.item`,
+/// `statusbar.item`).
+struct DeployModule {
+    rolled_back: Arc<Mutex<Vec<u64>>>,
+}
+
+fn deploy_command(id: &'static str) -> factory_module_api::CommandId {
+    factory_module_api::CommandId::from_static(id)
+}
+
+impl Module for DeployModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(
+            ModuleId::from_static("acme.deploy"),
+            "Deploy Watch",
+            "1.0.0",
+        )
+        .with_command(
+            CommandContribution::new(deploy_command("sync"), "Sync Deploy Status")
+                .with_shortcut(KeyShortcut::parse("mod+shift+u").unwrap()),
+        )
+        .with_command(
+            CommandContribution::new(deploy_command("rollback"), "Roll Back Deploy")
+                .with_when(When::has_selected_project()),
+        )
+        .with_menu_item(MenuItemContribution::new(
+            ModuleMenu::Project,
+            deploy_command("sync"),
+        ))
+        .with_toolbar_item(
+            ToolbarItemContribution::menu(
+                ToolbarItemId::from_static("deploys"),
+                "Deploys",
+                [
+                    ToolbarMenuEntry::new(deploy_command("sync")),
+                    ToolbarMenuEntry::new(deploy_command("rollback")).with_title("Roll Back"),
+                ],
+            )
+            .with_when(When::parse(r#"view == "work_queue" || view == "workflow_run""#).unwrap()),
+        )
+        .with_statusbar_item(
+            StatusBarItemContribution::new(StatusBarItemId::from_static("status"), "Deploys OK")
+                .with_command(deploy_command("sync")),
+        )
+    }
+
+    fn command_handler(&self) -> Option<Arc<dyn CommandHandler>> {
+        Some(Arc::new(DeployCommands {
+            rolled_back: Arc::clone(&self.rolled_back),
+        }))
+    }
+}
+
+struct DeployCommands {
+    rolled_back: Arc<Mutex<Vec<u64>>>,
+}
+
+impl CommandHandler for DeployCommands {
+    fn run_command(
+        &self,
+        _ctx: &ModuleContext,
+        request: CommandRequest,
+        _cancel: &CancelToken,
+    ) -> Result<CommandOutcome, ModuleError> {
+        match request.command.as_str() {
+            "sync" => Ok(CommandOutcome::done().with_message("3 environments up to date.")),
+            "rollback" => {
+                let project = request
+                    .context
+                    .project
+                    .ok_or_else(|| ModuleError::invalid_input("no project is selected"))?;
+                self.rolled_back.lock().unwrap().push(project.id);
+                Ok(CommandOutcome::done().with_message(format!("Rolled {} back.", project.name)))
+            }
+            other => Err(ModuleError::unsupported(format!("the command `{other}`"))),
+        }
+    }
+}
+
+#[test]
+fn a_commands_module_loads_and_runs_its_commands_with_the_window_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = DeployModule {
+        rolled_back: Arc::default(),
+    };
+    let host = TestHost::for_module(&module, dir.path());
+    host.load(&module).unwrap();
+    let manifest = module.manifest();
+    assert!(manifest.contributions.has_chrome());
+    assert_eq!(
+        manifest.contributions.menu_items[0].menu,
+        ModuleMenu::Project
+    );
+
+    // Where the toolbar menu and the rollback apply.
+    let queue = CommandContext::new(View::WorkQueue)
+        .with_projects(true)
+        .with_project(ProjectRef::new(7, "api"));
+    let inbox = CommandContext::new(View::Inbox).with_projects(true);
+    let toolbar_when = manifest.contributions.toolbar_items[0]
+        .when
+        .as_ref()
+        .unwrap();
+    assert!(toolbar_when.matches(&queue));
+    assert!(!toolbar_when.matches(&inbox));
+    let rollback = manifest.contributions.command("rollback").unwrap();
+    assert!(rollback.applies(&queue));
+    assert!(!rollback.applies(&inbox));
+
+    let handler = host.command_handler(&module).unwrap().unwrap();
+    let outcome = handler
+        .run_command(
+            &host.context(),
+            CommandRequest::new(deploy_command("rollback"), CommandSource::Toolbar, queue),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(outcome.message.as_deref(), Some("Rolled api back."));
+    assert_eq!(*module.rolled_back.lock().unwrap(), [7]);
+}
+
+#[test]
+fn listed_commands_have_to_come_with_a_handler() {
+    struct Forgetful;
+    impl Module for Forgetful {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::new(ModuleId::from_static("acme.forgetful"), "Forgetful", "1")
+                .with_command(CommandContribution::new(deploy_command("sync"), "Sync"))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let host = TestHost::for_module(&Forgetful, dir.path());
+    let Err(err) = host.load(&Forgetful) else {
+        panic!("a module without its command handler loaded");
+    };
+    assert!(
+        err.to_string()
+            .contains("lists commands but doesn't return a command handler"),
+        "{err}"
+    );
+    assert!(host.command_handler(&Forgetful).is_err());
 }

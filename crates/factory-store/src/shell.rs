@@ -275,7 +275,6 @@ pub fn open_project_workflow(project_id: ProjectId, workflow_name: &str) {
                     run_views.active_workflow_run_key = (project_name, target);
                     run_views.workflow_run_selected_step = step_index;
                     run_views.workflow_run_tab = RunDetailTab::Output;
-                    run_views.workflow_run_command_palette_open = false;
                     shell.active_view = ActiveView::WorkflowRun;
                     shell.status_message = None;
                 })

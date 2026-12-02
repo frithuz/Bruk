@@ -22,6 +22,7 @@ use factory_module_api::{
         AgentDescriptor, AgentProvider, AgentStatus, AuthEventSink, AuthStatus, InstallRequest,
         InstallStatus, SignInRequest,
     },
+    commands::CommandHandler,
     definitions::DefinitionBundle,
     services::{SettingsScope, StorageError},
     settings::{SettingActionOutcome, SettingsMap, SettingsSchema},
@@ -259,24 +260,26 @@ pub(crate) struct LoadedAgent {
 }
 
 /// A module the host registered: on, or turned off in Preferences › Modules.
-struct ModuleEntry {
-    manifest: ModuleManifest,
+pub(crate) struct ModuleEntry {
+    pub(crate) manifest: ModuleManifest,
     module: Arc<dyn Module>,
-    ctx: ModuleContext,
-    activity: Arc<ModuleActivity>,
+    pub(crate) ctx: ModuleContext,
+    pub(crate) activity: Arc<ModuleActivity>,
     /// `None` while the module is off: it hasn't been initialised, or has been shut down.
-    running: Mutex<Option<Running>>,
+    pub(crate) running: Mutex<Option<Running>>,
 }
 
 /// What a module that is on contributes besides its agents.
-struct Running {
+pub(crate) struct Running {
     settings: Option<Arc<dyn ModuleSettingsHandler>>,
     /// Its definitions (`definitions`), checked against its manifest; `None` when it has none.
     definitions: Option<DefinitionBundle>,
+    /// What runs its commands (`command`), when it lists any.
+    pub(crate) commands: Option<Arc<dyn CommandHandler>>,
 }
 
 impl ModuleEntry {
-    fn is_on(&self) -> bool {
+    pub(crate) fn is_on(&self) -> bool {
         lock(&self.running).is_some()
     }
 
@@ -359,7 +362,7 @@ struct Pane {
 /// Every call into a module may block; make them from worker threads, never the UI thread.
 pub struct ModuleHost {
     pub(crate) shared: Arc<Shared>,
-    modules: Vec<ModuleEntry>,
+    pub(crate) modules: Vec<ModuleEntry>,
     failures: Vec<ModuleFailure>,
     /// The agents of the modules that are on.
     agents: RwLock<BTreeMap<AgentProviderId, LoadedAgent>>,
@@ -373,6 +376,8 @@ pub struct ModuleHost {
     sign_ins: SignIns,
     pub(crate) sessions: Mutex<Vec<Weak<SessionInner>>>,
     pub(crate) shut_down: AtomicBool,
+    /// Fires when the host shuts down, cancelling the commands still running.
+    pub(crate) quit: CancelToken,
 }
 
 impl ModuleHost {
@@ -389,9 +394,10 @@ impl ModuleHost {
     /// lists and that no other module already provides them, that it returns a settings handler
     /// exactly when its manifest lists a settings pane, that the definitions it returns are
     /// exactly the ones its manifest lists, that the issue sources it returns are exactly the
-    /// ones its manifest lists and no other module already provides them, and that the step types
-    /// it returns are exactly the ones its manifest lists, each with a valid descriptor and a form
-    /// that edits only its inputs. A module people turned
+    /// ones its manifest lists and no other module already provides them, that the step types it
+    /// returns are exactly the ones its manifest lists, each with a valid descriptor and a form
+    /// that edits only its inputs, and that it returns a command handler exactly when its manifest
+    /// lists commands. A module people turned
     /// off is checked as far as its manifest and kept, but not initialised until it is turned on.
     pub fn start(config: ModuleHostConfig, modules: Vec<Arc<dyn Module>>) -> Self {
         let transport = config
@@ -428,6 +434,7 @@ impl ModuleHost {
             sign_ins: SignIns::new(config.sign_in_stop_grace),
             sessions: Mutex::new(Vec::new()),
             shut_down: AtomicBool::new(false),
+            quit: CancelToken::new(),
         };
         for module in modules {
             if let Err(failure) = host.load(module, &disabled) {
@@ -505,9 +512,10 @@ impl ModuleHost {
                 Self::collect_definitions(entry)?,
                 self.collect_issue_sources(entry)?,
                 Self::collect_step_types(entry)?,
+                Self::collect_command_handler(entry)?,
             ))
         });
-        let (agents, settings, definitions, sources, step_types) = match contributions {
+        let (agents, settings, definitions, sources, step_types, commands) = match contributions {
             Ok(contributions) => contributions,
             Err(error) => {
                 let _ = guard("shutting down", || entry.module.shutdown());
@@ -516,7 +524,7 @@ impl ModuleHost {
         };
         log::info!(
             target: "bruk::modules",
-            "module.loaded id={id} version={} api={} agents=[{}] settings_pane={} definitions={} issue_sources=[{}] step_types=[{}]",
+            "module.loaded id={id} version={} api={} agents=[{}] settings_pane={} definitions={} issue_sources=[{}] step_types=[{}] commands={} menu_items={} toolbar_items={} statusbar_items={}",
             manifest.version,
             manifest.api_version,
             agents
@@ -535,7 +543,11 @@ impl ModuleHost {
                 .iter()
                 .map(LoadedStepType::uses)
                 .collect::<Vec<_>>()
-                .join(",")
+                .join(","),
+            manifest.contributions.commands.len(),
+            manifest.contributions.menu_items.len(),
+            manifest.contributions.toolbar_items.len(),
+            manifest.contributions.statusbar_items.len()
         );
         let mut map = self.agents_mut();
         for agent in agents {
@@ -555,8 +567,33 @@ impl ModuleHost {
         *lock(&entry.running) = Some(Running {
             settings,
             definitions,
+            commands,
         });
         Ok(())
+    }
+
+    /// The module's command handler, which it returns exactly when its manifest lists commands.
+    fn collect_command_handler(
+        entry: &ModuleEntry,
+    ) -> Result<Option<Arc<dyn CommandHandler>>, ModuleError> {
+        let id = &entry.manifest.id;
+        let handler = guard("listing its commands", || entry.module.command_handler())?;
+        match (
+            entry.manifest.contributions.commands.is_empty(),
+            handler.is_some(),
+        ) {
+            (false, false) => Err(ModuleError::InvalidManifest {
+                message: format!(
+                    "module `{id}` lists commands but doesn't return a command handler"
+                ),
+            }),
+            (true, true) => Err(ModuleError::InvalidManifest {
+                message: format!(
+                    "module `{id}` returns a command handler, but its manifest lists no commands"
+                ),
+            }),
+            _ => Ok(handler),
+        }
     }
 
     /// The module's definitions, once they're checked against its manifest; `None` when it has
@@ -942,6 +979,7 @@ impl ModuleHost {
         if self.shut_down.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.quit.cancel();
         self.sign_ins.cancel_all();
         let sessions: Vec<_> = lock(&self.sessions)
             .drain(..)

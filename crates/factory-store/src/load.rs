@@ -793,7 +793,6 @@ impl AppState {
                 workflow_run_selected_step,
                 workflow_run_tab: RunDetailTab::Output,
                 workflow_run_inspector_visible: true,
-                workflow_run_command_palette_open: false,
                 deploy_watch_entries,
                 run_mcp_gates: BTreeMap::new(),
             },

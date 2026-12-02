@@ -1,5 +1,7 @@
 //! Main macOS desktop shell: unified header toolbar, left navigation rail, and active canvas.
 
+mod command_palette;
+
 pub(crate) use factory_ui_chat::{chat, workspace};
 pub(crate) use factory_ui_kit::{icons, palette};
 pub(crate) use factory_ui_ops::{
@@ -12,8 +14,10 @@ pub(crate) use factory_ui_workflows::{
 
 use factory_config::PreferencesTab;
 use factory_github::WorkQueueViewMode;
+use factory_module_api::commands::CommandSource;
 use factory_storage::DashboardGranularity;
 use factory_types::{ProjectColor, ProjectId};
+use factory_ui_common::module_chrome;
 use factory_workflows::RunExecutionState;
 use nsh_base::{SelectItem, SelectValue, button, select};
 use nsh_core::prelude::*;
@@ -38,6 +42,11 @@ pub(crate) fn shell() -> impl IntoElement {
             top_header_bar,
         ))
         .child(when(store::updater_banner_visible, update_banner))
+        .child(module_shortcuts())
+        .child(when(
+            store::command_palette_open,
+            command_palette::command_palette,
+        ))
         .child(
             view()
                 .flex_1()
@@ -53,12 +62,31 @@ pub(crate) fn shell() -> impl IntoElement {
                 .child(content_pane()),
         )
         .child(when(
-            || {
-                store::active_view() == ActiveView::WorkflowRun
-                    && !store::active_workflow_run().is_empty()
-            },
-            workflow_run_footer_bar,
+            || showing_run() || !store::module_statusbar_items().is_empty(),
+            footer_bar,
         ))
+}
+
+/// Whether the window shows a run, with its summary in the footer bar.
+fn showing_run() -> bool {
+    store::active_view() == ActiveView::WorkflowRun && !store::active_workflow_run().is_empty()
+}
+
+/// Binds the shortcuts of the modules' commands that apply to what the window shows. Bruk has
+/// already left out any that one of its own commands, or an earlier module, uses.
+fn module_shortcuts() -> impl IntoElement {
+    dynamic(|| {
+        for (shortcut, reference) in store::module_shortcuts() {
+            let bindable = nsh_core::keymap::Keystroke::parse_with(shortcut.as_str(), true)
+                .is_ok_and(|stroke| stroke.reserved(nsh_core::platform::Os::MacOs).is_none());
+            if bindable {
+                nsh_core::element::on_key(shortcut.as_str(), move |_| {
+                    store::run_module_command(&reference, CommandSource::Shortcut);
+                });
+            }
+        }
+        view()
+    })
 }
 
 fn top_header_bar() -> impl IntoElement {
@@ -130,7 +158,8 @@ fn top_header_bar() -> impl IntoElement {
                 .child(when(
                     || store::active_view() == ActiveView::WorkflowRun,
                     workflow_run_header_controls,
-                )),
+                ))
+                .child(module_chrome::module_toolbar_items()),
         )
 }
 
@@ -281,7 +310,7 @@ fn workflow_run_header_controls() -> impl IntoElement {
             button()
                 .test_id("wf-header-search")
                 .accessibility_label("Search or run a command")
-                .on_press(store::toggle_workflow_run_command_palette)
+                .on_press(store::toggle_command_palette)
                 .h(px(30.0))
                 .w(px(236.0))
                 .px(px(10.0))
@@ -1627,72 +1656,78 @@ fn content_pane() -> impl IntoElement {
         .child(when(|| store::status_message().is_some(), status_banner))
 }
 
-fn workflow_run_footer_bar() -> impl IntoElement {
+/// The window's footer bar: the open run's summary on the run view, and the status bar items of
+/// the modules that are on.
+fn footer_bar() -> impl IntoElement {
     view()
         .h(px(28.0))
         .flex_shrink_0()
         .flex_row()
         .items_center()
-        .justify_between()
+        .gap(px(14.0))
         .px(px(14.0))
         .bg(palette::header_bg())
         .border_t_1()
         .border_color(palette::border_color())
-        .child(dynamic(|| {
-            let run = store::active_workflow_run();
-            let dot_color = match run.execution_state {
-                RunExecutionState::Running | RunExecutionState::Succeeded => {
-                    palette::provider_dot_green()
-                }
-                RunExecutionState::Paused | RunExecutionState::NeedsApproval => {
-                    palette::review_amber()
-                }
-                RunExecutionState::Failed | RunExecutionState::Stopped => {
-                    palette::destructive_text()
-                }
-            };
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(14.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.5))
-                        .child(view().w(px(6.5)).h(px(6.5)).rounded_full().bg(dot_color))
-                        .child(
-                            text(run.footer_summary())
-                                .text_size(px(11.0))
-                                .text_color(palette::text_secondary()),
-                        ),
-                )
-                .child(
-                    text(format!("Elapsed {}", run.total_elapsed))
-                        .text_size(px(11.0))
-                        .tabular_nums()
-                        .text_color(palette::text_muted()),
-                )
-                .child(
-                    text(format!("Est. cost {}", run.budget_guard.formatted_spent()))
-                        .text_size(px(11.0))
-                        .tabular_nums()
-                        .text_color(palette::text_muted()),
-                )
-        }))
-        .child(
-            button()
-                .accessibility_label("Active modules")
-                .on_press(|| store::open_preferences_tab(PreferencesTab::Modules))
-                .hover(|s| s.opacity(0.8))
-                .child(
-                    text(move || {
-                        let count = store::active_workflow_run().active_modules_count;
-                        format!("{count} modules active")
-                    })
+        .child(when(showing_run, run_footer_summary))
+        .child(view().flex_1())
+        .child(module_chrome::module_status_items())
+        .child(when(showing_run, active_modules_button))
+}
+
+fn run_footer_summary() -> impl IntoElement {
+    dynamic(|| {
+        let run = store::active_workflow_run();
+        let dot_color = match run.execution_state {
+            RunExecutionState::Running | RunExecutionState::Succeeded => {
+                palette::provider_dot_green()
+            }
+            RunExecutionState::Paused | RunExecutionState::NeedsApproval => palette::review_amber(),
+            RunExecutionState::Failed | RunExecutionState::Stopped => palette::destructive_text(),
+        };
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(14.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.5))
+                    .child(view().w(px(6.5)).h(px(6.5)).rounded_full().bg(dot_color))
+                    .child(
+                        text(run.footer_summary())
+                            .text_size(px(11.0))
+                            .text_color(palette::text_secondary()),
+                    ),
+            )
+            .child(
+                text(format!("Elapsed {}", run.total_elapsed))
                     .text_size(px(11.0))
+                    .tabular_nums()
                     .text_color(palette::text_muted()),
-                ),
+            )
+            .child(
+                text(format!("Est. cost {}", run.budget_guard.formatted_spent()))
+                    .text_size(px(11.0))
+                    .tabular_nums()
+                    .text_color(palette::text_muted()),
+            )
+    })
+}
+
+fn active_modules_button() -> impl IntoElement {
+    button()
+        .accessibility_label("Active modules")
+        .on_press(|| store::open_preferences_tab(PreferencesTab::Modules))
+        .hover(|s| s.opacity(0.8))
+        .child(
+            text(move || {
+                let count = store::active_workflow_run().active_modules_count;
+                format!("{count} modules active")
+            })
+            .text_size(px(11.0))
+            .text_color(palette::text_muted()),
         )
 }
 

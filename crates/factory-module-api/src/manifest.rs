@@ -5,7 +5,11 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    API_VERSION, AgentProviderId, ApiVersion, IssueSourceId, ModuleId, StepTypeId,
+    API_VERSION, AgentProviderId, ApiVersion, CommandId, IssueSourceId, ModuleId, StepTypeId,
+    commands::{
+        CommandContribution, MenuItemContribution, StatusBarItemContribution,
+        ToolbarItemContribution,
+    },
     definitions::{DefinitionKind, DefinitionsManifest, is_definition_id},
 };
 
@@ -233,6 +237,36 @@ impl ModuleManifest {
         self
     }
 
+    /// Lists a command the module contributes (`command`), which the
+    /// [`CommandHandler`](crate::commands::CommandHandler) that
+    /// [`Module::command_handler`](crate::Module::command_handler) returns runs.
+    #[must_use]
+    pub fn with_command(mut self, command: CommandContribution) -> Self {
+        self.contributions.commands.push(command);
+        self
+    }
+
+    /// Lists a menu item the module contributes (`menu.item`).
+    #[must_use]
+    pub fn with_menu_item(mut self, item: MenuItemContribution) -> Self {
+        self.contributions.menu_items.push(item);
+        self
+    }
+
+    /// Lists a toolbar item the module contributes (`toolbar.item`).
+    #[must_use]
+    pub fn with_toolbar_item(mut self, item: ToolbarItemContribution) -> Self {
+        self.contributions.toolbar_items.push(item);
+        self
+    }
+
+    /// Lists a status bar item the module contributes (`statusbar.item`).
+    #[must_use]
+    pub fn with_statusbar_item(mut self, item: StatusBarItemContribution) -> Self {
+        self.contributions.statusbar_items.push(item);
+        self
+    }
+
     /// Whether the manifest's capabilities cover `request`.
     pub fn grants(&self, request: CapabilityRequest<'_>) -> bool {
         Capability::granted(&self.capabilities, request)
@@ -297,6 +331,7 @@ impl ModuleManifest {
                 }
             }
         }
+        crate::commands::validate(&self.id, &self.contributions)?;
         for capability in &self.capabilities {
             if let Capability::Network { hosts } = capability
                 && let Some(host) = hosts.iter().find(|host| !is_host_name(host))
@@ -333,8 +368,9 @@ fn is_host_name(host: &str) -> bool {
 /// What a module contributes, one entry per contribution point.
 ///
 /// Version 0.1 had one point, `agent.provider`; version 0.2 adds `settings.pane`,
-/// `definitions`, `issues.backend` and `step.type`. Later API versions add fields here, each
-/// defaulting to empty, so older manifests stay valid.
+/// `definitions`, `issues.backend` and `step.type`; version 0.3 adds `command`, `menu.item`,
+/// `toolbar.item` and `statusbar.item`. Later API versions add fields here, each defaulting to
+/// empty, so older manifests stay valid.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -362,6 +398,24 @@ pub struct ContributionManifest {
     /// from [`Module::step_handlers`](crate::Module::step_handlers) (`step.type`). Since API 0.2.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub step_types: Vec<StepTypeId>,
+    /// The module's commands (`command`), which the command palette lists and the
+    /// [`CommandHandler`](crate::commands::CommandHandler) that
+    /// [`Module::command_handler`](crate::Module::command_handler) returns runs. See
+    /// [`commands`](crate::commands). Since API 0.3.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<CommandContribution>,
+    /// Items in the *From modules* group of the `View`, `Project`, `Workflow` and `Run` menus
+    /// (`menu.item`), each running one of the module's commands. Since API 0.3.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub menu_items: Vec<MenuItemContribution>,
+    /// Buttons at the trailing end of the window's header toolbar (`toolbar.item`), each running
+    /// one of the module's commands or opening a menu of them. Since API 0.3.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub toolbar_items: Vec<ToolbarItemContribution>,
+    /// Short texts in the window's footer bar (`statusbar.item`), each running one of the
+    /// module's commands when pressed, if it has one. Since API 0.3.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub statusbar_items: Vec<StatusBarItemContribution>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -379,6 +433,22 @@ impl ContributionManifest {
             && self.definitions.is_empty()
             && self.issue_sources.is_empty()
             && self.step_types.is_empty()
+            && !self.has_chrome()
+    }
+
+    /// Whether the module contributes commands, menu items, toolbar items or status bar items.
+    pub fn has_chrome(&self) -> bool {
+        !(self.commands.is_empty()
+            && self.menu_items.is_empty()
+            && self.toolbar_items.is_empty()
+            && self.statusbar_items.is_empty())
+    }
+
+    /// The command `id`, when the module lists it.
+    pub fn command(&self, id: &str) -> Option<&CommandContribution> {
+        self.commands
+            .iter()
+            .find(|command| command.id.as_str() == id)
     }
 }
 
@@ -388,6 +458,10 @@ setters!(ContributionManifest {
     with_definitions(definitions): exact DefinitionsManifest;
     with_issue_source(issue_sources): push IssueSourceId;
     with_step_type(step_types): push StepTypeId;
+    with_command(commands): push CommandContribution;
+    with_menu_item(menu_items): push MenuItemContribution;
+    with_toolbar_item(toolbar_items): push ToolbarItemContribution;
+    with_statusbar_item(statusbar_items): push StatusBarItemContribution;
 });
 
 /// A problem with a [`ModuleManifest`].
@@ -430,6 +504,25 @@ pub enum ManifestError {
         definition_kind: DefinitionKind,
         id: String,
     },
+    #[error("module `{module}` lists command `{command}` more than once")]
+    DuplicateCommand {
+        module: ModuleId,
+        command: CommandId,
+    },
+    #[error("module `{module}`: its {item} runs the command `{command}`, which it doesn't list")]
+    UnknownCommand {
+        module: ModuleId,
+        /// The item, as people would name it (`"Project menu item"`, `"toolbar item `sync`"`).
+        item: String,
+        command: CommandId,
+    },
+    /// A command, menu item, toolbar item or status bar item that isn't right.
+    #[error("module `{module}`: its {item} {message}")]
+    InvalidChrome {
+        module: ModuleId,
+        item: String,
+        message: String,
+    },
 }
 
 #[cfg(test)]
@@ -455,7 +548,7 @@ mod tests {
         assert_eq!(json["id"], "bruk.codex");
         assert_eq!(
             json["api_version"],
-            serde_json::json!({ "major": 0, "minor": 2 })
+            serde_json::json!({ "major": 0, "minor": 3 })
         );
         assert_eq!(
             json["capabilities"][0],
@@ -638,6 +731,8 @@ mod tests {
         assert!(manifest.contributions.definitions.is_empty());
         assert!(manifest.contributions.issue_sources.is_empty());
         assert!(manifest.contributions.step_types.is_empty());
+        assert!(manifest.contributions.commands.is_empty());
+        assert!(!manifest.contributions.has_chrome());
         manifest.validate().unwrap();
     }
 

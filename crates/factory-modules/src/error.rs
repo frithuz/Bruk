@@ -22,6 +22,9 @@ pub enum HostError {
     /// No loaded module provides the step type a workflow's `uses:` names (`step.type`).
     #[error("no module provides the step type `{0}`")]
     UnknownStepType(String),
+    /// No module that is on lists the command (`<module id>/<command id>`).
+    #[error("no module provides the command `{0}`")]
+    UnknownCommand(String),
     /// A workflow step's inputs don't fit its step type, so it didn't run.
     #[error(
         "the inputs of this {step_type} step don't fit it: {}",

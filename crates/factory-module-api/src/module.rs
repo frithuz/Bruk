@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::{
     ModuleContext, ModuleError, ModuleManifest,
     agent::AgentProvider,
+    commands::CommandHandler,
     definitions::DefinitionBundle,
     issues::IssueSourceProvider,
     settings::{FieldProblem, SettingActionOutcome, SettingsMap, SettingsSchema},
@@ -23,7 +24,8 @@ use crate::{
 ///    if the module needs host services later.
 /// 3. One method per contribution point, such as [`Module::agent_providers`],
 ///    [`Module::settings_handler`], [`Module::definitions`], [`Module::issue_sources`] and
-///    [`Module::step_handlers`]. What they return has to match [`ModuleManifest::contributions`].
+///    [`Module::step_handlers`] and [`Module::command_handler`]. What they return has to match
+///    [`ModuleManifest::contributions`].
 /// 4. [`Module::shutdown`], once, when the module is turned off or Bruk quits, after every
 ///    session it opened has been closed.
 ///
@@ -79,6 +81,14 @@ pub trait Module: Send + Sync {
     /// [`steps`](crate::steps). Since API 0.2.
     fn step_handlers(&self) -> Vec<Arc<dyn WorkflowStepHandler>> {
         Vec::new()
+    }
+
+    /// What runs the module's commands (`command`): `Some` exactly when
+    /// [`ContributionManifest::commands`](crate::ContributionManifest::commands) lists some. Its
+    /// menu items, toolbar items and status bar items run them too. See
+    /// [`commands`](crate::commands). Since API 0.3.
+    fn command_handler(&self) -> Option<Arc<dyn CommandHandler>> {
+        None
     }
 }
 
