@@ -3,7 +3,7 @@
 use factory_chat::ChatWorkspace;
 use factory_config::ProjectSettings;
 use factory_module_api::settings::SelectChoice;
-use factory_types::{AgentProviderId, ProjectSandboxMode, default_provider};
+use factory_types::{AgentProviderId, ProjectSandboxMode, ProviderLabel, default_provider};
 use factory_workflows::BrukCatalog;
 use nsh_core::prelude::*;
 
@@ -22,13 +22,79 @@ impl ProjectSettingsState {
 }
 
 impl Core {
-    /// Whether new chats can pick `provider`: the user has added it.
-    fn chat_provider_allowed(&self, provider: &AgentProviderId) -> bool {
+    /// Whether new chats can pick `provider`: the user has added it, and its module isn't turned
+    /// off in Preferences › Modules.
+    pub(super) fn chat_provider_allowed(&self, provider: &AgentProviderId) -> bool {
         self.preferences.agent_account_for(provider).is_some()
+            && !crate::agent_pages::agent_turned_off(provider)
+    }
+
+    /// The agents new chats can pick, in Settings' order: the added ones whose module is on. An
+    /// added agent whose module is turned off comes back when it's turned on again.
+    fn chat_providers(&self) -> Vec<AgentProviderId> {
+        self.preferences
+            .agent_accounts()
+            .into_iter()
+            .map(|account| account.provider.clone())
+            .filter(|provider| !crate::agent_pages::agent_turned_off(provider))
+            .collect()
+    }
+
+    /// Why a new chat has no agent to pick, when it has none.
+    pub(super) fn no_chat_agent(&self) -> Option<NoChatAgent> {
+        if !self.chat_providers().is_empty() {
+            return None;
+        }
+        let added: Vec<AgentProviderId> = self
+            .preferences
+            .agent_accounts()
+            .into_iter()
+            .map(|account| account.provider.clone())
+            .collect();
+        Some(if added.is_empty() {
+            NoChatAgent::NoneAdded
+        } else {
+            NoChatAgent::ModulesOff(added)
+        })
+    }
+}
+
+/// Why a new chat has no agent to pick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoChatAgent {
+    /// No agent is added in Settings › Providers.
+    NoneAdded,
+    /// The agents added, every one of them with its module turned off in Preferences › Modules.
+    ModulesOff(Vec<AgentProviderId>),
+}
+
+impl NoChatAgent {
+    /// What to do to start a chat, as the new chat and the status line say it: `"Turn on Claude's
+    /// module in Preferences › Modules to start a chat"`.
+    pub fn message(&self) -> String {
+        match self {
+            Self::NoneAdded => {
+                "Add an agent in Settings \u{203a} Providers to start a chat".to_owned()
+            }
+            Self::ModulesOff(agents) => {
+                let modules: Vec<String> = agents
+                    .iter()
+                    .map(|agent| format!("{}'s", agent.label()))
+                    .collect();
+                let modules = match modules.split_last() {
+                    None => "an agent's".to_owned(),
+                    Some((last, [])) => last.clone(),
+                    Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+                };
+                format!("Turn on {modules} module in Preferences \u{203a} Modules to start a chat")
+            }
+        }
     }
 }
 
 impl Chats {
+    /// The agent the next new chat uses: the one picked last, else the project's default, else
+    /// the first one added, each only while it's added and its module is on.
     pub(crate) fn resolved_chat_new_provider(
         &self,
         core: &Core,
@@ -43,12 +109,7 @@ impl Chats {
                     .map(|settings| settings.default_provider.clone())
                     .filter(|p| core.chat_provider_allowed(p))
             })
-            .or_else(|| {
-                core.preferences
-                    .agent_accounts()
-                    .first()
-                    .map(|account| account.provider.clone())
-            })
+            .or_else(|| core.chat_providers().into_iter().next())
             .unwrap_or_else(default_provider)
     }
 
@@ -162,15 +223,15 @@ impl Chats {
     }
 }
 
-/// Providers a chat can talk to: the agents added in Settings, in Settings' order.
+/// Providers a new chat can talk to: the agents added in Settings whose module is on, in
+/// Settings' order. Follows modules being turned on and off.
 pub fn chat_provider_options() -> Vec<AgentProviderId> {
-    core().with(|s| {
-        s.preferences
-            .agent_accounts()
-            .into_iter()
-            .map(|account| account.provider.clone())
-            .collect()
-    })
+    core().with(Core::chat_providers)
+}
+
+/// Why a new chat has no agent to pick, when `chat_provider_options` is empty.
+pub fn chat_no_agent() -> Option<NoChatAgent> {
+    core().with(Core::no_chat_agent)
 }
 
 /// The selected project's agents as `(reference, name)`. An agent a module adds carries the

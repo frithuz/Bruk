@@ -116,10 +116,8 @@ impl Chats {
         let chat_id = match self.active_chat_id(core).cloned() {
             Some(id) => id,
             None => {
-                if core.preferences.agent_accounts().is_empty() {
-                    return Err(
-                        "Add an agent in Settings \u{203a} Providers to start a chat".to_owned(),
-                    );
+                if let Some(reason) = core.no_chat_agent() {
+                    return Err(reason.message());
                 }
                 let seq = chat_registry()
                     .lock()

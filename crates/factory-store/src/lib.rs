@@ -55,11 +55,12 @@ pub use chats::attachments::{
     add_pasted_chat_attachment, chat_pending_attachments, file_uri_to_path, remove_chat_attachment,
 };
 pub use chats::composer::{
-    chat_agent_options, chat_default_effort_label, chat_default_model_label, chat_effort_options,
-    chat_model_options, chat_new_agent, chat_new_effort, chat_new_model, chat_new_provider,
-    chat_new_sandbox, chat_new_workspace, chat_provider_options, chat_worktree_available,
-    effort_label, set_active_chat_sandbox, set_chat_new_agent, set_chat_new_effort,
-    set_chat_new_model, set_chat_new_provider, set_chat_new_sandbox, set_chat_new_workspace,
+    NoChatAgent, chat_agent_options, chat_default_effort_label, chat_default_model_label,
+    chat_effort_options, chat_model_options, chat_new_agent, chat_new_effort, chat_new_model,
+    chat_new_provider, chat_new_sandbox, chat_new_workspace, chat_no_agent, chat_provider_options,
+    chat_worktree_available, effort_label, set_active_chat_sandbox, set_chat_new_agent,
+    set_chat_new_effort, set_chat_new_model, set_chat_new_provider, set_chat_new_sandbox,
+    set_chat_new_workspace,
 };
 pub use chats::git::{
     ActiveChatChanges, ChatGitSummary, active_chat_changes, apply_active_chat_to_checkout,
@@ -161,8 +162,8 @@ pub use preferences::machines::{
 pub use preferences::{
     GeneralFlag, add_agent_account, clear_preferences_messages, close_preferences,
     default_projects_dir_display, default_projects_dir_path, detected_ssh_auth_sock,
-    open_preferences, open_preferences_tab, open_providers_preferences, preferences,
-    preferences_error, preferences_feedback, preferences_focused, preferences_open,
+    open_modules_preferences, open_preferences, open_preferences_tab, open_providers_preferences,
+    preferences, preferences_error, preferences_feedback, preferences_focused, preferences_open,
     preferences_tab, remove_agent_account, reset_preferences_to_defaults, select_provider,
     selected_provider_id, set_default_landing_view, set_default_projects_dir,
     set_preferences_focused, set_preferences_tab, set_ssh_auth_sock, step_log_retention_days,

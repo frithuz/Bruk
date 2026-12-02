@@ -138,7 +138,7 @@ reports them, show on the step and count toward the run.
 
 Next to workflows, each project has **Chats**: open-ended conversations with one of its agents
 (sidebar › project › Chats, or File › New Chat, ⌘T). A new chat picks a provider (one of the
-agents added in Settings › Providers; with none added, it says to add one), an optional agent from the project's `.agents/bruk` catalog,
+agents added in Settings › Providers whose module is on in Preferences › Modules; with none added, it says to add one, and when every added agent's module is turned off, it says to turn one on), an optional agent from the project's `.agents/bruk` catalog,
 what the agent may do (Read-only, Workspace write, Full access; changeable later), and where it
 works:
 

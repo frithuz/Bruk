@@ -2942,6 +2942,105 @@ fn project_settings_leaves_out_an_agent_whose_module_is_turned_off() {
     .unwrap();
 }
 
+/// Turns the fake module standing in for the agent `id` called `name` on or off in Preferences ›
+/// Modules, then closes Preferences.
+fn switch_agent_module(app: &mut Headless, id: &str, name: &str, on: bool) {
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-tab-modules").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    let row = format!("id:prefs-module-row-test-{id}");
+    app.wait_for_within(&row, WAIT).unwrap();
+    app.press(&row).unwrap();
+    let switch = format!("id:prefs-module-test-{id}-switch");
+    app.wait_for(&switch).unwrap();
+    app.press(&switch).unwrap();
+    if on {
+        app.wait_for_within(&format!("Turned Fake {name} on."), WAIT)
+            .unwrap();
+    } else {
+        app.wait_for_within(&format!("id:prefs-module-test-{id}-off"), WAIT)
+            .unwrap();
+    }
+    app.press_window_close("preferences").unwrap();
+}
+
+#[test]
+fn a_new_chat_offers_only_the_agents_whose_module_is_on() {
+    let claude = Fake::ready();
+    let codex = Fake::ready_as("codex", "Codex");
+    let _serial = with_fakes(&[&claude, &codex]);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("off-chat");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    add_agents(
+        &db_path,
+        &[
+            AgentProviderId::from_static("claude"),
+            AgentProviderId::from_static("codex"),
+        ],
+    );
+    let mut app = start_with_db(db_path);
+    open_chats_for(&mut app, "off-chat", &repo_dir);
+    app.wait_for_within("id:chat-new-provider-codex", WAIT)
+        .unwrap();
+    assert!(app.screen().matches("id:chat-new-provider-claude").unwrap());
+
+    // Claude's module turned off, the open new chat leaves Claude out.
+    switch_agent_module(&mut app, "claude", "Claude", false);
+    app.wait_for_gone("id:chat-new-provider-claude", WAIT)
+        .unwrap();
+    assert!(app.screen().matches("id:chat-new-provider-codex").unwrap());
+
+    // Codex's too: the new chat says to turn one on, offering no agent, and sending starts no
+    // chat.
+    switch_agent_module(&mut app, "codex", "Codex", false);
+    app.wait_for_within(
+        "Turn on Claude's or Codex's module in Preferences \u{203a} Modules to start a chat.",
+        WAIT,
+    )
+    .unwrap();
+    assert!(!app.screen().matches("id:chat-new-provider-codex").unwrap());
+    assert!(!app.screen().matches("id:chat-new-add-agent").unwrap());
+    app.type_text("id:chat-composer-input", "Hello there")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    app.wait_for(
+        "Turn on Claude's or Codex's module in Preferences \u{203a} Modules to start a chat",
+    )
+    .unwrap();
+    assert!(!app.screen().matches("role:button[Hello there]").unwrap());
+    // Open Modules goes where they're turned on.
+    app.press("id:chat-new-open-modules").unwrap();
+    app.wait_for_within("id:prefs-module-row-test-codex", WAIT)
+        .unwrap();
+    app.press_window_close("preferences").unwrap();
+
+    // Codex's back on: the new chat is Codex's, though Claude was added first and is the
+    // project's default, and the message goes to Codex.
+    switch_agent_module(&mut app, "codex", "Codex", true);
+    app.wait_for_within("id:chat-new-provider-codex", WAIT)
+        .unwrap();
+    assert!(!app.screen().matches("id:chat-new-provider-claude").unwrap());
+    assert!(!app.screen().matches("id:chat-new-no-agents").unwrap());
+    app.press("id:chat-send-btn").unwrap();
+    wait_until(&mut app, "Codex getting the message", || {
+        codex
+            .prompt_texts()
+            .iter()
+            .any(|text| text.contains("Hello there"))
+    });
+    assert!(claude.prompt_texts().is_empty());
+
+    // Claude's back on, a new chat offers it again.
+    switch_agent_module(&mut app, "claude", "Claude", true);
+    app.wait_for_within("id:chat-new-btn", WAIT).unwrap();
+    app.press("id:chat-new-btn").unwrap();
+    app.wait_for_within("id:chat-new-provider-claude", WAIT)
+        .unwrap();
+    assert!(app.screen().matches("id:chat-new-provider-codex").unwrap());
+}
+
 // ---- A module's definitions ------------------------------------------------------------------
 
 /// A module that adds nothing but definitions: an agent, a composite that runs it, and a workflow

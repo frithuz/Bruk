@@ -146,6 +146,11 @@ pub fn open_providers_preferences() {
     open_preferences_tab(PreferencesTab::Providers);
 }
 
+/// Opens Preferences on Preferences › Modules, where modules are turned on and off.
+pub fn open_modules_preferences() {
+    open_preferences_tab(PreferencesTab::Modules);
+}
+
 pub fn open_preferences_tab(tab: PreferencesTab) {
     let tab = available_preferences_tab(tab);
     preferences_window().update(|s| {

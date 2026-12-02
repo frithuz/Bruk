@@ -538,12 +538,27 @@ fn provider_radio_group() -> impl IntoElement {
     view().test_id("chat-new-provider").child(dynamic(|| {
         let providers = store::chat_provider_options();
         if providers.is_empty() {
+            // No agent added says where to add one; every added agent's module turned off, where
+            // to turn one on.
+            let reason = store::chat_no_agent().unwrap_or(store::NoChatAgent::NoneAdded);
+            let (button_id, label, open): (&str, &str, fn()) = match reason {
+                store::NoChatAgent::NoneAdded => (
+                    "chat-new-add-agent",
+                    "Add an Agent",
+                    store::open_providers_preferences,
+                ),
+                store::NoChatAgent::ModulesOff(_) => (
+                    "chat-new-open-modules",
+                    "Open Modules",
+                    store::open_modules_preferences,
+                ),
+            };
             return view()
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))
                 .child(
-                    text("Add an agent in Settings \u{203a} Providers to start a chat.")
+                    text(format!("{}.", reason.message()))
                         .test_id("chat-new-no-agents")
                         .flex_1()
                         .text_size(px(12.5))
@@ -551,9 +566,9 @@ fn provider_radio_group() -> impl IntoElement {
                 )
                 .child(
                     button()
-                        .test_id("chat-new-add-agent")
-                        .accessibility_label("Add an Agent")
-                        .on_press(store::open_providers_preferences)
+                        .test_id(button_id)
+                        .accessibility_label(label)
+                        .on_press(open)
                         .px(px(10.0))
                         .py(px(5.0))
                         .rounded(px(7.0))
@@ -562,7 +577,7 @@ fn provider_radio_group() -> impl IntoElement {
                         .bg(palette::control_bg())
                         .hover(|s| s.bg(palette::subtle_surface_bg()))
                         .child(
-                            text("Add an Agent")
+                            text(label)
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::text_primary()),

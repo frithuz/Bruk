@@ -187,10 +187,10 @@ People can turn any module off in Preferences › Modules, where Bruk lists each
 version, description, the capabilities it asks for and what it contributes. A module that is off
 is still checked as far as its manifest when Bruk starts, but isn't initialised, and contributes
 nothing: its agents can't run (a step or chat that asks for one says the module is off) and leave
-Preferences › Providers, its settings pane isn't shown, its definitions aren't in any project's
-catalog, its step types aren't in the palette, and its commands, menu items, toolbar items and
-status bar items (and so its views) leave the window. Turning it on runs steps 2 and 3; turning it
-off runs step 4, and Bruk refuses while one of
+Preferences › Providers and a new chat's agent picker, its settings pane isn't shown, its
+definitions aren't in any project's catalog, its step types aren't in the palette, and its
+commands, menu items, toolbar items and status bar items (and so its views) leave the window.
+Turning it on runs steps 2 and 3; turning it off runs step 4, and Bruk refuses while one of
 its agents has a session open or is opening one, installing or signing in, or one of its steps,
 commands or views is running.
 Its settings are kept either way, and Bruk remembers the choice in `bruk.db`.
