@@ -28,6 +28,7 @@ use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::runs::cleanup::{
     RunCheckout, RunCheckoutCleanup, clean_up_run_checkout, run_worktree_goes,
 };
+use crate::runs::held_back::WorkflowHold;
 use crate::runs::hold::{HeldRun, hold_run};
 use crate::runs::registry::{
     ActiveRun, ActiveRunRecord, GateKind, PendingGate, ReviewGate, reserve_run_number,
@@ -119,15 +120,36 @@ pub(crate) fn run_task_inputs(
     inputs
 }
 
+/// Why a run wasn't started.
+#[derive(Clone, Debug)]
+pub(crate) enum NotStarted {
+    /// Its workflow is held back: a step it could reach can't run now (BRUK-106).
+    HeldBack(WorkflowHold),
+    /// Anything else, as the status line says it.
+    Failed(String),
+}
+
+impl NotStarted {
+    /// What the status line says of it.
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::HeldBack(hold) => hold.refusal(),
+            Self::Failed(message) => message.clone(),
+        }
+    }
+}
+
 /// Starts a real run of a workflow for `task`: an issue's title when `issue_number` is set, or
-/// else the task as the person wrote it.
+/// else the task as the person wrote it. A workflow with a step it could reach whose agent or
+/// model can't be reached, or whose agent needs signing in again, doesn't start a run, however
+/// the run is started (BRUK-106).
 pub(crate) fn spawn_real_workflow_run(
     project_name: &str,
     workflow_id_or_name: &str,
     task: &str,
     issue_number: Option<u32>,
     open_run_view: bool,
-) -> Result<(String, u32), String> {
+) -> Result<(String, u32), NotStarted> {
     let setup = core().with_untracked(|core| {
         project_settings().with_untracked(|settings_state| {
             workflows().with_untracked(|workflows| {
@@ -146,6 +168,13 @@ pub(crate) fn spawn_real_workflow_run(
                     let workflow = catalog
                         .resolve_workflow_by_id_or_name(workflow_id_or_name)?
                         .clone();
+                    if let Some(hold) = core.workflow_hold(
+                        settings_state.project_settings.get(project_name),
+                        &catalog,
+                        &workflow,
+                    ) {
+                        return Some(Err(hold));
+                    }
 
                     let next_in_database = core
                         .db
@@ -176,29 +205,45 @@ pub(crate) fn spawn_real_workflow_run(
                         run_number,
                     );
 
-                    Some(RunLaunch {
+                    Some(Ok(RunLaunch {
                         request,
                         task: task.to_owned(),
                         started_at: current_unix_seconds(),
                         db: core.db.clone(),
                         view: None,
-                    })
+                    }))
                 })
             })
         })
     });
 
-    let Some(launch) = setup else {
-        log::warn!(
-            target: "bruk::workflow",
-            "workflow.launch.unresolved project={project_name:?} workflow={workflow_id_or_name:?}"
-        );
-        let message =
-            format!("Could not resolve workflow '{workflow_id_or_name}' for '{project_name}'");
-        if open_run_view {
-            shell().update(|s| s.status_message = Some(message.clone()));
+    let launch = match setup {
+        Some(Ok(launch)) => launch,
+        Some(Err(hold)) => {
+            log::info!(
+                target: "bruk::workflow",
+                "workflow.launch.held_back project={project_name:?} workflow={workflow_id_or_name:?} state={:?} step={:?}",
+                hold.state(),
+                hold.step
+            );
+            if open_run_view {
+                let message = hold.refusal();
+                shell().update(|s| s.status_message = Some(message));
+            }
+            return Err(NotStarted::HeldBack(hold));
         }
-        return Err(message);
+        None => {
+            log::warn!(
+                target: "bruk::workflow",
+                "workflow.launch.unresolved project={project_name:?} workflow={workflow_id_or_name:?}"
+            );
+            let message =
+                format!("Could not resolve workflow '{workflow_id_or_name}' for '{project_name}'");
+            if open_run_view {
+                shell().update(|s| s.status_message = Some(message.clone()));
+            }
+            return Err(NotStarted::Failed(message));
+        }
     };
     let request = &launch.request;
 
@@ -224,7 +269,7 @@ pub(crate) fn spawn_real_workflow_run(
             "workflow.launch.skipped_no_provider project={project_name:?} workflow={:?}",
             request.workflow.name
         );
-        return Err(if added.is_empty() {
+        return Err(NotStarted::Failed(if added.is_empty() {
             "no agent is added; add one in Settings \u{203a} Providers".to_owned()
         } else {
             let why = added
@@ -232,7 +277,7 @@ pub(crate) fn spawn_real_workflow_run(
                 .find_map(|provider| request.agent_modules.unavailable(provider))
                 .unwrap_or_default();
             format!("no added agent can run: {why}")
-        });
+        }));
     }
 
     Ok(launch_run(launch, open_run_view))

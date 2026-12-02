@@ -789,10 +789,10 @@ pub fn launch_overview_ad_hoc_run(id: &str, summary: &str) -> bool {
                             );
                             return;
                         }
-                        workflows.workflows_ad_hoc_open = false;
+                        // The drawer closes once the run has started: a workflow held back
+                        // (BRUK-106) starts none.
                         real_launch =
                             Some((project, id_owned.clone(), summary_owned.trim().to_owned()));
-                        started = true;
                         return;
                     }
                     let overview = workflows.ensure_workflows_overview_mut(core, &project);
@@ -816,7 +816,11 @@ pub fn launch_overview_ad_hoc_run(id: &str, summary: &str) -> bool {
         })
     });
     if let Some((project, wf_id, prompt)) = real_launch {
-        return spawn_real_workflow_run(&project, &wf_id, &prompt, None, true).is_ok();
+        let started = spawn_real_workflow_run(&project, &wf_id, &prompt, None, true).is_ok();
+        if started {
+            workflows().update(|workflows| workflows.workflows_ad_hoc_open = false);
+        }
+        return started;
     }
     started
 }

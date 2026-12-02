@@ -1428,6 +1428,29 @@ impl ProjectWorkQueue {
         true
     }
 
+    /// Puts an item just moved to In progress back in `ReadyForAgents` when its run wasn't
+    /// started because its workflow is held back (BRUK-106): it waits there until the workflow
+    /// can run. No run or agent goes with it, and the run number it was given is handed out again
+    /// when no later one has been.
+    pub fn return_unstarted_item(&mut self, issue_number: u32) -> bool {
+        let Some(item) = self
+            .items
+            .iter_mut()
+            .find(|item| item.issue_number == issue_number)
+        else {
+            return false;
+        };
+        if let Some(run_number) = item.run_number.take()
+            && self.next_run_number == run_number.saturating_add(1)
+        {
+            self.next_run_number = run_number;
+        }
+        item.agent_provider = None;
+        item.stage = WorkQueueStage::ReadyForAgents;
+        self.refresh_ready_labels();
+        true
+    }
+
     /// Moves all `NeedsSetup` held items back to `ReadyForAgents` and returns their issue numbers.
     pub fn resume_setup_held_items(&mut self) -> Vec<u32> {
         let mut resumed = Vec::new();
@@ -1468,9 +1491,19 @@ impl ProjectWorkQueue {
 
     /// Starts the first issue in `ReadyForAgents`.
     pub fn start_next_queued(&mut self) -> Result<(u32, u32), WorkQueueError> {
+        self.start_next_queued_where(|_| true)
+    }
+
+    /// Starts the first issue in `ReadyForAgents` that `startable` lets start: one whose
+    /// workflow isn't held back, say.
+    pub fn start_next_queued_where(
+        &mut self,
+        startable: impl Fn(&WorkQueueItem) -> bool,
+    ) -> Result<(u32, u32), WorkQueueError> {
         let next_issue = self
             .items_in_stage(WorkQueueStage::ReadyForAgents)
-            .first()
+            .into_iter()
+            .find(|item| startable(item))
             .map(|item| item.issue_number)
             .ok_or(WorkQueueError::NoQueuedIssues)?;
         let run_number = self.start_issue(next_issue)?;
@@ -2541,6 +2574,53 @@ mod tests {
         // A run that started and then stopped at a secret keeps its number.
         assert!(queue.hold_item_for_setup(1, "1Password is locked"));
         assert_eq!(queue.item(1).unwrap().run_number, Some(2));
+    }
+
+    /// An issue whose workflow is held back (BRUK-106) is passed over for the next one that can
+    /// start, and one whose run was refused goes back to wait in Ready for agents, with no run
+    /// number.
+    #[test]
+    fn issues_of_a_held_back_workflow_wait_in_ready_for_agents() {
+        let mut queue = ProjectWorkQueue::empty("my-app");
+        queue.update_intake_rules(
+            Vec::new(),
+            vec![IntakeRule::by_label("docs", "Docs refresh")],
+            "Fix issue".to_owned(),
+        );
+        queue.apply_issues(
+            "acme/my-app",
+            &[
+                labeled_issue(1, &[]),
+                labeled_issue(2, &["docs"]),
+                labeled_issue(3, &[]),
+            ],
+        );
+
+        // Fix issue is held back: #2, for Docs refresh, starts first.
+        let held = |item: &WorkQueueItem| item.workflow_name == "Fix issue";
+        assert_eq!(
+            queue.start_next_queued_where(|item| !held(item)),
+            Ok((2, 1))
+        );
+        assert_eq!(
+            queue.start_next_queued_where(|item| !held(item)),
+            Err(WorkQueueError::NoQueuedIssues)
+        );
+        assert_eq!(queue.item(1).unwrap().stage, WorkQueueStage::ReadyForAgents);
+        assert_eq!(queue.item(1).unwrap().status_text, "Next in queue");
+
+        // A run of #1 that was refused once it had been moved leaves it as it was.
+        assert_eq!(queue.start_issue(1).unwrap(), 2);
+        assert!(queue.return_unstarted_item(1));
+        let waiting = queue.item(1).unwrap();
+        assert_eq!(waiting.stage, WorkQueueStage::ReadyForAgents);
+        assert_eq!(waiting.status_text, "Next in queue");
+        assert_eq!(
+            (waiting.run_number, waiting.agent_provider.as_deref()),
+            (None, None)
+        );
+        assert_eq!(queue.total_run_count(), 1);
+        assert_eq!(queue.start_next_queued(), Ok((1, 2)));
     }
 
     #[test]

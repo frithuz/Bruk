@@ -744,9 +744,9 @@ pub fn launch_editor_ad_hoc_run(summary: &str) -> bool {
                                 );
                                 return;
                             }
-                            editors.workflow_editor_ad_hoc_open = false;
+                            // The card closes once the run has started: a workflow held back
+                            // (BRUK-106) starts none.
                             real_launch = Some((project, workflow_id, prompt.trim().to_owned()));
-                            launched = true;
                             return;
                         }
                         let wf_name = editors.active_workflow_editor_clone(core).workflow_name;
@@ -781,7 +781,11 @@ pub fn launch_editor_ad_hoc_run(summary: &str) -> bool {
         })
     });
     if let Some((project, wf_id, prompt_text)) = real_launch {
-        return spawn_real_workflow_run(&project, &wf_id, &prompt_text, None, true).is_ok();
+        let launched = spawn_real_workflow_run(&project, &wf_id, &prompt_text, None, true).is_ok();
+        if launched {
+            workflow_editors().update(|editors| editors.workflow_editor_ad_hoc_open = false);
+        }
+        return launched;
     }
     launched
 }

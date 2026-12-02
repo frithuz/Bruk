@@ -6,7 +6,8 @@ pub(crate) mod source;
 use std::collections::BTreeMap;
 
 use factory_github::{
-    ProjectWorkQueue, WorkQueueStage, WorkQueueViewMode, work_item_name, work_item_reference,
+    ProjectWorkQueue, WorkQueueError, WorkQueueStage, WorkQueueViewMode, work_item_name,
+    work_item_reference,
 };
 use factory_secrets::SecretFix;
 use factory_types::ProjectId;
@@ -14,11 +15,14 @@ use nsh_core::prelude::*;
 
 use crate::inbox::inbox;
 use crate::inbox::setup::close_notifications;
+use crate::project_settings::project_settings;
+use crate::runs::held_back::{held_back_queue_workflows, workflow_hold_untracked};
 use crate::runs::registry::runner_registry;
-use crate::runs::spawn::spawn_real_workflow_run;
+use crate::runs::spawn::{NotStarted, spawn_real_workflow_run};
 use crate::shell::{ActiveView, set_status_message, shell};
 use crate::state::{Core, PathLookup, core};
 use crate::work_queue::source::{spawn_working_label_update, sync_issues_for_active_project};
+use crate::workflows_overview::workflows;
 
 /// The work queue of each project, and the Work Queue page's controls.
 #[derive(Clone, Default)]
@@ -208,6 +212,22 @@ pub fn start_work_queue_issue(issue_number: u32) {
                 queues().update(|queues| {
                     let name = core.selected_project_name();
                     let demo = core.demo_mode;
+                    // An issue whose workflow is held back waits where it is (BRUK-106).
+                    if !demo
+                        && let Some(hold) = queues
+                            .work_queues
+                            .get(&name)
+                            .and_then(|queue| queue.item(issue_number))
+                            .filter(|item| item.stage == WorkQueueStage::ReadyForAgents)
+                            .and_then(|item| workflow_hold_untracked(&name, &item.workflow_name))
+                    {
+                        shell.status_message = Some(format!(
+                            "Couldn't start {}: {}",
+                            work_item_reference(issue_number),
+                            hold.refusal()
+                        ));
+                        return;
+                    }
                     let queue = queues.ensure_queue_mut(core, &name);
                     match queue.start_issue(issue_number) {
                         Ok(run_number) => {
@@ -238,8 +258,8 @@ pub fn start_work_queue_issue(issue_number: u32) {
 /// remembers which run it is so the item moves on when the run ends. An issue's run is linked to
 /// the issue and gets the working label; an ad-hoc run's isn't. When the run can't
 /// start, the item is held in Needs setup with the reason instead of holding a slot with nothing
-/// running.
-fn start_queue_item_run(project_name: &str, issue_number: u32, announce: bool) {
+/// running; when its workflow is held back (BRUK-106), it goes back to wait in Ready for agents.
+pub(crate) fn start_queue_item_run(project_name: &str, issue_number: u32, announce: bool) {
     let item = queues().with_untracked(|s| {
         s.work_queues
             .get(project_name)?
@@ -294,13 +314,21 @@ fn start_queue_item_run(project_name: &str, issue_number: u32, announce: bool) {
                     });
                 }
             }
-            Err(reason) => {
+            Err(not_started) => {
                 // Nothing runs, so no run number goes with the item.
-                queue.hold_unstarted_item_for_setup(issue_number, reason);
+                match not_started {
+                    NotStarted::HeldBack(_) => {
+                        queue.return_unstarted_item(issue_number);
+                    }
+                    NotStarted::Failed(reason) => {
+                        queue.hold_unstarted_item_for_setup(issue_number, reason);
+                    }
+                }
                 if announce {
                     shell.status_message = Some(format!(
-                        "Couldn't start {}: {reason}",
-                        work_item_reference(issue_number)
+                        "Couldn't start {}: {}",
+                        work_item_reference(issue_number),
+                        not_started.message()
                     ));
                 }
             }
@@ -324,8 +352,36 @@ pub fn start_next_queued_issue() {
                 queues().update(|queues| {
                     let name = core.selected_project_name();
                     let demo = core.demo_mode;
+                    // Issues whose workflow is held back wait; the next one that can start does
+                    // (BRUK-106).
+                    let held = if demo {
+                        BTreeMap::new()
+                    } else {
+                        project_settings().with_untracked(|settings| {
+                            workflows().with_untracked(|workflows| {
+                                queues
+                                    .work_queues
+                                    .get(&name)
+                                    .map_or_else(BTreeMap::new, |queue| {
+                                        held_back_queue_workflows(core, settings, workflows, queue)
+                                    })
+                            })
+                        })
+                    };
                     let queue = queues.ensure_queue_mut(core, &name);
-                    match queue.start_next_queued() {
+                    let next = queue
+                        .start_next_queued_where(|item| !held.contains_key(&item.workflow_name));
+                    if let Err(WorkQueueError::NoQueuedIssues) = next
+                        && let Some(hold) = queue
+                            .items_in_stage(WorkQueueStage::ReadyForAgents)
+                            .first()
+                            .and_then(|item| held.get(&item.workflow_name))
+                    {
+                        shell.status_message =
+                            Some(format!("No queued issue can start: {}", hold.refusal()));
+                        return;
+                    }
+                    match next {
                         Ok((issue_number, run_number)) => {
                             shell.active_view = ActiveView::WorkQueue;
                             queues.work_queue_selected_issue = Some(issue_number);
@@ -593,6 +649,11 @@ pub fn launch_ad_hoc_work_run(workflow_name: &str, title: &str) -> bool {
                 queues().update(|queues| {
                     let name = core.selected_project_name();
                     let demo = core.demo_mode;
+                    if !demo && let Some(hold) = workflow_hold_untracked(&name, &wf) {
+                        shell.status_message =
+                            Some(format!("Couldn't start the ad-hoc run: {}", hold.refusal()));
+                        return;
+                    }
                     let queue = queues.ensure_queue_mut(core, &name);
                     match queue.launch_ad_hoc(&wf, &prompt) {
                         Ok((issue_no, run_no)) => {

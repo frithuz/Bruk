@@ -11,9 +11,11 @@ use crate::host::module_host_slot;
 use crate::issue_sources::{host_error, issue_project, issue_source_unavailable};
 use crate::jobs::{flatten_worker_result, run_in_background};
 use crate::project_settings::{apply_project_settings_to_queue, project_settings};
+use crate::runs::held_back::held_back_queue_workflows;
 use crate::shell::shell;
 use crate::state::core;
 use crate::work_queue::{queues, start_queue_item_run};
+use crate::workflows_overview::workflows;
 
 /// Waits for the module host, then runs `work` with it: the answer, or why there is no host.
 fn with_host<T>(
@@ -259,10 +261,29 @@ pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
                                                 && settings.auto_start_matching_work
                                                 && !settings.archived
                                             {
+                                                // Issues whose workflow is held back wait in
+                                                // Ready for agents until it can run (BRUK-106).
+                                                let held = workflows().with_untracked(|workflows| {
+                                                    held_back_queue_workflows(
+                                                        core,
+                                                        settings_state,
+                                                        workflows,
+                                                        queue,
+                                                    )
+                                                });
+                                                if !held.is_empty() {
+                                                    log::info!(
+                                                        target: "bruk::work_queue",
+                                                        "work_queue.sync.held_back project={project_name:?} workflows={:?}",
+                                                        held.keys().collect::<Vec<_>>()
+                                                    );
+                                                }
                                                 while queue.busy_slots()
                                                     < settings.max_concurrent_runs as usize
                                                 {
-                                                    match queue.start_next_queued() {
+                                                    match queue.start_next_queued_where(|item| {
+                                                        !held.contains_key(&item.workflow_name)
+                                                    }) {
                                                         Ok((issue_no, _)) => {
                                                             auto_started_issues.push(issue_no)
                                                         }

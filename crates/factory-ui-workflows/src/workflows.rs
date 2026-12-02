@@ -13,6 +13,8 @@ use nsh_core::prelude::*;
 use factory_store as store;
 use factory_ui_kit::{icons, palette};
 
+use crate::held_back::{held_back_banner, held_back_pill};
+
 const INSPECTOR_WIDTH: f32 = 300.0;
 
 /// Header bar controls shown on the right when `ActiveView::Workflows` is active.
@@ -817,6 +819,10 @@ fn workflow_table_row(
                 ),
         );
     }
+    // Held back from new runs (BRUK-106), in the words a held run uses.
+    if let Some(hold) = store::workflow_hold(&workflow.id) {
+        title_row = title_row.child(held_back_pill(&format!("{row_test_id}-held"), &hold));
+    }
 
     let mut inner = view()
         .flex_row()
@@ -1110,6 +1116,9 @@ fn inspector_header(
     _edit_is_draft: Signal<bool>,
 ) -> impl IntoElement {
     let wf_id_for_editor = workflow.id.clone();
+    // A workflow held back from new runs (BRUK-106) says why, and Ad-hoc Run waits until it can.
+    let hold = store::workflow_hold(&workflow.id);
+    let held = hold.is_some();
 
     let mut header_title = view().flex_row().items_center().gap(px(7.0)).child(
         text(workflow.name.clone())
@@ -1176,6 +1185,8 @@ fn inspector_header(
                     button()
                         .test_id("wfo-inspector-adhoc")
                         .accessibility_label("Ad-hoc Run...")
+                        .disabled(held)
+                        .disabled_style(|s| s.opacity(0.45))
                         .on_press(move || store::set_workflows_ad_hoc_open(!ad_hoc_open))
                         .h(px(29.0))
                         .px(px(11.0))
@@ -1212,6 +1223,15 @@ fn inspector_header(
                         .child(icons::more_horizontal(palette::text_secondary())),
                 ),
         )
+        .child(hold.map_or_else(
+            || view().into_element(),
+            |hold| {
+                view()
+                    .mt(px(10.0))
+                    .child(held_back_banner("wfo", &hold, None))
+                    .into_element()
+            },
+        ))
 }
 
 fn inspector_edit_card(
@@ -1329,12 +1349,13 @@ fn inspector_ad_hoc_card(
     ad_hoc_summary: Signal<String>,
 ) -> impl IntoElement {
     let wf_id = workflow.id.clone();
+    let held = store::workflow_hold(&workflow.id).is_some();
     let start = move || {
         let prompt = ad_hoc_summary.get_untracked();
-        if !prompt.trim().is_empty() {
+        // What was typed stays when the run doesn't start.
+        if store::launch_overview_ad_hoc_run(&wf_id, &prompt) && !prompt.trim().is_empty() {
             ad_hoc_summary.set(String::new());
         }
-        let _ = store::launch_overview_ad_hoc_run(&wf_id, &prompt);
     };
 
     view()
@@ -1381,6 +1402,8 @@ fn inspector_ad_hoc_card(
                     button()
                         .test_id("wfo-adhoc-start")
                         .accessibility_label("Start Run")
+                        .disabled(held)
+                        .disabled_style(|s| s.opacity(0.45))
                         .on_press(start)
                         .px(px(10.0))
                         .py(px(4.5))

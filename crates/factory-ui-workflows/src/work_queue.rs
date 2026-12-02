@@ -12,6 +12,8 @@ use nsh_core::prelude::*;
 use factory_store as store;
 use factory_ui_kit::{icons, palette};
 
+use crate::held_back::held_back_banner;
+
 const INSPECTOR_WIDTH: f32 = 294.0;
 
 /// Main Work Queue split view (board/list canvas on left, contextual inspector on right).
@@ -559,6 +561,9 @@ fn issue_card(
     let stage = item.stage;
     let is_next_in_queue =
         stage == WorkQueueStage::ReadyForAgents && item.status_text == "Next in queue";
+    // Waiting for a workflow held back from new runs (BRUK-106).
+    let hold = store::work_queue_item_hold(issue_number);
+    let held = hold.is_some();
 
     let workflow_line = match item.run_number {
         Some(run_no) => format!("{} · run #{run_no}", item.workflow_name),
@@ -652,7 +657,12 @@ fn issue_card(
                 })
                 .flex_1()
                 .min_w(px(0.0))
-                .child(status_indicator(stage, &item.status_text)),
+                .child(match &hold {
+                    Some(hold) => {
+                        held_back_status(&format!("{card_test_id}-held"), hold).into_element()
+                    }
+                    None => status_indicator(stage, &item.status_text).into_element(),
+                }),
         );
 
     if is_next_in_queue {
@@ -661,6 +671,8 @@ fn issue_card(
             button()
                 .test_id(&start_id)
                 .accessibility_label("Start Now")
+                .disabled(held)
+                .disabled_style(|s| s.opacity(0.45))
                 .on_press(move || store::start_work_queue_issue(issue_number))
                 .px(px(9.5))
                 .py(px(4.0))
@@ -720,6 +732,23 @@ fn label_pill(label: &str) -> impl IntoElement {
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::text_secondary()),
+        )
+}
+
+/// What an item waiting for a workflow held back from new runs says in place of its status:
+/// `"Frozen · held back"`.
+fn held_back_status(test_id: &str, hold: &store::WorkflowHold) -> impl IntoElement + use<> {
+    view()
+        .test_id(test_id)
+        .flex_row()
+        .items_center()
+        .gap(px(5.5))
+        .child(icons::alert_circle(palette::pill_warning_text()))
+        .child(
+            text(format!("{} \u{b7} held back", hold.label()))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::pill_warning_text()),
         )
 }
 
@@ -858,6 +887,8 @@ fn list_issue_row(
         Some(run_no) => format!("{} · run #{run_no}", item.workflow_name),
         None => item.workflow_name.clone(),
     };
+    let hold = store::work_queue_item_hold(issue_number);
+    let held = hold.is_some();
 
     let mut row = view()
         .flex_row()
@@ -920,14 +951,17 @@ fn list_issue_row(
                                 .text_color(palette::text_muted()),
                         ),
                 )
-                .child(
-                    view()
-                        .w(px(180.0))
-                        .child(status_indicator(stage, &item.status_text)),
-                ),
+                .child(view().w(px(180.0)).child(match &hold {
+                    Some(hold) => {
+                        held_back_status(&format!("{list_row_id}-held"), hold).into_element()
+                    }
+                    None => status_indicator(stage, &item.status_text).into_element(),
+                })),
         )
         .child(match stage {
             WorkQueueStage::ReadyForAgents => button()
+                .disabled(held)
+                .disabled_style(|s| s.opacity(0.45))
                 .on_press(move || store::start_work_queue_issue(issue_number))
                 .px(px(9.0))
                 .py(px(4.0))
@@ -1195,6 +1229,8 @@ fn inspector_content(
                 .text_color(palette::text_secondary()),
         );
 
+    // Why it waits, when its workflow is held back from new runs (BRUK-106).
+    let mut held_banner = None;
     // Metadata key-value rows
     let mut meta = view().gap(px(7.5)).child(metadata_row(
         "Matched rule",
@@ -1204,6 +1240,19 @@ fn inspector_content(
 
     match item.stage {
         WorkQueueStage::ReadyForAgents => {
+            if let Some(hold) = store::work_queue_item_hold(issue_number) {
+                let note =
+                    if store::selected_project_id().is_some_and(store::project_auto_starts_work) {
+                        "It starts by itself once everything its workflow needs is reachable again."
+                    } else {
+                        "Start it once everything its workflow needs is reachable again."
+                    };
+                held_banner = Some(held_back_banner(
+                    "wq-inspector",
+                    &hold,
+                    Some(note.to_owned()),
+                ));
+            }
             if let Some((pos, total)) = queue.queue_position(issue_number) {
                 meta = meta.child(metadata_row(
                     "Queue position",
@@ -1271,6 +1320,9 @@ fn inspector_content(
         }
     }
 
+    if let Some(banner) = held_banner {
+        panel = panel.child(banner);
+    }
     panel = panel.child(meta);
 
     // Stage-specific action buttons
@@ -1345,6 +1397,8 @@ fn inspector_actions(
                         button()
                             .test_id("wq-inspector-start-now")
                             .accessibility_label("Start Now")
+                            .disabled(store::work_queue_item_hold(issue_number).is_some())
+                            .disabled_style(|s| s.opacity(0.45))
                             .on_press(move || {
                                 workflow_picker_open.set(false);
                                 store::start_work_queue_issue(issue_number);

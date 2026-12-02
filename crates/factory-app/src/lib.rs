@@ -195,6 +195,8 @@ fn app_surface() -> impl IntoElement {
     // Runs still going learn which agents and models can't run a step as access changes, and
     // stop before their next step when one ahead can't (BRUK-105).
     factory_store::watch_run_access();
+    // Work queue issues held back for a workflow that can't run start once it can (BRUK-106).
+    factory_store::watch_held_back_work();
     // Quitting and the updater's restart both come here. This Bruk counts as open until its
     // quit is done, so that another one quitting in the same process (tests run several) leaves
     // what this one started alone.

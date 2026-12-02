@@ -17,6 +17,8 @@ use nsh_core::prelude::*;
 use factory_store as store;
 use factory_ui_kit::{icons, palette};
 
+use crate::held_back::held_back_banner;
+
 const PALETTE_WIDTH: f32 = 252.0;
 const INSPECTOR_WIDTH: f32 = 316.0;
 const CANVAS_FLOW_WIDTH: f32 = 564.0;
@@ -252,6 +254,10 @@ fn header_actions_cluster() -> impl IntoElement {
             button()
                 .test_id("wfe-header-adhoc")
                 .accessibility_label("Ad-hoc Run...")
+                // A workflow held back from new runs (BRUK-106) runs once it can; the canvas
+                // says why.
+                .disabled(|| store::active_workflow_editor_hold().is_some())
+                .disabled_style(|s| s.opacity(0.45))
                 .on_press(|| {
                     let open = store::workflow_editor_ad_hoc_open();
                     store::set_workflow_editor_ad_hoc_open(!open);
@@ -781,6 +787,14 @@ fn center_workflow_canvas(ad_hoc_prompt: Signal<String>) -> impl IntoElement {
                 inner = inner.child(view().mb(px(14.0)).child(version_history_card(&doc)));
             }
 
+            if let Some(hold) = store::active_workflow_editor_hold() {
+                inner = inner.child(
+                    view()
+                        .mb(px(14.0))
+                        .child(held_back_banner("wfe", &hold, None)),
+                );
+            }
+
             if ad_hoc_open {
                 inner = inner.child(
                     view()
@@ -950,10 +964,10 @@ fn version_history_card(doc: &WorkflowEditorDocument) -> impl IntoElement {
 fn editor_ad_hoc_card(workflow_name: &str, ad_hoc_prompt: Signal<String>) -> impl IntoElement {
     let start = move || {
         let prompt = ad_hoc_prompt.get_untracked();
-        if !prompt.trim().is_empty() {
+        // What was typed stays when the run doesn't start.
+        if store::launch_editor_ad_hoc_run(&prompt) && !prompt.trim().is_empty() {
             ad_hoc_prompt.set(String::new());
         }
-        let _ = store::launch_editor_ad_hoc_run(&prompt);
     };
 
     view()
@@ -1009,6 +1023,8 @@ fn editor_ad_hoc_card(workflow_name: &str, ad_hoc_prompt: Signal<String>) -> imp
                     button()
                         .test_id("wfe-adhoc-start")
                         .accessibility_label("Start Run")
+                        .disabled(|| store::active_workflow_editor_hold().is_some())
+                        .disabled_style(|s| s.opacity(0.45))
                         .on_press(start)
                         .px(px(11.0))
                         .py(px(5.0))

@@ -602,7 +602,8 @@ pub fn restart_held_run_fresh(run_id: &str) {
     let (new_run_id, new_number) = match started {
         Ok(started) => started,
         Err(err) => {
-            shell().update(|shell| shell.status_message = Some(err));
+            let message = err.message();
+            shell().update(|shell| shell.status_message = Some(message));
             return;
         }
     };

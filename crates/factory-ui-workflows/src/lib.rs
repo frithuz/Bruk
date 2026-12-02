@@ -1,5 +1,6 @@
 //! Workflow editor, workflow run detail, workflows overview, work queue, and project settings UI views.
 
+mod held_back;
 pub mod project_settings;
 pub mod work_queue;
 pub mod workflow_editor;

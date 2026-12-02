@@ -1,6 +1,7 @@
 //! Workflow runs: the ones still going, their views, starting them, and the run folders they leave.
 
 pub(crate) mod cleanup;
+pub(crate) mod held_back;
 pub(crate) mod hold;
 pub(crate) mod registry;
 pub(crate) mod spawn;

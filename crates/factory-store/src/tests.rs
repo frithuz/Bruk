@@ -761,6 +761,147 @@ fn a_chat_whose_agent_isnt_added_is_frozen_sends_nothing_and_starts_fresh_with_o
     assert_eq!(s.chats.chat_sessions["chat-frozen"].message_count(), 1);
 }
 
+/// A workflow is held back from new runs (BRUK-106) while a step it could reach can't run, with
+/// its agent as the step, its agent definition and the project's settings resolve it; one with no
+/// agent step never is. What it says names the step, what can't be reached and what lets it run,
+/// in the words a held run uses, and the work queue knows which of its waiting issues' workflows
+/// are held back.
+#[test]
+fn a_workflow_with_a_step_whose_agent_cant_run_is_held_back_and_says_why() {
+    use factory_config::ProjectSettings;
+    use factory_github::IntakeRule;
+    use factory_module_api::issues::Issue;
+
+    use crate::chats::access::SignInNeeded;
+    use crate::runs::held_back::{WorkflowHold, held_back_queue_workflows};
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("web");
+    let workflows_dir = root.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows_dir).unwrap();
+    std::fs::write(
+        workflows_dir.join("review.yaml"),
+        "id: review\nname: Review it\nnodes:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: make\n  - kind: loop\n    id: fix\n    name: Fix\n    steps:\n      - kind: agent_task\n        id: plan\n        name: Plan\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workflows_dir.join("build.yaml"),
+        "id: build\nname: Build only\nnodes:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: make\n",
+    )
+    .unwrap();
+    let catalog = BrukCatalog::load_for_project(&root);
+    let review = catalog.resolve_workflow("review").cloned().unwrap();
+    let build = catalog.resolve_workflow("build").cloned().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let mut s = state_for(&db_path);
+    let claude = AgentProviderId::from_static("claude");
+    let codex = AgentProviderId::from_static("codex");
+    let mut settings = ProjectSettings::empty("web", &root.display().to_string(), "main");
+    settings.default_provider = codex.clone();
+
+    // The step inside the loop runs with the project's default agent, Codex, which isn't added.
+    let hold = s
+        .core
+        .workflow_hold(Some(&settings), &catalog, &review)
+        .expect("held back");
+    assert_eq!(hold.step, "Plan");
+    assert_eq!(hold.state(), RunExecutionState::Frozen);
+    assert_eq!(hold.label(), "Frozen");
+    assert_eq!(
+        hold.lock,
+        ChatLock::Frozen(FrozenChat::NotAdded(codex.clone()))
+    );
+    assert_eq!(
+        hold.message(),
+        "Step 'Plan' can't run: Codex isn't added in Settings \u{203a} Providers. Add it to run this workflow."
+    );
+    assert_eq!(
+        hold.refusal(),
+        "'Review it' is frozen. Step 'Plan' can't run: Codex isn't added in Settings \u{203a} Providers. Add it to run this workflow."
+    );
+    assert_eq!(hold.action(), Some(ChatLockAction::AddAgent(codex.clone())));
+    assert_eq!(
+        s.core.workflow_hold(Some(&settings), &catalog, &build),
+        None
+    );
+    // With no settings, the default agent is Claude.
+    assert_eq!(
+        s.core
+            .workflow_hold(None, &catalog, &review)
+            .map(|hold| hold.lock),
+        Some(ChatLock::Frozen(FrozenChat::NotAdded(claude.clone())))
+    );
+
+    // The work queue's waiting issues for Review it are held back; those for Build only aren't.
+    let mut queue = ProjectWorkQueue::empty("web");
+    queue.update_intake_rules(
+        Vec::new(),
+        vec![IntakeRule::by_label("ci", "Build only")],
+        "Review it".to_owned(),
+    );
+    queue.apply_issues(
+        "acme/web",
+        &[
+            Issue::new(1, "Fix the login page", "https://example.com/1").with_author_trusted(true),
+            Issue::new(2, "Bump the build", "https://example.com/2")
+                .with_label("ci")
+                .with_author_trusted(true),
+        ],
+    );
+    s.workflows
+        .catalogs
+        .insert("web".to_owned(), catalog.clone());
+    s.settings
+        .project_settings
+        .insert("web".to_owned(), settings.clone());
+    let held = held_back_queue_workflows(&s.core, &s.settings, &s.workflows, &queue);
+    assert_eq!(held.keys().collect::<Vec<_>>(), ["Review it"]);
+
+    // Codex added (the module host hasn't started in a unit test, so nothing is held for a
+    // module's sake), the workflow can run.
+    s.core.preferences.add_agent_account(&codex);
+    assert_eq!(
+        s.core.workflow_hold(Some(&settings), &catalog, &review),
+        None
+    );
+    assert!(held_back_queue_workflows(&s.core, &s.settings, &s.workflows, &queue).is_empty());
+
+    // What it says for each other reason.
+    let held_for = |lock: ChatLock| WorkflowHold {
+        workflow_name: "Review it".to_owned(),
+        step: "Plan".to_owned(),
+        lock,
+    };
+    let signed_out = held_for(ChatLock::NeedsSignIn {
+        provider: claude.clone(),
+        reason: SignInNeeded::SignedOut,
+    });
+    assert_eq!(signed_out.state(), RunExecutionState::NeedsSignIn);
+    assert_eq!(
+        signed_out.refusal(),
+        "'Review it' needs sign-in. Step 'Plan' can't run: Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to run this workflow."
+    );
+    assert_eq!(signed_out.action().unwrap().label(), "Sign In");
+    let module_off = held_for(ChatLock::Frozen(FrozenChat::ModuleOff {
+        provider: claude.clone(),
+        module: "Claude".to_owned(),
+    }));
+    assert_eq!(
+        module_off.message(),
+        "Step 'Plan' can't run: Claude runs through the Claude module, which is turned off in Preferences \u{203a} Modules. Turn the module on to run this workflow."
+    );
+    assert_eq!(module_off.action(), Some(ChatLockAction::OpenModules));
+    let model_gone = held_for(ChatLock::Frozen(FrozenChat::ModelGone {
+        provider: claude.clone(),
+        model: "claude-old".to_owned(),
+    }));
+    assert_eq!(
+        model_gone.message(),
+        "Step 'Plan' can't run: Claude no longer offers the model claude-old. This workflow runs once it offers the model again, or with a model it offers."
+    );
+    assert_eq!(model_gone.action(), None);
+}
+
 /// A run held before a step is still held when Bruk opens again (BRUK-105): it keeps its Inbox
 /// item and its work queue item stays in progress, rather than going back to Ready for agents.
 /// What its banner offers follows what can be reached now: with its agent not added, adding it

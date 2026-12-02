@@ -19,8 +19,8 @@ use std::{
 
 use factory_config::AgentModuleCheck;
 use factory_module_api::{
-    AgentProviderId, CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId,
-    ModuleManifest, ModuleSettingsHandler, ProgressReport, ProgressSink, StepTypeId,
+    AgentProviderId, CancelToken, Capability, IssueSourceId, Module, ModuleContext, ModuleError,
+    ModuleId, ModuleManifest, ModuleSettingsHandler, ProgressReport, ProgressSink, StepTypeId,
     agent::{
         AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthEvent, AuthEventSink, AuthMethod, AuthMethodKind,
@@ -31,6 +31,10 @@ use factory_module_api::{
         UsageScope,
     },
     definitions::DefinitionBundle,
+    issues::{
+        Issue, IssueFilterClause, IssueList, IssueProject, IssueSourceDescriptor,
+        IssueSourceProvider,
+    },
     services::SettingsScope,
     settings::{
         Field, FieldCondition, FieldKind, InfoRow, Notice, NoticeTone, SelectChoice, SettingAction,
@@ -3397,7 +3401,7 @@ fn write_held_workflow(repo_dir: &Path, id: &str, gate: bool, model: Option<&str
     std::fs::write(
         dir.join(format!("{id}.yaml")),
         format!(
-            "id: {id}\nname: {id}\ntriggers:\n  work_queue: false\n  ad_hoc: true\nnodes:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: echo built\n{gate}  - kind: agent_task\n    id: review\n    name: Review\n    provider: claude\n{model}    prompt: \"Review {{{{ steps.build.output }}}}\"\n  - kind: shell_command\n    id: after\n    name: After\n    command: echo after\n"
+            "id: {id}\nname: {id}\ntriggers:\n  work_queue: true\n  ad_hoc: true\nnodes:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: echo built\n{gate}  - kind: agent_task\n    id: review\n    name: Review\n    provider: claude\n{model}    prompt: \"Review {{{{ steps.build.output }}}}\"\n  - kind: shell_command\n    id: after\n    name: After\n    command: echo after\n"
         ),
     )
     .unwrap();
@@ -3464,11 +3468,12 @@ fn saved_run(db_path: &Path, number: u32) -> factory_storage::PersistedWorkflowR
         .unwrap_or_else(|| panic!("run #{number} is saved"))
 }
 
-/// A run with a step ahead whose agent's module is turned off doesn't start: it is frozen as it
-/// is, in the run view, the sidebar and the Inbox, with nothing run. With the module back on,
-/// Resume starts it, and it runs to the end.
+/// A workflow with a step whose agent's module is turned off starts no run (BRUK-106): the
+/// Workflows page marks it Frozen, naming the step and what to fix, with Ad-hoc Run unavailable,
+/// and so does the workflow editor, and nothing runs or is saved. Once the module is back on, it
+/// runs.
 #[test]
-fn a_run_whose_agent_is_off_never_starts_and_resume_starts_it_once_its_back() {
+fn a_workflow_whose_agents_module_is_off_starts_no_run_until_its_back_on() {
     let fake = Fake::ready();
     let _serial = with_fake(&fake);
     let temp = TempDir::new().unwrap();
@@ -3479,56 +3484,51 @@ fn a_run_whose_agent_is_off_never_starts_and_resume_starts_it_once_its_back() {
     link_project(&mut app, "held-start", &repo_dir);
 
     switch_agent_module(&mut app, "claude", "Claude", false);
-    start_ad_hoc(&mut app, "review-it");
-    wait_held(
-        &mut app,
-        "Frozen",
-        "Stopped before step 'Build', since step 'Review' can't run: Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules. Turn the module on to resume, or restart fresh.",
-        "Frozen \u{b7} before step 1 of 3",
-    );
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for_within("id:wfo-row-review-it-held", WAIT)
+        .unwrap();
+    app.press("id:wfo-row-review-it").unwrap();
+    let frozen = "Step 'Review' can't run: Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules. Turn the module on to run this workflow.";
+    app.wait_for_within(frozen, WAIT).unwrap();
     let screen = app.screen();
-    assert!(screen.matches("id:wf-held-open-modules").unwrap());
-    assert!(screen.matches("id:wf-held-restart-fresh").unwrap());
-    assert!(!screen.matches("id:wf-held-resume").unwrap());
-    // Nothing ran.
-    assert!(screen.matches("id:wf-step-card-1 >> text:Queued").unwrap());
-    assert!(fake.prompt_texts().is_empty());
-    // The sidebar marks the workflow, and the run is saved as it is.
     assert!(
         screen
-            .matches("id:sidebar-workflows-1 >> text:1 frozen")
+            .matches("id:wfo-row-review-it-held >> text:Frozen")
             .unwrap()
     );
-    assert_eq!(
-        saved_run(&db_path, 1).status,
-        factory_core::RunExecutionState::Frozen
+    assert!(screen.matches("id:wfo-held-banner >> text:Frozen").unwrap());
+    assert!(screen.matches("id:wfo-held-open-modules").unwrap());
+    assert!(!screen.enabled("id:wfo-inspector-adhoc").unwrap());
+
+    // The workflow editor says so too, and its Ad-hoc Run waits.
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for_within("id:wfe-held-banner", WAIT).unwrap();
+    assert!(app.screen().shows(frozen));
+    assert!(!app.screen().enabled("id:wfe-header-adhoc").unwrap());
+    app.press("id:wfe-header-back").unwrap();
+    assert!(fake.prompt_texts().is_empty());
+    assert!(
+        ProjectDatabase::open(&db_path)
+            .unwrap()
+            .list_all_workflow_runs()
+            .unwrap()
+            .is_empty(),
+        "no run was started"
     );
 
-    // The Inbox has it, and opens it.
-    app.press("id:sidebar-inbox-btn").unwrap();
-    app.wait_for_within("Run #1 is frozen", WAIT).unwrap();
-    app.press("id:inbox-held-open-run").unwrap();
-    app.wait_for_within("id:wf-held-banner", WAIT).unwrap();
-
+    // Back on, the Workflows page marks it no more, and it runs.
     switch_agent_module(&mut app, "claude", "Claude", true);
-    resume_and_finish(
-        &mut app,
-        "Everything this run needs is reachable again. Resume to start it, or restart it fresh.",
-        "review-it",
-        3,
-    );
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for_within("id:wfo-row-review-it", WAIT).unwrap();
+    app.wait_for_gone("id:wfo-row-review-it-held", WAIT)
+        .unwrap();
+    start_ad_hoc(&mut app, "review-it");
+    app.wait_for_within("Completed 'review-it' (3 steps)", WAIT)
+        .unwrap();
     assert_eq!(fake.prompt_texts(), ["Review built"]);
     assert_eq!(
         saved_run(&db_path, 1).status,
         factory_core::RunExecutionState::Succeeded
-    );
-    assert!(!app.screen().matches("id:sidebar-workflows-1-held").unwrap());
-    assert!(
-        ProjectDatabase::open(&db_path)
-            .unwrap()
-            .list_held_workflow_runs()
-            .unwrap()
-            .is_empty()
     );
 }
 
@@ -3569,6 +3569,24 @@ fn a_run_stops_before_a_step_whose_module_is_turned_off_and_goes_on_once_its_bac
         .unwrap();
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].1.before_step.title, "Review");
+    // Restart Fresh starts no new run while the workflow can't run (BRUK-106): it says why,
+    // and the frozen run stays as it is.
+    app.press("id:wf-held-restart-fresh").unwrap();
+    app.wait_for_within(
+        "'review-it' is frozen. Step 'Review' can't run: Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules. Turn the module on to run this workflow.",
+        WAIT,
+    )
+    .unwrap();
+    assert!(app.screen().matches("id:wf-held-banner").unwrap());
+    assert_eq!(
+        ProjectDatabase::open(&db_path)
+            .unwrap()
+            .list_all_workflow_runs()
+            .unwrap()
+            .len(),
+        1,
+        "no run was started"
+    );
 
     switch_agent_module(&mut app, "claude", "Claude", true);
     resume_and_finish(
@@ -3758,12 +3776,14 @@ fn stop_run_ends_a_held_run() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("held-stop");
-    write_held_workflow(&repo_dir, "review-it", false, None);
+    write_held_workflow(&repo_dir, "review-it", true, None);
     let mut app = start_with_claude(db_path.clone());
     link_project(&mut app, "held-stop", &repo_dir);
 
-    switch_agent_module(&mut app, "claude", "Claude", false);
     start_ad_hoc(&mut app, "review-it");
+    app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
+    switch_agent_module(&mut app, "claude", "Claude", false);
+    app.press("id:wf-approve-gate-btn").unwrap();
     app.wait_for_within("id:wf-held-banner", WAIT).unwrap();
     app.press("id:wf-held-stop").unwrap();
     app.wait_for_within("Stopped 'review-it' while it was frozen", WAIT)
@@ -3777,6 +3797,293 @@ fn stop_run_ends_a_held_run() {
     app.press("id:sidebar-inbox-btn").unwrap();
     app.idle(Duration::from_millis(300)).unwrap();
     assert!(!app.screen().shows("Run #1 is frozen"));
+}
+
+// ---- Workflows held back from new runs (BRUK-106) --------------------------------------------
+
+/// The fake issue source's id.
+const ISSUES: &str = "test-issues";
+
+/// A module whose issue source lists one open issue, #7, from someone the project trusts.
+struct FakeIssuesModule;
+
+impl Module for FakeIssuesModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(
+            ModuleId::new("test.issues").unwrap(),
+            "Fake Issues",
+            "1.0.0",
+        )
+        .with_issue_source(IssueSourceId::from_static(ISSUES))
+    }
+
+    fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
+        vec![Arc::new(FakeIssueSource)]
+    }
+}
+
+struct FakeIssueSource;
+
+impl IssueSourceProvider for FakeIssueSource {
+    fn descriptor(&self) -> IssueSourceDescriptor {
+        IssueSourceDescriptor::new(IssueSourceId::from_static(ISSUES), "Fake Issues", "FI")
+    }
+
+    fn settings_schema(
+        &self,
+        _ctx: &ModuleContext,
+        _project: &IssueProject,
+    ) -> Result<SettingsSchema, ModuleError> {
+        Ok(SettingsSchema::new())
+    }
+
+    fn list_issues(
+        &self,
+        _ctx: &ModuleContext,
+        _project: &IssueProject,
+        _filters: &[IssueFilterClause],
+        _cancel: &CancelToken,
+    ) -> Result<IssueList, ModuleError> {
+        Ok(IssueList::new(
+            "acme/held",
+            vec![
+                Issue::new(7, "Fix the login page", "https://example.com/acme/held/7")
+                    .with_author("alice")
+                    .with_author_trusted(true),
+            ],
+        ))
+    }
+
+    fn comment_on_issue(
+        &self,
+        _ctx: &ModuleContext,
+        _project: &IssueProject,
+        _issue: u32,
+        _body: &str,
+        _cancel: &CancelToken,
+    ) -> Result<(), ModuleError> {
+        Ok(())
+    }
+
+    fn update_labels(
+        &self,
+        _ctx: &ModuleContext,
+        _project: &IssueProject,
+        _issue: u32,
+        _add: &[String],
+        _remove: &[String],
+        _cancel: &CancelToken,
+    ) -> Result<(), ModuleError> {
+        Ok(())
+    }
+}
+
+/// Puts `fake`'s module and the fake issue source in place of Bruk's modules.
+fn with_fake_and_issues(fake: &Fake) -> MutexGuard<'static, ()> {
+    with_modules(vec![
+        Arc::new(FakeModule(fake.clone())),
+        Arc::new(FakeIssuesModule),
+    ])
+}
+
+/// Registers the repository at `repo_dir` as the project `name` in the app at `db_path`, taking
+/// its work from the fake issue source, sending every issue to the workflow `workflow`, and
+/// starting matching work by itself.
+fn add_intake_project(db_path: &Path, name: &str, repo_dir: &Path, workflow: &str) {
+    let db = ProjectDatabase::open(db_path).unwrap();
+    let project = db.register_project(name, repo_dir, "main", "").unwrap();
+    let mut settings =
+        factory_config::ProjectSettings::empty(name, &repo_dir.display().to_string(), "main");
+    settings.issue_source = factory_types::IssueSourceKind::Module(ISSUES.to_owned());
+    settings.auto_start_matching_work = true;
+    settings.set_fallback_workflow(workflow);
+    db.save_project_settings(project.id, &settings).unwrap();
+}
+
+/// Opens the work queue of the first project and syncs its issues, which brings in #7.
+fn sync_intake(app: &mut Headless) {
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for_within("id:wq-header-sync", WAIT).unwrap();
+    app.press("id:wq-header-sync").unwrap();
+    app.wait_for_within("id:wq-card-7", WAIT).unwrap();
+}
+
+/// Waits until issue #7 waits in Ready for agents, held back as `state` ("Frozen", "Needs
+/// sign-in"), its inspector saying `message` and that it starts by itself, with Start Now
+/// unavailable and no run started for it.
+fn wait_held_back(app: &mut Headless, db_path: &Path, fake: &Fake, state: &str, message: &str) {
+    app.press("id:wq-card-7").unwrap();
+    app.wait_for_within(message, WAIT).unwrap();
+    let screen = app.screen();
+    assert!(
+        screen
+            .matches(&format!(
+                "id:wq-card-7-held >> text:{state} \u{b7} held back"
+            ))
+            .unwrap()
+    );
+    assert!(
+        screen
+            .matches(&format!("id:wq-inspector-held-banner >> text:{state}"))
+            .unwrap()
+    );
+    assert!(
+        screen.shows("It starts by itself once everything its workflow needs is reachable again.")
+    );
+    assert!(!screen.enabled("id:wq-inspector-start-now").unwrap());
+    assert!(fake.prompt_texts().is_empty());
+    assert!(
+        ProjectDatabase::open(db_path)
+            .unwrap()
+            .list_all_workflow_runs()
+            .unwrap()
+            .is_empty(),
+        "no run was started"
+    );
+}
+
+/// Waits until issue #7 has started by itself and its run has finished, with Claude asked to
+/// review what the first step printed.
+fn wait_started_by_itself(app: &mut Headless, db_path: &Path, fake: &Fake) {
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for_within("Run #1 succeeded", WAIT).unwrap();
+    assert!(!app.screen().matches("id:wq-card-7-held").unwrap());
+    assert_eq!(fake.prompt_texts(), ["Review built"]);
+    let run = saved_run(db_path, 1);
+    assert_eq!(run.status, factory_core::RunExecutionState::Succeeded);
+    assert_eq!(run.issue_number, Some(7));
+}
+
+/// An issue intake sends to a workflow whose agent's module is turned off doesn't start a run: it
+/// waits in Ready for agents, held back as Frozen, saying what's off and offering Open Modules,
+/// and neither Start Now nor Start Next Queued Issue starts it. The Workflows page marks the
+/// workflow. Turned back on, the issue starts by itself and runs to the end.
+#[test]
+fn an_issue_for_a_workflow_whose_module_is_off_waits_in_intake_and_starts_once_its_back_on() {
+    let fake = Fake::ready();
+    let _serial = with_fake_and_issues(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("intake-module");
+    write_held_workflow(&repo_dir, "review-it", false, None);
+    add_intake_project(&db_path, "intake-module", &repo_dir, "review-it");
+    let mut app = start_with_claude(db_path.clone());
+
+    switch_agent_module(&mut app, "claude", "Claude", false);
+    sync_intake(&mut app);
+    let frozen = "Step 'Review' can't run: Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules. Turn the module on to run this workflow.";
+    wait_held_back(&mut app, &db_path, &fake, "Frozen", frozen);
+    assert!(
+        app.screen()
+            .matches("id:wq-inspector-held-open-modules")
+            .unwrap()
+    );
+    app.press_key("alt+mod+enter").unwrap();
+    app.wait_for_within(
+        &format!("No queued issue can start: 'review-it' is frozen. {frozen}"),
+        WAIT,
+    )
+    .unwrap();
+    assert!(fake.prompt_texts().is_empty());
+
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for_within("id:wfo-row-review-it-held", WAIT)
+        .unwrap();
+
+    switch_agent_module(&mut app, "claude", "Claude", true);
+    wait_started_by_itself(&mut app, &db_path, &fake);
+}
+
+/// An issue intake sends to a workflow whose step uses a model the agent has stopped listing
+/// waits held back as Frozen, with nothing to press but waiting; once the agent lists the model
+/// again, it starts by itself.
+#[test]
+fn an_issue_for_a_workflow_whose_model_its_agent_stops_listing_waits_until_its_listed_again() {
+    let both = || {
+        vec![
+            SelectChoice::new("fake-model-9", "Fake Model 9"),
+            SelectChoice::new("fake-model-8", "Fake Model 8"),
+        ]
+    };
+    let fake = Fake::ready();
+    fake.state().models = both();
+    let _serial = with_fake_and_issues(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("intake-model");
+    write_held_workflow(&repo_dir, "review-it", false, Some("fake-model-9"));
+    add_intake_project(&db_path, "intake-model", &repo_dir, "review-it");
+    let mut app = start_with_claude(db_path.clone());
+    wait_until(&mut app, "checking Claude at launch", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+
+    let verified = "Verified Claude 1.2.0, signed in as me@example.com.";
+    fake.state().models = vec![SelectChoice::new("fake-model-8", "Fake Model 8")];
+    check_claude_again(&mut app, verified);
+    sync_intake(&mut app);
+    wait_held_back(
+        &mut app,
+        &db_path,
+        &fake,
+        "Frozen",
+        "Step 'Review' can't run: Claude no longer offers the model fake-model-9. This workflow runs once it offers the model again, or with a model it offers.",
+    );
+    // Nothing gives back a model the agent no longer lists.
+    assert!(
+        !app.screen()
+            .matches("id:wq-inspector-held-open-modules")
+            .unwrap()
+    );
+
+    fake.state().models = both();
+    check_claude_again(&mut app, verified);
+    wait_started_by_itself(&mut app, &db_path, &fake);
+}
+
+/// An issue intake sends to a workflow whose agent is signed out waits held back as Needs
+/// sign-in, offering the agent's page; signed in there, it starts by itself.
+#[test]
+fn an_issue_for_a_workflow_whose_agent_is_signed_out_waits_until_its_signed_in() {
+    let fake = Fake::ready();
+    let _serial = with_fake_and_issues(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("intake-sign-in");
+    write_held_workflow(&repo_dir, "review-it", false, None);
+    add_intake_project(&db_path, "intake-sign-in", &repo_dir, "review-it");
+    let mut app = start_with_claude(db_path.clone());
+    wait_until(&mut app, "checking Claude at launch", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+
+    sign_claude_out(&mut app, &db_path);
+    sync_intake(&mut app);
+    wait_held_back(
+        &mut app,
+        &db_path,
+        &fake,
+        "Needs sign-in",
+        "Step 'Review' can't run: Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to run this workflow.",
+    );
+    assert!(
+        app.screen()
+            .matches("id:wq-inspector-held-open-agent >> text:Sign In")
+            .unwrap()
+    );
+
+    // Sign In opens Claude's page; signed in there, the issue starts.
+    app.press("id:wq-inspector-held-open-agent").unwrap();
+    app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
+        .unwrap();
+    app.idle(Duration::from_millis(750)).unwrap();
+    app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
+        .unwrap();
+    app.press("id:prefs-claude-module-sign-in-key").unwrap();
+    app.wait_for_within("Signed in to Claude as API key user.", WAIT)
+        .unwrap();
+    app.press_window_close("preferences").unwrap();
+    wait_started_by_itself(&mut app, &db_path, &fake);
 }
 
 // ---- A module's definitions ------------------------------------------------------------------
