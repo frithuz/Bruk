@@ -1,6 +1,6 @@
 //! The module API: what a Bruk module implements, and the services Bruk offers it.
 //!
-//! A module adds behaviour to Bruk through contribution points. Version 0.3 has ten:
+//! A module adds behaviour to Bruk through contribution points. Version 0.3 has thirteen:
 //!
 //! - [`agent::AgentProvider`] (`agent.provider`): an agent Bruk can install, sign in to,
 //!   configure, and run sessions with;
@@ -21,10 +21,16 @@
 //!   [`commands::When`] holds. Bruk draws them all from the manifest;
 //! - [`views::ViewProvider`] (views): declarative [`views::ViewDocument`]s of texts, lists,
 //!   metrics, tables, progress, callouts, Markdown, code and controls, which Bruk draws with its
-//!   own controls wherever the module puts them (a status bar item's popover), and whose controls
-//!   call the module back. [`services::WorkspaceReadService`] lets a view show what Bruk's
-//!   window shows (the selected project, the open run, its steps, output and changes), and
-//!   [`services::UiRefreshService`] has Bruk draw a view again when the module's state changes.
+//!   own controls wherever the module puts them, and whose controls call the module back.
+//!   [`services::WorkspaceReadService`] lets a view show what Bruk's window shows (the selected
+//!   project, the open run, its steps, output and changes), and [`services::UiRefreshService`]
+//!   has Bruk draw a view again when the module's state changes;
+//! - `sidebar.section`, `run.tab` and `inspector.panel`: the places a view shows besides a
+//!   status bar item's popover: a section under *Projects* in the sidebar, for the selected
+//!   project ([`views::SidebarSectionContribution`]); a tab beside *Output* and *Diff* in the run
+//!   view ([`views::RunTabContribution`]); and a card in the step inspector of the run view and
+//!   the Workflow Editor, for the kinds of step it names ([`views::InspectorPanelContribution`],
+//!   [`steps::StepKind`]). Each carries the module's badge.
 //!
 //! Bruk's own agents (Claude, Codex, Antigravity) and its GitHub Issues source are modules built
 //! against this crate exactly as an external module would be, just compiled into the app.

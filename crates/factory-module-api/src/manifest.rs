@@ -12,7 +12,10 @@ use crate::{
         ToolbarItemContribution,
     },
     definitions::{DefinitionKind, DefinitionsManifest, is_definition_id},
-    views::ViewContribution,
+    views::{
+        InspectorPanelContribution, RunTabContribution, SidebarSectionContribution,
+        ViewContribution,
+    },
 };
 
 /// A host resource a module asks for in its manifest. Built-in modules declare these too, and
@@ -287,6 +290,31 @@ impl ModuleManifest {
         self
     }
 
+    /// Lists a sidebar section the module contributes (`sidebar.section`): one of its views,
+    /// under *Projects* in the sidebar, for the selected project.
+    #[must_use]
+    pub fn with_sidebar_section(mut self, section: SidebarSectionContribution) -> Self {
+        self.contributions.sidebar_sections.push(section);
+        self
+    }
+
+    /// Lists a run view tab the module contributes (`run.tab`): one of its views, beside *Output*
+    /// and *Diff* on the Workflow Run page.
+    #[must_use]
+    pub fn with_run_tab(mut self, tab: RunTabContribution) -> Self {
+        self.contributions.run_tabs.push(tab);
+        self
+    }
+
+    /// Lists a step inspector panel the module contributes (`inspector.panel`): one of its views,
+    /// in the step inspector of the Workflow Run and Workflow Editor pages, for the kinds of step
+    /// it names.
+    #[must_use]
+    pub fn with_inspector_panel(mut self, panel: InspectorPanelContribution) -> Self {
+        self.contributions.inspector_panels.push(panel);
+        self
+    }
+
     /// Whether the manifest's capabilities cover `request`.
     pub fn grants(&self, request: CapabilityRequest<'_>) -> bool {
         Capability::granted(&self.capabilities, request)
@@ -390,8 +418,9 @@ fn is_host_name(host: &str) -> bool {
 ///
 /// Version 0.1 had one point, `agent.provider`; version 0.2 adds `settings.pane`,
 /// `definitions`, `issues.backend` and `step.type`; version 0.3 adds `command`, `menu.item`,
-/// `toolbar.item`, `statusbar.item` and the views they and later points show. Later API versions
-/// add fields here, each defaulting to empty, so older manifests stay valid.
+/// `toolbar.item`, `statusbar.item`, the views they show, and the places views show in the
+/// window: `sidebar.section`, `run.tab` and `inspector.panel`. Later API versions add fields
+/// here, each defaulting to empty, so older manifests stay valid.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -443,6 +472,19 @@ pub struct ContributionManifest {
     /// module's other contributions put them. See [`views`](crate::views). Since API 0.3.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub views: Vec<ViewContribution>,
+    /// Sections under *Projects* in the sidebar (`sidebar.section`), each showing one of the
+    /// module's views for the selected project. Since API 0.3.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sidebar_sections: Vec<SidebarSectionContribution>,
+    /// Tabs beside *Output* and *Diff* on the Workflow Run page (`run.tab`), each showing one of
+    /// the module's views for the open run. Since API 0.3.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub run_tabs: Vec<RunTabContribution>,
+    /// Cards in the step inspector of the Workflow Run and Workflow Editor pages
+    /// (`inspector.panel`), each showing one of the module's views for the selected step, for the
+    /// kinds of step it names. Since API 0.3.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inspector_panels: Vec<InspectorPanelContribution>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -462,6 +504,14 @@ impl ContributionManifest {
             && self.step_types.is_empty()
             && !self.has_chrome()
             && self.views.is_empty()
+            && !self.has_view_places()
+    }
+
+    /// Whether the module puts views in the sidebar, the run view or the step inspector.
+    pub fn has_view_places(&self) -> bool {
+        !(self.sidebar_sections.is_empty()
+            && self.run_tabs.is_empty()
+            && self.inspector_panels.is_empty())
     }
 
     /// Whether the module contributes commands, menu items, toolbar items or status bar items.
@@ -495,6 +545,10 @@ setters!(ContributionManifest {
     with_menu_item(menu_items): push MenuItemContribution;
     with_toolbar_item(toolbar_items): push ToolbarItemContribution;
     with_statusbar_item(statusbar_items): push StatusBarItemContribution;
+    with_view(views): push ViewContribution;
+    with_sidebar_section(sidebar_sections): push SidebarSectionContribution;
+    with_run_tab(run_tabs): push RunTabContribution;
+    with_inspector_panel(inspector_panels): push InspectorPanelContribution;
 });
 
 /// A problem with a [`ModuleManifest`].

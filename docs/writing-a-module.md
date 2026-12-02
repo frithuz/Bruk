@@ -73,6 +73,7 @@ Run `cargo doc -p factory-module-api --open` for the reference documentation of 
   - [Controls](#controls)
   - [Drawing it again](#drawing-it-again)
   - [Reading what the window shows](#reading-what-the-window-shows)
+  - [Where views show](#where-views-show)
 - [Testing](#testing)
 - [Compatibility](#compatibility)
 - [What Bruk does for every module](#what-bruk-does-for-every-module)
@@ -1570,11 +1571,11 @@ module never draws anything itself and never depends on Bruk's UI, so its views 
 of Bruk (light and dark, Atkinson Hyperlegible, VoiceOver labels on every part) and carry Bruk's
 module badge.
 
-The manifest lists the module's views (`with_view(...)`), and something that shows them: in API
-0.3, a status bar item that opens one in a popover above it (`with_view(...)` on the item, in place
-of a command). Sidebar sections, run view tabs and step inspector panels build on the same views.
-`Module::view_provider` returns the `views::ViewProvider` that draws them, exactly when the
-manifest lists some:
+The manifest lists the module's views (`with_view(...)`), and the places that show them, all since
+API 0.3: a status bar item that opens one in a popover above it (`with_view(...)` on the item, in
+place of a command), and a section of the sidebar, a tab of the run view or a panel of the step
+inspector ([Where views show](#where-views-show)). `Module::view_provider` returns the
+`views::ViewProvider` that draws them, exactly when the manifest lists some:
 
 ```rust
 use factory_module_api::{
@@ -1679,11 +1680,13 @@ value once, showing one of them. A document that fails is shown as an error in t
 ### Drawing a view
 
 Bruk calls `ViewProvider::render_view` from a worker thread, never the UI thread, while the module
-is on and counts as busy, each time the view is shown (each time its popover opens), and again
-while it shows when what the window shows changes (the selected project, the page, the open run,
-its selected step or where it is) or when the module asks. The `ViewRequest` names the view and
-carries the `CommandContext` of the moment, as a command's does. Keep it quick: do slow work on a
-thread of the module's own and draw what it last found.
+is on and counts as busy, each time the view is shown (each time its popover opens, its tab is
+chosen, its sidebar section is opened or its inspector panel appears), and again while it shows
+when what the window shows changes (the selected project, the page, the open run, its selected step
+or where it is, the step selected in the Workflow Editor) or when the module asks. The
+`ViewRequest` names the view and carries the `CommandContext` of the moment, as a command's does,
+with the selected step on the Workflow Run and Workflow Editor pages. Keep it quick: do slow work on
+a thread of the module's own and draw what it last found.
 
 Bruk removes every live secret from the document before drawing it. While a view is drawn again,
 what it showed last stays on screen. A view that fails (an error, a panic, a document Bruk can't
@@ -1737,13 +1740,81 @@ copies of what it showed when the module asked, which don't change afterwards.
 |---|---|
 | `selected_project()` | The project selected in the sidebar (`ProjectSnapshot`: id, name, checkout, default branch). |
 | `active_run()` | The run open in the run view, whatever page the window shows (`RunSnapshot`: project and workflow, number, state, branch, worktree, time and cost so far, the step it's on, and its steps). |
-| `selected_step()` | The step selected in the run view (`StepSnapshot`: number from 1, title, state, agent, provider, model, duration, inputs and outputs). |
+| `selected_step()` | The step selected in the run view (`StepSnapshot`: number from 1, title, state, its id and kind when Bruk knows them, agent, provider, model, duration, inputs and outputs). |
 | `step_output(number)` | What a step of that run has done, as its Output tab shows it (`StepOutput`: the agent's messages, tool calls with their output, steering and Bruk's notices), up to 512 KiB, the newest kept. |
 | `run_diff()` | What that run changed, as its Diff tab shows it (`DiffSnapshot`: each file's path, counts and patch), up to 1 MiB of patches; every file is listed regardless. |
 
 Each answers `None` when there's nothing to give (no project selected, no run open). Bruk removes
 every live secret from what it gives. Read it in `render_view`, which Bruk calls again when the
 selection changes, rather than keeping a copy.
+
+### Where views show
+
+Besides a status bar item's popover, a module puts its views in three places, each naming one of
+the views its manifest lists, so one provider draws them all:
+
+```rust
+use factory_module_api::{
+    commands::{View, When},
+    steps::StepKind,
+    views::{InspectorPanelContribution, RunTabContribution, SidebarSectionContribution},
+};
+
+ModuleManifest::new(ModuleId::from_static("acme.coverage"), "Coverage Watch", "1.0.0")
+    .with_capability(Capability::WorkspaceRead)
+    .with_view(ViewContribution::new(ViewId::from_static("deploys"), "Deploys"))
+    .with_view(ViewContribution::new(ViewId::from_static("coverage"), "Coverage"))
+    .with_view(ViewContribution::new(ViewId::from_static("cost"), "Step cost"))
+    // A section under Projects in the sidebar, for the selected project.
+    .with_sidebar_section(SidebarSectionContribution::new(ViewId::from_static("deploys")))
+    // A tab beside Output and Diff in the run view.
+    .with_run_tab(RunTabContribution::new(ViewId::from_static("coverage")))
+    // A card in the step inspector, for agent tasks and Acme's own post steps, in the run view only.
+    .with_inspector_panel(
+        InspectorPanelContribution::new(ViewId::from_static("cost"))
+            .with_step_kind(StepKind::AgentTask)
+            .with_step_kind(StepKind::parse("acme.chat/post").unwrap())
+            .with_when(When::view(View::WorkflowRun)),
+    )
+```
+
+| Place | Contribution | Where it shows | What the view is for |
+|---|---|---|---|
+| `sidebar.section` | `SidebarSectionContribution` | A group under *Projects* in the sidebar, on every page, while a project is selected and its `when` holds. People can fold it away (`with_collapsed(true)` starts it folded), and a folded section's view isn't drawn. | The selected project: `request.context.project`. |
+| `run.tab` | `RunTabContribution` | A tab beside *Output* and *Diff* on the Workflow Run page, while the page shows a run and its `when` holds. People switch to it from the tab bar, the command palette ("Switch to Coverage tab") and the *From modules* group of the `View` menu; while it isn't available, the run view shows *Output*. | The open run and its selected step: `request.context.step`, and `WorkspaceReadService` for the run, the step's output and the run's changes. |
+| `inspector.panel` | `InspectorPanelContribution` | A card in the step inspector of the Workflow Run and Workflow Editor pages, below Bruk's own sections, for a step of one of its `step_kinds` (every step while it lists none), while its `when` holds. | The selected step: `request.context.step`. |
+
+Each view shows in a card, or a sidebar group, with its title and the module's badge, and a view
+that fails shows its error and *Try Again* there, leaving the sidebar, the run view and the
+inspector as they are. A view can show in several places at once (a status bar popover and a
+sidebar section, say), but in each place at most once.
+
+A step's kind is a `steps::StepKind`: one of Bruk's own, as a workflow's `kind:` names it
+(`AgentTask`, `ShellCommand`, `ApprovalGate`, `Composite`, `Loop`, `Condition`,
+`CommentOnIssue`, `SetIssueStatus`, `OpenPullRequest`, written `"agent_task"`,
+`"shell_command"` and so on), or a module's step type, written as its `uses:`
+(`StepKind::module(module, step_type)`, `"acme.chat/post"`). Steps of a run an older Bruk saved
+have no known kind, and only a panel for every step shows for them.
+
+On the Workflow Run and Workflow Editor pages, every request carries the selected step in its
+context (`CommandContext::step`, a `commands::SelectedStep`): its id in the workflow (empty for a
+run an older Bruk saved), its name, its kind when Bruk knows it, and in the run view its number,
+for `WorkspaceReadService::step_output`. A control's `ViewAction` and a command's request carry
+it too, so a panel's button knows which step it was pressed for:
+
+```rust
+fn render_view(&self, ctx: &ModuleContext, request: &ViewRequest) -> Result<ViewDocument, ModuleError> {
+    let Some(step) = &request.context.step else {
+        return Ok(ViewDocument::new().with_node(Text::new("Select a step")));
+    };
+    let mut document = ViewDocument::new().with_node(Text::new(format!("Cost of {}", step.name)));
+    // In the run view, read what the step has done so far.
+    if let Some(output) = step.number.and_then(|n| ctx.workspace().step_output(n).ok().flatten()) {
+        document = document.with_node(Text::new(format!("{} entries so far", output.entries.len())));
+    }
+    Ok(document)
+}
+```
 
 ## Testing
 
@@ -1842,6 +1913,12 @@ let next = host.view_action(provider.as_ref(), &shown, toggle).unwrap().document
 assert!(matches!(next.control("watch"), Some(Control::Toggle(toggle)) if toggle.on));
 ```
 
+A view for a sidebar section, a run tab or an inspector panel is tested the same way, with the
+context Bruk would give it: the selected project (`with_project`), and the selected step
+(`with_step(SelectedStep::new("plan", "Plan").with_kind(StepKind::AgentTask).with_number(1))`).
+`TestHost::load` checks the places the manifest lists as Bruk does: each shows a view the module
+lists, once.
+
 For an agent that speaks ACP, `factory_acp::testing::FakeAcpAgent` is a process service whose every
 process is a fake agent speaking ACP v1 over in-memory pipes. Each turn runs a closure the test
 writes, which streams updates, asks for permission, switches modes by itself, waits for Stop or
@@ -1887,9 +1964,11 @@ The module host (`crates/factory-modules`) does this for built-in modules and wi
 modules from outside Bruk:
 
 - **Views.** Bruk checks every document a module draws before showing it, removes live secrets
-  from it, and shows it in a card with the module's badge. A view that fails shows its error in
-  that card, never taking anything else in the window with it. A control's action reaches the
-  module only when the view people saw showed that control, enabled, with a value that fits it.
+  from it, and shows it in a card (or a sidebar group) with the module's badge, wherever the module
+  puts it: a status bar popover, the sidebar, the run view's tabs or the step inspector. A view
+  that fails shows its error in that card, never taking anything else in the window with it. A
+  control's action reaches the module only when the view people saw showed that control, enabled,
+  with a value that fits it.
 
 - **Redaction.** Bruk removes secret values from every event, tool input and output, diff,
   warning, error and log line a module sends, and from a workflow step's log, summary and

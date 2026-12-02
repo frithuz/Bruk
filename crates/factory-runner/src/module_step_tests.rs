@@ -399,6 +399,9 @@ fn a_module_step_runs_through_its_module_and_its_outputs_reach_the_steps_after_i
         })
         .unwrap();
     assert_eq!(planned[0].actor_badge, "Module · acme.chat/post");
+    // The step's id and kind go with it, for the step inspector's module panels.
+    assert_eq!(planned[0].step_id, "notify");
+    assert_eq!(planned[0].step_kind, "acme.chat/post");
     // Announced again once the host said what the step type is.
     let announced: Vec<(String, String)> = events
         .iter()

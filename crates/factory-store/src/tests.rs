@@ -835,7 +835,6 @@ fn build_for_mode_toggles_between_empty_and_demo_without_losing_real_projects() 
     assert!(clean.core.factory.projects().is_empty());
     assert!(clean.inbox.inbox.pending.is_empty());
     assert!(clean.machines.machines_fleet.machines.is_empty());
-    assert!(clean.run_views.deploy_watch_entries.is_empty());
     assert!(clean.core.preferences.agent_modules.last_checks.is_empty());
     assert!(clean.core.preferences.agent_accounts().is_empty());
 
@@ -856,7 +855,6 @@ fn build_for_mode_toggles_between_empty_and_demo_without_losing_real_projects() 
     assert_eq!(demo.core.factory.projects().len(), 3);
     assert_eq!(demo.inbox.inbox.pending.len(), 5);
     assert_eq!(demo.machines.machines_fleet.machines.len(), 5);
-    assert_eq!(demo.run_views.deploy_watch_entries.len(), 2);
     assert!(
         demo.core
             .preferences

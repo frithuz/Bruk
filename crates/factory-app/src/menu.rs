@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use factory_config::{PreferencesTab, ProjectSettingsTab};
 use factory_module_api::commands::{CommandSource, ModuleMenu};
-use factory_store::ModuleMenuEntry;
+use factory_store::{ModuleMenuEntry, ModuleRunTab};
 use factory_types::{ProjectId, RunStatus};
 use factory_workflows::{RunDetailTab, RunExecutionState, StepTypeKind};
 use nsh_core::{
@@ -50,6 +50,8 @@ pub(crate) struct MenuSnapshot {
     pub(crate) updater_state: crate::updater::UpdaterState,
     /// The modules' items for each menu's *From modules* group.
     pub(crate) module_menus: BTreeMap<ModuleMenu, Vec<ModuleMenuEntry>>,
+    /// The modules' run view tabs, which the `View` menu's *From modules* group switches to.
+    pub(crate) module_run_tabs: Vec<ModuleRunTab>,
 }
 
 pub(crate) fn current_menu_snapshot() -> MenuSnapshot {
@@ -121,6 +123,7 @@ pub(crate) fn current_menu_snapshot() -> MenuSnapshot {
             .map(|menu| (menu, store::module_menu_entries(menu)))
             .filter(|(_, entries)| !entries.is_empty())
             .collect(),
+        module_run_tabs: store::module_run_tabs(),
     }
 }
 
@@ -483,10 +486,30 @@ fn from_modules_header() -> MenuItem {
 /// under a header, each running its module's command; nothing when there are none. Modules can't
 /// add items anywhere else.
 fn from_modules_group(snapshot: &MenuSnapshot, menu: ModuleMenu) -> Vec<MenuItem> {
-    let Some(entries) = snapshot.module_menus.get(&menu).filter(|e| !e.is_empty()) else {
-        return Vec::new();
+    // The `View` menu switches to the modules' run view tabs first, as it does to Output and Diff.
+    let tabs: Vec<MenuItem> = match menu {
+        ModuleMenu::View => snapshot
+            .module_run_tabs
+            .iter()
+            .map(|tab| {
+                let target = RunDetailTab::Module(tab.reference());
+                MenuItem::new(tab.title.clone())
+                    .disabled(!(snapshot.on_workflow_run && tab.available))
+                    .on_select(move || store::set_workflow_run_tab(target.clone()))
+            })
+            .collect(),
+        _ => Vec::new(),
     };
+    let entries = snapshot
+        .module_menus
+        .get(&menu)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if tabs.is_empty() && entries.is_empty() {
+        return Vec::new();
+    }
     let mut items = vec![MenuItem::separator(), from_modules_header()];
+    items.extend(tabs);
     for entry in entries {
         let reference = entry.reference.clone();
         let mut item = MenuItem::new(entry.title.clone())
@@ -715,6 +738,7 @@ pub(crate) mod tests {
             has_projects: true,
             updater_state: crate::updater::UpdaterState::Idle,
             module_menus: BTreeMap::new(),
+            module_run_tabs: Vec::new(),
         }
     }
 
@@ -774,6 +798,26 @@ pub(crate) mod tests {
         assert!(project.contains("shift+mod+u"), "{project}");
         assert!(!format!("{:?}", view_menu(&snap)).contains("From modules"));
         assert!(!format!("{:?}", run_menu(&snap)).contains("Sync Deploy Status"));
+    }
+
+    #[test]
+    fn the_view_menu_switches_to_the_modules_run_tabs() {
+        let mut snap = sample_snapshot();
+        snap.module_run_tabs = vec![ModuleRunTab {
+            module_id: "acme.coverage".to_owned(),
+            module_name: "Coverage Watch".to_owned(),
+            view_id: "coverage".to_owned(),
+            title: "Coverage".to_owned(),
+            available: false,
+        }];
+        let view = format!("{:?}", view_menu(&snap));
+        let header = view.find("From modules").expect(&view);
+        let item = view.find("\"Coverage\"").expect(&view);
+        assert!(header < item, "{view}");
+        assert!(!format!("{:?}", run_menu(&snap)).contains("Coverage"));
+        // Without module tabs or items, the View menu has no From modules group.
+        snap.module_run_tabs.clear();
+        assert!(!format!("{:?}", view_menu(&snap)).contains("From modules"));
     }
 
     #[test]

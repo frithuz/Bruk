@@ -170,6 +170,33 @@ pub fn active_workflow_editor() -> WorkflowEditorDocument {
         .with(|core| workflow_editors().with(|editors| editors.active_workflow_editor_clone(core)))
 }
 
+/// The step selected in the Workflow Editor, as modules learn of it; `None` while the selection is
+/// a loop, a fallback or the trigger.
+pub(crate) fn selected_editor_step() -> Option<factory_module_api::commands::SelectedStep> {
+    let pick = |doc: &WorkflowEditorDocument| {
+        let EditorSelection::Step(id) = &doc.selected else {
+            return None;
+        };
+        let step = doc.find_step(id)?;
+        let selected = factory_module_api::commands::SelectedStep::new(&step.id, &step.name);
+        Some(match step.step_kind() {
+            Some(kind) => selected.with_kind(kind),
+            None => selected,
+        })
+    };
+    core().with(|core| {
+        workflow_editors().with(|editors| {
+            match editors
+                .workflow_editors
+                .get(&editors.active_workflow_editor_key)
+            {
+                Some(doc) => pick(doc),
+                None => pick(&editors.active_workflow_editor_clone(core)),
+            }
+        })
+    })
+}
+
 pub fn workflow_editor_palette_search() -> String {
     workflow_editors().with(|s| s.workflow_editor_palette_search.clone())
 }

@@ -1,25 +1,29 @@
-//! Live workflow run domain model, step transcripts, diffs, coverage, and mocked fixtures.
+//! Live workflow run domain model, step transcripts, diffs, and mocked fixtures.
 
 use factory_types::{cents_to_micros, format_cost_micros};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Active sub-tab inside the workflow run detail pane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Active sub-tab inside the workflow run detail pane: Bruk's own, or one a module adds
+/// (`run.tab`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunDetailTab {
     #[default]
     Output,
     Diff,
-    Coverage,
+    /// A module's tab, by the reference of the view it shows (`<module id>/<view id>`).
+    Module(String),
 }
 
 impl RunDetailTab {
-    pub fn label(self) -> &'static str {
+    /// The tab's name: Bruk's own tabs by name, a module's by its view's reference (the tab bar
+    /// titles it with the view's title).
+    pub fn label(&self) -> &str {
         match self {
             Self::Output => "Output",
             Self::Diff => "Diff",
-            Self::Coverage => "Coverage",
+            Self::Module(reference) => reference,
         }
     }
 }
@@ -194,6 +198,12 @@ pub struct StepOutputChip {
 #[serde(default)]
 pub struct RunStepDetail {
     pub number: usize,
+    /// The step's id in its workflow (`plan`); empty in a run an older Bruk saved.
+    pub step_id: String,
+    /// What kind of step it is, as [`StepKind`](factory_module_api::steps::StepKind) writes it
+    /// (`agent_task`, `acme.chat/post`); empty when Bruk doesn't know, as in a run an older Bruk
+    /// saved. Kept as text, so a run saved with a kind this Bruk doesn't know still loads.
+    pub step_kind: String,
     pub title: String,
     pub status: RunStepStatus,
     pub duration: Option<String>,
@@ -208,21 +218,17 @@ pub struct RunStepDetail {
     pub next_callout: Option<(String, String)>,
 }
 
-pub use factory_types::{DiffFileChange, DiffLine, DiffLineKind};
-
-/// One file row shown in the Coverage module tab.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CoverageFileRow {
-    pub path: String,
-    pub statements_tenths_pct: u16,
-    pub branches_tenths_pct: u16,
-    pub tests_count: usize,
-    pub status: String,
+impl RunStepDetail {
+    /// What kind of step it is, when Bruk knows.
+    pub fn kind(&self) -> Option<factory_module_api::steps::StepKind> {
+        factory_module_api::steps::StepKind::parse(&self.step_kind).ok()
+    }
 }
 
-/// Budget Guard module widget state in the inspector. A field missing from a saved run takes
-/// its value from [`BudgetGuardState::default`].
+pub use factory_types::{DiffFileChange, DiffLine, DiffLineKind};
+
+/// Budget Guard state in the step inspector. A field missing from a saved run takes its value
+/// from [`BudgetGuardState::default`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "SavedBudgetGuard")]
 pub struct BudgetGuardState {
@@ -326,13 +332,6 @@ impl BudgetGuardState {
     }
 }
 
-/// Sidebar Deploy Watch module status entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeployWatchEntry {
-    pub environment: String,
-    pub version: String,
-}
-
 /// Errors returned by interactive workflow run mutations.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum WorkflowRunError {
@@ -365,7 +364,6 @@ pub struct WorkflowRunViewData {
     pub active_modules_count: usize,
     pub steps: Vec<RunStepDetail>,
     pub diffs: Vec<DiffFileChange>,
-    pub coverage: Vec<CoverageFileRow>,
     pub budget_guard: BudgetGuardState,
 }
 
@@ -394,7 +392,6 @@ impl WorkflowRunViewData {
             active_modules_count: 0,
             steps: Vec::new(),
             diffs: Vec::new(),
-            coverage: Vec::new(),
             budget_guard: BudgetGuardState::default(),
         }
     }
@@ -431,6 +428,8 @@ impl WorkflowRunViewData {
         let steps = vec![
             RunStepDetail {
                 number: 1,
+                step_id: "gather-changes".to_owned(),
+                step_kind: "agent_task".to_owned(),
                 title: "Gather changes".to_owned(),
                 status: RunStepStatus::Done,
                 duration: Some("0:41".to_owned()),
@@ -495,6 +494,8 @@ impl WorkflowRunViewData {
             },
             RunStepDetail {
                 number: 2,
+                step_id: "draft-changelog".to_owned(),
+                step_kind: "agent_task".to_owned(),
                 title: "Draft changelog".to_owned(),
                 status: RunStepStatus::Done,
                 duration: Some("1:12".to_owned()),
@@ -552,6 +553,8 @@ impl WorkflowRunViewData {
             },
             RunStepDetail {
                 number: 3,
+                step_id: "implement".to_owned(),
+                step_kind: "agent_task".to_owned(),
                 title: "Fix until tests pass".to_owned(),
                 status: RunStepStatus::Running,
                 duration: Some("2:05".to_owned()),
@@ -677,6 +680,8 @@ impl WorkflowRunViewData {
             },
             RunStepDetail {
                 number: 4,
+                step_id: "review-gate".to_owned(),
+                step_kind: "approval_gate".to_owned(),
                 title: "Review gate".to_owned(),
                 status: RunStepStatus::NeedsApproval,
                 duration: None,
@@ -724,6 +729,8 @@ impl WorkflowRunViewData {
             },
             RunStepDetail {
                 number: 5,
+                step_id: "open-pr".to_owned(),
+                step_kind: "open_pull_request".to_owned(),
                 title: "Open pull request".to_owned(),
                 status: RunStepStatus::Queued,
                 duration: None,
@@ -882,37 +889,6 @@ impl WorkflowRunViewData {
             },
         ];
 
-        let coverage = vec![
-            CoverageFileRow {
-                path: "src/router.ts".to_owned(),
-                statements_tenths_pct: 942,
-                branches_tenths_pct: 886,
-                tests_count: 42,
-                status: "PASS".to_owned(),
-            },
-            CoverageFileRow {
-                path: "src/auth/session.ts".to_owned(),
-                statements_tenths_pct: 918,
-                branches_tenths_pct: 840,
-                tests_count: 18,
-                status: "PASS".to_owned(),
-            },
-            CoverageFileRow {
-                path: "src/version.ts".to_owned(),
-                statements_tenths_pct: 1000,
-                branches_tenths_pct: 1000,
-                tests_count: 3,
-                status: "PASS".to_owned(),
-            },
-            CoverageFileRow {
-                path: "src/ratelimit.ts".to_owned(),
-                statements_tenths_pct: 874,
-                branches_tenths_pct: 795,
-                tests_count: 14,
-                status: "RUNS".to_owned(),
-            },
-        ];
-
         Self {
             project_name: "api-gateway".to_owned(),
             workflow_name: "Release prep".to_owned(),
@@ -928,7 +904,6 @@ impl WorkflowRunViewData {
             active_modules_count: 4,
             steps,
             diffs,
-            coverage,
             budget_guard: BudgetGuardState {
                 spent_micros: 840_000,
                 limit_cents: 500,
@@ -1035,20 +1010,6 @@ impl WorkflowRunViewData {
             step.git.checkout = format!("Worktree of ~/Code/{project_name}");
         }
         run
-    }
-
-    /// Sidebar Deploy Watch module mock entries.
-    pub fn sample_deploy_watch() -> Vec<DeployWatchEntry> {
-        vec![
-            DeployWatchEntry {
-                environment: "staging".to_owned(),
-                version: "2.7.3".to_owned(),
-            },
-            DeployWatchEntry {
-                environment: "production".to_owned(),
-                version: "2.7.2".to_owned(),
-            },
-        ]
     }
 
     /// Pill text shown beside `Run #42`.
@@ -1196,11 +1157,6 @@ impl WorkflowRunViewData {
     pub fn toggle_budget_pause(&mut self) {
         self.budget_guard.pause_when_reached = !self.budget_guard.pause_when_reached;
     }
-
-    /// Formats a tenths-of-a-percent value such as `942` -> `"94.2%"`.
-    pub fn format_tenths_pct(tenths: u16) -> String {
-        format!("{}.{}%", tenths / 10, tenths % 10)
-    }
 }
 
 fn format_cents(cents: u64) -> String {
@@ -1209,6 +1165,8 @@ fn format_cents(cents: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use factory_module_api::steps::StepKind;
+
     use super::*;
 
     #[test]
@@ -1221,12 +1179,23 @@ mod tests {
         assert_eq!(run.status_pill_label(), "Running · step 3 of 5");
         assert_eq!(run.steps.len(), 5);
         assert_eq!(run.diffs.len(), 3);
-        assert_eq!(run.coverage.len(), 4);
         assert_eq!(run.steps[0].title, "Gather changes");
         assert_eq!(run.steps[1].title, "Draft changelog");
         assert_eq!(run.steps[2].title, "Fix until tests pass");
         assert_eq!(run.steps[3].title, "Review gate");
         assert_eq!(run.steps[4].title, "Open pull request");
+        let kinds: Vec<Option<StepKind>> = run.steps.iter().map(RunStepDetail::kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                Some(StepKind::AgentTask),
+                Some(StepKind::AgentTask),
+                Some(StepKind::AgentTask),
+                Some(StepKind::ApprovalGate),
+                Some(StepKind::OpenPullRequest),
+            ]
+        );
+        assert_eq!(run.steps[3].step_id, "review-gate");
         assert_eq!(run.budget_guard.formatted_spent(), "$0.84");
         assert_eq!(run.budget_guard.formatted_limit(), "$5.00");
         assert_eq!(run.budget_guard.estimate_note(), None);
@@ -1354,8 +1323,9 @@ mod tests {
         assert_eq!(saved.diffs[0].path, "src/lib.rs");
         assert_eq!((saved.diffs[0].additions, saved.diffs[0].deletions), (3, 0));
         assert!(saved.diffs[0].lines.is_empty());
-        assert_eq!(saved.coverage[0].statements_tenths_pct, 942);
-        assert_eq!(saved.coverage[0].status, "");
+        // Saved before steps knew their id and kind, and with the Coverage table runs used to
+        // keep, which is left behind.
+        assert_eq!((step.step_id.as_str(), step.kind()), ("", None));
         assert_eq!(
             saved.budget_guard,
             BudgetGuardState {
@@ -1369,6 +1339,12 @@ mod tests {
         let step: RunStepDetail =
             serde_json::from_value(serde_json::json!({ "title": "Later" })).unwrap();
         assert_eq!(step.status, RunStepStatus::Queued);
+        // A kind this Bruk doesn't know still loads, as a step of no known kind.
+        let step: RunStepDetail = serde_json::from_value(
+            serde_json::json!({ "title": "Later", "step_kind": "teleport" }),
+        )
+        .unwrap();
+        assert_eq!((step.step_kind.as_str(), step.kind()), ("teleport", None));
 
         // An empty object is the empty view.
         let empty: WorkflowRunViewData = serde_json::from_str("{}").unwrap();

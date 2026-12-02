@@ -84,6 +84,164 @@ pub fn split_step_type_uses(uses: &str) -> Option<(ModuleId, StepTypeId)> {
     Some((ModuleId::new(module).ok()?, StepTypeId::new(step).ok()?))
 }
 
+/// What kind of step a workflow step is: one of the kinds Bruk runs itself, as a workflow's
+/// `kind:` names it, or a step type a module contributes (`step.type`), as a step's `uses:`
+/// names it. An [inspector panel](crate::views::InspectorPanelContribution) says which kinds of
+/// step it is for with these. Since API 0.3.
+///
+/// It is written as text ([`StepKind::parse`]): `"agent_task"`, `"shell_command"`,
+/// `"approval_gate"`, `"composite"`, `"loop"`, `"condition"`, `"comment_on_issue"`,
+/// `"set_issue_status"`, `"open_pull_request"`, or `"<module id>/<step type id>"`
+/// (`"acme.chat/post"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+#[non_exhaustive]
+pub enum StepKind {
+    /// An agent works on a prompt.
+    AgentTask,
+    /// A shell command.
+    ShellCommand,
+    /// Waits for someone to approve the run going on.
+    ApprovalGate,
+    /// A composite that couldn't be opened into its own steps.
+    Composite,
+    /// Repeats the steps inside it.
+    Loop,
+    Condition,
+    /// Comments on the run's issue.
+    CommentOnIssue,
+    /// Labels the run's issue, or moves it to a state.
+    SetIssueStatus,
+    OpenPullRequest,
+    /// A step of a type a module contributes (`step.type`).
+    Module {
+        module: ModuleId,
+        step_type: StepTypeId,
+    },
+}
+
+impl StepKind {
+    /// The kinds of step Bruk runs itself, in the order its docs list them.
+    pub const BUILTIN: [StepKind; 9] = [
+        StepKind::AgentTask,
+        StepKind::ShellCommand,
+        StepKind::ApprovalGate,
+        StepKind::Composite,
+        StepKind::Loop,
+        StepKind::Condition,
+        StepKind::CommentOnIssue,
+        StepKind::SetIssueStatus,
+        StepKind::OpenPullRequest,
+    ];
+
+    /// The step type `step_type` of module `module`.
+    pub fn module(module: ModuleId, step_type: StepTypeId) -> Self {
+        Self::Module { module, step_type }
+    }
+
+    /// Reads a kind as it is written: one of Bruk's (`"agent_task"`), or a module's step type as
+    /// `<module id>/<step type id>`.
+    pub fn parse(text: &str) -> Result<Self, StepKindError> {
+        let text = text.trim();
+        if let Some(kind) = Self::BUILTIN
+            .iter()
+            .find(|kind| kind.builtin_name() == Some(text))
+        {
+            return Ok(kind.clone());
+        }
+        if text.contains('/') {
+            return split_step_type_uses(text)
+                .map(|(module, step_type)| Self::Module { module, step_type })
+                .ok_or_else(|| StepKindError {
+                    kind: text.to_owned(),
+                    reason: "a module's step type is `<module id>/<step type id>`, both ids"
+                        .to_owned(),
+                });
+        }
+        Err(StepKindError {
+            kind: text.to_owned(),
+            reason: format!(
+                "it is none of Bruk's ({}) and not a module's `<module id>/<step type id>`",
+                Self::BUILTIN
+                    .iter()
+                    .filter_map(StepKind::builtin_name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        })
+    }
+
+    /// The name of one of Bruk's own kinds (`"agent_task"`); `None` for a module's step type.
+    pub fn builtin_name(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::AgentTask => "agent_task",
+            Self::ShellCommand => "shell_command",
+            Self::ApprovalGate => "approval_gate",
+            Self::Composite => "composite",
+            Self::Loop => "loop",
+            Self::Condition => "condition",
+            Self::CommentOnIssue => "comment_on_issue",
+            Self::SetIssueStatus => "set_issue_status",
+            Self::OpenPullRequest => "open_pull_request",
+            Self::Module { .. } => return None,
+        })
+    }
+
+    /// Whether it is a step type a module contributes.
+    pub fn is_module(&self) -> bool {
+        matches!(self, Self::Module { .. })
+    }
+}
+
+impl fmt::Display for StepKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Module { module, step_type } => {
+                write!(f, "{}", step_type_uses(module, step_type))
+            }
+            builtin => f.write_str(builtin.builtin_name().unwrap_or_default()),
+        }
+    }
+}
+
+impl std::str::FromStr for StepKind {
+    type Err = StepKindError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<String> for StepKind {
+    type Error = StepKindError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl TryFrom<&str> for StepKind {
+    type Error = StepKindError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl From<StepKind> for String {
+    fn from(kind: StepKind) -> Self {
+        kind.to_string()
+    }
+}
+
+/// Why a text isn't a [`StepKind`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[error("`{kind}` isn't a kind of step Bruk knows: {reason}")]
+pub struct StepKindError {
+    pub kind: String,
+    pub reason: String,
+}
+
 /// Whether `id` can name an input or an output: 1 to [`MAX_PORT_ID_LEN`] bytes of lowercase
 /// ASCII letters, digits, `_` and `-`, starting with a letter, so it reads well in a
 /// `with:` and in `{{ steps.<step id>.<output> }}`.
@@ -794,6 +952,49 @@ mod tests {
         ] {
             assert!(split_step_type_uses(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn step_kinds_are_written_as_a_workflow_names_them() {
+        for kind in StepKind::BUILTIN {
+            let written = kind.to_string();
+            assert_eq!(StepKind::parse(&written).unwrap(), kind, "{written}");
+            assert!(!kind.is_module());
+        }
+        assert_eq!(StepKind::AgentTask.to_string(), "agent_task");
+        assert_eq!(
+            StepKind::parse(" open_pull_request ").unwrap(),
+            StepKind::OpenPullRequest
+        );
+        let post = StepKind::parse("acme.chat/post").unwrap();
+        assert_eq!(
+            post,
+            StepKind::module(
+                ModuleId::from_static("acme.chat"),
+                StepTypeId::from_static("post")
+            )
+        );
+        assert!(post.is_module());
+        assert_eq!(post.builtin_name(), None);
+        assert_eq!(
+            serde_json::to_value(&post).unwrap(),
+            json!("acme.chat/post")
+        );
+        assert_eq!(
+            serde_json::from_value::<StepKind>(json!("shell_command")).unwrap(),
+            StepKind::ShellCommand
+        );
+
+        let unknown = StepKind::parse("agent").unwrap_err();
+        assert!(
+            unknown
+                .to_string()
+                .starts_with("`agent` isn't a kind of step Bruk knows")
+        );
+        assert!(unknown.reason.contains("agent_task"), "{unknown}");
+        assert!(StepKind::parse("Acme/post").is_err());
+        assert!(StepKind::parse("module_step").is_err());
+        assert!(serde_json::from_value::<StepKind>(json!("a/b/c")).is_err());
     }
 
     #[test]

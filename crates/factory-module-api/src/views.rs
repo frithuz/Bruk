@@ -29,12 +29,22 @@
 //!
 //! # Where views show
 //!
-//! A view shows in the places a module puts it: a status bar item's popover
-//! ([`StatusBarItemContribution::with_view`](crate::commands::StatusBarItemContribution::with_view))
-//! in API 0.3, and the sidebar sections, run view tabs and step inspector panels that build on
-//! them. Wherever it shows, Bruk wraps it in a card that names the module, and a view that fails
-//! (an error, a panic, a document that isn't valid) shows as an error in that card, with a way to
-//! try again, never taking anything else in the window with it.
+//! A view shows in the places a module puts it, all since API 0.3:
+//!
+//! - a status bar item's popover
+//!   ([`StatusBarItemContribution::with_view`](crate::commands::StatusBarItemContribution::with_view));
+//! - a section of the sidebar, under *Projects*, for the selected project (`sidebar.section`,
+//!   [`SidebarSectionContribution`]);
+//! - a tab of the run view, beside *Output* and *Diff* (`run.tab`, [`RunTabContribution`]);
+//! - a panel of the step inspector, on the Workflow Run and Workflow Editor pages, for the kinds
+//!   of step it names (`inspector.panel`, [`InspectorPanelContribution`]).
+//!
+//! Wherever it shows, Bruk wraps it in a card that names the module with its badge, and a view
+//! that fails (an error, a panic, a document that isn't valid) shows as an error in that card, with
+//! a way to try again, never taking anything else in the window with it. What the window shows
+//! comes with every request ([`ViewRequest::context`]): the page, the selected project, and in
+//! the run view and the Workflow Editor the selected step
+//! ([`CommandContext::step`](crate::commands::CommandContext::step)).
 //!
 //! # Drawing and actions
 //!
@@ -59,6 +69,10 @@ use crate::{
     ManifestError, ModuleContext, ModuleError, ModuleId, ViewId, commands::CommandContext,
     manifest::ContributionManifest, settings::SelectChoice,
 };
+
+mod slots;
+
+pub use slots::{InspectorPanelContribution, RunTabContribution, SidebarSectionContribution};
 
 /// The most nodes a document may have, counting those inside stacks.
 pub const MAX_VIEW_NODES: usize = 400;
@@ -1236,9 +1250,10 @@ pub trait ViewProvider: Send + Sync {
     }
 }
 
-/// Checks a manifest's views, and the status bar items that open them: ids each used once, titles
-/// present and short, and every status bar item opening a view the module lists, without also
-/// running a command.
+/// Checks a manifest's views, and the status bar items, sidebar sections, run tabs and inspector
+/// panels that show them: ids each used once, titles present and short, every status bar item
+/// opening a view the module lists, without also running a command, and every other place showing
+/// a view the module lists.
 pub(crate) fn validate(
     module: &ModuleId,
     contributions: &ContributionManifest,
@@ -1285,7 +1300,7 @@ pub(crate) fn validate(
             });
         }
     }
-    Ok(())
+    slots::validate(module, contributions, &views)
 }
 
 #[cfg(test)]

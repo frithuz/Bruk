@@ -935,6 +935,27 @@ impl WorkflowNodeDef {
             Self::ModuleStep(s) => &s.name,
         }
     }
+
+    /// What kind of step it is, as a workflow's `kind:` names it, or for a module step the step
+    /// type its `uses:` names; `None` for a module step whose `uses:` names none.
+    pub fn step_kind(&self) -> Option<factory_module_api::steps::StepKind> {
+        use factory_module_api::steps::StepKind;
+        Some(match self {
+            Self::AgentTask(_) => StepKind::AgentTask,
+            Self::ShellCommand(_) => StepKind::ShellCommand,
+            Self::ApprovalGate(_) => StepKind::ApprovalGate,
+            Self::Composite(_) => StepKind::Composite,
+            Self::Loop(_) => StepKind::Loop,
+            Self::CommentOnIssue(_) => StepKind::CommentOnIssue,
+            Self::SetIssueStatus(_) => StepKind::SetIssueStatus,
+            Self::OpenPullRequest(_) => StepKind::OpenPullRequest,
+            Self::Condition(_) => StepKind::Condition,
+            Self::ModuleStep(step) => {
+                let (module, step_type) = step.step_type()?;
+                StepKind::module(module, step_type)
+            }
+        })
+    }
 }
 
 /// Reusable multi-step subgraph loaded from `composites/<id>.yaml`.

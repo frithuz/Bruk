@@ -603,7 +603,6 @@ impl AppState {
             workflow_run_selected_step,
             workflow_editors,
             active_workflow_editor_key,
-            deploy_watch_entries,
         ) = if demo_mode {
             let mut runs_detail = BTreeMap::new();
             let default_run = WorkflowRunViewData::sample_release_prep();
@@ -624,7 +623,6 @@ impl AppState {
                     WorkflowEditorDocument::sample_fix_issue("api-gateway"),
                 )]),
                 ("api-gateway".to_owned(), "fix-issue".to_owned()),
-                WorkflowRunViewData::sample_deploy_watch(),
             )
         } else {
             let persisted_runs = {
@@ -710,7 +708,6 @@ impl AppState {
                 0,
                 BTreeMap::new(),
                 (String::new(), String::new()),
-                Vec::new(),
             )
         };
 
@@ -793,7 +790,6 @@ impl AppState {
                 workflow_run_selected_step,
                 workflow_run_tab: RunDetailTab::Output,
                 workflow_run_inspector_visible: true,
-                deploy_watch_entries,
                 run_mcp_gates: BTreeMap::new(),
             },
             chats: Chats {

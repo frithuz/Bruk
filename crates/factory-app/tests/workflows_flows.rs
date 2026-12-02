@@ -186,13 +186,12 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
     app.press("id:sidebar-workflow-1-release-prep").unwrap();
     app.wait_for("api-gateway · Run #42").unwrap();
 
-    // Verify top header, sidebar modules, and footer status bar.
+    // Verify top header and footer status bar. The sidebar shows no made-up module section:
+    // sections come from modules that are on.
     assert!(app.screen().shows("Release prep"));
     assert!(app.screen().shows("Search or run a command"));
     assert!(app.screen().shows("Edit Workflow"));
-    assert!(app.screen().shows("Deploy Watch"));
-    assert!(app.screen().shows("2.7.3"));
-    assert!(app.screen().shows("2.7.2"));
+    assert!(!app.screen().shows("Deploy Watch"));
     assert!(app.screen().shows("Run history"));
     assert!(
         app.screen()
@@ -242,14 +241,12 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
     assert!(app.screen().shows("$0.84 / $5.00"));
     assert!(app.screen().shows("Next: approval gate"));
 
-    // Switch between Output, Diff, and Coverage tabs.
+    // Switch between Output and Diff; with no module adding one, there is no other tab.
     app.press("id:wf-tab-diff").unwrap();
     app.wait_for("3 files changed in worktree run-42").unwrap();
     assert!(app.screen().shows("CHANGELOG.md"));
-
-    app.press("id:wf-tab-coverage").unwrap();
-    app.wait_for("Test Coverage Report").unwrap();
-    assert!(app.screen().shows("Stmts 94.2%"));
+    assert!(!app.screen().matches("id:wf-tab-coverage").unwrap());
+    assert!(!app.screen().shows("Test Coverage Report"));
 
     // Jump back to Output via View › Output (⌘1).
     app.press_key("mod+1").unwrap();

@@ -1,11 +1,13 @@
 //! The command palette (⌘K, BRUK-82): a search over Bruk's own commands and the commands of the
 //! modules that are on, from any page. Bruk's come first, available where their menu items are;
 //! the modules' follow under *From modules*, each with its module's name, where their `when`
-//! holds. Up and Down move the highlight, Return runs it, and Escape closes the palette.
+//! holds, after a "Switch to … tab" for each of the run view's module tabs (BRUK-84). Up and Down
+//! move the highlight, Return runs it, and Escape closes the palette.
 
 use std::rc::Rc;
 
 use factory_module_api::commands::CommandSource;
+use factory_workflows::RunDetailTab;
 use nsh_base::{button, input};
 use nsh_core::{
     element::{KeyOptions, on_key_with},
@@ -44,6 +46,30 @@ fn rows(query: &str) -> Vec<Row> {
             run: Rc::new(command.run),
         })
         .collect();
+    // The modules' run view tabs, under their modules, beside Bruk's "Switch to Diff tab".
+    for tab in store::module_run_tabs() {
+        let title = format!("Switch to {} tab", tab.title);
+        if !tab.available
+            || !(query.is_empty()
+                || title.to_lowercase().contains(&query)
+                || tab.module_name.to_lowercase().contains(&query))
+        {
+            continue;
+        }
+        let target = RunDetailTab::Module(tab.reference());
+        rows.push(Row {
+            test_id: factory_ui_common::module_chrome::chrome_test_id(
+                "palette-tab",
+                &tab.module_id,
+                &tab.view_id,
+            ),
+            title,
+            description: String::new(),
+            module_name: Some(tab.module_name.clone()),
+            shortcut: None,
+            run: Rc::new(move || store::set_workflow_run_tab(target.clone())),
+        });
+    }
     for command in store::available_module_commands() {
         if !command.matches_query(&query) {
             continue;

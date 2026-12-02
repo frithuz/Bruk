@@ -1,7 +1,9 @@
 //! Modules' views (BRUK-83), as Bruk's window shows them: each view's latest document, drawn by
 //! its module on a worker thread when it is shown, when people use one of its controls, when the
 //! module asks for it to be drawn again, and when what the window shows changes. A status bar item
-//! may open one in a popover.
+//! may open one in a popover, and modules put them in the sidebar under *Projects*
+//! ([`module_sidebar_sections`]), in the run view's tab bar ([`module_run_tabs`]) and in the step
+//! inspector ([`module_inspector_panels`], BRUK-84).
 //!
 //! A view's state is kept by its reference (`<module id>/<view id>`). While it is drawn again,
 //! the document it had stays on screen; an error takes its place in the view's card, with a way to
@@ -11,13 +13,14 @@ use std::collections::BTreeMap;
 
 use factory_module_api::{
     ModuleId, ViewId,
+    commands::{CommandContext, View, When},
     views::{ViewAction, ViewActionValue, ViewDocument, ViewRequest, view_ref},
 };
 use factory_modules::{HostState, ModuleViews, ViewRefreshSink};
 use nsh_core::prelude::*;
 
 use crate::{
-    commands::command_context,
+    commands::{call_context, command_context, selected_step},
     host::module_host_slot,
     jobs::{ThreadChannelTx, run_in_background, thread_channel},
     shell::set_status_message,
@@ -67,6 +70,9 @@ struct ViewsState {
     /// The views of the modules that are on, from the host that is up.
     modules: Vec<ModuleViews>,
     slots: BTreeMap<String, Slot>,
+    /// Sidebar sections people folded away or opened, by view reference, over what each module
+    /// asked for.
+    folded: BTreeMap<String, bool>,
 }
 
 fn state() -> Signal<ViewsState> {
@@ -150,7 +156,7 @@ pub fn redraw_module_view(module: &str, view: &str) {
         generation = slot.generation;
     });
     capture_window();
-    let request = ViewRequest::new(view_id, command_context());
+    let request = ViewRequest::new(view_id, call_context());
     run_in_background(
         move || host.render_view(module_id.as_str(), request),
         move |answer| {
@@ -206,7 +212,7 @@ pub fn use_module_view_control(module: &str, view: &str, action_id: &str, value:
     }) else {
         return;
     };
-    let action = ViewAction::new(view_id, action_id, value, command_context());
+    let action = ViewAction::new(view_id, action_id, value, call_context());
     if let Err(err) = shown.check_action(&action) {
         log::warn!(target: "bruk::modules", "view.action_refused view={reference} error={err}");
         return;
@@ -247,6 +253,162 @@ pub fn use_module_view_control(module: &str, view: &str, action_id: &str, value:
             }
         },
     );
+}
+
+/// One of a module's views where the module put it in the window: a sidebar section or a step
+/// inspector panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleViewPlace {
+    pub module_id: String,
+    /// The module's name, for its badge.
+    pub module_name: String,
+    pub view_id: String,
+    /// The view's title, as its manifest gives it.
+    pub title: String,
+}
+
+impl ModuleViewPlace {
+    fn of(module: &ModuleViews, view: &ViewId) -> Self {
+        Self {
+            module_id: module.module_id.to_string(),
+            module_name: module.module_name.clone(),
+            view_id: view.to_string(),
+            title: module
+                .view(view.as_str())
+                .map_or_else(|| view.to_string(), |found| found.title.clone()),
+        }
+    }
+
+    /// How Bruk names its view: `<module id>/<view id>`.
+    pub fn reference(&self) -> String {
+        format!("{}/{}", self.module_id, self.view_id)
+    }
+}
+
+/// A module's tab of the run view (`run.tab`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleRunTab {
+    pub module_id: String,
+    /// The module's name, for its badge.
+    pub module_name: String,
+    pub view_id: String,
+    /// The tab's title: its view's.
+    pub title: String,
+    /// The window shows a run and the tab's `when` holds: it is in the tab bar, and its menu item
+    /// is enabled.
+    pub available: bool,
+}
+
+impl ModuleRunTab {
+    /// How Bruk names its view: `<module id>/<view id>`.
+    pub fn reference(&self) -> String {
+        format!("{}/{}", self.module_id, self.view_id)
+    }
+}
+
+fn holds(when: Option<&When>, context: &CommandContext) -> bool {
+    when.is_none_or(|when| when.matches(context))
+}
+
+/// The modules' sidebar sections to show now, in load order: while a project is selected, those
+/// whose `when` holds.
+pub fn module_sidebar_sections() -> Vec<ModuleViewPlace> {
+    let context = command_context();
+    if !context.has_selected_project() {
+        return Vec::new();
+    }
+    state().with(|s| {
+        s.modules
+            .iter()
+            .flat_map(|module| {
+                module
+                    .sidebar_sections
+                    .iter()
+                    .filter(|section| holds(section.when.as_ref(), &context))
+                    .map(|section| ModuleViewPlace::of(module, &section.view))
+            })
+            .collect()
+    })
+}
+
+/// Whether the module `module`'s sidebar section showing `view` is folded away: as people left it,
+/// or as the module asked for until they changed it.
+pub fn module_sidebar_section_folded(module: &str, view: &str) -> bool {
+    let reference = format!("{module}/{view}");
+    state().with(|s| {
+        s.folded.get(&reference).copied().unwrap_or_else(|| {
+            s.modules
+                .iter()
+                .filter(|listed| listed.module_id.as_str() == module)
+                .flat_map(|listed| &listed.sidebar_sections)
+                .any(|section| section.view.as_str() == view && section.collapsed)
+        })
+    })
+}
+
+/// Folds the module `module`'s sidebar section showing `view` away, or opens it.
+pub fn toggle_module_sidebar_section(module: &str, view: &str) {
+    let folded = !module_sidebar_section_folded(module, view);
+    state().update(|s| {
+        s.folded.insert(format!("{module}/{view}"), folded);
+    });
+}
+
+/// The modules' run view tabs, in load order, each saying whether it is in the tab bar now: on
+/// the Workflow Run page with a run open, while its `when` holds.
+pub fn module_run_tabs() -> Vec<ModuleRunTab> {
+    let context = command_context();
+    let on_a_run = context.view == View::WorkflowRun && context.run_state.is_some();
+    state().with(|s| {
+        s.modules
+            .iter()
+            .flat_map(|module| {
+                let context = &context;
+                module.run_tabs.iter().map(move |tab| {
+                    let place = ModuleViewPlace::of(module, &tab.view);
+                    ModuleRunTab {
+                        module_id: place.module_id,
+                        module_name: place.module_name,
+                        view_id: place.view_id,
+                        title: place.title,
+                        available: on_a_run && holds(tab.when.as_ref(), context),
+                    }
+                })
+            })
+            .collect()
+    })
+}
+
+/// Whether the run view tab showing the view `reference` (`<module id>/<view id>`) is in the tab
+/// bar now.
+pub fn module_run_tab_available(reference: &str) -> bool {
+    module_run_tabs()
+        .iter()
+        .any(|tab| tab.available && tab.reference() == reference)
+}
+
+/// The modules' step inspector panels for the step selected on the page the window shows (the
+/// run view's, or the Workflow Editor's), in load order: those for its kind of step whose `when`
+/// holds. None while no step is selected.
+pub fn module_inspector_panels() -> Vec<ModuleViewPlace> {
+    let Some(step) = selected_step() else {
+        return Vec::new();
+    };
+    let context = command_context();
+    state().with(|s| {
+        s.modules
+            .iter()
+            .flat_map(|module| {
+                module
+                    .inspector_panels
+                    .iter()
+                    .filter(|panel| {
+                        panel.is_for(step.kind.as_ref()) && holds(panel.when.as_ref(), &context)
+                    })
+                    .map(|panel| ModuleViewPlace::of(module, &panel.view))
+            })
+            .collect()
+    })
 }
 
 /// Where the module host sends modules' requests to draw a view again: a channel the window reads

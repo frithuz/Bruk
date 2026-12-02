@@ -3,12 +3,13 @@
 
 use std::collections::BTreeMap;
 
+use factory_module_api::commands::SelectedStep;
 use factory_runner::{
     GateDecision, RunControlHandle, RunnerEvent, apply_runner_event_to_view_data,
 };
 use factory_types::AgentProviderId;
 use factory_workflows::{
-    DeployWatchEntry, RunDetailTab, RunExecutionState, WorkflowEditorDocument, WorkflowRunViewData,
+    RunDetailTab, RunExecutionState, WorkflowEditorDocument, WorkflowRunViewData,
 };
 use nsh_core::prelude::*;
 
@@ -33,7 +34,6 @@ pub(crate) struct RunViews {
     pub(crate) workflow_run_selected_step: usize,
     pub(crate) workflow_run_tab: RunDetailTab,
     pub(crate) workflow_run_inspector_visible: bool,
-    pub(crate) deploy_watch_entries: Vec<DeployWatchEntry>,
     /// Steps waiting for the user because their agent couldn't start MCP servers they need,
     /// by run id.
     pub(crate) run_mcp_gates: BTreeMap<String, RunMcpGate>,
@@ -160,6 +160,35 @@ impl RunViews {
         }
     }
 
+    /// The step selected in the run view, as modules learn of it, without copying the run's view;
+    /// `None` while the run view has no run.
+    pub(crate) fn selected_run_step(&self, core: &Core) -> Option<SelectedStep> {
+        let pick = |run: &WorkflowRunViewData| {
+            if run.is_empty() {
+                return None;
+            }
+            let index = self
+                .workflow_run_selected_step
+                .min(run.steps.len().checked_sub(1)?);
+            let step = run.steps.get(index)?;
+            let selected =
+                SelectedStep::new(step.step_id.clone(), step.title.clone()).with_number(index + 1);
+            Some(match step.kind() {
+                Some(kind) => selected.with_kind(kind),
+                None => selected,
+            })
+        };
+        let (ref project, ref workflow) = self.active_workflow_run_key;
+        if project.is_empty() {
+            return None;
+        }
+        match self.workflow_runs_detail.get(&self.active_workflow_run_key) {
+            Some(view) => pick(view),
+            None if core.demo_mode => pick(&WorkflowRunViewData::for_workflow(project, workflow)),
+            None => None,
+        }
+    }
+
     /// The state of the run the run view shows, or `None` while it has no run yet, without
     /// copying its view.
     pub(crate) fn active_workflow_run_open_state(&self, core: &Core) -> Option<RunExecutionState> {
@@ -189,6 +218,11 @@ pub(crate) fn active_workflow_run_open_state() -> Option<RunExecutionState> {
     core().with(|core| run_views().with(|run_views| run_views.active_workflow_run_open_state(core)))
 }
 
+/// The step selected in the run view, as modules learn of it; `None` while it has no run.
+pub(crate) fn selected_run_step() -> Option<SelectedStep> {
+    core().with(|core| run_views().with(|run_views| run_views.selected_run_step(core)))
+}
+
 pub fn active_workflow_run_key() -> (String, String) {
     run_views().with(|s| s.active_workflow_run_key.clone())
 }
@@ -208,8 +242,17 @@ pub fn select_workflow_run_step(index: usize) {
     });
 }
 
+/// The run view's tab: the one people chose, or *Output* while that is a module's tab that isn't
+/// in the tab bar (its module turned off, its `when` no longer holding).
 pub fn workflow_run_tab() -> RunDetailTab {
-    run_views().with(|s| s.workflow_run_tab)
+    match run_views().with(|s| s.workflow_run_tab.clone()) {
+        RunDetailTab::Module(reference)
+            if !crate::module_views::module_run_tab_available(&reference) =>
+        {
+            RunDetailTab::Output
+        }
+        tab => tab,
+    }
 }
 
 pub fn set_workflow_run_tab(tab: RunDetailTab) {
@@ -452,10 +495,6 @@ pub fn edit_active_workflow() {
             })
         })
     });
-}
-
-pub fn deploy_watch_entries() -> Vec<DeployWatchEntry> {
-    run_views().with(|s| s.deploy_watch_entries.clone())
 }
 
 /// A step of a run waiting for the user because its agent couldn't start MCP servers the step

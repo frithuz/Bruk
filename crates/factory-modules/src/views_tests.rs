@@ -6,14 +6,16 @@ use std::sync::{Arc, Mutex, mpsc};
 use factory_module_api::{
     Capability, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest, StatusBarItemId,
     ViewId,
-    commands::{CommandContext, RunState, StatusBarItemContribution, View},
+    commands::{CommandContext, RunState, SelectedStep, StatusBarItemContribution, View},
     services::{
         DiffSnapshot, ProjectSnapshot, RunSnapshot, StepOutput, StepSnapshot, StepState,
         WorkspaceReadService,
     },
+    steps::StepKind,
     views::{
-        Button, Text, Toggle, ViewAction, ViewActionOutcome, ViewActionValue, ViewContribution,
-        ViewDocument, ViewNode, ViewProvider, ViewRequest,
+        Button, InspectorPanelContribution, RunTabContribution, SidebarSectionContribution, Text,
+        Toggle, ViewAction, ViewActionOutcome, ViewActionValue, ViewContribution, ViewDocument,
+        ViewNode, ViewProvider, ViewRequest,
     },
 };
 use factory_secrets::SecretRedactor;
@@ -78,11 +80,15 @@ impl ViewProvider for Panel {
                     .ok()
                     .flatten()
                     .map_or_else(|| "none".to_owned(), |project| project.name);
-                Ok(self.document().with_node(Text::new(format!(
+                let mut document = self.document().with_node(Text::new(format!(
                     "{} on {} for {project}",
                     request.view,
                     request.context.view.as_str()
-                ))))
+                )));
+                if let Some(step) = &request.context.step {
+                    document = document.with_node(Text::new(format!("step {}", step.name)));
+                }
+                Ok(document)
             }
             Behaviour::Leak => Ok(self
                 .document()
@@ -170,6 +176,11 @@ impl Module for DeployModule {
                 StatusBarItemContribution::new(StatusBarItemId::from_static("status"), "Deploys")
                     .with_view(status()),
             )
+            .with_sidebar_section(SidebarSectionContribution::new(status()))
+            .with_run_tab(RunTabContribution::new(status()))
+            .with_inspector_panel(
+                InspectorPanelContribution::new(status()).with_step_kind(StepKind::AgentTask),
+            )
     }
 
     fn init(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
@@ -232,6 +243,13 @@ fn views_come_from_the_modules_that_are_on() {
         host.chrome()[0].statusbar_items[0].view.as_ref(),
         Some(&status())
     );
+    // And the places it puts them.
+    assert_eq!(views[0].sidebar_sections[0].view, status());
+    assert_eq!(views[0].run_tabs[0].view, status());
+    assert_eq!(
+        views[0].inspector_panels[0].step_kinds,
+        [StepKind::AgentTask]
+    );
 
     host.set_module_enabled("acme.deploy", false).unwrap();
     assert!(host.views().is_empty());
@@ -241,6 +259,25 @@ fn views_come_from_the_modules_that_are_on() {
     ));
     host.set_module_enabled("acme.deploy", true).unwrap();
     assert_eq!(host.views().len(), 1);
+}
+
+#[test]
+fn a_view_drawn_for_a_step_learns_which_step_it_is() {
+    let deploys = Arc::new(DeployModule::new("acme.deploy"));
+    let (_home, host) = host(vec![deploys]);
+    let context = CommandContext::new(View::WorkflowEditor)
+        .with_step(SelectedStep::new("implement", "Implement").with_kind(StepKind::AgentTask));
+    let document = host
+        .render_view("acme.deploy", ViewRequest::new(status(), context))
+        .unwrap();
+    assert_eq!(
+        texts(&document),
+        [
+            "Deploys",
+            "status on workflow_editor for none",
+            "step Implement"
+        ]
+    );
 }
 
 #[test]

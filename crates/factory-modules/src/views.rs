@@ -26,7 +26,10 @@ use factory_module_api::{
         DiffSnapshot, ProjectSnapshot, RunSnapshot, StepOutput, StepSnapshot, UiRefreshService,
         WorkspaceReadService,
     },
-    views::{ViewAction, ViewActionOutcome, ViewContribution, ViewDocument, ViewRequest, view_ref},
+    views::{
+        InspectorPanelContribution, RunTabContribution, SidebarSectionContribution, ViewAction,
+        ViewActionOutcome, ViewContribution, ViewDocument, ViewRequest, view_ref,
+    },
 };
 
 use crate::{
@@ -158,13 +161,20 @@ impl WorkspaceReadService for HostWorkspaceService {
     }
 }
 
-/// The views of a module that is on, as its manifest lists them.
+/// The views of a module that is on, and the places in the window it puts them, as its manifest
+/// lists them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModuleViews {
     pub module_id: ModuleId,
     /// The module's name, for its badge.
     pub module_name: String,
     pub views: Vec<ViewContribution>,
+    /// Its sections of the sidebar (`sidebar.section`).
+    pub sidebar_sections: Vec<SidebarSectionContribution>,
+    /// Its tabs of the run view (`run.tab`).
+    pub run_tabs: Vec<RunTabContribution>,
+    /// Its panels of the step inspector (`inspector.panel`).
+    pub inspector_panels: Vec<InspectorPanelContribution>,
 }
 
 impl ModuleViews {
@@ -175,16 +185,22 @@ impl ModuleViews {
 }
 
 impl ModuleHost {
-    /// The views of the modules that are on, in load order. Modules that list none are left out;
-    /// one turned on or off changes what this returns.
+    /// The views of the modules that are on, and the places they put them, in load order. Modules
+    /// that list none are left out; one turned on or off changes what this returns.
     pub fn views(&self) -> Vec<ModuleViews> {
         self.modules
             .iter()
             .filter(|entry| !entry.manifest.contributions.views.is_empty() && entry.is_on())
-            .map(|entry| ModuleViews {
-                module_id: entry.manifest.id.clone(),
-                module_name: entry.manifest.name.clone(),
-                views: entry.manifest.contributions.views.clone(),
+            .map(|entry| {
+                let contributions = &entry.manifest.contributions;
+                ModuleViews {
+                    module_id: entry.manifest.id.clone(),
+                    module_name: entry.manifest.name.clone(),
+                    views: contributions.views.clone(),
+                    sidebar_sections: contributions.sidebar_sections.clone(),
+                    run_tabs: contributions.run_tabs.clone(),
+                    inspector_panels: contributions.inspector_panels.clone(),
+                }
             })
             .collect()
     }

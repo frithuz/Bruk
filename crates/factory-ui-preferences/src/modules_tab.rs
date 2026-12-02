@@ -668,12 +668,82 @@ fn contributes_card(module: &ModuleInfo) -> impl IntoElement {
             false,
         ));
     }
+    if let Some(places) = view_places_summary(manifest) {
+        card = card
+            .child(card_divider())
+            .child(value_row("Shown in", places, false));
+    }
     if !any {
         card = card
             .child(card_divider())
             .child(muted_row("Nothing Bruk shows yet."));
     }
     card
+}
+
+/// Where a module's views show besides status bar popovers
+/// (`"Sidebar: Deploys · Run view: Coverage · Step inspector: Cost (agent tasks)"`), or `None` when
+/// it puts them nowhere else.
+fn view_places_summary(manifest: &ModuleManifest) -> Option<String> {
+    let contributions = &manifest.contributions;
+    let title = |view: &factory_module_api::ViewId| {
+        contributions
+            .view(view.as_str())
+            .map_or_else(|| view.to_string(), |found| found.title.clone())
+    };
+    let mut parts = Vec::new();
+    let sections: Vec<String> = contributions
+        .sidebar_sections
+        .iter()
+        .map(|section| title(&section.view))
+        .collect();
+    if !sections.is_empty() {
+        parts.push(format!("Sidebar: {}", sections.join(", ")));
+    }
+    let tabs: Vec<String> = contributions
+        .run_tabs
+        .iter()
+        .map(|tab| title(&tab.view))
+        .collect();
+    if !tabs.is_empty() {
+        parts.push(format!("Run view: {}", tabs.join(", ")));
+    }
+    let panels: Vec<String> = contributions
+        .inspector_panels
+        .iter()
+        .map(|panel| {
+            if panel.step_kinds.is_empty() {
+                return format!("{} (every step)", title(&panel.view));
+            }
+            let kinds: Vec<String> = panel.step_kinds.iter().map(step_kind_label).collect();
+            format!("{} ({})", title(&panel.view), kinds.join(", "))
+        })
+        .collect();
+    if !panels.is_empty() {
+        parts.push(format!("Step inspector: {}", panels.join(", ")));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// A kind of step as people would name a group of them (`"agent tasks"`), a module's step type by
+/// its title while its module is on.
+fn step_kind_label(kind: &factory_module_api::steps::StepKind) -> String {
+    use factory_module_api::steps::StepKind;
+    match kind {
+        StepKind::AgentTask => "agent tasks".to_owned(),
+        StepKind::ShellCommand => "shell commands".to_owned(),
+        StepKind::ApprovalGate => "approval gates".to_owned(),
+        StepKind::Composite => "composites".to_owned(),
+        StepKind::Loop => "loops".to_owned(),
+        StepKind::Condition => "conditions".to_owned(),
+        StepKind::CommentOnIssue => "issue comments".to_owned(),
+        StepKind::SetIssueStatus => "issue status changes".to_owned(),
+        StepKind::OpenPullRequest => "pull requests".to_owned(),
+        other => {
+            let uses = other.to_string();
+            store::module_step_type(&uses).map_or(uses, |step_type| step_type.descriptor.title)
+        }
+    }
 }
 
 /// Where a module's menu items, toolbar items and status bar items go

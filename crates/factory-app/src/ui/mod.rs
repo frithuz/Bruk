@@ -801,13 +801,8 @@ fn sidebar() -> impl IntoElement {
                         |id: &ProjectId| *id,
                         |id, _| sidebar_project_row(id.get_untracked()),
                     ))
-                    .child(when(
-                        || {
-                            store::active_view() == ActiveView::WorkflowRun
-                                && !store::deploy_watch_entries().is_empty()
-                        },
-                        sidebar_deploy_watch_section,
-                    )),
+                    // The modules' sections for the selected project (`sidebar.section`)
+                    .child(factory_ui_common::module_slots::module_sidebar_sections()),
             ),
         )
         .child(when(
@@ -820,76 +815,6 @@ fn sidebar() -> impl IntoElement {
                     .child(sidebar_agent_slots_summary())
             },
         ))
-}
-
-fn sidebar_deploy_watch_section() -> impl IntoElement {
-    view()
-        .mt(px(12.0))
-        .pt(px(10.0))
-        .px(px(6.0))
-        .gap(px(6.0))
-        .border_t_1()
-        .border_color(palette::divider_color())
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(icons::module_puzzle(12.0, palette::text_muted()))
-                        .child(
-                            text("Deploy Watch")
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::text_muted()),
-                        ),
-                )
-                .child(
-                    view()
-                        .px(px(5.5))
-                        .py(px(1.0))
-                        .rounded(px(4.5))
-                        .bg(palette::subtle_surface_bg())
-                        .border_1()
-                        .border_color(palette::divider_color())
-                        .child(
-                            text("Module")
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::text_muted()),
-                        ),
-                ),
-        )
-        .child(dynamic(|| {
-            let mut rows = view().gap(px(4.0));
-            for entry in store::deploy_watch_entries() {
-                rows = rows.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .px(px(2.0))
-                        .child(
-                            text(entry.environment)
-                                .text_size(px(12.0))
-                                .text_color(palette::text_primary()),
-                        )
-                        .child(
-                            text(entry.version)
-                                .app_class("font-mono")
-                                .text_size(px(11.5))
-                                .tabular_nums()
-                                .text_color(palette::text_muted()),
-                        ),
-                );
-            }
-            rows
-        }))
 }
 
 fn sidebar_agent_slots_summary() -> impl IntoElement {
