@@ -178,6 +178,8 @@ pub(crate) struct HostProcessService {
     module_id: ModuleId,
     sessions: Arc<SessionEnvRegistry>,
     tracker: Arc<ProcessTracker>,
+    /// What [`ProcessService::login_shell_path`] answers instead of asking the login shell.
+    tool_path: Option<Arc<[PathBuf]>>,
 }
 
 impl HostProcessService {
@@ -190,7 +192,13 @@ impl HostProcessService {
             module_id,
             sessions,
             tracker,
+            tool_path: None,
         }
+    }
+
+    pub(crate) fn with_tool_path(mut self, tool_path: Option<Arc<[PathBuf]>>) -> Self {
+        self.tool_path = tool_path;
+        self
     }
 
     fn command(
@@ -305,6 +313,9 @@ impl ProcessService for HostProcessService {
     }
 
     fn login_shell_path(&self) -> Result<Vec<PathBuf>, ProcessError> {
+        if let Some(path) = &self.tool_path {
+            return Ok(path.to_vec());
+        }
         factory_types::login_shell_path().map_err(|err| ProcessError::Io {
             message: err.to_string(),
         })

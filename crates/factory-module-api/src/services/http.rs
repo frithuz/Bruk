@@ -10,15 +10,54 @@ use crate::{CancelToken, ProgressSink};
 /// set: 8 MiB.
 pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// An HTTP GET.
+/// An HTTP method. [`HttpService::get`] sends only [`HttpMethod::Get`];
+/// [`HttpService::send`] sends any of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+#[non_exhaustive]
+pub enum HttpMethod {
+    #[default]
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl HttpMethod {
+    /// The method as it goes on the wire (`"POST"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+impl fmt::Display for HttpMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// An HTTP request: a GET unless [`HttpRequest::method`] says otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct HttpRequest {
     /// An `https://` URL. Its host has to be in the module's
     /// [`Capability::Network`](crate::Capability::Network) list, as does every redirect's.
     pub url: String,
+    /// Since API 0.2. Requests from older modules are GETs.
+    #[serde(default)]
+    pub method: HttpMethod,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// What the request sends, for [`HttpService::send`]. Since API 0.2.
+    #[serde(default)]
+    pub body: Option<Vec<u8>>,
     /// Fails with [`HttpError::TooLarge`] past this many bytes; defaults to
     /// [`DEFAULT_MAX_RESPONSE_BYTES`].
     #[serde(default)]
@@ -28,19 +67,52 @@ pub struct HttpRequest {
 }
 
 impl HttpRequest {
-    pub fn get(url: impl Into<String>) -> Self {
+    /// A `method` request to `url`, with no body.
+    pub fn new(method: HttpMethod, url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            method,
             headers: BTreeMap::new(),
+            body: None,
             max_bytes: None,
             timeout_secs: None,
         }
+    }
+
+    pub fn get(url: impl Into<String>) -> Self {
+        Self::new(HttpMethod::Get, url)
+    }
+
+    pub fn post(url: impl Into<String>) -> Self {
+        Self::new(HttpMethod::Post, url)
+    }
+
+    pub fn patch(url: impl Into<String>) -> Self {
+        Self::new(HttpMethod::Patch, url)
+    }
+
+    pub fn delete(url: impl Into<String>) -> Self {
+        Self::new(HttpMethod::Delete, url)
     }
 
     #[must_use]
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.insert(name.into(), value.into());
         self
+    }
+
+    /// Sends `body` as it is. Set a `Content-Type` header to say what it is.
+    #[must_use]
+    pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = Some(body.into());
+        self
+    }
+
+    /// Sends `value` as JSON, with `Content-Type: application/json`.
+    #[must_use]
+    pub fn with_json(self, value: &serde_json::Value) -> Self {
+        self.with_header("Content-Type", "application/json")
+            .with_body(value.to_string())
     }
 }
 
@@ -270,8 +342,24 @@ pub enum HttpError {
 /// Fetches from the network for a module. Requires
 /// [`Capability::Network`](crate::Capability::Network) listing every host involved.
 pub trait HttpService: Send + Sync {
-    /// A bounded GET, such as registry JSON or a release index.
+    /// A bounded GET, such as registry JSON or a release index. A request whose
+    /// [`HttpRequest::method`] isn't GET is refused: send it with [`HttpService::send`].
     fn get(&self, request: HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, HttpError>;
+
+    /// A bounded request with any [`HttpMethod`] and an optional body, such as posting a comment
+    /// to an issue tracker's API. As with [`HttpService::get`], any status comes back as `Ok`,
+    /// and redirects are followed only to hosts the module may reach: a 307 or 308 repeats the
+    /// request, any other redirect turns it into a GET without the body. Since API 0.2; a host
+    /// that doesn't offer it sends GETs only.
+    fn send(&self, request: HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, HttpError> {
+        if request.method == HttpMethod::Get {
+            self.get(request, cancel)
+        } else {
+            Err(HttpError::Denied {
+                reason: format!("this host can't send {} requests", request.method),
+            })
+        }
+    }
 
     /// Downloads a file into the module's storage, verifying it, with byte progress. Also requires
     /// [`Capability::Storage`](crate::Capability::Storage).

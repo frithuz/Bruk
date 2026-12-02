@@ -5,19 +5,22 @@ calls it through them, and in return Bruk gives it host services for everything 
 machine. Bruk's own agents (Claude, Codex and Antigravity) are written as modules this way, each in
 its own crate, and compiled into the app. Modules from outside Bruk will use the same API.
 
-This guide covers version 0.2 of the module API. It has three contribution points:
+This guide covers version 0.2 of the module API. It has four contribution points:
 
 - **agent providers** (`agent.provider`): an agent Bruk can install, sign in to, configure and run
   sessions with;
 - **settings panes** (`settings.pane`): a page of settings under the module in Preferences ›
   Modules, drawn by Bruk from a schema the module describes;
 - **definitions** (`definitions`): agents, composites, workflows and skills, written as data, that
-  Bruk adds to every project's catalog below the repository's own.
+  Bruk adds to every project's catalog below the repository's own;
+- **issue sources** (`issues.backend`): an issue tracker a project can take its work from, set up
+  per project under Project Settings › Issues & intake and synced into the Work Queue.
 
 Most examples come from the agent modules. For complete modules with tests (an agent, a module
 with only a settings pane, and one with only definitions), see
 [`crates/factory-module-api/tests/example_module.rs`](../crates/factory-module-api/tests/example_module.rs),
-and for a real agent, the Claude module in [`crates/factory-module-claude`](../crates/factory-module-claude).
+and for a real agent, the Claude module in [`crates/factory-module-claude`](../crates/factory-module-claude);
+for a real issue source, the GitHub module in [`crates/factory-module-github`](../crates/factory-module-github).
 
 Run `cargo doc -p factory-module-api --open` for the reference documentation of every type.
 
@@ -36,6 +39,8 @@ Run `cargo doc -p factory-module-api --open` for the reference documentation of 
 - [Settings panes](#settings-panes)
   - [Picking one of Bruk's secrets](#picking-one-of-bruks-secrets)
 - [Definitions](#definitions)
+- [Issue sources](#issue-sources)
+  - [Filters](#filters)
 - [Testing](#testing)
 - [Compatibility](#compatibility)
 - [What Bruk does for every module](#what-bruk-does-for-every-module)
@@ -165,7 +170,7 @@ they land, secrets are removed from log lines.
 |---|---|
 | `ctx.process()` | `run`, `spawn_piped`, `login_shell_path` |
 | `ctx.storage()` | `data_dir`, `cache_dir`, `create_temp_dir` |
-| `ctx.http()` | `get`, `download_file` |
+| `ctx.http()` | `get`, `send`, `download_file` |
 | `ctx.settings()` | `load`, `save` (per `SettingsScope::Global` or `SettingsScope::Project(id)`) |
 | `ctx.environment()` | `project_plain_vars`, `agent_env` |
 | `ctx.log()` | `log`, `error`, `warn`, `info`, `debug` |
@@ -216,6 +221,20 @@ let spec = match ctx.secrets().get("anthropic-api-key")? {
 
 **Storage.** `data_dir` is kept until the module is removed; `cache_dir` may be cleared by Bruk at
 any time. Both are created on first use.
+
+**HTTP requests.** `get` fetches JSON or text; `send` (since 0.2) sends any method with a body,
+for an API that's written to, such as an issue tracker's. Every host involved, redirects included,
+has to be in the module's `Capability::Network` list, and an `Authorization` header doesn't
+follow a redirect to another host. A 307 or 308 repeats the request where it points; any other
+redirect turns it into a GET without the body. Any status comes back as a response, so check it.
+
+```rust
+// The GitHub module, signed in with a token picked from Bruk's secrets.
+let request = HttpRequest::post(format!("https://api.github.com/repos/{repo}/issues/{n}/comments"))
+    .with_header("Authorization", format!("Bearer {}", token.expose()))
+    .with_json(&json!({ "body": body }));
+let response = ctx.http().send(request, cancel)?;
+```
 
 **Downloads.** `download_file` writes to a `.part` file next to the destination, checks the size
 and the checksum (`Checksum::Sha256Hex` or npm's `Checksum::Sri`), and only then renames it into
@@ -1060,6 +1079,121 @@ project's other catalog problems, named `<module id>/<folder>/<id>.<extension>`,
 other definitions load anyway. Turning the module off takes its definitions out of every catalog,
 and turning it on puts them back. Preferences › Modules lists them under what the module
 contributes.
+
+## Issue sources
+
+A module can contribute an issue source (`issues.backend`): an issue tracker a project takes its
+work from. Each source is a choice under Project Settings › Issues & intake, with the module named
+on its card. A project that picks it gets the source's settings page there, which Bruk draws from
+the `SettingsSchema` the source returns for that project and stores per project
+(`SettingsScope::Project`); the Work Queue then syncs the project's open issues from it, and the
+workflow steps *Comment on issue* and *Set issue status*, and the `agent-working` label, go
+through it to the run's issue. GitHub Issues is Bruk's own module source
+(`crates/factory-module-github`).
+
+Implement `issues::IssueSourceProvider`, list its id in the manifest, and return it from
+`Module::issue_sources`:
+
+```rust
+use factory_module_api::issues::{
+    Issue, IssueFilterClause, IssueFilterQualifier, IssueList, IssueProject,
+    IssueSourceDescriptor, IssueSourceProvider, standard,
+};
+
+struct Boards;
+
+impl IssueSourceProvider for Boards {
+    fn descriptor(&self) -> IssueSourceDescriptor {
+        IssueSourceDescriptor::new(IssueSourceId::from_static("boards"), "Boards", "Bd")
+            .with_description("Cards from one board")
+    }
+
+    fn filter_qualifiers(&self) -> Vec<IssueFilterQualifier> {
+        vec![IssueFilterQualifier::new(standard::LABEL, "Has label", "Card label")]
+    }
+
+    fn settings_schema(
+        &self,
+        _ctx: &ModuleContext,
+        _project: &IssueProject,
+    ) -> Result<SettingsSchema, ModuleError> {
+        Ok(SettingsSchema::new().with_section(
+            SettingsSection::new("board", "Boards")
+                .with_item(Field::new("board", "Board", FieldKind::text()).with_required(true))
+                .with_item(Field::new("token", "Token", FieldKind::secret_picker()).with_required(true)),
+        ))
+    }
+
+    fn list_issues(
+        &self,
+        ctx: &ModuleContext,
+        project: &IssueProject,
+        filters: &[IssueFilterClause],
+        cancel: &CancelToken,
+    ) -> Result<IssueList, ModuleError> {
+        let board = project.text_setting("board").unwrap_or_default();
+        let token = ctx.secrets().get_picked(project.text_setting("token").unwrap_or_default())?;
+        // ... ask the tracker, applying `filters` where it can ...
+        Ok(IssueList::new(board, cards).with_server_filtered(true))
+    }
+
+    // comment_on_issue, update_labels, and set_status when the tracker has states.
+}
+
+impl Module for BoardsModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static("acme.boards"), "Boards", "0.1.0")
+            .with_capability(Capability::network(["api.boards.example"]))
+            .with_capability(Capability::Secrets)
+            .with_issue_source(IssueSourceId::from_static("boards"))
+    }
+
+    fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
+        vec![Arc::new(Boards)]
+    }
+}
+```
+
+Source ids are unique across modules, as agent ids are: Bruk refuses a module whose source another
+module already provides, or whose manifest and `issue_sources` disagree. Every call gets the
+project in `IssueProject`: Bruk's id for it, its name and folder, its `origin` remote's URL (for
+settings to start from, as GitHub's repository does), and the values on the source's settings page
+for it, defaults filled in. A secret picker field lets people pick a token from Bruk's secrets; read
+it with `get_picked` when it's needed. A module with two sources shares one settings map per project
+between them, so their field ids must differ.
+
+| Method | Called for |
+|---|---|
+| `settings_schema`, `validate_settings` | The settings page, and checking values before Bruk saves them |
+| `test_and_sync` | *Test & Sync* on the settings page: say what's wrong with the settings, then list as `list_issues` does |
+| `list_issues` | The Work Queue's sync: the open issues that pass the project's intake filters |
+| `comment_on_issue` | *Comment on issue* steps |
+| `update_labels` | *Set issue status* steps' labels, and the `agent-working` label while a run works on an issue |
+| `set_status` | *Set issue status* steps' `status:`, in the tracker's own words (GitHub: `open`, `closed`, `not_planned`) |
+
+Bruk calls them from worker threads while the module is on, holding the module busy, so it can't
+be turned off under a sync. Errors are shown to people with the secrets the module read removed.
+An `Issue` has a number below `ISSUE_NUMBER_LIMIT` (Bruk calls it `#<number>`), a URL, labels,
+assignees, the author and milestone, comment count and dates, and `author_trusted`: whether
+whoever opened it has a say over the project. Projects can queue only trusted authors' issues,
+since anyone who can open an issue writes what the agent reads. Return `with_complete(false)` when
+the list stopped short of every match, and Bruk takes nothing out of the queue because the list
+lacks it.
+
+### Filters
+
+Intake filters narrow what becomes work, and intake rules route issues to workflows; both are
+lists of `IssueFilterClause`s, with qualifiers from your `filter_qualifiers`, which the editors
+offer in that order. Bruk passes a project's filters to `list_issues`; apply the ones the tracker
+can and set `with_server_filtered(true)` when you did.
+
+Bruk checks the *standard qualifiers* (`issues::standard`) on the issues you return, and evaluates
+intake rules with them: `label`, `assignee`, `author`, `milestone`, `mentions`, `no`,
+`in_title`, `in_body`, `text`, `comments`, `created`, `updated`, and `raw_query` for a search
+expression made of those. Offer one of these ids and it gets Bruk's checks and wording ("has label
+bug", "Missing label bug"). A qualifier of your own (GitHub's `involves`) works in filters, which
+you apply, but only you can check it, so a rule that uses one never matches; give it a `summary`
+and `negated_summary` (`"involves {value}"`) so it reads well.
 
 ## Testing
 

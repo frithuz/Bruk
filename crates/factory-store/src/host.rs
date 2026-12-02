@@ -21,18 +21,29 @@ pub(crate) static MODULE_HOST: LazyLock<factory_modules::ModuleHostSlot> =
 /// thread. Work that needs the host waits for it from now on (BRUK-91). A host already running
 /// for another folder is shut down once the new one is up, and gets no new work meanwhile.
 pub(crate) fn start_module_host() {
-    let Some((home, secret_store, resolver, db)) = core().with_untracked(|core| {
-        secrets().with_untracked(|secrets| {
-            core.home.clone().map(|home| {
-                (
-                    home,
-                    Arc::clone(&secrets.secret_store),
-                    Arc::clone(&secrets.secret_resolver),
-                    core.db.clone(),
-                )
+    let Some((home, secret_store, resolver, db, tool_path, github_settings)) = core()
+        .with_untracked(|core| {
+            secrets().with_untracked(|secrets| {
+                core.home.clone().map(|home| {
+                    (
+                        home,
+                        Arc::clone(&secrets.secret_store),
+                        Arc::clone(&secrets.secret_resolver),
+                        core.db.clone(),
+                        match &core.path_lookup {
+                            // Isolated tests look tools such as `gh` up on a PATH of their own,
+                            // and modules do too.
+                            crate::state::PathLookup::ExplicitPath(path) => {
+                                Some(std::env::split_paths(path).collect::<Vec<_>>())
+                            }
+                            crate::state::PathLookup::SystemPath => None,
+                        },
+                        crate::issue_sources::github_settings_to_move(core),
+                    )
+                })
             })
         })
-    }) else {
+    else {
         return;
     };
     let slot = module_host_slot();
@@ -67,11 +78,17 @@ pub(crate) fn start_module_host() {
             // folder's resolver.
             config =
                 config.with_picked_secrets(Arc::new(crate::module_pages::PickedFromBruk(resolver)));
+            if let Some(path) = tool_path {
+                config = config.with_tool_path(path);
+            }
             let host = Arc::new(factory_modules::ModuleHost::start(
                 config,
                 crate::agent_pages::modules_to_load(),
             ));
             host.set_browser_opener(Some(crate::agent_pages::browser_opener()));
+            // GitHub Issues was Bruk's own before it was a module: what each project set for it
+            // becomes the module's settings for the project, once.
+            crate::issue_sources::move_github_settings(&host, github_settings);
             crate::agent_pages::remember_agent_names(&host);
             log::info!(
                 target: "bruk::modules",
@@ -85,7 +102,10 @@ pub(crate) fn start_module_host() {
     match spawned {
         // The catalogs read while the folder opened were read before the host was up, so they
         // have none of its modules' definitions.
-        Ok(_) => crate::workflows_overview::reload_catalogs_once_modules_start(),
+        Ok(_) => {
+            crate::workflows_overview::reload_catalogs_once_modules_start();
+            crate::issue_sources::refresh_issue_sources_once_modules_start();
+        }
         Err(err) => {
             log::warn!(target: "bruk::modules", "host.start_failed error={err}");
             slot.failed(

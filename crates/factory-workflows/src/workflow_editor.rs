@@ -1921,6 +1921,7 @@ fn merge_editor_step(step: &EditorStep, loaded: &LoadedWorkflow) -> WorkflowNode
         }
         (WorkflowNodeDef::SetIssueStatus(new), WorkflowNodeDef::SetIssueStatus(old)) => {
             new.remove_labels = old.remove_labels.clone();
+            new.status = old.status.clone();
         }
         (WorkflowNodeDef::OpenPullRequest(new), WorkflowNodeDef::OpenPullRequest(old)) => {
             new.body = old.body.clone();
@@ -2040,6 +2041,7 @@ fn editor_step_to_workflow_node(step: &EditorStep) -> WorkflowNodeDef {
                 .map(str::to_owned)
                 .collect(),
             remove_labels: Vec::new(),
+            status: None,
         }),
         StepTypeKind::Condition => WorkflowNodeDef::Condition(ConditionStepDef {
             id: step.id.clone(),

@@ -822,7 +822,7 @@ pub struct CommentOnIssueStepDef {
     pub body: String,
 }
 
-/// Updates labels / status on the linked issue.
+/// Updates labels / status on the linked issue, through the project's issue source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetIssueStatusStepDef {
@@ -832,6 +832,10 @@ pub struct SetIssueStatusStepDef {
     pub add_labels: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_labels: Vec<String>,
+    /// Moves the issue to this state or column, in the issue source's own words (GitHub:
+    /// `open`, `closed` or `not_planned`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 /// Opens a pull request via `gh pr create`.

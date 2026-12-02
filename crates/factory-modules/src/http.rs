@@ -18,7 +18,7 @@ use factory_module_api::{
     CancelToken, Capability, CapabilityRequest, ModuleId, ProgressReport, ProgressSink,
     services::{
         Checksum, DEFAULT_MAX_RESPONSE_BYTES, DownloadOutcome, DownloadRequest, HttpError,
-        HttpRequest, HttpResponse, HttpService,
+        HttpMethod, HttpRequest, HttpResponse, HttpService,
     },
 };
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -28,7 +28,7 @@ use crate::storage::HostStorageService;
 /// Redirects followed before a request fails.
 pub const MAX_REDIRECTS: usize = 10;
 
-/// How long a [`HttpService::get`] may take when the request doesn't say.
+/// How long a [`HttpService::get`] or [`HttpService::send`] may take when the request doesn't say.
 const DEFAULT_GET_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How often a download reports progress at most.
@@ -44,13 +44,15 @@ pub(crate) struct TransportResponse {
     pub(crate) body: Box<dyn Read + Send>,
 }
 
-/// Sends one GET without following redirects. The real one is [`UreqTransport`]; tests use
+/// Sends one request without following redirects. The real one is [`UreqTransport`]; tests use
 /// scripted ones.
 pub(crate) trait HttpTransport: Send + Sync {
-    fn get(
+    fn send(
         &self,
+        method: HttpMethod,
         url: &str,
         headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
         timeout: Option<Duration>,
     ) -> Result<TransportResponse, HttpError>;
 }
@@ -82,14 +84,14 @@ impl UreqTransport {
     }
 }
 
-impl HttpTransport for UreqTransport {
-    fn get(
+impl UreqTransport {
+    /// `request` with Bruk's `User-Agent` (unless the module set one), `headers` and `timeout`.
+    fn prepare<B>(
         &self,
-        url: &str,
+        mut request: ureq::RequestBuilder<B>,
         headers: &BTreeMap<String, String>,
         timeout: Option<Duration>,
-    ) -> Result<TransportResponse, HttpError> {
-        let mut request = self.agent.get(url);
+    ) -> ureq::RequestBuilder<B> {
         if !headers
             .keys()
             .any(|name| name.eq_ignore_ascii_case("user-agent"))
@@ -99,11 +101,47 @@ impl HttpTransport for UreqTransport {
         for (name, value) in headers {
             request = request.header(name, value);
         }
-        let request = match timeout {
+        match timeout {
             Some(timeout) => request.config().timeout_global(Some(timeout)).build(),
             None => request,
+        }
+    }
+}
+
+impl HttpTransport for UreqTransport {
+    fn send(
+        &self,
+        method: HttpMethod,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
+        timeout: Option<Duration>,
+    ) -> Result<TransportResponse, HttpError> {
+        let sent = match method {
+            HttpMethod::Get => self.prepare(self.agent.get(url), headers, timeout).call(),
+            HttpMethod::Delete => {
+                let request = self.prepare(self.agent.delete(url), headers, timeout);
+                match body {
+                    Some(body) => request.force_send_body().send(body),
+                    None => request.call(),
+                }
+            }
+            HttpMethod::Post => self
+                .prepare(self.agent.post(url), headers, timeout)
+                .send(body.unwrap_or_default()),
+            HttpMethod::Put => self
+                .prepare(self.agent.put(url), headers, timeout)
+                .send(body.unwrap_or_default()),
+            HttpMethod::Patch => self
+                .prepare(self.agent.patch(url), headers, timeout)
+                .send(body.unwrap_or_default()),
+            other => {
+                return Err(HttpError::Denied {
+                    reason: format!("Bruk can't send {other} requests"),
+                });
+            }
         };
-        let response = request.call().map_err(|err| match err {
+        let response = sent.map_err(|err| match err {
             ureq::Error::Timeout(_) => HttpError::TimedOut {
                 url: url.to_owned(),
             },
@@ -224,25 +262,40 @@ impl HostHttpService {
         }
     }
 
-    /// Sends the GET, following redirects whose hosts the module may reach.
+    /// Sends the request, following redirects whose hosts the module may reach: a 307 or 308
+    /// repeats it, any other redirect turns it into a GET without the body.
     fn open(
         &self,
+        method: HttpMethod,
         url: &str,
         headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
         timeout: Option<Duration>,
         cancel: &CancelToken,
     ) -> Result<(String, TransportResponse), HttpError> {
         let mut current = url.to_owned();
         let mut host = self.check_host(&current)?;
         let mut headers = headers.clone();
+        let mut method = method;
+        let mut body = body;
         for _ in 0..=MAX_REDIRECTS {
             if cancel.is_cancelled() {
                 return Err(HttpError::Cancelled);
             }
-            let response = self.transport.get(&current, &headers, timeout)?;
+            let response = self
+                .transport
+                .send(method, &current, &headers, body, timeout)?;
             let is_redirect = matches!(response.status, 301 | 302 | 303 | 307 | 308);
             if !is_redirect {
                 return Ok((current, response));
+            }
+            if !matches!(response.status, 307 | 308) && method != HttpMethod::Get {
+                method = HttpMethod::Get;
+                body = None;
+                headers.retain(|name, _| {
+                    !name.eq_ignore_ascii_case("content-type")
+                        && !name.eq_ignore_ascii_case("content-length")
+                });
             }
             let location = response
                 .headers
@@ -319,11 +372,29 @@ fn read_limited(
 
 impl HttpService for HostHttpService {
     fn get(&self, request: HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, HttpError> {
+        if request.method != HttpMethod::Get {
+            return Err(HttpError::Denied {
+                reason: format!(
+                    "a {} request has to go through HttpService::send",
+                    request.method
+                ),
+            });
+        }
+        self.send(request, cancel)
+    }
+
+    fn send(&self, request: HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, HttpError> {
         let timeout = request
             .timeout_secs
             .map_or(DEFAULT_GET_TIMEOUT, Duration::from_secs);
-        let (final_url, response) =
-            self.open(&request.url, &request.headers, Some(timeout), cancel)?;
+        let (final_url, response) = self.open(
+            request.method,
+            &request.url,
+            &request.headers,
+            request.body.as_deref(),
+            Some(timeout),
+            cancel,
+        )?;
         let limit = request.max_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
         let body = read_limited(response.body, limit, &final_url, cancel)?;
         let mut out = HttpResponse::new(response.status, final_url, body);
@@ -353,8 +424,10 @@ impl HttpService for HostHttpService {
             fs::create_dir_all(parent).map_err(io_error)?;
         }
         let (final_url, response) = self.open(
+            HttpMethod::Get,
             &request.url,
             &request.headers,
+            None,
             request.timeout_secs.map(Duration::from_secs),
             cancel,
         )?;
@@ -650,6 +723,8 @@ mod tests {
     struct ScriptedTransport {
         replies: Mutex<BTreeMap<String, Reply>>,
         sent: Mutex<Vec<(String, BTreeMap<String, String>)>>,
+        /// The method and body of each request, in the order sent.
+        bodies: Mutex<Vec<(HttpMethod, Option<Vec<u8>>)>>,
     }
 
     impl ScriptedTransport {
@@ -675,22 +750,43 @@ mod tests {
             );
         }
 
+        fn redirect_with(&self, from: &str, to: &str, status: u16) {
+            self.replies.lock().unwrap().insert(
+                from.to_owned(),
+                Reply {
+                    status,
+                    headers: vec![("location", to.to_owned())],
+                    body: Vec::new(),
+                },
+            );
+        }
+
         fn sent(&self) -> Vec<(String, BTreeMap<String, String>)> {
             self.sent.lock().unwrap().clone()
+        }
+
+        fn bodies(&self) -> Vec<(HttpMethod, Option<Vec<u8>>)> {
+            self.bodies.lock().unwrap().clone()
         }
     }
 
     impl HttpTransport for ScriptedTransport {
-        fn get(
+        fn send(
             &self,
+            method: HttpMethod,
             url: &str,
             headers: &BTreeMap<String, String>,
+            body: Option<&[u8]>,
             _timeout: Option<Duration>,
         ) -> Result<TransportResponse, HttpError> {
             self.sent
                 .lock()
                 .unwrap()
                 .push((url.to_owned(), headers.clone()));
+            self.bodies
+                .lock()
+                .unwrap()
+                .push((method, body.map(<[u8]>::to_vec)));
             let reply = self
                 .replies
                 .lock()
@@ -790,6 +886,93 @@ mod tests {
             3,
             "the disallowed host was contacted"
         );
+    }
+
+    #[test]
+    fn sends_requests_with_a_body_and_follows_redirects_as_browsers_do() {
+        let f = fixture(&["api.example"]);
+        f.transport
+            .reply("https://api.example/issues/1/comments", 201, br#"{"id":9}"#);
+        let response = f
+            .service
+            .send(
+                HttpRequest::post("https://api.example/issues/1/comments")
+                    .with_json(&serde_json::json!({ "body": "hi" })),
+                &CancelToken::new(),
+            )
+            .unwrap();
+        assert_eq!(response.status, 201);
+        assert_eq!(
+            f.transport.bodies()[0],
+            (HttpMethod::Post, Some(br#"{"body":"hi"}"#.to_vec()))
+        );
+        assert_eq!(
+            f.transport.sent()[0]
+                .1
+                .get("Content-Type")
+                .map(String::as_str),
+            Some("application/json")
+        );
+
+        // A 308 repeats the request where it points; a 303 fetches that place instead.
+        f.transport.redirect_with(
+            "https://api.example/old/labels",
+            "https://api.example/new/labels",
+            308,
+        );
+        f.transport
+            .reply("https://api.example/new/labels", 200, b"[]");
+        f.service
+            .send(
+                HttpRequest::patch("https://api.example/old/labels").with_body("x"),
+                &CancelToken::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            f.transport.bodies()[1..],
+            [
+                (HttpMethod::Patch, Some(b"x".to_vec())),
+                (HttpMethod::Patch, Some(b"x".to_vec())),
+            ]
+        );
+        f.transport
+            .redirect_with("https://api.example/form", "https://api.example/done", 303);
+        f.transport.reply("https://api.example/done", 200, b"ok");
+        f.service
+            .send(
+                HttpRequest::post("https://api.example/form").with_json(&serde_json::json!({})),
+                &CancelToken::new(),
+            )
+            .unwrap();
+        let bodies = f.transport.bodies();
+        assert_eq!(bodies[bodies.len() - 1], (HttpMethod::Get, None));
+        assert!(
+            !f.transport
+                .sent()
+                .last()
+                .unwrap()
+                .1
+                .contains_key("Content-Type"),
+            "the GET doesn't say it has a JSON body"
+        );
+
+        // get() takes GETs only, and send() keeps to the module's hosts.
+        assert!(matches!(
+            f.service.get(
+                HttpRequest::delete("https://api.example/x"),
+                &CancelToken::new()
+            ),
+            Err(HttpError::Denied { .. })
+        ));
+        let before = f.transport.sent().len();
+        assert!(matches!(
+            f.service.send(
+                HttpRequest::post("https://evil.example/x"),
+                &CancelToken::new()
+            ),
+            Err(HttpError::Denied { .. })
+        ));
+        assert_eq!(f.transport.sent().len(), before);
     }
 
     #[test]

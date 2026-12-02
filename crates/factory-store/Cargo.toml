@@ -16,6 +16,7 @@ factory-github.workspace = true
 factory-logging.workspace = true
 factory-machines.workspace = true
 factory-module-api.workspace = true
+factory-module-github.workspace = true
 factory-modules.workspace = true
 factory-runner.workspace = true
 factory-secrets.workspace = true

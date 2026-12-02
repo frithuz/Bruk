@@ -129,6 +129,52 @@ impl AgentModules {
         }
     }
 
+    /// The host whose modules provide the issue source `source` (`issues.backend`), or why there
+    /// is none, for workflow steps that comment on or label their issue. Waits while the host
+    /// starts, as [`AgentModules::wait_for_host`] does. An issue source needs no agent added.
+    pub fn wait_for_issue_source(
+        &self,
+        source: &str,
+        on_wait: impl FnOnce(),
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Arc<ModuleHost>, NoHost> {
+        let host = match self.host.state() {
+            HostState::Ready(host) => host,
+            HostState::Starting => {
+                on_wait();
+                match self.host.wait(self.start_limit, stopped) {
+                    Ok(host) => host,
+                    Err(HostWaitError::Stopped) => return Err(NoHost::Stopped),
+                    Err(err) => return Err(NoHost::Unavailable(cant_reach(source, &err))),
+                }
+            }
+            HostState::NotRunning => {
+                return Err(NoHost::Unavailable(cant_reach(
+                    source,
+                    &HostWaitError::NotRunning,
+                )));
+            }
+            HostState::Failed(reason) => {
+                return Err(NoHost::Unavailable(cant_reach(
+                    source,
+                    &HostWaitError::Failed(reason),
+                )));
+            }
+        };
+        if host.issue_source(source).is_some() {
+            return Ok(host);
+        }
+        if let Some(module) = host.module_for_issue_source(source) {
+            return Err(NoHost::Unavailable(format!(
+                "This project's issues come from the {} module, which is turned off. Turn it on in Preferences \u{203a} Modules.",
+                module.manifest.name
+            )));
+        }
+        Err(NoHost::Unavailable(format!(
+            "No module provides the issue source `{source}` this project uses. Pick another under Project Settings \u{203a} Issues & intake."
+        )))
+    }
+
     fn check(&self, provider: &AgentProviderId) -> Check {
         if !self.agents.contains(provider) {
             return Check::Unavailable(format!(
@@ -188,6 +234,11 @@ enum Check {
     Ready(Arc<ModuleHost>),
     Starting,
     Unavailable(String),
+}
+
+/// Why issue source `source` can't be reached when the host isn't there.
+fn cant_reach(source: &str, err: &HostWaitError) -> String {
+    format!("The issue source `{source}` can't be reached: {err}")
 }
 
 /// Why `provider` can't start when the host isn't there.

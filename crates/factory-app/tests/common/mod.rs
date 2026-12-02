@@ -10,11 +10,12 @@ use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
 /// Keeps Bruk's real agent modules out of the app: their status checks reach the ACP Registry
-/// over the network. Every app a test starts gets an empty module list unless the test put its
-/// own modules in place first (`agent_modules_flows.rs` does, with a fake).
+/// over the network. Every app a test starts gets only the built-in modules that reach nothing
+/// until asked to (GitHub Issues, which runs `gh` from the test's own PATH) unless the test put
+/// its own modules in place first (`agent_modules_flows.rs` does, with a fake).
 pub fn without_builtin_modules() {
     if !factory_store::builtin_modules_replaced() {
-        factory_store::replace_builtin_modules(Vec::new());
+        factory_store::replace_builtin_modules(factory_store::offline_builtin_modules());
     }
 }
 

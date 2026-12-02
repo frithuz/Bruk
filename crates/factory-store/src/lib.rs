@@ -10,9 +10,11 @@ mod chats;
 mod dashboard;
 mod database_move;
 mod demo;
+mod github_auth;
 mod home;
 mod host;
 mod inbox;
+mod issue_sources;
 mod jobs;
 mod load;
 mod machines;
@@ -82,6 +84,9 @@ pub use database_move::{
     confirm_database_cloned, confirm_database_moved, delete_legacy_databases_now,
 };
 pub use demo::{demo_mode, set_demo_mode, toggle_demo_mode};
+/// The built-in modules that reach nothing until asked to (GitHub Issues), which isolated tests
+/// load in place of every built-in module.
+pub use factory_modules::offline_builtin_modules;
 pub use home::{
     complete_home_setup, db_path_display, home_paths_display, home_root, home_root_display,
     home_setup_error, home_setup_import_legacy, home_setup_legacy_database, home_setup_root_input,
@@ -103,6 +108,11 @@ pub use inbox::{
     set_inbox_filter, set_inbox_note_draft, set_inbox_question_choice,
     toggle_inbox_always_allow_open, toggle_inbox_answered_expanded, toggle_inbox_editing_command,
     toggle_inbox_waiting_rules, toggle_pause_all_agents, toggle_snooze_notifications,
+};
+pub use issue_sources::{
+    IssueSourceInfo, IssueSourcePage, ensure_issue_source_page, issue_source, issue_source_page,
+    issue_source_qualifiers, issue_source_unavailable, issue_sources, load_issue_source_page,
+    set_issue_source_setting,
 };
 pub use machines::{
     add_machine, disconnect_machine, machines, machines_add_drawer_open, machines_changes_expanded,
@@ -227,7 +237,7 @@ pub use updater::{
     download_available_update, install_and_restart_update, open_update_download_url,
     restart_for_staged_update, stage_update_for_quit, updater_banner_visible, updater_state,
 };
-pub use work_queue::github::{sync_work_queue, test_and_sync_project_github_source};
+pub use work_queue::source::{sync_work_queue, test_and_sync_project_issue_source};
 pub use work_queue::{
     active_work_queue, approve_work_queue_review, has_queued_work_issues, launch_ad_hoc_work_run,
     open_work_queue_ad_hoc, open_work_queue_issue_url, queue_unmatched_work_issue,

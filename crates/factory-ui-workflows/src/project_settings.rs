@@ -2,11 +2,14 @@
 //!
 //! Default `Issues & intake` pane matches `05 ProjectSettings.png`.
 
-use factory_config::{ProjectIntakeRule, ProjectSettingsTab, SandboxRequestAnswer};
-use factory_github::{GitHubFilterClause, GitHubFilterQualifier};
+use factory_config::{PreferencesTab, ProjectIntakeRule, ProjectSettingsTab, SandboxRequestAnswer};
+use factory_module_api::issues::{
+    IssueFilterClause, IssueFilterQualifier, find_qualifier, standard,
+};
 use factory_types::{
     AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode, ProviderLabel,
 };
+use factory_ui_common::settings_form::{SettingsForm, SettingsFormState};
 use nsh_base::{SelectItem, SelectValue, button, input, select};
 use nsh_core::prelude::*;
 
@@ -184,13 +187,21 @@ fn settings_content_pane() -> impl IntoElement {
 }
 
 // --- Issues & Intake Tab (matching 05 ProjectSettings.png) ------------------------------
+//
+// Issue sources come from modules (`issues.backend`): one card per source a module that is on
+// contributes, with the module named on it (test id `ps-source-<source id>`), plus itsaplan,
+// which Bruk shows but can't sync yet. A module source's settings are drawn from its schema by the
+// shared settings form (test ids `ps-source-setting-<field id>`); `ps-source-sync-btn` is its
+// *Test & Sync*.
+
+const ITSAPLAN_TITLE: &str = "itsaplan";
 
 fn issues_and_intake_tab() -> impl IntoElement {
-    let token_editor_open = signal(false);
-    let draft_token = signal(String::new());
     let add_rule_open = signal(false);
     let draft_rule_label = signal(String::new());
     let draft_rule_workflow = signal("Fix issue".to_owned());
+    // Created once, outside anything drawn again, so typed text survives redraws.
+    let form = SettingsFormState::new();
 
     scroll().flex_1().bg(palette::canvas_bg()).child(
         view()
@@ -198,7 +209,7 @@ fn issues_and_intake_tab() -> impl IntoElement {
             .px(px(26.0))
             .py(px(22.0))
             .gap(px(20.0))
-            .child(issue_source_section(token_editor_open, draft_token))
+            .child(issue_source_section(form))
             .child(intake_rules_section(
                 add_rule_open,
                 draft_rule_label,
@@ -211,10 +222,29 @@ fn issues_and_intake_tab() -> impl IntoElement {
     )
 }
 
-fn issue_source_section(
-    token_editor_open: Signal<bool>,
-    draft_token: Signal<String>,
-) -> impl IntoElement {
+/// The qualifiers the active project's issue source offers, for the intake editors. A source
+/// that offers none (itsaplan) gets the standard label filter, so rules can still be written.
+fn active_qualifiers() -> Vec<IssueFilterQualifier> {
+    let qualifiers = store::issue_source_qualifiers(&store::active_project_settings().issue_source);
+    if qualifiers.is_empty() {
+        vec![
+            IssueFilterQualifier::new(standard::LABEL, "Has label", "Issue label")
+                .with_placeholder("e.g. security"),
+        ]
+    } else {
+        qualifiers
+    }
+}
+
+/// A clause for the qualifier `id` of the active project's source, tidied as the source says.
+fn clause_for(id: &str, value: String, negated: bool) -> IssueFilterClause {
+    match find_qualifier(&active_qualifiers(), id) {
+        Some(qualifier) => IssueFilterClause::new(qualifier, value, negated),
+        None => IssueFilterClause::standard(id, value, negated),
+    }
+}
+
+fn issue_source_section(form: SettingsFormState) -> impl IntoElement {
     view()
         .gap(px(12.0))
         .child(section_heading(
@@ -222,42 +252,82 @@ fn issue_source_section(
             "Where this project's work comes from. Each project uses one source.",
         ))
         .child(dynamic(move || {
-            let selected_source = store::active_project_settings().issue_source;
-            view()
-                .flex_row()
-                .gap(px(12.0))
-                .child(source_option_card(
-                    "ps-source-github",
-                    IssueSourceKind::GitHubIssues,
-                    selected_source == IssueSourceKind::GitHubIssues,
-                    false,
-                    token_editor_open,
-                ))
-                .child(source_option_card(
-                    "ps-source-itsaplan",
-                    IssueSourceKind::ItsAPlan,
-                    selected_source == IssueSourceKind::ItsAPlan,
-                    false,
-                    token_editor_open,
-                ))
-                .child(source_option_card(
-                    "ps-source-module",
-                    IssueSourceKind::Module,
-                    selected_source == IssueSourceKind::Module,
-                    true,
-                    token_editor_open,
-                ))
+            let selected = store::active_project_settings().issue_source;
+            let mut cards = view().flex_row().gap(px(12.0));
+            let sources = store::issue_sources();
+            for source in &sources {
+                let id = source.descriptor.id.as_str().to_owned();
+                let kind = IssueSourceKind::Module(id.clone());
+                cards = cards.child(source_option_card(SourceCard {
+                    test_id: format!("ps-source-{id}"),
+                    badge: source.descriptor.badge.clone(),
+                    title: source.descriptor.name.clone(),
+                    description: source.descriptor.description.clone(),
+                    module: Some(source.module_name.clone()),
+                    selected: selected == kind,
+                    disabled: false,
+                    kind,
+                }));
+            }
+            // The project's source when no module that is on offers it any more.
+            if let Some(id) = selected.module_source()
+                && !sources.iter().any(|s| s.descriptor.id.as_str() == id)
+            {
+                cards = cards.child(source_option_card(SourceCard {
+                    test_id: format!("ps-source-{id}"),
+                    badge: "?".to_owned(),
+                    title: id.to_owned(),
+                    description: store::issue_source_unavailable(&selected)
+                        .unwrap_or_else(|| "Starting modules\u{2026}".to_owned()),
+                    module: None,
+                    selected: true,
+                    disabled: true,
+                    kind: selected.clone(),
+                }));
+            }
+            cards.child(source_option_card(SourceCard {
+                test_id: "ps-source-itsaplan".to_owned(),
+                badge: "IP".to_owned(),
+                title: ITSAPLAN_TITLE.to_owned(),
+                description: "Work items delegated to an agent member".to_owned(),
+                module: None,
+                selected: selected == IssueSourceKind::ItsAPlan,
+                disabled: false,
+                kind: IssueSourceKind::ItsAPlan,
+            }))
         }))
-        .child(source_details_card(token_editor_open, draft_token))
+        .child(dynamic(move || {
+            if store::active_project_settings().issue_source == IssueSourceKind::ItsAPlan {
+                itsaplan_details_card().into_element()
+            } else {
+                module_source_details(form).into_element()
+            }
+        }))
 }
 
-fn source_option_card(
-    test_id: &'static str,
-    kind: IssueSourceKind,
+struct SourceCard {
+    test_id: String,
+    badge: String,
+    title: String,
+    description: String,
+    /// The module the source comes from, named on the card.
+    module: Option<String>,
     selected: bool,
     disabled: bool,
-    token_editor_open: Signal<bool>,
-) -> impl IntoElement {
+    kind: IssueSourceKind,
+}
+
+fn source_option_card(card: SourceCard) -> impl IntoElement {
+    let SourceCard {
+        test_id,
+        badge,
+        title,
+        description,
+        module,
+        selected,
+        disabled,
+        kind,
+    } = card;
     let bg = if selected {
         palette::card_selected_bg()
     } else {
@@ -274,14 +344,11 @@ fn source_option_card(
         palette::text_primary()
     };
 
-    button()
-        .test_id(test_id)
-        .accessibility_label(kind.title())
+    let mut body = button()
+        .test_id(&test_id)
+        .accessibility_label(title.clone())
         .disabled(disabled)
-        .on_press(move || {
-            token_editor_open.set(false);
-            store::set_project_issue_source(kind);
-        })
+        .on_press(move || store::set_project_issue_source(kind.clone()))
         .flex_1()
         .min_w(px(0.0))
         .p(px(14.0))
@@ -322,14 +389,14 @@ fn source_option_card(
                                 .justify_center()
                                 .bg(palette::provider_badge_bg())
                                 .child(
-                                    text(kind.badge())
+                                    text(badge)
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(title_color),
                                 ),
                         )
                         .child(
-                            text(kind.title())
+                            text(title)
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(title_color),
@@ -338,10 +405,19 @@ fn source_option_card(
                 .child(radio_circle(selected, disabled)),
         )
         .child(
-            text(kind.description())
+            text(description)
                 .text_size(px(11.5))
                 .text_color(palette::text_muted()),
-        )
+        );
+    if let Some(module) = module {
+        body = body.child(
+            text(format!("Module \u{b7} {module}"))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::text_muted()),
+        );
+    }
+    body
 }
 
 fn radio_circle(selected: bool, disabled: bool) -> impl IntoElement {
@@ -373,104 +449,188 @@ fn radio_circle(selected: bool, disabled: bool) -> impl IntoElement {
     }
 }
 
-fn source_details_card(
-    token_editor_open: Signal<bool>,
-    draft_token: Signal<String>,
-) -> impl IntoElement {
+/// A module source's settings, drawn from its schema, and its status with *Test & Sync*.
+fn module_source_details(form: SettingsFormState) -> impl IntoElement {
+    store::ensure_issue_source_page();
+    let page = store::issue_source_page();
+    let settings = store::active_project_settings();
+    let unavailable = store::issue_source_unavailable(&settings.issue_source);
+    let mut details = view().gap(px(12.0));
+    if let Some(why) = unavailable.clone() {
+        details = details.child(
+            text(why)
+                .test_id("ps-source-unavailable")
+                .text_size(px(12.5))
+                .text_color(palette::warning_text()),
+        );
+    } else {
+        if let Some(schema) = page.schema.clone() {
+            details = details.child(
+                SettingsForm::new("ps-source-setting", schema, page.values.clone(), form)
+                    .problems(page.problems.clone())
+                    .secret_choices(store::pickable_secrets())
+                    .on_manage_secrets(|| store::open_preferences_tab(PreferencesTab::Secrets))
+                    .on_change(store::set_issue_source_setting)
+                    .render(),
+            );
+        } else if page.loading {
+            details = details.child(
+                text("Loading the source\u{2019}s settings\u{2026}")
+                    .text_size(px(12.5))
+                    .text_color(palette::text_muted()),
+            );
+        }
+        // Test & Sync waits for the settings the source needs; Demo Mode's samples have none.
+        let complete = !page.loading
+            && page
+                .schema
+                .as_ref()
+                .is_none_or(|schema| schema.check_values(&page.values).is_empty());
+        details = details.child(source_status_card(complete));
+    }
+    if let Some(error) = page.error.clone()
+        && unavailable.is_none()
+    {
+        details = details.child(
+            text(error)
+                .test_id("ps-source-error")
+                .text_size(px(12.5))
+                .text_color(palette::destructive_text()),
+        );
+    }
+    details
+}
+
+/// The source's status, and *Test & Sync* once its settings are complete.
+fn source_status_card(complete: bool) -> impl IntoElement {
+    let settings = store::active_project_settings();
+    let status_text = settings.source_status_text();
+    let status_ok = status_text.starts_with("Connected");
+    let status_err = status_text.starts_with("Sync error");
+    let syncing = store::work_queue_syncing();
+
     view()
         .rounded(px(10.0))
         .border_1()
         .border_color(palette::border_color())
         .bg(palette::card_bg())
-        .overflow_hidden()
-        .child(when(
-            || store::active_project_settings().issue_source == IssueSourceKind::GitHubIssues,
-            move || github_source_rows(token_editor_open, draft_token),
-        ))
-        .child(when(
-            || store::active_project_settings().issue_source == IssueSourceKind::ItsAPlan,
-            itsaplan_source_rows,
-        ))
-        .child(card_divider())
-        .child(dynamic(|| {
-            let settings = store::active_project_settings();
-            let status_text = settings.source_status_text();
-            let status_ok = status_text.starts_with("Connected");
-            let status_err = status_text.starts_with("Sync error");
-            let is_github = settings.issue_source == IssueSourceKind::GitHubIssues;
-            let has_repo = !settings.github_repo.trim().is_empty();
-            let syncing = store::work_queue_syncing();
-
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .px(px(16.0))
+        .py(px(11.0))
+        .child(
             view()
+                .flex_1()
+                .min_w(px(0.0))
                 .flex_row()
                 .items_center()
-                .justify_between()
                 .gap(px(12.0))
-                .px(px(16.0))
-                .py(px(11.0))
+                .child(form_row_label("Status"))
                 .child(
                     view()
                         .flex_1()
                         .min_w(px(0.0))
                         .flex_row()
                         .items_center()
-                        .gap(px(12.0))
-                        .child(form_row_label("Status"))
+                        .gap(px(6.0))
+                        .child(when(
+                            move || status_ok,
+                            || icons::check(palette::success_text()),
+                        ))
                         .child(
-                            view()
+                            text(status_text)
                                 .flex_1()
-                                .min_w(px(0.0))
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(when(
-                                    move || status_ok,
-                                    || icons::check(palette::success_text()),
-                                ))
-                                .child(
-                                    text(status_text)
-                                        .flex_1()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if status_ok {
-                                            palette::success_text()
-                                        } else if status_err {
-                                            palette::destructive_text()
-                                        } else {
-                                            palette::warning_text()
-                                        }),
-                                ),
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if status_ok {
+                                    palette::success_text()
+                                } else if status_err {
+                                    palette::destructive_text()
+                                } else {
+                                    palette::warning_text()
+                                }),
                         ),
-                )
-                .child(when(
-                    move || is_github,
-                    move || {
-                        button()
-                            .test_id("ps-github-sync-btn")
-                            .accessibility_label(if syncing { "Syncing…" } else { "Test & Sync" })
-                            .disabled(syncing || !has_repo)
-                            .on_press(store::test_and_sync_project_github_source)
-                            .px(px(12.0))
-                            .py(px(5.5))
-                            .rounded(px(7.0))
-                            .border_1()
-                            .border_color(palette::border_color())
-                            .bg(palette::control_bg())
-                            .hover(|s| s.bg(palette::subtle_surface_bg()))
-                            .active(|s| s.opacity(0.8))
-                            .disabled_style(|s| s.opacity(0.45))
-                            .child(
-                                text(if syncing { "Syncing…" } else { "Test & Sync" })
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette::text_primary()),
-                            )
-                    },
-                ))
-        }))
+                ),
+        )
+        .child(
+            button()
+                .test_id("ps-source-sync-btn")
+                .accessibility_label(if syncing { "Syncing…" } else { "Test & Sync" })
+                .disabled(syncing || !complete)
+                .on_press(store::test_and_sync_project_issue_source)
+                .px(px(12.0))
+                .py(px(5.5))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::control_bg())
+                .hover(|s| s.bg(palette::subtle_surface_bg()))
+                .active(|s| s.opacity(0.8))
+                .disabled_style(|s| s.opacity(0.45))
+                .child(
+                    text(if syncing { "Syncing…" } else { "Test & Sync" })
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_primary()),
+                ),
+        )
 }
 
-fn github_source_rows(
+fn itsaplan_details_card() -> impl IntoElement {
+    view()
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_bg())
+        .overflow_hidden()
+        .child(itsaplan_source_rows())
+        .child(card_divider())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(16.0))
+                .py(px(11.0))
+                .child(form_row_label("Status"))
+                .child(
+                    text(|| store::active_project_settings().source_status_text())
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::warning_text()),
+                ),
+        )
+}
+
+// --- Pull requests (General) ----------------------------------------------------------------
+//
+// The repository pull requests are opened on, and how `gh` signs in to GitHub to open them.
+// Issues come from the project's issue source, which signs in on its own.
+
+fn pull_requests_section(
+    token_editor_open: Signal<bool>,
+    draft_token: Signal<String>,
+) -> impl IntoElement {
+    view()
+        .gap(px(12.0))
+        .child(section_heading(
+            "Pull requests",
+            "The GitHub repository runs open pull requests on, and how Bruk signs in to GitHub to open them.",
+        ))
+        .child(
+            view()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::card_bg())
+                .overflow_hidden()
+                .child(pull_request_rows(token_editor_open, draft_token)),
+        )
+}
+
+fn pull_request_rows(
     token_editor_open: Signal<bool>,
     draft_token: Signal<String>,
 ) -> impl IntoElement {
@@ -727,7 +887,7 @@ fn itsaplan_source_rows() -> impl IntoElement {
                 .py(px(11.0))
                 .child(form_row_label("Sign-in"))
                 .child(
-                    text(|| store::active_project_settings().sign_in_summary())
+                    text(|| store::active_project_settings().itsaplan_sign_in_summary())
                         .text_size(px(13.0))
                         .text_color(palette::text_primary()),
                 ),
@@ -745,13 +905,13 @@ fn intake_rules_section(
             .to_string(),
     );
     let add_filter_open = signal(false);
-    let draft_filter_qualifier = signal(GitHubFilterQualifier::Label);
+    let draft_filter_qualifier = signal(active_qualifiers()[0].id.clone());
     let draft_filter_negated = signal(false);
     let draft_filter_value = signal(String::new());
 
-    let draft_rule_qualifier = signal(GitHubFilterQualifier::Label);
+    let draft_rule_qualifier = signal(active_qualifiers()[0].id.clone());
     let draft_rule_negated = signal(false);
-    let draft_rule_clauses = signal(Vec::<GitHubFilterClause>::new());
+    let draft_rule_clauses = signal(Vec::<IssueFilterClause>::new());
 
     view()
         .gap(px(12.0))
@@ -765,7 +925,7 @@ fn intake_rules_section(
                         .text_color(palette::text_primary()),
                 )
                 .child(
-                    text(|| store::active_project_settings().intake_rules_subtitle())
+                    text(|| store::active_project_settings().intake_rules_subtitle(&active_qualifiers()))
                         .text_size(px(12.0))
                         .text_color(palette::text_muted()),
                 ),
@@ -810,7 +970,7 @@ fn intake_rules_section(
                         .gap(px(9.0))
                         .child(dynamic(move || {
                             let settings = store::active_project_settings();
-                            let query_preview = settings.effective_github_search_query();
+                            let query_preview = settings.intake_filter_preview();
 
                             let mut header = view()
                                 .flex_row()
@@ -827,7 +987,7 @@ fn intake_rules_section(
                                         .child(form_row_label("Search filters"))
                                         .child(
                                             text(if settings.intake_filters.is_empty() {
-                                                "Optional — filter by label, assignee, author, milestone, exclusions, or any GitHub search query."
+                                                "Optional — narrow what becomes work with the issue source's filters: labels, assignees, authors, milestones, exclusions and more."
                                                     .to_owned()
                                             } else {
                                                 format!("Query: {query_preview}")
@@ -858,7 +1018,7 @@ fn intake_rules_section(
                                     .gap(px(6.0));
                                 for (idx, clause) in settings.intake_filters.iter().enumerate() {
                                     let remove_id = format!("ps-remove-filter-{idx}");
-                                    let token = clause.to_github_query_token();
+                                    let token = clause.token();
                                     chips = chips.child(
                                         view()
                                             .flex_row()
@@ -907,7 +1067,7 @@ fn intake_rules_section(
                                     let q = draft_filter_qualifier.get_untracked();
                                     let neg = draft_filter_negated.get_untracked();
                                     let val = draft_filter_value.get_untracked();
-                                    let clause = GitHubFilterClause::with_negation(q, val, neg);
+                                    let clause = clause_for(&q, val, neg);
                                     if store::add_project_intake_filter(clause) {
                                         draft_filter_value.set(String::new());
                                         draft_filter_negated.set(false);
@@ -933,6 +1093,9 @@ fn intake_rules_section(
                                     ))
                                     .child(dynamic(move || {
                                         let q = draft_filter_qualifier.get();
+                                        let placeholder = find_qualifier(&active_qualifiers(), &q)
+                                            .and_then(|def| def.placeholder.clone())
+                                            .unwrap_or_default();
                                         input()
                                             .test_id("ps-filter-value")
                                             .flex_1()
@@ -940,7 +1103,7 @@ fn intake_rules_section(
                                             .on_change(move |v: &str| {
                                                 draft_filter_value.set(v.to_owned());
                                             })
-                                            .placeholder(q.placeholder())
+                                            .placeholder(placeholder)
                                             .app_class("font-mono")
                                             .px(px(10.0))
                                             .py(px(6.0))
@@ -1028,7 +1191,7 @@ fn intake_rules_section(
                 .gap(px(12.0))
                 .child(secondary_button("ps-add-rule-btn", "Add Rule", move || {
                     store::clear_project_settings_messages();
-                    draft_rule_qualifier.set(GitHubFilterQualifier::Label);
+                    draft_rule_qualifier.set(active_qualifiers()[0].id.clone());
                     draft_rule_negated.set(false);
                     draft_rule_clauses.set(Vec::new());
                     draft_rule_label.set(String::new());
@@ -1075,7 +1238,7 @@ fn intake_rules_section(
                     let q = draft_rule_qualifier.get_untracked();
                     let neg = draft_rule_negated.get_untracked();
                     let val = draft_rule_label.get_untracked();
-                    let clause = GitHubFilterClause::with_negation(q, val, neg);
+                    let clause = clause_for(&q, val, neg);
                     if !clause.is_empty() {
                         draft_rule_clauses.update(|list| {
                             let key = clause.dedupe_key();
@@ -1093,7 +1256,7 @@ fn intake_rules_section(
                     let q = draft_rule_qualifier.get_untracked();
                     let neg = draft_rule_negated.get_untracked();
                     let val = draft_rule_label.get_untracked();
-                    let current = GitHubFilterClause::with_negation(q, val, neg);
+                    let current = clause_for(&q, val, neg);
                     if !current.is_empty() {
                         let key = current.dedupe_key();
                         if !clauses.iter().any(|c| c.dedupe_key() == key) {
@@ -1101,10 +1264,7 @@ fn intake_rules_section(
                         }
                     }
                     let workflow = draft_rule_workflow.get_untracked();
-                    let ok = if clauses.len() == 1
-                        && clauses[0].qualifier == GitHubFilterQualifier::Label
-                        && !clauses[0].negated
-                    {
+                    let ok = if clauses.len() == 1 && clauses[0].is_label() {
                         store::add_project_intake_rule(&clauses[0].value, &workflow)
                     } else {
                         store::add_project_intake_rule_with_clauses(clauses, &workflow)
@@ -1137,7 +1297,7 @@ fn intake_rules_section(
                         }
                         let mut chips = view().flex_row().flex_wrap().items_center().gap(px(6.0));
                         for (idx, clause) in staged.iter().enumerate() {
-                            let label = clause.human_summary();
+                            let label = clause.summary_in(&active_qualifiers());
                             chips = chips.child(
                                 view()
                                     .flex_row()
@@ -1209,11 +1369,18 @@ fn intake_rules_section(
                             )
                             .child(dynamic(move || {
                                 let q = draft_rule_qualifier.get();
+                                let def = find_qualifier(&active_qualifiers(), &q).cloned();
+                                let field_label = def
+                                    .as_ref()
+                                    .map_or_else(|| q.clone(), |def| def.field_label.clone());
+                                let placeholder = def
+                                    .and_then(|def| def.placeholder)
+                                    .unwrap_or_default();
                                 view()
                                     .flex_1()
                                     .gap(px(4.0))
                                     .child(
-                                        text(q.field_label())
+                                        text(field_label)
                                             .text_size(px(11.5))
                                             .text_color(palette::text_muted()),
                                     )
@@ -1224,7 +1391,7 @@ fn intake_rules_section(
                                             .on_change(move |v: &str| {
                                                 draft_rule_label.set(v.to_owned());
                                             })
-                                            .placeholder(q.placeholder())
+                                            .placeholder(placeholder)
                                             .px(px(10.0))
                                             .py(px(6.0))
                                             .rounded(px(7.0))
@@ -1288,7 +1455,7 @@ fn intake_rules_section(
 fn qualifier_select(
     test_id: &'static str,
     accessibility_label: &'static str,
-    qualifier: Signal<GitHubFilterQualifier>,
+    qualifier: Signal<String>,
     negated: Signal<bool>,
 ) -> impl IntoElement {
     let trigger = view()
@@ -1304,10 +1471,13 @@ fn qualifier_select(
         .gap(px(6.0))
         .hover(|s| s.bg(palette::subtle_surface_bg()))
         .child(
-            text(move || qualifier.get().label().to_owned())
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::text_primary()),
+            text(move || {
+                let id = qualifier.get();
+                find_qualifier(&active_qualifiers(), &id).map_or(id, |def| def.label.clone())
+            })
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette::text_primary()),
         )
         .child(icons::chevron_down(palette::text_muted()));
 
@@ -1315,17 +1485,18 @@ fn qualifier_select(
         .test_id(test_id)
         .accessibility_label(accessibility_label)
         .items(|| {
-            GitHubFilterQualifier::ALL
-                .iter()
-                .map(|q| SelectItem::new(q.value(), q.label()))
+            active_qualifiers()
+                .into_iter()
+                .map(|q| SelectItem::new(q.id, q.label))
                 .collect::<Vec<_>>()
         })
-        .value(move || SelectValue::from(qualifier.get().value()))
+        .value(move || SelectValue::from(qualifier.get()))
         .on_change(move |value: &Option<SharedString>| {
             if let Some(raw) = value.as_deref() {
-                let next = GitHubFilterQualifier::from_value(raw);
-                qualifier.set(next);
-                if !next.supports_negation() {
+                let negatable = find_qualifier(&active_qualifiers(), raw)
+                    .is_some_and(IssueFilterQualifier::negatable);
+                qualifier.set(raw.to_owned());
+                if !negatable {
                     negated.set(false);
                 }
             }
@@ -1343,12 +1514,12 @@ fn qualifier_select(
 
 fn negate_toggle_button(
     test_id: &'static str,
-    qualifier: Signal<GitHubFilterQualifier>,
+    qualifier: Signal<String>,
     negated: Signal<bool>,
 ) -> impl IntoElement {
     dynamic(move || {
         let q = qualifier.get();
-        if !q.supports_negation() {
+        if !find_qualifier(&active_qualifiers(), &q).is_some_and(IssueFilterQualifier::negatable) {
             return view().into_element();
         }
         let is_negated = negated.get();
@@ -1410,7 +1581,7 @@ fn intake_rule_row(order: usize, rule: &ProjectIntakeRule, show_remove: bool) ->
         )
         .child(
             view().flex_1().min_w(px(0.0)).child(
-                text(rule.condition_text())
+                text(rule.condition_text(&active_qualifiers()))
                     .text_size(px(13.0))
                     .text_color(palette::text_primary()),
             ),
@@ -1586,12 +1757,16 @@ fn update_issue_fieldset() -> impl IntoElement {
 // --- General Tab ------------------------------------------------------------------------
 
 fn general_tab() -> impl IntoElement {
+    let token_editor_open = signal(false);
+    let draft_token = signal(String::new());
     scroll().flex_1().bg(palette::canvas_bg()).child(
         view()
             .flex_1()
             .px(px(26.0))
             .py(px(22.0))
             .gap(px(18.0))
+            .child(pull_requests_section(token_editor_open, draft_token))
+            .child(settings_messages_strip())
             .child(dynamic(|| {
                 let settings = store::active_project_settings();
 

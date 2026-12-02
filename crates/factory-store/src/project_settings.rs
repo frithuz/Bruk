@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use factory_config::{ProjectSettings, ProjectSettingsTab, SandboxRequestAnswer};
-use factory_github::{GitHubFilterClause, IntakeRule, ProjectWorkQueue};
+use factory_github::{IntakeRule, ProjectWorkQueue};
+use factory_module_api::issues::IssueFilterClause;
 use factory_secrets::{InternalPurpose, SecretKind, SecretRecord};
 use factory_types::{
     AgentProviderId, IssueSourceAuthMode, IssueSourceKind, ProjectSandboxMode, current_unix_seconds,
@@ -88,14 +89,6 @@ impl Queues {
 }
 
 impl ProjectSettingsState {
-    /// The GitHub repository project `project_name` takes issues from, or an empty string.
-    pub(crate) fn project_github_repo(&self, project_name: &str) -> String {
-        self.project_settings
-            .get(project_name)
-            .map(|settings| settings.github_repo.trim().to_owned())
-            .unwrap_or_default()
-    }
-
     pub(crate) fn persist_project_settings_by_name(&mut self, core: &Core, project_name: &str) {
         let Some(project_id) = core.project_id_by_name(project_name) else {
             return;
@@ -199,26 +192,22 @@ pub fn clear_project_settings_messages() {
     });
 }
 
+/// Picks where the active project takes its work from: an issue source a module contributes,
+/// or the itsaplan placeholder. Its intake filters keep their clauses; a qualifier the new
+/// source doesn't offer is left out when it lists issues.
 pub fn set_project_issue_source(source: IssueSourceKind) {
     batch(|| {
         core().with_untracked(|core| {
             queues().update(|queues| {
                 project_settings().update(|settings| {
-                    let result = settings
+                    settings
                         .ensure_project_settings_mut(core)
                         .set_issue_source(source);
-                    match result {
-                        Ok(()) => {
-                            settings.project_settings_error = None;
-                            settings.project_settings_feedback = None;
-                            queues.sync_queue_from_project_settings(core, settings);
-                            settings.persist_active_project_settings(core);
-                            queues.persist_active_work_queue(core);
-                        }
-                        Err(err) => {
-                            settings.project_settings_error = Some(err.to_string());
-                        }
-                    }
+                    settings.project_settings_error = None;
+                    settings.project_settings_feedback = None;
+                    queues.sync_queue_from_project_settings(core, settings);
+                    settings.persist_active_project_settings(core);
+                    queues.persist_active_work_queue(core);
                 })
             })
         })
@@ -493,13 +482,13 @@ pub fn add_project_intake_rule(label: &str, workflow_name: &str) -> bool {
     added
 }
 
-pub fn add_project_intake_filter(clause: GitHubFilterClause) -> bool {
+pub fn add_project_intake_filter(clause: IssueFilterClause) -> bool {
     let mut added = false;
     batch(|| {
         core().with_untracked(|core| {
             queues().update(|queues| {
                 project_settings().update(|settings| {
-                    let token = clause.to_github_query_token();
+                    let token = clause.token();
                     match settings
                         .ensure_project_settings_mut(core)
                         .add_intake_filter(clause)
@@ -547,7 +536,7 @@ pub fn remove_project_intake_filter(index: usize) {
 }
 
 pub fn add_project_intake_rule_with_clauses(
-    clauses: Vec<GitHubFilterClause>,
+    clauses: Vec<IssueFilterClause>,
     workflow_name: &str,
 ) -> bool {
     let mut added = false;
@@ -555,10 +544,13 @@ pub fn add_project_intake_rule_with_clauses(
         core().with_untracked(|core| {
             queues().update(|queues| {
                 project_settings().update(|settings| {
+                    let qualifiers = crate::issue_sources::issue_source_qualifiers_untracked(
+                        &settings.active_project_settings_clone(core).issue_source,
+                    );
                     let condition = clauses
                         .iter()
                         .filter(|c| !c.is_empty())
-                        .map(GitHubFilterClause::human_summary)
+                        .map(|clause| clause.summary_in(&qualifiers))
                         .collect::<Vec<_>>()
                         .join(" and ");
                     match settings
@@ -1072,8 +1064,17 @@ pub(crate) fn apply_project_settings_to_queue(
 ) {
     queue.max_agent_slots = settings.max_concurrent_runs;
     queue.trusted_authors_only = settings.trusted_authors_only;
-    queue.repo_slug = settings.github_repo.trim().to_owned();
-    queue.tracker_name = settings.issue_source.title().to_owned();
+    queue.qualifiers =
+        crate::issue_sources::issue_source_qualifiers_untracked(&settings.issue_source);
+    if let Some(source) = settings.issue_source.module_source()
+        && let Some(info) = crate::issue_sources::issue_sources_untracked()
+            .into_iter()
+            .find(|info| info.descriptor.id.as_str() == source)
+    {
+        queue.tracker_name = info.descriptor.name;
+    } else if settings.issue_source == IssueSourceKind::ItsAPlan {
+        queue.tracker_name = "itsaplan".to_owned();
+    }
     let rules: Vec<IntakeRule> = settings
         .intake_rules
         .iter()
@@ -1082,4 +1083,39 @@ pub(crate) fn apply_project_settings_to_queue(
         .collect();
     let fallback = settings.fallback_workflow_name();
     queue.update_intake_rules(settings.intake_filters.clone(), rules, fallback);
+}
+
+/// Applies every project's settings to its work queue again: after the issue sources changed,
+/// so filters and rules read with the qualifiers of each project's source.
+pub(crate) fn reapply_project_settings_to_queues() {
+    batch(|| {
+        core().with_untracked(|core| {
+            queues().update(|queues| {
+                project_settings().with_untracked(|settings| {
+                    for (name, project) in &settings.project_settings {
+                        if let Some(queue) = queues.work_queues.get_mut(name) {
+                            apply_project_settings_to_queue(project, queue);
+                        }
+                    }
+                    let _ = core;
+                })
+            })
+        })
+    });
+}
+
+/// Leaves project `project_name`'s issue source to be verified again with *Test & Sync*, after its
+/// settings changed.
+pub(crate) fn mark_issue_source_unverified(project_name: &str) {
+    core().with_untracked(|core| {
+        project_settings().update(|settings| {
+            if let Some(project) = settings.project_settings.get_mut(project_name)
+                && (project.source_connected || project.source_error.is_some())
+            {
+                project.source_connected = false;
+                project.source_error = None;
+                settings.persist_project_settings_by_name(core, project_name);
+            }
+        })
+    });
 }

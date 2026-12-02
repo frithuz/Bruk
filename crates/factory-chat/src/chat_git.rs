@@ -20,7 +20,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use factory_github::github_intake::{
+use factory_github::github::{
     GH_DEBUG_ENV_VARS, GitHubAuth, disable_gh_debug_output, resolve_gh_binary,
 };
 use factory_secrets::SecretRedactor;

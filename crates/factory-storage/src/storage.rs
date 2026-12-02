@@ -3364,8 +3364,7 @@ mod tests {
                 ProjectSettings::empty("billing-api", "/Users/dev/billing-api", "main");
             settings.github_repo = "acme/billing-api".to_owned();
             settings
-                .add_intake_filter(factory_github::GitHubFilterClause::new(
-                    factory_github::GitHubFilterQualifier::Label,
+                .add_intake_filter(factory_module_api::issues::IssueFilterClause::label(
                     "agent-ready",
                 ))
                 .unwrap();

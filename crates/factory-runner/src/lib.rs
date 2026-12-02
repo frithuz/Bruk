@@ -24,11 +24,8 @@ use factory_config::{
     inbox::ReviewFileStat,
     mcp::{McpOrigin, McpProblem, load_project_mcp},
 };
-use factory_github::github_intake::{
-    GH_DEBUG_ENV_VARS, GitHubAuth, add_github_issue_label, comment_on_github_issue,
-    remove_github_issue_label, resolve_gh_binary,
-};
-use factory_module_api::CancelToken;
+use factory_github::github::{GH_DEBUG_ENV_VARS, GitHubAuth, resolve_gh_binary};
+use factory_module_api::{CancelToken, issues::IssueProject};
 use factory_secrets::{
     CancellationToken, ResolvedSecrets, RunSecretsCache, SecretId, SecretProblem, SecretRedactor,
     SecretResolver, SecretsCache,
@@ -121,6 +118,11 @@ pub struct WorkflowRunRequest {
     pub catalog: BrukCatalog,
     pub inputs: BTreeMap<String, String>,
     pub issue_number: Option<u32>,
+    /// The project's issue source (`issues.backend`), which the issue steps comment on, label
+    /// and move the run's issue through. `None` when the project's source isn't one steps can
+    /// reach (itsaplan, for now).
+    pub issue_source: Option<RunIssueSource>,
+    /// The repository pull requests are opened on.
     pub github_repo: Option<String>,
     pub github_auth: Option<GitHubAuth>,
     /// GitHub sign-in mode (used with `github_pat_secret_id` for off-UI-thread PAT resolution).
@@ -154,6 +156,19 @@ pub struct WorkflowRunRequest {
     /// How workspace-write steps answer network requests and sandbox escapes: the project's
     /// policy.
     pub sandbox_network: SandboxNetworkPolicy,
+}
+
+/// The issue source a run's issue comes from, for the issue steps.
+#[derive(Debug, Clone)]
+pub struct RunIssueSource {
+    /// The source's id (`github`).
+    pub id: String,
+    /// Its name, for the steps' details (`GitHub Issues`).
+    pub name: String,
+    /// The name of the module it comes from (`GitHub`).
+    pub module_name: String,
+    /// The project, as the source is told about it.
+    pub project: IssueProject,
 }
 
 /// Decision supplied by the operator to unblock a suspended approval gate.
@@ -1872,6 +1887,70 @@ fn execute_loop(
     }
 }
 
+/// The host that provides the run's issue source, telling the step's transcript while it waits
+/// for the host to start.
+fn issue_source_host(
+    cursor: &ExecutionCursor<'_>,
+    step_index: usize,
+    source: &RunIssueSource,
+) -> Result<Arc<factory_modules::ModuleHost>, RunnerError> {
+    cursor
+        .request
+        .agent_modules
+        .wait_for_issue_source(
+            &source.id,
+            || {
+                let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
+                    step_index,
+                    entry: StepTranscriptEntry::Notice {
+                        message: factory_modules::STARTING_AGENTS.to_owned(),
+                    },
+                });
+            },
+            &|| cursor.control.is_stopped(),
+        )
+        .map_err(|err| match err {
+            factory_modules::NoHost::Stopped => RunnerError::Stopped,
+            factory_modules::NoHost::Unavailable(reason) => RunnerError::Process(reason),
+        })
+}
+
+/// What an issue step shows about where it acts.
+fn issue_step_info(source: Option<&RunIssueSource>, config: &str) -> StepAgentInfo {
+    StepAgentInfo {
+        agent_name: source.map_or_else(|| "Issue source".to_owned(), |s| s.name.clone()),
+        agent_scope: None,
+        provider: source.map_or_else(|| "—".to_owned(), |s| format!("{} module", s.module_name)),
+        model: "—".to_owned(),
+        sandbox: "—".to_owned(),
+        config: config.to_owned(),
+        approvals: "Auto".to_owned(),
+    }
+}
+
+fn finish_issue_step(
+    cursor: &mut ExecutionCursor<'_>,
+    step_index: usize,
+    started: Instant,
+    outcome: Result<String, RunnerError>,
+) -> Result<String, RunnerError> {
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let (status, preview) = match &outcome {
+        Ok(msg) => (RunStepStatus::Done, truncate_for_prompt(msg, 240)),
+        Err(err) => (RunStepStatus::Failed, err.to_string()),
+    };
+    let _ = cursor.tx.send(RunnerEvent::StepFinished {
+        step_index,
+        status,
+        duration_ms,
+        output_preview: preview,
+        tokens_used: 0,
+        cost_micros: 0,
+        cost_is_estimate: false,
+    });
+    outcome
+}
+
 fn execute_comment_on_issue(
     cursor: &mut ExecutionCursor<'_>,
     step: &CommentOnIssueStepDef,
@@ -1881,6 +1960,7 @@ fn execute_comment_on_issue(
     cursor.next_step_index += 1;
     let started = Instant::now();
     let body = cursor.redactor.redact(&ctx.render(&step.body));
+    let source = cursor.request.issue_source.clone();
 
     let _ = cursor.tx.send(RunnerEvent::StepStarted {
         step_index,
@@ -1889,68 +1969,33 @@ fn execute_comment_on_issue(
         actor_badge: "Issue source".to_owned(),
         attempt: None,
         max_attempts: None,
-        agent_info: Box::new(StepAgentInfo {
-            agent_name: "GitHub Issues".to_owned(),
-            agent_scope: None,
-            provider: "gh CLI".to_owned(),
-            model: "—".to_owned(),
-            sandbox: "—".to_owned(),
-            config: "Issue comment".to_owned(),
-            approvals: "Auto".to_owned(),
-        }),
+        agent_info: Box::new(issue_step_info(source.as_ref(), "Issue comment")),
         git_info: Box::new(current_git_info(cursor)),
     });
 
-    let resolved_auth = cursor.resolve_github_auth_for_step()?;
-    let outcome = if let (Some(repo), Some(issue_no), Some(auth)) = (
-        cursor.request.github_repo.as_deref(),
-        cursor.request.issue_number,
-        resolved_auth.as_ref(),
-    ) {
-        comment_on_github_issue(
-            repo,
-            issue_no,
-            &body,
-            auth,
-            cursor.request.path_env.as_deref(),
-        )
-        .map(|()| format!("Posted comment on {repo}#{issue_no}"))
-        .map_err(|err| RunnerError::Process(cursor.redactor.redact(&err.to_string())))
-    } else {
-        Ok(format!("Comment prepared (no linked GitHub issue): {body}"))
-    };
-
-    let duration_ms = started.elapsed().as_millis() as u64;
-    match outcome {
-        Ok(msg) => {
-            record_step_outputs(ctx, &step.id, 0, &msg, "", &msg);
-            let _ = cursor.tx.send(RunnerEvent::StepFinished {
-                step_index,
-                status: RunStepStatus::Done,
-                duration_ms,
-                output_preview: truncate_for_prompt(&msg, 240),
-                tokens_used: 0,
-                cost_micros: 0,
-                cost_is_estimate: false,
-            });
-            Ok(StepOutputCapture {
-                output: msg,
-                ..Default::default()
+    let outcome = match (source, cursor.request.issue_number) {
+        (Some(source), Some(issue_no)) => {
+            issue_source_host(cursor, step_index, &source).and_then(|host| {
+                host.comment_on_issue(
+                    &source.id,
+                    &source.project,
+                    issue_no,
+                    &body,
+                    cursor.control.agent_cancel(),
+                )
+                .map(|()| format!("Posted comment on #{issue_no} in {}", source.name))
+                .map_err(|err| RunnerError::Process(cursor.redactor.redact(&err.to_string())))
             })
         }
-        Err(err) => {
-            let _ = cursor.tx.send(RunnerEvent::StepFinished {
-                step_index,
-                status: RunStepStatus::Failed,
-                duration_ms,
-                output_preview: err.to_string(),
-                tokens_used: 0,
-                cost_micros: 0,
-                cost_is_estimate: false,
-            });
-            Err(err)
-        }
-    }
+        _ => Ok(format!("Comment prepared (no linked issue): {body}")),
+    };
+
+    let msg = finish_issue_step(cursor, step_index, started, outcome)?;
+    record_step_outputs(ctx, &step.id, 0, &msg, "", &msg);
+    Ok(StepOutputCapture {
+        output: msg,
+        ..Default::default()
+    })
 }
 
 fn execute_set_issue_status(
@@ -1960,6 +2005,13 @@ fn execute_set_issue_status(
     let step_index = cursor.next_step_index;
     cursor.next_step_index += 1;
     let started = Instant::now();
+    let source = cursor.request.issue_source.clone();
+    let status = step
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|status| !status.is_empty())
+        .map(str::to_owned);
 
     let _ = cursor.tx.send(RunnerEvent::StepStarted {
         step_index,
@@ -1968,63 +2020,59 @@ fn execute_set_issue_status(
         actor_badge: "Issue source".to_owned(),
         attempt: None,
         max_attempts: None,
-        agent_info: Box::new(StepAgentInfo {
-            agent_name: "GitHub Issues".to_owned(),
-            agent_scope: None,
-            provider: "gh CLI".to_owned(),
-            model: "—".to_owned(),
-            sandbox: "—".to_owned(),
-            config: "Labels".to_owned(),
-            approvals: "Auto".to_owned(),
-        }),
+        agent_info: Box::new(issue_step_info(
+            source.as_ref(),
+            if status.is_some() {
+                "Labels and status"
+            } else {
+                "Labels"
+            },
+        )),
         git_info: Box::new(current_git_info(cursor)),
     });
 
-    let resolved_auth = cursor.resolve_github_auth_for_step()?;
-    let mut summary = "No linked GitHub issue; labels unchanged".to_owned();
-    let mut failures = Vec::new();
-    if let (Some(repo), Some(issue_no), Some(auth)) = (
-        cursor.request.github_repo.as_deref(),
-        cursor.request.issue_number,
-        resolved_auth.as_ref(),
-    ) {
-        let path_env = cursor.request.path_env.as_deref();
-        for label in &step.add_labels {
-            if let Err(err) = add_github_issue_label(repo, issue_no, label, auth, path_env) {
-                failures.push(format!("couldn't add '{}': {err}", label.trim()));
-            }
+    let outcome = match (source, cursor.request.issue_number) {
+        (Some(source), Some(issue_no)) => {
+            issue_source_host(cursor, step_index, &source).and_then(|host| {
+                let cancel = cursor.control.agent_cancel();
+                let mut failures = Vec::new();
+                if (!step.add_labels.is_empty() || !step.remove_labels.is_empty())
+                    && let Err(err) = host.update_issue_labels(
+                        &source.id,
+                        &source.project,
+                        issue_no,
+                        &step.add_labels,
+                        &step.remove_labels,
+                        cancel,
+                    )
+                {
+                    failures.push(err.to_string());
+                }
+                if let Some(status) = &status
+                    && let Err(err) =
+                        host.set_issue_status(&source.id, &source.project, issue_no, status, cancel)
+                {
+                    failures.push(format!("couldn't move it to '{status}': {err}"));
+                }
+                if failures.is_empty() {
+                    Ok(match &status {
+                        Some(status) => format!(
+                            "Updated #{issue_no} in {} and moved it to '{status}'",
+                            source.name
+                        ),
+                        None => format!("Updated labels on #{issue_no} in {}", source.name),
+                    })
+                } else {
+                    Err(RunnerError::Process(
+                        cursor.redactor.redact(&failures.join("; ")),
+                    ))
+                }
+            })
         }
-        for label in &step.remove_labels {
-            if let Err(err) = remove_github_issue_label(repo, issue_no, label, auth, path_env) {
-                failures.push(format!("couldn't remove '{}': {err}", label.trim()));
-            }
-        }
-        summary = format!("Updated labels on {repo}#{issue_no}");
-    }
+        _ => Ok("No linked issue; labels unchanged".to_owned()),
+    };
 
-    let duration_ms = started.elapsed().as_millis() as u64;
-    if !failures.is_empty() {
-        let message = cursor.redactor.redact(&failures.join("; "));
-        let _ = cursor.tx.send(RunnerEvent::StepFinished {
-            step_index,
-            status: RunStepStatus::Failed,
-            duration_ms,
-            output_preview: message.clone(),
-            tokens_used: 0,
-            cost_micros: 0,
-            cost_is_estimate: false,
-        });
-        return Err(RunnerError::Process(message));
-    }
-    let _ = cursor.tx.send(RunnerEvent::StepFinished {
-        step_index,
-        status: RunStepStatus::Done,
-        duration_ms,
-        output_preview: summary,
-        tokens_used: 0,
-        cost_micros: 0,
-        cost_is_estimate: false,
-    });
+    finish_issue_step(cursor, step_index, started, outcome)?;
     Ok(StepOutputCapture::default())
 }
 
@@ -2621,7 +2669,7 @@ fn run_diff_git(dir: &Path, args: &[&str]) -> Result<String, String> {
 pub struct WorkflowSecretRequirements {
     /// True if the workflow contains any agent or shell step (so active `AgentAndSteps` secrets apply).
     pub needs_agent_and_steps: bool,
-    /// True if any step interacts with GitHub (`CommentOnIssue`, `SetIssueStatus`, `OpenPullRequest`).
+    /// True if any step opens a pull request with the project's GitHub token (`OpenPullRequest`).
     pub needs_github_pat: bool,
 }
 
@@ -2656,9 +2704,10 @@ fn walk_workflow_secret_nodes(
             WorkflowNodeDef::AgentTask(_) | WorkflowNodeDef::ShellCommand(_) => {
                 req.needs_agent_and_steps = true;
             }
-            WorkflowNodeDef::CommentOnIssue(_)
-            | WorkflowNodeDef::SetIssueStatus(_)
-            | WorkflowNodeDef::OpenPullRequest(_) => {
+            // Issue steps go through the project's issue source, whose module reads any token
+            // it needs itself; only pull requests use the project's GitHub sign-in.
+            WorkflowNodeDef::CommentOnIssue(_) | WorkflowNodeDef::SetIssueStatus(_) => {}
+            WorkflowNodeDef::OpenPullRequest(_) => {
                 if github_auth_mode == IssueSourceAuthMode::PersonalToken {
                     req.needs_github_pat = true;
                 }
@@ -3307,6 +3356,7 @@ mod tests {
             catalog: BrukCatalog::builtin_only(),
             inputs: BTreeMap::new(),
             issue_number: None,
+            issue_source: None,
             github_repo: None,
             github_auth: None,
             github_auth_mode: IssueSourceAuthMode::GitHubCli,
@@ -3410,19 +3460,158 @@ mod tests {
         })
     }
 
+    /// An issue source for the issue steps: it records what it's asked, fails a comment with
+    /// `comment_error` and an added label with `label_error`.
+    struct FakeIssues {
+        calls: Mutex<Vec<String>>,
+        comment_error: Option<String>,
+        label_error: Option<String>,
+    }
+
+    impl factory_module_api::issues::IssueSourceProvider for FakeIssues {
+        fn descriptor(&self) -> factory_module_api::issues::IssueSourceDescriptor {
+            factory_module_api::issues::IssueSourceDescriptor::new(
+                factory_module_api::IssueSourceId::from_static("tracker"),
+                "Tracker",
+                "Tk",
+            )
+        }
+
+        fn settings_schema(
+            &self,
+            _ctx: &factory_module_api::ModuleContext,
+            _project: &IssueProject,
+        ) -> Result<factory_module_api::settings::SettingsSchema, factory_module_api::ModuleError>
+        {
+            Ok(factory_module_api::settings::SettingsSchema::new())
+        }
+
+        fn list_issues(
+            &self,
+            _ctx: &factory_module_api::ModuleContext,
+            _project: &IssueProject,
+            _filters: &[factory_module_api::issues::IssueFilterClause],
+            _cancel: &CancelToken,
+        ) -> Result<factory_module_api::issues::IssueList, factory_module_api::ModuleError>
+        {
+            Ok(factory_module_api::issues::IssueList::new(
+                "board",
+                Vec::new(),
+            ))
+        }
+
+        fn comment_on_issue(
+            &self,
+            _ctx: &factory_module_api::ModuleContext,
+            project: &IssueProject,
+            issue: u32,
+            body: &str,
+            _cancel: &CancelToken,
+        ) -> Result<(), factory_module_api::ModuleError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("comment {}#{issue}: {body}", project.name));
+            match &self.comment_error {
+                Some(error) => Err(factory_module_api::ModuleError::other(error.clone())),
+                None => Ok(()),
+            }
+        }
+
+        fn update_labels(
+            &self,
+            _ctx: &factory_module_api::ModuleContext,
+            _project: &IssueProject,
+            issue: u32,
+            add: &[String],
+            remove: &[String],
+            _cancel: &CancelToken,
+        ) -> Result<(), factory_module_api::ModuleError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("labels #{issue}: +{add:?} -{remove:?}"));
+            match &self.label_error {
+                Some(error) if !add.is_empty() => {
+                    Err(factory_module_api::ModuleError::other(error.clone()))
+                }
+                _ => Ok(()),
+            }
+        }
+
+        fn set_status(
+            &self,
+            _ctx: &factory_module_api::ModuleContext,
+            _project: &IssueProject,
+            issue: u32,
+            status: &str,
+            _cancel: &CancelToken,
+        ) -> Result<(), factory_module_api::ModuleError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("status #{issue}: {status}"));
+            Ok(())
+        }
+    }
+
+    struct FakeIssuesModule(Arc<FakeIssues>);
+
+    impl factory_module_api::Module for FakeIssuesModule {
+        fn manifest(&self) -> factory_module_api::ModuleManifest {
+            factory_module_api::ModuleManifest::new(
+                factory_module_api::ModuleId::from_static("acme.tracker"),
+                "Tracker Kit",
+                "1",
+            )
+            .with_issue_source(factory_module_api::IssueSourceId::from_static("tracker"))
+        }
+
+        fn issue_sources(&self) -> Vec<Arc<dyn factory_module_api::issues::IssueSourceProvider>> {
+            vec![Arc::clone(&self.0) as Arc<dyn factory_module_api::issues::IssueSourceProvider>]
+        }
+    }
+
+    /// A running module host with `issues` as the issue source `tracker`, and the run's issue
+    /// #7 coming from it.
+    fn with_issue_source(
+        req: &mut WorkflowRunRequest,
+        temp: &Path,
+        issues: Arc<FakeIssues>,
+    ) -> Arc<factory_modules::ModuleHost> {
+        let host = Arc::new(factory_modules::ModuleHost::start(
+            factory_modules::ModuleHostConfig::new(temp.join("modules")),
+            vec![Arc::new(FakeIssuesModule(issues))],
+        ));
+        assert!(host.failures().is_empty(), "{:?}", host.failures());
+        req.agent_modules = AgentModules::new(
+            factory_modules::ModuleHostSlot::running(Arc::clone(&host)),
+            Vec::<AgentProviderId>::new(),
+        );
+        req.issue_number = Some(7);
+        req.issue_source = Some(RunIssueSource {
+            id: "tracker".to_owned(),
+            name: "Tracker".to_owned(),
+            module_name: "Tracker Kit".to_owned(),
+            project: IssueProject::new(1, "repo", temp),
+        });
+        host
+    }
+
+    fn fake_issues(comment_error: Option<&str>, label_error: Option<&str>) -> Arc<FakeIssues> {
+        Arc::new(FakeIssues {
+            calls: Mutex::new(Vec::new()),
+            comment_error: comment_error.map(str::to_owned),
+            label_error: label_error.map(str::to_owned),
+        })
+    }
+
     #[test]
-    fn a_github_step_keeps_the_secrets_earlier_steps_resolved_redacted() {
+    fn an_issue_step_keeps_the_secrets_earlier_steps_resolved_redacted() {
         const API_KEY: &str = "sk_live_api_key_0123456789";
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
-        let bin = temp.path().join("bin");
-        // A failing tool that prints a secret it was never given.
-        write_fake_cli(
-            &bin,
-            "gh",
-            &format!("#!/bin/sh\necho \"rejected {API_KEY}\" >&2\nexit 1\n"),
-        );
         let (_store, resolver) = api_key_resolver(API_KEY);
 
         let mut req = tool_only_request(
@@ -3437,13 +3626,10 @@ mod tests {
             ],
             temp.path().join("rt"),
         );
-        req.github_repo = Some("acme/repo".to_owned());
-        req.issue_number = Some(7);
-        req.github_auth = Some(GitHubAuth::PersonalToken(
-            "ghp_run_token_0123456789".to_owned(),
-        ));
+        // A source that fails with a secret it was never given.
+        let issues = fake_issues(Some(&format!("rejected {API_KEY}")), None);
+        let _host = with_issue_source(&mut req, temp.path(), issues);
         req.secret_resolver = Some(resolver);
-        req.path_env = Some(bin.into_os_string());
         let events = run_to_end(req);
 
         assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
@@ -3596,21 +3782,10 @@ mod tests {
     }
 
     #[test]
-    fn issue_steps_find_gh_on_the_app_path_and_failed_label_updates_fail_the_step() {
+    fn issue_steps_go_through_the_projects_issue_source_and_failed_label_updates_fail_the_step() {
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
-        let bin = temp.path().join("bin");
-        let gh_log = temp.path().join("gh.log");
-        write_fake_cli(
-            &bin,
-            "gh",
-            &format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in *--add-label*) echo \"could not add label: 'triage' not found\" >&2; exit 1;; esac\n",
-                gh_log.display()
-            ),
-        );
-
         let mut req = tool_only_request(
             &repo,
             vec![
@@ -3620,39 +3795,97 @@ mod tests {
                     body: "Working on it".to_owned(),
                 }),
                 WorkflowNodeDef::SetIssueStatus(SetIssueStatusStepDef {
+                    id: "done".to_owned(),
+                    name: "Done".to_owned(),
+                    add_labels: Vec::new(),
+                    remove_labels: vec!["agent-ready".to_owned()],
+                    status: Some("closed".to_owned()),
+                }),
+                WorkflowNodeDef::SetIssueStatus(SetIssueStatusStepDef {
                     id: "label".to_owned(),
                     name: "Label".to_owned(),
                     add_labels: vec!["triage".to_owned()],
                     remove_labels: Vec::new(),
+                    status: None,
                 }),
             ],
             temp.path().join("rt"),
         );
-        req.github_repo = Some("acme/repo".to_owned());
-        req.issue_number = Some(7);
-        req.path_env = Some(bin.into_os_string());
+        let issues = fake_issues(None, Some("'triage' not found"));
+        let _host = with_issue_source(&mut req, temp.path(), Arc::clone(&issues));
         let events = run_to_end(req);
 
-        let calls = fs::read_to_string(&gh_log).unwrap();
-        assert!(
-            calls.contains("issue comment 7 --repo acme/repo --body Working on it"),
-            "{calls}"
+        assert_eq!(
+            *issues.calls.lock().unwrap(),
+            [
+                "comment repo#7: Working on it",
+                "labels #7: +[] -[\"agent-ready\"]",
+                "status #7: closed",
+                "labels #7: +[\"triage\"] -[]",
+            ]
         );
-        assert!(calls.contains("--add-label triage"), "{calls}");
         assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
-        let failed = events.iter().find_map(|e| match e {
-            RunnerEvent::StepFinished {
-                status: RunStepStatus::Failed,
-                output_preview,
-                ..
-            } => Some(output_preview.clone()),
-            _ => None,
-        });
+        let previews: Vec<(RunStepStatus, String)> = events
+            .iter()
+            .filter_map(|e| match e {
+                RunnerEvent::StepFinished {
+                    status,
+                    output_preview,
+                    ..
+                } => Some((*status, output_preview.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(previews[0].1, "Posted comment on #7 in Tracker");
+        assert_eq!(
+            previews[1].1,
+            "Updated #7 in Tracker and moved it to 'closed'"
+        );
+        assert_eq!(previews[2].0, RunStepStatus::Failed);
+        assert!(previews[2].1.contains("not found"), "{previews:?}");
+    }
+
+    #[test]
+    fn an_issue_step_fails_when_its_source_isnt_there() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let mut req = tool_only_request(
+            &repo,
+            vec![WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
+                id: "comment".to_owned(),
+                name: "Comment".to_owned(),
+                body: "Working on it".to_owned(),
+            })],
+            temp.path().join("rt"),
+        );
+        let host = with_issue_source(&mut req, temp.path(), fake_issues(None, None));
+        host.set_module_enabled("acme.tracker", false).unwrap();
+        let events = run_to_end(req);
+        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+        let error = run_error(&events).unwrap_or_default();
         assert!(
-            failed.as_deref().is_some_and(|p| p.contains("not found")),
-            "{failed:?}"
+            error.contains("the Tracker Kit module, which is turned off"),
+            "{error}"
+        );
+
+        // Without a linked issue there is nothing to comment on, and the step says so.
+        let mut req = tool_only_request(
+            &repo,
+            vec![WorkflowNodeDef::CommentOnIssue(CommentOnIssueStepDef {
+                id: "comment".to_owned(),
+                name: "Comment".to_owned(),
+                body: "Working on it".to_owned(),
+            })],
+            temp.path().join("rt2"),
+        );
+        req.issue_number = None;
+        assert_eq!(
+            run_status(&run_to_end(req)),
+            Some(RunExecutionState::Succeeded)
         );
     }
+
     fn init_repo_with_commit(repo: &Path) {
         fs::create_dir_all(repo).unwrap();
         git_ok(repo, &["init", "--quiet", "-b", "main"]);

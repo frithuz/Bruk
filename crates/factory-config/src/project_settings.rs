@@ -5,10 +5,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use factory_github::github_intake::{
-    DetectedGitRemote, GitHubFilterClause, GitHubFilterQualifier, build_github_search_query,
-    current_unix_seconds, format_synced_relative,
-};
+use factory_github::github::{DetectedGitRemote, current_unix_seconds, format_synced_relative};
+use factory_module_api::issues::{IssueFilterClause, IssueFilterQualifier, effective_clauses};
 use factory_types::{
     AgentProviderId, SecretId, default_provider, format_dollars_cents, is_retired_provider,
 };
@@ -63,33 +61,34 @@ pub struct ProjectIntakeRule {
     pub id: u64,
     /// Legacy/simple single-label shorthand (`Some(label)` matches `"has label <label>"`).
     pub label: Option<String>,
-    /// General GitHub search filter clauses (AND-combined). When empty and `label` is `None`,
-    /// this row acts as the catch-all fallback rule.
+    /// Filter clauses (AND-combined), with qualifiers of the project's issue source. When empty
+    /// and `label` is `None`, this row acts as the catch-all fallback rule.
     #[serde(default)]
-    pub clauses: Vec<GitHubFilterClause>,
+    pub clauses: Vec<IssueFilterClause>,
     pub workflow_name: String,
 }
 
 impl ProjectIntakeRule {
-    /// Returns the effective GitHub filter clauses evaluated by this rule.
-    pub fn effective_clauses(&self) -> Vec<GitHubFilterClause> {
+    /// Returns the effective filter clauses evaluated by this rule.
+    pub fn effective_clauses(&self) -> Vec<IssueFilterClause> {
         if !self.clauses.is_empty() {
             self.clauses.clone()
         } else if let Some(label) = &self.label {
-            vec![GitHubFilterClause::new(GitHubFilterQualifier::Label, label)]
+            vec![IssueFilterClause::label(label)]
         } else {
             Vec::new()
         }
     }
 
-    pub fn condition_text(&self) -> String {
+    /// How the rule's conditions read, `qualifiers` being the issue source's.
+    pub fn condition_text(&self, qualifiers: &[IssueFilterQualifier]) -> String {
         let clauses = self.effective_clauses();
         if clauses.is_empty() {
             "matches anything else".to_owned()
         } else {
             clauses
                 .iter()
-                .map(GitHubFilterClause::human_summary)
+                .map(|clause| clause.summary_in(qualifiers))
                 .collect::<Vec<_>>()
                 .join(" and ")
         }
@@ -162,8 +161,6 @@ pub enum ProjectSettingsError {
     EmptyEnvKey,
     #[error("environment variable '{0}' already exists")]
     DuplicateEnvKey(String),
-    #[error("no issue source modules are installed")]
-    NoModulesInstalled,
 }
 
 /// Complete settings state for a single project (initialized with realistic placeholder data).
@@ -198,8 +195,10 @@ pub struct ProjectSettings {
     pub last_synced_at: Option<i64>,
     #[serde(default)]
     pub source_error: Option<String>,
+    /// Filter clauses (AND-combined) an issue has to pass to become work, with qualifiers of the
+    /// project's issue source, which applies them when it lists issues.
     #[serde(default)]
-    pub intake_filters: Vec<GitHubFilterClause>,
+    pub intake_filters: Vec<IssueFilterClause>,
     pub intake_rules: Vec<ProjectIntakeRule>,
     /// Whether only issues opened by the repository's owner, members and collaborators are
     /// queued. On unless turned off, settings saved before it existed included.
@@ -298,7 +297,7 @@ impl ProjectSettings {
             auto_cleanup_worktrees: true,
             archived: false,
 
-            issue_source: IssueSourceKind::GitHubIssues,
+            issue_source: IssueSourceKind::github(),
             github_repo: String::new(),
             github_auth_mode: IssueSourceAuthMode::GitHubCli,
             github_token_last4: None,
@@ -385,7 +384,7 @@ impl ProjectSettings {
             auto_cleanup_worktrees: true,
             archived: false,
 
-            issue_source: IssueSourceKind::GitHubIssues,
+            issue_source: IssueSourceKind::github(),
             github_repo: "acme/api-gateway".to_owned(),
             github_auth_mode: IssueSourceAuthMode::GitHubCli,
             github_token_last4: None,
@@ -397,10 +396,7 @@ impl ProjectSettings {
             last_synced_label: "synced 1 min ago".to_owned(),
             last_synced_at: None,
             source_error: None,
-            intake_filters: vec![GitHubFilterClause::new(
-                GitHubFilterQualifier::Label,
-                "agent-ready",
-            )],
+            intake_filters: vec![IssueFilterClause::label("agent-ready")],
             intake_rules: vec![
                 ProjectIntakeRule {
                     id: 1,
@@ -556,15 +552,13 @@ impl ProjectSettings {
         format!("{} — Project Settings", self.project_name)
     }
 
-    /// Subtitle displayed below the `Intake rules` heading.
-    pub fn intake_rules_subtitle(&self) -> String {
+    /// Subtitle displayed below the `Intake rules` heading, `qualifiers` being the issue
+    /// source's.
+    pub fn intake_rules_subtitle(&self, qualifiers: &[IssueFilterQualifier]) -> String {
         let clauses = self.effective_intake_filter_clauses();
         if clauses.is_empty() {
             "All open issues become work. The first matching rule picks the workflow.".to_owned()
-        } else if clauses.len() == 1
-            && clauses[0].qualifier == GitHubFilterQualifier::Label
-            && !clauses[0].negated
-        {
+        } else if clauses.len() == 1 && clauses[0].is_label() {
             format!(
                 "Open issues labeled {} become work. The first matching rule picks the workflow.",
                 clauses[0].value
@@ -572,7 +566,7 @@ impl ProjectSettings {
         } else {
             let summary = clauses
                 .iter()
-                .map(GitHubFilterClause::human_summary)
+                .map(|clause| clause.summary_in(qualifiers))
                 .collect::<Vec<_>>()
                 .join(" and ");
             format!(
@@ -581,30 +575,26 @@ impl ProjectSettings {
         }
     }
 
-    /// Returns all active non-empty GitHub search filter clauses configured for intake.
-    pub fn effective_intake_filter_clauses(&self) -> Vec<GitHubFilterClause> {
-        let mut clauses: Vec<GitHubFilterClause> = Vec::new();
-        for filter in &self.intake_filters {
-            if filter.is_empty() {
-                continue;
-            }
-            let key = filter.dedupe_key();
-            if !clauses.iter().any(|existing| existing.dedupe_key() == key) {
-                clauses.push(filter.clone());
-            }
-        }
-        clauses
+    /// Returns all active non-empty filter clauses configured for intake.
+    pub fn effective_intake_filter_clauses(&self) -> Vec<IssueFilterClause> {
+        effective_clauses(&self.intake_filters)
     }
 
-    /// Renders the combined GitHub issue search query for all active project intake filters.
-    pub fn effective_github_search_query(&self) -> String {
-        build_github_search_query(&self.effective_intake_filter_clauses())
+    /// The project's intake filters as `qualifier:value` tokens (`label:agent-ready -label:wip`),
+    /// for the preview under them.
+    pub fn intake_filter_preview(&self) -> String {
+        self.effective_intake_filter_clauses()
+            .iter()
+            .map(IssueFilterClause::token)
+            .filter(|token| !token.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
-    /// Adds an optional GitHub search filter clause to this project's intake filter.
+    /// Adds an optional filter clause to this project's intake filter.
     pub fn add_intake_filter(
         &mut self,
-        clause: GitHubFilterClause,
+        clause: IssueFilterClause,
     ) -> Result<(), ProjectSettingsError> {
         if clause.is_empty() {
             return Err(ProjectSettingsError::EmptyFilterValue);
@@ -615,9 +605,7 @@ impl ProjectSettings {
             .iter()
             .any(|existing| existing.dedupe_key() == key)
         {
-            return Err(ProjectSettingsError::DuplicateFilterClause(
-                clause.to_github_query_token(),
-            ));
+            return Err(ProjectSettingsError::DuplicateFilterClause(clause.token()));
         }
         self.intake_filters.push(clause);
         Ok(())
@@ -640,11 +628,9 @@ impl ProjectSettings {
 
     /// Human-readable status text shown in the Issue source details card.
     pub fn source_status_text(&self) -> String {
-        match self.issue_source {
-            IssueSourceKind::GitHubIssues => {
-                if self.github_repo.trim().is_empty() {
-                    "Not configured · enter owner/repo".to_owned()
-                } else if let Some(err) = self
+        match &self.issue_source {
+            IssueSourceKind::Module(_) => {
+                if let Some(err) = self
                     .source_error
                     .as_deref()
                     .map(str::trim)
@@ -674,7 +660,6 @@ impl ProjectSettings {
                     )
                 }
             }
-            IssueSourceKind::Module => "No issue source modules installed".to_owned(),
         }
     }
 
@@ -690,14 +675,8 @@ impl ProjectSettings {
         }
     }
 
-    /// Records a successful live GitHub Issues sync.
-    pub fn apply_github_sync_success(
-        &mut self,
-        normalized_repo: &str,
-        open_issues_count: u32,
-        synced_at_unix: i64,
-    ) {
-        self.github_repo = normalized_repo.to_owned();
+    /// Records a successful sync with the project's issue source.
+    pub fn apply_sync_success(&mut self, open_issues_count: u32, synced_at_unix: i64) {
         self.source_connected = true;
         self.source_error = None;
         self.open_issues_count = open_issues_count;
@@ -705,8 +684,8 @@ impl ProjectSettings {
         self.last_synced_label = format_synced_relative(synced_at_unix, current_unix_seconds());
     }
 
-    /// Records a failed GitHub Issues sync without clobbering the configured repository slug.
-    pub fn apply_github_sync_error(&mut self, error: impl Into<String>) {
+    /// Records a failed sync with the project's issue source.
+    pub fn apply_sync_error(&mut self, error: impl Into<String>) {
         self.source_connected = false;
         self.source_error = Some(error.into());
     }
@@ -741,43 +720,42 @@ impl ProjectSettings {
         }
     }
 
-    /// Sign-in summary displayed in the `Sign-in` row of the Issue source card.
+    /// How pull requests sign in to GitHub, for the `Sign-in` row under General › Pull requests.
     pub fn sign_in_summary(&self) -> String {
         self.sign_in_summary_with_pat(None, None)
     }
 
-    /// Sign-in summary showing the selected named GitHub PAT when available.
+    /// The pull requests' GitHub sign-in, naming the selected GitHub PAT when available.
     pub fn sign_in_summary_with_pat(
         &self,
         pat_name: Option<&str>,
         pat_preview: Option<&str>,
     ) -> String {
-        match self.issue_source {
-            IssueSourceKind::GitHubIssues => match self.github_auth_mode {
-                IssueSourceAuthMode::GitHubCli => "Your GitHub CLI (gh) sign-in".to_owned(),
-                IssueSourceAuthMode::PersonalToken => {
-                    if let Some(name) = pat_name {
-                        match pat_preview {
-                            Some(preview) => format!("Personal access token · {name} ({preview})"),
-                            None => format!("Personal access token · {name}"),
-                        }
-                    } else if let Some(tail) = self.github_token_last4.as_deref() {
-                        format!("Personal access token (ghp_••••••••••••{tail})")
-                    } else if self.github_pat_id.is_some() {
-                        "Personal access token (configured)".to_owned()
-                    } else {
-                        "Personal access token (not selected)".to_owned()
+        match self.github_auth_mode {
+            IssueSourceAuthMode::GitHubCli => "Your GitHub CLI (gh) sign-in".to_owned(),
+            IssueSourceAuthMode::PersonalToken => {
+                if let Some(name) = pat_name {
+                    match pat_preview {
+                        Some(preview) => format!("Personal access token · {name} ({preview})"),
+                        None => format!("Personal access token · {name}"),
                     }
+                } else if let Some(tail) = self.github_token_last4.as_deref() {
+                    format!("Personal access token (ghp_••••••••••••{tail})")
+                } else if self.github_pat_id.is_some() {
+                    "Personal access token (configured)".to_owned()
+                } else {
+                    "Personal access token (not selected)".to_owned()
                 }
-            },
-            IssueSourceKind::ItsAPlan => {
-                format!(
-                    "Signed in as {} via workspace token",
-                    self.itsaplan_agent_member
-                )
             }
-            IssueSourceKind::Module => "Managed by a module".to_owned(),
         }
+    }
+
+    /// The itsaplan placeholder's sign-in, for its rows under Issues & intake.
+    pub fn itsaplan_sign_in_summary(&self) -> String {
+        format!(
+            "Signed in as {} via workspace token",
+            self.itsaplan_agent_member
+        )
     }
 
     /// Formatted per-run budget cap (e.g. `$5.00`).
@@ -790,16 +768,14 @@ impl ProjectSettings {
         format_dollars_cents(self.monthly_budget_cents)
     }
 
-    /// Selects a supported issue source.
-    pub fn set_issue_source(
-        &mut self,
-        source: IssueSourceKind,
-    ) -> Result<(), ProjectSettingsError> {
-        if source == IssueSourceKind::Module {
-            return Err(ProjectSettingsError::NoModulesInstalled);
+    /// Selects the project's issue source. Switching to another one leaves it unverified until
+    /// it syncs.
+    pub fn set_issue_source(&mut self, source: IssueSourceKind) {
+        if self.issue_source != source {
+            self.issue_source = source;
+            self.source_connected = false;
+            self.source_error = None;
         }
-        self.issue_source = source;
-        Ok(())
     }
 
     /// Switches GitHub sign-in to a masked personal access token.
@@ -853,7 +829,7 @@ impl ProjectSettings {
         let new_rule = ProjectIntakeRule {
             id,
             label: Some(label.to_owned()),
-            clauses: vec![GitHubFilterClause::new(GitHubFilterQualifier::Label, label)],
+            clauses: vec![IssueFilterClause::label(label)],
             workflow_name: workflow_name.to_owned(),
         };
 
@@ -865,14 +841,14 @@ impl ProjectSettings {
         Ok(id)
     }
 
-    /// Adds a general GitHub search-filter intake rule (single or multi-clause AND)
+    /// Adds an intake rule of filter clauses (single or multi-clause AND)
     /// right before any catch-all fallback row.
     pub fn add_intake_rule_with_clauses(
         &mut self,
-        clauses: Vec<GitHubFilterClause>,
+        clauses: Vec<IssueFilterClause>,
         workflow_name: &str,
     ) -> Result<u64, ProjectSettingsError> {
-        let cleaned: Vec<GitHubFilterClause> = clauses
+        let cleaned: Vec<IssueFilterClause> = clauses
             .into_iter()
             .filter(|clause| !clause.is_empty())
             .collect();
@@ -881,10 +857,7 @@ impl ProjectSettings {
         }
 
         // Preserve existing single positive-label error messages for callers.
-        if cleaned.len() == 1
-            && cleaned[0].qualifier == GitHubFilterQualifier::Label
-            && !cleaned[0].negated
-        {
+        if cleaned.len() == 1 && cleaned[0].is_label() {
             return self.add_intake_rule(&cleaned[0].value, workflow_name);
         }
 
@@ -894,10 +867,10 @@ impl ProjectSettings {
         }
 
         let candidate_keys: Vec<String> =
-            cleaned.iter().map(GitHubFilterClause::dedupe_key).collect();
+            cleaned.iter().map(IssueFilterClause::dedupe_key).collect();
         let candidate_summary = cleaned
             .iter()
-            .map(GitHubFilterClause::human_summary)
+            .map(|clause| clause.summary(None))
             .collect::<Vec<_>>()
             .join(" and ");
 
@@ -905,7 +878,7 @@ impl ProjectSettings {
             let existing_keys: Vec<String> = existing
                 .effective_clauses()
                 .iter()
-                .map(GitHubFilterClause::dedupe_key)
+                .map(IssueFilterClause::dedupe_key)
                 .collect();
             existing_keys == candidate_keys
         }) {
@@ -1022,6 +995,7 @@ impl ProjectSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use factory_module_api::issues::standard;
 
     #[test]
     fn settings_saved_with_openrouter_load_with_claude_as_default_provider() {
@@ -1097,16 +1071,30 @@ mod tests {
     }
 
     #[test]
-    fn issue_source_saved_as_extension_loads_as_module() {
+    fn issue_sources_saved_before_modules_load_as_githubs() {
+        for saved in [r#""git_hub_issues""#, r#""module""#, r#""extension""#] {
+            assert_eq!(
+                serde_json::from_str::<IssueSourceKind>(saved).unwrap(),
+                IssueSourceKind::github(),
+                "{saved}"
+            );
+        }
         assert_eq!(
-            serde_json::from_str::<IssueSourceKind>(r#""extension""#).unwrap(),
-            IssueSourceKind::Module
+            serde_json::from_str::<IssueSourceKind>(r#""its_a_plan""#).unwrap(),
+            IssueSourceKind::ItsAPlan
+        );
+        let jira = IssueSourceKind::Module("jira".to_owned());
+        let saved = serde_json::to_string(&jira).unwrap();
+        assert_eq!(saved, r#"{"module":"jira"}"#);
+        assert_eq!(
+            serde_json::from_str::<IssueSourceKind>(&saved).unwrap(),
+            jira
         );
         assert_eq!(
-            serde_json::to_string(&IssueSourceKind::Module).unwrap(),
-            r#""module""#
+            serde_json::to_string(&IssueSourceKind::ItsAPlan).unwrap(),
+            r#""its_a_plan""#
         );
-        assert_eq!(IssueSourceKind::Module.title(), "From a module");
+        assert!(serde_json::from_str::<IssueSourceKind>(r#""linear""#).is_err());
     }
 
     #[test]
@@ -1115,7 +1103,7 @@ mod tests {
             ProjectSettings::for_project("api-gateway", "/workspace/api-gateway", "main");
 
         assert_eq!(settings.window_title(), "api-gateway — Project Settings");
-        assert_eq!(settings.issue_source, IssueSourceKind::GitHubIssues);
+        assert_eq!(settings.issue_source, IssueSourceKind::github());
         assert_eq!(settings.github_repo, "acme/api-gateway");
         assert_eq!(settings.sign_in_summary(), "Your GitHub CLI (gh) sign-in");
         assert_eq!(
@@ -1123,16 +1111,22 @@ mod tests {
             "Connected · 14 open issues · synced 1 min ago"
         );
         assert_eq!(
-            settings.intake_rules_subtitle(),
+            settings.intake_rules_subtitle(&[]),
             "Open issues labeled agent-ready become work. The first matching rule picks the workflow."
         );
         assert_eq!(settings.intake_rules.len(), 3);
-        assert_eq!(settings.intake_rules[0].condition_text(), "has label bug");
+        assert_eq!(
+            settings.intake_rules[0].condition_text(&[]),
+            "has label bug"
+        );
         assert_eq!(settings.intake_rules[0].workflow_name, "Fix issue");
-        assert_eq!(settings.intake_rules[1].condition_text(), "has label docs");
+        assert_eq!(
+            settings.intake_rules[1].condition_text(&[]),
+            "has label docs"
+        );
         assert_eq!(settings.intake_rules[1].workflow_name, "Docs refresh");
         assert_eq!(
-            settings.intake_rules[2].condition_text(),
+            settings.intake_rules[2].condition_text(&[]),
             "matches anything else"
         );
         assert_eq!(settings.intake_rules[2].workflow_name, "Triage new issues");
@@ -1153,7 +1147,7 @@ mod tests {
             .expect("rule should be added");
         assert_eq!(settings.intake_rules.len(), 4);
         assert_eq!(
-            settings.intake_rules[2].condition_text(),
+            settings.intake_rules[2].condition_text(&[]),
             "has label security"
         );
         assert!(settings.intake_rules[3].is_fallback());
@@ -1263,23 +1257,25 @@ mod tests {
         let mut settings = ProjectSettings::empty("my-service", "/repo/my-service", "main");
         assert!(settings.effective_intake_filter_clauses().is_empty());
         settings
-            .add_intake_filter(GitHubFilterClause::new(
-                GitHubFilterQualifier::Assignee,
+            .add_intake_filter(IssueFilterClause::standard(
+                standard::ASSIGNEE,
                 "@factory-bot",
+                false,
             ))
             .unwrap();
         settings
-            .add_intake_filter(GitHubFilterClause::negated(
-                GitHubFilterQualifier::Label,
+            .add_intake_filter(IssueFilterClause::standard(
+                standard::LABEL,
                 "blocked",
+                true,
             ))
             .unwrap();
         assert_eq!(
-            settings.effective_github_search_query(),
+            settings.intake_filter_preview(),
             "assignee:factory-bot -label:blocked"
         );
         assert_eq!(
-            settings.intake_rules_subtitle(),
+            settings.intake_rules_subtitle(&[]),
             "Open issues matching assigned to @factory-bot and excludes label blocked become work. The first matching rule picks the workflow."
         );
 
@@ -1287,15 +1283,15 @@ mod tests {
         let rule_id = settings
             .add_intake_rule_with_clauses(
                 vec![
-                    GitHubFilterClause::new(GitHubFilterQualifier::Assignee, "@alice"),
-                    GitHubFilterClause::new(GitHubFilterQualifier::Milestone, "v2.0"),
+                    IssueFilterClause::standard(standard::ASSIGNEE, "@alice", false),
+                    IssueFilterClause::standard(standard::MILESTONE, "v2.0", false),
                 ],
                 "Release prep",
             )
             .unwrap();
         assert_eq!(settings.intake_rules.len(), 2);
         assert_eq!(
-            settings.intake_rules[0].condition_text(),
+            settings.intake_rules[0].condition_text(&[]),
             "assigned to @alice and milestone v2.0"
         );
         assert!(settings.intake_rules[1].is_fallback());
@@ -1304,8 +1300,8 @@ mod tests {
         assert!(matches!(
             settings.add_intake_rule_with_clauses(
                 vec![
-                    GitHubFilterClause::new(GitHubFilterQualifier::Assignee, "ALICE"),
-                    GitHubFilterClause::new(GitHubFilterQualifier::Milestone, "V2.0"),
+                    IssueFilterClause::standard(standard::ASSIGNEE, "ALICE", false),
+                    IssueFilterClause::standard(standard::MILESTONE, "V2.0", false),
                 ],
                 "Other",
             ),
@@ -1314,6 +1310,6 @@ mod tests {
 
         assert!(settings.remove_intake_rule(rule_id));
         assert!(settings.remove_intake_filter(0));
-        assert_eq!(settings.effective_github_search_query(), "-label:blocked");
+        assert_eq!(settings.intake_filter_preview(), "-label:blocked");
     }
 }

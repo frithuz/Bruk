@@ -134,6 +134,14 @@ impl<T: HttpService> HttpService for Gated<T> {
         self.inner.get(request, cancel)
     }
 
+    fn send(&self, request: HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, HttpError> {
+        let host = url_host(&request.url)?;
+        self.gate
+            .check(CapabilityRequest::Network { host: &host })
+            .map_err(|reason| HttpError::Denied { reason })?;
+        self.inner.send(request, cancel)
+    }
+
     fn download_file(
         &self,
         request: DownloadRequest,

@@ -162,6 +162,12 @@ id_type! {
     AgentProviderId
 }
 
+id_type! {
+    /// Identifies an issue source (`issues.backend`), such as `github`. Unique across every
+    /// loaded module; a project's settings refer to the issue source it takes its work from by it.
+    IssueSourceId
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

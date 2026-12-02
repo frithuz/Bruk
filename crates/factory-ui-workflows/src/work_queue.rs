@@ -186,7 +186,7 @@ fn sync_error_banner(message: String) -> impl IntoElement {
         .border_color(palette::destructive_text())
         .bg(palette::card_bg())
         .child(
-            text(format!("GitHub sync error: {message}"))
+            text(format!("Sync error: {message}"))
                 .flex_1()
                 .text_size(px(12.5))
                 .text_color(palette::destructive_text()),
@@ -383,7 +383,7 @@ fn work_queue_empty_card() -> impl IntoElement {
         )
         .child(
             text(
-                "Connect GitHub Issues or itsaplan in Project Settings to automatically pull labeled issues, or launch an ad-hoc run.",
+                "Pick an issue source in Project Settings to pull matching issues in automatically, or launch an ad-hoc run.",
             )
             .text_center()
             .w(px(440.0))
@@ -1132,16 +1132,12 @@ fn inspector_content(
 ) -> impl IntoElement {
     let issue_number = item.issue_number;
     let issue_url = item.issue_url.clone();
-    let tracker_open_label = if queue.tracker_name.contains("Linear") {
-        "Open on Linear"
-    } else {
-        "Open on GitHub"
+    // Named after the project's issue source (`GitHub` for GitHub Issues).
+    let tracker_short = match queue.tracker_short_label() {
+        label if label.is_empty() => "the tracker".to_owned(),
+        label => label,
     };
-    let tracker_short = if queue.tracker_name.contains("Linear") {
-        "Linear"
-    } else {
-        "GitHub"
-    };
+    let tracker_open_label = format!("Open on {tracker_short}");
 
     // An ad-hoc run has no issue in the tracker to name or open.
     let heading = if item.is_ad_hoc() {
@@ -1167,7 +1163,7 @@ fn inspector_content(
         heading_block = heading_block.child(
             view().flex_row().child(
                 button()
-                    .accessibility_label(tracker_open_label)
+                    .accessibility_label(tracker_open_label.clone())
                     .on_press(move || {
                         store::open_work_queue_issue_url(&issue_url);
                     })

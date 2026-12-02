@@ -1,0 +1,344 @@
+//! Bringing a project's issues into its work queue from its issue source (`issues.backend`), and
+//! the label that marks an issue an agent is working on.
+
+use factory_github::AGENT_WORKING_LABEL;
+use factory_module_api::{CancelToken, issues::IssueFilterClause};
+use factory_modules::{HOST_START_LIMIT, HostError};
+use factory_types::{IssueSourceKind, current_unix_seconds};
+use nsh_core::prelude::*;
+
+use crate::host::module_host_slot;
+use crate::issue_sources::{host_error, issue_project, issue_source_unavailable};
+use crate::jobs::{flatten_worker_result, run_in_background};
+use crate::project_settings::{apply_project_settings_to_queue, project_settings};
+use crate::shell::shell;
+use crate::state::core;
+use crate::work_queue::{queues, start_queue_item_run};
+
+/// Waits for the module host, then runs `work` with it: the answer, or why there is no host.
+fn with_host<T>(
+    work: impl FnOnce(&factory_modules::ModuleHost) -> Result<T, HostError>,
+) -> Result<T, String> {
+    let host = module_host_slot()
+        .wait(HOST_START_LIMIT, &|| false)
+        .map_err(|err| err.to_string())?;
+    work(&host).map_err(|err| host_error(&err))
+}
+
+/// Adds the working label to issue `issue_number` of project `project_name`, or removes it,
+/// through the project's issue source, when the project asks for the label. The project is the
+/// run's or the item's own, not whichever project is selected.
+pub(crate) fn spawn_working_label_update(project_name: &str, issue_number: u32, add: bool) {
+    let job = core().with_untracked(|core| {
+        project_settings().with_untracked(|settings_state| {
+            if core.demo_mode {
+                return None;
+            }
+            let settings = settings_state.project_settings.get(project_name)?;
+            let source = settings.issue_source.module_source()?.to_owned();
+            if !settings.source_connected || !settings.add_working_label {
+                return None;
+            }
+            Some((source, issue_project(core, settings)?))
+        })
+    });
+
+    let Some((source, project)) = job else {
+        return;
+    };
+    run_in_background(
+        move || {
+            let label = vec![AGENT_WORKING_LABEL.to_owned()];
+            let (add_labels, remove_labels) = if add {
+                (label, Vec::new())
+            } else {
+                (Vec::new(), label)
+            };
+            with_host(|host| {
+                host.update_issue_labels(
+                    &source,
+                    &project,
+                    issue_number,
+                    &add_labels,
+                    &remove_labels,
+                    &CancelToken::new(),
+                )
+            })
+        },
+        move |result| {
+            if let Err(err) = flatten_worker_result(result) {
+                let verb = if add { "add" } else { "remove" };
+                shell().update(|shell| {
+                    shell.status_message = Some(format!(
+                        "Could not {verb} '{AGENT_WORKING_LABEL}' label on #{issue_number}: {err}"
+                    ));
+                });
+            }
+        },
+    );
+}
+
+pub fn sync_work_queue() {
+    sync_issues_for_active_project(false);
+}
+
+/// *Test & Sync* under Project Settings › Issues & intake.
+pub fn test_and_sync_project_issue_source() {
+    sync_issues_for_active_project(true);
+}
+
+pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
+    struct SyncJob {
+        project_name: String,
+        source: String,
+        source_name: String,
+        project: factory_module_api::issues::IssueProject,
+        filters: Vec<IssueFilterClause>,
+    }
+
+    let mut background_job: Option<SyncJob> = None;
+
+    batch(|| {
+        core().with_untracked(|core| {
+            shell().update(|shell| {
+                queues().update(|queues| {
+                    project_settings().update(|settings_state| {
+                        let fail = |shell: &mut crate::shell::Shell,
+                                    settings_state: &mut crate::project_settings::ProjectSettingsState,
+                                    msg: String| {
+                            shell.status_message = Some(msg.clone());
+                            if from_settings {
+                                settings_state.project_settings_feedback = None;
+                                settings_state.project_settings_error = Some(msg);
+                            }
+                        };
+                        if core.demo_mode {
+                            let name = core.selected_project_name();
+                            let queue = queues.ensure_queue_mut(core, &name);
+                            let slug = queue.repo_slug.clone();
+                            let msg = match queue.sync_issues() {
+                                Some(imported) => {
+                                    queues.work_queue_selected_issue = Some(imported.issue_number);
+                                    format!(
+                                        "Synced {slug} — queued #{} {}",
+                                        imported.issue_number, imported.title
+                                    )
+                                }
+                                None => format!("Synced {slug} — work queue is up to date"),
+                            };
+                            shell.status_message = Some(msg.clone());
+                            if from_settings {
+                                settings_state.project_settings_error = None;
+                                settings_state.project_settings_feedback = Some(msg);
+                            }
+                            return;
+                        }
+
+                        if queues.work_queue_syncing {
+                            return;
+                        }
+
+                        let settings = settings_state.active_project_settings_clone(core);
+                        if settings.project_name.trim().is_empty() {
+                            fail(
+                                shell,
+                                settings_state,
+                                "Select or register a project before syncing issues.".to_owned(),
+                            );
+                            return;
+                        }
+
+                        let source = match &settings.issue_source {
+                            IssueSourceKind::Module(source) => source.clone(),
+                            IssueSourceKind::ItsAPlan => {
+                                fail(
+                                    shell,
+                                    settings_state,
+                                    "itsaplan live sync is not wired yet — pick another issue source.".to_owned(),
+                                );
+                                return;
+                            }
+                        };
+                        if let Some(why) = issue_source_unavailable(&settings.issue_source) {
+                            fail(shell, settings_state, why);
+                            return;
+                        }
+                        let source_name = crate::issue_sources::issue_sources_untracked()
+                            .into_iter()
+                            .find(|info| info.descriptor.id.as_str() == source)
+                            .map_or_else(|| source.clone(), |info| info.descriptor.name);
+                        let Some(project) = issue_project(core, &settings) else {
+                            fail(
+                                shell,
+                                settings_state,
+                                "Register the project before syncing its issues.".to_owned(),
+                            );
+                            return;
+                        };
+
+                        queues.work_queue_syncing = true;
+                        settings_state.project_settings_error = None;
+                        let syncing_msg =
+                            format!("Syncing {source_name} for {}…", settings.project_name);
+                        shell.status_message = Some(syncing_msg.clone());
+                        if from_settings {
+                            settings_state.project_settings_feedback = Some(syncing_msg);
+                        }
+
+                        background_job = Some(SyncJob {
+                            filters: settings.effective_intake_filter_clauses(),
+                            project_name: settings.project_name,
+                            source,
+                            source_name,
+                            project,
+                        });
+                    })
+                })
+            })
+        })
+    });
+
+    let Some(SyncJob {
+        project_name,
+        source,
+        source_name,
+        project,
+        filters,
+    }) = background_job
+    else {
+        return;
+    };
+    let source_for_sync = source.clone();
+    let project_for_sync = project_name.clone();
+    run_in_background(
+        move || {
+            let source = source_for_sync;
+            crate::issue_sources::wait_for_pending_saves(&project_for_sync, &source);
+            with_host(|host| {
+                let cancel = CancelToken::new();
+                if from_settings {
+                    host.test_and_sync_issues(&source, &project, &filters, &cancel)
+                } else {
+                    host.list_issues(&source, &project, &filters, &cancel)
+                }
+            })
+        },
+        move |result| {
+            let result = flatten_worker_result(result);
+
+            let mut auto_started_issues = Vec::new();
+            batch(|| {
+                core().with_untracked(|core| {
+                    shell().update(|shell| {
+                        queues().update(|queues| {
+                            project_settings().update(|settings_state| {
+                                queues.work_queue_syncing = false;
+                                if core.demo_mode {
+                                    return;
+                                }
+                                match result {
+                                    Ok(list) => {
+                                        let open_count = list.issues.len() as u32;
+                                        if let Some(settings) =
+                                            settings_state.project_settings.get_mut(&project_name)
+                                        {
+                                            settings.apply_sync_success(
+                                                open_count,
+                                                current_unix_seconds(),
+                                            );
+                                        }
+                                        let settings_snapshot =
+                                            settings_state.project_settings.get(&project_name).cloned();
+                                        let diff = {
+                                            let queue = queues.ensure_queue_mut(core, &project_name);
+                                            if let Some(ref settings) = settings_snapshot {
+                                                apply_project_settings_to_queue(settings, queue);
+                                            }
+                                            let diff = queue.apply_issue_list(&source_name, &list);
+                                            if let Some(ref settings) = settings_snapshot
+                                                && settings.auto_start_matching_work
+                                                && !settings.archived
+                                            {
+                                                while queue.busy_slots()
+                                                    < settings.max_concurrent_runs as usize
+                                                {
+                                                    match queue.start_next_queued() {
+                                                        Ok((issue_no, _)) => {
+                                                            auto_started_issues.push(issue_no)
+                                                        }
+                                                        Err(_) => break,
+                                                    }
+                                                }
+                                            }
+                                            diff
+                                        };
+
+                                        if core.selected_project_name() == project_name {
+                                            queues.sync_selected_issue_for_active_project(core);
+                                        }
+                                        settings_state
+                                            .persist_project_settings_by_name(core, &project_name);
+                                        queues.persist_work_queue_by_name(core, &project_name);
+
+                                        let partial = if list.complete {
+                                            ""
+                                        } else {
+                                            " · only part of the list was read, so nothing left Ready for agents"
+                                        };
+                                        let newly = if diff.newly_queued.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!("{} newly queued, ", diff.newly_queued.len())
+                                        };
+                                        let summary = format!(
+                                            "Synced {} — {} open ({} ready, {newly}{} unmatched){partial}",
+                                            list.source_label,
+                                            diff.total_open,
+                                            diff.ready_count,
+                                            diff.unmatched_count
+                                        );
+                                        shell.status_message = Some(summary.clone());
+                                        settings_state.project_settings_error = None;
+                                        settings_state.project_settings_feedback = Some(summary);
+                                        log::info!(
+                                            target: "bruk::work_queue",
+                                            "work_queue.sync.done project={project_name:?} source={source} label={} open={} complete={} ready={} newly_queued={} unmatched={} auto_started={}",
+                                            list.source_label,
+                                            diff.total_open,
+                                            list.complete,
+                                            diff.ready_count,
+                                            diff.newly_queued.len(),
+                                            diff.unmatched_count,
+                                            auto_started_issues.len()
+                                        );
+                                    }
+                                    Err(message) => {
+                                        log::warn!(
+                                            target: "bruk::work_queue",
+                                            "work_queue.sync.failed project={project_name:?} source={source} err={message}"
+                                        );
+                                        if let Some(settings) =
+                                            settings_state.project_settings.get_mut(&project_name)
+                                        {
+                                            settings.apply_sync_error(&message);
+                                        }
+                                        settings_state
+                                            .persist_project_settings_by_name(core, &project_name);
+                                        shell.status_message =
+                                            Some(format!("{source_name} sync failed: {message}"));
+                                        settings_state.project_settings_feedback = None;
+                                        settings_state.project_settings_error = Some(message);
+                                    }
+                                }
+                            })
+                        })
+                    })
+                })
+            });
+
+            for issue_no in auto_started_issues {
+                start_queue_item_run(&project_name, issue_no, false);
+            }
+        },
+    );
+}

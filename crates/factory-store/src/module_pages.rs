@@ -355,6 +355,10 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
                 if !info.manifest.contributions.definitions.is_empty() {
                     crate::workflows_overview::reload_catalogs_for_modules();
                 }
+                // Its issue sources join or leave Project Settings › Issues & intake.
+                if !info.manifest.contributions.issue_sources.is_empty() {
+                    crate::issue_sources::refresh_issue_sources();
+                }
             }
         }
     });

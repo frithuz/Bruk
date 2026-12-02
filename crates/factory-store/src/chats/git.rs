@@ -12,12 +12,12 @@ use nsh_core::prelude::*;
 
 use crate::chats::turns::start_chat_turn;
 use crate::chats::{Chats, active_chat_id, chats};
+use crate::github_auth::resolve_github_auth_off_thread;
 use crate::jobs::{flatten_worker_result, run_in_background};
 use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::secrets::secrets;
 use crate::shell::{set_status_message, shell};
 use crate::state::{Core, core, update_app_state};
-use crate::work_queue::github::resolve_github_auth_off_thread;
 
 /// Compact git change badge shown in the chat header.
 #[derive(Debug, Clone, PartialEq, Eq)]

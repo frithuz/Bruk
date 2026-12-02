@@ -2,41 +2,84 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Issue source integration selectable for a project.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// The id of the issue source Bruk's GitHub module contributes, which projects use unless they
+/// pick another.
+pub const GITHUB_ISSUE_SOURCE: &str = "github";
+
+/// Where a project takes its work from.
+///
+/// Saved as `"its_a_plan"` or `{ "module": "<source id>" }`. Settings saved before issue sources
+/// came from modules say `"git_hub_issues"`, which is GitHub's module source now; the `"module"`
+/// (once `"extension"`) placeholder could never be picked, so it reads the same way.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum IssueSourceKind {
-    #[default]
-    GitHubIssues,
+    /// itsaplan, which Bruk shows but can't sync yet.
     ItsAPlan,
-    /// Was `extension` before Extensions were renamed to Modules.
-    #[serde(alias = "extension")]
-    Module,
+    /// An issue source a module contributes (`issues.backend`), by its id (`github`).
+    Module(String),
+}
+
+impl Default for IssueSourceKind {
+    fn default() -> Self {
+        Self::github()
+    }
 }
 
 impl IssueSourceKind {
-    pub fn badge(self) -> &'static str {
+    /// GitHub Issues, from Bruk's GitHub module.
+    pub fn github() -> Self {
+        Self::Module(GITHUB_ISSUE_SOURCE.to_owned())
+    }
+
+    /// The id of the module's issue source, for one.
+    pub fn module_source(&self) -> Option<&str> {
         match self {
-            Self::GitHubIssues => "GH",
-            Self::ItsAPlan => "IP",
-            Self::Module => "+",
+            Self::Module(id) => Some(id),
+            Self::ItsAPlan => None,
         }
     }
 
-    pub fn title(self) -> &'static str {
+    /// Whether this is the module issue source `id`.
+    pub fn is_source(&self, id: &str) -> bool {
+        self.module_source() == Some(id)
+    }
+}
+
+impl Serialize for IssueSourceKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
         match self {
-            Self::GitHubIssues => "GitHub Issues",
-            Self::ItsAPlan => "itsaplan",
-            Self::Module => "From a module",
+            Self::ItsAPlan => serializer.serialize_str("its_a_plan"),
+            Self::Module(id) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("module", id)?;
+                map.end()
+            }
         }
     }
+}
 
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::GitHubIssues => "Issues and labels from one repository",
-            Self::ItsAPlan => "Work items delegated to an agent member",
-            Self::Module => "No issue source modules installed",
+impl<'de> Deserialize<'de> for IssueSourceKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            Name(String),
+            Module { module: String },
         }
+        Ok(match Saved::deserialize(deserializer)? {
+            Saved::Name(name) => match name.as_str() {
+                "its_a_plan" => Self::ItsAPlan,
+                "git_hub_issues" | "module" | "extension" => Self::github(),
+                other => {
+                    return Err(serde::de::Error::unknown_variant(
+                        other,
+                        &["its_a_plan", "git_hub_issues"],
+                    ));
+                }
+            },
+            Saved::Module { module } => Self::Module(module),
+        })
     }
 }
 
