@@ -135,5 +135,8 @@ nsh-platform-macos = { version = "0.6.1", default-features = false, features = [
 
 # Omit DWARF debuginfo for third-party dependencies in dev/test builds to shrink
 # sccache WebDAV payloads and speed up linking across workspace test binaries.
+# Light optimization keeps their code small enough that the debug app's __eh_frame stays
+# under the 16 MiB macOS compact unwind can address (ld warns past it).
 [profile.dev.package."*"]
 debug = 0
+opt-level = 1
