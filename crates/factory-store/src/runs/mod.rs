@@ -1,6 +1,7 @@
 //! Workflow runs: the ones still going, their views, starting them, and the run folders they leave.
 
 pub(crate) mod cleanup;
+pub(crate) mod hold;
 pub(crate) mod registry;
 pub(crate) mod spawn;
 pub(crate) mod view;
@@ -53,11 +54,18 @@ pub(crate) fn sweep_old_run_folders_async() {
     let boot_span = factory_logging::boot_log::span("boot.async.sweep_run_folders");
     run_in_background(
         move || {
-            let run_branches = db
+            let summaries = db
                 .as_ref()
                 .and_then(|db| db.lock().ok())
                 .and_then(|db| db.list_workflow_run_summaries().ok())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            // A run held before a step goes on in its run folder (BRUK-105).
+            let held: std::collections::BTreeSet<String> = summaries
+                .iter()
+                .filter(|run| run.status.is_held())
+                .map(|run| run.id.clone())
+                .collect();
+            let run_branches = summaries
                 .into_iter()
                 .map(|run| (run.id, run.branch_name))
                 .collect();
@@ -69,12 +77,13 @@ pub(crate) fn sweep_old_run_folders_async() {
                 run_branches,
                 ssh_auth_sock,
             };
-            // A run waiting at an approval gate is still going.
+            // A run waiting at an approval gate is still going, and so is a held one.
             sweep_run_folders(&sweep, |run_id| {
-                runner_registry().lock().is_ok_and(|reg| {
-                    reg.active_runs.contains_key(run_id)
-                        || reg.gates_by_id.values().any(|gate| gate.run_id == run_id)
-                })
+                held.contains(run_id)
+                    || runner_registry().lock().is_ok_and(|reg| {
+                        reg.active_runs.contains_key(run_id)
+                            || reg.gates_by_id.values().any(|gate| gate.run_id == run_id)
+                    })
             })
         },
         move |report| {

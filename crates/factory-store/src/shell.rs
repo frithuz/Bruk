@@ -281,6 +281,8 @@ pub fn open_project_workflow(project_id: ProjectId, workflow_name: &str) {
             })
         })
     });
+    // What holds a held run may come from an agent's last check, which may be out of date.
+    crate::runs::hold::recheck_shown_held_run_agents();
 }
 
 pub fn open_run_history_for_project(project_id: ProjectId) {

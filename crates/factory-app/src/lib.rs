@@ -192,6 +192,9 @@ fn app_surface() -> impl IntoElement {
     }
     // Modules read what the window shows, and their views are drawn again when it changes.
     factory_store::watch_window_for_module_views();
+    // Runs still going learn which agents and models can't run a step as access changes, and
+    // stop before their next step when one ahead can't (BRUK-105).
+    factory_store::watch_run_access();
     // Quitting and the updater's restart both come here. This Bruk counts as open until its
     // quit is done, so that another one quitting in the same process (tests run several) leaves
     // what this one started alone.

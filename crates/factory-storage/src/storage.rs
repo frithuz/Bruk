@@ -31,6 +31,7 @@ use factory_secrets::{
 use factory_types::{
     AgentProviderId, Project, ProjectId, current_unix_seconds, default_provider, micros_to_cents,
 };
+use factory_workflows::run_hold::HeldRunRecord;
 use factory_workflows::workflow_run::{BudgetGuardState, RunExecutionState, WorkflowRunViewData};
 
 /// Persisted record of a real workflow run stored in SQLite.
@@ -131,6 +132,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_workflow_run_cost_in_micros,
     ProjectDatabase::keep_workflow_run_cost_estimates_in_columns,
     ProjectDatabase::keep_chat_list_details_in_columns,
+    ProjectDatabase::keep_held_runs_where_they_stopped,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -668,6 +670,13 @@ impl ProjectDatabase {
         Ok(())
     }
 
+    /// Schema version 6: what a run held before a step keeps to go on from there (BRUK-105), as
+    /// JSON in `hold_json`: `NULL` for every other run. An older Bruk reads a held run's status as
+    /// stopped, and leaves the column as it was.
+    fn keep_held_runs_where_they_stopped(&self) -> Result<(), StorageError> {
+        self.add_column_if_missing("workflow_runs", "hold_json", "TEXT")
+    }
+
     /// Adds `column` to `table` in databases created before it existed.
     fn add_column_if_missing(
         &self,
@@ -1117,7 +1126,9 @@ impl ProjectDatabase {
                  duration_ms = excluded.duration_ms,
                  summary = excluded.summary,
                  view_json = excluded.view_json,
-                 finished_at = excluded.finished_at",
+                 finished_at = excluded.finished_at,
+                 hold_json = CASE WHEN excluded.status IN (?21, ?22)
+                     THEN workflow_runs.hold_json ELSE NULL END",
             params![
                 run.id,
                 run.project_id as i64,
@@ -1140,9 +1151,63 @@ impl ProjectDatabase {
                 run.finished_at,
                 run.view.budget_guard.estimated_micros as i64,
                 run.view.budget_guard.cost_is_estimate,
+                // A run that goes on, or ends, no longer keeps where it was held.
+                serde_json::to_string(&RunExecutionState::Frozen)?,
+                serde_json::to_string(&RunExecutionState::NeedsSignIn)?,
             ],
         )?;
         Ok(())
+    }
+
+    /// Saves what run `id` keeps while it is held before a step, to go on from there or start
+    /// again (BRUK-105), or forgets it (`None`). Saving the run in any other state forgets it
+    /// too.
+    pub fn save_workflow_run_hold(
+        &self,
+        id: &str,
+        hold: Option<&HeldRunRecord>,
+    ) -> Result<(), StorageError> {
+        let hold_json = hold.map(serde_json::to_string).transpose()?;
+        self.conn.execute(
+            "UPDATE workflow_runs SET hold_json = ?2 WHERE id = ?1",
+            params![id, hold_json],
+        )?;
+        Ok(())
+    }
+
+    /// Every run held before a step, with what it keeps, newest first. A held run whose record
+    /// doesn't read is left out, and says so in the log.
+    pub fn list_held_workflow_runs(
+        &self,
+    ) -> Result<Vec<(PersistedWorkflowRun, HeldRunRecord)>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, project_name, workflow_id, workflow_name, run_number,
+                    status, provider, issue_number, branch_name, total_tokens, total_cost_micros,
+                    duration_ms, summary, view_json, started_at, finished_at, hold_json
+             FROM workflow_runs
+             WHERE hold_json IS NOT NULL
+             ORDER BY started_at DESC, run_number DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((map_workflow_run_row(row)?, row.get::<_, String>(17)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (run, hold_json) = row?;
+            if !run.status.is_held() {
+                continue;
+            }
+            match serde_json::from_str::<HeldRunRecord>(&hold_json) {
+                Ok(hold) => out.push((run, hold)),
+                Err(err) => {
+                    log::warn!(
+                        "db.workflow_run_hold_unreadable run_id={} err={err}",
+                        run.id
+                    );
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Loads persisted workflow runs across all projects, newest first.
@@ -3654,6 +3719,89 @@ mod tests {
             .execute("UPDATE workflow_runs SET view_json = 'not json'", [])
             .unwrap();
         assert_eq!(db.list_workflow_run_summaries().unwrap(), expected);
+    }
+
+    /// A run held before a step keeps what it goes on from (BRUK-105) until it is saved in any
+    /// other state, as it is when it goes on or ends.
+    #[test]
+    fn a_held_run_keeps_where_it_stopped_until_it_goes_on_or_ends() {
+        use factory_workflows::run_hold::{AgentStepRef, HeldStep, StepAgent};
+        use factory_workflows::{DefinitionOrigin, WorkflowDef, WorkflowTriggersDef};
+
+        let db = ProjectDatabase::open_in_memory().unwrap();
+        let project = db.register_project("api", "/work/api", "main", "").unwrap();
+        let frozen = PersistedWorkflowRun {
+            id: "run-3".to_owned(),
+            project_id: project.id,
+            project_name: "api".to_owned(),
+            workflow_id: "fix".to_owned(),
+            workflow_name: "Fix issue".to_owned(),
+            run_number: 3,
+            status: RunExecutionState::Frozen,
+            provider: "Claude".to_owned(),
+            issue_number: Some(7),
+            branch_name: String::new(),
+            total_tokens: 0,
+            total_cost_micros: 0,
+            duration_ms: 0,
+            summary: "Frozen before step 'Plan'".to_owned(),
+            view: WorkflowRunViewData::empty("api", "Fix issue"),
+            started_at: 30,
+            finished_at: Some(30),
+        };
+        let hold = HeldRunRecord {
+            task: "Fix the login page".to_owned(),
+            issue_number: Some(7),
+            workflow: WorkflowDef {
+                id: "fix".to_owned(),
+                name: "Fix issue".to_owned(),
+                description: String::new(),
+                draft: false,
+                triggers: WorkflowTriggersDef::default(),
+                inputs: BTreeMap::new(),
+                nodes: Vec::new(),
+                origin: DefinitionOrigin::BuiltIn,
+            },
+            before_step: HeldStep {
+                index: 0,
+                title: "Plan".to_owned(),
+            },
+            ahead: vec![AgentStepRef {
+                step_id: "plan".to_owned(),
+                title: "Plan".to_owned(),
+                agent: StepAgent {
+                    provider: factory_types::AgentProviderId::from_static("claude"),
+                    model: Some("claude-old".to_owned()),
+                },
+            }],
+            resume: None,
+        };
+        let finished = PersistedWorkflowRun {
+            id: "run-2".to_owned(),
+            run_number: 2,
+            status: RunExecutionState::Succeeded,
+            started_at: 20,
+            ..frozen.clone()
+        };
+        db.save_workflow_run(&finished).unwrap();
+        db.save_workflow_run(&frozen).unwrap();
+        db.save_workflow_run_hold("run-3", Some(&hold)).unwrap();
+        // Saved again while still held (its view changing, say), it keeps what it goes on from.
+        db.save_workflow_run(&frozen).unwrap();
+
+        let held = db.list_held_workflow_runs().unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].0, frozen);
+        assert_eq!(held[0].1.task, hold.task);
+        assert_eq!(held[0].1.ahead, hold.ahead);
+
+        // It goes on, and ends: it no longer keeps anything.
+        let succeeded = PersistedWorkflowRun {
+            status: RunExecutionState::Succeeded,
+            ..frozen
+        };
+        db.save_workflow_run(&succeeded).unwrap();
+        assert!(db.list_held_workflow_runs().unwrap().is_empty());
     }
 
     #[test]

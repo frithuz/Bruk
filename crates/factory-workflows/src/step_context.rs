@@ -38,8 +38,10 @@ pub enum StepContextError {
     SubagentNotFound(String),
 }
 
-/// Template variable values available when rendering a workflow step prompt or command.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Template variable values available when rendering a workflow step prompt or command. A run
+/// that stops before a step saves it, so it renders the same once the run resumes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TemplateContext {
     pub inputs: BTreeMap<String, String>,
     /// Keyed as `<step_id>.<field>` (e.g. `read_plan.output`, `run_tests.stderr`).
@@ -240,6 +242,40 @@ impl StepMcpScope<'static> {
     }
 }
 
+/// The agent and model an agent step runs with: the step's own, else its agent definition's
+/// (`agent`), else the project's default agent and model override. `None` for the model leaves it
+/// to the agent.
+pub fn step_provider_and_model(
+    step: &AgentTaskStepDef,
+    agent: Option<&ResolvedAgent>,
+    default_provider: AgentProviderId,
+    project_model_override: Option<&str>,
+) -> (AgentProviderId, Option<String>) {
+    let provider = step
+        .provider
+        .clone()
+        .or_else(|| agent.and_then(|a| a.provider.clone()))
+        .unwrap_or(default_provider);
+    let model = step
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            agent
+                .and_then(|a| a.model.clone())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            project_model_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    (provider, model)
+}
+
 /// Compiles the minimal [`StepContextBundle`] for one [`AgentTaskStepDef`].
 ///
 /// Only the step's resolved agent, declared skills (agent + step), and declared subagents
@@ -263,30 +299,12 @@ pub fn compile_step_context(
         None => None,
     };
 
-    let provider = step
-        .provider
-        .clone()
-        .or_else(|| resolved_agent.as_ref().and_then(|a| a.provider.clone()))
-        .unwrap_or(default_provider);
-
-    let model = step
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            resolved_agent
-                .as_ref()
-                .and_then(|a| a.model.clone())
-                .filter(|s| !s.trim().is_empty())
-        })
-        .or_else(|| {
-            project_model_override
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
+    let (provider, model) = step_provider_and_model(
+        step,
+        resolved_agent.as_ref(),
+        default_provider,
+        project_model_override,
+    );
 
     let reasoning_effort = resolved_agent
         .as_ref()

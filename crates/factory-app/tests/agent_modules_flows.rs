@@ -3378,6 +3378,407 @@ fn a_chat_needs_sign_in_while_its_agent_is_signed_out_and_goes_on_once_its_signe
     wait_unlocked(&mut app, &chat_id);
 }
 
+// ---- Workflow runs held before a step (BRUK-105) ---------------------------------------------
+
+/// Writes the workflow `id` to `repo_dir`: a shell step that prints "built", a gate when `gate`,
+/// Claude reviewing what the shell step printed (with `model`, when set), and a shell step after
+/// it.
+fn write_held_workflow(repo_dir: &Path, id: &str, gate: bool, model: Option<&str>) {
+    let dir = repo_dir.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    let gate = if gate {
+        "  - kind: approval_gate\n    id: check\n    name: Check\n    prompt: Go on to the review?\n"
+    } else {
+        ""
+    };
+    let model = model
+        .map(|model| format!("    model: {model}\n"))
+        .unwrap_or_default();
+    std::fs::write(
+        dir.join(format!("{id}.yaml")),
+        format!(
+            "id: {id}\nname: {id}\ntriggers:\n  work_queue: false\n  ad_hoc: true\nnodes:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: echo built\n{gate}  - kind: agent_task\n    id: review\n    name: Review\n    provider: claude\n{model}    prompt: \"Review {{{{ steps.build.output }}}}\"\n  - kind: shell_command\n    id: after\n    name: After\n    command: echo after\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// Links the repository at `repo_dir` as the project `name`.
+fn link_project(app: &mut Headless, name: &str, repo_dir: &Path) {
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", name).unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for(&format!("Registered project '{name}'"))
+        .unwrap();
+}
+
+/// Starts an ad-hoc run of the workflow `id` from the Workflows page, which opens the run view.
+fn start_ad_hoc(app: &mut Headless, id: &str) {
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for_within(&format!("id:wfo-row-{id}"), WAIT)
+        .unwrap();
+    app.press(&format!("id:wfo-row-{id}")).unwrap();
+    app.press("id:wfo-inspector-adhoc").unwrap();
+    app.wait_for("id:wfo-adhoc-input").unwrap();
+    app.type_text("id:wfo-adhoc-input", "Ship it").unwrap();
+    app.press("id:wfo-adhoc-start").unwrap();
+}
+
+/// Waits until the run view shows its run held as `state` ("Frozen", "Needs sign-in"), saying
+/// `message`, with its pill saying `pill` and no way to steer it.
+fn wait_held(app: &mut Headless, state: &str, message: &str, pill: &str) {
+    app.wait_for_within(message, WAIT).unwrap();
+    let screen = app.screen();
+    assert!(
+        screen
+            .matches(&format!("id:wf-held-banner >> text:{state}"))
+            .unwrap()
+    );
+    assert!(screen.shows(pill), "the pill says {pill}");
+    assert!(!screen.matches("id:wf-run-steer-input").unwrap());
+}
+
+/// Waits until the held run the run view shows can go on, then resumes it and waits until it has
+/// finished all `steps` steps.
+fn resume_and_finish(app: &mut Headless, message: &str, workflow: &str, steps: usize) {
+    app.wait_for_within(message, WAIT).unwrap();
+    assert!(app.screen().matches("id:wf-held-restart-fresh").unwrap());
+    app.press("id:wf-held-resume").unwrap();
+    app.wait_for_within(&format!("Completed '{workflow}' ({steps} steps)"), WAIT)
+        .unwrap();
+    app.wait_for_gone("id:wf-held-banner", WAIT).unwrap();
+}
+
+/// The run the app at `db_path` saved as run `number`.
+fn saved_run(db_path: &Path, number: u32) -> factory_storage::PersistedWorkflowRun {
+    ProjectDatabase::open(db_path)
+        .unwrap()
+        .list_all_workflow_runs()
+        .unwrap()
+        .into_iter()
+        .find(|run| run.run_number == number)
+        .unwrap_or_else(|| panic!("run #{number} is saved"))
+}
+
+/// A run with a step ahead whose agent's module is turned off doesn't start: it is frozen as it
+/// is, in the run view, the sidebar and the Inbox, with nothing run. With the module back on,
+/// Resume starts it, and it runs to the end.
+#[test]
+fn a_run_whose_agent_is_off_never_starts_and_resume_starts_it_once_its_back() {
+    let fake = Fake::ready();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("held-start");
+    write_held_workflow(&repo_dir, "review-it", false, None);
+    let mut app = start_with_claude(db_path.clone());
+    link_project(&mut app, "held-start", &repo_dir);
+
+    switch_agent_module(&mut app, "claude", "Claude", false);
+    start_ad_hoc(&mut app, "review-it");
+    wait_held(
+        &mut app,
+        "Frozen",
+        "Stopped before step 'Build', since step 'Review' can't run: Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules. Turn the module on to resume, or restart fresh.",
+        "Frozen \u{b7} before step 1 of 3",
+    );
+    let screen = app.screen();
+    assert!(screen.matches("id:wf-held-open-modules").unwrap());
+    assert!(screen.matches("id:wf-held-restart-fresh").unwrap());
+    assert!(!screen.matches("id:wf-held-resume").unwrap());
+    // Nothing ran.
+    assert!(screen.matches("id:wf-step-card-1 >> text:Queued").unwrap());
+    assert!(fake.prompt_texts().is_empty());
+    // The sidebar marks the workflow, and the run is saved as it is.
+    assert!(
+        screen
+            .matches("id:sidebar-workflows-1 >> text:1 frozen")
+            .unwrap()
+    );
+    assert_eq!(
+        saved_run(&db_path, 1).status,
+        factory_core::RunExecutionState::Frozen
+    );
+
+    // The Inbox has it, and opens it.
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for_within("Run #1 is frozen", WAIT).unwrap();
+    app.press("id:inbox-held-open-run").unwrap();
+    app.wait_for_within("id:wf-held-banner", WAIT).unwrap();
+
+    switch_agent_module(&mut app, "claude", "Claude", true);
+    resume_and_finish(
+        &mut app,
+        "Everything this run needs is reachable again. Resume to start it, or restart it fresh.",
+        "review-it",
+        3,
+    );
+    assert_eq!(fake.prompt_texts(), ["Review built"]);
+    assert_eq!(
+        saved_run(&db_path, 1).status,
+        factory_core::RunExecutionState::Succeeded
+    );
+    assert!(!app.screen().matches("id:sidebar-workflows-1-held").unwrap());
+    assert!(
+        ProjectDatabase::open(&db_path)
+            .unwrap()
+            .list_held_workflow_runs()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A run whose agent ahead has its module turned off while the run waits at a gate stops before
+/// that agent's step, frozen, keeping what its first step did. With the module back on, Resume
+/// goes on from the agent's step, with what the first step printed, and the run finishes without
+/// running its first step again.
+#[test]
+fn a_run_stops_before_a_step_whose_module_is_turned_off_and_goes_on_once_its_back_on() {
+    let fake = Fake::ready();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("held-midway");
+    write_held_workflow(&repo_dir, "review-it", true, None);
+    let mut app = start_with_claude(db_path.clone());
+    link_project(&mut app, "held-midway", &repo_dir);
+
+    start_ad_hoc(&mut app, "review-it");
+    app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
+    switch_agent_module(&mut app, "claude", "Claude", false);
+    app.press("id:wf-approve-gate-btn").unwrap();
+    wait_held(
+        &mut app,
+        "Frozen",
+        "Stopped before step 'Review': Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules. Turn the module on to resume, or restart fresh.",
+        "Frozen \u{b7} before step 3 of 4",
+    );
+    assert!(
+        app.screen()
+            .matches("id:wf-step-card-1 >> text:Done")
+            .unwrap()
+    );
+    assert!(fake.prompt_texts().is_empty());
+    let held = ProjectDatabase::open(&db_path)
+        .unwrap()
+        .list_held_workflow_runs()
+        .unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].1.before_step.title, "Review");
+
+    switch_agent_module(&mut app, "claude", "Claude", true);
+    resume_and_finish(
+        &mut app,
+        "Everything this run needs is reachable again. Resume to go on from step 'Review', or restart it fresh.",
+        "review-it",
+        4,
+    );
+    assert_eq!(fake.prompt_texts(), ["Review built"]);
+    let run = saved_run(&db_path, 1);
+    assert_eq!(run.status, factory_core::RunExecutionState::Succeeded);
+    assert!(
+        run.view
+            .steps
+            .iter()
+            .all(|step| step.status == factory_core::RunStepStatus::Done)
+    );
+}
+
+/// Restart Fresh on a frozen run starts a new run of the workflow with the same task, which runs
+/// from its first step, and stops the frozen one, which keeps what it had done.
+#[test]
+fn restart_fresh_starts_a_new_run_and_stops_the_frozen_one() {
+    let fake = Fake::ready();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("held-fresh");
+    write_held_workflow(&repo_dir, "review-it", true, None);
+    let mut app = start_with_claude(db_path.clone());
+    link_project(&mut app, "held-fresh", &repo_dir);
+
+    start_ad_hoc(&mut app, "review-it");
+    app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
+    switch_agent_module(&mut app, "claude", "Claude", false);
+    app.press("id:wf-approve-gate-btn").unwrap();
+    app.wait_for_within("id:wf-held-banner", WAIT).unwrap();
+    switch_agent_module(&mut app, "claude", "Claude", true);
+    app.wait_for_within("id:wf-held-resume", WAIT).unwrap();
+
+    app.press("id:wf-held-restart-fresh").unwrap();
+    // The new run starts from its first step and waits at its gate.
+    app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
+    assert!(app.screen().shows("Run #2"));
+    app.press("id:wf-approve-gate-btn").unwrap();
+    app.wait_for_within("Completed 'review-it' (4 steps)", WAIT)
+        .unwrap();
+    assert_eq!(fake.prompt_texts(), ["Review built"]);
+
+    let frozen = saved_run(&db_path, 1);
+    assert_eq!(frozen.status, factory_core::RunExecutionState::Stopped);
+    assert_eq!(
+        frozen.summary,
+        "Stopped 'review-it': restarted fresh as run #2"
+    );
+    assert_eq!(
+        frozen.view.steps[0].status,
+        factory_core::RunStepStatus::Done
+    );
+    assert_eq!(
+        saved_run(&db_path, 2).status,
+        factory_core::RunExecutionState::Succeeded
+    );
+}
+
+/// A run whose agent stops listing the model a step ahead uses stops before that step, frozen;
+/// once the agent lists it again, Resume goes on.
+#[test]
+fn a_run_stops_before_a_step_whose_model_its_agent_stops_listing() {
+    let both = || {
+        vec![
+            SelectChoice::new("fake-model-9", "Fake Model 9"),
+            SelectChoice::new("fake-model-8", "Fake Model 8"),
+        ]
+    };
+    let fake = Fake::ready();
+    fake.state().models = both();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("held-model");
+    write_held_workflow(&repo_dir, "review-it", true, Some("fake-model-9"));
+    let mut app = start_with_claude(db_path.clone());
+    wait_until(&mut app, "checking Claude at launch", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+    link_project(&mut app, "held-model", &repo_dir);
+
+    start_ad_hoc(&mut app, "review-it");
+    app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
+    let verified = "Verified Claude 1.2.0, signed in as me@example.com.";
+    fake.state().models = vec![SelectChoice::new("fake-model-8", "Fake Model 8")];
+    check_claude_again(&mut app, verified);
+    app.press("id:wf-approve-gate-btn").unwrap();
+    wait_held(
+        &mut app,
+        "Frozen",
+        "Stopped before step 'Review': Claude no longer offers the model fake-model-9. Resume once it offers the model again, or restart fresh with a model it offers.",
+        "Frozen \u{b7} before step 3 of 4",
+    );
+    // Nothing gives back a model the agent no longer lists.
+    assert!(!app.screen().matches("id:wf-held-open-modules").unwrap());
+    assert!(fake.prompt_texts().is_empty());
+
+    fake.state().models = both();
+    check_claude_again(&mut app, verified);
+    resume_and_finish(
+        &mut app,
+        "Everything this run needs is reachable again. Resume to go on from step 'Review', or restart it fresh.",
+        "review-it",
+        4,
+    );
+    assert_eq!(fake.prompt_texts(), ["Review built"]);
+}
+
+/// A run whose agent ahead is signed out stops before its step and needs sign-in: it offers only
+/// the agent's page (and Stop Run), neither Resume nor Restart Fresh. Signed in there, it can be
+/// resumed, and it goes on.
+#[test]
+fn a_run_needs_sign_in_before_a_step_whose_agent_is_signed_out_and_goes_on_once_signed_in() {
+    let fake = Fake::ready();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("held-sign-in");
+    write_held_workflow(&repo_dir, "review-it", true, None);
+    let mut app = start_with_claude(db_path.clone());
+    wait_until(&mut app, "checking Claude at launch", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+    link_project(&mut app, "held-sign-in", &repo_dir);
+
+    start_ad_hoc(&mut app, "review-it");
+    app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
+    sign_claude_out(&mut app, &db_path);
+    app.press("id:wf-approve-gate-btn").unwrap();
+    wait_held(
+        &mut app,
+        "Needs sign-in",
+        "Stopped before step 'Review': Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to resume.",
+        "Needs sign-in \u{b7} before step 3 of 4",
+    );
+    let screen = app.screen();
+    assert!(!screen.matches("id:wf-held-resume").unwrap());
+    assert!(!screen.matches("id:wf-held-restart-fresh").unwrap());
+    assert!(screen.matches("id:wf-held-stop").unwrap());
+    assert!(
+        screen
+            .matches("id:wf-held-open-agent >> text:Sign In")
+            .unwrap()
+    );
+    assert!(
+        screen
+            .matches("id:sidebar-workflows-1 >> text:1 needs sign-in")
+            .unwrap()
+    );
+    assert_eq!(
+        saved_run(&db_path, 1).status,
+        factory_core::RunExecutionState::NeedsSignIn
+    );
+
+    // Sign In opens Claude's page; signed in there, the run can go on.
+    app.press("id:wf-held-open-agent").unwrap();
+    app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
+        .unwrap();
+    app.idle(Duration::from_millis(750)).unwrap();
+    app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
+        .unwrap();
+    app.press("id:prefs-claude-module-sign-in-key").unwrap();
+    app.wait_for_within("Signed in to Claude as API key user.", WAIT)
+        .unwrap();
+    app.press_window_close("preferences").unwrap();
+    resume_and_finish(
+        &mut app,
+        "Everything this run needs is reachable again. Resume to go on from step 'Review', or restart it fresh.",
+        "review-it",
+        4,
+    );
+    assert_eq!(fake.prompt_texts(), ["Review built"]);
+}
+
+/// Stop Run on a held run ends it as stopped, and it leaves the sidebar and the Inbox.
+#[test]
+fn stop_run_ends_a_held_run() {
+    let fake = Fake::ready();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("held-stop");
+    write_held_workflow(&repo_dir, "review-it", false, None);
+    let mut app = start_with_claude(db_path.clone());
+    link_project(&mut app, "held-stop", &repo_dir);
+
+    switch_agent_module(&mut app, "claude", "Claude", false);
+    start_ad_hoc(&mut app, "review-it");
+    app.wait_for_within("id:wf-held-banner", WAIT).unwrap();
+    app.press("id:wf-held-stop").unwrap();
+    app.wait_for_within("Stopped 'review-it' while it was frozen", WAIT)
+        .unwrap();
+    app.wait_for_gone("id:wf-held-banner", WAIT).unwrap();
+    assert!(!app.screen().matches("id:sidebar-workflows-1-held").unwrap());
+    assert_eq!(
+        saved_run(&db_path, 1).status,
+        factory_core::RunExecutionState::Stopped
+    );
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.idle(Duration::from_millis(300)).unwrap();
+    assert!(!app.screen().shows("Run #1 is frozen"));
+}
+
 // ---- A module's definitions ------------------------------------------------------------------
 
 /// A module that adds nothing but definitions: an agent, a composite that runs it, and a workflow

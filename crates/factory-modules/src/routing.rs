@@ -78,6 +78,21 @@ impl AgentModules {
         }
     }
 
+    /// Why the host that is up doesn't run `provider`'s sessions, without waiting: the module that
+    /// provides the agent is turned off, or no loaded module provides it. `None` while the host
+    /// starts or isn't running, and when it provides the agent; whether the agent is added is
+    /// left to whoever asks. A run stops before a step whose agent this rules out instead of
+    /// failing at it (BRUK-105).
+    pub fn not_provided(&self, provider: &AgentProviderId) -> Option<String> {
+        if !self.agents.contains(provider) {
+            return None;
+        }
+        match self.host.state() {
+            HostState::Ready(host) => self.provided_by(provider, host).err(),
+            HostState::Starting | HostState::NotRunning | HostState::Failed(_) => None,
+        }
+    }
+
     /// The host that runs `provider`'s sessions when it is up now and provides the agent,
     /// without waiting.
     pub fn ready_host(&self, provider: &AgentProviderId) -> Option<Arc<ModuleHost>> {

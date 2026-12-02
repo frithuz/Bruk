@@ -38,11 +38,38 @@ pub enum RunExecutionState {
     Succeeded,
     Failed,
     Stopped,
+    /// Stopped before its next step because an agent or model a step it could still reach uses
+    /// can't be reached (BRUK-105). Its finished steps, their outputs and its worktree stay, and
+    /// Resume goes on from that step once everything is reachable again.
+    Frozen,
+    /// Stopped before its next step, as [`Self::Frozen`], because the agent of a step it could
+    /// still reach needs signing in (or installing) again.
+    NeedsSignIn,
 }
 
 impl RunExecutionState {
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Succeeded | Self::Failed | Self::Stopped)
+    }
+
+    /// Whether the run stopped before a step it can go on from once access is back: frozen, or
+    /// waiting for its agent to be signed in. Nothing runs, but the run isn't over.
+    pub fn is_held(self) -> bool {
+        matches!(self, Self::Frozen | Self::NeedsSignIn)
+    }
+
+    /// The state's name, as the run view, its history and the sidebar say it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Paused => "Paused",
+            Self::NeedsApproval => "Needs approval",
+            Self::Succeeded => "Succeeded",
+            Self::Failed => "Failed",
+            Self::Stopped => "Stopped",
+            Self::Frozen => "Frozen",
+            Self::NeedsSignIn => "Needs sign-in",
+        }
     }
 }
 
@@ -339,6 +366,8 @@ pub enum WorkflowRunError {
     EmptySteeringInstruction,
     #[error("cannot steer a run that has already finished")]
     RunAlreadyTerminal,
+    #[error("cannot steer a run that is stopped before its next step; resume it first")]
+    RunHeld,
 }
 
 /// Complete state of the detailed Workflow Run page (`02 Main.png`).
@@ -1025,6 +1054,10 @@ impl WorkflowRunViewData {
             RunExecutionState::Succeeded => format!("Succeeded · {total} of {total}"),
             RunExecutionState::Failed => format!("Failed · step {step_num} of {total}"),
             RunExecutionState::Stopped => format!("Stopped · step {step_num} of {total}"),
+            RunExecutionState::Frozen => format!("Frozen · before step {step_num} of {total}"),
+            RunExecutionState::NeedsSignIn => {
+                format!("Needs sign-in · before step {step_num} of {total}")
+            }
         }
     }
 
@@ -1060,6 +1093,22 @@ impl WorkflowRunViewData {
                 "Run #{} stopped in worktree {} on {}",
                 self.run_number, self.worktree_name, self.branch_name
             ),
+            RunExecutionState::Frozen | RunExecutionState::NeedsSignIn => {
+                let state = if self.execution_state == RunExecutionState::Frozen {
+                    "frozen"
+                } else {
+                    "needs sign-in"
+                };
+                // A run held before it started has no worktree or branch yet.
+                if self.branch_name.is_empty() {
+                    format!("Run #{} {state} before it started", self.run_number)
+                } else {
+                    format!(
+                        "Run #{} {state} in worktree {} on {}",
+                        self.run_number, self.worktree_name, self.branch_name
+                    )
+                }
+            }
         }
     }
 
@@ -1109,6 +1158,9 @@ impl WorkflowRunViewData {
         if self.execution_state.is_terminal() {
             return Err(WorkflowRunError::RunAlreadyTerminal);
         }
+        if self.execution_state.is_held() {
+            return Err(WorkflowRunError::RunHeld);
+        }
         let idx = step_index.min(self.steps.len().saturating_sub(1));
         if let Some(step) = self.steps.get_mut(idx) {
             let badge = match step.actor_badge.as_str() {
@@ -1135,7 +1187,7 @@ impl WorkflowRunViewData {
 
     /// Approves the review gate step and marks the run succeeded.
     pub fn approve_review_gate(&mut self) -> bool {
-        if self.execution_state.is_terminal() {
+        if self.execution_state.is_terminal() || self.execution_state.is_held() {
             return false;
         }
         for step in &mut self.steps {
@@ -1168,6 +1220,44 @@ mod tests {
     use factory_module_api::steps::StepKind;
 
     use super::*;
+
+    /// A run held before a step says so beside its number and in the footer, before it started
+    /// or in its worktree, and can be stopped but not steered or approved (BRUK-105).
+    #[test]
+    fn a_held_run_says_where_it_stopped_and_can_only_be_stopped() {
+        let mut run = WorkflowRunViewData::for_workflow("api-gateway", "Release prep");
+        run.execution_state = RunExecutionState::Frozen;
+        run.active_step_index = 2;
+        assert_eq!(run.status_pill_label(), "Frozen · before step 3 of 5");
+        assert!(run.execution_state.is_held());
+        assert!(!run.execution_state.is_terminal());
+        assert_eq!(
+            run.footer_summary(),
+            format!(
+                "Run #42 frozen in worktree {} on {}",
+                run.worktree_name, run.branch_name
+            )
+        );
+        assert_eq!(
+            run.steer_step(2, "skip the e2e suite"),
+            Err(WorkflowRunError::RunHeld)
+        );
+        assert!(!run.approve_review_gate());
+
+        run.execution_state = RunExecutionState::NeedsSignIn;
+        run.branch_name.clear();
+        assert_eq!(
+            run.status_pill_label(),
+            "Needs sign-in · before step 3 of 5"
+        );
+        assert_eq!(
+            run.footer_summary(),
+            "Run #42 needs sign-in before it started"
+        );
+        assert_eq!(RunExecutionState::NeedsSignIn.label(), "Needs sign-in");
+        assert!(run.stop());
+        assert_eq!(run.execution_state, RunExecutionState::Stopped);
+    }
 
     #[test]
     fn sample_release_prep_matches_reference_mockup() {

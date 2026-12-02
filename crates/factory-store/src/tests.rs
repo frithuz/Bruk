@@ -124,6 +124,7 @@ fn a_run_bruk_quits_during_is_recorded_as_stopped_with_what_it_had_done() {
         default_provider: "Claude".to_owned(),
         started_at: 1_000,
         started: std::time::Instant::now(),
+        earlier_ms: 0,
         tokens: 1_234,
     };
     let view = WorkflowRunViewData::sample_release_prep();
@@ -760,6 +761,146 @@ fn a_chat_whose_agent_isnt_added_is_frozen_sends_nothing_and_starts_fresh_with_o
     assert_eq!(s.chats.chat_sessions["chat-frozen"].message_count(), 1);
 }
 
+/// A run held before a step is still held when Bruk opens again (BRUK-105): it keeps its Inbox
+/// item and its work queue item stays in progress, rather than going back to Ready for agents.
+/// What its banner offers follows what can be reached now: with its agent not added, adding it
+/// and Restart Fresh; once it's added, Resume too.
+#[test]
+fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back() {
+    use factory_github::WorkQueueItem;
+    use factory_workflows::{
+        AgentStepRef, HeldRunRecord, HeldStep, StepAgent, WorkflowTriggersDef,
+    };
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let project = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let claude = AgentProviderId::from_static("claude");
+    let mut queue = ProjectWorkQueue::empty("web");
+    queue.items.push(WorkQueueItem {
+        issue_number: 7,
+        title: "Fix the login page".to_owned(),
+        description: String::new(),
+        label: "bug".to_owned(),
+        workflow_name: "Fix issue".to_owned(),
+        matched_rule: String::new(),
+        stage: WorkQueueStage::InProgress,
+        run_number: Some(3),
+        status_text: "Run #3 frozen".to_owned(),
+        agent_provider: None,
+        issue_url: String::new(),
+    });
+    db.save_project_work_queue(project.id, &queue).unwrap();
+    let mut view = WorkflowRunViewData::empty("web", "Fix issue");
+    view.run_number = 3;
+    view.execution_state = RunExecutionState::Frozen;
+    db.save_workflow_run(&PersistedWorkflowRun {
+        id: "run-held".to_owned(),
+        project_id: project.id,
+        project_name: "web".to_owned(),
+        workflow_id: "fix-issue".to_owned(),
+        workflow_name: "Fix issue".to_owned(),
+        run_number: 3,
+        status: RunExecutionState::Frozen,
+        provider: "Claude".to_owned(),
+        issue_number: Some(7),
+        branch_name: String::new(),
+        total_tokens: 0,
+        total_cost_micros: 0,
+        duration_ms: 0,
+        summary: "Frozen before step 'Plan': Claude isn't added in Settings \u{203a} Providers"
+            .to_owned(),
+        view,
+        started_at: 10,
+        finished_at: Some(10),
+    })
+    .unwrap();
+    db.save_workflow_run_hold(
+        "run-held",
+        Some(&HeldRunRecord {
+            task: "Fix the login page".to_owned(),
+            issue_number: Some(7),
+            workflow: WorkflowDef {
+                id: "fix-issue".to_owned(),
+                name: "Fix issue".to_owned(),
+                description: String::new(),
+                draft: false,
+                triggers: WorkflowTriggersDef::default(),
+                inputs: BTreeMap::new(),
+                nodes: Vec::new(),
+                origin: DefinitionOrigin::BuiltIn,
+            },
+            before_step: HeldStep {
+                index: 0,
+                title: "Plan".to_owned(),
+            },
+            ahead: vec![AgentStepRef {
+                step_id: "plan".to_owned(),
+                title: "Plan".to_owned(),
+                agent: StepAgent {
+                    provider: claude.clone(),
+                    model: None,
+                },
+            }],
+            resume: None,
+        }),
+    )
+    .unwrap();
+    drop(db);
+
+    let mut s = state_for(&db_path);
+    let run = s.held.runs.get("run-held").cloned().expect("still held");
+    let item = s
+        .inbox
+        .inbox
+        .pending
+        .iter()
+        .find(|req| req.id == "run-held:run-held")
+        .expect("its Inbox item is filed again");
+    assert_eq!(item.inbox_title, "Run #3 is frozen");
+    assert_eq!(item.status_pill, "Frozen");
+    assert!(matches!(item.body, AttentionRequestBody::RunHeld(_)));
+    let queued = s.queues.work_queues["web"].item(7).unwrap();
+    assert_eq!(queued.stage, WorkQueueStage::InProgress);
+    assert_eq!(queued.run_number, Some(3));
+
+    // Claude isn't added: nothing goes on until it is, or the run starts again.
+    let banner = run.banner(&s.core);
+    assert_eq!(banner.state, RunExecutionState::Frozen);
+    assert_eq!(
+        banner.message,
+        "Stopped before step 'Plan': Claude isn't added in Settings \u{203a} Providers. Add it to resume, or restart fresh."
+    );
+    assert_eq!(
+        banner.action,
+        Some(ChatLockAction::AddAgent(claude.clone()))
+    );
+    assert!(!banner.can_resume);
+    assert!(banner.offers_restart_fresh);
+    // A run started now would be told Claude can't run a step.
+    let holds = s.core.agent_holds(&[StepAgent {
+        provider: claude.clone(),
+        model: None,
+    }]);
+    assert_eq!(holds.len(), 1);
+    assert!(!holds.values().next().unwrap().needs_sign_in);
+
+    // Added, it can go on from the step it stopped before (the module host hasn't started in a
+    // unit test, so nothing is held for a module's sake).
+    s.core.preferences.add_agent_account(&claude);
+    let banner = run.banner(&s.core);
+    assert!(banner.can_resume);
+    assert!(banner.offers_restart_fresh);
+    assert_eq!(banner.action, None);
+    assert_eq!(
+        banner.message,
+        "Everything this run needs is reachable again. Resume to start it, or restart it fresh."
+    );
+}
+
 #[test]
 fn overlapping_runs_get_distinct_run_numbers() {
     // A project path no other test uses, since the registry is process-wide.
@@ -1370,8 +1511,11 @@ fn demo_mode_waits_for_this_bruks_runs_and_chat_replies() {
             default_provider: "Claude".to_owned(),
             started_at: 1,
             started: std::time::Instant::now(),
+            earlier_ms: 0,
             tokens: 0,
         },
+        access: factory_runner::RunAccess::new(),
+        agents: Vec::new(),
     };
     let (ours, theirs) = ("run-demo-wait-ours", "run-demo-wait-theirs");
     let (replying, deleted, elsewhere) = (

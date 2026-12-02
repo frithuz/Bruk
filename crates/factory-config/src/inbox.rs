@@ -171,6 +171,19 @@ pub enum AttentionRequestBody {
     SecretProblem(SecretProblemDetail),
     /// The agents moved from their CLIs to Bruk's agent modules (shown once, after the update).
     AgentsMoved(AgentsMovedDetail),
+    /// A workflow run stopped before a step whose agent or model can't be reached (BRUK-105).
+    RunHeld(RunHeldDetail),
+}
+
+/// A workflow run held before a step: frozen, or waiting for its agent to be signed in again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunHeldDetail {
+    /// The run's id, as its record has it.
+    pub run_id: String,
+    /// What it is held as: `"Frozen"` or `"Needs sign-in"`.
+    pub state_label: String,
+    /// Why, naming the step it stopped before and what can't be reached.
+    pub message: String,
 }
 
 /// An MCP server that didn't reach an agent, with what to do about it.
@@ -324,6 +337,7 @@ impl AttentionRequest {
                     detail.problem.fix.button_label().unwrap_or("Dismiss")
                 }
                 AttentionRequestBody::AgentsMoved(_) => "Open Settings",
+                AttentionRequestBody::RunHeld(_) => "Open Run",
                 _ => "Fix…",
             },
         }

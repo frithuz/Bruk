@@ -92,6 +92,22 @@ pub enum RunOutcomeDot {
     NoneYet,
 }
 
+impl RunOutcomeDot {
+    /// The dot of a run that is or ended in `state`: a run held before a step still waits.
+    pub fn of(state: crate::RunExecutionState) -> Self {
+        use crate::RunExecutionState as State;
+        match state {
+            State::Succeeded => Self::Succeeded,
+            State::Failed | State::Stopped => Self::FailedOrStopped,
+            State::Running
+            | State::Paused
+            | State::NeedsApproval
+            | State::Frozen
+            | State::NeedsSignIn => Self::RunningOrWaiting,
+        }
+    }
+}
+
 /// Visual tone for the `Now` column in the workflows table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -109,6 +125,10 @@ pub enum RecentRunStatus {
     NeedsYou,
     Done,
     Failed,
+    /// Stopped before a step whose agent or model can't be reached (BRUK-105).
+    Frozen,
+    /// Stopped before a step whose agent needs signing in again.
+    NeedsSignIn,
 }
 
 impl RecentRunStatus {
@@ -118,6 +138,21 @@ impl RecentRunStatus {
             Self::NeedsYou => "Needs you",
             Self::Done => "Done",
             Self::Failed => "Failed",
+            Self::Frozen => "Frozen",
+            Self::NeedsSignIn => "Needs sign-in",
+        }
+    }
+
+    /// How a run that is or ended in `state` shows among a workflow's recent runs.
+    pub fn of(state: crate::RunExecutionState) -> Self {
+        use crate::RunExecutionState as State;
+        match state {
+            State::Succeeded => Self::Done,
+            State::Failed | State::Stopped => Self::Failed,
+            State::NeedsApproval => Self::NeedsYou,
+            State::Running | State::Paused => Self::Running,
+            State::Frozen => Self::Frozen,
+            State::NeedsSignIn => Self::NeedsSignIn,
         }
     }
 }

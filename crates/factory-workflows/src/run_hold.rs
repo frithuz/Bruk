@@ -1,0 +1,402 @@
+//! What a workflow run needs from its agents to go on, and where it stopped when one of them can't
+//! be reached (BRUK-105).
+//!
+//! A run stops before its next step, rather than failing at the step, as soon as a step it could
+//! still reach uses an agent or model that can't be reached: every step ahead counts, those behind
+//! conditions and in loops included, since nothing tells beforehand which of them won't run.
+//! [`agent_steps`] lists them, with the agent and model each runs with. A run held that way keeps
+//! a [`HeldRunRecord`]: the workflow it ran, the steps still ahead, and, once it had started, the
+//! [`RunResume`] it goes on from.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use factory_types::{AgentProviderId, LoopExhaustedAction};
+use serde::{Deserialize, Serialize};
+
+use crate::definitions::{
+    AgentTaskStepDef, BrukCatalog, LoopNodeDef, WorkflowDef, WorkflowNodeDef,
+};
+use crate::step_context::{TemplateContext, step_provider_and_model};
+
+/// The agent and model an agent step runs with, as the step, its agent definition and the
+/// project's settings resolve them. `None` for the model leaves it to the agent.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct StepAgent {
+    pub provider: AgentProviderId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// An agent step a run could still reach, with the agent and model it runs with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStepRef {
+    pub step_id: String,
+    pub title: String,
+    pub agent: StepAgent,
+}
+
+/// What resolves an agent step's agent and model besides the step: the catalog its agent
+/// definition comes from, and the project's default agent and model override.
+#[derive(Debug, Clone, Copy)]
+pub struct StepAgentDefaults<'a> {
+    pub catalog: &'a BrukCatalog,
+    pub default_provider: &'a AgentProviderId,
+    pub model_override: Option<&'a str>,
+}
+
+impl StepAgentDefaults<'_> {
+    /// The agent and model `step` runs with. `None` when its agent definition isn't in the
+    /// catalog: the step fails saying so, whatever its agent.
+    pub fn agent_of(&self, step: &AgentTaskStepDef) -> Option<StepAgent> {
+        let agent = match step
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(reference) => Some(self.catalog.resolve_agent(reference).ok()?),
+            None => None,
+        };
+        let (provider, model) = step_provider_and_model(
+            step,
+            agent.as_ref(),
+            self.default_provider.clone(),
+            self.model_override,
+        );
+        Some(StepAgent { provider, model })
+    }
+
+    /// The agent step `step` is, when it is one.
+    pub fn agent_step(&self, step: &AgentTaskStepDef) -> Option<AgentStepRef> {
+        Some(AgentStepRef {
+            step_id: step.id.clone(),
+            title: step.name.clone(),
+            agent: self.agent_of(step)?,
+        })
+    }
+}
+
+/// The agent steps `nodes` could run, in the order they come: the steps of the composites they
+/// use, and of their loops, with the fallback step of a loop that goes to it once it runs out of
+/// attempts. A composite that uses itself isn't looked into again.
+pub fn agent_steps(
+    nodes: &[WorkflowNodeDef],
+    defaults: StepAgentDefaults<'_>,
+) -> Vec<AgentStepRef> {
+    let mut out = Vec::new();
+    collect_agent_steps(nodes, defaults, &mut Vec::new(), &mut out);
+    out
+}
+
+fn collect_agent_steps(
+    nodes: &[WorkflowNodeDef],
+    defaults: StepAgentDefaults<'_>,
+    composite_stack: &mut Vec<String>,
+    out: &mut Vec<AgentStepRef>,
+) {
+    for node in nodes {
+        collect_node_agent_steps(node, defaults, composite_stack, out);
+    }
+}
+
+fn collect_node_agent_steps(
+    node: &WorkflowNodeDef,
+    defaults: StepAgentDefaults<'_>,
+    composite_stack: &mut Vec<String>,
+    out: &mut Vec<AgentStepRef>,
+) {
+    match node {
+        WorkflowNodeDef::AgentTask(step) => out.extend(defaults.agent_step(step)),
+        WorkflowNodeDef::Loop(lp) => {
+            collect_agent_steps(&lp.steps, defaults, composite_stack, out);
+            if let Some(fallback) = loop_fallback(lp) {
+                collect_node_agent_steps(fallback, defaults, composite_stack, out);
+            }
+        }
+        WorkflowNodeDef::Composite(step) => {
+            let Some(comp) = defaults.catalog.resolve_composite(&step.uses) else {
+                return;
+            };
+            let id = comp.canonical_id();
+            if composite_stack.contains(&id) {
+                return;
+            }
+            composite_stack.push(id);
+            collect_agent_steps(&comp.nodes, defaults, composite_stack, out);
+            composite_stack.pop();
+        }
+        WorkflowNodeDef::ShellCommand(_)
+        | WorkflowNodeDef::ApprovalGate(_)
+        | WorkflowNodeDef::CommentOnIssue(_)
+        | WorkflowNodeDef::SetIssueStatus(_)
+        | WorkflowNodeDef::OpenPullRequest(_)
+        | WorkflowNodeDef::Condition(_)
+        | WorkflowNodeDef::ModuleStep(_) => {}
+    }
+}
+
+/// The step a loop goes to once it runs out of attempts, if it goes to one.
+pub fn loop_fallback(lp: &LoopNodeDef) -> Option<&WorkflowNodeDef> {
+    match lp.on_exhausted {
+        LoopExhaustedAction::GoToFallbackStep => lp.fallback.as_deref(),
+        LoopExhaustedAction::FailRun
+        | LoopExhaustedAction::AskApproval
+        | LoopExhaustedAction::ContinueNext => None,
+    }
+}
+
+/// The step a held run stopped before, as its run view numbers it from 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldStep {
+    pub index: usize,
+    pub title: String,
+}
+
+/// What a run held before a step keeps, to go on from there or start again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldRunRecord {
+    /// What the run was started for: an issue's title, or the task as the person wrote it.
+    pub task: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_number: Option<u32>,
+    /// The workflow as the run started it, which it goes on with.
+    pub workflow: WorkflowDef,
+    /// The step the run stopped before.
+    pub before_step: HeldStep,
+    /// The agent steps the run could still reach when it stopped, which have to be reachable
+    /// for it to go on.
+    pub ahead: Vec<AgentStepRef>,
+    /// Where the run goes on from; `None` for a run held before it started, which Resume starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<RunResume>,
+}
+
+/// Where a run that stopped before a step goes on from: its checkout, its place in its workflow,
+/// what its steps gave, and what it has used so far.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunResume {
+    /// The run's working directory: its worktree, or the project's checkout.
+    pub working_dir: PathBuf,
+    pub branch_name: String,
+    pub is_isolated_worktree: bool,
+    /// What the run's diff is taken against: the commit and working tree snapshot its working
+    /// directory had when it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_base_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_base_snapshot: Option<String>,
+    /// Its place in its workflow, outermost first.
+    pub frames: Vec<ResumeFrame>,
+    /// What the run's own steps render with: its inputs and its steps' outputs.
+    pub template: TemplateContext,
+    /// The number, from 0, its run view gives the next step that runs.
+    pub next_step_index: usize,
+    pub total_tokens: u64,
+    /// What the run has cost, in millionths of a dollar.
+    pub total_cost_micros: u64,
+    pub cost_is_estimate: bool,
+    pub estimated_cost_micros: u64,
+    /// The user let the run go past its budget, so it doesn't wait there again.
+    pub went_past_budget: bool,
+    /// How long the run had run, in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+/// One level of where a run stopped in its workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResumeFrame {
+    /// In a list of steps (the workflow's or a composite's), before or inside its step `next`
+    /// (from 0).
+    Steps { next: usize },
+    /// Inside a composite step, whose steps render with `template`.
+    Composite { template: TemplateContext },
+    /// Inside a loop, in its attempt `attempt` (from 1), before or inside its step `next` (from
+    /// 0), with what the attempt's earlier steps gave.
+    Loop {
+        attempt: u32,
+        next: usize,
+        outputs: BTreeMap<String, String>,
+        last: LoopStepCapture,
+    },
+    /// Inside a loop that ran out of attempts, before or inside its fallback step.
+    LoopFallback,
+}
+
+/// What the last step a loop ran gave, which decides whether the loop is done.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoopStepCapture {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub output: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog_with(
+        yaml_workflow: &str,
+        composites: &[(&str, &str)],
+    ) -> (BrukCatalog, WorkflowDef) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let bruk = root.join(crate::definitions::BRUK_CONFIG_DIR);
+        let wf_dir = bruk.join(crate::definitions::BRUK_WORKFLOWS_SUBDIR);
+        std::fs::create_dir_all(&wf_dir).unwrap();
+        std::fs::write(wf_dir.join("wf.yaml"), yaml_workflow).unwrap();
+        let comp_dir = bruk.join(crate::definitions::BRUK_COMPOSITES_SUBDIR);
+        std::fs::create_dir_all(&comp_dir).unwrap();
+        for (name, yaml) in composites {
+            std::fs::write(comp_dir.join(format!("{name}.yaml")), yaml).unwrap();
+        }
+        let catalog = BrukCatalog::load_for_project(root);
+        let workflow = catalog
+            .resolve_workflow("wf")
+            .cloned()
+            .unwrap_or_else(|| panic!("workflow loads: {:?}", catalog.load_diagnostics));
+        (catalog, workflow)
+    }
+
+    #[test]
+    fn every_agent_step_a_run_could_reach_counts_loops_fallbacks_and_composites_included() {
+        let (catalog, workflow) = catalog_with(
+            "id: wf
+name: Wf
+nodes:
+  - kind: shell_command
+    id: build
+    name: Build
+    command: make
+  - kind: agent_task
+    id: plan
+    name: Plan
+    provider: codex
+    model: gpt-5
+  - kind: loop
+    id: fix
+    name: Fix
+    on_exhausted: go_to_fallback_step
+    fallback:
+      kind: agent_task
+      id: rescue
+      name: Rescue
+    steps:
+      - kind: agent_task
+        id: patch
+        name: Patch
+  - kind: composite
+    id: review
+    name: Review
+    uses: review-pair
+",
+            &[(
+                "review-pair",
+                "id: review-pair
+name: Review pair
+nodes:
+  - kind: agent_task
+    id: look
+    name: Look
+    model: claude-opus
+  - kind: composite
+    id: again
+    name: Again
+    uses: review-pair
+",
+            )],
+        );
+        let claude = AgentProviderId::from_static("claude");
+        let defaults = StepAgentDefaults {
+            catalog: &catalog,
+            default_provider: &claude,
+            model_override: Some("claude-default"),
+        };
+        let steps = agent_steps(&workflow.nodes, defaults);
+        let seen: Vec<(&str, &str, Option<&str>)> = steps
+            .iter()
+            .map(|step| {
+                (
+                    step.step_id.as_str(),
+                    step.agent.provider.as_str(),
+                    step.agent.model.as_deref(),
+                )
+            })
+            .collect();
+        // The composite that uses itself is looked into once.
+        assert_eq!(
+            seen,
+            [
+                ("plan", "codex", Some("gpt-5")),
+                ("patch", "claude", Some("claude-default")),
+                ("rescue", "claude", Some("claude-default")),
+                ("look", "claude", Some("claude-opus")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_held_run_record_reads_back_as_it_was_saved() {
+        let (_, workflow) = catalog_with(
+            "id: wf\nname: Wf\nnodes:\n  - kind: agent_task\n    id: plan\n    name: Plan\n",
+            &[],
+        );
+        let mut template = TemplateContext::default();
+        template
+            .inputs
+            .insert("prompt".to_owned(), "Fix it".to_owned());
+        template
+            .step_outputs
+            .insert("build.output".to_owned(), "ok".to_owned());
+        let record = HeldRunRecord {
+            task: "Fix it".to_owned(),
+            issue_number: Some(7),
+            workflow,
+            before_step: HeldStep {
+                index: 1,
+                title: "Plan".to_owned(),
+            },
+            ahead: vec![AgentStepRef {
+                step_id: "plan".to_owned(),
+                title: "Plan".to_owned(),
+                agent: StepAgent {
+                    provider: AgentProviderId::from_static("claude"),
+                    model: None,
+                },
+            }],
+            resume: Some(RunResume {
+                working_dir: PathBuf::from("/tmp/run/worktree"),
+                branch_name: "bruk/run-1".to_owned(),
+                is_isolated_worktree: true,
+                diff_base_commit: Some("abc".to_owned()),
+                diff_base_snapshot: None,
+                frames: vec![
+                    ResumeFrame::Steps { next: 2 },
+                    ResumeFrame::Loop {
+                        attempt: 2,
+                        next: 1,
+                        outputs: BTreeMap::from([("patch.status".to_owned(), "ok".to_owned())]),
+                        last: LoopStepCapture::default(),
+                    },
+                ],
+                template,
+                next_step_index: 3,
+                total_tokens: 120,
+                total_cost_micros: 5_000,
+                cost_is_estimate: true,
+                estimated_cost_micros: 5_000,
+                went_past_budget: false,
+                elapsed_ms: 900,
+            }),
+        };
+        let saved = serde_json::to_string(&record).unwrap();
+        let read: HeldRunRecord = serde_json::from_str(&saved).unwrap();
+        // Where the workflow's file is isn't saved with it.
+        let mut expected = record;
+        expected.workflow.origin = read.workflow.origin.clone();
+        assert_eq!(read, expected);
+    }
+}

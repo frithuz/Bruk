@@ -22,8 +22,8 @@ use factory_storage::{
 use factory_types::{Project, ProjectId, default_provider};
 use factory_workflows::{
     BrukCatalog, FactoryState, ProjectWorkflowsOverview, RecentRunStatus, RunDetailTab,
-    RunExecutionState, RunOutcomeDot, WorkflowEditorDocument, WorkflowRecentRun,
-    WorkflowRunViewData, WorkflowsFilter, WorkflowsSort, sync_project_workflows_from_catalog,
+    RunOutcomeDot, WorkflowEditorDocument, WorkflowRecentRun, WorkflowRunViewData, WorkflowsFilter,
+    WorkflowsSort, sync_project_workflows_from_catalog,
 };
 
 use crate::chats::{Chats, load_chat_sessions};
@@ -35,6 +35,7 @@ use crate::machines::MachinesPage;
 use crate::preferences::{PreferencesWindow, default_selected_provider_id};
 use crate::project_settings::{ProjectSettingsState, apply_project_settings_to_queue};
 use crate::projects::ProjectForms;
+use crate::runs::hold::{HeldRuns, file_held_run_items};
 use crate::runs::registry::runner_registry;
 use crate::runs::view::RunViews;
 use crate::secrets::Secrets;
@@ -451,6 +452,13 @@ impl AppState {
             expanded_projects.insert(pid);
         }
 
+        // Runs held before a step keep the work queue items they are for in progress (BRUK-105).
+        let held = if demo_mode || using_sample_projects {
+            HeldRuns::default()
+        } else {
+            HeldRuns::load(db.as_ref())
+        };
+
         let mut work_queues = BTreeMap::new();
         let mut catalogs = BTreeMap::new();
         let mut workflows_overviews = BTreeMap::new();
@@ -547,7 +555,7 @@ impl AppState {
                         });
                     // Items left In progress by a run that isn't going any more (Bruk quit during
                     // it) go back to Ready for agents instead of holding a slot forever.
-                    let running: BTreeSet<u32> = runner_registry()
+                    let mut running: BTreeSet<u32> = runner_registry()
                         .lock()
                         .map(|reg| {
                             reg.queue_items
@@ -557,6 +565,7 @@ impl AppState {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    running.extend(held.queue_issues(&project.name));
                     queue.requeue_interrupted_runs(|issue| running.contains(&issue));
                     if !settings.github_repo.trim().is_empty()
                         || !settings.intake_filters.is_empty()
@@ -666,15 +675,7 @@ impl AppState {
                 if let Some(overview) = workflows_overviews.get_mut(&run.project_name)
                     && let Some(entry) = overview.workflow_mut(&run.workflow_id)
                 {
-                    let dot = match run.status {
-                        RunExecutionState::Succeeded => RunOutcomeDot::Succeeded,
-                        RunExecutionState::Failed | RunExecutionState::Stopped => {
-                            RunOutcomeDot::FailedOrStopped
-                        }
-                        RunExecutionState::Running
-                        | RunExecutionState::Paused
-                        | RunExecutionState::NeedsApproval => RunOutcomeDot::RunningOrWaiting,
-                    };
+                    let dot = RunOutcomeDot::of(run.status);
                     if entry.last_ten_runs.len() >= 10 {
                         entry.last_ten_runs.remove(0);
                     }
@@ -685,16 +686,7 @@ impl AppState {
                         entry.recent_runs.push(WorkflowRecentRun {
                             run_number: run.run_number,
                             summary: run.summary.clone(),
-                            status: match run.status {
-                                RunExecutionState::Succeeded => RecentRunStatus::Done,
-                                RunExecutionState::Failed | RunExecutionState::Stopped => {
-                                    RecentRunStatus::Failed
-                                }
-                                RunExecutionState::NeedsApproval => RecentRunStatus::NeedsYou,
-                                RunExecutionState::Running | RunExecutionState::Paused => {
-                                    RecentRunStatus::Running
-                                }
-                            },
+                            status: RecentRunStatus::of(run.status),
                         });
                     }
                 }
@@ -910,8 +902,10 @@ impl AppState {
                 secrets_prefill_name: None,
                 secrets_prefill_scope: None,
             },
+            held,
         };
         app.inbox.file_agents_moved_notice(&app.core);
+        file_held_run_items(&mut app.inbox, &app.held);
         for (project_name, problem) in startup_secret_problems {
             let _ = app.inbox.file_secret_problem(
                 McpProblemContext {

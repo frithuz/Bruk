@@ -111,8 +111,9 @@ fn stop_runs_for_quit() -> usize {
                     view.run_number = record.run_number;
                     view
                 });
-                let duration_ms =
-                    u64::try_from(record.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let duration_ms = record.earlier_ms.saturating_add(
+                    u64::try_from(record.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                );
                 record.interrupted_by_quit(run_id, view, duration_ms, now)
             })
             .collect()

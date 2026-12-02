@@ -1264,22 +1264,47 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                                 ),
                         )
                         .child(
-                            text(move || {
-                                store::workflows_overview_for_project(id)
-                                    .workflows
-                                    .len()
-                                    .to_string()
-                            })
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .tabular_nums()
-                            .text_color(move || {
-                                if is_workflows_active() {
-                                    palette::nav_active_fg()
-                                } else {
-                                    palette::text_muted()
-                                }
-                            }),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                // Runs held before a step (BRUK-105), as visibly as they are
+                                // anywhere else.
+                                .child(dynamic(move || {
+                                    let Some((state, count)) = store::held_runs_for_project(id)
+                                    else {
+                                        return view().into_element();
+                                    };
+                                    text(format!("{count} {}", state.label().to_lowercase()))
+                                        .test_id(&format!("sidebar-workflows-{id}-held"))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .tabular_nums()
+                                        .text_color(if is_workflows_active() {
+                                            palette::nav_active_fg()
+                                        } else {
+                                            palette::pill_warning_text()
+                                        })
+                                        .into_element()
+                                }))
+                                .child(
+                                    text(move || {
+                                        store::workflows_overview_for_project(id)
+                                            .workflows
+                                            .len()
+                                            .to_string()
+                                    })
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .tabular_nums()
+                                    .text_color(move || {
+                                        if is_workflows_active() {
+                                            palette::nav_active_fg()
+                                        } else {
+                                            palette::text_muted()
+                                        }
+                                    }),
+                                ),
                         ),
                 )
         })
@@ -1306,8 +1331,25 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                         RunExecutionState::Running | RunExecutionState::Paused
                     );
 
+                let held = store::held_runs_for_workflow(id, &wf.name);
                 let trailing: AnyElement = if show_running_ring {
                     icons::status_running(palette::nav_active_fg()).into_element()
+                } else if let Some((state, count)) = held {
+                    // Runs held before a step (BRUK-105), as visibly as a failed one.
+                    text(if count == 1 {
+                        state.label().to_owned()
+                    } else {
+                        format!("{count} {}", state.label().to_lowercase())
+                    })
+                    .test_id(&format!("{wf_test_id}-held"))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if is_active {
+                        palette::nav_active_fg()
+                    } else {
+                        palette::pill_warning_text()
+                    })
+                    .into_element()
                 } else if wf.has_failed_run {
                     text("Failed")
                         .text_size(px(10.5))
@@ -1607,7 +1649,10 @@ fn run_footer_summary() -> impl IntoElement {
             RunExecutionState::Running | RunExecutionState::Succeeded => {
                 palette::provider_dot_green()
             }
-            RunExecutionState::Paused | RunExecutionState::NeedsApproval => palette::review_amber(),
+            RunExecutionState::Paused
+            | RunExecutionState::NeedsApproval
+            | RunExecutionState::Frozen
+            | RunExecutionState::NeedsSignIn => palette::review_amber(),
             RunExecutionState::Failed | RunExecutionState::Stopped => palette::destructive_text(),
         };
         view()

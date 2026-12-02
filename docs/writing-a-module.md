@@ -186,8 +186,8 @@ can be turned on.
 People can turn any module off in Preferences › Modules, where Bruk lists each module with its
 version, description, the capabilities it asks for and what it contributes. A module that is off
 is still checked as far as its manifest when Bruk starts, but isn't initialised, and contributes
-nothing: its agents can't run (a step that asks for one says the module is off, and a chat with
-one is frozen until the module is back on) and leave Preferences › Providers and a new chat's
+nothing: its agents can't run (a run with a step ahead that asks for one stops before its next
+step, and a chat with one is frozen, until the module is back on) and leave Preferences › Providers and a new chat's
 agent picker, its settings pane isn't shown, its
 definitions aren't in any project's catalog, its step types aren't in the palette, and its
 commands, menu items, toolbar items and status bar items (and so its views) leave the window.
@@ -399,12 +399,13 @@ settings change), off the UI thread, and ignores answers that come back after a 
 can run probes. The models fill the agent's model pickers, and what the call found is saved for
 the agent's row in Preferences › Providers.
 
-What the last call found also decides whether chats with the agent take messages. While it says
-the agent isn't installed (or is installing, or failed to install) or `AuthStatus::SignedOut`,
-those chats need sign-in and send nothing until a later call finds the agent ready;
-`AuthStatus::Unknown` leaves them alone. Once the models list isn't empty, a chat on a model
-that isn't in it is frozen, so list every model the agent takes, or none: an empty list leaves
-every model unknown rather than gone.
+What the last call found also decides whether chats with the agent take messages, and whether
+workflow runs with a step ahead that uses it go on. While it says the agent isn't installed (or
+is installing, or failed to install) or `AuthStatus::SignedOut`, those chats need sign-in and
+send nothing, and those runs stop before their next step, until a later call finds the agent
+ready; `AuthStatus::Unknown` leaves them alone. Once the models list isn't empty, a chat or a
+step on a model that isn't in it is frozen, so list every model the agent takes, or none: an
+empty list leaves every model unknown rather than gone.
 
 When the agent isn't installed and the module can install it, return
 `InstallStatus::NotInstalled` with a `DownloadPreview`: what will be downloaded, from where, how
@@ -1526,7 +1527,7 @@ small expression, or built:
 | `has_selected_project` | A project is selected in the sidebar. |
 | `has_run` | The window shows a run. |
 | `view == "…"` | The window shows that page: `dashboard`, `inbox`, `machines`, `work_queue`, `workflows`, `workflow_editor`, `workflow_run`, `project_settings`, `register_project`, `chat` or `workspace` (`View`). |
-| `run_state == "…"` | The run the window shows is `running`, `paused`, `needs_approval`, `succeeded`, `failed` or `stopped` (`RunState`). Without a run, no `run_state == …` holds. |
+| `run_state == "…"` | The run the window shows is `running`, `paused`, `needs_approval`, `succeeded`, `failed` or `stopped`, or, since API 0.3, `frozen` or `needs_sign_in`: stopped before its next step because an agent or model a step ahead uses can't be reached, or needs signing in again (`RunState`). Without a run, no `run_state == …` holds. |
 
 Join them with `!`, `&&` and `||` (in that order of precedence) and parentheses, and compare with
 `==` or `!=`:

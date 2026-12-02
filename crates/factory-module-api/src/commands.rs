@@ -344,16 +344,24 @@ pub enum RunState {
     Succeeded,
     Failed,
     Stopped,
+    /// Stopped before its next step because an agent or model a step it could still reach uses
+    /// can't be reached; it goes on from there once everything is reachable again. Since API 0.3.
+    Frozen,
+    /// Stopped before its next step, as [`RunState::Frozen`], until the agent of a step it could
+    /// still reach is signed in again. Since API 0.3.
+    NeedsSignIn,
 }
 
 impl RunState {
-    pub const ALL: [RunState; 6] = [
+    pub const ALL: [RunState; 8] = [
         RunState::Running,
         RunState::Paused,
         RunState::NeedsApproval,
         RunState::Succeeded,
         RunState::Failed,
         RunState::Stopped,
+        RunState::Frozen,
+        RunState::NeedsSignIn,
     ];
 
     /// The state's name in a [`When`] (`"needs_approval"`).
@@ -365,6 +373,8 @@ impl RunState {
             RunState::Succeeded => "succeeded",
             RunState::Failed => "failed",
             RunState::Stopped => "stopped",
+            RunState::Frozen => "frozen",
+            RunState::NeedsSignIn => "needs_sign_in",
         }
     }
 }

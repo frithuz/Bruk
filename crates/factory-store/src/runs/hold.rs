@@ -1,0 +1,797 @@
+//! Workflow runs held before a step (BRUK-105): frozen, because a step they could still reach
+//! uses an agent or model that can't be reached, or waiting for that step's agent to be signed in
+//! (or installed) again.
+//!
+//! A run stops before its next step as soon as a step it could still reach can't run, instead of
+//! failing when it gets there: the runner looks before each step at which agents and models can't
+//! run ([`factory_runner::RunAccess`]), which [`watch_run_access`] keeps up to date for every run
+//! still going, from the same reading of Bruk's settings a chat is frozen by
+//! ([`Core::chat_lock`]). A run that would stop before its first step doesn't start at all.
+//!
+//! A held run keeps its finished steps, their outputs and its worktree, saved with its record
+//! ([`HeldRunRecord`]), and shows in the run view (naming the step it stopped before and what
+//! can't be reached), among its workflow's recent runs, in the sidebar and in an Inbox item. It
+//! doesn't go on by itself: once everything it needs is reachable again, Resume goes on from the
+//! step it stopped before. Restart Fresh starts a new run of the same workflow for the same issue
+//! (or task) and stops this one; Stop Run ends it. While an agent it needs is signed out, only
+//! signing in (and Stop Run) is offered. While Bruk starts its modules, nothing is held for their
+//! sake: runs wait for them, as they always have.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use factory_config::{AttentionRequest, AttentionRequestBody, AttentionRequestKind, RunHeldDetail};
+use factory_github::QueueRunOutcome;
+use factory_runner::AgentHold;
+use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
+use factory_types::{ProjectId, current_unix_seconds, default_provider};
+use factory_workflows::{
+    AgentStepRef, HeldRunRecord, RecentRunStatus, RunExecutionState, StepAgent, WorkflowRecentRun,
+};
+use nsh_core::prelude::*;
+
+use crate::agent_pages::refresh_agent_module_status;
+use crate::chats::access::{ChatLock, ChatLockAction, FrozenChat, SignInNeeded};
+use crate::inbox::setup::{close_notifications, post_mcp_notifications};
+use crate::inbox::{Inbox, inbox};
+use crate::project_settings::project_settings;
+use crate::runs::cleanup::{RunCheckout, run_worktree_goes};
+use crate::runs::registry::runner_registry;
+use crate::runs::spawn::{clean_up_finished_run_worktree, resume_run, spawn_real_workflow_run};
+use crate::runs::view::{RunViews, run_views};
+use crate::shell::{ActiveView, shell};
+use crate::state::{AppStateMut, Core, core, update_app_state};
+use crate::work_queue::source::spawn_working_label_update;
+use crate::workflows_overview::Workflows;
+
+/// A run held before a step.
+#[derive(Clone, Debug)]
+pub(crate) struct HeldRun {
+    /// Its record as saved: its view, when it started, what it has used so far.
+    pub(crate) saved: PersistedWorkflowRun,
+    /// What it keeps to go on from where it stopped, or to start again.
+    pub(crate) record: HeldRunRecord,
+}
+
+impl HeldRun {
+    /// The first step it could still reach that can't run now, with why, as Bruk's settings say.
+    fn locked_step(&self, core: &Core) -> Option<(AgentStepRef, ChatLock)> {
+        core.first_locked_step(&self.record.ahead)
+    }
+
+    /// What it is held as now: frozen, or needing sign-in, as what keeps it from going on says;
+    /// as it was held, once nothing does.
+    pub(crate) fn live_state(&self, core: &Core) -> RunExecutionState {
+        self.locked_step(core)
+            .map_or(self.saved.status, |(_, lock)| lock_state(&lock))
+    }
+
+    /// What the run view says of it and offers.
+    pub(crate) fn banner(&self, core: &Core) -> HeldRunBanner {
+        let before = &self.record.before_step.title;
+        let started = self.record.resume.is_some();
+        match self.locked_step(core) {
+            None => HeldRunBanner {
+                run_id: self.saved.id.clone(),
+                state: self.saved.status,
+                message: if started {
+                    format!(
+                        "Everything this run needs is reachable again. Resume to go on from step '{before}', or restart it fresh."
+                    )
+                } else {
+                    "Everything this run needs is reachable again. Resume to start it, or restart it fresh."
+                        .to_owned()
+                },
+                action: None,
+                can_resume: true,
+                offers_restart_fresh: true,
+            },
+            Some((step, lock)) => HeldRunBanner {
+                run_id: self.saved.id.clone(),
+                state: lock_state(&lock),
+                message: held_message(before, &step.title, &lock),
+                action: lock.action(),
+                can_resume: false,
+                offers_restart_fresh: lock.offers_start_fresh(),
+            },
+        }
+    }
+
+    /// The agent to check again as the run opens, when what holds it comes from the agent's last
+    /// check (signed out, not installed, a model it no longer listed), which may be out of date.
+    fn agent_to_check_again(&self, core: &Core) -> Option<factory_types::AgentProviderId> {
+        let (_, lock) = self.locked_step(core)?;
+        lock.agent_to_check_again().cloned()
+    }
+
+    /// Its Inbox item.
+    fn attention_request(&self) -> AttentionRequest {
+        let run = &self.saved;
+        let state = run.status.label();
+        let title = format!("Run #{} is {}", run.run_number, state.to_lowercase());
+        let why = run.summary.clone();
+        AttentionRequest {
+            id: held_run_item_id(&run.id),
+            kind: AttentionRequestKind::Setup,
+            agent: self
+                .record
+                .ahead
+                .first()
+                .map_or_else(default_provider, |step| step.agent.provider.clone()),
+            project_name: run.project_name.clone(),
+            workflow_name: run.workflow_name.clone(),
+            context_label: run.workflow_name.clone(),
+            run_number: run.run_number,
+            machine_name: "This Mac".to_owned(),
+            inbox_title: title.clone(),
+            inbox_subtitle: why.clone(),
+            menubar_title: format!("{} · {title}", run.project_name),
+            menubar_subtitle: format!("{} #{}", run.workflow_name, run.run_number),
+            waiting_minutes: 0,
+            past_reminder_threshold: false,
+            status_pill: state.to_owned(),
+            why_text: why.clone(),
+            deadline_badge: None,
+            timeout_footer: "Clears once the run is resumed, restarted or stopped.".to_owned(),
+            note_placeholder: String::new(),
+            body: AttentionRequestBody::RunHeld(RunHeldDetail {
+                run_id: run.id.clone(),
+                state_label: state.to_owned(),
+                message: why,
+            }),
+        }
+    }
+}
+
+/// The state a run held for `lock` is in.
+fn lock_state(lock: &ChatLock) -> RunExecutionState {
+    if lock.is_frozen() {
+        RunExecutionState::Frozen
+    } else {
+        RunExecutionState::NeedsSignIn
+    }
+}
+
+/// Why a run held before step `before` can't go on, as step `step` can't run for `lock`, and what
+/// gives it back.
+fn held_message(before: &str, step: &str, lock: &ChatLock) -> String {
+    let cause = lock.cause();
+    let fix = match lock {
+        ChatLock::Frozen(FrozenChat::NotAdded(_)) => "Add it to resume, or restart fresh.",
+        ChatLock::Frozen(FrozenChat::ModuleOff { .. }) => {
+            "Turn the module on to resume, or restart fresh."
+        }
+        ChatLock::Frozen(FrozenChat::NoModule(_)) => {
+            "Preferences \u{203a} Modules says why a module didn't load. Or restart fresh."
+        }
+        ChatLock::Frozen(FrozenChat::ModelGone { .. }) => {
+            "Resume once it offers the model again, or restart fresh with a model it offers."
+        }
+        ChatLock::NeedsSignIn { reason, .. } => match reason {
+            SignInNeeded::SignedOut => {
+                "Sign in on its page in Settings \u{203a} Providers to resume."
+            }
+            SignInNeeded::NotInstalled | SignInNeeded::InstallFailed => {
+                "Install it on its page in Settings \u{203a} Providers to resume."
+            }
+            SignInNeeded::Installing => "This run can resume once it's installed.",
+        },
+    };
+    if step == before {
+        format!("Stopped before step '{before}': {cause}. {fix}")
+    } else {
+        format!("Stopped before step '{before}', since step '{step}' can't run: {cause}. {fix}")
+    }
+}
+
+/// What the run view says of a held run and offers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldRunBanner {
+    pub run_id: String,
+    /// Frozen, or needing sign-in.
+    pub state: RunExecutionState,
+    /// Why it can't go on, naming the step it stopped before and what can't be reached, and what
+    /// gives it back; or that it can.
+    pub message: String,
+    /// What gives it back, besides Resume and Restart Fresh: adding the agent, Preferences ›
+    /// Modules, or the agent's page.
+    pub action: Option<ChatLockAction>,
+    /// Everything it needs is reachable again, so Resume goes on from where it stopped.
+    pub can_resume: bool,
+    /// Restart Fresh is offered: not while an agent it needs is signed out.
+    pub offers_restart_fresh: bool,
+}
+
+/// The runs held before a step, by run id.
+#[derive(Clone, Default)]
+pub(crate) struct HeldRuns {
+    pub(crate) runs: BTreeMap<String, HeldRun>,
+}
+
+/// The signal that holds [`HeldRuns`].
+pub(crate) fn held_runs() -> Signal<HeldRuns> {
+    global::<HeldRuns>()
+}
+
+impl HeldRuns {
+    /// The runs the database at `db` has held before a step.
+    pub(crate) fn load(db: Option<&Arc<Mutex<ProjectDatabase>>>) -> Self {
+        let held = db
+            .and_then(|db| db.lock().ok())
+            .and_then(|db| db.list_held_workflow_runs().ok())
+            .unwrap_or_default();
+        Self {
+            runs: held
+                .into_iter()
+                .map(|(saved, record)| (saved.id.clone(), HeldRun { saved, record }))
+                .collect(),
+        }
+    }
+
+    /// The issues of `project_name`'s work queue held runs are for: their items stay in progress.
+    pub(crate) fn queue_issues(&self, project_name: &str) -> BTreeSet<u32> {
+        self.runs
+            .values()
+            .filter(|run| run.saved.project_name == project_name)
+            .filter_map(|run| run.record.issue_number)
+            .collect()
+    }
+
+    /// The held run that is run `run_number` of `workflow_name` in `project_name`.
+    pub(crate) fn find(
+        &self,
+        project_name: &str,
+        workflow_name: &str,
+        run_number: u32,
+    ) -> Option<&HeldRun> {
+        self.runs.values().find(|run| {
+            run.saved.project_name == project_name
+                && run.saved.workflow_name == workflow_name
+                && run.saved.run_number == run_number
+        })
+    }
+}
+
+impl Core {
+    /// The first of `ahead` whose agent or model can't run a step now, with why.
+    pub(crate) fn first_locked_step(
+        &self,
+        ahead: &[AgentStepRef],
+    ) -> Option<(AgentStepRef, ChatLock)> {
+        ahead.iter().find_map(|step| {
+            self.chat_lock(&step.agent.provider, step.agent.model.as_deref())
+                .map(|lock| (step.clone(), lock))
+        })
+    }
+
+    /// Which of `agents` can't run a step now, and why, as a run looks before each step.
+    pub(crate) fn agent_holds(&self, agents: &[StepAgent]) -> BTreeMap<StepAgent, AgentHold> {
+        agents
+            .iter()
+            .filter_map(|agent| {
+                let lock = self.chat_lock(&agent.provider, agent.model.as_deref())?;
+                Some((
+                    agent.clone(),
+                    AgentHold {
+                        needs_sign_in: !lock.is_frozen(),
+                        cause: lock.cause(),
+                    },
+                ))
+            })
+            .collect()
+    }
+}
+
+/// The id of run `run_id`'s Inbox item while it is held.
+fn held_run_item_id(run_id: &str) -> String {
+    format!("run-held:{run_id}")
+}
+
+impl Inbox {
+    /// Files `run`'s Inbox item, unless it has one, and returns the notification to post for it.
+    pub(crate) fn file_held_run(
+        &mut self,
+        run: &HeldRun,
+    ) -> Option<nsh_core::notifications::Notification> {
+        let req = run.attention_request();
+        if self.inbox.pending.iter().any(|r| r.id == req.id) {
+            return None;
+        }
+        let notification = nsh_core::notifications::Notification::new(
+            req.id.clone(),
+            req.menubar_title.clone(),
+            req.why_text.clone(),
+        );
+        self.inbox.pending.insert(0, req);
+        if self.inbox_selected_id.is_none() {
+            self.inbox_selected_id = self.inbox.default_selected_id();
+        }
+        self.sync_inbox_selection_and_drafts();
+        (self.inbox.notifications_snoozed_minutes.is_none()).then_some(notification)
+    }
+
+    /// Settles run `run_id`'s Inbox item, saying how its hold ended, and returns its id.
+    pub(crate) fn settle_held_run(&mut self, run_id: &str, outcome: &str) -> Option<String> {
+        let answered = self
+            .inbox
+            .settle(&held_run_item_id(run_id), outcome, None)?;
+        self.sync_inbox_selection_and_drafts();
+        Some(answered.id)
+    }
+}
+
+impl RunViews {
+    /// Puts `view` in the run view of its workflow, when that shows run `run_number`.
+    fn replace_shown_run(
+        &mut self,
+        key: &(String, String),
+        run_number: u32,
+        view: &factory_workflows::WorkflowRunViewData,
+    ) {
+        if let Some(shown) = self.workflow_runs_detail.get_mut(key)
+            && shown.run_number == run_number
+        {
+            *shown = view.clone();
+        }
+    }
+
+    /// The held run the run view shows, if it shows one.
+    pub(crate) fn shown_held_run<'h>(&self, held: &'h HeldRuns) -> Option<&'h HeldRun> {
+        let (project, workflow) = &self.active_workflow_run_key;
+        let view = self
+            .workflow_runs_detail
+            .get(&self.active_workflow_run_key)?;
+        if !view.execution_state.is_held() {
+            return None;
+        }
+        held.find(project, workflow, view.run_number)
+    }
+
+    /// The state of a held run the run view shows, as what holds it now says.
+    pub(crate) fn live_held_state(
+        &self,
+        core: &Core,
+        held: &HeldRuns,
+    ) -> Option<RunExecutionState> {
+        self.shown_held_run(held).map(|run| run.live_state(core))
+    }
+}
+
+impl Workflows {
+    /// Shows run `run_number` of workflow `workflow_id` in `project_name` as `status` among the
+    /// workflow's recent runs, adding it if it isn't there.
+    pub(crate) fn note_recent_run(
+        &mut self,
+        project_name: &str,
+        workflow_id: &str,
+        run_number: u32,
+        status: RecentRunStatus,
+        summary: &str,
+    ) {
+        let Some(entry) = self
+            .workflows_overviews
+            .get_mut(project_name)
+            .and_then(|overview| overview.workflow_mut(workflow_id))
+        else {
+            return;
+        };
+        if let Some(recent) = entry
+            .recent_runs
+            .iter_mut()
+            .find(|recent| recent.run_number == run_number)
+        {
+            recent.status = status;
+            recent.summary = summary.to_owned();
+            return;
+        }
+        entry.recent_runs.insert(
+            0,
+            WorkflowRecentRun {
+                run_number,
+                summary: summary.to_owned(),
+                status,
+            },
+        );
+        entry.recent_runs.truncate(5);
+    }
+}
+
+/// Holds run `run` as the runner left it: keeps it, files its Inbox item, marks its work queue
+/// item, and shows it among its workflow's recent runs. Its record is saved already.
+pub(crate) fn hold_run(s: &mut AppStateMut<'_>, run: HeldRun) {
+    let saved = &run.saved;
+    if let Some(issue) = run.record.issue_number
+        && let Some(queue) = s.queues.work_queues.get_mut(&saved.project_name)
+        && queue.mark_item_run_held(issue, saved.run_number, saved.status.label())
+    {
+        s.queues
+            .persist_work_queue_by_name(s.core, &saved.project_name);
+    }
+    s.workflows.note_recent_run(
+        &saved.project_name,
+        &saved.workflow_id,
+        saved.run_number,
+        RecentRunStatus::of(saved.status),
+        &saved.summary,
+    );
+    let notification = s.inbox.file_held_run(&run);
+    post_mcp_notifications(notification.into_iter().collect());
+    log::info!(
+        target: "bruk::workflow",
+        "workflow.run.held run_id={} run_number={} state={:?} before_step={:?} started={}",
+        saved.id,
+        saved.run_number,
+        saved.status,
+        run.record.before_step.title,
+        run.record.resume.is_some()
+    );
+    s.held.runs.insert(saved.id.clone(), run);
+}
+
+/// Files the Inbox items of the runs held when Bruk opened.
+pub(crate) fn file_held_run_items(inbox: &mut Inbox, held: &HeldRuns) {
+    for run in held.runs.values() {
+        let _ = inbox.file_held_run(run);
+    }
+}
+
+/// The held run the run view shows: what it says of it and offers. `None` when it shows no held
+/// run.
+pub fn active_held_run_banner() -> Option<HeldRunBanner> {
+    core().with(|core| {
+        run_views().with(|views| {
+            held_runs().with(|held| views.shown_held_run(held).map(|run| run.banner(core)))
+        })
+    })
+}
+
+/// How many runs of `workflow_name` in project `project_id` are held, and as what: needing
+/// sign-in when any of them does, else frozen. `None` when none is.
+pub fn held_runs_for_workflow(
+    project_id: ProjectId,
+    workflow_name: &str,
+) -> Option<(RunExecutionState, usize)> {
+    held_run_count(project_id, Some(workflow_name))
+}
+
+/// How many runs of project `project_id` are held, and as what, as [`held_runs_for_workflow`]
+/// counts them, for the sidebar's Workflows entry.
+pub fn held_runs_for_project(project_id: ProjectId) -> Option<(RunExecutionState, usize)> {
+    held_run_count(project_id, None)
+}
+
+fn held_run_count(
+    project_id: ProjectId,
+    workflow_name: Option<&str>,
+) -> Option<(RunExecutionState, usize)> {
+    core().with(|core| {
+        let project = core.factory.project(project_id)?.name.clone();
+        held_runs().with(|held| {
+            let states: Vec<RunExecutionState> = held
+                .runs
+                .values()
+                .filter(|run| {
+                    run.saved.project_name == project
+                        && workflow_name.is_none_or(|name| run.saved.workflow_name == name)
+                })
+                .map(|run| run.live_state(core))
+                .collect();
+            let state = if states.contains(&RunExecutionState::NeedsSignIn) {
+                RunExecutionState::NeedsSignIn
+            } else {
+                *states.first()?
+            };
+            Some((state, states.len()))
+        })
+    })
+}
+
+/// Checks again the agents of held run `run_id` when what holds it comes from their last check,
+/// which may be out of date. Called as the run opens.
+pub(crate) fn recheck_held_run_agents(run_id: &str) {
+    let provider = core().with_untracked(|core| {
+        held_runs().with_untracked(|held| held.runs.get(run_id)?.agent_to_check_again(core))
+    });
+    if let Some(provider) = provider {
+        refresh_agent_module_status(&provider);
+    }
+}
+
+/// Checks again the agents of the held run the run view shows, if it shows one.
+pub(crate) fn recheck_shown_held_run_agents() {
+    let run_id = run_views().with_untracked(|views| {
+        held_runs()
+            .with_untracked(|held| views.shown_held_run(held).map(|run| run.saved.id.clone()))
+    });
+    if let Some(run_id) = run_id {
+        recheck_held_run_agents(&run_id);
+    }
+}
+
+/// Opens held run `run_id` in the run view, in place of the run its workflow's run view shows.
+pub fn open_held_run(run_id: &str) {
+    let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
+        return;
+    };
+    let key = (
+        run.saved.project_name.clone(),
+        run.saved.workflow_name.clone(),
+    );
+    batch(|| {
+        core().update(|core| {
+            shell().update(|shell| {
+                run_views().update(|views| {
+                    // A run of the workflow still going keeps its view, in the background.
+                    if let Some(shown_id) = views.workflow_run_slots.get(&key).cloned()
+                        && shown_id != run.saved.id
+                        && let Some(shown) = views.workflow_runs_detail.remove(&key)
+                        && runner_registry()
+                            .lock()
+                            .is_ok_and(|reg| reg.active_runs.contains_key(&shown_id))
+                    {
+                        views.background_run_views.insert(shown_id, shown);
+                    }
+                    views
+                        .workflow_run_slots
+                        .insert(key.clone(), run.saved.id.clone());
+                    views
+                        .workflow_runs_detail
+                        .insert(key.clone(), run.saved.view.clone());
+                    views.active_workflow_run_key = key.clone();
+                    views.workflow_run_selected_step = run.record.before_step.index;
+                    views.workflow_run_tab = factory_workflows::RunDetailTab::Output;
+                    core.selected_project = Some(run.saved.project_id);
+                    shell.expanded_projects.insert(run.saved.project_id);
+                    shell.active_view = ActiveView::WorkflowRun;
+                    shell.status_message = None;
+                })
+            })
+        })
+    });
+    recheck_held_run_agents(run_id);
+}
+
+/// Goes on with held run `run_id` from the step it stopped before (or starts it, if it stopped
+/// before it started), once everything it needs is reachable again.
+pub fn resume_held_run(run_id: &str) {
+    let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
+        return;
+    };
+    let locked = core().with_untracked(|core| run.locked_step(core));
+    if let Some((step, lock)) = locked {
+        let message = held_message(&run.record.before_step.title, &step.title, &lock);
+        shell().update(|shell| shell.status_message = Some(message));
+        return;
+    }
+    let run_number = run.saved.run_number;
+    match resume_run(run) {
+        Ok(()) => {
+            let mut closed = None;
+            batch(|| {
+                held_runs().update(|held| {
+                    held.runs.remove(run_id);
+                });
+                inbox().update(|inbox| closed = inbox.settle_held_run(run_id, "Resumed"));
+                shell().update(|shell| {
+                    shell.status_message = Some(format!("Resumed run #{run_number}"));
+                });
+            });
+            close_notifications(closed.into_iter().collect());
+        }
+        Err(err) => {
+            shell().update(|shell| shell.status_message = Some(err));
+        }
+    }
+}
+
+/// Starts a new run of held run `run_id`'s workflow for the same issue (or with the same task),
+/// and stops the held one, keeping its finished work and its worktree. The new run takes the held
+/// one's place in the work queue.
+pub fn restart_held_run_fresh(run_id: &str) {
+    let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
+        return;
+    };
+    let saved = &run.saved;
+    let started = spawn_real_workflow_run(
+        &saved.project_name,
+        &saved.workflow_id,
+        &run.record.task,
+        run.record.issue_number,
+        true,
+    );
+    let (new_run_id, new_number) = match started {
+        Ok(started) => started,
+        Err(err) => {
+            shell().update(|shell| shell.status_message = Some(err));
+            return;
+        }
+    };
+    log::info!(
+        target: "bruk::workflow",
+        "workflow.run.restart_fresh run_id={run_id} run_number={} new_run_id={new_run_id} new_run_number={new_number}",
+        saved.run_number
+    );
+    // The new run is the work queue item's run now.
+    if let Some(issue) = run.record.issue_number {
+        let moved = crate::work_queue::queues().with_untracked(|queues| {
+            queues
+                .work_queues
+                .get(&saved.project_name)
+                .and_then(|queue| queue.item(issue))
+                .is_some_and(|item| item.run_number == Some(saved.run_number))
+        });
+        if moved {
+            if let Ok(mut reg) = runner_registry().lock() {
+                reg.queue_items
+                    .insert(new_run_id, (saved.project_name.clone(), issue));
+            }
+            core().with_untracked(|core| {
+                crate::work_queue::queues().update(|queues| {
+                    let queue = queues.ensure_queue_mut(core, &saved.project_name);
+                    if let Some(item) = queue
+                        .items
+                        .iter_mut()
+                        .find(|item| item.issue_number == issue)
+                    {
+                        item.run_number = Some(new_number);
+                        item.status_text = format!("Run #{new_number} started");
+                    }
+                    queues.persist_work_queue_by_name(core, &saved.project_name);
+                });
+            });
+        }
+    }
+    let summary = format!(
+        "Stopped '{}': restarted fresh as run #{new_number}",
+        saved.workflow_name
+    );
+    end_held_run(&run, summary, "Restarted fresh", false, false);
+}
+
+/// Ends held run `run_id`: Stop Run on a run that is held. Returns whether it was held.
+pub fn stop_held_run(run_id: &str) -> bool {
+    let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
+        return false;
+    };
+    let summary = format!(
+        "Stopped '{}' while it was {}",
+        run.saved.workflow_name,
+        run.saved.status.label().to_lowercase()
+    );
+    end_held_run(&run, summary, "Stopped run", true, true);
+    true
+}
+
+/// Saves held run `run` as stopped with `summary` and lets it go: its Inbox item settles as
+/// `outcome`, and its view and recent run say so. Its work queue item ends as stopped when
+/// `finishes_queue_item`, and its worktree goes, as a stopped run's does, when `may_clean_up`.
+fn end_held_run(
+    run: &HeldRun,
+    summary: String,
+    outcome: &str,
+    finishes_queue_item: bool,
+    may_clean_up: bool,
+) {
+    let mut saved = run.saved.clone();
+    let run_id = saved.id.clone();
+    saved.view.stop();
+    saved.view.subtitle = summary.clone();
+    saved.status = RunExecutionState::Stopped;
+    saved.summary = summary.clone();
+    saved.finished_at = Some(current_unix_seconds());
+    let issue = run.record.issue_number;
+    let key = (saved.project_name.clone(), saved.workflow_name.clone());
+    let mut closed = None;
+    let mut worktree_goes = false;
+    update_app_state(|s| {
+        if let Some(db) = s.core.db.as_ref()
+            && let Ok(db) = db.lock()
+            && let Err(err) = db.save_workflow_run(&saved)
+        {
+            log::error!(
+                target: "bruk::storage",
+                "db.save_workflow_run_failed run_id={run_id} err={err}"
+            );
+        }
+        s.held.runs.remove(&run_id);
+        s.run_views
+            .replace_shown_run(&key, saved.run_number, &saved.view);
+        closed = s.inbox.settle_held_run(&run_id, outcome);
+        if finishes_queue_item
+            && let Some(issue) = issue
+            && let Some(queue) = s.queues.work_queues.get_mut(&saved.project_name)
+            && queue.finish_item_run(issue, saved.run_number, QueueRunOutcome::Stopped)
+        {
+            s.queues
+                .persist_work_queue_by_name(s.core, &saved.project_name);
+        }
+        s.workflows.note_recent_run(
+            &saved.project_name,
+            &saved.workflow_id,
+            saved.run_number,
+            RecentRunStatus::of(RunExecutionState::Stopped),
+            &summary,
+        );
+        s.dashboard.refresh_dashboard_dataset(s.core, s.chats);
+        s.shell.status_message = Some(summary.clone());
+        worktree_goes = may_clean_up
+            && run_worktree_goes(
+                RunExecutionState::Stopped,
+                s.settings
+                    .project_settings
+                    .get(&saved.project_name)
+                    .is_none_or(|ps| ps.auto_cleanup_worktrees),
+                s.core.preferences.advanced.keep_worktrees_on_failure,
+            );
+    });
+    close_notifications(closed.into_iter().collect());
+    log::info!(
+        target: "bruk::workflow",
+        "workflow.run.held_ended run_id={run_id} run_number={} outcome={outcome:?} worktree_goes={worktree_goes}",
+        saved.run_number
+    );
+    if finishes_queue_item && let Some(issue) = issue {
+        spawn_working_label_update(&saved.project_name, issue, false);
+    }
+    let checkout = run
+        .record
+        .resume
+        .as_ref()
+        .filter(|resume| resume.is_isolated_worktree);
+    if worktree_goes && let Some(resume) = checkout {
+        let project_root = core().with_untracked(|core| {
+            core.factory
+                .project(saved.project_id)
+                .map(|project| (project.root_path.clone(), project.default_branch.clone()))
+        });
+        let base_branch = project_settings().with_untracked(|settings| {
+            settings
+                .project_settings
+                .get(&saved.project_name)
+                .map(|ps| ps.default_branch.trim().to_owned())
+                .filter(|branch| !branch.is_empty())
+        });
+        let ssh_auth_sock = core().with_untracked(|core| {
+            Some(core.preferences.advanced.ssh_auth_sock.trim().to_owned())
+                .filter(|sock| !sock.is_empty())
+        });
+        if let Some((root, default_branch)) = project_root {
+            let checkout = RunCheckout {
+                project_root: root,
+                worktree: resume.working_dir.clone(),
+                branch: resume.branch_name.clone(),
+                base_branch: base_branch.unwrap_or(default_branch),
+            };
+            Owner::detached().run(|| {
+                spawn(async move {
+                    clean_up_finished_run_worktree(&run_id, checkout, ssh_auth_sock).await;
+                });
+            });
+        }
+    }
+}
+
+/// Keeps every run still going told which agents and models can't run a step now, as Bruk's
+/// settings change: agents added and removed, modules turned on and off, agents signing in and
+/// out, and the models they list. A run stops before its next step once one it could still reach
+/// can't (BRUK-105). Call it once, from inside the window.
+pub fn watch_run_access() {
+    effect(move || {
+        // What a run's agents can reach is read from the preferences (the agents added, their last
+        // checks, the models they listed) and the module host's word on their modules.
+        core().with(|core| {
+            let runs: Vec<(factory_runner::RunAccess, Vec<StepAgent>)> = runner_registry()
+                .lock()
+                .map(|reg| {
+                    reg.active_runs
+                        .values()
+                        .map(|run| (run.access.clone(), run.agents.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (access, agents) in runs {
+                access.set(core.agent_holds(&agents));
+            }
+        });
+    });
+}

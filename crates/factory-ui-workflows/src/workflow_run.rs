@@ -64,7 +64,11 @@ pub fn workflow_run_view() -> impl IntoElement {
                                     .pt(px(18.0))
                                     .pb(px(if on_module_tab { 14.0 } else { 16.0 }))
                                     .gap(px(14.0))
-                                    .child(run_header(&run))
+                                    .child(run_header(&run));
+                                if let Some(banner) = store::active_held_run_banner() {
+                                    canvas = canvas.child(held_run_banner(banner));
+                                }
+                                canvas = canvas
                                     .child(step_pipeline_strip(&run, selected_idx))
                                     .child(detail_tab_bar(&run, &active_tab));
 
@@ -100,7 +104,11 @@ pub fn workflow_run_view() -> impl IntoElement {
                     ),
                 )
                 .child(when(
-                    || !store::active_workflow_run().is_empty(),
+                    // A run held before a step has no step to steer.
+                    || {
+                        !store::active_workflow_run_state().is_held()
+                            && !store::active_workflow_run().is_empty()
+                    },
                     move || steering_composer_bar(steer_draft),
                 )),
         )
@@ -193,6 +201,10 @@ fn run_header(run: &WorkflowRunViewData) -> impl IntoElement {
         RunExecutionState::Failed | RunExecutionState::Stopped => {
             (palette::status_error_bg(), palette::destructive_text())
         }
+        // Held before a step, as visibly either way (BRUK-105).
+        RunExecutionState::Frozen | RunExecutionState::NeedsSignIn => {
+            (palette::pill_warning_bg(), palette::pill_warning_text())
+        }
     };
 
     let pill_icon = match run.execution_state {
@@ -200,7 +212,9 @@ fn run_header(run: &WorkflowRunViewData) -> impl IntoElement {
         RunExecutionState::Paused => icons::pause(pill_fg).into_element(),
         RunExecutionState::NeedsApproval => icons::shield_approval(pill_fg).into_element(),
         RunExecutionState::Succeeded => icons::status_merged(pill_fg).into_element(),
-        RunExecutionState::Failed => icons::alert_circle(pill_fg).into_element(),
+        RunExecutionState::Failed | RunExecutionState::Frozen | RunExecutionState::NeedsSignIn => {
+            icons::alert_circle(pill_fg).into_element()
+        }
         RunExecutionState::Stopped => icons::stop_square(pill_fg).into_element(),
     };
 
@@ -220,6 +234,7 @@ fn run_header(run: &WorkflowRunViewData) -> impl IntoElement {
                 )
                 .child(
                     view()
+                        .test_id("wf-run-state-pill")
                         .flex_row()
                         .items_center()
                         .gap(px(5.5))
@@ -241,6 +256,115 @@ fn run_header(run: &WorkflowRunViewData) -> impl IntoElement {
             text(run.subtitle.clone())
                 .text_size(px(12.0))
                 .text_color(palette::text_muted()),
+        )
+}
+
+/// Says why the run is held before a step (BRUK-105): frozen, or needing its agent signed in,
+/// naming the step and what can't be reached. It offers what gives the run back (adding the agent,
+/// Preferences › Modules, or the agent's page), Resume once everything it needs is reachable,
+/// Restart Fresh unless an agent needs signing in, and Stop Run.
+fn held_run_banner(banner: store::HeldRunBanner) -> impl IntoElement {
+    let mut actions = view().flex_row().items_center().gap(px(8.0));
+    if banner.can_resume {
+        let run_id = banner.run_id.clone();
+        actions = actions.child(
+            button()
+                .test_id("wf-held-resume")
+                .accessibility_label("Resume")
+                .on_press(move || store::resume_held_run(&run_id))
+                .px(px(14.0))
+                .py(px(7.0))
+                .rounded(px(7.5))
+                .bg(palette::nav_active_bg())
+                .active(|s| s.opacity(0.85))
+                .child(
+                    text("Resume")
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::nav_active_fg()),
+                ),
+        );
+    }
+    if let Some(action) = banner.action.clone() {
+        let (test_id, label) = match &action {
+            store::ChatLockAction::AddAgent(_) => ("wf-held-add-agent", action.label()),
+            store::ChatLockAction::OpenModules => ("wf-held-open-modules", action.label()),
+            store::ChatLockAction::OpenAgentPage(..) => ("wf-held-open-agent", action.label()),
+        };
+        actions = actions.child(held_banner_button(test_id, label, move || match &action {
+            store::ChatLockAction::AddAgent(provider) => store::add_agent_in_providers(provider),
+            store::ChatLockAction::OpenModules => store::open_modules_preferences(),
+            store::ChatLockAction::OpenAgentPage(provider, _) => store::open_agent_page(provider),
+        }));
+    }
+    if banner.offers_restart_fresh {
+        let run_id = banner.run_id.clone();
+        actions = actions.child(held_banner_button(
+            "wf-held-restart-fresh",
+            "Restart Fresh".to_owned(),
+            move || store::restart_held_run_fresh(&run_id),
+        ));
+    }
+    actions = actions.child(held_banner_button(
+        "wf-held-stop",
+        "Stop Run".to_owned(),
+        store::stop_workflow_run,
+    ));
+    view()
+        .test_id("wf-held-banner")
+        .gap(px(8.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(palette::pill_warning_border())
+        .bg(palette::pill_warning_bg())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(icons::alert_circle(palette::pill_warning_text()))
+                .child(
+                    text(banner.state.label())
+                        .test_id("wf-held-state")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::pill_warning_text()),
+                ),
+        )
+        .child(
+            text(banner.message)
+                .test_id("wf-held-message")
+                .selectable(true)
+                .text_size(px(12.5))
+                .text_color(palette::text_primary()),
+        )
+        .child(actions)
+}
+
+fn held_banner_button(
+    test_id: &str,
+    label: String,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .test_id(test_id)
+        .accessibility_label(label.clone())
+        .on_press(on_press)
+        .px(px(14.0))
+        .py(px(7.0))
+        .rounded(px(7.5))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::control_bg())
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .active(|s| s.opacity(0.85))
+        .child(
+            text(label)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::text_primary()),
         )
 }
 

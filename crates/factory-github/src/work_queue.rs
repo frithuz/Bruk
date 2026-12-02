@@ -1595,6 +1595,23 @@ impl ProjectWorkQueue {
     /// Moves an In progress item on when its workflow run ends: to Done when the run succeeded or
     /// failed (Re-queue Issue runs it again), or back to Ready for agents when it was stopped.
     /// Returns whether the item moved; an item no longer In progress is left alone.
+    /// Marks the item run `run_number` is for while the run is held before a step (BRUK-105): it
+    /// stays in progress, saying so (`"Run #3 frozen"`). Returns whether it marked one.
+    pub fn mark_item_run_held(&mut self, issue_number: u32, run_number: u32, state: &str) -> bool {
+        let Some(item) = self
+            .items
+            .iter_mut()
+            .find(|item| item.issue_number == issue_number)
+        else {
+            return false;
+        };
+        if item.stage != WorkQueueStage::InProgress || item.run_number != Some(run_number) {
+            return false;
+        }
+        item.status_text = format!("Run #{run_number} {}", state.to_lowercase());
+        true
+    }
+
     pub fn finish_item_run(
         &mut self,
         issue_number: u32,

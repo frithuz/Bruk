@@ -14,6 +14,7 @@ use factory_workflows::{
 use nsh_core::prelude::*;
 
 use crate::inbox::inbox;
+use crate::runs::hold::{held_runs, stop_held_run};
 use crate::runs::registry::runner_registry;
 use crate::runs::spawn::resolve_runner_gate_by_id;
 use crate::shell::{ActiveView, Shell, shell};
@@ -135,7 +136,8 @@ impl RunViews {
 
     pub(crate) fn active_workflow_run_clone(&self, core: &Core) -> WorkflowRunViewData {
         let (ref project, ref workflow) = self.active_workflow_run_key;
-        self.workflow_runs_detail
+        let mut view = self
+            .workflow_runs_detail
             .get(&self.active_workflow_run_key)
             .cloned()
             .unwrap_or_else(|| {
@@ -144,12 +146,31 @@ impl RunViews {
                 } else {
                     WorkflowRunViewData::empty(project, workflow)
                 }
-            })
+            });
+        if let Some(state) = self.live_held_state_of_shown(core) {
+            view.execution_state = state;
+        }
+        view
+    }
+
+    /// The state of the held run the run view shows, as what holds it now says: frozen, or
+    /// needing sign-in (BRUK-105).
+    fn live_held_state_of_shown(&self, core: &Core) -> Option<RunExecutionState> {
+        let shown = self
+            .workflow_runs_detail
+            .get(&self.active_workflow_run_key)?;
+        if !shown.execution_state.is_held() {
+            return None;
+        }
+        held_runs().with(|held| self.live_held_state(core, held))
     }
 
     /// The state of the run [`Self::active_workflow_run_clone`] gives, without copying its view.
     pub(crate) fn active_workflow_run_state(&self, core: &Core) -> RunExecutionState {
         let (ref project, ref workflow) = self.active_workflow_run_key;
+        if let Some(state) = self.live_held_state_of_shown(core) {
+            return state;
+        }
         match self.workflow_runs_detail.get(&self.active_workflow_run_key) {
             Some(view) => view.execution_state,
             None if core.demo_mode => {
@@ -193,6 +214,9 @@ impl RunViews {
     /// copying its view.
     pub(crate) fn active_workflow_run_open_state(&self, core: &Core) -> Option<RunExecutionState> {
         let (ref project, ref workflow) = self.active_workflow_run_key;
+        if let Some(state) = self.live_held_state_of_shown(core) {
+            return Some(state);
+        }
         let shown = |view: &WorkflowRunViewData| (!view.is_empty()).then_some(view.execution_state);
         match self.workflow_runs_detail.get(&self.active_workflow_run_key) {
             Some(view) => shown(view),
@@ -303,6 +327,15 @@ pub fn toggle_pause_workflow_run() {
 }
 
 pub fn stop_workflow_run() {
+    // A run held before a step isn't going: stopping it ends it where it stopped (BRUK-105).
+    let held = run_views().with_untracked(|views| {
+        held_runs()
+            .with_untracked(|held| views.shown_held_run(held).map(|run| run.saved.id.clone()))
+    });
+    if let Some(run_id) = held {
+        stop_held_run(&run_id);
+        return;
+    }
     let mut control = None;
     batch(|| {
         core().with_untracked(|core| {

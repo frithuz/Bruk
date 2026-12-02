@@ -191,6 +191,8 @@ fn run_state(state: RunExecutionState) -> RunState {
         RunExecutionState::Succeeded => RunState::Succeeded,
         RunExecutionState::Failed => RunState::Failed,
         RunExecutionState::Stopped => RunState::Stopped,
+        RunExecutionState::Frozen => RunState::Frozen,
+        RunExecutionState::NeedsSignIn => RunState::NeedsSignIn,
     }
 }
 

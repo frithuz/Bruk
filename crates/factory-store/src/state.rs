@@ -22,6 +22,7 @@ use crate::preferences::appearance::apply_appearance_settings;
 use crate::preferences::{PreferencesWindow, preferences_window};
 use crate::project_settings::{ProjectSettingsState, project_settings};
 use crate::projects::{ProjectForms, project_forms};
+use crate::runs::hold::{HeldRuns, held_runs};
 use crate::runs::sweep_old_run_folders_async;
 use crate::runs::view::{RunViews, run_views};
 use crate::secrets::keychain::sweep_secret_tombstones_async;
@@ -91,6 +92,7 @@ pub(crate) struct AppState {
     pub(crate) workflows: Workflows,
     pub(crate) editors: WorkflowEditors,
     pub(crate) secrets: Secrets,
+    pub(crate) held: HeldRuns,
 }
 
 impl AppState {
@@ -113,6 +115,7 @@ impl AppState {
             workflows: &mut self.workflows,
             editors: &mut self.editors,
             secrets: &mut self.secrets,
+            held: &mut self.held,
         }
     }
 
@@ -149,6 +152,7 @@ pub(crate) struct AppStateMut<'a> {
     pub(crate) workflows: &'a mut Workflows,
     pub(crate) editors: &'a mut WorkflowEditors,
     pub(crate) secrets: &'a mut Secrets,
+    pub(crate) held: &'a mut HeldRuns,
 }
 
 impl AppStateMut<'_> {
@@ -169,6 +173,7 @@ impl AppStateMut<'_> {
         *self.workflows = next.workflows;
         *self.editors = next.editors;
         *self.secrets = next.secrets;
+        *self.held = next.held;
     }
 }
 
@@ -207,7 +212,8 @@ pub(crate) fn update_app_state(f: impl FnOnce(&mut AppStateMut<'_>)) {
             settings = project_settings(),
             workflows = workflows(),
             editors = workflow_editors(),
-            secrets = secrets()
+            secrets = secrets(),
+            held = held_runs()
         )
     });
 }
@@ -230,6 +236,7 @@ fn set_app_state(loaded: AppState) {
         workflows().set(loaded.workflows);
         workflow_editors().set(loaded.editors);
         secrets().set(loaded.secrets);
+        held_runs().set(loaded.held);
     });
 }
 

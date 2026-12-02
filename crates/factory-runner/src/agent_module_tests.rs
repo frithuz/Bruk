@@ -46,9 +46,11 @@ use factory_workflows::{
 
 use secrecy::SecretString;
 
+use factory_workflows::run_hold::{HeldStep, ResumeFrame, StepAgent};
+
 use crate::{
-    AgentModules, GateDecision, RunControlHandle, RunnerEvent, WorkflowRunRequest,
-    apply_runner_event_to_view_data, spawn_workflow_run,
+    AgentHold, AgentModules, GateDecision, RunAccess, RunControlHandle, RunHoldReport, RunnerEvent,
+    WorkflowRunRequest, apply_runner_event_to_view_data, spawn_workflow_run,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -369,6 +371,8 @@ fn module_request(
         pause_on_budget_limit: true,
         agent_modules,
         sandbox_network: SandboxNetworkPolicy::default(),
+        access: RunAccess::new(),
+        resume: None,
     }
 }
 
@@ -1553,13 +1557,20 @@ fn a_step_whose_agent_has_no_module_fails_and_says_why() {
             ["claude", "codex", "antigravity"].map(AgentProviderId::from_static),
         ),
     );
+    // The run doesn't fail at the step: it stops before it, frozen (BRUK-105).
     let events = run_with(req, |_, _| {});
     let (status, error, _, _) = run_finished(&events);
-    assert_eq!(status, RunExecutionState::Failed);
+    assert_eq!(status, RunExecutionState::Frozen);
+    assert_eq!(error, None);
+    let report = held(&events);
+    assert_eq!(report.blocked.step_id, "work");
     assert!(
-        error
-            .unwrap()
-            .contains("No agent module for Codex is loaded")
+        report
+            .hold
+            .cause
+            .contains("No agent module for Codex is loaded"),
+        "{}",
+        report.hold.cause
     );
 
     // The user hasn't added the step's agent.
@@ -2445,4 +2456,323 @@ fn the_budget_guard_decides_whether_its_run_waits_at_the_budget() {
             assert_eq!(lock(&rec.prompts).len(), 2);
         }
     }
+}
+
+// ---- Runs held before a step (BRUK-105) ------------------------------------------------------
+
+fn shell(id: &str, command: &str) -> WorkflowNodeDef {
+    WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+        id: id.to_owned(),
+        name: format!("Shell {id}"),
+        command: command.to_owned(),
+        env: BTreeMap::new(),
+    })
+}
+
+fn gate(id: &str) -> WorkflowNodeDef {
+    WorkflowNodeDef::ApprovalGate(ApprovalGateStepDef {
+        id: id.to_owned(),
+        name: format!("Gate {id}"),
+        prompt: "Go on?".to_owned(),
+    })
+}
+
+/// What the run said when it was held.
+fn held(events: &[RunnerEvent]) -> RunHoldReport {
+    events
+        .iter()
+        .find_map(|event| match event {
+            RunnerEvent::RunHeld { report } => Some((**report).clone()),
+            _ => None,
+        })
+        .expect("the run was held")
+}
+
+/// Claude, with whatever model its agent picks, can't run a step: frozen, or needing sign-in.
+fn claude_held(needs_sign_in: bool) -> BTreeMap<StepAgent, AgentHold> {
+    BTreeMap::from([(
+        StepAgent {
+            provider: AgentProviderId::from_static("claude"),
+            model: None,
+        },
+        AgentHold {
+            needs_sign_in,
+            cause: if needs_sign_in {
+                "Claude isn't signed in".to_owned()
+            } else {
+                "Claude runs through the Claude module, which is turned off".to_owned()
+            },
+        },
+    )])
+}
+
+fn started_steps(events: &[RunnerEvent]) -> Vec<usize> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::StepStarted { step_index, .. } => Some(*step_index),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ends_well() -> Arc<Script> {
+    Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::MessageBoundary);
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    })
+}
+
+/// A run with a step ahead whose agent can't be reached doesn't start: nothing is checked out
+/// and no step runs, not even the ones before it, and it says which step can't run.
+#[test]
+fn a_run_with_an_unreachable_step_ahead_never_starts() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, rec) = fake_host(temp.path(), caps(), ends_well());
+    let runtime_root = temp.path().join("rt");
+    let mut req = module_request(
+        &repo,
+        vec![
+            shell("build", "echo built > built.txt"),
+            agent_step("work", None, "Go", &[]),
+        ],
+        runtime_root.clone(),
+        modules(&host),
+    );
+    req.use_isolated_worktrees = true;
+    req.access.set(claude_held(false));
+
+    let mut view = WorkflowRunViewData::empty("repo", "Work");
+    let events = run_with(req, |_, event| {
+        apply_runner_event_to_view_data(&mut view, event, 500)
+    });
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Frozen);
+    assert_eq!(error, None);
+    let report = held(&events);
+    assert_eq!(
+        report.before,
+        HeldStep {
+            index: 0,
+            title: "Shell build".to_owned()
+        }
+    );
+    assert_eq!(report.blocked.step_id, "work");
+    assert_eq!(report.resume, None);
+    assert!(started_steps(&events).is_empty());
+    assert!(!repo.join("built.txt").exists());
+    assert!(!runtime_root.join("worktree").exists());
+    assert!(lock(&rec.starts).is_empty());
+    // Its view lists the steps it would have run, none of them started.
+    assert_eq!(view.execution_state, RunExecutionState::Frozen);
+    assert_eq!(view.steps.len(), 2);
+    assert!(
+        view.steps
+            .iter()
+            .all(|step| step.status == RunStepStatus::Queued)
+    );
+    assert_eq!(
+        view.subtitle,
+        "Frozen before step 'Shell build': Claude runs through the Claude module, which is turned off"
+    );
+}
+
+/// A run whose agent ahead is lost while it waits at a gate stops before its next step, keeping
+/// what its steps gave and its worktree; resumed with access back, it goes on from that step in
+/// the same worktree, rendering with the earlier steps' outputs, and its steps keep their
+/// numbers.
+#[test]
+fn a_run_stops_before_its_next_step_once_an_agent_ahead_is_lost_and_goes_on_from_there() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, rec) = fake_host(temp.path(), caps(), ends_well());
+    let runtime_root = temp.path().join("rt");
+    let nodes = vec![
+        shell("build", "echo built"),
+        gate("review"),
+        agent_step("work", None, "Ship {{ steps.build.output }}", &[]),
+        shell("after", "echo done > after.txt"),
+    ];
+    let mut req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
+    req.use_isolated_worktrees = true;
+    let access = req.access.clone();
+
+    let events = run_with(req, |control, event| {
+        if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
+            // Claude is signed out while the run waits for its approval.
+            access.set(claude_held(true));
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+    });
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::NeedsSignIn);
+    assert_eq!(error, None);
+    assert_eq!(started_steps(&events), [0, 1]);
+    assert!(lock(&rec.starts).is_empty(), "the agent step never started");
+    let report = held(&events);
+    assert_eq!(
+        report.before,
+        HeldStep {
+            index: 2,
+            title: "Step work".to_owned()
+        }
+    );
+    assert!(report.hold.needs_sign_in);
+    let resume = report.resume.clone().expect("it can go on");
+    let worktree = runtime_root.join("worktree");
+    assert_eq!(resume.working_dir, worktree);
+    assert!(resume.is_isolated_worktree);
+    assert_eq!(resume.frames, [ResumeFrame::Steps { next: 2 }]);
+    assert_eq!(resume.next_step_index, 2);
+    assert_eq!(
+        resume
+            .template
+            .step_outputs
+            .get("build.output")
+            .map(String::as_str),
+        Some("built")
+    );
+    assert!(worktree.is_dir(), "its worktree stays");
+
+    // Signed in again, it goes on from the agent step, in its worktree.
+    let mut req = module_request(&repo, nodes, runtime_root, modules(&host));
+    req.use_isolated_worktrees = true;
+    req.resume = Some(resume);
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert!(matches!(
+        events.first(),
+        Some(RunnerEvent::RunResumed { step_index: 2, .. })
+    ));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RunnerEvent::RunStarted { .. }))
+    );
+    assert_eq!(started_steps(&events), [2, 3]);
+    assert_eq!(rec.prompt_texts(), ["Ship built"]);
+    assert!(
+        lock(&rec.starts)
+            .iter()
+            .all(|start| start.working_dir == worktree)
+    );
+    assert!(worktree.join("after.txt").exists());
+    assert!(!repo.join("after.txt").exists());
+}
+
+/// A run stopped inside a loop goes on in the attempt and at the step it stopped at, and the loop
+/// runs its remaining attempts.
+#[test]
+fn a_run_stopped_inside_a_loop_goes_on_in_the_same_attempt() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, rec) = fake_host(temp.path(), caps(), ends_well());
+    let runtime_root = temp.path().join("rt");
+    let nodes = vec![WorkflowNodeDef::Loop(LoopNodeDef {
+        id: "again".to_owned(),
+        name: "Again".to_owned(),
+        repeat: LoopRepeatMode::FixedCount,
+        max_attempts: 2,
+        wait_between: LoopWaitBetween::None,
+        pass_previous_outputs: false,
+        discard_file_changes: false,
+        exit_conditions: Vec::new(),
+        on_exhausted: LoopExhaustedAction::FailRun,
+        fallback: None,
+        steps: vec![
+            shell("count", "echo x >> count.txt"),
+            gate("check"),
+            agent_step("work", None, "Attempt {{ loop.attempt }}", &[]),
+        ],
+    })];
+    let req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
+    let access = req.access.clone();
+    let events = run_with(req, |control, event| {
+        if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
+            access.set(claude_held(false));
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+    });
+    assert_eq!(run_finished(&events).0, RunExecutionState::Frozen);
+    let resume = held(&events).resume.expect("it can go on");
+    assert_eq!(resume.frames.len(), 2);
+    assert_eq!(resume.frames[0], ResumeFrame::Steps { next: 0 });
+    assert!(matches!(
+        resume.frames[1],
+        ResumeFrame::Loop {
+            attempt: 1,
+            next: 2,
+            ..
+        }
+    ));
+    assert_eq!(resume.template.loop_attempt, Some(1));
+
+    let mut req = module_request(&repo, nodes, runtime_root, modules(&host));
+    req.resume = Some(resume);
+    let events = run_with(req, |control, event| {
+        if let RunnerEvent::ApprovalRequested { gate_id, .. } = event {
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+    });
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert_eq!(started_steps(&events), [2, 3, 4, 5]);
+    assert_eq!(rec.prompt_texts(), ["Attempt 1", "Attempt 2"]);
+    assert_eq!(
+        fs::read_to_string(repo.join("count.txt")).unwrap(),
+        "x\nx\n"
+    );
+}
+
+/// A run can't go on from where it stopped once its workflow no longer has the steps it stopped
+/// among: it fails saying so, rather than running other steps.
+#[test]
+fn a_run_whose_workflow_changed_shape_cant_go_on_from_where_it_stopped() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let mut req = module_request(
+        &repo,
+        vec![shell("only", "echo only > only.txt")],
+        temp.path().join("rt"),
+        AgentModules::none(),
+    );
+    req.resume = Some(factory_workflows::run_hold::RunResume {
+        working_dir: repo.clone(),
+        branch_name: String::new(),
+        is_isolated_worktree: false,
+        diff_base_commit: None,
+        diff_base_snapshot: None,
+        frames: vec![
+            ResumeFrame::Steps { next: 0 },
+            ResumeFrame::Loop {
+                attempt: 1,
+                next: 0,
+                outputs: BTreeMap::new(),
+                last: Default::default(),
+            },
+        ],
+        template: Default::default(),
+        next_step_index: 0,
+        total_tokens: 0,
+        total_cost_micros: 0,
+        cost_is_estimate: false,
+        estimated_cost_micros: 0,
+        went_past_budget: false,
+        elapsed_ms: 0,
+    });
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Failed);
+    let error = error.unwrap();
+    assert!(
+        error.contains("this run can't go on from where it stopped: it stopped in a loop"),
+        "{error}"
+    );
+    assert!(!repo.join("only.txt").exists());
 }

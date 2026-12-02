@@ -288,6 +288,11 @@ pub fn inbox_fix_setup_item() {
             inbox_dismiss_setup_item();
             open_preferences_tab(PreferencesTab::Providers);
         }
+        // It settles once the run is resumed, restarted or stopped.
+        AttentionRequestBody::RunHeld(detail) => {
+            crate::runs::hold::open_held_run(&detail.run_id);
+            nsh_core::element::desktop::main_window().focus();
+        }
         _ => {}
     }
 }

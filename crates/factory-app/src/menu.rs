@@ -86,7 +86,7 @@ pub(crate) fn current_menu_snapshot() -> MenuSnapshot {
         );
         let paused = run_state == RunExecutionState::Paused;
         let can_stop = !run_state.is_terminal();
-        let can_approve = !run_state.is_terminal();
+        let can_approve = !run_state.is_terminal() && !run_state.is_held();
         (can_pause, paused, can_stop, can_approve)
     } else {
         let selected_run = store::selected_run();

@@ -214,6 +214,10 @@ pub use projects::{
     tracked_project_ids,
 };
 pub use quit::{OpenBruk, shut_down_for_quit};
+pub use runs::hold::{
+    HeldRunBanner, active_held_run_banner, held_runs_for_project, held_runs_for_workflow,
+    open_held_run, restart_held_run_fresh, resume_held_run, stop_held_run, watch_run_access,
+};
 pub use runs::view::{
     RunMcpGate, active_run_mcp_gate, active_workflow_run, active_workflow_run_key,
     active_workflow_run_state, approve_workflow_run_review_gate, edit_active_workflow,

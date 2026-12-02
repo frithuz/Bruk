@@ -725,6 +725,9 @@ fn pending_detail_surface(req: &AttentionRequest) -> impl IntoElement {
         AttentionRequestBody::AgentsMoved(detail) => {
             body = body.child(agents_moved_detail_section(detail));
         }
+        AttentionRequestBody::RunHeld(detail) => {
+            body = body.child(run_held_detail_section(detail));
+        }
     }
 
     let mut pane = view()
@@ -1751,6 +1754,87 @@ fn mcp_problem_detail_section(
             })
             .text_size(px(12.0))
             .text_color(palette::text_muted()),
+        )
+        .child(actions)
+}
+
+/// A workflow run held before a step (BRUK-105): why, with a way to the run, where it can be
+/// resumed or restarted, and Stop Run.
+fn run_held_detail_section(detail: &factory_config::RunHeldDetail) -> impl IntoElement {
+    let run_id = detail.run_id.clone();
+    let stop_id = detail.run_id.clone();
+    let actions = view()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            button()
+                .test_id("inbox-held-open-run")
+                .accessibility_label("Open Run")
+                .on_press(move || store::open_held_run(&run_id))
+                .h(px(34.0))
+                .px(px(16.0))
+                .rounded(px(8.0))
+                .bg(palette::nav_active_bg())
+                .items_center()
+                .justify_center()
+                .active(|s| s.opacity(0.85))
+                .child(
+                    text("Open Run")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::nav_active_fg()),
+                ),
+        )
+        .child(
+            button()
+                .test_id("inbox-held-stop-run")
+                .accessibility_label("Stop Run")
+                .on_press(move || {
+                    store::stop_held_run(&stop_id);
+                })
+                .h(px(34.0))
+                .px(px(14.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::control_bg())
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(palette::pill_error_bg()))
+                .child(
+                    text("Stop Run")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::destructive_text()),
+                ),
+        );
+    view()
+        .gap(px(14.0))
+        .child(
+            view()
+                .test_id("inbox-held-run")
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(icons::alert_circle(palette::pill_warning_text()))
+                .child(
+                    text(detail.state_label.clone())
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::pill_warning_text()),
+                ),
+        )
+        .child(
+            text(detail.message.clone())
+                .selectable(true)
+                .text_size(px(12.5))
+                .text_color(palette::text_primary()),
+        )
+        .child(
+            text("It goes on from where it stopped once you resume it, with its finished steps and worktree as they were.")
+                .text_size(px(12.0))
+                .text_color(palette::text_muted()),
         )
         .child(actions)
 }

@@ -119,7 +119,7 @@ impl ChatLock {
     }
 
     /// What can't be reached, naming the agent or the model: `"Claude isn't signed in"`.
-    fn cause(&self) -> String {
+    pub(crate) fn cause(&self) -> String {
         match self {
             Self::Frozen(FrozenChat::NotAdded(provider)) => format!(
                 "{} isn't added in Settings \u{203a} Providers",
@@ -226,7 +226,7 @@ impl ChatLock {
 
     /// The agent to check again as the chat opens, when what locks the chat comes from its last
     /// check, which may be out of date.
-    fn agent_to_check_again(&self) -> Option<&AgentProviderId> {
+    pub(crate) fn agent_to_check_again(&self) -> Option<&AgentProviderId> {
         match self {
             Self::NeedsSignIn { provider, .. }
             | Self::Frozen(FrozenChat::ModelGone { provider, .. }) => Some(provider),

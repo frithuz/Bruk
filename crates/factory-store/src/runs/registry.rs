@@ -8,11 +8,11 @@ use factory_config::{
     AttentionRequest, AttentionRequestBody, AttentionRequestKind, ReviewDetail, ReviewFileStat,
 };
 use factory_runner::{
-    RunControlHandle, RunnerEvent, apply_runner_event_to_view_data, budget_reached_title,
+    RunAccess, RunControlHandle, RunnerEvent, apply_runner_event_to_view_data, budget_reached_title,
 };
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
 use factory_types::{ProjectId, default_provider};
-use factory_workflows::{RunExecutionState, WorkflowRunViewData};
+use factory_workflows::{RunExecutionState, StepAgent, WorkflowRunViewData};
 
 #[derive(Default)]
 pub(crate) struct RunnerRegistry {
@@ -41,6 +41,11 @@ pub(crate) struct RunnerRegistry {
 pub(crate) struct ActiveRun {
     pub(crate) control: RunControlHandle,
     pub(crate) record: ActiveRunRecord,
+    /// Which agents and models can't run a step now, as the run looks before each step: Bruk
+    /// keeps it up to date while the run goes (`watch_run_access` in [`crate::runs::hold`]).
+    pub(crate) access: RunAccess,
+    /// The agent and model of every agent step of the run's workflow, which `access` covers.
+    pub(crate) agents: Vec<StepAgent>,
 }
 
 /// What a run's record holds that its view doesn't, kept while the run goes: a run's record is
@@ -60,6 +65,9 @@ pub(crate) struct ActiveRunRecord {
     pub(crate) default_provider: String,
     pub(crate) started_at: i64,
     pub(crate) started: std::time::Instant,
+    /// How long the run had run before it stopped before a step, for one that went on from
+    /// there.
+    pub(crate) earlier_ms: u64,
     /// The tokens the run's finished steps used.
     pub(crate) tokens: u64,
 }

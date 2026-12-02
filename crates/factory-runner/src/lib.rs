@@ -48,6 +48,10 @@ use factory_workflows::{
         LoopNodeDef, ModuleStepDef, OpenPullRequestStepDef, SetIssueStatusStepDef,
         ShellCommandStepDef, WorkflowDef, WorkflowNodeDef, check_step_ids,
     },
+    run_hold::{
+        AgentStepRef, HeldStep, LoopStepCapture, ResumeFrame, RunResume, StepAgent,
+        StepAgentDefaults, agent_steps, loop_fallback,
+    },
     shell_safety::shell_step_problems_with_catalog,
     step_context::{
         StepContextBundle, StepMcpScope, TemplateContext, compile_step_context,
@@ -116,6 +120,100 @@ pub enum RunnerError {
     /// A step of a type a module contributes (`step.type`) failed, or couldn't run.
     #[error("{0}")]
     ModuleStep(String),
+    /// The run stopped before a step: a step it could still reach uses an agent or model that
+    /// can't be reached (BRUK-105).
+    #[error("stopped before step '{}': {}", .0.before.title, .0.hold.cause)]
+    Held(Box<RunHeldAt>),
+    /// A held run couldn't go on from where it stopped: its workflow no longer has the steps it
+    /// stopped among.
+    #[error("this run can't go on from where it stopped: {0}")]
+    Resume(String),
+}
+
+/// Why an agent or model can't run a step now, as Bruk's settings say. A run stops before its
+/// next step when a step it could still reach uses one, rather than failing at that step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentHold {
+    /// The agent needs signing in (or installing) again, rather than the run being frozen.
+    pub needs_sign_in: bool,
+    /// What can't be reached, naming the agent or the model.
+    pub cause: String,
+}
+
+impl AgentHold {
+    /// The state a run held for this takes.
+    pub fn state(&self) -> RunExecutionState {
+        if self.needs_sign_in {
+            RunExecutionState::NeedsSignIn
+        } else {
+            RunExecutionState::Frozen
+        }
+    }
+}
+
+/// Which agents and models can't run a step now, kept up to date by whoever started the run
+/// while it goes (Bruk follows agents being added and removed, modules turned on and off, agents
+/// signing in and out, and the models they list). The run looks before each step.
+#[derive(Clone, Default)]
+pub struct RunAccess(Arc<Mutex<BTreeMap<StepAgent, AgentHold>>>);
+
+impl RunAccess {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Says which agents and models can't run a step now: any not in `holds` can.
+    pub fn set(&self, holds: BTreeMap<StepAgent, AgentHold>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = holds;
+    }
+
+    /// Why `agent` can't run a step now, if it can't.
+    pub fn hold_for(&self, agent: &StepAgent) -> Option<AgentHold> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(agent)
+            .cloned()
+    }
+}
+
+impl std::fmt::Debug for RunAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let holds = self.0.lock().map(|holds| holds.len()).unwrap_or_default();
+        f.debug_struct("RunAccess").field("holds", &holds).finish()
+    }
+}
+
+/// Where a run stopped before a step it can't go on to, as [`RunnerError::Held`] carries it up
+/// from that step.
+#[derive(Debug)]
+pub struct RunHeldAt {
+    /// The step it stopped before.
+    pub before: HeldStep,
+    /// The first step ahead that can't run, and why.
+    pub blocked: AgentStepRef,
+    pub hold: AgentHold,
+    /// Every agent step the run could still reach.
+    pub ahead: Vec<AgentStepRef>,
+    /// Where the run is in its workflow, innermost first, filled in on the way up.
+    frames: Vec<ResumeFrame>,
+}
+
+/// What a run that stopped before a step reports ([`RunnerEvent::RunHeld`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunHoldReport {
+    /// The step it stopped before.
+    pub before: HeldStep,
+    /// The first step ahead that can't run, and why.
+    pub blocked: AgentStepRef,
+    pub hold: AgentHold,
+    /// Every agent step the run could still reach.
+    pub ahead: Vec<AgentStepRef>,
+    /// Where it goes on from; `None` when it stopped before it started.
+    pub resume: Option<RunResume>,
 }
 
 /// Complete configuration passed to [`spawn_workflow_run`] or [`execute_workflow_blocking`].
@@ -170,6 +268,12 @@ pub struct WorkflowRunRequest {
     /// How workspace-write steps answer network requests and sandbox escapes: the project's
     /// policy.
     pub sandbox_network: SandboxNetworkPolicy,
+    /// Which agents and models can't run a step now. The run stops before its next step when a
+    /// step it could still reach uses one (BRUK-105).
+    pub access: RunAccess,
+    /// Where a run that stopped before a step goes on from: its checkout, its place in
+    /// `workflow` and what its steps gave. `None` starts the run.
+    pub resume: Option<RunResume>,
 }
 
 /// The issue source a run's issue comes from, for the issue steps.
@@ -513,6 +617,16 @@ pub enum RunnerEvent {
         status: RunStepStatus,
         approved: bool,
     },
+    /// The run stopped before a step, as a step it could still reach uses an agent or model that
+    /// can't be reached. Its [`RunnerEvent::RunFinished`] follows, frozen or needing sign-in.
+    RunHeld {
+        report: Box<RunHoldReport>,
+    },
+    /// A run that stopped before a step goes on from it, in its own checkout.
+    RunResumed {
+        step_index: usize,
+        branch_name: String,
+    },
     RunFinished {
         status: RunExecutionState,
         total_duration_ms: u64,
@@ -571,12 +685,22 @@ pub fn execute_workflow_blocking(
             .unwrap_or_else(std::env::temp_dir)
     });
     let _ = fs::create_dir_all(&runtime_root);
+    let planned = collect_planned_steps(&request.workflow.nodes, &request.catalog);
+    let resume = request.resume.clone();
+
+    // A run that would stop before its first step doesn't start: nothing is checked out and no
+    // step runs, and it is held as it is (BRUK-105).
+    if resume.is_none()
+        && let Some(held) = hold_before_start(&request, &planned)
+    {
+        return finish_held_before_start(&request, &tx, planned, *held);
+    }
 
     // A workflow whose composites use themselves, whose step ids aren't identifiers, or whose
     // shell steps would run untrusted text, fails before anything is set up, and a run that should
     // be isolated but can't get its worktree fails before any step runs, rather than going ahead
     // in the user's own checkout. (The catalog's composites had their step ids checked when they
-    // loaded.)
+    // loaded.) A run that goes on from where it stopped works in the checkout it had.
     let checkout = if let Some(chain) =
         find_composite_cycle(&request.workflow.nodes, &request.catalog, &mut Vec::new())
     {
@@ -589,6 +713,8 @@ pub fn execute_workflow_blocking(
             .next()
     {
         Err(RunnerError::UnsafeShellStep(problem))
+    } else if let Some(resume) = resume.as_ref() {
+        resumed_checkout(resume).map_err(RunnerError::Worktree)
     } else {
         prepare_checkout(&request, &runtime_root).map_err(RunnerError::Worktree)
     };
@@ -596,9 +722,15 @@ pub fn execute_workflow_blocking(
         Ok(prepared) => prepared.clone(),
         Err(_) => (request.project_root.clone(), String::new(), false),
     };
-    // What the run's diff is taken against, before any step can change the working directory.
-    let diff_base = match &checkout {
-        Ok(_) => {
+    // What the run's diff is taken against, before any step can change the working directory:
+    // for a run that goes on, what it was when the run started.
+    let diff_base = match (&checkout, resume.as_ref()) {
+        (Ok(_), Some(resume)) => RunDiffBase {
+            commit: resume.diff_base_commit.clone(),
+            snapshot: resume.diff_base_snapshot.clone(),
+            scratch_index: runtime_root.join(RUN_DIFF_INDEX_FILE),
+        },
+        (Ok(_), None) => {
             let base = RunDiffBase::capture(&working_dir, runtime_root.join(RUN_DIFF_INDEX_FILE));
             log::info!(
                 "workflow.run.diff_base run_id={} commit={} snapshot={}",
@@ -608,43 +740,69 @@ pub fn execute_workflow_blocking(
             );
             base
         }
-        Err(_) => RunDiffBase::default(),
+        (Err(_), _) => RunDiffBase::default(),
     };
 
-    let planned = collect_planned_steps(&request.workflow.nodes, &request.catalog);
-    log::info!(
-        "workflow.run.start run_id={} run_number={} project={:?} workflow={:?} steps={} branch={} isolated_worktree={} issue={:?}",
-        request.run_id,
-        request.run_number,
-        request.project_name,
-        request.workflow.name,
-        planned.len(),
-        branch_name,
-        is_isolated_worktree,
-        request.issue_number,
-    );
-    let _ = tx.send(RunnerEvent::RunStarted {
-        run_id: request.run_id.clone(),
-        run_number: request.run_number,
-        branch_name: branch_name.clone(),
-        worktree_path: working_dir.clone(),
-        is_isolated_worktree,
-        steps: planned,
-    });
-
-    let mut template_ctx = TemplateContext {
-        inputs: request.inputs.clone(),
-        step_outputs: BTreeMap::new(),
-        loop_attempt: None,
-        loop_previous: BTreeMap::new(),
-    };
-    for (k, param) in &request.workflow.inputs {
-        if !template_ctx.inputs.contains_key(k)
-            && let Some(default_val) = param.default.as_ref()
-        {
-            template_ctx.inputs.insert(k.clone(), default_val.clone());
+    match resume.as_ref() {
+        Some(resume) => {
+            log::info!(
+                "workflow.run.resume run_id={} run_number={} project={:?} workflow={:?} step_index={} branch={} isolated_worktree={}",
+                request.run_id,
+                request.run_number,
+                request.project_name,
+                request.workflow.name,
+                resume.next_step_index,
+                branch_name,
+                is_isolated_worktree,
+            );
+            let _ = tx.send(RunnerEvent::RunResumed {
+                step_index: resume.next_step_index,
+                branch_name: branch_name.clone(),
+            });
+        }
+        None => {
+            log::info!(
+                "workflow.run.start run_id={} run_number={} project={:?} workflow={:?} steps={} branch={} isolated_worktree={} issue={:?}",
+                request.run_id,
+                request.run_number,
+                request.project_name,
+                request.workflow.name,
+                planned.len(),
+                branch_name,
+                is_isolated_worktree,
+                request.issue_number,
+            );
+            let _ = tx.send(RunnerEvent::RunStarted {
+                run_id: request.run_id.clone(),
+                run_number: request.run_number,
+                branch_name: branch_name.clone(),
+                worktree_path: working_dir.clone(),
+                is_isolated_worktree,
+                steps: planned,
+            });
         }
     }
+
+    // A run that goes on renders with what its steps gave before it stopped.
+    let mut template_ctx = match resume.as_ref() {
+        Some(resume) => resume.template.clone(),
+        None => {
+            let mut ctx = TemplateContext {
+                inputs: request.inputs.clone(),
+                step_outputs: BTreeMap::new(),
+                loop_attempt: None,
+                loop_previous: BTreeMap::new(),
+            };
+            for (k, param) in &request.workflow.inputs {
+                if !ctx.inputs.contains_key(k)
+                    && let Some(default_val) = param.default.as_ref()
+                {
+                    ctx.inputs.insert(k.clone(), default_val.clone());
+                }
+            }
+            ctx
+        }
+    };
 
     let mut state = ExecutionCursor {
         request: &request,
@@ -654,19 +812,25 @@ pub fn execute_workflow_blocking(
         branch_name: &branch_name,
         is_isolated_worktree,
         diff_base,
-        next_step_index: 0,
-        total_tokens: 0,
-        total_cost_micros: 0,
-        cost_is_estimate: false,
-        estimated_cost_micros: 0,
-        went_past_budget: false,
+        next_step_index: resume.as_ref().map_or(0, |r| r.next_step_index),
+        total_tokens: resume.as_ref().map_or(0, |r| r.total_tokens),
+        total_cost_micros: resume.as_ref().map_or(0, |r| r.total_cost_micros),
+        cost_is_estimate: resume.as_ref().is_some_and(|r| r.cost_is_estimate),
+        estimated_cost_micros: resume.as_ref().map_or(0, |r| r.estimated_cost_micros),
+        went_past_budget: resume.as_ref().is_some_and(|r| r.went_past_budget),
         secrets_cache: RunSecretsCache::new(),
         redactor: SecretRedactor::empty(),
         run_secrets: Vec::new(),
         composite_stack: Vec::new(),
+        ahead: Vec::new(),
+        // Taken outermost first, as the run finds its way back to where it stopped.
+        resume_frames: resume
+            .as_ref()
+            .map(|r| r.frames.iter().rev().cloned().collect())
+            .unwrap_or_default(),
     };
 
-    // Start-of-run AST secret preflight (§9): resolve all required workflow secrets in one batch
+    // Start-of-run AST secret preflight (`9): resolve all required workflow secrets in one batch
     // before step 1 begins.
     let preflight_result = match checkout {
         Ok(_) => preflight_workflow_secrets(&mut state),
@@ -682,7 +846,9 @@ pub fn execute_workflow_blocking(
     let cost_is_estimate = state.cost_is_estimate;
     let estimated_cost_micros = state.estimated_cost_micros;
 
-    let total_duration_ms = started_at.elapsed().as_millis() as u64;
+    let earlier_ms = resume.as_ref().map_or(0, |r| r.elapsed_ms);
+    let total_duration_ms = earlier_ms + started_at.elapsed().as_millis() as u64;
+    let mut held = None;
     let (status, summary, error) = match result {
         Ok(()) => (
             RunExecutionState::Succeeded,
@@ -699,6 +865,12 @@ pub fn execute_workflow_blocking(
             format!("Stopped '{}' by operator", request.workflow.name),
             None,
         ),
+        Err(RunnerError::Held(at)) => {
+            let status = at.hold.state();
+            let summary = held_summary(&at.before, &at.hold);
+            held = Some(at);
+            (status, summary, None)
+        }
         Err(err) => {
             let msg = state.redactor.redact(&err.to_string());
             (
@@ -730,6 +902,50 @@ pub fn execute_workflow_blocking(
         ),
     }
 
+    if let Some(at) = held {
+        let RunHeldAt {
+            before,
+            blocked,
+            hold,
+            ahead,
+            mut frames,
+        } = *at;
+        frames.reverse();
+        log::info!(
+            "workflow.run.held run_id={} state={status:?} before_step={} blocked_step={:?} provider={} model={:?}",
+            request.run_id,
+            before.index,
+            blocked.step_id,
+            blocked.agent.provider.as_str(),
+            blocked.agent.model,
+        );
+        let resume = RunResume {
+            working_dir: working_dir.clone(),
+            branch_name: branch_name.clone(),
+            is_isolated_worktree,
+            diff_base_commit: state.diff_base.commit.clone(),
+            diff_base_snapshot: state.diff_base.snapshot.clone(),
+            frames,
+            template: template_ctx,
+            next_step_index: state.next_step_index,
+            total_tokens,
+            total_cost_micros,
+            cost_is_estimate,
+            estimated_cost_micros,
+            went_past_budget: state.went_past_budget,
+            elapsed_ms: total_duration_ms,
+        };
+        let _ = tx.send(RunnerEvent::RunHeld {
+            report: Box::new(RunHoldReport {
+                before,
+                blocked,
+                hold,
+                ahead,
+                resume: Some(resume),
+            }),
+        });
+    }
+
     let _ = tx.send(RunnerEvent::RunFinished {
         status,
         total_duration_ms,
@@ -751,6 +967,126 @@ pub fn execute_workflow_blocking(
         total_cost_micros,
         summary,
         error,
+    }
+}
+
+/// Why the run of `request` would stop before its first step, if it would: a step it could reach
+/// uses an agent or model that can't be reached. Its first step is the one it stops before.
+fn hold_before_start(
+    request: &WorkflowRunRequest,
+    planned: &[PlannedStepSummary],
+) -> Option<Box<RunHeldAt>> {
+    let ahead = agent_steps(&request.workflow.nodes, agent_defaults(request));
+    let (blocked, hold) = ahead.iter().find_map(|step| {
+        request
+            .access
+            .hold_for(&step.agent)
+            .map(|hold| (step.clone(), hold))
+    })?;
+    let title = planned
+        .first()
+        .map_or_else(|| blocked.title.clone(), |step| step.title.clone());
+    Some(Box::new(RunHeldAt {
+        before: HeldStep { index: 0, title },
+        blocked,
+        hold,
+        ahead,
+        frames: Vec::new(),
+    }))
+}
+
+/// Ends the run of `request` before it starts, held as `held` says: its steps show as they
+/// would have run, and nothing is checked out.
+fn finish_held_before_start(
+    request: &WorkflowRunRequest,
+    tx: &mpsc::Sender<RunnerEvent>,
+    planned: Vec<PlannedStepSummary>,
+    held: RunHeldAt,
+) -> RunOutcomeSummary {
+    let status = held.hold.state();
+    let summary = held_summary(&held.before, &held.hold);
+    log::info!(
+        "workflow.run.held_before_start run_id={} run_number={} workflow={:?} state={status:?} blocked_step={:?} provider={} model={:?}",
+        request.run_id,
+        request.run_number,
+        request.workflow.name,
+        held.blocked.step_id,
+        held.blocked.agent.provider.as_str(),
+        held.blocked.agent.model,
+    );
+    let _ = tx.send(RunnerEvent::RunStarted {
+        run_id: request.run_id.clone(),
+        run_number: request.run_number,
+        branch_name: String::new(),
+        worktree_path: request.project_root.clone(),
+        is_isolated_worktree: false,
+        steps: planned,
+    });
+    let _ = tx.send(RunnerEvent::RunHeld {
+        report: Box::new(RunHoldReport {
+            before: held.before,
+            blocked: held.blocked,
+            hold: held.hold,
+            ahead: held.ahead,
+            resume: None,
+        }),
+    });
+    let _ = tx.send(RunnerEvent::RunFinished {
+        status,
+        total_duration_ms: 0,
+        total_tokens: 0,
+        total_cost_micros: 0,
+        cost_is_estimate: false,
+        estimated_cost_micros: 0,
+        summary: summary.clone(),
+        error: None,
+    });
+    RunOutcomeSummary {
+        run_id: request.run_id.clone(),
+        status,
+        branch_name: String::new(),
+        worktree_path: request.project_root.clone(),
+        total_duration_ms: 0,
+        total_tokens: 0,
+        total_cost_micros: 0,
+        summary,
+        error: None,
+    }
+}
+
+/// The checkout a run that goes on from where it stopped works in: the one it had, which has to
+/// still be there.
+fn resumed_checkout(resume: &RunResume) -> Result<(PathBuf, String, bool), String> {
+    if !resume.working_dir.is_dir() {
+        return Err(format!(
+            "its working directory {} is gone",
+            resume.working_dir.display()
+        ));
+    }
+    Ok((
+        resume.working_dir.clone(),
+        resume.branch_name.clone(),
+        resume.is_isolated_worktree,
+    ))
+}
+
+/// What a run held before `before` says it is: `"Frozen before step 'Review': Claude runs through
+/// the Claude module, which is turned off in Preferences › Modules"`.
+fn held_summary(before: &HeldStep, hold: &AgentHold) -> String {
+    format!(
+        "{} before step '{}': {}",
+        hold.state().label(),
+        before.title,
+        hold.cause
+    )
+}
+
+/// What resolves the agent and model of `request`'s agent steps besides the steps.
+fn agent_defaults(request: &WorkflowRunRequest) -> StepAgentDefaults<'_> {
+    StepAgentDefaults {
+        catalog: &request.catalog,
+        default_provider: &request.default_provider,
+        model_override: request.model_override.as_deref(),
     }
 }
 
@@ -788,9 +1124,67 @@ struct ExecutionCursor<'a> {
     run_secrets: Vec<(String, SecretString)>,
     /// Canonical ids of the composites being executed, outermost first.
     composite_stack: Vec<String>,
+    /// The agent steps the run could still reach after the step it is at, one list for each
+    /// level it is in (the workflow's steps, a composite's, a loop's), outermost first.
+    ahead: Vec<Vec<AgentStepRef>>,
+    /// Where a run that goes on from where it stopped finds its way back to, outermost frame
+    /// last; empty once it has.
+    resume_frames: Vec<ResumeFrame>,
 }
 
 impl ExecutionCursor<'_> {
+    /// The next frame of where a run that goes on stopped, as the level it is in finds its way
+    /// back there.
+    fn take_resume_frame(&mut self) -> Option<ResumeFrame> {
+        self.resume_frames.pop()
+    }
+
+    /// Stops the run before `node` when a step it could still reach (`node`'s own, and every one
+    /// after it) uses an agent or model that can't be reached: a step already running finishes,
+    /// and none starts that can't finish (BRUK-105). Bruk's settings say which can't
+    /// ([`RunAccess`]); the host that is up says too, for the agent of the step about to run, in
+    /// case its module was turned off a moment ago.
+    fn hold_before_step(&self, node: &WorkflowNodeDef) -> Result<(), RunnerError> {
+        let defaults = agent_defaults(self.request);
+        let mut ahead = agent_steps(std::slice::from_ref(node), defaults);
+        let own = ahead.len();
+        for level in self.ahead.iter().rev() {
+            ahead.extend(level.iter().cloned());
+        }
+        let blocked = ahead.iter().enumerate().find_map(|(i, step)| {
+            let hold = self.request.access.hold_for(&step.agent).or_else(|| {
+                (i < own)
+                    .then(|| {
+                        self.request
+                            .agent_modules
+                            .not_provided(&step.agent.provider)
+                    })
+                    .flatten()
+                    .map(|cause| AgentHold {
+                        needs_sign_in: false,
+                        cause: cause
+                            .trim_end_matches(" Turn it on in Preferences \u{203a} Modules.")
+                            .trim_end_matches('.')
+                            .to_owned(),
+                    })
+            })?;
+            Some((step.clone(), hold))
+        });
+        let Some((blocked, hold)) = blocked else {
+            return Ok(());
+        };
+        Err(RunnerError::Held(Box::new(RunHeldAt {
+            before: HeldStep {
+                index: self.next_step_index,
+                title: node.name().to_owned(),
+            },
+            blocked,
+            hold,
+            ahead,
+            frames: Vec::new(),
+        })))
+    }
+
     /// Adds the secrets a step resolved to the run's redactor.
     fn redact_resolved(&mut self, resolved: &ResolvedSecrets) {
         self.redact_secrets(resolved.secret_values());
@@ -946,13 +1340,46 @@ fn execute_node_list(
     nodes: &[WorkflowNodeDef],
     ctx: &mut TemplateContext,
 ) -> Result<(), RunnerError> {
-    for node in nodes {
+    // A run that goes on from where it stopped starts at the step it stopped before (or in).
+    let start = match cursor.take_resume_frame() {
+        None => 0,
+        Some(ResumeFrame::Steps { next }) if next < nodes.len() => next,
+        Some(frame) => return Err(resume_mismatch(&frame, "a list of steps")),
+    };
+    for (index, node) in nodes.iter().enumerate().skip(start) {
         if cursor.control.is_stopped() {
             return Err(RunnerError::Stopped);
         }
-        execute_node(cursor, node, ctx, None, None)?;
+        cursor.ahead.push(agent_steps(
+            &nodes[index + 1..],
+            agent_defaults(cursor.request),
+        ));
+        let result = execute_node(cursor, node, ctx, None, None);
+        cursor.ahead.pop();
+        match result {
+            Err(RunnerError::Held(mut at)) => {
+                at.frames.push(ResumeFrame::Steps { next: index });
+                return Err(RunnerError::Held(at));
+            }
+            other => {
+                other?;
+            }
+        }
     }
     Ok(())
+}
+
+/// Why a run that goes on from where it stopped can't find its way back: its workflow's steps
+/// changed shape since.
+fn resume_mismatch(frame: &ResumeFrame, found: &str) -> RunnerError {
+    let wanted = match frame {
+        ResumeFrame::Steps { .. } => "a step that is no longer there",
+        ResumeFrame::Composite { .. } => "a composite step",
+        ResumeFrame::Loop { .. } | ResumeFrame::LoopFallback => "a loop",
+    };
+    RunnerError::Resume(format!(
+        "it stopped in {wanted}, where its workflow now has {found}"
+    ))
 }
 
 fn execute_node(
@@ -964,6 +1391,21 @@ fn execute_node(
 ) -> Result<StepOutputCapture, RunnerError> {
     if cursor.control.is_stopped() {
         return Err(RunnerError::Stopped);
+    }
+    // A step on its own (not a loop or a composite, which look before each of theirs) starts only
+    // when every step the run could still reach can run. A run going on from where it stopped
+    // has found its way back once it reaches one.
+    if !matches!(
+        node,
+        WorkflowNodeDef::Loop(_) | WorkflowNodeDef::Composite(_)
+    ) {
+        if let Some(frame) = cursor.take_resume_frame() {
+            return Err(resume_mismatch(
+                &frame,
+                &format!("the step '{}'", node.name()),
+            ));
+        }
+        cursor.hold_before_step(node)?;
     }
 
     match node {
@@ -1777,25 +2219,44 @@ fn execute_composite(
         return Err(RunnerError::CompositeCycle(chain.join(" → ")));
     }
 
-    let mut child_ctx = TemplateContext {
-        inputs: BTreeMap::new(),
-        step_outputs: parent_ctx.step_outputs.clone(),
-        loop_attempt: None,
-        loop_previous: BTreeMap::new(),
-    };
-    for (k, param) in &comp.inputs {
-        if let Some(default_val) = param.default.as_ref() {
-            child_ctx.inputs.insert(k.clone(), default_val.clone());
+    // A composite a run stopped in goes on with what its steps had rendered with.
+    let mut child_ctx = match cursor.take_resume_frame() {
+        Some(ResumeFrame::Composite { template }) => template,
+        Some(frame) => {
+            return Err(resume_mismatch(
+                &frame,
+                &format!("the composite step '{}'", step.name),
+            ));
         }
-    }
-    for (k, expr) in &step.with {
-        let rendered = parent_ctx.render(expr);
-        child_ctx.inputs.insert(k.clone(), rendered);
-    }
+        None => {
+            let mut child_ctx = TemplateContext {
+                inputs: BTreeMap::new(),
+                step_outputs: parent_ctx.step_outputs.clone(),
+                loop_attempt: None,
+                loop_previous: BTreeMap::new(),
+            };
+            for (k, param) in &comp.inputs {
+                if let Some(default_val) = param.default.as_ref() {
+                    child_ctx.inputs.insert(k.clone(), default_val.clone());
+                }
+            }
+            for (k, expr) in &step.with {
+                let rendered = parent_ctx.render(expr);
+                child_ctx.inputs.insert(k.clone(), rendered);
+            }
+            child_ctx
+        }
+    };
 
     cursor.composite_stack.push(canonical);
     let result = execute_node_list(cursor, &comp.nodes, &mut child_ctx);
     cursor.composite_stack.pop();
+    if let Err(RunnerError::Held(mut at)) = result {
+        at.frames.push(ResumeFrame::Composite {
+            template: child_ctx,
+        });
+        return Err(RunnerError::Held(at));
+    }
     result?;
 
     let mut primary_output = String::new();
@@ -1825,20 +2286,80 @@ fn execute_loop(
 ) -> Result<StepOutputCapture, RunnerError> {
     let max_attempts = lp.max_attempts.max(1);
     let mut last_capture = StepOutputCapture::default();
+    let fallback = loop_fallback(lp);
 
-    for attempt in 1..=max_attempts {
+    // A loop a run stopped in goes on in the attempt, and at the step, it stopped at, with what
+    // the attempt's earlier steps gave; or at its fallback step, once it ran out of attempts.
+    let (first_attempt, mut resumed) = match cursor.take_resume_frame() {
+        None => (1, None),
+        Some(ResumeFrame::Loop {
+            attempt,
+            next,
+            outputs,
+            last,
+        }) if (1..=max_attempts).contains(&attempt) && next < lp.steps.len() => {
+            (attempt, Some((next, outputs, last)))
+        }
+        Some(ResumeFrame::LoopFallback) if fallback.is_some() => (max_attempts + 1, None),
+        Some(frame) => {
+            return Err(resume_mismatch(&frame, &format!("the loop '{}'", lp.name)));
+        }
+    };
+
+    for attempt in first_attempt..=max_attempts {
         if cursor.control.is_stopped() {
             return Err(RunnerError::Stopped);
         }
 
-        if attempt > 1 && lp.discard_file_changes {
-            discard_attempt_changes(cursor, lp, attempt);
-        }
-
+        let (start, mut iter_outputs) = match resumed.take() {
+            Some((next, outputs, last)) => {
+                last_capture = StepOutputCapture {
+                    exit_code: last.exit_code,
+                    stdout: last.stdout,
+                    stderr: last.stderr,
+                    output: last.output,
+                };
+                (next, outputs)
+            }
+            None => {
+                if attempt > 1 && lp.discard_file_changes {
+                    discard_attempt_changes(cursor, lp, attempt);
+                }
+                (0, BTreeMap::new())
+            }
+        };
         ctx.loop_attempt = Some(attempt);
-        let mut iter_outputs = BTreeMap::new();
-        for child in &lp.steps {
-            let cap = execute_node(cursor, child, ctx, Some(attempt), Some(max_attempts))?;
+        for (index, child) in lp.steps.iter().enumerate().skip(start) {
+            // Ahead of this step: the rest of the attempt, every step again while another
+            // attempt may come, and the fallback step.
+            let defaults = agent_defaults(cursor.request);
+            let mut ahead = agent_steps(&lp.steps[index + 1..], defaults);
+            if attempt < max_attempts {
+                ahead.extend(agent_steps(&lp.steps, defaults));
+            }
+            if let Some(fallback) = fallback {
+                ahead.extend(agent_steps(std::slice::from_ref(fallback), defaults));
+            }
+            cursor.ahead.push(ahead);
+            let result = execute_node(cursor, child, ctx, Some(attempt), Some(max_attempts));
+            cursor.ahead.pop();
+            let cap = match result {
+                Err(RunnerError::Held(mut at)) => {
+                    at.frames.push(ResumeFrame::Loop {
+                        attempt,
+                        next: index,
+                        outputs: iter_outputs,
+                        last: LoopStepCapture {
+                            exit_code: last_capture.exit_code,
+                            stdout: last_capture.stdout,
+                            stderr: last_capture.stderr,
+                            output: last_capture.output,
+                        },
+                    });
+                    return Err(RunnerError::Held(at));
+                }
+                other => other?,
+            };
             iter_outputs.insert(
                 format!("{}.exit_code", child.id()),
                 cap.exit_code.to_string(),
@@ -1884,8 +2405,12 @@ fn execute_loop(
     ctx.loop_attempt = None;
     match lp.on_exhausted {
         LoopExhaustedAction::GoToFallbackStep => {
-            if let Some(fallback) = lp.fallback.as_deref() {
-                let _ = execute_node(cursor, fallback, ctx, None, None);
+            if let Some(fallback) = fallback
+                && let Err(RunnerError::Held(mut at)) =
+                    execute_node(cursor, fallback, ctx, None, None)
+            {
+                at.frames.push(ResumeFrame::LoopFallback);
+                return Err(RunnerError::Held(at));
             }
             Err(RunnerError::Process(format!(
                 "loop '{}' exhausted {max_attempts} attempts",
@@ -3490,6 +4015,26 @@ pub fn apply_runner_event_to_view_data(
                 }
             }
         }
+        RunnerEvent::RunHeld { report } => {
+            if report.before.index < view.steps.len() {
+                view.active_step_index = report.before.index;
+            }
+            view.attempt_summary = None;
+        }
+        RunnerEvent::RunResumed {
+            step_index,
+            branch_name,
+        } => {
+            view.execution_state = RunExecutionState::Running;
+            if *step_index < view.steps.len() {
+                view.active_step_index = *step_index;
+            }
+            view.subtitle = if branch_name.is_empty() {
+                "Resumed".to_owned()
+            } else {
+                format!("Resumed on {branch_name}")
+            };
+        }
         RunnerEvent::RunFinished {
             status,
             total_duration_ms,
@@ -3829,6 +4374,8 @@ mod tests {
             pause_on_budget_limit: true,
             agent_modules: AgentModules::none(),
             sandbox_network: SandboxNetworkPolicy::default(),
+            access: RunAccess::new(),
+            resume: None,
         }
     }
 
