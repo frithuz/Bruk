@@ -42,7 +42,7 @@ pub use util::{
     is_executable_file, metadata_is_executable, micros_to_cents,
 };
 pub use workflow::{
-    DiffFileChange, DiffLine, DiffLineKind, ExitField, ExitOperator, IssueSourceAuthMode,
-    IssueSourceKind, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween, ProjectSandboxMode,
-    parse_unified_diff,
+    DiffFileChange, DiffLine, DiffLineKind, ExitField, ExitOperator, GITHUB_ISSUE_SOURCE,
+    IssueSourceAuthMode, IssueSourceKind, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween,
+    ProjectSandboxMode, parse_unified_diff,
 };

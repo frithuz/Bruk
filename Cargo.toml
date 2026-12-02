@@ -8,6 +8,7 @@ members = [
     "crates/factory-module-claude",
     "crates/factory-module-codex",
     "crates/factory-module-antigravity",
+    "crates/factory-module-github",
     "crates/factory-modules",
     "crates/factory-machines",
     "crates/factory-github",
@@ -53,6 +54,7 @@ factory-module-api = { path = "crates/factory-module-api" }
 factory-module-claude = { path = "crates/factory-module-claude" }
 factory-module-codex = { path = "crates/factory-module-codex" }
 factory-module-antigravity = { path = "crates/factory-module-antigravity" }
+factory-module-github = { path = "crates/factory-module-github" }
 factory-modules = { path = "crates/factory-modules" }
 factory-runner = { path = "crates/factory-runner" }
 factory-secrets = { path = "crates/factory-secrets" }

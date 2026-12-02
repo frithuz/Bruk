@@ -6,6 +6,7 @@ use crate::{
     ModuleContext, ModuleError, ModuleManifest,
     agent::AgentProvider,
     definitions::DefinitionBundle,
+    issues::IssueSourceProvider,
     settings::{FieldProblem, SettingActionOutcome, SettingsMap, SettingsSchema},
 };
 
@@ -20,8 +21,8 @@ use crate::{
 /// 2. [`Module::init`], once, with the module's [`ModuleContext`]. Keep a clone of the context
 ///    if the module needs host services later.
 /// 3. One method per contribution point, such as [`Module::agent_providers`],
-///    [`Module::settings_handler`] and [`Module::definitions`]. What they return has to match
-///    [`ModuleManifest::contributions`].
+///    [`Module::settings_handler`], [`Module::definitions`] and [`Module::issue_sources`]. What
+///    they return has to match [`ModuleManifest::contributions`].
 /// 4. [`Module::shutdown`], once, when the module is turned off or Bruk quits, after every
 ///    session it opened has been closed.
 ///
@@ -62,6 +63,13 @@ pub trait Module: Send + Sync {
     /// [`definitions`](crate::definitions). Since API 0.2.
     fn definitions(&self) -> Option<DefinitionBundle> {
         None
+    }
+
+    /// The module's issue sources (`issues.backend`), one per id in
+    /// [`ContributionManifest::issue_sources`](crate::ContributionManifest::issue_sources): issue
+    /// trackers a project can take its work from. See [`issues`](crate::issues). Since API 0.2.
+    fn issue_sources(&self) -> Vec<Arc<dyn IssueSourceProvider>> {
+        Vec::new()
     }
 }
 

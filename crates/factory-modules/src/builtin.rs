@@ -5,17 +5,26 @@ use std::sync::Arc;
 use factory_module_api::{Module, agent::AgentDescriptor};
 
 /// Bruk's built-in modules, in load order: the agent modules (`factory-module-claude`,
-/// `factory-module-codex`, `factory-module-antigravity`), each built against
-/// `factory-module-api` exactly as a module from outside Bruk would be.
+/// `factory-module-codex`, `factory-module-antigravity`) and the GitHub Issues source
+/// (`factory-module-github`), each built against `factory-module-api` exactly as a module from
+/// outside Bruk would be.
 ///
 /// Built-in modules are trusted: they may ask for network access to any host. Everything else
 /// about them is checked the same way as for any module.
 pub fn builtin_modules() -> Vec<Arc<dyn Module>> {
-    vec![
+    let mut modules: Vec<Arc<dyn Module>> = vec![
         Arc::new(factory_module_claude::ClaudeModule::new()),
         Arc::new(factory_module_codex::CodexModule::new()),
         Arc::new(factory_module_antigravity::AntigravityModule::new()),
-    ]
+    ];
+    modules.extend(offline_builtin_modules());
+    modules
+}
+
+/// The built-in modules that reach nothing until Bruk asks them to (GitHub Issues syncs only when
+/// a project does): the ones isolated tests can load without touching the network.
+pub fn offline_builtin_modules() -> Vec<Arc<dyn Module>> {
+    vec![Arc::new(factory_module_github::GitHubModule::new())]
 }
 
 /// What the agents of Bruk's built-in modules say about themselves, read without loading the

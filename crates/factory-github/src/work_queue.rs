@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::github_intake::{
-    GitHubFilterClause, GitHubFilterQualifier, GitHubIssue, GitHubSyncSnapshot,
-    normalize_assignee_handle,
+use factory_module_api::issues::{
+    Issue, IssueFilterClause, IssueFilterQualifier, IssueList, effective_clauses, normalize_handle,
+    standard,
 };
 
 /// Display mode for the project work queue canvas.
@@ -60,14 +60,14 @@ impl WorkQueueStage {
     }
 }
 
-/// Maps one or more GitHub search filter clauses (label, assignee, author, milestone, etc.)
-/// to a target workflow during intake triage.
+/// Maps one or more filter clauses (label, assignee, author, milestone, etc.) to a target
+/// workflow during intake triage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntakeRule {
     #[serde(default)]
     pub label: String,
     #[serde(default)]
-    pub clauses: Vec<GitHubFilterClause>,
+    pub clauses: Vec<IssueFilterClause>,
     pub workflow_name: String,
 }
 
@@ -75,35 +75,27 @@ impl IntakeRule {
     pub fn by_label(label: impl Into<String>, workflow_name: impl Into<String>) -> Self {
         let label = label.into();
         Self {
-            clauses: vec![GitHubFilterClause::new(
-                GitHubFilterQualifier::Label,
-                &label,
-            )],
+            clauses: vec![IssueFilterClause::label(&label)],
             label,
             workflow_name: workflow_name.into(),
         }
     }
 
     pub fn by_assignee(assignee: impl Into<String>, workflow_name: impl Into<String>) -> Self {
-        let assignee = normalize_assignee_handle(&assignee.into());
+        let assignee = normalize_handle(&assignee.into());
         Self {
             label: String::new(),
-            clauses: vec![GitHubFilterClause::new(
-                GitHubFilterQualifier::Assignee,
+            clauses: vec![IssueFilterClause::standard(
+                standard::ASSIGNEE,
                 assignee,
+                false,
             )],
             workflow_name: workflow_name.into(),
         }
     }
 
-    pub fn with_clauses(
-        clauses: Vec<GitHubFilterClause>,
-        workflow_name: impl Into<String>,
-    ) -> Self {
-        let label = if clauses.len() == 1
-            && clauses[0].qualifier == GitHubFilterQualifier::Label
-            && !clauses[0].negated
-        {
+    pub fn with_clauses(clauses: Vec<IssueFilterClause>, workflow_name: impl Into<String>) -> Self {
+        let label = if clauses.len() == 1 && clauses[0].is_label() {
             clauses[0].value.clone()
         } else {
             String::new()
@@ -116,42 +108,37 @@ impl IntakeRule {
     }
 
     /// Returns the effective filter clauses evaluated by this rule.
-    pub fn effective_clauses(&self) -> Vec<GitHubFilterClause> {
+    pub fn effective_clauses(&self) -> Vec<IssueFilterClause> {
         if !self.clauses.is_empty() {
             self.clauses.clone()
         } else if !self.label.trim().is_empty() {
-            vec![GitHubFilterClause::new(
-                GitHubFilterQualifier::Label,
-                self.label.trim(),
-            )]
+            vec![IssueFilterClause::label(self.label.trim())]
         } else {
             Vec::new()
         }
     }
 
     /// Evaluates whether all clauses of this rule match `issue`.
-    pub fn matches_issue(&self, issue: &GitHubIssue) -> bool {
+    pub fn matches_issue(&self, issue: &Issue) -> bool {
         let clauses = self.effective_clauses();
         if clauses.is_empty() {
             return false;
         }
         clauses
             .iter()
-            .all(|clause| clause.matches_locally(issue) == Some(true))
+            .all(|clause| clause.matches(issue) == Some(true))
     }
 
-    /// Short matched-rule text shown in the Work Queue inspector.
-    pub fn matched_rule_text(&self) -> String {
+    /// Short matched-rule text shown in the Work Queue inspector. `qualifiers` are the issue
+    /// source's, for how its own qualifiers read.
+    pub fn matched_rule_text(&self, qualifiers: &[IssueFilterQualifier]) -> String {
         let clauses = self.effective_clauses();
-        if clauses.len() == 1
-            && clauses[0].qualifier == GitHubFilterQualifier::Label
-            && !clauses[0].negated
-        {
+        if clauses.len() == 1 && clauses[0].is_label() {
             format!("label {} → {}", clauses[0].value, self.workflow_name)
         } else {
             let summary = clauses
                 .iter()
-                .map(GitHubFilterClause::human_summary)
+                .map(|clause| clause.summary_in(qualifiers))
                 .collect::<Vec<_>>()
                 .join(" and ");
             format!("{summary} → {}", self.workflow_name)
@@ -257,9 +244,10 @@ pub enum WorkQueueError {
     EmptyTaskTitle,
 }
 
-/// Summary returned after applying a live GitHub open-issue snapshot to a [`ProjectWorkQueue`].
+/// Summary returned after applying a project's open issues, as its issue source listed them, to
+/// a [`ProjectWorkQueue`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GitHubIntakeDiff {
+pub struct IntakeDiff {
     pub total_open: usize,
     pub newly_queued: Vec<u32>,
     pub ready_count: usize,
@@ -273,7 +261,7 @@ pub struct ProjectWorkQueue {
     pub tracker_name: String,
     pub repo_slug: String,
     #[serde(default)]
-    pub intake_filters: Vec<GitHubFilterClause>,
+    pub intake_filters: Vec<IssueFilterClause>,
     pub intake_rules: Vec<IntakeRule>,
     pub fallback_workflow: String,
     pub workflows: Vec<ProjectWorkflowSummary>,
@@ -285,8 +273,8 @@ pub struct ProjectWorkQueue {
     sync_backlog: Vec<WorkQueueItem>,
     #[serde(default)]
     issue_labels: BTreeMap<u32, Vec<String>>,
-    #[serde(default)]
-    issue_snapshots: BTreeMap<u32, GitHubIssue>,
+    #[serde(default, deserialize_with = "deserialize_snapshots")]
+    issue_snapshots: BTreeMap<u32, Issue>,
     #[serde(default)]
     unmatched_details: BTreeMap<u32, (String, String)>,
     #[serde(default)]
@@ -299,10 +287,46 @@ pub struct ProjectWorkQueue {
     /// queued. Anyone else's issues wait in Unmatched, where people can still queue them.
     #[serde(default = "trusted_authors_only_by_default")]
     pub trusted_authors_only: bool,
+    /// The filter qualifiers of the project's issue source, for how clauses read in summaries and
+    /// reasons. Not saved: set from the source whenever the project's settings are applied.
+    #[serde(skip)]
+    pub qualifiers: Vec<IssueFilterQualifier>,
 }
 
 fn trusted_authors_only_by_default() -> bool {
     true
+}
+
+/// The issues saved with a queue. Queues saved while Bruk read GitHub itself kept GitHub's
+/// `author_association` rather than whether the author is trusted, which this works out the
+/// way Bruk did then.
+fn deserialize_snapshots<'de, D>(deserializer: D) -> Result<BTreeMap<u32, Issue>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    const TRUSTED: [&str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"];
+    let raw = BTreeMap::<u32, serde_json::Value>::deserialize(deserializer)?;
+    raw.into_iter()
+        .map(|(number, mut value)| {
+            if let Some(object) = value.as_object_mut()
+                && !object.contains_key("author_trusted")
+                && let Some(association) = object.remove("author_association")
+            {
+                let trusted = association.as_str().is_some_and(|association| {
+                    TRUSTED
+                        .iter()
+                        .any(|trusted| association.trim().eq_ignore_ascii_case(trusted))
+                });
+                object.insert(
+                    "author_trusted".to_owned(),
+                    serde_json::Value::Bool(trusted),
+                );
+            }
+            serde_json::from_value(value)
+                .map(|issue| (number, issue))
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
 }
 
 impl ProjectWorkQueue {
@@ -328,6 +352,7 @@ impl ProjectWorkQueue {
             skipped_issue_numbers: Vec::new(),
             manually_queued_issue_numbers: Vec::new(),
             trusted_authors_only: true,
+            qualifiers: Vec::new(),
         }
     }
 
@@ -353,10 +378,7 @@ impl ProjectWorkQueue {
             project_name: "api-gateway".to_owned(),
             tracker_name: "GitHub Issues".to_owned(),
             repo_slug: slug.to_owned(),
-            intake_filters: vec![GitHubFilterClause::new(
-                GitHubFilterQualifier::Label,
-                "agent-ready",
-            )],
+            intake_filters: vec![IssueFilterClause::label("agent-ready")],
             intake_rules: vec![
                 IntakeRule::by_label("bug", "Fix issue"),
                 IntakeRule::by_label("docs", "Docs refresh"),
@@ -560,6 +582,7 @@ impl ProjectWorkQueue {
             skipped_issue_numbers: Vec::new(),
             manually_queued_issue_numbers: Vec::new(),
             trusted_authors_only: true,
+            qualifiers: Vec::new(),
             sync_backlog: vec![
                 WorkQueueItem {
                     issue_number: 340,
@@ -599,10 +622,7 @@ impl ProjectWorkQueue {
             project_name: "marketing-site".to_owned(),
             tracker_name: "GitHub Issues".to_owned(),
             repo_slug: slug.to_owned(),
-            intake_filters: vec![GitHubFilterClause::new(
-                GitHubFilterQualifier::Label,
-                "agent-ready",
-            )],
+            intake_filters: vec![IssueFilterClause::label("agent-ready")],
             intake_rules: vec![
                 IntakeRule::by_label("bug", "Fix issue"),
                 IntakeRule::by_label("docs", "Docs refresh"),
@@ -695,6 +715,7 @@ impl ProjectWorkQueue {
             skipped_issue_numbers: Vec::new(),
             manually_queued_issue_numbers: Vec::new(),
             trusted_authors_only: true,
+            qualifiers: Vec::new(),
         }
     }
 
@@ -706,10 +727,7 @@ impl ProjectWorkQueue {
             project_name: "mobile-app".to_owned(),
             tracker_name: "Linear".to_owned(),
             repo_slug: slug.to_owned(),
-            intake_filters: vec![GitHubFilterClause::new(
-                GitHubFilterQualifier::Label,
-                "agent-ready",
-            )],
+            intake_filters: vec![IssueFilterClause::label("agent-ready")],
             intake_rules: vec![
                 IntakeRule::by_label("bug", "Fix issue"),
                 IntakeRule::by_label("docs", "Docs refresh"),
@@ -794,6 +812,7 @@ impl ProjectWorkQueue {
             skipped_issue_numbers: Vec::new(),
             manually_queued_issue_numbers: Vec::new(),
             trusted_authors_only: true,
+            qualifiers: Vec::new(),
         }
     }
 
@@ -805,10 +824,7 @@ impl ProjectWorkQueue {
             project_name: project_name.to_owned(),
             tracker_name: "GitHub Issues".to_owned(),
             repo_slug: slug,
-            intake_filters: vec![GitHubFilterClause::new(
-                GitHubFilterQualifier::Label,
-                "agent-ready",
-            )],
+            intake_filters: vec![IssueFilterClause::label("agent-ready")],
             intake_rules: vec![
                 IntakeRule::by_label("bug", "Fix issue"),
                 IntakeRule::by_label("docs", "Docs refresh"),
@@ -865,6 +881,7 @@ impl ProjectWorkQueue {
             skipped_issue_numbers: Vec::new(),
             manually_queued_issue_numbers: Vec::new(),
             trusted_authors_only: true,
+            qualifiers: Vec::new(),
         }
     }
 
@@ -887,17 +904,14 @@ impl ProjectWorkQueue {
             + self.stage_count(WorkQueueStage::InProgress)
     }
 
-    /// Short tracker label for sidebar badge (`GitHub`, `Linear`, `itsaplan`, or empty when unconfigured).
-    pub fn tracker_short_label(&self) -> &'static str {
-        if self.tracker_name.trim().is_empty() {
-            ""
-        } else if self.tracker_name.contains("Linear") {
-            "Linear"
-        } else if self.tracker_name.contains("itsaplan") {
-            "itsaplan"
-        } else {
-            "GitHub"
-        }
+    /// Short tracker label for the sidebar badge: the first word of the issue source's name
+    /// (`GitHub` for GitHub Issues), or empty before any sync.
+    pub fn tracker_short_label(&self) -> String {
+        self.tracker_name
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
     }
 
     /// How many runs the project has had, shown beside the sidebar `Run history` entry: runs are
@@ -1002,18 +1016,8 @@ impl ProjectWorkQueue {
     }
 
     /// Returns all active project-level intake filter clauses.
-    pub fn effective_intake_filter_clauses(&self) -> Vec<GitHubFilterClause> {
-        let mut clauses: Vec<GitHubFilterClause> = Vec::new();
-        for filter in &self.intake_filters {
-            if filter.is_empty() {
-                continue;
-            }
-            let key = filter.dedupe_key();
-            if !clauses.iter().any(|existing| existing.dedupe_key() == key) {
-                clauses.push(filter.clone());
-            }
-        }
-        clauses
+    pub fn effective_intake_filter_clauses(&self) -> Vec<IssueFilterClause> {
+        effective_clauses(&self.intake_filters)
     }
 
     /// Evaluates project-level intake filters against `issue`.
@@ -1021,24 +1025,20 @@ impl ProjectWorkQueue {
     /// Returns `None` when `issue` passes all filters (or when `server_filtered` already satisfied
     /// server-side clauses), or `Some(reason)` describing why it doesn't: an author the project
     /// doesn't trust, or the first failing clause.
-    fn first_intake_filter_failure(
-        &self,
-        issue: &GitHubIssue,
-        server_filtered: bool,
-    ) -> Option<String> {
-        if self.trusted_authors_only && !issue.author_is_trusted() {
+    fn first_intake_filter_failure(&self, issue: &Issue, server_filtered: bool) -> Option<String> {
+        if self.trusted_authors_only && !issue.author_trusted {
             return Some(match issue.author.as_deref() {
                 Some(author) => format!("Opened by @{author}, who isn't a member or collaborator"),
                 None => "Opened by someone who isn't a member or collaborator".to_owned(),
             });
         }
         for clause in self.effective_intake_filter_clauses() {
-            match clause.matches_locally(issue) {
+            match clause.matches(issue) {
                 Some(true) => {}
-                Some(false) => return Some(clause.mismatch_reason()),
+                Some(false) => return Some(clause.mismatch_reason_in(&self.qualifiers)),
                 None => {
                     if !server_filtered {
-                        return Some(clause.mismatch_reason());
+                        return Some(clause.mismatch_reason_in(&self.qualifiers));
                     }
                 }
             }
@@ -1051,30 +1051,19 @@ impl ProjectWorkQueue {
     /// Returns `None` when specific intake rules are configured without a fallback workflow
     /// and none of `labels` matches any rule.
     pub fn match_workflow_for_labels(&self, labels: &[String]) -> Option<(String, String)> {
-        let synthetic = GitHubIssue {
-            number: 0,
-            title: String::new(),
-            body: String::new(),
-            labels: labels.to_vec(),
-            assignees: Vec::new(),
-            author: None,
-            milestone: None,
-            comments_count: 0,
-            created_at: None,
-            url: String::new(),
-            state: "OPEN".to_owned(),
-            updated_at: None,
-            author_association: None,
-        };
+        let synthetic = Issue::new(0, "", "").with_labels(labels.iter().cloned());
         self.match_workflow_for_issue(&synthetic)
     }
 
-    /// Resolves `(workflow_name, matched_rule)` against a full [`GitHubIssue`] (labels, assignees,
+    /// Resolves `(workflow_name, matched_rule)` against a full [`Issue`] (labels, assignees,
     /// author, milestone, title/body text, comments, dates, exclusions, etc.).
-    pub fn match_workflow_for_issue(&self, issue: &GitHubIssue) -> Option<(String, String)> {
+    pub fn match_workflow_for_issue(&self, issue: &Issue) -> Option<(String, String)> {
         for rule in &self.intake_rules {
             if rule.matches_issue(issue) {
-                return Some((rule.workflow_name.clone(), rule.matched_rule_text()));
+                return Some((
+                    rule.workflow_name.clone(),
+                    rule.matched_rule_text(&self.qualifiers),
+                ));
             }
         }
         let fallback = self.fallback_workflow.trim();
@@ -1091,13 +1080,13 @@ impl ProjectWorkQueue {
     }
 
     /// Picks the most descriptive primary badge for an issue card.
-    fn pick_primary_badge(&self, issue: &GitHubIssue) -> String {
+    fn pick_primary_badge(&self, issue: &Issue) -> String {
         for rule in &self.intake_rules {
             if rule.matches_issue(issue) {
                 let clauses = rule.effective_clauses();
                 if let Some(first) = clauses.first() {
-                    match first.qualifier {
-                        GitHubFilterQualifier::Label if !first.negated => {
+                    match first.qualifier.as_str() {
+                        standard::LABEL if !first.negated => {
                             if let Some(matched) = issue
                                 .labels
                                 .iter()
@@ -1106,11 +1095,10 @@ impl ProjectWorkQueue {
                                 return matched.clone();
                             }
                         }
-                        GitHubFilterQualifier::Assignee if !first.negated => {
-                            let target = normalize_assignee_handle(&first.value);
+                        standard::ASSIGNEE if !first.negated => {
+                            let target = normalize_handle(&first.value);
                             if let Some(matched) = issue.assignees.iter().find(|a| {
-                                target == "*"
-                                    || normalize_assignee_handle(a).eq_ignore_ascii_case(&target)
+                                target == "*" || normalize_handle(a).eq_ignore_ascii_case(&target)
                             }) {
                                 return format!("@{matched}");
                             }
@@ -1122,11 +1110,10 @@ impl ProjectWorkQueue {
             }
         }
         if let Some(other) = issue.labels.iter().find(|label| {
-            !self.intake_filters.iter().any(|f| {
-                f.qualifier == GitHubFilterQualifier::Label
-                    && !f.negated
-                    && f.value.eq_ignore_ascii_case(label)
-            })
+            !self
+                .intake_filters
+                .iter()
+                .any(|f| f.is_label() && f.value.eq_ignore_ascii_case(label))
         }) {
             return other.clone();
         }
@@ -1140,46 +1127,44 @@ impl ProjectWorkQueue {
             .unwrap_or_else(|| "issue".to_owned())
     }
 
-    /// Applies a live [`GitHubSyncSnapshot`] (including GitHub search results) to this queue. An
-    /// incomplete snapshot removes nothing from Ready for agents, since an issue it lacks may only
-    /// be past where the sync stopped reading.
-    pub fn apply_github_snapshot(&mut self, snapshot: &GitHubSyncSnapshot) -> GitHubIntakeDiff {
-        self.apply_github_issues_internal(
-            &snapshot.repo,
-            &snapshot.open_issues,
-            snapshot.server_filtered,
-            snapshot.complete,
+    /// Applies the open issues the project's issue source listed, `tracker_name` being the
+    /// source's name (`"GitHub Issues"`). An incomplete list removes nothing from Ready for
+    /// agents, since an issue it lacks may only be past where the source stopped reading.
+    pub fn apply_issue_list(&mut self, tracker_name: &str, list: &IssueList) -> IntakeDiff {
+        let tracker = tracker_name.trim();
+        if !tracker.is_empty() {
+            self.tracker_name = tracker.to_owned();
+        }
+        self.apply_issues_internal(
+            &list.source_label,
+            &list.issues,
+            list.server_filtered,
+            list.complete,
         )
     }
 
-    /// Applies a live open-issues slice from GitHub to this work queue, taking it to be every
-    /// open issue.
+    /// Applies open issues to this work queue, taking them to be every open issue.
     ///
     /// Preserves in-flight items (`InProgress`, `NeedsYou`, `DoneThisWeek`), ad-hoc items,
     /// manual workflow overrides, and explicitly skipped issue numbers while reconciling
     /// `ReadyForAgents` and `unmatched_issues` against the current intake filters and rules.
-    pub fn apply_github_issues(
-        &mut self,
-        repo_slug: &str,
-        issues: &[GitHubIssue],
-    ) -> GitHubIntakeDiff {
-        self.apply_github_issues_internal(repo_slug, issues, false, true)
+    pub fn apply_issues(&mut self, source_label: &str, issues: &[Issue]) -> IntakeDiff {
+        self.apply_issues_internal(source_label, issues, false, true)
     }
 
-    fn apply_github_issues_internal(
+    fn apply_issues_internal(
         &mut self,
-        repo_slug: &str,
-        issues: &[GitHubIssue],
+        source_label: &str,
+        issues: &[Issue],
         server_filtered: bool,
         complete: bool,
-    ) -> GitHubIntakeDiff {
-        let slug = repo_slug.trim();
-        if !slug.is_empty() {
-            self.repo_slug = slug.to_owned();
+    ) -> IntakeDiff {
+        let label = source_label.trim();
+        if !label.is_empty() {
+            self.repo_slug = label.to_owned();
         }
-        self.tracker_name = "GitHub Issues".to_owned();
 
-        // Remove ReadyForAgents tracker items that were closed remotely on GitHub (or no longer
+        // Remove ReadyForAgents tracker items that were closed in the tracker (or no longer
         // match a server-side search filter), keeping ad-hoc and already-active work. Only a
         // complete list shows that: an issue missing from a truncated one may still be open.
         if complete {
@@ -1313,7 +1298,7 @@ impl ProjectWorkQueue {
         self.refresh_ready_labels();
         self.forget_issues_out_of_sight(issues);
 
-        GitHubIntakeDiff {
+        IntakeDiff {
             total_open: issues.len(),
             newly_queued,
             ready_count: self.stage_count(WorkQueueStage::ReadyForAgents),
@@ -1325,7 +1310,7 @@ impl ProjectWorkQueue {
     /// nor the queue shows any more (closed, or gone from what GitHub lists), so the record doesn't
     /// grow with every issue the repository ever had. A sync that lists such an issue again
     /// records it again.
-    fn forget_issues_out_of_sight(&mut self, issues: &[GitHubIssue]) {
+    fn forget_issues_out_of_sight(&mut self, issues: &[Issue]) {
         let in_sight: BTreeSet<u32> = issues
             .iter()
             .map(|issue| issue.number)
@@ -1352,15 +1337,12 @@ impl ProjectWorkQueue {
         }
         let intake_prefix = if filters.is_empty() {
             "All open issues become work.".to_owned()
-        } else if filters.len() == 1
-            && filters[0].qualifier == GitHubFilterQualifier::Label
-            && !filters[0].negated
-        {
+        } else if filters.len() == 1 && filters[0].is_label() {
             format!("Open issues labeled {} become work.", filters[0].value)
         } else {
             let summary = filters
                 .iter()
-                .map(GitHubFilterClause::human_summary)
+                .map(|clause| clause.summary_in(&self.qualifiers))
                 .collect::<Vec<_>>()
                 .join(" and ");
             format!("Open issues matching {summary} become work.")
@@ -1369,10 +1351,7 @@ impl ProjectWorkQueue {
         let mut parts = Vec::new();
         for (idx, rule) in self.intake_rules.iter().enumerate() {
             let clauses = rule.effective_clauses();
-            let subject = if clauses.len() == 1
-                && clauses[0].qualifier == GitHubFilterQualifier::Label
-                && !clauses[0].negated
-            {
+            let subject = if clauses.len() == 1 && clauses[0].is_label() {
                 match clauses[0].value.as_str() {
                     "bug" if idx == 0 => "Bugs go to".to_owned(),
                     "bug" => "bugs to".to_owned(),
@@ -1382,7 +1361,7 @@ impl ProjectWorkQueue {
             } else {
                 let cond = clauses
                     .iter()
-                    .map(GitHubFilterClause::human_summary)
+                    .map(|clause| clause.summary_in(&self.qualifiers))
                     .collect::<Vec<_>>()
                     .join(" and ");
                 if idx == 0 {
@@ -1712,20 +1691,9 @@ impl ProjectWorkQueue {
             .issue_snapshots
             .get(&unmatched.issue_number)
             .cloned()
-            .unwrap_or_else(|| GitHubIssue {
-                number: unmatched.issue_number,
-                title: unmatched.title.clone(),
-                body: String::new(),
-                labels: unmatched.labels.clone(),
-                assignees: Vec::new(),
-                author: None,
-                milestone: None,
-                comments_count: 0,
-                created_at: None,
-                url: String::new(),
-                state: "OPEN".to_owned(),
-                updated_at: None,
-                author_association: None,
+            .unwrap_or_else(|| {
+                Issue::new(unmatched.issue_number, unmatched.title.clone(), "")
+                    .with_labels(unmatched.labels.iter().cloned())
             });
         let primary_label = self.pick_primary_badge(&synthetic_issue);
         let (workflow_name, matched_rule) = self
@@ -1825,26 +1793,23 @@ impl ProjectWorkQueue {
     /// Updates intake filters, routing rules, and fallback workflow, then re-matches queued items.
     pub fn update_intake_rules(
         &mut self,
-        intake_filters: Vec<GitHubFilterClause>,
+        intake_filters: Vec<IssueFilterClause>,
         rules: Vec<IntakeRule>,
         fallback_workflow: String,
     ) {
-        let old_single_label = if self.intake_filters.len() == 1
-            && self.intake_filters[0].qualifier == GitHubFilterQualifier::Label
-            && !self.intake_filters[0].negated
-        {
-            Some(self.intake_filters[0].value.clone())
-        } else {
-            None
-        };
+        let old_single_label =
+            if self.intake_filters.len() == 1 && self.intake_filters[0].is_label() {
+                Some(self.intake_filters[0].value.clone())
+            } else {
+                None
+            };
         self.intake_filters = intake_filters
             .into_iter()
             .filter(|clause| !clause.is_empty())
             .collect();
         if let (Some(old_label), Some(new_clause)) = (old_single_label, self.intake_filters.first())
             && self.intake_filters.len() == 1
-            && new_clause.qualifier == GitHubFilterQualifier::Label
-            && !new_clause.negated
+            && new_clause.is_label()
         {
             let old_reason = format!("Missing label {old_label}");
             let new_reason = format!("Missing label {}", new_clause.value);
@@ -1936,26 +1901,19 @@ impl ProjectWorkQueue {
 
     /// The issue `item` stands for, from what the queue knows of it, for an item no sync has
     /// recorded the details of.
-    fn issue_from_item(&self, item: &WorkQueueItem) -> GitHubIssue {
-        GitHubIssue {
-            number: item.issue_number,
-            title: item.title.clone(),
-            body: item.description.clone(),
-            labels: self
-                .issue_labels
+    fn issue_from_item(&self, item: &WorkQueueItem) -> Issue {
+        Issue::new(
+            item.issue_number,
+            item.title.clone(),
+            item.issue_url.clone(),
+        )
+        .with_body(item.description.clone())
+        .with_labels(
+            self.issue_labels
                 .get(&item.issue_number)
                 .cloned()
                 .unwrap_or_else(|| vec![item.label.clone()]),
-            assignees: Vec::new(),
-            author: None,
-            milestone: None,
-            comments_count: 0,
-            created_at: None,
-            url: item.issue_url.clone(),
-            state: "OPEN".to_owned(),
-            updated_at: None,
-            author_association: None,
-        }
+        )
     }
 
     /// Moves ad-hoc runs saved when Bruk numbered them among the issues to numbers of their own,
@@ -2123,10 +2081,7 @@ mod tests {
     fn update_intake_rules_rematches_queued_issues() {
         let mut queue = ProjectWorkQueue::for_project("api-gateway");
         queue.update_intake_rules(
-            vec![GitHubFilterClause::new(
-                GitHubFilterQualifier::Label,
-                "ready-for-bot",
-            )],
+            vec![IssueFilterClause::label("ready-for-bot")],
             vec![IntakeRule::by_label("bug", "Triage new issues")],
             "Dependency upgrade".to_owned(),
         );
@@ -2141,10 +2096,7 @@ mod tests {
     fn applies_live_github_issues_and_preserves_in_flight_and_skipped_items() {
         let mut queue = ProjectWorkQueue::empty("my-app");
         queue.update_intake_rules(
-            vec![GitHubFilterClause::new(
-                GitHubFilterQualifier::Label,
-                "agent-ready",
-            )],
+            vec![IssueFilterClause::label("agent-ready")],
             vec![
                 IntakeRule::by_label("bug", "Fix issue"),
                 IntakeRule::by_label("docs", "Docs refresh"),
@@ -2153,54 +2105,33 @@ mod tests {
         );
 
         let issues = vec![
-            GitHubIssue {
-                number: 10,
-                title: "Crash on empty payload".to_owned(),
-                body: "Panics when body is empty.".to_owned(),
-                labels: vec!["agent-ready".to_owned(), "bug".to_owned()],
-                assignees: Vec::new(),
-                author: Some("alice".to_owned()),
-                milestone: None,
-                comments_count: 0,
-                created_at: None,
-                url: "https://github.com/acme/my-app/issues/10".to_owned(),
-                state: "OPEN".to_owned(),
-                updated_at: None,
-                author_association: Some("MEMBER".to_owned()),
-            },
-            GitHubIssue {
-                number: 11,
-                title: "Clarify CLI flags".to_owned(),
-                body: "".to_owned(),
-                labels: vec!["agent-ready".to_owned()],
-                assignees: Vec::new(),
-                author: None,
-                milestone: None,
-                comments_count: 0,
-                created_at: None,
-                url: "https://github.com/acme/my-app/issues/11".to_owned(),
-                state: "OPEN".to_owned(),
-                updated_at: None,
-                author_association: Some("MEMBER".to_owned()),
-            },
-            GitHubIssue {
-                number: 12,
-                title: "RFC: plugin system".to_owned(),
-                body: "Needs design.".to_owned(),
-                labels: vec!["rfc".to_owned()],
-                assignees: Vec::new(),
-                author: None,
-                milestone: None,
-                comments_count: 0,
-                created_at: None,
-                url: "https://github.com/acme/my-app/issues/12".to_owned(),
-                state: "OPEN".to_owned(),
-                updated_at: None,
-                author_association: Some("MEMBER".to_owned()),
-            },
+            Issue::new(
+                10,
+                "Crash on empty payload".to_owned(),
+                "https://github.com/acme/my-app/issues/10".to_owned(),
+            )
+            .with_body("Panics when body is empty.".to_owned())
+            .with_labels(vec!["agent-ready".to_owned(), "bug".to_owned()])
+            .with_author("alice".to_owned())
+            .with_author_trusted(true),
+            Issue::new(
+                11,
+                "Clarify CLI flags".to_owned(),
+                "https://github.com/acme/my-app/issues/11".to_owned(),
+            )
+            .with_labels(vec!["agent-ready".to_owned()])
+            .with_author_trusted(true),
+            Issue::new(
+                12,
+                "RFC: plugin system".to_owned(),
+                "https://github.com/acme/my-app/issues/12".to_owned(),
+            )
+            .with_body("Needs design.".to_owned())
+            .with_labels(vec!["rfc".to_owned()])
+            .with_author_trusted(true),
         ];
 
-        let diff = queue.apply_github_issues("acme/my-app", &issues);
+        let diff = queue.apply_issues("acme/my-app", &issues);
         assert_eq!(diff.total_open, 3);
         assert_eq!(diff.newly_queued, vec![10, 11]);
         assert_eq!(diff.ready_count, 2);
@@ -2217,7 +2148,7 @@ mod tests {
         // Start #10, skip #11, and re-sync: #10 stays InProgress and #11 stays skipped.
         queue.start_issue(10).unwrap();
         queue.skip_issue(11).unwrap();
-        let diff2 = queue.apply_github_issues("acme/my-app", &issues);
+        let diff2 = queue.apply_issues("acme/my-app", &issues);
         assert!(diff2.newly_queued.is_empty());
         assert_eq!(queue.item(10).unwrap().stage, WorkQueueStage::InProgress);
         assert!(queue.item(11).is_none());
@@ -2228,23 +2159,25 @@ mod tests {
     fn routes_and_filters_issues_by_assignee_and_multi_clause_github_filters() {
         let mut queue = ProjectWorkQueue::empty("my-app");
         queue.update_intake_rules(
-            vec![GitHubFilterClause::negated(
-                GitHubFilterQualifier::Label,
+            vec![IssueFilterClause::standard(
+                standard::LABEL,
                 "blocked",
+                true,
             )],
             vec![
                 IntakeRule::with_clauses(
                     vec![
-                        GitHubFilterClause::new(GitHubFilterQualifier::Assignee, "@factory-bot"),
-                        GitHubFilterClause::new(GitHubFilterQualifier::Label, "bug"),
+                        IssueFilterClause::standard(standard::ASSIGNEE, "@factory-bot", false),
+                        IssueFilterClause::label("bug"),
                     ],
                     "Urgent Bugfix",
                 ),
                 IntakeRule::by_assignee("@factory-bot", "Agent Triage"),
                 IntakeRule::with_clauses(
-                    vec![GitHubFilterClause::new(
-                        GitHubFilterQualifier::Milestone,
+                    vec![IssueFilterClause::standard(
+                        standard::MILESTONE,
                         "v2.0",
+                        false,
                     )],
                     "Release Prep",
                 ),
@@ -2253,69 +2186,40 @@ mod tests {
         );
 
         let issues = vec![
-            GitHubIssue {
-                number: 201,
-                title: "Fix memory leak".to_owned(),
-                body: String::new(),
-                labels: vec!["bug".to_owned()],
-                assignees: vec!["factory-bot".to_owned()],
-                author: Some("alice".to_owned()),
-                milestone: None,
-                comments_count: 0,
-                created_at: None,
-                url: "https://github.com/acme/my-app/issues/201".to_owned(),
-                state: "OPEN".to_owned(),
-                updated_at: None,
-                author_association: Some("MEMBER".to_owned()),
-            },
-            GitHubIssue {
-                number: 202,
-                title: "Investigate flaky test".to_owned(),
-                body: String::new(),
-                labels: Vec::new(),
-                assignees: vec!["factory-bot".to_owned()],
-                author: None,
-                milestone: None,
-                comments_count: 0,
-                created_at: None,
-                url: "https://github.com/acme/my-app/issues/202".to_owned(),
-                state: "OPEN".to_owned(),
-                updated_at: None,
-                author_association: Some("MEMBER".to_owned()),
-            },
-            GitHubIssue {
-                number: 203,
-                title: "Cut v2.0 changelog".to_owned(),
-                body: String::new(),
-                labels: Vec::new(),
-                assignees: Vec::new(),
-                author: None,
-                milestone: Some("v2.0".to_owned()),
-                comments_count: 0,
-                created_at: None,
-                url: "https://github.com/acme/my-app/issues/203".to_owned(),
-                state: "OPEN".to_owned(),
-                updated_at: None,
-                author_association: Some("MEMBER".to_owned()),
-            },
-            GitHubIssue {
-                number: 204,
-                title: "Blocked migration".to_owned(),
-                body: String::new(),
-                labels: vec!["blocked".to_owned()],
-                assignees: vec!["factory-bot".to_owned()],
-                author: None,
-                milestone: None,
-                comments_count: 0,
-                created_at: None,
-                url: "https://github.com/acme/my-app/issues/204".to_owned(),
-                state: "OPEN".to_owned(),
-                updated_at: None,
-                author_association: Some("MEMBER".to_owned()),
-            },
+            Issue::new(
+                201,
+                "Fix memory leak".to_owned(),
+                "https://github.com/acme/my-app/issues/201".to_owned(),
+            )
+            .with_labels(vec!["bug".to_owned()])
+            .with_assignees(vec!["factory-bot".to_owned()])
+            .with_author("alice".to_owned())
+            .with_author_trusted(true),
+            Issue::new(
+                202,
+                "Investigate flaky test".to_owned(),
+                "https://github.com/acme/my-app/issues/202".to_owned(),
+            )
+            .with_assignees(vec!["factory-bot".to_owned()])
+            .with_author_trusted(true),
+            Issue::new(
+                203,
+                "Cut v2.0 changelog".to_owned(),
+                "https://github.com/acme/my-app/issues/203".to_owned(),
+            )
+            .with_milestone("v2.0".to_owned())
+            .with_author_trusted(true),
+            Issue::new(
+                204,
+                "Blocked migration".to_owned(),
+                "https://github.com/acme/my-app/issues/204".to_owned(),
+            )
+            .with_labels(vec!["blocked".to_owned()])
+            .with_assignees(vec!["factory-bot".to_owned()])
+            .with_author_trusted(true),
         ];
 
-        let diff = queue.apply_github_issues("acme/my-app", &issues);
+        let diff = queue.apply_issues("acme/my-app", &issues);
         assert_eq!(diff.ready_count, 3);
         assert_eq!(diff.unmatched_count, 1);
         assert_eq!(queue.item(201).unwrap().workflow_name, "Urgent Bugfix");
@@ -2334,43 +2238,30 @@ mod tests {
     }
 
     /// An open issue of acme/my-app labeled agent-ready, opened by `author` with `association`.
-    fn ready_issue(number: u32, author: &str, association: Option<&str>) -> GitHubIssue {
-        GitHubIssue {
+    fn ready_issue(number: u32, author: &str, association: Option<&str>) -> Issue {
+        Issue::new(
             number,
-            title: format!("Issue {number}"),
-            body: String::new(),
-            labels: vec!["agent-ready".to_owned()],
-            assignees: Vec::new(),
-            author: Some(author.to_owned()),
-            milestone: None,
-            comments_count: 0,
-            created_at: None,
-            url: format!("https://github.com/acme/my-app/issues/{number}"),
-            state: "OPEN".to_owned(),
-            updated_at: None,
-            author_association: association.map(str::to_owned),
-        }
+            format!("Issue {number}"),
+            format!("https://github.com/acme/my-app/issues/{number}"),
+        )
+        .with_label("agent-ready")
+        .with_author(author)
+        .with_author_trusted(
+            association.is_some_and(|a| ["OWNER", "MEMBER", "COLLABORATOR"].contains(&a)),
+        )
     }
 
-    fn snapshot(issues: Vec<GitHubIssue>, complete: bool) -> GitHubSyncSnapshot {
-        GitHubSyncSnapshot {
-            repo: "acme/my-app".to_owned(),
-            open_issues: issues,
-            synced_at_unix: 0,
-            search_query: "label:agent-ready".to_owned(),
-            server_filtered: true,
-            complete,
-        }
+    fn snapshot(issues: Vec<Issue>, complete: bool) -> IssueList {
+        IssueList::new("acme/my-app", issues)
+            .with_server_filtered(true)
+            .with_complete(complete)
     }
 
     #[test]
     fn an_incomplete_sync_removes_nothing_from_ready_for_agents() {
         let mut queue = ProjectWorkQueue::empty("my-app");
         queue.update_intake_rules(
-            vec![GitHubFilterClause::new(
-                GitHubFilterQualifier::Label,
-                "agent-ready",
-            )],
+            vec![IssueFilterClause::label("agent-ready")],
             Vec::new(),
             "Fix issue".to_owned(),
         );
@@ -2378,22 +2269,22 @@ mod tests {
             ready_issue(1, "alice", Some("MEMBER")),
             ready_issue(2, "alice", Some("MEMBER")),
         ];
-        queue.apply_github_snapshot(&snapshot(first, true));
+        queue.apply_issue_list("GitHub Issues", &snapshot(first, true));
         assert_eq!(queue.stage_count(WorkQueueStage::ReadyForAgents), 2);
 
         // #2 is missing from a sync that stopped early, so it may still be open: it stays.
-        let diff = queue.apply_github_snapshot(&snapshot(
-            vec![ready_issue(1, "alice", Some("MEMBER"))],
-            false,
-        ));
+        let diff = queue.apply_issue_list(
+            "GitHub Issues",
+            &snapshot(vec![ready_issue(1, "alice", Some("MEMBER"))], false),
+        );
         assert_eq!(diff.ready_count, 2);
         assert!(queue.item(2).is_some());
 
         // A complete sync without #2 means it was closed or stopped matching.
-        let diff = queue.apply_github_snapshot(&snapshot(
-            vec![ready_issue(1, "alice", Some("MEMBER"))],
-            true,
-        ));
+        let diff = queue.apply_issue_list(
+            "GitHub Issues",
+            &snapshot(vec![ready_issue(1, "alice", Some("MEMBER"))], true),
+        );
         assert_eq!(diff.ready_count, 1);
         assert!(queue.item(2).is_none());
     }
@@ -2402,26 +2293,27 @@ mod tests {
     fn syncs_forget_issues_the_queue_no_longer_shows() {
         let mut queue = ProjectWorkQueue::empty("my-app");
         queue.update_intake_rules(
-            vec![GitHubFilterClause::new(
-                GitHubFilterQualifier::Label,
-                "agent-ready",
-            )],
+            vec![IssueFilterClause::label("agent-ready")],
             Vec::new(),
             "Fix issue".to_owned(),
         );
-        let unlabeled = |number| GitHubIssue {
-            labels: Vec::new(),
-            ..ready_issue(number, "alice", Some("MEMBER"))
+        let unlabeled = |number| {
+            let mut issue = ready_issue(number, "alice", Some("MEMBER"));
+            issue.labels = Vec::new();
+            issue
         };
-        queue.apply_github_snapshot(&snapshot(
-            vec![
-                ready_issue(1, "alice", Some("MEMBER")),
-                ready_issue(2, "alice", Some("MEMBER")),
-                unlabeled(3),
-                unlabeled(4),
-            ],
-            true,
-        ));
+        queue.apply_issue_list(
+            "GitHub Issues",
+            &snapshot(
+                vec![
+                    ready_issue(1, "alice", Some("MEMBER")),
+                    ready_issue(2, "alice", Some("MEMBER")),
+                    unlabeled(3),
+                    unlabeled(4),
+                ],
+                true,
+            ),
+        );
         queue.start_issue(1).unwrap();
         let recorded = |queue: &ProjectWorkQueue| {
             let snapshots: Vec<u32> = queue.issue_snapshots.keys().copied().collect();
@@ -2433,21 +2325,20 @@ mod tests {
         assert_eq!(recorded(&queue), (vec![1, 2, 3, 4], vec![3, 4]));
 
         // A sync that stopped early keeps what's still queued or unmatched.
-        queue.apply_github_snapshot(&snapshot(vec![unlabeled(3)], false));
+        queue.apply_issue_list("GitHub Issues", &snapshot(vec![unlabeled(3)], false));
         assert_eq!(recorded(&queue), (vec![1, 2, 3], vec![3]));
 
         // #2 and #4 were closed: only #1, still being worked on, and #3, still open, stay.
-        queue.apply_github_snapshot(&snapshot(vec![unlabeled(3)], true));
+        queue.apply_issue_list("GitHub Issues", &snapshot(vec![unlabeled(3)], true));
         assert!(queue.item(2).is_none());
         assert_eq!(recorded(&queue), (vec![1, 3], vec![3]));
     }
 
     /// An open issue of acme/my-app opened by a member, with `labels`.
-    fn labeled_issue(number: u32, labels: &[&str]) -> GitHubIssue {
-        GitHubIssue {
-            labels: labels.iter().map(|label| (*label).to_owned()).collect(),
-            ..ready_issue(number, "alice", Some("MEMBER"))
-        }
+    fn labeled_issue(number: u32, labels: &[&str]) -> Issue {
+        let mut issue = ready_issue(number, "alice", Some("MEMBER"));
+        issue.labels = labels.iter().map(|label| (*label).to_owned()).collect();
+        issue
     }
 
     #[test]
@@ -2464,7 +2355,7 @@ mod tests {
         assert_eq!(queue.item(first).unwrap().issue_url, "", "no issue to open");
 
         // Issues numbered 1 and 2 are queued as issues of their own, and leave the ad-hoc runs be.
-        let diff = queue.apply_github_issues(
+        let diff = queue.apply_issues(
             "acme/my-app",
             &[labeled_issue(1, &["bug"]), labeled_issue(2, &[])],
         );
@@ -2477,7 +2368,7 @@ mod tests {
 
         // An ad-hoc run back in Ready for agents isn't an issue a sync can close.
         queue.stop_in_progress(first).unwrap();
-        queue.apply_github_issues("acme/my-app", &[]);
+        queue.apply_issues("acme/my-app", &[]);
         assert!(queue.item(first).is_some());
         assert!(queue.item(1).is_none());
     }
@@ -2527,19 +2418,14 @@ mod tests {
 
     #[test]
     fn rule_changes_send_ready_issues_that_no_longer_qualify_back_to_unmatched() {
-        let agent_ready = || {
-            vec![GitHubFilterClause::new(
-                GitHubFilterQualifier::Label,
-                "agent-ready",
-            )]
-        };
+        let agent_ready = || vec![IssueFilterClause::label("agent-ready")];
         let mut queue = ProjectWorkQueue::empty("my-app");
         queue.update_intake_rules(
             agent_ready(),
             vec![IntakeRule::by_label("bug", "Fix issue")],
             String::new(),
         );
-        queue.apply_github_issues(
+        queue.apply_issues(
             "acme/my-app",
             &[
                 labeled_issue(1, &["agent-ready", "bug"]),
@@ -2574,10 +2460,7 @@ mod tests {
 
         // #2 doesn't have the label the filters now ask for.
         queue.update_intake_rules(
-            vec![GitHubFilterClause::new(
-                GitHubFilterQualifier::Label,
-                "ready-for-bot",
-            )],
+            vec![IssueFilterClause::label("ready-for-bot")],
             vec![IntakeRule::by_label("docs", "Docs refresh")],
             "Fix issue".to_owned(),
         );
@@ -2615,7 +2498,7 @@ mod tests {
     fn an_item_whose_run_never_started_keeps_no_run_number() {
         let mut queue = ProjectWorkQueue::empty("my-app");
         queue.update_intake_rules(Vec::new(), Vec::new(), "Fix issue".to_owned());
-        queue.apply_github_issues(
+        queue.apply_issues(
             "acme/my-app",
             &[labeled_issue(1, &[]), labeled_issue(2, &[])],
         );
@@ -2656,7 +2539,7 @@ mod tests {
             ready_issue(5, "unknown", None),
         ];
 
-        let diff = queue.apply_github_issues("acme/my-app", &issues);
+        let diff = queue.apply_issues("acme/my-app", &issues);
         assert_eq!(diff.newly_queued, vec![1, 2]);
         let unmatched: Vec<(u32, &str)> = queue
             .unmatched_issues
@@ -2674,7 +2557,7 @@ mod tests {
 
         // People can still queue one themselves, and it stays queued through later syncs.
         queue.queue_unmatched_issue(4).unwrap();
-        queue.apply_github_issues("acme/my-app", &issues);
+        queue.apply_issues("acme/my-app", &issues);
         assert_eq!(
             queue.item(4).map(|item| item.stage),
             Some(WorkQueueStage::ReadyForAgents)
@@ -2682,15 +2565,34 @@ mod tests {
 
         // A queued issue whose author turns out not to be trusted goes back to Unmatched.
         let mut demoted = issues.clone();
-        demoted[1].author_association = Some("CONTRIBUTOR".to_owned());
-        queue.apply_github_issues("acme/my-app", &demoted);
+        demoted[1].author_trusted = false;
+        queue.apply_issues("acme/my-app", &demoted);
         assert!(queue.item(2).is_none());
         assert!(queue.unmatched_issues.iter().any(|i| i.issue_number == 2));
 
         // With the check off, everyone's issues are queued.
         queue.trusted_authors_only = false;
-        let diff = queue.apply_github_issues("acme/my-app", &demoted);
+        let diff = queue.apply_issues("acme/my-app", &demoted);
         assert_eq!(diff.newly_queued, vec![2, 3, 5]);
         assert!(queue.unmatched_issues.is_empty());
+    }
+
+    #[test]
+    fn queues_saved_while_bruk_read_github_itself_keep_whose_issues_are_trusted() {
+        let mut queue = ProjectWorkQueue::empty("my-app");
+        queue.apply_issues("acme/my-app", &[ready_issue(1, "alice", Some("MEMBER"))]);
+        let mut json = serde_json::to_value(&queue).unwrap();
+        // Saved then: GitHub's `author_association` rather than whether the author is trusted.
+        let saved = json["issue_snapshots"]["1"].as_object_mut().unwrap();
+        saved.remove("author_trusted");
+        saved.insert("author_association".to_owned(), serde_json::json!("MEMBER"));
+        json["issue_snapshots"]["2"] = serde_json::json!({
+            "number": 2, "title": "Drive-by", "url": "https://github.com/acme/my-app/issues/2",
+            "author_association": "NONE"
+        });
+        let loaded: ProjectWorkQueue = serde_json::from_value(json).unwrap();
+        assert!(loaded.issue_snapshots[&1].author_trusted);
+        assert!(!loaded.issue_snapshots[&2].author_trusted);
+        assert!(loaded.qualifiers.is_empty(), "qualifiers aren't saved");
     }
 }

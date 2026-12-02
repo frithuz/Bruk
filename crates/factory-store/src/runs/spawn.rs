@@ -32,8 +32,8 @@ use crate::runs::view::{RunMcpGate, run_views};
 use crate::secrets::secrets;
 use crate::shell::shell;
 use crate::state::{core, update_app_state};
-use crate::work_queue::github::spawn_github_working_label_update;
 use crate::work_queue::queues;
+use crate::work_queue::source::spawn_working_label_update;
 use crate::workflows_overview::workflows;
 
 pub(crate) fn workflow_requires_agent(workflow: &WorkflowDef, catalog: &BrukCatalog) -> bool {
@@ -85,12 +85,20 @@ pub(crate) fn resolve_runner_gate_by_id(gate_id: &str, decision: GateDecision) {
 /// The run inputs naming a run's task: `prompt`, which agents read, and `run.title`, which names
 /// the task in pull request titles and the like. For an issue, `task` is the issue's title,
 /// which whoever opened the issue wrote, so the prompt quotes it as data instead of passing it on
-/// as if Bruk had written it, and `run.title` is `Issue #N: <title>` on one line.
-pub(crate) fn run_task_inputs(task: &str, issue_number: Option<u32>) -> BTreeMap<String, String> {
+/// as if Bruk had written it, and `run.title` is `Issue #N: <title>` on one line. `source` names
+/// where the issue comes from (`GitHub Issues`).
+pub(crate) fn run_task_inputs(
+    task: &str,
+    issue_number: Option<u32>,
+    source: &str,
+) -> BTreeMap<String, String> {
     let mut inputs = BTreeMap::new();
     match issue_number {
         Some(issue_no) => {
-            inputs.insert("prompt".to_owned(), issue_task_prompt(issue_no, task));
+            inputs.insert(
+                "prompt".to_owned(),
+                issue_task_prompt(source, issue_no, task),
+            );
             let title = task.split_whitespace().collect::<Vec<_>>().join(" ");
             inputs.insert(
                 "run.title".to_owned(),
@@ -165,7 +173,12 @@ pub(crate) fn spawn_real_workflow_run(
                     };
 
                     let project_env = core.agent_env(Some(&settings));
-                    let inputs = run_task_inputs(task, issue_number);
+                    let issue_source = crate::issue_sources::run_issue_source(core, &settings);
+                    let source_name = issue_source.as_ref().map_or_else(
+                        || "the project's issue tracker".to_owned(),
+                        |s| s.name.clone(),
+                    );
+                    let inputs = run_task_inputs(task, issue_number, &source_name);
 
                     let seq = runner_registry()
                         .lock()
@@ -190,6 +203,7 @@ pub(crate) fn spawn_real_workflow_run(
                             catalog,
                             inputs,
                             issue_number,
+                            issue_source,
                             github_repo,
                             github_auth: None,
                             github_auth_mode: settings.github_auth_mode,
@@ -204,7 +218,12 @@ pub(crate) fn spawn_real_workflow_run(
                             use_isolated_worktrees: settings.use_isolated_worktrees,
                             branch_prefix: settings.branch_prefix.clone(),
                             open_prs_as_draft: settings.open_prs_as_draft,
-                            link_pr_closes_issue: settings.link_pr_closes_issue,
+                            // "Closes #N" names an issue of the pull request's repository, which
+                            // only a GitHub Issues source has.
+                            link_pr_closes_issue: settings.link_pr_closes_issue
+                                && settings
+                                    .issue_source
+                                    .is_source(factory_types::GITHUB_ISSUE_SOURCE),
                             project_env,
                             path_env: core.path_lookup.resolve_path_env(),
                             ssh_auth_sock: Some(
@@ -286,8 +305,6 @@ pub(crate) fn spawn_real_workflow_run(
     let project_root = request.project_root.clone();
     let default_branch = request.default_branch.clone();
     let ssh_auth_sock = request.ssh_auth_sock.clone();
-    // The repository the run's issue is in, which the run's end takes the working label off.
-    let github_repo = request.github_repo.clone().unwrap_or_default();
 
     let record = ActiveRunRecord {
         db,
@@ -713,7 +730,7 @@ pub(crate) fn spawn_real_workflow_run(
                 }
 
                 if let Some(issue_no) = finished_issue_cleanup {
-                    spawn_github_working_label_update(&proj_name, &github_repo, issue_no, false);
+                    spawn_working_label_update(&proj_name, issue_no, false);
                 }
 
                 if is_finished {

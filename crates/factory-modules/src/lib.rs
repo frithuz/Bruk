@@ -49,6 +49,9 @@ mod error;
 mod gate;
 mod host;
 mod http;
+mod issues;
+#[cfg(test)]
+mod issues_tests;
 mod log;
 mod notification;
 pub mod policy;
@@ -75,11 +78,12 @@ mod workspace;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub use approval::{PermissionAnswer, PermissionPrompt, PermissionPrompter, PromptSettled};
-pub use builtin::{builtin_agent_descriptors, builtin_modules};
+pub use builtin::{builtin_agent_descriptors, builtin_modules, offline_builtin_modules};
 pub use effort::{EFFORT_OPTION, EffortFit, effort_choices, fit_effort};
 pub use environment::SessionEnvironment;
 pub use error::HostError;
 pub use host::{AgentInfo, ModuleFailure, ModuleHost, ModuleHostConfig, ModuleInfo};
+pub use issues::IssueSourceInfo;
 pub use notification::{NotificationSink, SetupItem};
 pub use process::{INTERNAL_ENV_PREFIXES, INTERNAL_ENV_VARS};
 pub use routing::{AgentModules, NoHost, sandbox_mode};

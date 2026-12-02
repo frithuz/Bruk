@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    API_VERSION, AgentProviderId, ApiVersion, ModuleId,
+    API_VERSION, AgentProviderId, ApiVersion, IssueSourceId, ModuleId,
     definitions::{DefinitionKind, DefinitionsManifest, is_definition_id},
 };
 
@@ -208,6 +208,14 @@ impl ModuleManifest {
         self
     }
 
+    /// Lists an issue source the module contributes (`issues.backend`), which
+    /// [`Module::issue_sources`](crate::Module::issue_sources) returns.
+    #[must_use]
+    pub fn with_issue_source(mut self, id: IssueSourceId) -> Self {
+        self.contributions.issue_sources.push(id);
+        self
+    }
+
     /// Lists the definitions the module contributes (`definitions`), which
     /// [`Module::definitions`](crate::Module::definitions) returns; usually
     /// [`DefinitionBundle::manifest`](crate::definitions::DefinitionBundle::manifest) of them.
@@ -241,6 +249,15 @@ impl ModuleManifest {
                 return Err(ManifestError::DuplicateAgentProvider {
                     module: self.id.clone(),
                     provider: provider.clone(),
+                });
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for source in &self.contributions.issue_sources {
+            if !seen.insert(source) {
+                return Err(ManifestError::DuplicateIssueSource {
+                    module: self.id.clone(),
+                    issue_source: source.clone(),
                 });
             }
         }
@@ -298,9 +315,9 @@ fn is_host_name(host: &str) -> bool {
 
 /// What a module contributes, one entry per contribution point.
 ///
-/// Version 0.1 had one point, `agent.provider`; version 0.2 adds `settings.pane` and
-/// `definitions`. Later API versions add fields here, each defaulting to empty, so older
-/// manifests stay valid.
+/// Version 0.1 had one point, `agent.provider`; version 0.2 adds `settings.pane`,
+/// `definitions` and `issues.backend`. Later API versions add fields here, each defaulting to
+/// empty, so older manifests stay valid.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -319,6 +336,11 @@ pub struct ContributionManifest {
     /// Since API 0.2.
     #[serde(skip_serializing_if = "DefinitionsManifest::is_empty")]
     pub definitions: DefinitionsManifest,
+    /// Ids of the [`IssueSourceProvider`](crate::issues::IssueSourceProvider)s the module returns
+    /// from [`Module::issue_sources`](crate::Module::issue_sources) (`issues.backend`). Since
+    /// API 0.2.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub issue_sources: Vec<IssueSourceId>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -331,7 +353,10 @@ impl ContributionManifest {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.agent_providers.is_empty() && !self.settings_pane && self.definitions.is_empty()
+        self.agent_providers.is_empty()
+            && !self.settings_pane
+            && self.definitions.is_empty()
+            && self.issue_sources.is_empty()
     }
 }
 
@@ -339,6 +364,7 @@ setters!(ContributionManifest {
     with_agent_provider(agent_providers): push AgentProviderId;
     with_settings_pane(settings_pane): exact bool;
     with_definitions(definitions): exact DefinitionsManifest;
+    with_issue_source(issue_sources): push IssueSourceId;
 });
 
 /// A problem with a [`ModuleManifest`].
@@ -354,6 +380,11 @@ pub enum ManifestError {
     DuplicateAgentProvider {
         module: ModuleId,
         provider: AgentProviderId,
+    },
+    #[error("module `{module}` lists issue source `{issue_source}` more than once")]
+    DuplicateIssueSource {
+        module: ModuleId,
+        issue_source: IssueSourceId,
     },
     #[error("module `{module}` asks for network access to `{host}`, which isn't a host name")]
     InvalidNetworkHost { module: ModuleId, host: String },
@@ -508,6 +539,35 @@ mod tests {
     }
 
     #[test]
+    fn issue_sources_are_listed_only_when_there_are_some_and_only_once() {
+        let listed = manifest().with_issue_source(IssueSourceId::from_static("github"));
+        let json = serde_json::to_value(&listed).unwrap();
+        assert_eq!(
+            json["contributions"],
+            serde_json::json!({ "agent_providers": ["codex"], "issue_sources": ["github"] })
+        );
+        let back: ModuleManifest = serde_json::from_value(json).unwrap();
+        assert_eq!(back, listed);
+        listed.validate().unwrap();
+        assert!(
+            !serde_json::to_value(manifest()).unwrap()["contributions"]
+                .as_object()
+                .unwrap()
+                .contains_key("issue_sources")
+        );
+
+        let only_source = ModuleManifest::new(ModuleId::from_static("acme.jira"), "Jira", "1")
+            .with_issue_source(IssueSourceId::from_static("jira"));
+        assert!(!only_source.contributions.is_empty());
+
+        let twice = only_source.with_issue_source(IssueSourceId::from_static("jira"));
+        assert_eq!(
+            twice.validate().unwrap_err().to_string(),
+            "module `acme.jira` lists issue source `jira` more than once"
+        );
+    }
+
+    #[test]
     fn older_manifests_without_optional_fields_still_load() {
         let manifest: ModuleManifest = serde_json::from_value(serde_json::json!({
             "id": "acme.tool",
@@ -520,6 +580,7 @@ mod tests {
         assert!(manifest.contributions.is_empty());
         assert!(!manifest.contributions.settings_pane);
         assert!(manifest.contributions.definitions.is_empty());
+        assert!(manifest.contributions.issue_sources.is_empty());
         manifest.validate().unwrap();
     }
 

@@ -18,8 +18,8 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 pub use environment::{EnvironmentService, SessionEnvToken};
 pub use http::{
-    Checksum, DEFAULT_MAX_RESPONSE_BYTES, DownloadOutcome, DownloadRequest, HttpError, HttpRequest,
-    HttpResponse, HttpService,
+    Checksum, DEFAULT_MAX_RESPONSE_BYTES, DownloadOutcome, DownloadRequest, HttpError, HttpMethod,
+    HttpRequest, HttpResponse, HttpService,
 };
 pub use log::{LogLevel, LogService};
 pub use notification::{ActionTarget, Notification, NotificationAction, NotificationService};
@@ -96,6 +96,16 @@ impl StorageService for Unavailable {
 
 impl HttpService for Unavailable {
     fn get(&self, _request: HttpRequest, _cancel: &CancelToken) -> Result<HttpResponse, HttpError> {
+        Err(HttpError::Denied {
+            reason: unavailable("HTTP"),
+        })
+    }
+
+    fn send(
+        &self,
+        _request: HttpRequest,
+        _cancel: &CancelToken,
+    ) -> Result<HttpResponse, HttpError> {
         Err(HttpError::Denied {
             reason: unavailable("HTTP"),
         })

@@ -571,6 +571,28 @@ fn contributes_card(module: &ModuleInfo) -> impl IntoElement {
             .child(card_divider())
             .child(value_row("Definitions", definitions, false));
     }
+    if !manifest.contributions.issue_sources.is_empty() {
+        any = true;
+        // Named as Project Settings › Issues & intake names them, while the module is on.
+        let sources: Vec<String> = manifest
+            .contributions
+            .issue_sources
+            .iter()
+            .map(|id| {
+                store::issue_source(id.as_str())
+                    .map_or_else(|| id.to_string(), |source| source.descriptor.name)
+            })
+            .collect();
+        card = card.child(card_divider()).child(value_row(
+            if sources.len() == 1 {
+                "Issue source"
+            } else {
+                "Issue sources"
+            },
+            sources.join(", "),
+            false,
+        ));
+    }
     if !any {
         card = card
             .child(card_divider())

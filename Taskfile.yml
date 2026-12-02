@@ -104,6 +104,7 @@ tasks:
         -p factory-module-claude
         -p factory-module-codex
         -p factory-module-antigravity
+        -p factory-module-github
         -p factory-modules
         -p factory-machines
         -p factory-github

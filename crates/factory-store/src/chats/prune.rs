@@ -13,12 +13,12 @@ use factory_types::{IssueSourceAuthMode, current_unix_seconds};
 use nsh_core::prelude::*;
 
 use crate::chats::{CHAT_PRUNING, Chats, chats};
+use crate::github_auth::resolve_github_auth_off_thread;
 use crate::jobs::run_in_background;
 use crate::project_settings::project_settings;
 use crate::secrets::secrets;
 use crate::shell::{Shell, shell};
 use crate::state::core;
-use crate::work_queue::github::resolve_github_auth_off_thread;
 
 impl Chats {
     /// Whether the chat `chat_id` has to wait while prune checks its worktree, saying so when it

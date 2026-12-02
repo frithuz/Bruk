@@ -1049,6 +1049,7 @@ dependencies = [
  "factory-config",
  "factory-github",
  "factory-machines",
+ "factory-module-api",
  "factory-runner",
  "factory-secrets",
  "factory-storage",
@@ -1085,6 +1086,7 @@ dependencies = [
 name = "factory-github"
 version = "0.0.0"
 dependencies = [
+ "factory-module-api",
  "factory-secrets",
  "factory-types",
  "log",
@@ -1154,6 +1156,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory-module-github"
+version = "0.0.0"
+dependencies = [
+ "factory-module-api",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "factory-modules"
 version = "0.0.0"
 dependencies = [
@@ -1165,6 +1177,7 @@ dependencies = [
  "factory-module-api",
  "factory-module-claude",
  "factory-module-codex",
+ "factory-module-github",
  "factory-secrets",
  "factory-types",
  "log",
@@ -1229,6 +1242,7 @@ dependencies = [
  "factory-chat",
  "factory-config",
  "factory-github",
+ "factory-module-api",
  "factory-secrets",
  "factory-types",
  "factory-workflows",
@@ -1254,6 +1268,7 @@ dependencies = [
  "factory-logging",
  "factory-machines",
  "factory-module-api",
+ "factory-module-github",
  "factory-modules",
  "factory-runner",
  "factory-secrets",
@@ -1358,6 +1373,7 @@ dependencies = [
  "factory-config",
  "factory-flags",
  "factory-github",
+ "factory-module-api",
  "factory-secrets",
  "factory-store",
  "factory-types",

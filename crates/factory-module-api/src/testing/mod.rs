@@ -46,8 +46,41 @@ pub use storage::TempStorageService;
 use self::gate::{Gate, Gated};
 use crate::{
     Capability, HostInfo, HostServices, Module, ModuleContext, ModuleError, ModuleId,
-    agent::AgentProvider,
+    agent::AgentProvider, issues::IssueSourceProvider,
 };
+
+/// Checks that the issue sources `module` returns are exactly the ones its manifest lists, each
+/// once.
+fn check_issue_sources(module: &dyn Module) -> Result<(), ModuleError> {
+    let manifest = module.manifest();
+    let mut declared: BTreeSet<_> = manifest.contributions.issue_sources.iter().collect();
+    let mut returned = BTreeSet::new();
+    for source in module.issue_sources() {
+        let id = source.descriptor().id;
+        if !returned.insert(id.clone()) {
+            return Err(ModuleError::InvalidManifest {
+                message: format!("module `{}` returns issue source `{id}` twice", manifest.id),
+            });
+        }
+        if !declared.remove(&id) {
+            return Err(ModuleError::InvalidManifest {
+                message: format!(
+                    "module `{}` returns issue source `{id}`, which its manifest doesn't list",
+                    manifest.id
+                ),
+            });
+        }
+    }
+    if let Some(missing) = declared.into_iter().next() {
+        return Err(ModuleError::InvalidManifest {
+            message: format!(
+                "module `{}` lists issue source `{missing}` but doesn't return it",
+                manifest.id
+            ),
+        });
+    }
+    Ok(())
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -134,8 +167,9 @@ impl TestHost {
     /// Loads `module` the way Bruk does: checks its manifest and API version, calls
     /// [`Module::init`], and checks that the agent providers it returns are exactly the ones its
     /// manifest lists, that it returns a settings handler exactly when its manifest lists a
-    /// settings pane, and that the definitions it returns are exactly the ones its manifest lists
-    /// ([`DefinitionsManifest::check`](crate::definitions::DefinitionsManifest::check)).
+    /// settings pane, that the definitions it returns are exactly the ones its manifest lists
+    /// ([`DefinitionsManifest::check`](crate::definitions::DefinitionsManifest::check)), and that
+    /// the issue sources it returns are exactly the ones its manifest lists.
     pub fn load(&self, module: &dyn Module) -> Result<Vec<Arc<dyn AgentProvider>>, ModuleError> {
         let manifest = module.manifest();
         manifest.validate()?;
@@ -209,11 +243,22 @@ impl TestHost {
             .contributions
             .definitions
             .check(&manifest.id, module.definitions().as_ref())?;
+        check_issue_sources(module)?;
         Ok(providers)
     }
 
     pub fn module_id(&self) -> &ModuleId {
         &self.module_id
+    }
+
+    /// The issue sources `module` returns, checked against its manifest as
+    /// [`TestHost::load`] checks them. Doesn't call [`Module::init`].
+    pub fn issue_sources(
+        &self,
+        module: &dyn Module,
+    ) -> Result<Vec<Arc<dyn IssueSourceProvider>>, ModuleError> {
+        check_issue_sources(module)?;
+        Ok(module.issue_sources())
     }
 
     /// The module's folder, `<temp_root>/modules/<module id>/`.

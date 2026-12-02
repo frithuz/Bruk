@@ -153,10 +153,8 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     app.wait_for("api-gateway · Issues & intake").unwrap();
     assert!(app.screen().shows("Project settings"));
     assert!(app.screen().shows("Intake rules"));
-    assert_eq!(
-        app.screen().input_text("id:ps-github-repo").unwrap(),
-        Some("acme/api-gateway")
-    );
+    assert!(app.screen().shows("GitHub Issues"));
+    assert!(app.screen().shows("Module \u{b7} GitHub"));
 
     // Switch to another project's Work queue and verify "Edit intake rules" opens that project's settings.
     app.press("role:button[marketing-site]").unwrap();
@@ -167,6 +165,10 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     app.press("role:button[Edit intake rules]").unwrap();
     app.wait_for("marketing-site · Issues & intake").unwrap();
     assert!(app.screen().shows("Intake rules"));
+    assert!(app.screen().shows("GitHub Issues"));
+    // The repository pull requests go to is under General.
+    app.press("id:ps-tab-general").unwrap();
+    app.wait_for("id:ps-github-repo").unwrap();
     assert_eq!(
         app.screen().input_text("id:ps-github-repo").unwrap(),
         Some("acme/marketing-site")
@@ -330,18 +332,12 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
         app.screen()
             .shows("Work items delegated to an agent member")
     );
-    assert!(app.screen().shows("From a module"));
-    assert!(app.screen().shows("No issue source modules installed"));
-    assert_eq!(
-        app.screen().input_text("id:ps-github-repo").unwrap(),
-        Some("acme/api-gateway")
-    );
+    // GitHub Issues comes from Bruk's GitHub module, which says so.
+    assert!(app.screen().shows("Module \u{b7} GitHub"));
     assert_eq!(
         app.screen().input_text("id:ps-concurrency-input").unwrap(),
         Some("2")
     );
-    assert!(app.screen().shows("Your GitHub CLI (gh) sign-in"));
-    assert!(app.screen().shows("Use a Token Instead..."));
     assert!(
         app.screen()
             .shows("Connected · 14 open issues · synced 1 min ago")
@@ -385,17 +381,6 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
             .shows("Link the pull request so merging closes the issue")
     );
 
-    // Switch GitHub sign-in to a personal access token and back to GitHub CLI.
-    app.press("id:ps-use-token-btn").unwrap();
-    app.wait_for("id:ps-token-input").unwrap();
-    app.type_text("id:ps-token-input", "ghp_placeholder_secret_9a2c")
-        .unwrap();
-    app.press("id:ps-token-save").unwrap();
-    app.wait_for("Personal access token (ghp_••••••••••••9a2c)")
-        .unwrap();
-    app.press("id:ps-use-gh-cli-btn").unwrap();
-    app.wait_for("Your GitHub CLI (gh) sign-in").unwrap();
-
     // Add a new intake rule and verify it appears before the fallback row.
     app.press("id:ps-add-rule-btn").unwrap();
     app.wait_for("id:ps-new-rule-label").unwrap();
@@ -403,13 +388,13 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     app.press("id:ps-rule-save").unwrap();
     app.wait_for("has label security").unwrap();
 
-    // Switch issue source to itsaplan and back to GitHub Issues.
+    // Switch issue source to itsaplan and back to GitHub Issues, which then waits to be verified
+    // again.
     app.press("id:ps-source-itsaplan").unwrap();
     app.wait_for("Signed in as @factory-bot via workspace token")
         .unwrap();
     app.press("id:ps-source-github").unwrap();
-    app.wait_for("Connected · 14 open issues · synced 1 min ago")
-        .unwrap();
+    app.wait_for("Ready to verify · press Test & Sync").unwrap();
 
     // Toggle the trusted-author, auto-start and issue-update checkboxes.
     app.press("id:ps-trusted-authors-checkbox").unwrap();
@@ -420,6 +405,25 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     // Navigate through all remaining sidebar tabs and verify placeholder content.
     app.press("id:ps-tab-general").unwrap();
     app.wait_for("Branches & worktrees").unwrap();
+
+    // Pull requests: the repository and how gh signs in, switched to a personal access token and
+    // back to GitHub CLI.
+    assert!(app.screen().shows("Pull requests"));
+    assert_eq!(
+        app.screen().input_text("id:ps-github-repo").unwrap(),
+        Some("acme/api-gateway")
+    );
+    assert!(app.screen().shows("Your GitHub CLI (gh) sign-in"));
+    assert!(app.screen().shows("Use a Token Instead..."));
+    app.press("id:ps-use-token-btn").unwrap();
+    app.wait_for("id:ps-token-input").unwrap();
+    app.type_text("id:ps-token-input", "ghp_placeholder_secret_9a2c")
+        .unwrap();
+    app.press("id:ps-token-save").unwrap();
+    app.wait_for("Personal access token (ghp_••••••••••••9a2c)")
+        .unwrap();
+    app.press("id:ps-use-gh-cli-btn").unwrap();
+    app.wait_for("Your GitHub CLI (gh) sign-in").unwrap();
     assert!(
         app.screen()
             .shows("origin · git@github.com:acme/api-gateway.git")
@@ -988,11 +992,13 @@ fn github_intake_syncs_real_issues_persists_settings_and_updates_working_label()
         .to_string(),
     )
     .unwrap();
+    // It turns down every `gh api` once `gh-unauthorized` exists, as when its login has expired.
+    let unauthorized = temp.path().join("gh-unauthorized");
     let gh_script = format!(
         r#"#!/bin/sh
 echo "TOKEN=${{GH_TOKEN:-}} ARGS=$*" >> "{}"
 if [ "$1" = "api" ]; then
-  if [ "${{GH_TOKEN:-}}" = "ghp_invalid_token_0000" ]; then
+  if [ -e "{}" ]; then
     echo "HTTP 401: Bad credentials" >&2
     exit 1
   fi
@@ -1002,6 +1008,7 @@ fi
 exit 0
 "#,
         gh_log.display(),
+        unauthorized.display(),
         search.display()
     );
     write_fake_cli(&bin_dir, "gh", &gh_script);
@@ -1019,11 +1026,14 @@ exit 0
         app.press("role:button[Link Project]").unwrap();
         app.wait_for("Registered project 'billing-api'").unwrap();
 
-        // Project Settings should auto-detect `acme/billing-api` from git origin.
+        // The GitHub module's settings start from the repository's `acme/billing-api` origin.
         app.press_key("mod+shift+,").unwrap();
         app.wait_for("billing-api · Issues & intake").unwrap();
+        app.wait_for("id:ps-source-setting-repository").unwrap();
         assert_eq!(
-            app.screen().input_text("id:ps-github-repo").unwrap(),
+            app.screen()
+                .input_text("id:ps-source-setting-repository")
+                .unwrap(),
             Some("acme/billing-api")
         );
         assert!(app.screen().shows("Ready to verify · press Test & Sync"));
@@ -1043,8 +1053,8 @@ exit 0
         app.press("id:ps-rule-save").unwrap();
         app.wait_for("has label bug").unwrap();
 
-        // Trigger real GitHub sync via `Test & Sync`.
-        app.press("id:ps-github-sync-btn").unwrap();
+        // Sync through the GitHub module with `Test & Sync`.
+        app.press("id:ps-source-sync-btn").unwrap();
         app.wait_for("Connected · 3 open issues · synced just now")
             .unwrap();
 
@@ -1079,7 +1089,7 @@ exit 0
         let (prompt, title) = recorded.split_once("\n---\n").unwrap();
         assert!(
             prompt.starts_with(
-                "Work on GitHub issue #101. Its title is quoted below as a JSON string"
+                "Work on issue #101 from GitHub Issues. Its title is quoted below as a JSON string"
             ),
             "{prompt}"
         );
@@ -1139,20 +1149,14 @@ exit 0
         assert!(reopened.screen().shows("Retry webhook timeouts"));
         assert!(reopened.screen().shows("Audit billing metrics"));
 
-        // Switch to an invalid PAT and verify auth failure surfaces cleanly.
+        // GitHub turns gh's login down: the failure surfaces cleanly.
+        std::fs::write(&unauthorized, "").unwrap();
         reopened.press_key("mod+shift+,").unwrap();
         reopened.wait_for("billing-api · Issues & intake").unwrap();
-        reopened.press("id:ps-use-token-btn").unwrap();
-        reopened.wait_for("id:ps-token-input").unwrap();
         reopened
-            .type_text("id:ps-token-input", "ghp_invalid_token_0000")
+            .wait_for("id:ps-source-setting-repository")
             .unwrap();
-        reopened.press("id:ps-token-save").unwrap();
-        reopened
-            .wait_for("Personal access token (ghp_••••••••••••0000)")
-            .unwrap();
-
-        reopened.press("id:ps-github-sync-btn").unwrap();
+        reopened.press("id:ps-source-sync-btn").unwrap();
         reopened
             .wait_for("Sync error · GitHub authentication failed: HTTP 401: Bad credentials")
             .unwrap();
@@ -1161,6 +1165,48 @@ exit 0
         reopened.press("id:sidebar-work-queue-1").unwrap();
         reopened.wait_for("id:wq-sync-error-banner").unwrap();
     }
+}
+
+/// GitHub Issues was Bruk's own before it was a module: a project set up then keeps its
+/// repository, now as the GitHub module's settings for the project, and pull requests keep it too.
+#[test]
+fn github_settings_saved_before_the_module_become_its_settings() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("legacy-api");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("legacy-api", &repo_dir, "main", "")
+            .unwrap();
+        let mut settings = factory_core::ProjectSettings::empty(
+            "legacy-api",
+            &repo_dir.display().to_string(),
+            "main",
+        );
+        settings.github_repo = "acme/legacy-api".to_owned();
+        db.save_project_settings(project.id, &settings).unwrap();
+    }
+
+    let mut app = start_with_db(db_path);
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("legacy-api · Issues & intake").unwrap();
+    app.wait_for("id:ps-source-setting-repository").unwrap();
+    assert_eq!(
+        app.screen()
+            .input_text("id:ps-source-setting-repository")
+            .unwrap(),
+        Some("acme/legacy-api")
+    );
+    assert!(app.screen().shows("Ready to verify · press Test & Sync"));
+
+    app.press("id:ps-tab-general").unwrap();
+    app.wait_for("id:ps-github-repo").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:ps-github-repo").unwrap(),
+        Some("acme/legacy-api")
+    );
 }
 
 /// Waits up to ten seconds for `ready` to hold.
@@ -1283,7 +1329,7 @@ fn stopping_queued_work_stops_its_run_and_labels_only_the_github_issue() {
     app.wait_for("Query: label:agent-ready").unwrap();
     app.type_text("id:ps-fallback-workflow", "Fix issue")
         .unwrap();
-    app.press("id:ps-github-sync-btn").unwrap();
+    app.press("id:ps-source-sync-btn").unwrap();
     app.wait_for("Connected · 2 open issues · synced just now")
         .unwrap();
     app.press("id:sidebar-work-queue-1").unwrap();
@@ -1397,9 +1443,12 @@ fn github_intake_supports_optional_assignee_and_search_filter_rules() {
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("filters-demo · Issues & intake").unwrap();
 
-    // Configure repo and add an optional assignee search filter (`assignee:factory-bot`).
-    app.type_text("id:ps-github-repo", "acme/filters-demo")
+    // Name the repository on the GitHub module's settings, and add an optional assignee search
+    // filter (`assignee:factory-bot`).
+    app.wait_for("id:ps-source-setting-repository").unwrap();
+    app.type_text("id:ps-source-setting-repository", "acme/filters-demo")
         .unwrap();
+    app.press("id:ps-source-setting-repository-save").unwrap();
 
     app.press("id:ps-add-filter-btn").unwrap();
     app.wait_for("id:ps-filter-value").unwrap();
@@ -1420,7 +1469,7 @@ fn github_intake_supports_optional_assignee_and_search_filter_rules() {
 
     // Sync via GitHub CLI: GitHub's search applies the assignee filter, and #501 + #502 are
     // queued while #503, opened by an outside contributor, waits in Unmatched.
-    app.press("id:ps-github-sync-btn").unwrap();
+    app.press("id:ps-source-sync-btn").unwrap();
     app.wait_for("Synced acme/filters-demo — 3 open (2 ready, 2 newly queued, 1 unmatched)")
         .unwrap();
     assert!(
@@ -1452,7 +1501,7 @@ fn github_intake_supports_optional_assignee_and_search_filter_rules() {
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("filters-demo · Issues & intake").unwrap();
     app.press("id:ps-trusted-authors-checkbox").unwrap();
-    app.press("id:ps-github-sync-btn").unwrap();
+    app.press("id:ps-source-sync-btn").unwrap();
     app.wait_for("Synced acme/filters-demo — 3 open (3 ready, 1 newly queued, 0 unmatched)")
         .unwrap();
     app.press("id:sidebar-work-queue-1").unwrap();
@@ -1525,8 +1574,10 @@ fn an_incomplete_issue_list_says_so_and_leaves_ready_work_in_place() {
     // Every open issue labeled agent-ready goes to Fix issue; the first sync reads both.
     app.press_key("mod+shift+,").unwrap();
     app.wait_for("billing-api · Issues & intake").unwrap();
-    app.type_text("id:ps-github-repo", "acme/billing-api")
+    app.wait_for("id:ps-source-setting-repository").unwrap();
+    app.type_text("id:ps-source-setting-repository", "acme/billing-api")
         .unwrap();
+    app.press("id:ps-source-setting-repository-save").unwrap();
     app.press("id:ps-add-filter-btn").unwrap();
     app.wait_for("id:ps-filter-value").unwrap();
     app.type_text("id:ps-filter-value", "agent-ready").unwrap();
@@ -1535,13 +1586,13 @@ fn an_incomplete_issue_list_says_so_and_leaves_ready_work_in_place() {
     app.type_text("id:ps-fallback-workflow", "Fix issue")
         .unwrap();
     answer_search(false, &[101, 102]);
-    app.press("id:ps-github-sync-btn").unwrap();
+    app.press("id:ps-source-sync-btn").unwrap();
     app.wait_for("Synced acme/billing-api — 2 open (2 ready, 2 newly queued, 0 unmatched)")
         .unwrap();
 
     // GitHub gives up partway: #102 isn't in what was read, but it stays in Ready for agents.
     answer_search(true, &[101]);
-    app.press("id:ps-github-sync-btn").unwrap();
+    app.press("id:ps-source-sync-btn").unwrap();
     app.wait_for(
         "Synced acme/billing-api — 1 open (2 ready, 0 unmatched) · only part of the list was read, so nothing left Ready for agents",
     )

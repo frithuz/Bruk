@@ -1,7 +1,7 @@
 //! The work queue: each project's issues, the workflows they go to, and starting, reviewing,
 //! stopping and requeueing them.
 
-pub(crate) mod github;
+pub(crate) mod source;
 
 use std::collections::BTreeMap;
 
@@ -14,14 +14,11 @@ use nsh_core::prelude::*;
 
 use crate::inbox::inbox;
 use crate::inbox::setup::close_notifications;
-use crate::project_settings::project_settings;
 use crate::runs::registry::runner_registry;
 use crate::runs::spawn::spawn_real_workflow_run;
 use crate::shell::{ActiveView, set_status_message, shell};
 use crate::state::{Core, PathLookup, core};
-use crate::work_queue::github::{
-    spawn_github_working_label_update, sync_github_issues_for_active_project,
-};
+use crate::work_queue::source::{spawn_working_label_update, sync_issues_for_active_project};
 
 /// The work queue of each project, and the Work Queue page's controls.
 #[derive(Clone, Default)]
@@ -238,8 +235,8 @@ pub fn start_work_queue_issue(issue_number: u32) {
 }
 
 /// Starts the workflow run for a work queue item the queue has just moved to In progress, and
-/// remembers which run it is so the item moves on when the run ends. A GitHub issue's run is
-/// linked to the issue and gets the working label; an ad-hoc run's isn't. When the run can't
+/// remembers which run it is so the item moves on when the run ends. An issue's run is linked to
+/// the issue and gets the working label; an ad-hoc run's isn't. When the run can't
 /// start, the item is held in Needs setup with the reason instead of holding a slot with nothing
 /// running.
 fn start_queue_item_run(project_name: &str, issue_number: u32, announce: bool) {
@@ -255,14 +252,14 @@ fn start_queue_item_run(project_name: &str, issue_number: u32, announce: bool) {
                 )
             })
     });
-    let Some((workflow_name, title, github_issue)) = item else {
+    let Some((workflow_name, title, from_tracker)) = item else {
         return;
     };
     let result = spawn_real_workflow_run(
         project_name,
         &workflow_name,
         &title,
-        github_issue.then_some(issue_number),
+        from_tracker.then_some(issue_number),
         false,
     );
     if let Ok((run_id, _)) = &result
@@ -274,13 +271,11 @@ fn start_queue_item_run(project_name: &str, issue_number: u32, announce: bool) {
         reg.queue_items
             .insert(run_id.clone(), (project_name.to_owned(), issue_number));
     }
-    let mut repo = String::new();
     batch(|| {
         core().with_untracked(|core| {
             shell().update(|shell| {
                 queues().update(|queues| {
-                    project_settings().with_untracked(|settings| {
-        repo = settings.project_github_repo(project_name);
+                    {
         let queue = queues.ensure_queue_mut(core, project_name);
         match &result {
             Ok((_, run_number)) => {
@@ -292,7 +287,7 @@ fn start_queue_item_run(project_name: &str, issue_number: u32, announce: bool) {
                     item.run_number = Some(*run_number);
                 }
                 if announce {
-                    shell.status_message = Some(if github_issue {
+                    shell.status_message = Some(if from_tracker {
                         format!("Started issue #{issue_number} as run #{run_number}")
                     } else {
                         format!("Started ad-hoc run #{run_number} ({workflow_name}): {title}")
@@ -311,13 +306,13 @@ fn start_queue_item_run(project_name: &str, issue_number: u32, announce: bool) {
             }
         }
         queues.persist_work_queue_by_name(core, project_name);
-    })
+    }
                 })
             })
         })
     });
-    if github_issue && result.is_ok() {
-        spawn_github_working_label_update(project_name, &repo, issue_number, true);
+    if from_tracker && result.is_ok() {
+        spawn_working_label_update(project_name, issue_number, true);
     }
 }
 
@@ -458,7 +453,7 @@ pub fn request_changes_work_queue_review(issue_number: u32) {
 }
 
 /// Stops the run of an In progress work queue item and puts the item back in Ready for agents.
-/// The run's end takes the working label off a GitHub issue; an item with no run going has it
+/// The run's end takes the working label off its issue; an item with no run going has it
 /// taken off here, and an ad-hoc item has no label to take off.
 pub fn stop_work_queue_issue(issue_number: u32) {
     let mut stopped = None;
@@ -466,33 +461,30 @@ pub fn stop_work_queue_issue(issue_number: u32) {
         core().with_untracked(|core| {
             shell().update(|shell| {
                 queues().update(|queues| {
-                    project_settings().with_untracked(|settings| {
-                        let name = core.selected_project_name();
-                        let repo = settings.project_github_repo(&name);
-                        let queue = queues.ensure_queue_mut(core, &name);
-                        let ad_hoc = queue
-                            .item(issue_number)
-                            .is_some_and(|item| item.is_ad_hoc());
-                        match queue.stop_in_progress(issue_number) {
-                            Ok(()) => {
-                                queues.work_queue_selected_issue = Some(issue_number);
-                                shell.status_message = Some(format!(
-                                    "Stopped run for {} and re-queued",
-                                    work_item_reference(issue_number)
-                                ));
-                                queues.persist_active_work_queue(core);
-                                stopped = Some((name, repo, ad_hoc));
-                            }
-                            Err(err) => {
-                                shell.status_message = Some(err.to_string());
-                            }
+                    let name = core.selected_project_name();
+                    let queue = queues.ensure_queue_mut(core, &name);
+                    let ad_hoc = queue
+                        .item(issue_number)
+                        .is_some_and(|item| item.is_ad_hoc());
+                    match queue.stop_in_progress(issue_number) {
+                        Ok(()) => {
+                            queues.work_queue_selected_issue = Some(issue_number);
+                            shell.status_message = Some(format!(
+                                "Stopped run for {} and re-queued",
+                                work_item_reference(issue_number)
+                            ));
+                            queues.persist_active_work_queue(core);
+                            stopped = Some((name, ad_hoc));
                         }
-                    })
+                        Err(err) => {
+                            shell.status_message = Some(err.to_string());
+                        }
+                    }
                 })
             })
         })
     });
-    let Some((project_name, repo, ad_hoc)) = stopped else {
+    let Some((project_name, ad_hoc)) = stopped else {
         return;
     };
     // The item is back in Ready for agents, so the run is no longer its run: its end leaves the
@@ -516,7 +508,7 @@ pub fn stop_work_queue_issue(issue_number: u32) {
     match control {
         Some(control) => control.stop(),
         None if !ad_hoc => {
-            spawn_github_working_label_update(&project_name, &repo, issue_number, false);
+            spawn_working_label_update(&project_name, issue_number, false);
         }
         None => {}
     }
@@ -670,7 +662,7 @@ pub fn resume_queued_work_for_project(project_id: ProjectId) {
         })
     });
     if !resumed_issues.is_empty() {
-        sync_github_issues_for_active_project(false);
+        sync_issues_for_active_project(false);
     }
 }
 

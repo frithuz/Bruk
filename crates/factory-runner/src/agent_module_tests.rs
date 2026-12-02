@@ -348,6 +348,7 @@ fn module_request(
         catalog: BrukCatalog::builtin_only(),
         inputs: BTreeMap::new(),
         issue_number: None,
+        issue_source: None,
         github_repo: None,
         github_auth: None,
         github_auth_mode: IssueSourceAuthMode::GitHubCli,

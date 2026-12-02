@@ -16,8 +16,8 @@ use std::{
 
 use factory_config::bruk_home::BrukHome;
 use factory_module_api::{
-    AgentProviderId, CancelToken, Capability, HostInfo, HostServices, Module, ModuleContext,
-    ModuleError, ModuleId, ModuleManifest, ModuleSettingsHandler, ProgressSink,
+    AgentProviderId, CancelToken, Capability, HostInfo, HostServices, IssueSourceId, Module,
+    ModuleContext, ModuleError, ModuleId, ModuleManifest, ModuleSettingsHandler, ProgressSink,
     agent::{
         AgentDescriptor, AgentProvider, AgentStatus, AuthEventSink, AuthStatus, InstallRequest,
         InstallStatus, SignInRequest,
@@ -34,6 +34,7 @@ use crate::{
     environment::{HostEnvironmentService, SessionEnvRegistry},
     gate::{Gate, Gated},
     http::{HostHttpService, HttpTransport, UreqTransport},
+    issues::{LoadedIssueSource, collect_issue_sources},
     lock,
     log::{ActiveRedactors, HostLogService},
     notification::{HostNotificationService, NotificationCenter, NotificationSink, SetupItem},
@@ -61,6 +62,7 @@ pub struct ModuleHostConfig {
     transport: Option<Arc<dyn HttpTransport>>,
     sign_in_stop_grace: Duration,
     picked_secrets: Option<Arc<dyn PickedSecrets>>,
+    tool_path: Option<Arc<[PathBuf]>>,
 }
 
 impl ModuleHostConfig {
@@ -77,6 +79,7 @@ impl ModuleHostConfig {
             transport: None,
             sign_in_stop_grace: sign_in::STOP_GRACE,
             picked_secrets: None,
+            tool_path: None,
         }
     }
 
@@ -111,6 +114,15 @@ impl ModuleHostConfig {
     #[must_use]
     pub fn with_picked_secrets(mut self, picked: Arc<dyn PickedSecrets>) -> Self {
         self.picked_secrets = Some(picked);
+        self
+    }
+
+    /// The folders modules look tools up in (`ProcessService::login_shell_path`), in place of
+    /// the login shell's `PATH`: for isolated tests, where `gh` and the like come from a folder
+    /// of fakes. Module processes still get Bruk's own `PATH`.
+    #[must_use]
+    pub fn with_tool_path(mut self, path: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.tool_path = Some(path.into_iter().collect());
         self
     }
 
@@ -152,6 +164,7 @@ pub(crate) struct Shared {
     pub(crate) permissions: Arc<PermissionBroker>,
     transport: Arc<dyn HttpTransport>,
     picked_secrets: Option<Arc<dyn PickedSecrets>>,
+    tool_path: Option<Arc<[PathBuf]>>,
 }
 
 impl Shared {
@@ -166,7 +179,8 @@ impl Shared {
             id.clone(),
             Arc::clone(&self.sessions),
             Arc::clone(&self.processes),
-        );
+        )
+        .with_tool_path(self.tool_path.clone());
         let http = HostHttpService::new(
             id.clone(),
             grants,
@@ -220,7 +234,7 @@ pub(crate) struct ModuleActivity {
 pub(crate) struct Busy(Arc<ModuleActivity>);
 
 impl Busy {
-    fn new(activity: &Arc<ModuleActivity>) -> Self {
+    pub(crate) fn new(activity: &Arc<ModuleActivity>) -> Self {
         activity.busy.fetch_add(1, Ordering::SeqCst);
         Self(Arc::clone(activity))
     }
@@ -348,6 +362,8 @@ pub struct ModuleHost {
     failures: Vec<ModuleFailure>,
     /// The agents of the modules that are on.
     agents: RwLock<BTreeMap<AgentProviderId, LoadedAgent>>,
+    /// The issue sources (`issues.backend`) of the modules that are on.
+    issue_sources: RwLock<BTreeMap<IssueSourceId, LoadedIssueSource>>,
     /// One module is turned on or off at a time.
     toggling: Mutex<()>,
     status: Arc<StatusGenerations>,
@@ -368,9 +384,10 @@ impl ModuleHost {
     /// Loading checks the manifest and its API version, gives the module its context and calls
     /// [`Module::init`], then checks that the agents it returns are exactly the ones its manifest
     /// lists and that no other module already provides them, that it returns a settings handler
-    /// exactly when its manifest lists a settings pane, and that the definitions it returns are
-    /// exactly the ones its manifest lists. A module people turned off is checked as far as its
-    /// manifest and kept, but not initialised until it is turned on.
+    /// exactly when its manifest lists a settings pane, that the definitions it returns are
+    /// exactly the ones its manifest lists, and that the issue sources it returns are exactly the
+    /// ones its manifest lists and no other module already provides them. A module people turned
+    /// off is checked as far as its manifest and kept, but not initialised until it is turned on.
     pub fn start(config: ModuleHostConfig, modules: Vec<Arc<dyn Module>>) -> Self {
         let transport = config
             .transport
@@ -392,12 +409,14 @@ impl ModuleHost {
             permissions: PermissionBroker::new(),
             transport,
             picked_secrets: config.picked_secrets,
+            tool_path: config.tool_path,
         });
         let mut host = Self {
             shared,
             modules: Vec::new(),
             failures: Vec::new(),
             agents: RwLock::default(),
+            issue_sources: RwLock::default(),
             toggling: Mutex::default(),
             status: Arc::default(),
             sign_ins: SignIns::new(config.sign_in_stop_grace),
@@ -478,9 +497,10 @@ impl ModuleHost {
                 agents,
                 self.collect_settings_handler(entry)?,
                 Self::collect_definitions(entry)?,
+                self.collect_issue_sources(entry)?,
             ))
         });
-        let (agents, settings, definitions) = match contributions {
+        let (agents, settings, definitions, sources) = match contributions {
             Ok(contributions) => contributions,
             Err(error) => {
                 let _ = guard("shutting down", || entry.module.shutdown());
@@ -489,7 +509,7 @@ impl ModuleHost {
         };
         log::info!(
             target: "bruk::modules",
-            "module.loaded id={id} version={} api={} agents=[{}] settings_pane={} definitions={}",
+            "module.loaded id={id} version={} api={} agents=[{}] settings_pane={} definitions={} issue_sources=[{}]",
             manifest.version,
             manifest.api_version,
             agents
@@ -498,11 +518,21 @@ impl ModuleHost {
                 .collect::<Vec<_>>()
                 .join(","),
             settings.is_some(),
-            definitions.as_ref().map_or(0, DefinitionBundle::len)
+            definitions.as_ref().map_or(0, DefinitionBundle::len),
+            sources
+                .iter()
+                .map(|source| source.descriptor.id.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
         );
         let mut map = self.agents_mut();
         for agent in agents {
             map.insert(agent.descriptor.id.clone(), agent);
+        }
+        drop(map);
+        let mut map = self.issue_sources_mut();
+        for source in sources {
+            map.insert(source.descriptor.id.clone(), source);
         }
         *lock(&entry.running) = Some(Running {
             settings,
@@ -590,6 +620,44 @@ impl ModuleHost {
             }),
             _ => Ok(handler),
         }
+    }
+
+    fn collect_issue_sources(
+        &self,
+        entry: &ModuleEntry,
+    ) -> Result<Vec<LoadedIssueSource>, ModuleError> {
+        let manifest = &entry.manifest;
+        let providers = guard("listing its issue sources", || entry.module.issue_sources())?;
+        let loaded = self.issue_sources_ref();
+        collect_issue_sources(
+            &manifest.id,
+            &manifest.name,
+            &manifest.contributions.issue_sources,
+            providers,
+            &entry.ctx,
+            &entry.activity,
+            |id| loaded.get(id).map(|source| source.module_id.clone()),
+        )
+    }
+
+    pub(crate) fn issue_sources_ref(
+        &self,
+    ) -> RwLockReadGuard<'_, BTreeMap<IssueSourceId, LoadedIssueSource>> {
+        self.issue_sources
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn issue_sources_mut(
+        &self,
+    ) -> RwLockWriteGuard<'_, BTreeMap<IssueSourceId, LoadedIssueSource>> {
+        self.issue_sources
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn is_shut_down(&self) -> bool {
+        self.shut_down.load(Ordering::SeqCst)
     }
 
     fn agents_ref(&self) -> RwLockReadGuard<'_, BTreeMap<AgentProviderId, LoadedAgent>> {
@@ -795,6 +863,8 @@ impl ModuleHost {
                 });
             }
             agents.retain(|_, agent| agent.module_id != *id);
+            self.issue_sources_mut()
+                .retain(|_, source| source.module_id != *id);
             running.take();
         }
         if let Err(err) =
@@ -975,7 +1045,7 @@ impl ModuleHost {
         HostError::Module(self.shared.redactors.redact_value(err))
     }
 
-    fn call<T>(
+    pub(crate) fn call<T>(
         &self,
         what: &str,
         f: impl FnOnce() -> Result<T, ModuleError>,

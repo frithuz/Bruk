@@ -1,0 +1,19 @@
+[package]
+name = "factory-module-github"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Bruk's GitHub Issues module: a repository's open issues as a project's work, with comments, labels and status, through the GitHub CLI's sign-in or a personal access token."
+
+[lib]
+doctest = false
+
+# A module crate: it depends on factory-module-api alone, as a module from outside Bruk would
+# (scripts/check-module-boundaries.py checks this).
+[dependencies]
+factory-module-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

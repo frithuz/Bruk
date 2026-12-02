@@ -6,8 +6,9 @@
 
 pub use factory_chat::{chat, chat_attachment, chat_git};
 pub use factory_config::{bruk_home, inbox, mcp, preferences, project_settings};
-pub use factory_github::{github_intake, work_queue};
+pub use factory_github::{github, work_queue};
 pub use factory_machines as machines;
+pub use factory_module_api::issues;
 pub use factory_runner as runner;
 pub use factory_storage::{dashboard, secrets_migration, storage};
 pub use factory_types::model;
@@ -67,14 +68,10 @@ pub use definitions::{
     sync_project_workflows_from_catalog, validate_identifier,
 };
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
-pub use github_intake::{
-    AGENT_WORKING_LABEL, DetectedGitRemote, GH_BINARY_NAME, GitHubAuth, GitHubFilterClause,
-    GitHubFilterQualifier, GitHubIntakeError, GitHubIssue, GitHubSyncSnapshot,
-    add_github_issue_label, build_github_search_query, comment_on_github_issue,
-    current_unix_seconds, detect_git_remote_info, fetch_github_open_issues,
-    fetch_github_open_issues_with_filter, format_synced_relative, normalize_assignee_handle,
-    normalize_github_repo_slug, parse_github_issues_json, parse_github_repo_slug,
-    remove_github_issue_label, resolve_gh_binary,
+pub use github::{
+    AGENT_WORKING_LABEL, DetectedGitRemote, GH_BINARY_NAME, GitHubAuth, GitHubError,
+    current_unix_seconds, detect_git_remote_info, format_synced_relative,
+    normalize_github_repo_slug, parse_github_repo_slug, resolve_gh_binary,
 };
 pub use inbox::{
     AlwaysAllowScope, AnsweredInboxItem, AttentionRequest, AttentionRequestBody,
@@ -82,6 +79,7 @@ pub use inbox::{
     McpProblemDetail, PermissionDetail, PermissionRiskTag, QuestionDetail, QuestionOption,
     ReviewDetail, ReviewFileStat, SecretProblemDetail, WaitingRulesConfig,
 };
+pub use issues::{Issue, IssueFilterClause, IssueFilterQualifier, IssueList};
 pub use machines::{
     BRUK_APP_VERSION, BRUK_DATA_SCHEMA, CoreUpdatePolicy, MachineAgentKind, MachineCatchUpSummary,
     MachineConnectionStatus, MachinePlatform, MachineRecord, MachineSession, MachinesError,
@@ -129,7 +127,7 @@ pub use storage::{
     ChatUsageRecord, PersistedChatUsage, PersistedWorkflowRun, ProjectDatabase, StorageError,
 };
 pub use work_queue::{
-    GitHubIntakeDiff, IntakeRule, ProjectWorkQueue, ProjectWorkflowSummary, UnmatchedIssue,
+    IntakeDiff, IntakeRule, ProjectWorkQueue, ProjectWorkflowSummary, UnmatchedIssue,
     WorkQueueError, WorkQueueItem, WorkQueueStage, WorkQueueViewMode,
 };
 pub use workflow_editor::{

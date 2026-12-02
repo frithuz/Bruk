@@ -16,6 +16,9 @@ pub enum HostError {
     /// Preferences › Modules.
     #[error("the {module} module is turned off: turn it on in Preferences › Modules")]
     ModuleOff { module: String },
+    /// No loaded module provides this issue source (`issues.backend`).
+    #[error("no module provides the issue source `{0}`")]
+    UnknownIssueSource(String),
     /// No module with this id is loaded.
     #[error("no module `{0}` is loaded")]
     UnknownModule(String),

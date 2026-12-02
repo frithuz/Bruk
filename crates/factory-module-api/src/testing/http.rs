@@ -12,7 +12,7 @@ use crate::{
     CancelToken, ProgressReport, ProgressSink,
     services::{
         Checksum, DEFAULT_MAX_RESPONSE_BYTES, DownloadOutcome, DownloadRequest, HttpError,
-        HttpRequest, HttpResponse, HttpService,
+        HttpMethod, HttpRequest, HttpResponse, HttpService,
     },
 };
 
@@ -72,6 +72,7 @@ impl HttpFixture {
 #[derive(Default)]
 struct State {
     fixtures: HashMap<String, HttpFixture>,
+    method_fixtures: HashMap<(HttpMethod, String), HttpFixture>,
     failures: HashMap<String, HttpError>,
     checksum_failures: HashSet<String>,
     requests: Vec<HttpRequest>,
@@ -79,8 +80,8 @@ struct State {
     download_roots: Option<Vec<PathBuf>>,
 }
 
-/// An [`HttpService`] for tests, answering from fixtures registered per URL. A URL without one
-/// fails with [`HttpError::Network`].
+/// An [`HttpService`] for tests, answering from fixtures registered per URL, or per method and
+/// URL ([`FakeHttpService::respond_to`]). A URL without one fails with [`HttpError::Network`].
 ///
 /// Downloads behave like the host's: size limits and checksums are checked before anything is
 /// written, the file is written to a `.part` file and renamed into place, and progress is
@@ -108,6 +109,14 @@ impl FakeHttpService {
         state.fixtures.insert(url, fixture);
     }
 
+    /// Answers `method` requests to `url` with `fixture`, before any fixture for the URL alone.
+    pub fn respond_to(&self, method: HttpMethod, url: impl Into<String>, fixture: HttpFixture) {
+        let url = url.into();
+        let mut state = lock(&self.state);
+        state.failures.remove(&url);
+        state.method_fixtures.insert((method, url), fixture);
+    }
+
     /// Fails requests and downloads of `url` with `error`.
     pub fn fail(&self, url: impl Into<String>, error: HttpError) {
         lock(&self.state).failures.insert(url.into(), error);
@@ -118,7 +127,7 @@ impl FakeHttpService {
         lock(&self.state).checksum_failures.insert(url.into());
     }
 
-    /// Every [`HttpService::get`] so far, in order.
+    /// Every [`HttpService::get`] and [`HttpService::send`] so far, in order.
     pub fn requests(&self) -> Vec<HttpRequest> {
         lock(&self.state).requests.clone()
     }
@@ -129,13 +138,18 @@ impl FakeHttpService {
     }
 
     fn fixture(&self, url: &str) -> Result<HttpFixture, HttpError> {
+        self.fixture_for(HttpMethod::Get, url)
+    }
+
+    fn fixture_for(&self, method: HttpMethod, url: &str) -> Result<HttpFixture, HttpError> {
         let state = lock(&self.state);
         if let Some(error) = state.failures.get(url) {
             return Err(error.clone());
         }
         state
-            .fixtures
-            .get(url)
+            .method_fixtures
+            .get(&(method, url.to_owned()))
+            .or_else(|| state.fixtures.get(url))
             .cloned()
             .ok_or_else(|| HttpError::Network {
                 url: url.to_owned(),
@@ -178,11 +192,24 @@ fn io_error(err: std::io::Error) -> HttpError {
 
 impl HttpService for FakeHttpService {
     fn get(&self, request: HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, HttpError> {
+        if request.method != HttpMethod::Get {
+            lock(&self.state).requests.push(request.clone());
+            return Err(HttpError::Denied {
+                reason: format!(
+                    "a {} request has to go through HttpService::send",
+                    request.method
+                ),
+            });
+        }
+        self.send(request, cancel)
+    }
+
+    fn send(&self, request: HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, HttpError> {
         lock(&self.state).requests.push(request.clone());
         if cancel.is_cancelled() {
             return Err(HttpError::Cancelled);
         }
-        let fixture = self.fixture(&request.url)?;
+        let fixture = self.fixture_for(request.method, &request.url)?;
         let limit = request.max_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
         if fixture.body.len() as u64 > limit {
             return Err(HttpError::TooLarge {
