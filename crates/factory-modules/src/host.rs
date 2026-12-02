@@ -26,6 +26,7 @@ use factory_module_api::{
     definitions::DefinitionBundle,
     services::{SettingsScope, StorageError},
     settings::{SettingActionOutcome, SettingsMap, SettingsSchema},
+    views::ViewProvider,
 };
 use factory_secrets::{MemoryStore, SecretRedactor, SecretStore};
 
@@ -46,6 +47,7 @@ use crate::{
     sign_in::{self, BrowserOpener, SignInProgress, SignIns},
     steps::{LoadedStepType, collect_step_types},
     storage::HostStorageService,
+    views::{HostUiRefreshService, HostWorkspaceService, ViewCenter},
 };
 
 /// Runs `f`, turning a panic in module code into an error so one module can't take Bruk down.
@@ -167,6 +169,9 @@ pub(crate) struct Shared {
     transport: Arc<dyn HttpTransport>,
     picked_secrets: Option<Arc<dyn PickedSecrets>>,
     tool_path: Option<Arc<[PathBuf]>>,
+    /// What Bruk's window registered for modules' views: where requests to draw one again go, and
+    /// what the window shows.
+    pub(crate) views: Arc<ViewCenter>,
 }
 
 impl Shared {
@@ -209,6 +214,17 @@ impl Shared {
             Arc::clone(&self.redactors),
         )
         .with_picked(self.picked_secrets.clone());
+        let workspace =
+            HostWorkspaceService::new(Arc::clone(&self.views), Arc::clone(&self.redactors));
+        let ui_refresh = HostUiRefreshService::new(
+            id.clone(),
+            manifest
+                .contributions
+                .views
+                .iter()
+                .map(|view| view.id.clone()),
+            Arc::clone(&self.views),
+        );
         let services = HostServices::unavailable()
             .with_process(Arc::new(Gated::new(Arc::new(process), gate.clone())))
             .with_storage(Arc::new(Gated::new(storage, gate.clone())))
@@ -220,7 +236,9 @@ impl Shared {
                 Arc::clone(&self.redactors),
             )))
             .with_notifications(Arc::new(Gated::new(Arc::new(notifications), gate.clone())))
-            .with_secrets(Arc::new(Gated::new(Arc::new(secrets), gate)));
+            .with_secrets(Arc::new(Gated::new(Arc::new(secrets), gate.clone())))
+            .with_workspace(Arc::new(Gated::new(Arc::new(workspace), gate)))
+            .with_ui_refresh(Arc::new(ui_refresh));
         ModuleContext::new(id, self.host_info.clone(), services)
     }
 }
@@ -276,6 +294,8 @@ pub(crate) struct Running {
     definitions: Option<DefinitionBundle>,
     /// What runs its commands (`command`), when it lists any.
     pub(crate) commands: Option<Arc<dyn CommandHandler>>,
+    /// What draws its views, when it lists any.
+    pub(crate) views: Option<Arc<dyn ViewProvider>>,
 }
 
 impl ModuleEntry {
@@ -396,8 +416,8 @@ impl ModuleHost {
     /// exactly the ones its manifest lists, that the issue sources it returns are exactly the
     /// ones its manifest lists and no other module already provides them, that the step types it
     /// returns are exactly the ones its manifest lists, each with a valid descriptor and a form
-    /// that edits only its inputs, and that it returns a command handler exactly when its manifest
-    /// lists commands. A module people turned
+    /// that edits only its inputs, that it returns a command handler exactly when its manifest
+    /// lists commands, and a view provider exactly when it lists views. A module people turned
     /// off is checked as far as its manifest and kept, but not initialised until it is turned on.
     pub fn start(config: ModuleHostConfig, modules: Vec<Arc<dyn Module>>) -> Self {
         let transport = config
@@ -421,6 +441,7 @@ impl ModuleHost {
             transport,
             picked_secrets: config.picked_secrets,
             tool_path: config.tool_path,
+            views: ViewCenter::new(),
         });
         let mut host = Self {
             shared,
@@ -513,18 +534,20 @@ impl ModuleHost {
                 self.collect_issue_sources(entry)?,
                 Self::collect_step_types(entry)?,
                 Self::collect_command_handler(entry)?,
+                Self::collect_view_provider(entry)?,
             ))
         });
-        let (agents, settings, definitions, sources, step_types, commands) = match contributions {
-            Ok(contributions) => contributions,
-            Err(error) => {
-                let _ = guard("shutting down", || entry.module.shutdown());
-                return Err(error);
-            }
-        };
+        let (agents, settings, definitions, sources, step_types, commands, views) =
+            match contributions {
+                Ok(contributions) => contributions,
+                Err(error) => {
+                    let _ = guard("shutting down", || entry.module.shutdown());
+                    return Err(error);
+                }
+            };
         log::info!(
             target: "bruk::modules",
-            "module.loaded id={id} version={} api={} agents=[{}] settings_pane={} definitions={} issue_sources=[{}] step_types=[{}] commands={} menu_items={} toolbar_items={} statusbar_items={}",
+            "module.loaded id={id} version={} api={} agents=[{}] settings_pane={} definitions={} issue_sources=[{}] step_types=[{}] commands={} menu_items={} toolbar_items={} statusbar_items={} views={}",
             manifest.version,
             manifest.api_version,
             agents
@@ -547,7 +570,8 @@ impl ModuleHost {
             manifest.contributions.commands.len(),
             manifest.contributions.menu_items.len(),
             manifest.contributions.toolbar_items.len(),
-            manifest.contributions.statusbar_items.len()
+            manifest.contributions.statusbar_items.len(),
+            manifest.contributions.views.len()
         );
         let mut map = self.agents_mut();
         for agent in agents {
@@ -568,8 +592,31 @@ impl ModuleHost {
             settings,
             definitions,
             commands,
+            views,
         });
         Ok(())
+    }
+
+    /// The module's view provider, which it returns exactly when its manifest lists views.
+    fn collect_view_provider(
+        entry: &ModuleEntry,
+    ) -> Result<Option<Arc<dyn ViewProvider>>, ModuleError> {
+        let id = &entry.manifest.id;
+        let provider = guard("listing its views", || entry.module.view_provider())?;
+        match (
+            entry.manifest.contributions.views.is_empty(),
+            provider.is_some(),
+        ) {
+            (false, false) => Err(ModuleError::InvalidManifest {
+                message: format!("module `{id}` lists views but doesn't return a view provider"),
+            }),
+            (true, true) => Err(ModuleError::InvalidManifest {
+                message: format!(
+                    "module `{id}` returns a view provider, but its manifest lists no views"
+                ),
+            }),
+            _ => Ok(provider),
+        }
     }
 
     /// The module's command handler, which it returns exactly when its manifest lists commands.

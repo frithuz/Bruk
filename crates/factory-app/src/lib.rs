@@ -190,6 +190,8 @@ fn app_surface() -> impl IntoElement {
         let _span = boot_log::span("boot.ui.install_menubar");
         ui::menubar::install_menubar_and_attention_surfaces();
     }
+    // Modules read what the window shows, and their views are drawn again when it changes.
+    factory_store::watch_window_for_module_views();
     // Quitting and the updater's restart both come here. This Bruk counts as open until its
     // quit is done, so that another one quitting in the same process (tests run several) leaves
     // what this one started alone.

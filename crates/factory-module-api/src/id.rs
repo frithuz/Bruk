@@ -192,6 +192,13 @@ id_type! {
     StatusBarItemId
 }
 
+id_type! {
+    /// Identifies a view (a [`ViewDocument`](crate::views::ViewDocument) the module draws) within
+    /// its module. Bruk names it `<module id>/<view id>` ([`view_ref`](crate::views::view_ref)),
+    /// so two modules may use the same id.
+    ViewId
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

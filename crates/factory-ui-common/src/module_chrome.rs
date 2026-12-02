@@ -1,11 +1,12 @@
 //! What modules add to Bruk's window (`toolbar.item`, `statusbar.item`, BRUK-82), drawn with
 //! Bruk's own controls: toolbar buttons at the trailing end of the header, and short texts in the
-//! footer bar. Each carries the module's badge, and its tooltip names the module.
+//! footer bar, which run a command or open one of the module's views in a popover above them
+//! (BRUK-83). Each carries the module's badge, and its tooltip names the module.
 
 use factory_module_api::{agent::IconRef, commands::CommandSource};
 use factory_store::{self as store, ModuleStatusItem, ModuleToolbarAction, ModuleToolbarItem};
 use factory_ui_kit::{icons, palette};
-use nsh_base::button;
+use nsh_base::{button, popover};
 use nsh_core::{
     element::{
         ImageSrc, Interactive,
@@ -212,18 +213,21 @@ fn toolbar_button(item: ModuleToolbarItem) -> impl IntoElement {
     view().tooltip(tooltip).child(button)
 }
 
-/// The modules' status bar items whose `when` holds, for the footer bar.
+/// The modules' status bar items whose `when` holds, for the footer bar. They are drawn again only
+/// when they change, so an open popover stays open while the rest of the window changes (a line in
+/// the status bar, a run's progress).
 pub fn module_status_items() -> impl IntoElement {
-    dynamic(|| {
+    let items = computed(store::module_statusbar_items);
+    dynamic(move || {
         let mut row = view().flex_row().items_center().gap(px(12.0));
-        for item in store::module_statusbar_items() {
+        for item in items.get() {
             row = row.child(status_item(item));
         }
         row
     })
 }
 
-fn status_item(item: ModuleStatusItem) -> impl IntoElement {
+fn status_item(item: ModuleStatusItem) -> AnyElement {
     let tooltip = module_tooltip(
         &item.module_name,
         item.tooltip.as_deref().unwrap_or(&item.text),
@@ -237,6 +241,12 @@ fn status_item(item: ModuleStatusItem) -> impl IntoElement {
             .text_size(px(11.0))
             .text_color(palette::text_secondary()),
     );
+    if let Some((view_id, title)) = item.view.clone() {
+        return view()
+            .tooltip(tooltip)
+            .child(status_popover(&item, content, view_id, title))
+            .into_element();
+    }
     let command = item.command.clone();
     let button = button()
         .test_id(&chrome_test_id("module-status", &item.module_id, &item.id))
@@ -252,5 +262,46 @@ fn status_item(item: ModuleStatusItem) -> impl IntoElement {
         .rounded(px(4.0))
         .hover(|s| s.bg(palette::subtle_surface_bg()))
         .child(content);
-    view().tooltip(tooltip).child(button)
+    view().tooltip(tooltip).child(button).into_element()
+}
+
+/// A status bar item that opens its module's view in a popover above it. The view is drawn each
+/// time the popover opens, and again while it is open when the module or the window asks.
+fn status_popover(
+    item: &ModuleStatusItem,
+    content: View,
+    view_id: String,
+    title: String,
+) -> AnyElement {
+    let module = item.module_id.clone();
+    let trigger = view()
+        .test_id(&chrome_test_id("module-status", &item.module_id, &item.id))
+        .accessible(true)
+        .role(AccessibilityRole::Button)
+        .label(format!(
+            "{} ({}): show {title}",
+            item.text, item.module_name
+        ))
+        .px(px(4.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .hover(|s| s.bg(palette::subtle_surface_bg()))
+        .child(content);
+    let (open_module, open_view) = (module.clone(), view_id.clone());
+    let (close_module, close_view) = (module.clone(), view_id.clone());
+    popover()
+        .placement(Placement::Top)
+        .align(Align::End)
+        .offset(px(6.0))
+        .popup_class("rounded-lg shadow-md")
+        .on_open(move || store::show_module_view(&open_module, &open_view))
+        .on_close(move || store::hide_module_view(&close_module, &close_view))
+        .trigger(trigger)
+        .child(
+            view()
+                .w(px(380.0))
+                .max_h(px(520.0))
+                .child(scroll().child(crate::module_view::module_view_card(module, view_id))),
+        )
+        .into_element()
 }

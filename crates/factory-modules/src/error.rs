@@ -25,6 +25,15 @@ pub enum HostError {
     /// No module that is on lists the command (`<module id>/<command id>`).
     #[error("no module provides the command `{0}`")]
     UnknownCommand(String),
+    /// No module that is on lists the view (`<module id>/<view id>`).
+    #[error("no module provides the view `{0}`")]
+    UnknownView(String),
+    /// The module returned a view Bruk can't draw.
+    #[error("the view `{view}` isn't one Bruk can draw: {message}")]
+    InvalidView { view: String, message: String },
+    /// A view action that doesn't fit the view people saw (a control it no longer has, say).
+    #[error("{0}")]
+    InvalidViewAction(String),
     /// A workflow step's inputs don't fit its step type, so it didn't run.
     #[error(
         "the inputs of this {step_type} step don't fit it: {}",

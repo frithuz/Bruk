@@ -8,7 +8,8 @@ use crate::{
     API_VERSION, ApiVersion, ModuleId,
     services::{
         EnvironmentService, HttpService, LogService, NotificationService, ProcessService,
-        SecretsService, SettingsStore, StorageService, Unavailable,
+        SecretsService, SettingsStore, StorageService, UiRefreshService, Unavailable,
+        WorkspaceReadService,
     },
 };
 
@@ -59,6 +60,8 @@ pub struct HostServices {
     log: Arc<dyn LogService>,
     notifications: Arc<dyn NotificationService>,
     secrets: Arc<dyn SecretsService>,
+    workspace: Arc<dyn WorkspaceReadService>,
+    ui_refresh: Arc<dyn UiRefreshService>,
 }
 
 impl HostServices {
@@ -73,7 +76,9 @@ impl HostServices {
             environment: unavailable.clone(),
             log: unavailable.clone(),
             notifications: unavailable.clone(),
-            secrets: unavailable,
+            secrets: unavailable.clone(),
+            workspace: unavailable.clone(),
+            ui_refresh: unavailable,
         }
     }
 
@@ -125,6 +130,18 @@ impl HostServices {
         self
     }
 
+    #[must_use]
+    pub fn with_workspace(mut self, service: Arc<dyn WorkspaceReadService>) -> Self {
+        self.workspace = service;
+        self
+    }
+
+    #[must_use]
+    pub fn with_ui_refresh(mut self, service: Arc<dyn UiRefreshService>) -> Self {
+        self.ui_refresh = service;
+        self
+    }
+
     pub fn process(&self) -> &dyn ProcessService {
         self.process.as_ref()
     }
@@ -155,6 +172,16 @@ impl HostServices {
 
     pub fn secrets(&self) -> &dyn SecretsService {
         self.secrets.as_ref()
+    }
+
+    /// What Bruk's window shows (since API 0.3).
+    pub fn workspace(&self) -> &dyn WorkspaceReadService {
+        self.workspace.as_ref()
+    }
+
+    /// Drawing the module's views again (since API 0.3).
+    pub fn ui_refresh(&self) -> &dyn UiRefreshService {
+        self.ui_refresh.as_ref()
     }
 }
 
@@ -230,5 +257,13 @@ impl ModuleContext {
 
     pub fn secrets(&self) -> &dyn SecretsService {
         self.services.secrets()
+    }
+
+    pub fn workspace(&self) -> &dyn WorkspaceReadService {
+        self.services.workspace()
+    }
+
+    pub fn ui_refresh(&self) -> &dyn UiRefreshService {
+        self.services.ui_refresh()
     }
 }

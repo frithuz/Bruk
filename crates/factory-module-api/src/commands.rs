@@ -48,7 +48,8 @@
 //! - **Toolbar items** are buttons, or buttons that open a menu of commands, at the trailing end
 //!   of the window's header toolbar, while their `when` holds.
 //! - **Status bar items** are a short text, with an icon if they like, in the window's footer bar,
-//!   while their `when` holds; pressing one runs its command.
+//!   while their `when` holds; pressing one runs its command, or opens one of the module's
+//!   [views](crate::views) in a popover above it.
 //!
 //! Every one of them carries Bruk's module badge or names its module, so people can always tell
 //! what a module added from what Bruk does itself.
@@ -72,7 +73,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CancelToken, CommandId, ManifestError, ModuleContext, ModuleError, ModuleId, StatusBarItemId,
-    ToolbarItemId, agent::IconRef, manifest::ContributionManifest,
+    ToolbarItemId, ViewId, agent::IconRef, manifest::ContributionManifest,
 };
 
 /// The longest a command's title, a menu item's or a toolbar item's may be, in characters.
@@ -1142,7 +1143,8 @@ setters!(ToolbarItemContribution {
 });
 
 /// A status bar item (`statusbar.item`): a short text, with an icon if it likes, in the window's
-/// footer bar, shown while its `when` holds. Pressing it runs its command, if it has one.
+/// footer bar, shown while its `when` holds. Pressing it runs its command, if it has one, or opens
+/// its view in a popover above it, if it has one of those instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct StatusBarItemContribution {
@@ -1157,6 +1159,11 @@ pub struct StatusBarItemContribution {
     /// The command pressing it runs: one the module lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<CommandId>,
+    /// The view pressing it opens in a popover above it: one the module lists
+    /// ([`ModuleManifest::with_view`](crate::ModuleManifest::with_view)). An item runs a command
+    /// or opens a view, not both. Since API 0.3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<ViewId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<When>,
 }
@@ -1169,6 +1176,7 @@ impl StatusBarItemContribution {
             tooltip: None,
             icon: None,
             command: None,
+            view: None,
             when: None,
         }
     }
@@ -1178,6 +1186,7 @@ setters!(StatusBarItemContribution {
     with_tooltip(tooltip): some String;
     with_icon(icon): some_exact IconRef;
     with_command(command): some_exact CommandId;
+    with_view(view): some_exact ViewId;
     with_when(when): some_exact When;
 });
 

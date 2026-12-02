@@ -13,6 +13,8 @@ mod process;
 mod secrets;
 mod settings;
 mod storage;
+mod ui_refresh;
+mod workspace;
 
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -30,9 +32,15 @@ pub use process::{
 pub use secrets::{MAX_SECRET_NAME_LEN, SecretsService, check_secret_name};
 pub use settings::{SettingsScope, SettingsStore};
 pub use storage::{StorageError, StorageService};
+pub use ui_refresh::UiRefreshService;
+pub use workspace::{
+    DiffFile, DiffSnapshot, MAX_DIFF_BYTES, MAX_STEP_OUTPUT_BYTES, ProjectSnapshot, RunSnapshot,
+    StepBinding, StepOutput, StepOutputEntry, StepOutputName, StepSnapshot, StepState,
+    WorkspaceReadService,
+};
 
 use crate::{
-    CancelToken, ModuleError, ProgressSink,
+    CancelToken, ModuleError, ProgressSink, ViewId,
     secret::{SecretEnv, SecretString},
     settings::SettingsMap,
 };
@@ -179,5 +187,33 @@ impl NotificationService for Unavailable {
 
     fn clear(&self, _dedupe_key: &str) -> Result<(), ModuleError> {
         Err(ModuleError::denied(unavailable("notification")))
+    }
+}
+
+impl UiRefreshService for Unavailable {
+    fn refresh_view(&self, _view: &ViewId) -> Result<(), ModuleError> {
+        Err(ModuleError::denied(unavailable("UI refresh")))
+    }
+}
+
+impl WorkspaceReadService for Unavailable {
+    fn selected_project(&self) -> Result<Option<ProjectSnapshot>, ModuleError> {
+        Err(ModuleError::denied(unavailable("workspace")))
+    }
+
+    fn active_run(&self) -> Result<Option<RunSnapshot>, ModuleError> {
+        Err(ModuleError::denied(unavailable("workspace")))
+    }
+
+    fn selected_step(&self) -> Result<Option<StepSnapshot>, ModuleError> {
+        Err(ModuleError::denied(unavailable("workspace")))
+    }
+
+    fn step_output(&self, _step: usize) -> Result<Option<StepOutput>, ModuleError> {
+        Err(ModuleError::denied(unavailable("workspace")))
+    }
+
+    fn run_diff(&self) -> Result<Option<DiffSnapshot>, ModuleError> {
+        Err(ModuleError::denied(unavailable("workspace")))
     }
 }
