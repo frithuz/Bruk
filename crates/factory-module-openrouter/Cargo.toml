@@ -1,0 +1,18 @@
+[package]
+name = "factory-module-openrouter"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Bruk's OpenRouter module: one prompt to a model as a workflow step, billed to an OpenRouter key picked from Bruk's secrets, with its tokens and cost counted toward the run."
+
+[lib]
+doctest = false
+
+# A module crate: it depends on factory-module-api alone, as a module from outside Bruk would
+# (scripts/check-module-boundaries.py checks this).
+[dependencies]
+factory-module-api.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

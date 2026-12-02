@@ -769,7 +769,8 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     assert!(app.screen().shows("Claude in the project"));
     assert!(app.screen().shows("Codex task"));
     assert!(app.screen().shows("Codex in the project"));
-    assert!(!app.screen().shows("Model call"));
+    // OpenRouter's model call is a module's step type now (under From modules, below), not a
+    // built-in one.
     assert!(!app.screen().shows("One OpenRouter request"));
     assert!(app.screen().shows("Control"));
     assert!(app.screen().shows("Loop"));
@@ -793,9 +794,15 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     assert!(!app.screen().shows("Two-model review"));
     assert!(app.screen().shows("Issues"));
     assert!(app.screen().shows("Set issue status"));
-    // From modules lists the step types modules that are on contribute; Bruk's own contribute
-    // none, so there's no made-up one.
-    assert!(!app.screen().shows("From modules"));
+    // From modules lists the step types of the modules that are on: Bruk's own OpenRouter
+    // module's Model call, with the module's badge, and no made-up one.
+    app.wait_for("id:wfe-palette-module-step-bruk-openrouter-model-call")
+        .unwrap();
+    assert!(app.screen().shows("From modules"));
+    assert!(
+        app.screen()
+            .shows("Module · OpenRouter · One prompt to a model through OpenRouter")
+    );
     assert!(!app.screen().shows("Post update"));
     assert!(!app.screen().shows("Chat Notifier"));
 

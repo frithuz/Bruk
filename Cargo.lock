@@ -1166,6 +1166,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory-module-openrouter"
+version = "0.0.0"
+dependencies = [
+ "factory-module-api",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "factory-modules"
 version = "0.0.0"
 dependencies = [
@@ -1178,6 +1187,7 @@ dependencies = [
  "factory-module-claude",
  "factory-module-codex",
  "factory-module-github",
+ "factory-module-openrouter",
  "factory-secrets",
  "factory-types",
  "log",

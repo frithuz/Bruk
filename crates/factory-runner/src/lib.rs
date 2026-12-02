@@ -27,6 +27,7 @@ use factory_config::{
 use factory_github::github::{GH_DEBUG_ENV_VARS, GitHubAuth, resolve_gh_binary};
 use factory_module_api::{
     CancelToken,
+    agent::UsageReport,
     issues::IssueProject,
     settings::SettingsMap,
     steps::{StepLogEntry, StepLogLevel},
@@ -156,8 +157,9 @@ pub struct WorkflowRunRequest {
     /// `SSH_AUTH_SOCK` for pushing the run's branch (Preferences › Advanced), when configured.
     pub ssh_auth_sock: Option<String>,
     pub runtime_root: Option<PathBuf>,
-    /// The project's per-run budget. Once an agent step brings the run's cost to it, the run
-    /// waits at a budget gate when `pause_on_budget_limit` says so. `0` is no budget.
+    /// The project's per-run budget. Once an agent step, or a module step that reports a cost,
+    /// brings the run's cost to it, the run waits at a budget gate when `pause_on_budget_limit`
+    /// says so. `0` is no budget.
     pub budget_limit_cents: u64,
     /// Whether the run waits for approval once its cost reaches `budget_limit_cents`: the
     /// project's "Pause run when per-run budget reaches 100%". The run's Budget Guard can change
@@ -295,8 +297,8 @@ impl RunControlHandle {
     }
 
     /// Turns waiting at the run's budget on or off for this run, whatever the project's setting
-    /// it started with. The run looks at it after each agent step, so a run already over its
-    /// budget stops at the next one once it's turned on.
+    /// it started with. The run looks at it after each agent step and each module step that
+    /// reports a cost, so a run already over its budget stops at the next one once it's turned on.
     pub fn set_budget_pause(&self, pause: bool) {
         *self
             .shared
@@ -483,10 +485,10 @@ pub enum RunnerEvent {
         base_branch: String,
         diff_summary: Vec<ReviewFileStat>,
     },
-    /// The agent step `step_index` brought the run's cost to its per-run budget, and the run
-    /// waits for the user before it goes on: [`RunControlHandle::resolve_gate`] with `gate_id`
-    /// and `GateDecision::Approve` lets it carry on without asking again, and anything else
-    /// stops it.
+    /// The step `step_index` (an agent step, or a module step that reported a cost) brought the
+    /// run's cost to its per-run budget, and the run waits for the user before it goes on:
+    /// [`RunControlHandle::resolve_gate`] with `gate_id` and `GateDecision::Approve` lets it
+    /// carry on without asking again, and anything else stops it.
     BudgetReached {
         gate_id: String,
         step_index: usize,
@@ -1071,7 +1073,8 @@ fn execute_agent_step(
         attempt,
         max_attempts,
     )?;
-    // Only a finished agent step knows what it cost, so this is where the budget is checked.
+    // A finished agent step knows what it cost, so this is where the budget is checked (module
+    // steps that report a cost check it as they finish too).
     let status = if capture.exit_code == 0 {
         RunStepStatus::Done
     } else {
@@ -1092,10 +1095,11 @@ pub fn budget_reached_title(spent_micros: u64, limit_cents: u64, cost_is_estimat
     )
 }
 
-/// After an agent step: once the run's cost has reached its budget, waits for the user when the
-/// run is to wait there (the project's setting, or what the run's Budget Guard changed it to)
-/// and the user hasn't let it go past its budget already. Approve carries on, and the run
-/// doesn't ask again; anything else stops the run. `step_status` is how the step finished.
+/// After an agent step, or a module step that reported a cost: once the run's cost has reached
+/// its budget, waits for the user when the run is to wait there (the project's setting, or what
+/// the run's Budget Guard changed it to) and the user hasn't let it go past its budget already.
+/// Approve carries on, and the run doesn't ask again; anything else stops the run.
+/// `step_status` is how the step finished.
 fn wait_at_budget(
     cursor: &mut ExecutionCursor<'_>,
     step_title: &str,
@@ -2026,9 +2030,55 @@ fn module_step_log_line(entry: StepLogEntry, redactor: &SecretRedactor) -> Termi
     }
 }
 
+/// What a module step used, as its outcome reported it.
+#[derive(Debug, Default, Clone, Copy)]
+struct ModuleStepUsage {
+    tokens: u64,
+    /// In millionths of a dollar.
+    cost_micros: u64,
+    cost_is_estimate: bool,
+}
+
+/// Counts the usage a module step reported toward the run's tokens and cost, and says in the
+/// step's transcript when its tokens have no cost Bruk can count (`module` names who didn't
+/// say).
+fn count_module_step_usage(
+    cursor: &mut ExecutionCursor<'_>,
+    step_index: usize,
+    usage: Option<&UsageReport>,
+    module: &str,
+) -> ModuleStepUsage {
+    let Some(usage) = usage else {
+        return ModuleStepUsage::default();
+    };
+    let tokens = usage.total_tokens();
+    let cost_micros = usage.cost_micros.unwrap_or(0);
+    let cost_is_estimate = usage.cost_micros.is_some() && usage.cost_is_estimate;
+    cursor.total_tokens = cursor.total_tokens.saturating_add(tokens);
+    cursor.total_cost_micros = cursor.total_cost_micros.saturating_add(cost_micros);
+    cursor.cost_is_estimate |= cost_is_estimate;
+    if cost_is_estimate {
+        cursor.estimated_cost_micros = cursor.estimated_cost_micros.saturating_add(cost_micros);
+    }
+    if tokens > 0 && usage.cost_micros.is_none() {
+        let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
+            step_index,
+            entry: StepTranscriptEntry::Notice {
+                message: agent_module::uncounted_cost_notice(module, usage.model.as_deref()),
+            },
+        });
+    }
+    ModuleStepUsage {
+        tokens,
+        cost_micros,
+        cost_is_estimate,
+    }
+}
+
 /// Runs a step of a type a module contributes (`step.type`) through the module host, which
 /// prepares and checks its inputs and removes the run's secrets from what it reports; its
-/// summary and outputs become `steps.<id>.*` for the steps after it.
+/// summary and outputs become `steps.<id>.*` for the steps after it, and the usage it reports
+/// counts toward the run's tokens, cost and budget.
 fn execute_module_step(
     cursor: &mut ExecutionCursor<'_>,
     step: &ModuleStepDef,
@@ -2219,6 +2269,10 @@ fn execute_module_step(
         succeeded,
         lines,
     );
+    let module_name = step_type
+        .as_ref()
+        .map_or_else(|| uses.clone(), |info| info.module_name.clone());
+    let used = count_module_step_usage(cursor, step_index, outcome.usage.as_ref(), &module_name);
     record_step_outputs(ctx, &step.id, exit_code, &summary, "", &summary);
     for (name, value) in &outcome.outputs {
         ctx.step_outputs
@@ -2238,15 +2292,18 @@ fn execute_module_step(
         status,
         duration_ms,
         output_preview: truncate_for_prompt(&summary, 240),
-        tokens_used: 0,
-        cost_micros: 0,
-        cost_is_estimate: false,
+        tokens_used: used.tokens,
+        cost_micros: used.cost_micros,
+        cost_is_estimate: used.cost_is_estimate,
     });
     log::info!(
-        "workflow.step.module_finished run_id={} step_index={step_index} step={:?} uses={uses} status={status:?} outputs={} duration_ms={duration_ms}",
+        "workflow.step.module_finished run_id={} step_index={step_index} step={:?} uses={uses} status={status:?} outputs={} duration_ms={duration_ms} tokens={} cost_micros={} estimate={}",
         cursor.request.run_id,
         step.name,
         outcome.outputs.len(),
+        used.tokens,
+        used.cost_micros,
+        used.cost_is_estimate,
     );
     if cursor.control.is_stopped() {
         return Err(RunnerError::Stopped);
@@ -2257,6 +2314,11 @@ fn execute_module_step(
             "step '{}' failed: {summary}",
             step.name
         )));
+    }
+    // A step that cost something may have brought the run to its budget; one that didn't
+    // (posting to a channel, say) leaves the budget to the next step that does.
+    if used.cost_micros > 0 {
+        wait_at_budget(cursor, &step.name, step_index, status)?;
     }
     Ok(StepOutputCapture {
         exit_code,

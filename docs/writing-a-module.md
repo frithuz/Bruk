@@ -23,7 +23,9 @@ Most examples come from the agent modules. For complete modules with tests (an a
 with only a settings pane, one with only definitions, and one with a workflow step type), see
 [`crates/factory-module-api/tests/example_module.rs`](../crates/factory-module-api/tests/example_module.rs),
 and for a real agent, the Claude module in [`crates/factory-module-claude`](../crates/factory-module-claude);
-for a real issue source, the GitHub module in [`crates/factory-module-github`](../crates/factory-module-github).
+for a real issue source, the GitHub module in [`crates/factory-module-github`](../crates/factory-module-github);
+for a real step type with a settings pane, the OpenRouter module in
+[`crates/factory-module-openrouter`](../crates/factory-module-openrouter).
 
 Run `cargo doc -p factory-module-api --open` for the reference documentation of every type.
 
@@ -47,6 +49,7 @@ Run `cargo doc -p factory-module-api --open` for the reference documentation of 
 - [Step types](#step-types)
   - [Inputs and outputs](#inputs-and-outputs)
   - [Running a step](#running-a-step)
+  - [Usage and cost](#usage-and-cost)
 - [Testing](#testing)
 - [Compatibility](#compatibility)
 - [What Bruk does for every module](#what-bruk-does-for-every-module)
@@ -1343,6 +1346,31 @@ and outputs, and from the error, before anyone sees them or a later step reads t
 line on its own, so don't split a value across lines. The module counts as busy while a step runs,
 so it can't be turned off mid-step, and Stop fires the `CancelToken`: stop and return
 `ModuleError::Cancelled`.
+
+### Usage and cost
+
+A step that pays for what it does, such as a model call, says what it used with
+`StepExecOutcome::with_usage`, giving the same `agent::UsageReport` an agent's turn reports:
+
+```rust
+let usage = UsageReport::default()
+    .with_input_tokens(reply.prompt_tokens - reply.cached_tokens)
+    .with_cache_read_tokens(reply.cached_tokens)
+    .with_output_tokens(reply.completion_tokens)
+    .with_cost_micros(reply.cost_micros) // what the service billed, when it says
+    .with_model(reply.model.clone());
+Ok(StepExecOutcome::succeeded(reply.text).with_usage(usage))
+```
+
+Bruk adds the tokens and the cost to the run's, shows them on the step, and once a step that cost
+something brings the run to the project's per-run budget, waits there as it does after an agent
+step. Count each token once (cached tokens apart from the input, reasoning apart from the output),
+and leave `cost_micros` unset when the service doesn't say what the call cost: Bruk works it out
+from its price list for the model and marks it an estimate, and for a model the list doesn't have,
+says in the step's transcript that the run's cost leaves the step out. A failed outcome can carry
+usage too, since the tokens were spent; an `Err` can't. A report's `scope` and context window
+mean nothing for a step. The OpenRouter module reports each model call's tokens and the cost
+OpenRouter billed this way.
 
 ## Testing
 
