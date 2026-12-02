@@ -43,6 +43,7 @@ use crate::{
     session::SessionInner,
     settings::{MemorySettings, ModuleSettings, SettingsBackend, SqliteSettings},
     sign_in::{self, BrowserOpener, SignInProgress, SignIns},
+    steps::{LoadedStepType, collect_step_types},
     storage::HostStorageService,
 };
 
@@ -364,6 +365,8 @@ pub struct ModuleHost {
     agents: RwLock<BTreeMap<AgentProviderId, LoadedAgent>>,
     /// The issue sources (`issues.backend`) of the modules that are on.
     issue_sources: RwLock<BTreeMap<IssueSourceId, LoadedIssueSource>>,
+    /// The step types (`step.type`) of the modules that are on, by `<module id>/<step type id>`.
+    step_types: RwLock<BTreeMap<String, LoadedStepType>>,
     /// One module is turned on or off at a time.
     toggling: Mutex<()>,
     status: Arc<StatusGenerations>,
@@ -385,8 +388,10 @@ impl ModuleHost {
     /// [`Module::init`], then checks that the agents it returns are exactly the ones its manifest
     /// lists and that no other module already provides them, that it returns a settings handler
     /// exactly when its manifest lists a settings pane, that the definitions it returns are
-    /// exactly the ones its manifest lists, and that the issue sources it returns are exactly the
-    /// ones its manifest lists and no other module already provides them. A module people turned
+    /// exactly the ones its manifest lists, that the issue sources it returns are exactly the
+    /// ones its manifest lists and no other module already provides them, and that the step types
+    /// it returns are exactly the ones its manifest lists, each with a valid descriptor and a form
+    /// that edits only its inputs. A module people turned
     /// off is checked as far as its manifest and kept, but not initialised until it is turned on.
     pub fn start(config: ModuleHostConfig, modules: Vec<Arc<dyn Module>>) -> Self {
         let transport = config
@@ -417,6 +422,7 @@ impl ModuleHost {
             failures: Vec::new(),
             agents: RwLock::default(),
             issue_sources: RwLock::default(),
+            step_types: RwLock::default(),
             toggling: Mutex::default(),
             status: Arc::default(),
             sign_ins: SignIns::new(config.sign_in_stop_grace),
@@ -498,9 +504,10 @@ impl ModuleHost {
                 self.collect_settings_handler(entry)?,
                 Self::collect_definitions(entry)?,
                 self.collect_issue_sources(entry)?,
+                Self::collect_step_types(entry)?,
             ))
         });
-        let (agents, settings, definitions, sources) = match contributions {
+        let (agents, settings, definitions, sources, step_types) = match contributions {
             Ok(contributions) => contributions,
             Err(error) => {
                 let _ = guard("shutting down", || entry.module.shutdown());
@@ -509,7 +516,7 @@ impl ModuleHost {
         };
         log::info!(
             target: "bruk::modules",
-            "module.loaded id={id} version={} api={} agents=[{}] settings_pane={} definitions={} issue_sources=[{}]",
+            "module.loaded id={id} version={} api={} agents=[{}] settings_pane={} definitions={} issue_sources=[{}] step_types=[{}]",
             manifest.version,
             manifest.api_version,
             agents
@@ -523,6 +530,11 @@ impl ModuleHost {
                 .iter()
                 .map(|source| source.descriptor.id.as_str())
                 .collect::<Vec<_>>()
+                .join(","),
+            step_types
+                .iter()
+                .map(LoadedStepType::uses)
+                .collect::<Vec<_>>()
                 .join(",")
         );
         let mut map = self.agents_mut();
@@ -534,6 +546,12 @@ impl ModuleHost {
         for source in sources {
             map.insert(source.descriptor.id.clone(), source);
         }
+        drop(map);
+        let mut map = self.step_types_mut();
+        for step_type in step_types {
+            map.insert(step_type.uses().to_owned(), step_type);
+        }
+        drop(map);
         *lock(&entry.running) = Some(Running {
             settings,
             definitions,
@@ -638,6 +656,31 @@ impl ModuleHost {
             &entry.activity,
             |id| loaded.get(id).map(|source| source.module_id.clone()),
         )
+    }
+
+    fn collect_step_types(entry: &ModuleEntry) -> Result<Vec<LoadedStepType>, ModuleError> {
+        let manifest = &entry.manifest;
+        let handlers = guard("listing its step types", || entry.module.step_handlers())?;
+        collect_step_types(
+            &manifest.id,
+            &manifest.name,
+            &manifest.contributions.step_types,
+            handlers,
+            &entry.ctx,
+            &entry.activity,
+        )
+    }
+
+    pub(crate) fn step_types_ref(&self) -> RwLockReadGuard<'_, BTreeMap<String, LoadedStepType>> {
+        self.step_types
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn step_types_mut(&self) -> RwLockWriteGuard<'_, BTreeMap<String, LoadedStepType>> {
+        self.step_types
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn issue_sources_ref(
@@ -865,6 +908,8 @@ impl ModuleHost {
             agents.retain(|_, agent| agent.module_id != *id);
             self.issue_sources_mut()
                 .retain(|_, source| source.module_id != *id);
+            self.step_types_mut()
+                .retain(|_, step_type| step_type.module_id != *id);
             running.take();
         }
         if let Err(err) =

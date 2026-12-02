@@ -175,6 +175,53 @@ impl AgentModules {
         )))
     }
 
+    /// The host whose modules provide the step type `uses` names (`step.type`), or why there is
+    /// none, for a workflow's module steps. Waits while the host starts, as
+    /// [`AgentModules::wait_for_host`] does. A step type needs no agent added.
+    pub fn wait_for_step_type(
+        &self,
+        uses: &str,
+        on_wait: impl FnOnce(),
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Arc<ModuleHost>, NoHost> {
+        let host = match self.host.state() {
+            HostState::Ready(host) => host,
+            HostState::Starting => {
+                on_wait();
+                match self.host.wait(self.start_limit, stopped) {
+                    Ok(host) => host,
+                    Err(HostWaitError::Stopped) => return Err(NoHost::Stopped),
+                    Err(err) => return Err(NoHost::Unavailable(cant_run_step(uses, &err))),
+                }
+            }
+            HostState::NotRunning => {
+                return Err(NoHost::Unavailable(cant_run_step(
+                    uses,
+                    &HostWaitError::NotRunning,
+                )));
+            }
+            HostState::Failed(reason) => {
+                return Err(NoHost::Unavailable(cant_run_step(
+                    uses,
+                    &HostWaitError::Failed(reason),
+                )));
+            }
+        };
+        if host.step_type(uses).is_some() {
+            return Ok(host);
+        }
+        if let Some(module) = host.module_for_step_type(uses) {
+            return Err(NoHost::Unavailable(format!(
+                "This step runs through the {} module, which is turned off. Turn it on in Preferences › Modules.",
+                module.manifest.name
+            )));
+        }
+        Err(NoHost::Unavailable(format!(
+            "No module provides the step type `{}`. Install or turn on the module it comes from, or remove the step.",
+            uses.trim()
+        )))
+    }
+
     fn check(&self, provider: &AgentProviderId) -> Check {
         if !self.agents.contains(provider) {
             return Check::Unavailable(format!(
@@ -239,6 +286,11 @@ enum Check {
 /// Why issue source `source` can't be reached when the host isn't there.
 fn cant_reach(source: &str, err: &HostWaitError) -> String {
     format!("The issue source `{source}` can't be reached: {err}")
+}
+
+/// Why a step of type `uses` can't run when the host isn't there.
+fn cant_run_step(uses: &str, err: &HostWaitError) -> String {
+    format!("The step type `{}` can't run: {err}", uses.trim())
 }
 
 /// Why `provider` can't start when the host isn't there.

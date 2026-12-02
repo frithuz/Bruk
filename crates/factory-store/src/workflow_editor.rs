@@ -277,6 +277,48 @@ pub fn add_workflow_editor_catalog_composite(composite_id: &str) {
     });
 }
 
+/// Adds a step of the step type `uses` names (one a module contributes, from the palette's From
+/// modules).
+pub fn add_workflow_editor_module_step(uses: &str) {
+    let Some(step_type) = crate::step_types::module_step_type(uses) else {
+        return;
+    };
+    batch(|| {
+        core().with_untracked(|core| {
+            shell().update(|shell| {
+                workflow_editors().update(|editors| {
+                    let doc = editors.ensure_workflow_editor_mut(core);
+                    doc.add_module_step(&step_type);
+                    editors.workflow_editor_inspector_visible = true;
+                    editors.workflow_editor_validation = None;
+                    shell.status_message = Some(format!(
+                        "Added '{}' step to workflow",
+                        step_type.descriptor.title
+                    ));
+                })
+            })
+        })
+    });
+}
+
+/// Sets one input of the module step `step_id` from its inspector form, or clears it (`None`) so
+/// the form's default applies.
+pub fn set_workflow_editor_module_step_input(
+    step_id: &str,
+    input: &str,
+    value: Option<serde_json::Value>,
+) {
+    let step_id = step_id.to_owned();
+    let input = input.to_owned();
+    core().with_untracked(|core| {
+        workflow_editors().update(|editors| {
+            editors
+                .ensure_workflow_editor_mut(core)
+                .set_module_step_input(&step_id, &input, value);
+        })
+    });
+}
+
 /// Adds an agent task for the catalog agent `agent_id` (one a module adds, from the palette).
 pub fn add_workflow_editor_catalog_agent(agent_id: &str) {
     let agent_id = agent_id.to_owned();
@@ -538,12 +580,17 @@ pub fn validate_workflow_editor() {
                 workflows().with_untracked(|workflows| {
                     workflow_editors().update(|editors| {
                         let doc = editors.active_workflow_editor_clone(core);
-                        let report = if core.demo_mode {
+                        let mut report = if core.demo_mode {
                             doc.validate()
                         } else {
                             let catalog = workflows.active_catalog_clone(core);
                             doc.validate_with_catalog(&catalog)
                         };
+                        // Module steps are checked against the step types of the modules that
+                        // are on, once the host has said which those are.
+                        if let Some(step_types) = crate::step_types::module_step_types_untracked() {
+                            report.add_issues(doc.module_step_issues(&step_types));
+                        }
                         let summary = report.summary.clone();
                         editors.workflow_editor_validation = Some(report);
                         shell.status_message = Some(summary);

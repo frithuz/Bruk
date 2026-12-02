@@ -20,7 +20,7 @@ use std::{
 use factory_config::AgentModuleCheck;
 use factory_module_api::{
     AgentProviderId, CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId,
-    ModuleManifest, ModuleSettingsHandler, ProgressReport, ProgressSink,
+    ModuleManifest, ModuleSettingsHandler, ProgressReport, ProgressSink, StepTypeId,
     agent::{
         AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthEvent, AuthEventSink, AuthMethod, AuthMethodKind,
@@ -35,6 +35,10 @@ use factory_module_api::{
     settings::{
         Field, FieldCondition, FieldKind, InfoRow, Notice, NoticeTone, SelectChoice, SettingAction,
         SettingActionOutcome, SettingsMap, SettingsSchema, SettingsSection,
+    },
+    steps::{
+        StepExecOutcome, StepExecRequest, StepLogSink, StepPort, StepTypeDescriptor,
+        WorkflowStepHandler,
     },
 };
 use factory_storage::ProjectDatabase;
@@ -2971,4 +2975,139 @@ fn a_modules_definitions_join_the_project_with_its_badge_until_it_is_turned_off(
     app.wait_for_within("kit-repo · 3 workflows · 0 running", WAIT)
         .unwrap();
     assert!(app.screen().shows("Security sweep"));
+}
+
+// ---- A module's workflow step types ------------------------------------------------------------
+
+/// A module that contributes one workflow step type (`step.type`), *Post update*.
+struct ChatModule;
+
+struct ChatPost;
+
+impl WorkflowStepHandler for ChatPost {
+    fn descriptor(&self) -> StepTypeDescriptor {
+        StepTypeDescriptor::new(StepTypeId::from_static("post"), "Post update", "PU")
+            .with_subtitle("Posts a message to a channel")
+            .with_input(StepPort::text("channel", "Channel").with_required(true))
+            .with_input(StepPort::text("message", "Message"))
+            .with_output(StepPort::text("message_id", "Message id"))
+    }
+
+    fn execute(
+        &self,
+        _ctx: &ModuleContext,
+        _request: StepExecRequest,
+        _log: &dyn StepLogSink,
+        _cancel: &CancelToken,
+    ) -> Result<StepExecOutcome, ModuleError> {
+        Ok(StepExecOutcome::succeeded("Posted").with_output("message_id", "m-1"))
+    }
+}
+
+impl Module for ChatModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static("acme.chat"), "Chat", "0.1.0")
+            .with_description("Workflow steps that post to the team's chat.")
+            .with_step_type(StepTypeId::from_static("post"))
+    }
+
+    fn step_handlers(&self) -> Vec<Arc<dyn WorkflowStepHandler>> {
+        vec![Arc::new(ChatPost)]
+    }
+}
+
+#[test]
+fn a_modules_step_types_join_the_palette_and_their_steps_are_set_up_on_their_form() {
+    let fake = Fake::ready();
+    let _serial = with_modules(vec![
+        Arc::new(FakeModule(fake.clone())),
+        Arc::new(ChatModule),
+    ]);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("notify-repo");
+    init_repo(&repo_dir);
+    let workflows = repo_dir.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("notify.yaml"),
+        "id: notify\nname: Notify the team\nnodes:\n  - kind: module_step\n    id: post\n    name: Tell the channel\n    uses: acme.chat/post\n    with:\n      channel: \"#builds\"\n",
+    )
+    .unwrap();
+    let mut app = start_with_claude(db_path);
+    open_chats_for(&mut app, "notify-repo", &repo_dir);
+
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for_within("notify-repo · 3 workflows · 0 running", WAIT)
+        .unwrap();
+    app.press("id:wfo-row-notify").unwrap();
+    app.wait_for("Tell the channel").unwrap();
+    assert!(app.screen().shows("Module · acme.chat/post"));
+
+    // The palette offers the module's step type, with the module's badge.
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for_within("id:wfe-palette-module-step-acme-chat-post", WAIT)
+        .unwrap();
+    assert!(app.screen().shows("From modules"));
+    assert!(
+        app.screen()
+            .shows("Module · Chat · Posts a message to a channel")
+    );
+
+    // The workflow's own module step opens on the form its step type describes.
+    app.wait_for("Step 1 · Post update").unwrap();
+    assert!(app.screen().matches("id:wfe-module-step-channel").unwrap());
+    assert!(
+        app.screen()
+            .shows("steps.post.output, steps.post.message_id")
+    );
+    assert!(!app.screen().matches("id:wfe-step-detail").unwrap());
+
+    // One added from the palette starts with nothing set, and says what it needs.
+    app.press("id:wfe-palette-module-step-acme-chat-post")
+        .unwrap();
+    app.wait_for("Step 2 · Post update").unwrap();
+    app.press("id:wfe-header-validate").unwrap();
+    app.wait_for("• Step 'Post update': channel is required.")
+        .unwrap();
+    app.press("id:wfe-validation-dismiss").unwrap();
+    app.type_text("id:wfe-module-step-channel", "#releases")
+        .unwrap();
+    app.press("id:wfe-module-step-channel-save").unwrap();
+    app.press("id:wfe-header-validate").unwrap();
+    app.wait_for("Valid workflow — 2 steps, ready to run.")
+        .unwrap();
+    app.press("id:wfe-validation-dismiss").unwrap();
+
+    // Saved, both steps keep their type and inputs.
+    app.press("id:wfe-header-save").unwrap();
+    app.wait_for_gone("Unsaved changes", WAIT).unwrap();
+    let saved = std::fs::read_to_string(workflows.join("notify.yaml")).unwrap();
+    assert_eq!(saved.matches("uses: acme.chat/post").count(), 2, "{saved}");
+    assert!(saved.contains("kind: module_step"), "{saved}");
+    assert!(
+        saved.contains("#builds") && saved.contains("#releases"),
+        "{saved}"
+    );
+
+    // Preferences › Modules says what it adds. Turned off, its step type leaves the palette, and
+    // its steps say why they can't be set up.
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-tab-modules").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for_within("id:prefs-module-row-acme-chat", WAIT)
+        .unwrap();
+    app.press("id:prefs-module-row-acme-chat").unwrap();
+    app.wait_for("id:prefs-module-acme-chat-contributes")
+        .unwrap();
+    assert!(app.screen().shows("Workflow step"));
+    assert!(app.screen().shows("Post update"));
+    app.press("id:prefs-module-acme-chat-switch").unwrap();
+    app.wait_for_within("id:prefs-module-acme-chat-off", WAIT)
+        .unwrap();
+    app.press_key("mod+w").unwrap();
+    app.wait_for_gone("id:wfe-palette-module-step-acme-chat-post", WAIT)
+        .unwrap();
+    app.wait_for("id:wfe-module-step-missing").unwrap();
+    assert!(!app.screen().shows("From modules"));
 }

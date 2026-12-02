@@ -5,7 +5,7 @@ calls it through them, and in return Bruk gives it host services for everything 
 machine. Bruk's own agents (Claude, Codex and Antigravity) are written as modules this way, each in
 its own crate, and compiled into the app. Modules from outside Bruk will use the same API.
 
-This guide covers version 0.2 of the module API. It has four contribution points:
+This guide covers version 0.2 of the module API. It has five contribution points:
 
 - **agent providers** (`agent.provider`): an agent Bruk can install, sign in to, configure and run
   sessions with;
@@ -14,10 +14,13 @@ This guide covers version 0.2 of the module API. It has four contribution points
 - **definitions** (`definitions`): agents, composites, workflows and skills, written as data, that
   Bruk adds to every project's catalog below the repository's own;
 - **issue sources** (`issues.backend`): an issue tracker a project can take its work from, set up
-  per project under Project Settings › Issues & intake and synced into the Work Queue.
+  per project under Project Settings › Issues & intake and synced into the Work Queue;
+- **step types** (`step.type`): a kind of workflow step, offered in the Workflow Editor's palette,
+  set up on a form Bruk draws from a schema the module describes, and run by Bruk's workflow
+  runner through the module.
 
 Most examples come from the agent modules. For complete modules with tests (an agent, a module
-with only a settings pane, and one with only definitions), see
+with only a settings pane, one with only definitions, and one with a workflow step type), see
 [`crates/factory-module-api/tests/example_module.rs`](../crates/factory-module-api/tests/example_module.rs),
 and for a real agent, the Claude module in [`crates/factory-module-claude`](../crates/factory-module-claude);
 for a real issue source, the GitHub module in [`crates/factory-module-github`](../crates/factory-module-github).
@@ -41,6 +44,9 @@ Run `cargo doc -p factory-module-api --open` for the reference documentation of 
 - [Definitions](#definitions)
 - [Issue sources](#issue-sources)
   - [Filters](#filters)
+- [Step types](#step-types)
+  - [Inputs and outputs](#inputs-and-outputs)
+  - [Running a step](#running-a-step)
 - [Testing](#testing)
 - [Compatibility](#compatibility)
 - [What Bruk does for every module](#what-bruk-does-for-every-module)
@@ -137,10 +143,12 @@ can be turned on.
    facts about the host (`HostInfo`: Bruk's version, the OS and architecture) and the host
    services. It is cheap to clone, so keep a copy if the module needs it later.
 3. It asks for each contribution point the module contributes to: `Module::agent_providers`,
-   `Module::settings_handler` and `Module::definitions`. What they return has to match the
-   manifest's `contributions`: exactly the agent provider ids it lists, a settings handler exactly
-   when it lists a settings pane (`with_settings_pane()`), and exactly the definitions it lists
-   (`with_definitions(...)`).
+   `Module::settings_handler`, `Module::definitions`, `Module::issue_sources` and
+   `Module::step_handlers`. What they return has to match the manifest's `contributions`:
+   exactly the agent provider ids it lists, a settings handler exactly when it lists a settings
+   pane (`with_settings_pane()`), exactly the definitions it lists (`with_definitions(...)`), and
+   exactly the issue sources and step types it lists (`with_issue_source(...)`,
+   `with_step_type(...)`).
 4. When the module is turned off or Bruk quits, Bruk closes every session the module opened and
    calls `Module::shutdown`.
 
@@ -148,8 +156,10 @@ People can turn any module off in Preferences › Modules, where Bruk lists each
 version, description, the capabilities it asks for and what it contributes. A module that is off
 is still checked as far as its manifest when Bruk starts, but isn't initialised, and contributes
 nothing: its agents can't run (a step or chat that asks for one says the module is off), its
-settings pane isn't shown, and its definitions aren't in any project's catalog. Turning it on runs steps 2 and 3; turning it off runs step 4, and Bruk
-refuses while one of its agents has a session open or is opening one, installing or signing in.
+settings pane isn't shown, its definitions aren't in any project's catalog, and its step types
+aren't in the palette. Turning it on runs steps 2 and 3; turning it off runs step 4, and Bruk
+refuses while one of its agents has a session open or is opening one, installing or signing in, or
+one of its steps is running.
 Its settings are kept either way, and Bruk remembers the choice in `bruk.db`.
 
 Every call into a module also gets the `ModuleContext`, so most modules never store it.
@@ -1195,6 +1205,145 @@ bug", "Missing label bug"). A qualifier of your own (GitHub's `involves`) works 
 you apply, but only you can check it, so a rule that uses one never matches; give it a `summary`
 and `negated_summary` (`"involves {value}"`) so it reads well.
 
+## Step types
+
+A module can contribute workflow step types (`step.type`): kinds of step a workflow runs through
+the module, such as posting to a chat channel or making one model call. Each type shows in the
+Workflow Editor's palette under *From modules*, with its title, subtitle, badge and the module's
+name. A step added from there, or written in a workflow's YAML, is a `module_step` that names its
+type as `<module id>/<step type id>` and sets the type's inputs under `with:`:
+
+```yaml
+nodes:
+  - kind: module_step
+    id: notify
+    name: Tell the channel
+    uses: acme.chat/post
+    with:
+      channel: "#builds"
+      message: "Plan ready: {{ steps.plan.output }}"
+```
+
+Implement `steps::WorkflowStepHandler`, list its id in the manifest, and return it from
+`Module::step_handlers`:
+
+```rust
+use factory_module_api::steps::{
+    StepExecOutcome, StepExecRequest, StepLogSink, StepPort, StepTypeDescriptor, StepValueType,
+    WorkflowStepHandler,
+};
+
+struct PostUpdate;
+
+impl WorkflowStepHandler for PostUpdate {
+    fn descriptor(&self) -> StepTypeDescriptor {
+        StepTypeDescriptor::new(StepTypeId::from_static("post"), "Post update", "PU")
+            .with_subtitle("Posts a message to a chat channel")
+            .with_input(StepPort::text("channel", "Channel").with_required(true))
+            .with_input(StepPort::text("message", "Message").with_required(true))
+            .with_input(StepPort::new("urgent", "Urgent", StepValueType::Bool))
+            .with_output(StepPort::text("message_id", "Message id"))
+    }
+
+    fn execute(
+        &self,
+        ctx: &ModuleContext,
+        request: StepExecRequest,
+        log: &dyn StepLogSink,
+        cancel: &CancelToken,
+    ) -> Result<StepExecOutcome, ModuleError> {
+        let channel = request.text_input("channel").unwrap_or_default();
+        log.info(&format!("Posting to {channel}"));
+        // The project's CHAT_TOKEN reaches the command through the step's environment.
+        let spec = ProcessSpec::new("chat")
+            .with_args(["post", "--channel", channel])
+            .with_env_mode(ProcessEnvMode::Session(request.env_token.clone()))
+            .with_stdin_bytes(request.text_input("message").unwrap_or_default().as_bytes().to_vec());
+        let output = ctx.process().run(spec, cancel)?;
+        if !output.success() {
+            return Ok(StepExecOutcome::failed(format!("Couldn't post: {}", output.stderr.trim())));
+        }
+        Ok(StepExecOutcome::succeeded(format!("Posted to {channel}"))
+            .with_output("message_id", output.stdout.trim()))
+    }
+}
+
+impl Module for ChatModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static("acme.chat"), "Chat", "0.1.0")
+            .with_capability(Capability::process())
+            .with_step_type(StepTypeId::from_static("post"))
+    }
+
+    fn step_handlers(&self) -> Vec<Arc<dyn WorkflowStepHandler>> {
+        vec![Arc::new(PostUpdate)]
+    }
+}
+```
+
+A step type's id only has to be unique within its module, since workflows name it with the
+module's id. Bruk asks for each type's descriptor and form once, when the module is turned on, and
+refuses the module when they don't hold up: the manifest and `step_handlers` disagree, a
+descriptor has no title, a badge that isn't one or two letters, or an input or output id that
+isn't one (lowercase letters, digits, `_` and `-`, starting with a letter), or the form has a field
+that isn't an input of its type. A module that is off contributes no step types; a workflow step
+whose type isn't on fails when the run reaches it, saying which module it needs, and the step
+inspector says so too.
+
+| Method | Called for |
+|---|---|
+| `descriptor` | The palette card, the step inspector, and what a step's `with:` may set |
+| `settings_schema` | The step inspector's form; by default a field per input (`StepTypeDescriptor::default_schema`) |
+| `execute` | Each step of the type a run reaches, on the run's thread |
+
+### Inputs and outputs
+
+A step's inputs are the descriptor's `inputs`, each a `StepPort` with a `StepValueType` (text, a
+whole number, a number, on or off, a list of text, or any JSON value). The step inspector edits
+them with a form Bruk draws from `settings_schema`, with the same controls as a settings pane: give
+a field a default, a placeholder, a choice of values, or make it a secret picker, whose value is a
+reference the module reads with `ctx.secrets().get_picked(...)` (and the `secrets` capability).
+Each field's id has to be one of the inputs, of a kind that gives values of the input's type.
+
+Before `execute`, Bruk renders the `{{ }}` expressions in the step's `with:` (`inputs.*`,
+`steps.*`, `loop.*`), reads text written for a number or a switch as one, fills in the form's
+defaults, and checks every value against its field and its input
+(`StepTypeDescriptor::prepare_inputs`). A step whose inputs don't fit fails without reaching the
+module, and the editor's Validate finds the same problems beforehand, leaving values with a `{{ }}`
+to the run. The module gets the values as data in `StepExecRequest::inputs` (`text_input`,
+`bool_input`, `integer_input`), never through a shell, so they may hold text no workflow author
+wrote, such as the issue's title.
+
+What the step returns becomes its outputs for the steps after it:
+
+| Output | Holds |
+|---|---|
+| `steps.<step id>.output` | the outcome's `summary`, which is also the step's preview |
+| `steps.<step id>.<output>` | each output the descriptor declares, from the outcome's `outputs` |
+| `steps.<step id>.exit_code` | `0` when the step succeeded, `1` when it failed |
+
+Return `StepExecOutcome::failed(...)` when the step ran and its work failed (a check found
+problems, a service said no): the run fails, unless the step is in a loop, whose exit conditions
+decide whether to try again. Return `Err` when the step couldn't run at all. Outputs the
+descriptor doesn't declare are left out, with a warning in the step's log, and an output can't be
+named `output`, `exit_code`, `stdout` or `stderr`, which Bruk records itself.
+
+### Running a step
+
+`StepExecRequest` carries the step's id and name, the run's id, its working directory (its
+worktree or the project's checkout), the project, the run's issue when it has one, the loop attempt,
+and `env_token`: the step's environment, the project's variables and "Agent and steps" secrets, as a
+shell step gets them. Pass the token to `ProcessEnvMode::Session` so a process gets them without the
+module holding them, or read them with `EnvironmentService` (`agent_env` needs
+`Capability::AgentEnvironment`). The token is good only during the call.
+
+Lines given to the `StepLogSink` show in the step's transcript, an error or a warning with its
+badge. Bruk removes the run's secrets, and any the module read, from every line, from the summary
+and outputs, and from the error, before anyone sees them or a later step reads them; it redacts each
+line on its own, so don't split a value across lines. The module counts as busy while a step runs,
+so it can't be turned off mid-step, and Stop fires the `CancelToken`: stop and return
+`ModuleError::Cancelled`.
+
 ## Testing
 
 `factory_module_api::testing::TestHost` gives a module real host services backed by fakes, so a
@@ -1219,7 +1368,8 @@ fn reports_the_installed_version() {
 ```
 
 `TestHost::load` loads the module as Bruk does (manifest, API version, `init`, and the providers,
-settings handler and definitions against the manifest). The fakes behind `host.context()`:
+settings handler, definitions, issue sources and step types against the manifest, each step type's
+form against its descriptor). The fakes behind `host.context()`:
 
 | Fake | What it does |
 |---|---|
@@ -1235,6 +1385,27 @@ For sessions, pass a `RecordingSessionCallbacks`: it keeps every event (`message
 reply) and answers permission requests with `allowing_once()` (as Bruk does in full access, which
 still refuses a `SwitchMode`), the default refusal, or a policy of your own (`with_policy`).
 `RecordingAuthEvents` and `RecordingProgress` do the same for sign-in and installs.
+
+For a step type, `host.step_handlers(&module)` gives its handlers, checked as `load` checks them.
+Make the step's environment with `host.environment().add_session(...)`, which returns its token,
+and pass a `RecordingStepLog` to keep what the step logs:
+
+```rust
+let post = host.step_handlers(&module).unwrap().remove(0);
+let token = host.environment().add_session(&[], &[("CHAT_TOKEN", "xoxb-0123456789")]);
+host.process().stub("chat", ["post", "--channel", "#builds"], ProcessOutput::ok("m-42\n"));
+let request = StepExecRequest::new("notify", token)
+    .with_inputs([("channel".to_owned(), json!("#builds"))].into_iter().collect());
+let log = RecordingStepLog::new();
+
+let outcome = post.execute(&host.context(), request, &log, &CancelToken::new()).unwrap();
+
+assert_eq!(outcome.outputs["message_id"], "m-42");
+assert_eq!(log.messages(), ["Posting to #builds"]);
+```
+
+To check a step's inputs as Bruk would before running it, use
+`descriptor.prepare_inputs(&schema, &with)`.
 
 For an agent that speaks ACP, `factory_acp::testing::FakeAcpAgent` is a process service whose every
 process is a fake agent speaking ACP v1 over in-memory pipes. Each turn runs a closure the test
@@ -1281,7 +1452,8 @@ The module host (`crates/factory-modules`) does this for built-in modules and wi
 modules from outside Bruk:
 
 - **Redaction.** Bruk removes secret values from every event, tool input and output, diff,
-  warning, error and log line a module sends, keeping separate streaming redactors for messages
+  warning, error and log line a module sends, and from a workflow step's log, summary and
+  outputs (with the run's secrets live while the step runs), keeping separate streaming redactors for messages
   and thoughts. A stream is flushed only at its own boundary (`MessageBoundary`,
   `ThoughtBoundary`) and when the turn ends; usage, tool calls, plans and other metadata never
   flush it, so a secret split across chunks never shows. Bruk stores the redacted reply, not the

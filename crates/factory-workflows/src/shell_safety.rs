@@ -158,12 +158,14 @@ impl<'a> Walk<'a> {
                     self.step_path.pop();
                     self.composites.pop();
                 }
+                // A module step's `with:` reaches its module as data, never a shell.
                 WorkflowNodeDef::AgentTask(_)
                 | WorkflowNodeDef::ApprovalGate(_)
                 | WorkflowNodeDef::CommentOnIssue(_)
                 | WorkflowNodeDef::SetIssueStatus(_)
                 | WorkflowNodeDef::OpenPullRequest(_)
-                | WorkflowNodeDef::Condition(_) => {}
+                | WorkflowNodeDef::Condition(_)
+                | WorkflowNodeDef::ModuleStep(_) => {}
             }
         }
     }

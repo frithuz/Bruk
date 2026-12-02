@@ -1,6 +1,6 @@
 //! The module API: what a Bruk module implements, and the services Bruk offers it.
 //!
-//! A module adds behaviour to Bruk through contribution points. Version 0.2 has four:
+//! A module adds behaviour to Bruk through contribution points. Version 0.2 has five:
 //!
 //! - [`agent::AgentProvider`] (`agent.provider`): an agent Bruk can install, sign in to,
 //!   configure, and run sessions with;
@@ -9,7 +9,10 @@
 //! - [`definitions::DefinitionBundle`] (`definitions`): agents, composites, workflows and skills
 //!   written as data, which Bruk adds to every project's catalog below the repository's own;
 //! - [`issues::IssueSourceProvider`] (`issues.backend`): an issue tracker a project can take its
-//!   work from, configured per project under Project Settings › Issues & intake.
+//!   work from, configured per project under Project Settings › Issues & intake;
+//! - [`steps::WorkflowStepHandler`] (`step.type`): a kind of workflow step, offered in the
+//!   Workflow Editor's palette under *From modules*, configured with a form drawn from a
+//!   [`settings::SettingsSchema`], and run by Bruk's workflow runner.
 //!
 //! Bruk's own agents (Claude, Codex, Antigravity) and its GitHub Issues source are modules built
 //! against this crate exactly as an external module would be, just compiled into the app.
@@ -58,13 +61,14 @@ mod progress;
 pub mod secret;
 pub mod services;
 pub mod settings;
+pub mod steps;
 pub mod testing;
 mod version;
 
 pub use cancel::{CancelRegistration, CancelToken};
 pub use context::{HostInfo, HostServices, ModuleContext};
 pub use error::ModuleError;
-pub use id::{AgentProviderId, IdError, IssueSourceId, MAX_ID_LEN, ModuleId};
+pub use id::{AgentProviderId, IdError, IssueSourceId, MAX_ID_LEN, ModuleId, StepTypeId};
 pub use manifest::{
     Capability, CapabilityRequest, ContributionManifest, ManifestError, ModuleManifest,
 };

@@ -359,6 +359,10 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
                 if !info.manifest.contributions.issue_sources.is_empty() {
                     crate::issue_sources::refresh_issue_sources();
                 }
+                // Its step types join or leave the Workflow Editor's palette.
+                if !info.manifest.contributions.step_types.is_empty() {
+                    crate::step_types::refresh_step_types();
+                }
             }
         }
     });

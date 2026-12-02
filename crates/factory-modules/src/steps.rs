@@ -1,0 +1,393 @@
+//! Workflow step types (`step.type`): the steps modules contribute, and running them for the
+//! workflow runner.
+//!
+//! A step type is named by what a workflow's `uses:` says, `<module id>/<step type id>`, so two
+//! modules' types never clash. Its descriptor and form are asked for once, when the module is
+//! turned on, and checked: the descriptor on its own, and the form against the descriptor's
+//! inputs. Each step runs while the module counts as busy (so it can't be turned off under a
+//! run), with inputs prepared and checked before the module sees them, the step's environment
+//! behind a token that is good only for the call, and the run's secrets removed from every log
+//! line, the outcome and the error.
+
+use std::{path::PathBuf, sync::Arc};
+
+use factory_module_api::{
+    CancelToken, ModuleContext, ModuleError, ModuleId, StepTypeId,
+    settings::{SettingsMap, SettingsSchema},
+    steps::{
+        StepExecOutcome, StepExecRequest, StepLogEntry, StepLogSink, StepTypeDescriptor,
+        WorkflowStepHandler, step_type_uses,
+    },
+};
+use factory_secrets::SecretRedactor;
+
+use crate::{
+    HostError, ModuleHost, SessionEnvironment,
+    host::{Busy, ModuleActivity, guard},
+    log::ActiveRedactors,
+};
+
+/// A step type a module that is on contributes, as the Workflow Editor offers it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepTypeInfo {
+    pub module_id: ModuleId,
+    /// The name of the module it comes from, for its badge.
+    pub module_name: String,
+    /// What a workflow's `uses:` names it by: `<module id>/<step type id>`.
+    pub uses: String,
+    pub descriptor: StepTypeDescriptor,
+    /// The step inspector's form, whose values are a step's `with:`.
+    pub schema: SettingsSchema,
+}
+
+/// A step type of a loaded module that is on.
+#[derive(Clone)]
+pub(crate) struct LoadedStepType {
+    pub(crate) module_id: ModuleId,
+    module_name: String,
+    uses: String,
+    handler: Arc<dyn WorkflowStepHandler>,
+    /// Asked for once, when the module was turned on, as was the form.
+    descriptor: StepTypeDescriptor,
+    schema: SettingsSchema,
+    ctx: ModuleContext,
+    activity: Arc<ModuleActivity>,
+}
+
+impl LoadedStepType {
+    pub(crate) fn uses(&self) -> &str {
+        &self.uses
+    }
+
+    fn info(&self) -> StepTypeInfo {
+        StepTypeInfo {
+            module_id: self.module_id.clone(),
+            module_name: self.module_name.clone(),
+            uses: self.uses.clone(),
+            descriptor: self.descriptor.clone(),
+            schema: self.schema.clone(),
+        }
+    }
+}
+
+/// One step a run asks a module's step type to do.
+///
+/// The host turns it into the module's [`StepExecRequest`]: it prepares and checks the inputs,
+/// and gives the module a token for the environment instead of the values.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct StepRunRequest {
+    pub run_id: String,
+    /// The step's id in the workflow.
+    pub step_id: String,
+    pub step_name: String,
+    /// The step's `with:`, its `{{ }}` expressions rendered.
+    pub with: SettingsMap,
+    pub working_dir: PathBuf,
+    pub project_id: Option<u64>,
+    pub project_name: String,
+    pub issue_number: Option<u32>,
+    /// The attempt, when the step is in a loop.
+    pub attempt: Option<u32>,
+    /// The project's variables and "Agent and steps" secrets.
+    pub environment: SessionEnvironment,
+    /// The run's redactor. Without one, the host builds one from the environment's secrets.
+    pub redactor: Option<Arc<SecretRedactor>>,
+}
+
+impl StepRunRequest {
+    pub fn new(step_id: impl Into<String>, working_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            run_id: String::new(),
+            step_id: step_id.into(),
+            step_name: String::new(),
+            with: SettingsMap::new(),
+            working_dir: working_dir.into(),
+            project_id: None,
+            project_name: String::new(),
+            issue_number: None,
+            attempt: None,
+            environment: SessionEnvironment::new(),
+            redactor: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_run_id(mut self, run_id: impl Into<String>) -> Self {
+        self.run_id = run_id.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_step_name(mut self, name: impl Into<String>) -> Self {
+        self.step_name = name.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_inputs(mut self, with: SettingsMap) -> Self {
+        self.with = with;
+        self
+    }
+
+    #[must_use]
+    pub fn with_project(mut self, id: Option<u64>, name: impl Into<String>) -> Self {
+        self.project_id = id;
+        self.project_name = name.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_issue_number(mut self, issue: Option<u32>) -> Self {
+        self.issue_number = issue;
+        self
+    }
+
+    #[must_use]
+    pub fn with_attempt(mut self, attempt: Option<u32>) -> Self {
+        self.attempt = attempt;
+        self
+    }
+
+    #[must_use]
+    pub fn with_environment(mut self, environment: SessionEnvironment) -> Self {
+        self.environment = environment;
+        self
+    }
+
+    #[must_use]
+    pub fn with_redactor(mut self, redactor: Arc<SecretRedactor>) -> Self {
+        self.redactor = Some(redactor);
+        self
+    }
+}
+
+/// Passes a step's log lines on with every live secret removed.
+struct RedactingLog<'a> {
+    sink: &'a dyn StepLogSink,
+    redactors: &'a ActiveRedactors,
+}
+
+impl StepLogSink for RedactingLog<'_> {
+    fn log(&self, mut entry: StepLogEntry) {
+        entry.message = self.redactors.redact(&entry.message);
+        self.sink.log(entry);
+    }
+}
+
+impl ModuleHost {
+    /// The step types of the modules that are on, in load order.
+    pub fn step_types(&self) -> Vec<StepTypeInfo> {
+        let loaded = self.step_types_ref();
+        let mut infos = Vec::new();
+        for manifest in self.modules() {
+            for id in &manifest.contributions.step_types {
+                if let Some(step_type) = loaded.get(&step_type_uses(&manifest.id, id)) {
+                    infos.push(step_type.info());
+                }
+            }
+        }
+        infos
+    }
+
+    /// The step type a workflow's `uses:` names, while its module is on.
+    pub fn step_type(&self, uses: &str) -> Option<StepTypeInfo> {
+        self.step_types_ref()
+            .get(uses.trim())
+            .map(LoadedStepType::info)
+    }
+
+    /// The module whose manifest lists the step type `uses` names, on or off.
+    pub fn module_for_step_type(&self, uses: &str) -> Option<crate::ModuleInfo> {
+        let (module, step) = factory_module_api::steps::split_step_type_uses(uses)?;
+        self.module_info(module.as_str())
+            .filter(|info| info.manifest.contributions.step_types.contains(&step))
+    }
+
+    /// The step type, with its module held busy until the result is dropped.
+    fn loaded_step_type(&self, uses: &str) -> Result<(LoadedStepType, Busy), HostError> {
+        if self.is_shut_down() {
+            return Err(HostError::ShutDown);
+        }
+        if let Some(loaded) = self.step_types_ref().get(uses.trim()) {
+            // Counted while the module is known to be on, so turning it off sees it.
+            let busy = Busy::new(&loaded.activity);
+            return Ok((loaded.clone(), busy));
+        }
+        match self.module_for_step_type(uses) {
+            Some(module) => Err(HostError::ModuleOff {
+                module: module.manifest.name,
+            }),
+            None => Err(HostError::UnknownStepType(uses.trim().to_owned())),
+        }
+    }
+
+    /// Runs one step of the step type `uses` names. Blocks; the run's thread calls it.
+    ///
+    /// The step's `with:` is prepared as
+    /// [`StepTypeDescriptor::prepare_inputs`] says, and a step whose inputs don't fit fails
+    /// ([`HostError::InvalidStepInputs`]) without reaching the module. While the module runs,
+    /// its environment token resolves for it alone, and the run's redactor is live, so whatever
+    /// the module logs through Bruk is redacted too. Each log line reaches `log` with every live
+    /// secret removed, as do the outcome and the error; outputs the step type doesn't declare
+    /// are left out, with a warning in the log.
+    pub fn run_step(
+        &self,
+        uses: &str,
+        request: StepRunRequest,
+        log: &dyn StepLogSink,
+        cancel: &CancelToken,
+    ) -> Result<StepExecOutcome, HostError> {
+        let (loaded, _busy) = self.loaded_step_type(uses)?;
+        let inputs = loaded
+            .descriptor
+            .prepare_inputs(&loaded.schema, &request.with)
+            .map_err(|problems| HostError::InvalidStepInputs {
+                step_type: loaded.descriptor.title.clone(),
+                problems: self.shared.redactors.redact_value(problems),
+            })?;
+        let redactor = request
+            .redactor
+            .clone()
+            .unwrap_or_else(|| Arc::new(request.environment.redactor()));
+        let _redactor_lease = self.shared.redactors.register(redactor);
+        let env_lease = self
+            .shared
+            .sessions
+            .register(&loaded.module_id, request.environment);
+        let mut exec = StepExecRequest::new(request.step_id.clone(), env_lease.token().clone())
+            .with_run_id(request.run_id.clone())
+            .with_step_name(request.step_name)
+            .with_inputs(inputs)
+            .with_working_dir(request.working_dir)
+            .with_project_name(request.project_name);
+        if let Some(id) = request.project_id {
+            exec = exec.with_project_id(id);
+        }
+        if let Some(issue) = request.issue_number {
+            exec = exec.with_issue_number(issue);
+        }
+        if let Some(attempt) = request.attempt {
+            exec = exec.with_attempt(attempt);
+        }
+        let redacting = RedactingLog {
+            sink: log,
+            redactors: &self.shared.redactors,
+        };
+        log::info!(
+            target: "bruk::modules",
+            "step.started module={} step_type={} run_id={} step={}",
+            loaded.module_id,
+            loaded.uses,
+            request.run_id,
+            request.step_id
+        );
+        let outcome = self.call("running a workflow step", || {
+            loaded
+                .handler
+                .execute(&loaded.ctx, exec, &redacting, cancel)
+        });
+        let mut outcome = match outcome {
+            Ok(outcome) => self.shared.redactors.redact_value(outcome),
+            Err(err) => {
+                log::warn!(
+                    target: "bruk::modules",
+                    "step.failed module={} step_type={} run_id={} step={} error={err}",
+                    loaded.module_id,
+                    loaded.uses,
+                    request.run_id,
+                    request.step_id
+                );
+                return Err(err);
+            }
+        };
+        let undeclared: Vec<String> = outcome
+            .outputs
+            .keys()
+            .filter(|id| loaded.descriptor.output(id).is_none())
+            .cloned()
+            .collect();
+        for id in undeclared {
+            outcome.outputs.remove(&id);
+            redacting.warning(&format!(
+                "{} gave the output `{id}`, which it doesn't declare, so Bruk left it out.",
+                loaded.descriptor.title
+            ));
+        }
+        log::info!(
+            target: "bruk::modules",
+            "step.finished module={} step_type={} run_id={} step={} status={:?} outputs={}",
+            loaded.module_id,
+            loaded.uses,
+            request.run_id,
+            request.step_id,
+            outcome.status,
+            outcome.outputs.len()
+        );
+        drop(env_lease);
+        Ok(outcome)
+    }
+}
+
+/// Checks the step types a module returns against its manifest, checks each descriptor and form,
+/// and describes each. Called when the module is turned on, after [`Module::init`].
+///
+/// [`Module::init`]: factory_module_api::Module::init
+pub(crate) fn collect_step_types(
+    module_id: &ModuleId,
+    module_name: &str,
+    declared: &[StepTypeId],
+    handlers: Vec<Arc<dyn WorkflowStepHandler>>,
+    ctx: &ModuleContext,
+    activity: &Arc<ModuleActivity>,
+) -> Result<Vec<LoadedStepType>, ModuleError> {
+    let invalid = |message: String| ModuleError::InvalidManifest { message };
+    let mut declared: Vec<&StepTypeId> = declared.iter().collect();
+    let mut loaded: Vec<LoadedStepType> = Vec::new();
+    for handler in handlers {
+        let descriptor = guard("describing a step type", || handler.descriptor())?;
+        let id = descriptor.id.clone();
+        if loaded.iter().any(|step| step.descriptor.id == id) {
+            return Err(invalid(format!(
+                "module `{module_id}` returns step type `{id}` twice"
+            )));
+        }
+        let Some(position) = declared.iter().position(|listed| **listed == id) else {
+            return Err(invalid(format!(
+                "module `{module_id}` returns step type `{id}`, which its manifest doesn't list"
+            )));
+        };
+        declared.remove(position);
+        descriptor
+            .validate()
+            .map_err(|err| invalid(format!("module `{module_id}`: {err}")))?;
+        let schema = guard("describing a step type's form", || {
+            handler.settings_schema(ctx)
+        })
+        .and_then(|schema| schema)?;
+        schema.validate().map_err(|err| {
+            invalid(format!(
+                "module `{module_id}`: the form of step type `{id}` is malformed: {err}"
+            ))
+        })?;
+        descriptor
+            .check_schema(&schema)
+            .map_err(|err| invalid(format!("module `{module_id}`: {err}")))?;
+        loaded.push(LoadedStepType {
+            module_id: module_id.clone(),
+            module_name: module_name.to_owned(),
+            uses: step_type_uses(module_id, &id),
+            handler,
+            descriptor,
+            schema,
+            ctx: ctx.clone(),
+            activity: Arc::clone(activity),
+        });
+    }
+    if let Some(missing) = declared.first() {
+        return Err(invalid(format!(
+            "module `{module_id}` lists step type `{missing}` but doesn't return it"
+        )));
+    }
+    Ok(loaded)
+}

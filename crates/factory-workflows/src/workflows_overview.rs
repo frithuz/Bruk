@@ -1758,7 +1758,13 @@ fn actor_label_for_node(node: &WorkflowNodeDef, catalog: &BrukCatalog) -> String
         }
         WorkflowNodeDef::OpenPullRequest(_) => "GitHub PR".to_owned(),
         WorkflowNodeDef::Condition(_) => "Condition".to_owned(),
+        WorkflowNodeDef::ModuleStep(step) => module_step_actor(&step.uses),
     }
+}
+
+/// How a module step's actor reads (`Module · acme.chat/post`).
+pub fn module_step_actor(uses: &str) -> String {
+    format!("Module · {}", uses.trim())
 }
 
 #[cfg(test)]

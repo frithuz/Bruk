@@ -105,6 +105,7 @@ pub(crate) fn start_module_host() {
         Ok(_) => {
             crate::workflows_overview::reload_catalogs_once_modules_start();
             crate::issue_sources::refresh_issue_sources_once_modules_start();
+            crate::step_types::refresh_step_types_once_modules_start();
         }
         Err(err) => {
             log::warn!(target: "bruk::modules", "host.start_failed error={err}");

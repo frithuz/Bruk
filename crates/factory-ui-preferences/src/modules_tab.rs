@@ -593,6 +593,31 @@ fn contributes_card(module: &ModuleInfo) -> impl IntoElement {
             false,
         ));
     }
+    if !manifest.contributions.step_types.is_empty() {
+        any = true;
+        // Named as the Workflow Editor's palette names them, while the module is on.
+        let step_types: Vec<String> = manifest
+            .contributions
+            .step_types
+            .iter()
+            .map(|id| {
+                store::module_step_type(&factory_module_api::steps::step_type_uses(
+                    &manifest.id,
+                    id,
+                ))
+                .map_or_else(|| id.to_string(), |step_type| step_type.descriptor.title)
+            })
+            .collect();
+        card = card.child(card_divider()).child(value_row(
+            if step_types.len() == 1 {
+                "Workflow step"
+            } else {
+                "Workflow steps"
+            },
+            step_types.join(", "),
+            false,
+        ));
+    }
     if !any {
         card = card
             .child(card_divider())

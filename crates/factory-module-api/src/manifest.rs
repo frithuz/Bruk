@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    API_VERSION, AgentProviderId, ApiVersion, IssueSourceId, ModuleId,
+    API_VERSION, AgentProviderId, ApiVersion, IssueSourceId, ModuleId, StepTypeId,
     definitions::{DefinitionKind, DefinitionsManifest, is_definition_id},
 };
 
@@ -216,6 +216,14 @@ impl ModuleManifest {
         self
     }
 
+    /// Lists a workflow step type the module contributes (`step.type`), which
+    /// [`Module::step_handlers`](crate::Module::step_handlers) returns.
+    #[must_use]
+    pub fn with_step_type(mut self, id: StepTypeId) -> Self {
+        self.contributions.step_types.push(id);
+        self
+    }
+
     /// Lists the definitions the module contributes (`definitions`), which
     /// [`Module::definitions`](crate::Module::definitions) returns; usually
     /// [`DefinitionBundle::manifest`](crate::definitions::DefinitionBundle::manifest) of them.
@@ -258,6 +266,15 @@ impl ModuleManifest {
                 return Err(ManifestError::DuplicateIssueSource {
                     module: self.id.clone(),
                     issue_source: source.clone(),
+                });
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for step_type in &self.contributions.step_types {
+            if !seen.insert(step_type) {
+                return Err(ManifestError::DuplicateStepType {
+                    module: self.id.clone(),
+                    step_type: step_type.clone(),
                 });
             }
         }
@@ -316,8 +333,8 @@ fn is_host_name(host: &str) -> bool {
 /// What a module contributes, one entry per contribution point.
 ///
 /// Version 0.1 had one point, `agent.provider`; version 0.2 adds `settings.pane`,
-/// `definitions` and `issues.backend`. Later API versions add fields here, each defaulting to
-/// empty, so older manifests stay valid.
+/// `definitions`, `issues.backend` and `step.type`. Later API versions add fields here, each
+/// defaulting to empty, so older manifests stay valid.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -341,6 +358,10 @@ pub struct ContributionManifest {
     /// API 0.2.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub issue_sources: Vec<IssueSourceId>,
+    /// Ids of the [`WorkflowStepHandler`](crate::steps::WorkflowStepHandler)s the module returns
+    /// from [`Module::step_handlers`](crate::Module::step_handlers) (`step.type`). Since API 0.2.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub step_types: Vec<StepTypeId>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -357,6 +378,7 @@ impl ContributionManifest {
             && !self.settings_pane
             && self.definitions.is_empty()
             && self.issue_sources.is_empty()
+            && self.step_types.is_empty()
     }
 }
 
@@ -365,6 +387,7 @@ setters!(ContributionManifest {
     with_settings_pane(settings_pane): exact bool;
     with_definitions(definitions): exact DefinitionsManifest;
     with_issue_source(issue_sources): push IssueSourceId;
+    with_step_type(step_types): push StepTypeId;
 });
 
 /// A problem with a [`ModuleManifest`].
@@ -385,6 +408,11 @@ pub enum ManifestError {
     DuplicateIssueSource {
         module: ModuleId,
         issue_source: IssueSourceId,
+    },
+    #[error("module `{module}` lists step type `{step_type}` more than once")]
+    DuplicateStepType {
+        module: ModuleId,
+        step_type: StepTypeId,
     },
     #[error("module `{module}` asks for network access to `{host}`, which isn't a host name")]
     InvalidNetworkHost { module: ModuleId, host: String },
@@ -568,6 +596,34 @@ mod tests {
     }
 
     #[test]
+    fn step_types_are_listed_only_when_there_are_some_and_only_once() {
+        let listed = manifest().with_step_type(StepTypeId::from_static("post"));
+        let json = serde_json::to_value(&listed).unwrap();
+        assert_eq!(
+            json["contributions"],
+            serde_json::json!({ "agent_providers": ["codex"], "step_types": ["post"] })
+        );
+        let back: ModuleManifest = serde_json::from_value(json).unwrap();
+        assert_eq!(back, listed);
+        listed.validate().unwrap();
+        assert!(
+            !serde_json::to_value(manifest()).unwrap()["contributions"]
+                .as_object()
+                .unwrap()
+                .contains_key("step_types")
+        );
+
+        let only_steps = ModuleManifest::new(ModuleId::from_static("acme.chat"), "Chat", "1")
+            .with_step_type(StepTypeId::from_static("post"));
+        assert!(!only_steps.contributions.is_empty());
+        let twice = only_steps.with_step_type(StepTypeId::from_static("post"));
+        assert_eq!(
+            twice.validate().unwrap_err().to_string(),
+            "module `acme.chat` lists step type `post` more than once"
+        );
+    }
+
+    #[test]
     fn older_manifests_without_optional_fields_still_load() {
         let manifest: ModuleManifest = serde_json::from_value(serde_json::json!({
             "id": "acme.tool",
@@ -581,6 +637,7 @@ mod tests {
         assert!(!manifest.contributions.settings_pane);
         assert!(manifest.contributions.definitions.is_empty());
         assert!(manifest.contributions.issue_sources.is_empty());
+        assert!(manifest.contributions.step_types.is_empty());
         manifest.validate().unwrap();
     }
 

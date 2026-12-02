@@ -25,7 +25,13 @@ use factory_config::{
     mcp::{McpOrigin, McpProblem, load_project_mcp},
 };
 use factory_github::github::{GH_DEBUG_ENV_VARS, GitHubAuth, resolve_gh_binary};
-use factory_module_api::{CancelToken, issues::IssueProject};
+use factory_module_api::{
+    CancelToken,
+    issues::IssueProject,
+    settings::SettingsMap,
+    steps::{StepLogEntry, StepLogLevel},
+};
+use factory_modules::{SessionEnvironment, StepRunRequest};
 use factory_secrets::{
     CancellationToken, ResolvedSecrets, RunSecretsCache, SecretId, SecretProblem, SecretRedactor,
     SecretResolver, SecretsCache,
@@ -38,8 +44,8 @@ use factory_types::{
 use factory_workflows::{
     definitions::{
         AgentTaskStepDef, BrukCatalog, CatalogError, CommentOnIssueStepDef, CompositeStepDef,
-        LoopNodeDef, OpenPullRequestStepDef, SetIssueStatusStepDef, ShellCommandStepDef,
-        WorkflowDef, WorkflowNodeDef, check_step_ids,
+        LoopNodeDef, ModuleStepDef, OpenPullRequestStepDef, SetIssueStatusStepDef,
+        ShellCommandStepDef, WorkflowDef, WorkflowNodeDef, check_step_ids,
     },
     shell_safety::shell_step_problems_with_catalog,
     step_context::{
@@ -51,11 +57,14 @@ use factory_workflows::{
         StepGitInfo, StepOutputChip, StepProgressInfo, StepTranscriptEntry, TerminalBadgeTone,
         TerminalLine, ToolStatusTone, WorkflowRunViewData,
     },
+    workflows_overview::module_step_actor,
 };
 
 mod agent_module;
 #[cfg(test)]
 mod agent_module_tests;
+#[cfg(test)]
+mod module_step_tests;
 
 pub use factory_modules::{AgentModules, PermissionAnswer, PermissionPrompt, PromptSettled};
 
@@ -103,6 +112,9 @@ pub enum RunnerError {
     /// An agent step that ran through the agent's module failed.
     #[error("{0}")]
     AgentModule(String),
+    /// A step of a type a module contributes (`step.type`) failed, or couldn't run.
+    #[error("{0}")]
+    ModuleStep(String),
 }
 
 /// Complete configuration passed to [`spawn_workflow_run`] or [`execute_workflow_blocking`].
@@ -963,6 +975,9 @@ fn execute_node(
         WorkflowNodeDef::CommentOnIssue(step) => execute_comment_on_issue(cursor, step, ctx),
         WorkflowNodeDef::SetIssueStatus(step) => execute_set_issue_status(cursor, step),
         WorkflowNodeDef::OpenPullRequest(step) => execute_open_pr(cursor, step, ctx),
+        WorkflowNodeDef::ModuleStep(step) => {
+            execute_module_step(cursor, step, ctx, attempt, max_attempts)
+        }
         WorkflowNodeDef::Condition(step) => {
             let rendered = ctx.render(&step.expression);
             record_step_outputs(ctx, &step.id, 0, &rendered, "", &rendered);
@@ -1951,6 +1966,306 @@ fn finish_issue_step(
     outcome
 }
 
+/// A module step's `with:` with every text in it rendered, however deep. The module gets it as
+/// data, never as code, so it may take untrusted text such as the issue's title.
+fn render_module_step_inputs(
+    with: &BTreeMap<String, serde_json::Value>,
+    ctx: &TemplateContext,
+) -> SettingsMap {
+    fn render(value: &serde_json::Value, ctx: &TemplateContext) -> serde_json::Value {
+        match value {
+            serde_json::Value::String(text) => serde_json::Value::String(ctx.render(text)),
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(|item| render(item, ctx)).collect())
+            }
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.iter()
+                    .map(|(key, item)| (key.clone(), render(item, ctx)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    with.iter()
+        .map(|(key, value)| (key.clone(), render(value, ctx)))
+        .collect()
+}
+
+/// What the step inspector shows about a module step: its type and the module it comes from,
+/// once the host has said.
+fn module_step_info(
+    uses: &str,
+    step_type: Option<&factory_modules::StepTypeInfo>,
+) -> StepAgentInfo {
+    StepAgentInfo {
+        agent_name: step_type.map_or_else(|| uses.to_owned(), |info| info.descriptor.title.clone()),
+        agent_scope: step_type.map(|info| format!("Module · {}", info.module_name)),
+        provider: step_type.map_or_else(
+            || "Module".to_owned(),
+            |info| format!("{} module", info.module_name),
+        ),
+        model: "—".to_owned(),
+        sandbox: "—".to_owned(),
+        config: uses.to_owned(),
+        approvals: "Auto".to_owned(),
+    }
+}
+
+/// The step's log as lines of its transcript entry.
+fn module_step_log_line(entry: StepLogEntry, redactor: &SecretRedactor) -> TerminalLine {
+    let (badge, badge_tone) = match entry.level {
+        StepLogLevel::Error => (Some("ERR".to_owned()), TerminalBadgeTone::Fail),
+        StepLogLevel::Warning => (Some("WARN".to_owned()), TerminalBadgeTone::Runs),
+        _ => (None, TerminalBadgeTone::Info),
+    };
+    TerminalLine {
+        badge,
+        badge_tone,
+        text: redactor.redact(&entry.message),
+        muted_suffix: None,
+    }
+}
+
+/// Runs a step of a type a module contributes (`step.type`) through the module host, which
+/// prepares and checks its inputs and removes the run's secrets from what it reports; its
+/// summary and outputs become `steps.<id>.*` for the steps after it.
+fn execute_module_step(
+    cursor: &mut ExecutionCursor<'_>,
+    step: &ModuleStepDef,
+    ctx: &mut TemplateContext,
+    attempt: Option<u32>,
+    max_attempts: Option<u32>,
+) -> Result<StepOutputCapture, RunnerError> {
+    let step_index = cursor.next_step_index;
+    cursor.next_step_index += 1;
+    let started = Instant::now();
+    let uses = step.uses.trim().to_owned();
+    let with = render_module_step_inputs(&step.with, ctx);
+    let announce = |cursor: &ExecutionCursor<'_>, info: StepAgentInfo| {
+        let _ = cursor.tx.send(RunnerEvent::StepStarted {
+            step_index,
+            step_id: step.id.clone(),
+            title: step.name.clone(),
+            actor_badge: module_step_actor(&uses),
+            attempt,
+            max_attempts,
+            agent_info: Box::new(info),
+            git_info: Box::new(current_git_info(cursor)),
+        });
+    };
+    announce(cursor, module_step_info(&uses, None));
+    let fail = |cursor: &ExecutionCursor<'_>, message: String| {
+        let message = cursor.redactor.redact(&message);
+        let _ = cursor.tx.send(RunnerEvent::StepFinished {
+            step_index,
+            status: RunStepStatus::Failed,
+            duration_ms: started.elapsed().as_millis() as u64,
+            output_preview: truncate_for_prompt(&message, 240),
+            tokens_used: 0,
+            cost_micros: 0,
+            cost_is_estimate: false,
+        });
+        RunnerError::ModuleStep(format!("step '{}' failed: {message}", step.name))
+    };
+
+    // The step's environment is what a shell step gets: plain project variables and "Agent and
+    // steps" secrets, never Bruk's own credentials. The module reaches it through a token.
+    let mut environment = match cursor.request.secret_resolver.as_ref() {
+        Some(resolver) => {
+            let resolved = resolver.resolve_for_execution(
+                cursor.request.project_id,
+                &mut cursor.secrets_cache,
+                cursor.control.cancellation_token(),
+            );
+            if !resolved.failures.is_empty() {
+                let mut msgs = Vec::new();
+                for failure in resolved.failures.values() {
+                    let problem = failure.to_problem(Some(cursor.request.project_id));
+                    msgs.push(problem.title());
+                    report_secret_problem(cursor, step_index, &step.name, problem);
+                }
+                return Err(fail(
+                    cursor,
+                    format!("its secrets couldn't be read: {}", msgs.join("; ")),
+                ));
+            }
+            cursor.redact_resolved(&resolved);
+            SessionEnvironment::from_resolved(&resolved)
+        }
+        None => cursor
+            .request
+            .project_env
+            .iter()
+            .fold(SessionEnvironment::new(), |env, (name, value)| {
+                env.with_plain_var(name, value)
+            }),
+    };
+    if let Some(sock) = cursor.request.ssh_auth_sock.as_deref() {
+        environment = environment.with_ssh_auth_sock(sock);
+    }
+
+    let host = match cursor.request.agent_modules.wait_for_step_type(
+        &uses,
+        || {
+            let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
+                step_index,
+                entry: StepTranscriptEntry::Notice {
+                    message: factory_modules::STARTING_AGENTS.to_owned(),
+                },
+            });
+        },
+        &|| cursor.control.is_stopped(),
+    ) {
+        Ok(host) => host,
+        Err(factory_modules::NoHost::Stopped) => return Err(RunnerError::Stopped),
+        Err(factory_modules::NoHost::Unavailable(reason)) => return Err(fail(cursor, reason)),
+    };
+    let step_type = host.step_type(&uses);
+    announce(cursor, module_step_info(&uses, step_type.as_ref()));
+
+    let lines: Arc<Mutex<Vec<TerminalLine>>> = Arc::default();
+    let log = {
+        let lines = Arc::clone(&lines);
+        let redactor = cursor.redactor.clone();
+        move |entry: StepLogEntry| {
+            let line = module_step_log_line(entry, &redactor);
+            lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(line);
+        }
+    };
+    let request = StepRunRequest::new(step.id.clone(), cursor.working_dir)
+        .with_run_id(cursor.request.run_id.clone())
+        .with_step_name(step.name.clone())
+        .with_inputs(with)
+        .with_project(
+            Some(cursor.request.project_id),
+            cursor.request.project_name.clone(),
+        )
+        .with_issue_number(cursor.request.issue_number)
+        .with_attempt(attempt)
+        .with_environment(environment)
+        .with_redactor(Arc::new(cursor.redactor.clone()));
+    let outcome = host.run_step(&uses, request, &log, cursor.control.agent_cancel());
+    let lines = std::mem::take(
+        &mut *lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let transcript = |cursor: &ExecutionCursor<'_>,
+                      status_text: &str,
+                      ok: bool,
+                      mut lines: Vec<TerminalLine>| {
+        lines.truncate(120);
+        let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
+            step_index,
+            entry: StepTranscriptEntry::ToolCall {
+                verb: "Run".to_owned(),
+                target: uses.clone(),
+                status_text: status_text.to_owned(),
+                status_tone: if ok {
+                    ToolStatusTone::Success
+                } else {
+                    ToolStatusTone::Error
+                },
+                output_lines: lines,
+                expanded: !ok,
+            },
+        });
+    };
+
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(err) if err.is_cancelled() || cursor.control.is_stopped() => {
+            transcript(cursor, "stopped", false, lines);
+            let _ = cursor.tx.send(RunnerEvent::StepFinished {
+                step_index,
+                status: RunStepStatus::Stopped,
+                duration_ms,
+                output_preview: String::new(),
+                tokens_used: 0,
+                cost_micros: 0,
+                cost_is_estimate: false,
+            });
+            return Err(RunnerError::Stopped);
+        }
+        Err(err) => {
+            let message = cursor.redactor.redact(&err.to_string());
+            let mut lines = lines;
+            lines.push(TerminalLine {
+                badge: Some("ERR".to_owned()),
+                badge_tone: TerminalBadgeTone::Fail,
+                text: message.clone(),
+                muted_suffix: None,
+            });
+            transcript(cursor, "error", false, lines);
+            log::warn!(
+                "workflow.step.module_failed run_id={} step_index={step_index} step={:?} uses={uses} err={message}",
+                cursor.request.run_id,
+                step.name,
+            );
+            return Err(fail(cursor, message));
+        }
+    };
+
+    let succeeded = outcome.is_success();
+    let exit_code = i32::from(!succeeded);
+    let summary = cursor.redactor.redact(&outcome.summary);
+    transcript(
+        cursor,
+        if succeeded { "done" } else { "failed" },
+        succeeded,
+        lines,
+    );
+    record_step_outputs(ctx, &step.id, exit_code, &summary, "", &summary);
+    for (name, value) in &outcome.outputs {
+        ctx.step_outputs
+            .insert(format!("{}.{name}", step.id), cursor.redactor.redact(value));
+    }
+    emit_live_diffs(cursor);
+
+    let status = if cursor.control.is_stopped() {
+        RunStepStatus::Stopped
+    } else if succeeded {
+        RunStepStatus::Done
+    } else {
+        RunStepStatus::Failed
+    };
+    let _ = cursor.tx.send(RunnerEvent::StepFinished {
+        step_index,
+        status,
+        duration_ms,
+        output_preview: truncate_for_prompt(&summary, 240),
+        tokens_used: 0,
+        cost_micros: 0,
+        cost_is_estimate: false,
+    });
+    log::info!(
+        "workflow.step.module_finished run_id={} step_index={step_index} step={:?} uses={uses} status={status:?} outputs={} duration_ms={duration_ms}",
+        cursor.request.run_id,
+        step.name,
+        outcome.outputs.len(),
+    );
+    if cursor.control.is_stopped() {
+        return Err(RunnerError::Stopped);
+    }
+    // Inside a loop, a failed step is for the loop's exit conditions to judge.
+    if !succeeded && attempt.is_none() {
+        return Err(RunnerError::ModuleStep(format!(
+            "step '{}' failed: {summary}",
+            step.name
+        )));
+    }
+    Ok(StepOutputCapture {
+        exit_code,
+        stdout: summary.clone(),
+        stderr: String::new(),
+        output: summary,
+    })
+}
+
 fn execute_comment_on_issue(
     cursor: &mut ExecutionCursor<'_>,
     step: &CommentOnIssueStepDef,
@@ -2701,7 +3016,10 @@ fn walk_workflow_secret_nodes(
 ) {
     for node in nodes {
         match node {
-            WorkflowNodeDef::AgentTask(_) | WorkflowNodeDef::ShellCommand(_) => {
+            // A module step gets the same environment as a shell step.
+            WorkflowNodeDef::AgentTask(_)
+            | WorkflowNodeDef::ShellCommand(_)
+            | WorkflowNodeDef::ModuleStep(_) => {
                 req.needs_agent_and_steps = true;
             }
             // Issue steps go through the project's issue source, whose module reads any token
@@ -2823,6 +3141,11 @@ fn collect_planned_steps_into(
                 step_id: s.id.clone(),
                 title: s.name.clone(),
                 actor_badge: "Condition".to_owned(),
+            }),
+            WorkflowNodeDef::ModuleStep(s) => out.push(PlannedStepSummary {
+                step_id: s.id.clone(),
+                title: s.name.clone(),
+                actor_badge: module_step_actor(&s.uses),
             }),
         }
     }
