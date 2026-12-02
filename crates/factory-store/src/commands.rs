@@ -17,7 +17,7 @@ use factory_module_api::{
     agent::IconRef,
     commands::{
         CommandContext, CommandRequest, CommandSource, KeyShortcut, ModuleMenu, ProjectRef,
-        RunState, ToolbarAction, View, When, command_ref, split_command_ref,
+        RunState, SelectedStep, ToolbarAction, View, When, command_ref, split_command_ref,
     },
 };
 use factory_modules::{HostState, ModuleChrome};
@@ -227,6 +227,27 @@ pub fn command_context() -> CommandContext {
         });
     }
     context
+}
+
+/// The step selected on the page the window shows: the run view's selected step on the Workflow
+/// Run page, the step selected in the Workflow Editor there; `None` elsewhere, and while no step
+/// is selected.
+pub fn selected_step() -> Option<SelectedStep> {
+    match active_view() {
+        ActiveView::WorkflowRun => crate::runs::view::selected_run_step(),
+        ActiveView::WorkflowEditor => crate::workflow_editor::selected_editor_step(),
+        _ => None,
+    }
+}
+
+/// What the window shows, as a module learns of it when Bruk calls it (to draw a view, handle one
+/// of its controls or run a command): [`command_context`] and the selected step.
+pub(crate) fn call_context() -> CommandContext {
+    let context = command_context();
+    match selected_step() {
+        Some(step) => context.with_step(step),
+        None => context,
+    }
 }
 
 fn keystroke(shortcut: &str) -> Option<Keystroke> {
@@ -480,7 +501,7 @@ pub fn run_module_command(reference: &str, source: CommandSource) {
         set_status_message(format!("No module that is on has the command {reference}."));
         return;
     };
-    let context = command_context();
+    let context = call_context();
     if !command.applies(&context) {
         set_status_message(format!("{} isn't available here.", command.title));
         return;

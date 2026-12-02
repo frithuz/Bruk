@@ -23,8 +23,8 @@ use factory_module_api::{
     },
 };
 use factory_workflows::{
-    DiffLineKind, RunExecutionState, RunStepDetail, RunStepStatus, StepTranscriptEntry,
-    WorkflowRunViewData,
+    DiffLineKind, EditorSelection, RunExecutionState, RunStepDetail, RunStepStatus,
+    StepTranscriptEntry, WorkflowRunViewData,
 };
 use nsh_core::prelude::*;
 
@@ -32,6 +32,7 @@ use crate::{
     runs::view::run_views,
     shell::{ActiveView, active_view},
     state::core,
+    workflow_editor::workflow_editors,
 };
 
 /// How long after the window changes its copy is taken again, so a run's stream of events takes
@@ -98,7 +99,8 @@ pub(crate) fn capture_window() {
 }
 
 /// What, changing, makes the window draw modules' views again: the selected project, the page,
-/// the run open in the run view, its selected step, and where the run is.
+/// the run open in the run view, its selected step, where the run is, and the step selected in the
+/// Workflow Editor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SelectionKey {
     project: Option<u64>,
@@ -107,6 +109,7 @@ pub(crate) struct SelectionKey {
     selected_step: usize,
     run_state: Option<RunExecutionState>,
     active_step: Option<usize>,
+    editor_step: Option<String>,
 }
 
 fn selection_key() -> SelectionKey {
@@ -127,6 +130,15 @@ fn selection_key() -> SelectionKey {
             )
         })
     });
+    let editor_step = workflow_editors().with(|editors| {
+        let doc = editors
+            .workflow_editors
+            .get(&editors.active_workflow_editor_key)?;
+        match &doc.selected {
+            EditorSelection::Step(id) => Some(id.clone()),
+            _ => None,
+        }
+    });
     SelectionKey {
         project,
         view,
@@ -134,6 +146,7 @@ fn selection_key() -> SelectionKey {
         selected_step,
         run_state,
         active_step,
+        editor_step,
     }
 }
 
@@ -200,6 +213,12 @@ fn non_empty(text: &str) -> Option<String> {
 
 fn step_snapshot(index: usize, step: &RunStepDetail) -> StepSnapshot {
     let mut snapshot = StepSnapshot::new(index + 1, step.title.clone(), step_state(step.status));
+    if let Some(id) = non_empty(&step.step_id) {
+        snapshot = snapshot.with_id(id);
+    }
+    if let Some(kind) = step.kind() {
+        snapshot = snapshot.with_kind(kind);
+    }
     if let Some(agent) = non_empty(&step.agent.agent_name) {
         snapshot = snapshot.with_agent(agent);
     }
@@ -426,6 +445,8 @@ mod tests {
             },
             RunStepDetail {
                 title: "Implement".into(),
+                step_id: "implement".into(),
+                step_kind: "agent_task".into(),
                 status: RunStepStatus::Running,
                 agent: StepAgentInfo {
                     agent_name: "implementer".into(),
@@ -514,6 +535,16 @@ mod tests {
         let step = window.selected_step().unwrap().unwrap();
         assert_eq!(step.number, 2);
         assert_eq!(step.title, "Implement");
+        assert_eq!(step.id.as_deref(), Some("implement"));
+        assert_eq!(
+            step.kind,
+            Some(factory_module_api::steps::StepKind::AgentTask)
+        );
+        // A step saved before steps knew their id and kind says neither.
+        assert_eq!(
+            (snapshot.steps[0].id.as_deref(), &snapshot.steps[0].kind),
+            (None, &None)
+        );
         assert_eq!(step.agent.as_deref(), Some("implementer"));
         assert_eq!(step.provider.as_deref(), Some("Claude"));
         assert_eq!(step.inputs[0].source, "steps.plan.outputs.plan");

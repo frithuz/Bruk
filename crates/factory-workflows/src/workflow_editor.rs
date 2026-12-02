@@ -260,6 +260,18 @@ pub struct EditorStep {
     pub module_step: Option<EditorModuleStep>,
 }
 
+impl EditorStep {
+    /// What kind of step it is, as the workflow it saves to names it
+    /// ([`WorkflowNodeDef::step_kind`]); `None` for a module step whose `uses:` names no step type.
+    pub fn step_kind(&self) -> Option<factory_module_api::steps::StepKind> {
+        match self.kind {
+            // Saved as a placeholder command; it is a loop all the same.
+            StepTypeKind::Loop => Some(factory_module_api::steps::StepKind::Loop),
+            _ => editor_step_to_workflow_node(self).step_kind(),
+        }
+    }
+}
+
 /// What a module step runs (`step.type`), and the values of its inputs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditorModuleStep {
@@ -2554,6 +2566,39 @@ mod tests {
             "{:?}",
             report.issues
         );
+    }
+
+    #[test]
+    fn editor_steps_know_what_kind_of_step_they_save_as() {
+        use factory_module_api::steps::StepKind;
+
+        let doc = WorkflowEditorDocument::sample_fix_issue("api-gateway");
+        let kind = |id: &str| doc.find_step(id).and_then(EditorStep::step_kind);
+        assert_eq!(kind("step-read-plan"), Some(StepKind::AgentTask));
+        assert_eq!(kind("step-run-tests"), Some(StepKind::ShellCommand));
+        assert_eq!(kind("step-review-gate"), Some(StepKind::ApprovalGate));
+        assert_eq!(kind("step-comment-issue"), Some(StepKind::CommentOnIssue));
+
+        let mut step = doc.find_step("step-open-pr").unwrap().clone();
+        step.kind = StepTypeKind::CompositeReviewAndOpenPr;
+        step.actor_badge = "GitHub PR".to_owned();
+        assert_eq!(step.step_kind(), Some(StepKind::OpenPullRequest));
+        step.actor_badge = "Composite · review-and-open-pr".to_owned();
+        assert_eq!(step.step_kind(), Some(StepKind::Composite));
+        step.kind = StepTypeKind::Loop;
+        assert_eq!(step.step_kind(), Some(StepKind::Loop));
+
+        step.kind = StepTypeKind::ModuleStep;
+        step.module_step = Some(EditorModuleStep {
+            uses: "acme.chat/post".to_owned(),
+            with: BTreeMap::new(),
+        });
+        assert_eq!(step.step_kind().unwrap().to_string(), "acme.chat/post");
+        step.module_step = Some(EditorModuleStep {
+            uses: "not a step type".to_owned(),
+            with: BTreeMap::new(),
+        });
+        assert_eq!(step.step_kind(), None);
     }
 
     #[test]

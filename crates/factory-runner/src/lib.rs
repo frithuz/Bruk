@@ -372,6 +372,10 @@ pub struct PlannedStepSummary {
     pub step_id: String,
     pub title: String,
     pub actor_badge: String,
+    /// What kind of step it is, as [`StepKind`](factory_module_api::steps::StepKind) writes it;
+    /// empty for a module step whose `uses:` names no step type.
+    #[serde(default)]
+    pub step_kind: String,
 }
 
 /// Live events emitted by the local workflow runner for UI streaming and persistence.
@@ -3150,7 +3154,7 @@ fn collect_planned_steps_into(
     out: &mut Vec<PlannedStepSummary>,
 ) {
     for node in nodes {
-        match node {
+        let (step_id, title, actor_badge) = match node {
             WorkflowNodeDef::Composite(comp_step) => {
                 if let Some(comp) = catalog.resolve_composite(&comp_step.uses)
                     && !composite_stack.contains(&comp.canonical_id())
@@ -3158,58 +3162,40 @@ fn collect_planned_steps_into(
                     composite_stack.push(comp.canonical_id());
                     collect_planned_steps_into(&comp.nodes, catalog, composite_stack, out);
                     composite_stack.pop();
-                } else {
-                    out.push(PlannedStepSummary {
-                        step_id: comp_step.id.clone(),
-                        title: comp_step.name.clone(),
-                        actor_badge: format!("Composite · {}", comp_step.uses),
-                    });
+                    continue;
                 }
+                (
+                    &comp_step.id,
+                    &comp_step.name,
+                    format!("Composite · {}", comp_step.uses),
+                )
             }
             WorkflowNodeDef::Loop(lp) => {
                 collect_planned_steps_into(&lp.steps, catalog, composite_stack, out);
+                continue;
             }
-            WorkflowNodeDef::AgentTask(s) => out.push(PlannedStepSummary {
-                step_id: s.id.clone(),
-                title: s.name.clone(),
-                actor_badge: s.agent.clone().unwrap_or_else(|| "Agent".to_owned()),
-            }),
-            WorkflowNodeDef::ShellCommand(s) => out.push(PlannedStepSummary {
-                step_id: s.id.clone(),
-                title: s.name.clone(),
-                actor_badge: "Shell".to_owned(),
-            }),
-            WorkflowNodeDef::ApprovalGate(s) => out.push(PlannedStepSummary {
-                step_id: s.id.clone(),
-                title: s.name.clone(),
-                actor_badge: "You".to_owned(),
-            }),
-            WorkflowNodeDef::CommentOnIssue(s) => out.push(PlannedStepSummary {
-                step_id: s.id.clone(),
-                title: s.name.clone(),
-                actor_badge: "Issue source".to_owned(),
-            }),
-            WorkflowNodeDef::SetIssueStatus(s) => out.push(PlannedStepSummary {
-                step_id: s.id.clone(),
-                title: s.name.clone(),
-                actor_badge: "Issue source".to_owned(),
-            }),
-            WorkflowNodeDef::OpenPullRequest(s) => out.push(PlannedStepSummary {
-                step_id: s.id.clone(),
-                title: s.name.clone(),
-                actor_badge: "GitHub PR".to_owned(),
-            }),
-            WorkflowNodeDef::Condition(s) => out.push(PlannedStepSummary {
-                step_id: s.id.clone(),
-                title: s.name.clone(),
-                actor_badge: "Condition".to_owned(),
-            }),
-            WorkflowNodeDef::ModuleStep(s) => out.push(PlannedStepSummary {
-                step_id: s.id.clone(),
-                title: s.name.clone(),
-                actor_badge: module_step_actor(&s.uses),
-            }),
-        }
+            WorkflowNodeDef::AgentTask(s) => (
+                &s.id,
+                &s.name,
+                s.agent.clone().unwrap_or_else(|| "Agent".to_owned()),
+            ),
+            WorkflowNodeDef::ShellCommand(s) => (&s.id, &s.name, "Shell".to_owned()),
+            WorkflowNodeDef::ApprovalGate(s) => (&s.id, &s.name, "You".to_owned()),
+            WorkflowNodeDef::CommentOnIssue(s) => (&s.id, &s.name, "Issue source".to_owned()),
+            WorkflowNodeDef::SetIssueStatus(s) => (&s.id, &s.name, "Issue source".to_owned()),
+            WorkflowNodeDef::OpenPullRequest(s) => (&s.id, &s.name, "GitHub PR".to_owned()),
+            WorkflowNodeDef::Condition(s) => (&s.id, &s.name, "Condition".to_owned()),
+            WorkflowNodeDef::ModuleStep(s) => (&s.id, &s.name, module_step_actor(&s.uses)),
+        };
+        out.push(PlannedStepSummary {
+            step_id: step_id.clone(),
+            title: title.clone(),
+            actor_badge,
+            step_kind: node
+                .step_kind()
+                .map(|kind| kind.to_string())
+                .unwrap_or_default(),
+        });
     }
 }
 
@@ -3288,6 +3274,8 @@ pub fn apply_runner_event_to_view_data(
                 .enumerate()
                 .map(|(idx, s)| RunStepDetail {
                     number: idx + 1,
+                    step_id: s.step_id.clone(),
+                    step_kind: s.step_kind.clone(),
                     title: s.title.clone(),
                     status: RunStepStatus::Queued,
                     duration: None,
@@ -3328,18 +3316,20 @@ pub fn apply_runner_event_to_view_data(
         }
         RunnerEvent::StepStarted {
             step_index,
+            step_id,
             title,
             actor_badge,
             attempt,
             max_attempts,
             agent_info,
             git_info,
-            ..
         } => {
             while view.steps.len() <= *step_index {
                 let num = view.steps.len() + 1;
                 view.steps.push(RunStepDetail {
                     number: num,
+                    step_id: String::new(),
+                    step_kind: String::new(),
                     title: title.clone(),
                     status: RunStepStatus::Queued,
                     duration: None,
@@ -3360,6 +3350,9 @@ pub fn apply_runner_event_to_view_data(
                 });
             }
             let step = &mut view.steps[*step_index];
+            if step.step_id.is_empty() {
+                step.step_id = step_id.clone();
+            }
             step.title = title.clone();
             step.actor_badge = actor_badge.clone();
             step.status = RunStepStatus::Running;
@@ -3567,6 +3560,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use factory_module_api::steps::StepKind;
     use factory_secrets::{
         EnvScope, Exposure, MemoryStore, SecretKind, SecretRecord, SecretSource, SecretState,
         SecretStore, SecretsMetadataSnapshot,
@@ -3672,6 +3666,79 @@ mod tests {
                 cost_is_estimate: false,
                 estimated_micros: 0,
             }
+        );
+    }
+
+    #[test]
+    fn a_run_starting_gives_each_step_its_id_and_kind() {
+        let mut view = WorkflowRunViewData::empty("repo", "Fix");
+        let planned = |step_id: &str, step_kind: &str| PlannedStepSummary {
+            step_id: step_id.to_owned(),
+            title: step_id.to_owned(),
+            actor_badge: String::new(),
+            step_kind: step_kind.to_owned(),
+        };
+        let started = RunnerEvent::RunStarted {
+            run_id: "run-1".to_owned(),
+            run_number: 1,
+            branch_name: "agent/fix".to_owned(),
+            worktree_path: PathBuf::from("/tmp/run-1/worktree"),
+            is_isolated_worktree: true,
+            steps: vec![
+                planned("plan", "agent_task"),
+                planned("test", "shell_command"),
+            ],
+        };
+        apply_runner_event_to_view_data(&mut view, &started, 500);
+        let kinds: Vec<(&str, Option<StepKind>)> = view
+            .steps
+            .iter()
+            .map(|step| (step.step_id.as_str(), step.kind()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("plan", Some(StepKind::AgentTask)),
+                ("test", Some(StepKind::ShellCommand)),
+            ]
+        );
+
+        // A planned summary saved before steps had kinds still reads.
+        let old: PlannedStepSummary = serde_json::from_value(serde_json::json!({
+            "step_id": "plan", "title": "Plan", "actor_badge": "Agent"
+        }))
+        .unwrap();
+        assert_eq!(old.step_kind, "");
+    }
+
+    #[test]
+    fn collecting_planned_steps_opens_loops_and_names_each_steps_kind() {
+        let workflow: WorkflowNodeDef = serde_json::from_value(serde_json::json!({
+            "kind": "loop",
+            "id": "fix",
+            "name": "Fix",
+            "steps": [
+                { "kind": "agent_task", "id": "implement", "name": "Implement" },
+                { "kind": "shell_command", "id": "test", "name": "Test", "command": "cargo test" }
+            ]
+        }))
+        .unwrap();
+        let module: WorkflowNodeDef = serde_json::from_value(serde_json::json!({
+            "kind": "module_step", "id": "notify", "name": "Notify", "uses": "acme.chat/post"
+        }))
+        .unwrap();
+        let planned = collect_planned_steps(&[workflow, module], &BrukCatalog::builtin_only());
+        let kinds: Vec<(&str, &str)> = planned
+            .iter()
+            .map(|step| (step.step_id.as_str(), step.step_kind.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("implement", "agent_task"),
+                ("test", "shell_command"),
+                ("notify", "acme.chat/post"),
+            ]
         );
     }
 

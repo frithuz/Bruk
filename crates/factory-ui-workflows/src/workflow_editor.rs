@@ -2631,6 +2631,8 @@ fn step_inspector(step_id: &str) -> impl IntoElement {
                             )
                     },
                 ))
+                // The modules' panels for the step's kind (`inspector.panel`)
+                .child(factory_ui_common::module_slots::module_inspector_panels())
                 .child(
                     view()
                         .pt(px(8.0))

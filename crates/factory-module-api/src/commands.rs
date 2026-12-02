@@ -73,7 +73,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CancelToken, CommandId, ManifestError, ModuleContext, ModuleError, ModuleId, StatusBarItemId,
-    ToolbarItemId, ViewId, agent::IconRef, manifest::ContributionManifest,
+    ToolbarItemId, ViewId, agent::IconRef, manifest::ContributionManifest, steps::StepKind,
 };
 
 /// The longest a command's title, a menu item's or a toolbar item's may be, in characters.
@@ -387,6 +387,45 @@ impl ProjectRef {
     }
 }
 
+/// The step selected in Bruk's window: the run view's selected step on the Workflow Run page, and
+/// the step selected in the Workflow Editor there. A step inspector shows it, with the panels
+/// modules add for its kind (`inspector.panel`). Since API 0.3.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SelectedStep {
+    /// Its id in its workflow (`"plan"`), as `{{ steps.<id>.output }}` names it; empty when Bruk
+    /// doesn't know it (a run an older Bruk saved).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub name: String,
+    /// What kind of step it is; `None` when Bruk doesn't know (a run an older Bruk saved, or a
+    /// module step whose `uses:` names no step type).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<StepKind>,
+    /// Its number in the run open in the run view, from 1, as
+    /// [`WorkspaceReadService::step_output`](crate::services::WorkspaceReadService::step_output)
+    /// takes it; `None` in the Workflow Editor, where it is a step of a workflow rather than of a
+    /// run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<usize>,
+}
+
+impl SelectedStep {
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            kind: None,
+            number: None,
+        }
+    }
+}
+
+setters!(SelectedStep {
+    with_kind(kind): some_exact StepKind;
+    with_number(number): some_exact usize;
+});
+
 /// What Bruk's window shows: what a [`When`] tests, and what a command learns when it runs
 /// ([`CommandRequest::context`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,6 +440,10 @@ pub struct CommandContext {
     pub project: Option<ProjectRef>,
     /// Where the run the window shows is, on [`View::WorkflowRun`] with a run open.
     pub run_state: Option<RunState>,
+    /// The step selected on the Workflow Run or Workflow Editor page, given when Bruk calls the
+    /// module: to draw a view, handle one of its controls or run a command. Since API 0.3.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<SelectedStep>,
 }
 
 impl CommandContext {
@@ -421,6 +464,7 @@ setters!(CommandContext {
     with_projects(has_projects): exact bool;
     with_project(project): some_exact ProjectRef;
     with_run_state(run_state): some_exact RunState;
+    with_step(step): some_exact SelectedStep;
 });
 
 // ---------------------------------------------------------------------------------------------

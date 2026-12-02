@@ -2,8 +2,9 @@ use serde_json::json;
 
 use super::*;
 use crate::{
-    CommandId, ModuleManifest, StatusBarItemId,
-    commands::{StatusBarItemContribution, View},
+    CommandId, ModuleManifest, StatusBarItemId, StepTypeId,
+    commands::{CommandContext, SelectedStep, StatusBarItemContribution, View, When},
+    steps::StepKind,
 };
 
 fn sample() -> ViewDocument {
@@ -395,6 +396,161 @@ fn validate_refuses_views_that_are_not_right() {
     assert_eq!(
         both.validate().unwrap_err().to_string(),
         "module `acme.deploy`: its status bar item `deploys` both runs a command and opens a view; it can do one"
+    );
+}
+
+#[test]
+fn places_are_listed_in_the_manifest_only_when_there_are_some() {
+    let status = || ViewId::from_static("status");
+    let listed = manifest()
+        .with_sidebar_section(SidebarSectionContribution::new(status()).with_collapsed(true))
+        .with_run_tab(RunTabContribution::new(status()).with_when(When::parse("has_run").unwrap()))
+        .with_inspector_panel(
+            InspectorPanelContribution::new(status())
+                .with_step_kind(StepKind::AgentTask)
+                .with_step_kind(StepKind::module(
+                    ModuleId::from_static("acme.chat"),
+                    StepTypeId::from_static("post"),
+                )),
+        );
+    listed.validate().unwrap();
+    assert!(listed.contributions.has_view_places());
+    let json = serde_json::to_value(&listed).unwrap();
+    assert_eq!(
+        json["contributions"]["sidebar_sections"],
+        json!([{ "view": "status", "collapsed": true }])
+    );
+    assert_eq!(
+        json["contributions"]["run_tabs"],
+        json!([{ "view": "status", "when": "has_run" }])
+    );
+    assert_eq!(
+        json["contributions"]["inspector_panels"],
+        json!([{ "view": "status", "step_kinds": ["agent_task", "acme.chat/post"] }])
+    );
+    let back: ModuleManifest = serde_json::from_value(json).unwrap();
+    assert_eq!(back, listed);
+
+    // A panel for every step, written by hand, and a manifest with no places at all.
+    let by_hand: InspectorPanelContribution =
+        serde_json::from_value(json!({ "view": "status" })).unwrap();
+    assert!(by_hand.step_kinds.is_empty());
+    let plain = manifest();
+    assert!(!plain.contributions.has_view_places());
+    let json = serde_json::to_value(plain).unwrap();
+    for key in ["sidebar_sections", "run_tabs", "inspector_panels"] {
+        assert!(
+            !json["contributions"].as_object().unwrap().contains_key(key),
+            "{key}"
+        );
+    }
+    let places_only = ModuleManifest::new(ModuleId::from_static("acme.tab"), "Tab", "1")
+        .with_run_tab(RunTabContribution::new(status()));
+    assert!(!places_only.contributions.is_empty());
+}
+
+#[test]
+fn validate_refuses_places_that_show_views_the_module_doesnt_list_or_show_them_twice() {
+    let status = || ViewId::from_static("status");
+    let history = || ViewId::from_static("history");
+    let cases = [
+        (
+            manifest().with_sidebar_section(SidebarSectionContribution::new(history())),
+            "module `acme.deploy`: its sidebar section `history` opens the view `history`, which it doesn't list",
+        ),
+        (
+            manifest().with_run_tab(RunTabContribution::new(history())),
+            "module `acme.deploy`: its run tab `history` opens the view `history`, which it doesn't list",
+        ),
+        (
+            manifest().with_inspector_panel(InspectorPanelContribution::new(history())),
+            "module `acme.deploy`: its inspector panel `history` opens the view `history`, which it doesn't list",
+        ),
+        (
+            manifest()
+                .with_run_tab(RunTabContribution::new(status()))
+                .with_run_tab(RunTabContribution::new(status())),
+            "module `acme.deploy`: its view `status` is in more than one run tab",
+        ),
+        (
+            manifest().with_inspector_panel(
+                InspectorPanelContribution::new(status())
+                    .with_step_kinds([StepKind::ShellCommand, StepKind::ShellCommand]),
+            ),
+            "module `acme.deploy`: its view `status` lists the step kind `shell_command` more than once for its inspector panel",
+        ),
+    ];
+    for (manifest, message) in cases {
+        assert_eq!(manifest.validate().unwrap_err().to_string(), message);
+    }
+
+    // One view may show in several places at once.
+    manifest()
+        .with_sidebar_section(SidebarSectionContribution::new(status()))
+        .with_run_tab(RunTabContribution::new(status()))
+        .with_inspector_panel(InspectorPanelContribution::new(status()))
+        .with_statusbar_item(
+            StatusBarItemContribution::new(StatusBarItemId::from_static("deploys"), "Deploys")
+                .with_view(status()),
+        )
+        .validate()
+        .unwrap();
+}
+
+#[test]
+fn an_inspector_panel_is_for_the_kinds_of_step_it_names() {
+    let post = StepKind::module(
+        ModuleId::from_static("acme.chat"),
+        StepTypeId::from_static("post"),
+    );
+    let every = InspectorPanelContribution::new(ViewId::from_static("cost"));
+    assert!(every.is_for(Some(&StepKind::AgentTask)));
+    assert!(every.is_for(Some(&post)));
+    assert!(every.is_for(None));
+
+    let agents = every.clone().with_step_kind(StepKind::AgentTask);
+    assert!(agents.is_for(Some(&StepKind::AgentTask)));
+    assert!(!agents.is_for(Some(&StepKind::ShellCommand)));
+    assert!(!agents.is_for(Some(&post)));
+    assert!(!agents.is_for(None));
+
+    let posts = every.with_step_kind(post.clone());
+    assert!(posts.is_for(Some(&post)));
+    assert!(!posts.is_for(Some(&StepKind::AgentTask)));
+}
+
+#[test]
+fn the_selected_step_comes_with_what_the_window_shows() {
+    let plain = CommandContext::new(View::WorkflowRun);
+    assert!(
+        !serde_json::to_value(&plain)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("step")
+    );
+    let context = plain.with_step(
+        SelectedStep::new("implement", "Implement")
+            .with_kind(StepKind::AgentTask)
+            .with_number(3),
+    );
+    let json = serde_json::to_value(&context).unwrap();
+    assert_eq!(
+        json["step"],
+        json!({ "id": "implement", "name": "Implement", "kind": "agent_task", "number": 3 })
+    );
+    let back: CommandContext = serde_json::from_value(json).unwrap();
+    assert_eq!(back, context);
+
+    // A step of a workflow, in the Workflow Editor, has no number; one of an old run, no id.
+    let editor: SelectedStep = serde_json::from_value(json!({ "name": "Plan" })).unwrap();
+    assert_eq!(editor.id, "");
+    assert_eq!(editor.kind, None);
+    assert_eq!(editor.number, None);
+    let request = ViewRequest::new(ViewId::from_static("cost"), context.clone());
+    assert_eq!(
+        request.context.step.as_ref().map(|step| step.id.as_str()),
+        Some("implement")
     );
 }
 

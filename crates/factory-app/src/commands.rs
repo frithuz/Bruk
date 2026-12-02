@@ -158,9 +158,6 @@ pub(crate) fn builtin_commands(snapshot: &MenuSnapshot) -> Vec<BuiltinCommand> {
                 store::set_workflow_run_tab(RunDetailTab::Diff);
             })
             .shortcut("mod+2"),
-            BuiltinCommand::new("tab-coverage", "Switch to Coverage tab", || {
-                store::set_workflow_run_tab(RunDetailTab::Coverage);
-            }),
         ]);
     }
     if factory_flags::run_pause() && snapshot.can_pause_run {

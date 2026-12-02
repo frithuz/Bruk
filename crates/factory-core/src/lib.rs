@@ -137,10 +137,10 @@ pub use workflow_editor::{
     WorkflowEditorDocument,
 };
 pub use workflow_run::{
-    AttemptBanner, BudgetGuardState, CoverageFileRow, DeployWatchEntry, DiffFileChange, DiffLine,
-    DiffLineKind, RunDetailTab, RunExecutionState, RunStepDetail, RunStepStatus, StepAgentInfo,
-    StepGitInfo, StepIoBinding, StepOutputChip, StepProgressInfo, StepTranscriptEntry,
-    TerminalBadgeTone, TerminalLine, ToolStatusTone, WorkflowRunError, WorkflowRunViewData,
+    AttemptBanner, BudgetGuardState, DiffFileChange, DiffLine, DiffLineKind, RunDetailTab,
+    RunExecutionState, RunStepDetail, RunStepStatus, StepAgentInfo, StepGitInfo, StepIoBinding,
+    StepOutputChip, StepProgressInfo, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
+    ToolStatusTone, WorkflowRunError, WorkflowRunViewData,
 };
 pub use workflows_overview::{
     ProjectWorkflowsOverview, RecentRunStatus, RunOutcomeDot, WorkflowNowTone,

@@ -40,7 +40,8 @@
 //!   toolbar items and status bar items of the modules that are on, and
 //!   [`ModuleHost::run_command`] runs a command with its module held busy and secrets removed
 //!   from what it says.
-//! - **Views.** [`ModuleHost::views`] lists the declarative views of the modules that are on;
+//! - **Views.** [`ModuleHost::views`] lists the declarative views of the modules that are on,
+//!   and the sidebar sections, run view tabs and step inspector panels they put them in;
 //!   [`ModuleHost::render_view`] and [`ModuleHost::view_action`] draw one and hand it what people
 //!   did with its controls, every document checked and stripped of secrets. Modules ask for a view
 //!   to be drawn again through the [`ViewRefreshSink`] Bruk's window sets, and read what the window

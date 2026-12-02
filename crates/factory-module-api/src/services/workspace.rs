@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ModuleError, commands::RunState};
+use crate::{ModuleError, commands::RunState, steps::StepKind};
 
 /// The most bytes of a run's changes [`WorkspaceReadService::run_diff`] gives, counting every
 /// file's patch; [`DiffSnapshot::truncated`] says when it left some out.
@@ -113,6 +113,13 @@ pub struct StepSnapshot {
     pub number: usize,
     pub title: String,
     pub state: StepState,
+    /// Its id in its workflow (`"plan"`), as `{{ steps.<id>.output }}` names it, when Bruk knows
+    /// it (a run an older Bruk saved doesn't say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// What kind of step it is, when Bruk knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<StepKind>,
     /// The agent that runs it (`"security-reviewer"`), when an agent does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
@@ -136,6 +143,8 @@ impl StepSnapshot {
             number,
             title: title.into(),
             state,
+            id: None,
+            kind: None,
             agent: None,
             provider: None,
             model: None,
@@ -147,6 +156,8 @@ impl StepSnapshot {
 }
 
 setters!(StepSnapshot {
+    with_id(id): some String;
+    with_kind(kind): some_exact StepKind;
     with_agent(agent): some String;
     with_provider(provider): some String;
     with_model(model): some String;

@@ -1,12 +1,14 @@
-//! Live Workflow Run view: run header, 5-step pipeline strip, Output/Diff/Coverage tabs,
-//! transcript tool cards, steering composer, and right-hand step inspector matching `02 Main.png`.
+//! Live Workflow Run view: run header, 5-step pipeline strip, Output/Diff tabs and the tabs modules
+//! add (`run.tab`), transcript tool cards, steering composer, and right-hand step inspector, with
+//! the panels modules add for the selected step (`inspector.panel`), matching `02 Main.png`.
 
 use std::collections::BTreeSet;
 
 use factory_types::{DiffFileChange, DiffLineKind, ProviderLabel};
+use factory_ui_common::module_slots::{module_inspector_panels, shown_module_view_card};
 use factory_workflows::{
-    CoverageFileRow, RunDetailTab, RunExecutionState, RunStepDetail, RunStepStatus,
-    StepTranscriptEntry, TerminalBadgeTone, TerminalLine, ToolStatusTone, WorkflowRunViewData,
+    RunDetailTab, RunExecutionState, RunStepDetail, RunStepStatus, StepTranscriptEntry,
+    TerminalBadgeTone, TerminalLine, ToolStatusTone, WorkflowRunViewData,
 };
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
@@ -22,6 +24,12 @@ pub fn workflow_run_view() -> impl IntoElement {
     let attempt_details_open = signal(false);
     let toggled_tool_cards = signal(BTreeSet::<(usize, usize)>::new());
     let collapsed_diff_files = signal(BTreeSet::<String>::new());
+    // The module tab people chose, while it is in the tab bar. Its view is drawn outside the run's
+    // canvas, which is built again on every event of the run, so it stays on screen meanwhile.
+    let module_tab = computed(|| match store::workflow_run_tab() {
+        RunDetailTab::Module(reference) => Some(reference),
+        _ => None,
+    });
 
     view()
         .flex_1()
@@ -34,51 +42,63 @@ pub fn workflow_run_view() -> impl IntoElement {
                 .flex_1()
                 .min_w(px(0.0))
                 .min_h(px(0.0))
-                .child(scroll().flex_1().min_h(px(0.0)).child(dynamic(move || {
-                    let run = store::active_workflow_run();
-                    if run.is_empty() {
-                        return workflow_run_empty_state(&run).into_element();
-                    }
-                    let selected_idx =
-                        store::workflow_run_selected_step().min(run.steps.len().saturating_sub(1));
-                    let active_tab = store::workflow_run_tab();
-                    let attempt_open = attempt_details_open.get();
-                    let toggled_cards = toggled_tool_cards.get();
+                .child(
+                    scroll().flex_1().min_h(px(0.0)).child(
+                        view()
+                            .flex_1()
+                            .child(dynamic(move || {
+                                let run = store::active_workflow_run();
+                                if run.is_empty() {
+                                    return workflow_run_empty_state(&run).into_element();
+                                }
+                                let selected_idx = store::workflow_run_selected_step()
+                                    .min(run.steps.len().saturating_sub(1));
+                                let active_tab = store::workflow_run_tab();
+                                let on_module_tab = matches!(active_tab, RunDetailTab::Module(_));
+                                let attempt_open = attempt_details_open.get();
+                                let toggled_cards = toggled_tool_cards.get();
 
-                    let mut canvas = view()
-                        .flex_1()
-                        .px(px(22.0))
-                        .pt(px(18.0))
-                        .pb(px(16.0))
-                        .gap(px(14.0))
-                        .child(run_header(&run))
-                        .child(step_pipeline_strip(&run, selected_idx))
-                        .child(detail_tab_bar(&run, active_tab));
+                                let mut canvas = view()
+                                    .flex_1()
+                                    .px(px(22.0))
+                                    .pt(px(18.0))
+                                    .pb(px(if on_module_tab { 14.0 } else { 16.0 }))
+                                    .gap(px(14.0))
+                                    .child(run_header(&run))
+                                    .child(step_pipeline_strip(&run, selected_idx))
+                                    .child(detail_tab_bar(&run, &active_tab));
 
-                    canvas = match active_tab {
-                        RunDetailTab::Output => {
-                            if let Some(step) = run.steps.get(selected_idx) {
-                                canvas.child(output_tab_view(
-                                    &run,
-                                    step,
-                                    selected_idx,
-                                    attempt_open,
-                                    attempt_details_open,
-                                    &toggled_cards,
-                                    toggled_tool_cards,
-                                ))
-                            } else {
-                                canvas
-                            }
-                        }
-                        RunDetailTab::Diff => {
-                            canvas.child(diff_tab_view(&run, collapsed_diff_files))
-                        }
-                        RunDetailTab::Coverage => canvas.child(coverage_tab_view(&run)),
-                    };
+                                canvas = match active_tab {
+                                    RunDetailTab::Output => {
+                                        if let Some(step) = run.steps.get(selected_idx) {
+                                            canvas.child(output_tab_view(
+                                                &run,
+                                                step,
+                                                selected_idx,
+                                                attempt_open,
+                                                attempt_details_open,
+                                                &toggled_cards,
+                                                toggled_tool_cards,
+                                            ))
+                                        } else {
+                                            canvas
+                                        }
+                                    }
+                                    RunDetailTab::Diff => {
+                                        canvas.child(diff_tab_view(&run, collapsed_diff_files))
+                                    }
+                                    // Drawn below, by `module_tab_content`.
+                                    RunDetailTab::Module(_) => canvas,
+                                };
 
-                    canvas.into_element()
-                })))
+                                canvas.into_element()
+                            }))
+                            .child(when(
+                                move || module_tab.get().is_some(),
+                                move || module_tab_content(module_tab),
+                            )),
+                    ),
+                )
                 .child(when(
                     || !store::active_workflow_run().is_empty(),
                     move || steering_composer_bar(steer_draft),
@@ -389,45 +409,68 @@ fn step_card(step: &RunStepDetail, index: usize, selected: bool) -> impl IntoEle
 
 // --- Sub-Tab Bar ------------------------------------------------------------------------
 
-fn detail_tab_bar(run: &WorkflowRunViewData, active_tab: RunDetailTab) -> impl IntoElement {
+fn detail_tab_bar(run: &WorkflowRunViewData, active_tab: &RunDetailTab) -> impl IntoElement {
     let diff_count = run.diffs.len();
 
-    view()
+    let mut bar = view()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap(px(18.0))
         .border_b_1()
         .border_color(palette::border_color())
         .child(tab_button(
-            "wf-tab-output",
+            "wf-tab-output".to_owned(),
             RunDetailTab::Output,
-            active_tab == RunDetailTab::Output,
+            "Output".to_owned(),
+            *active_tab == RunDetailTab::Output,
             None,
-            false,
+            None,
         ))
         .child(tab_button(
-            "wf-tab-diff",
+            "wf-tab-diff".to_owned(),
             RunDetailTab::Diff,
-            active_tab == RunDetailTab::Diff,
+            "Diff".to_owned(),
+            *active_tab == RunDetailTab::Diff,
             Some(diff_count),
-            false,
-        ))
-        .child(tab_button(
-            "wf-tab-coverage",
-            RunDetailTab::Coverage,
-            active_tab == RunDetailTab::Coverage,
             None,
-            true,
-        ))
+        ));
+    // The modules' tabs (`run.tab`), each with the module icon and named for its module.
+    for tab in store::module_run_tabs()
+        .into_iter()
+        .filter(|tab| tab.available)
+    {
+        let detail = RunDetailTab::Module(tab.reference());
+        bar = bar.child(tab_button(
+            factory_ui_common::module_chrome::chrome_test_id(
+                "wf-tab-module",
+                &tab.module_id,
+                &tab.view_id,
+            ),
+            detail.clone(),
+            tab.title.clone(),
+            *active_tab == detail,
+            None,
+            Some(tab.module_name.clone()),
+        ));
+    }
+    bar
 }
 
+/// A tab of the run view: Bruk's own, or a module's (`module_name`), which carries the module icon.
 fn tab_button(
-    test_id: &'static str,
+    test_id: String,
     tab: RunDetailTab,
+    label: String,
     is_active: bool,
     badge_count: Option<usize>,
-    is_module: bool,
+    module_name: Option<String>,
 ) -> impl IntoElement {
+    let is_module = module_name.is_some();
+    let accessibility_label = match &module_name {
+        Some(module) => format!("{label} ({module})"),
+        None => label.clone(),
+    };
     let mut row = view()
         .flex_row()
         .items_center()
@@ -447,7 +490,7 @@ fn tab_button(
     }
 
     row = row.child(
-        text(tab.label())
+        text(label)
             .text_size(px(12.5))
             .font_weight(if is_active {
                 FontWeight::SEMIBOLD
@@ -482,9 +525,9 @@ fn tab_button(
     }
 
     button()
-        .test_id(test_id)
-        .accessibility_label(tab.label())
-        .on_press(move || store::set_workflow_run_tab(tab))
+        .test_id(&test_id)
+        .accessibility_label(accessibility_label)
+        .on_press(move || store::set_workflow_run_tab(tab.clone()))
         .hover(|s| s.opacity(0.85))
         .active(|s| s.opacity(0.75))
         .child(
@@ -496,6 +539,21 @@ fn tab_button(
                     AdaptiveColor::TRANSPARENT
                 })),
         )
+}
+
+/// The view of the module tab people chose, in its card under the module's badge, drawn while it
+/// shows.
+fn module_tab_content(module_tab: Memo<Option<String>>) -> impl IntoElement {
+    view().px(px(22.0)).pb(px(16.0)).child(dynamic(move || {
+        match module_tab
+            .get()
+            .as_deref()
+            .and_then(|tab| tab.split_once('/'))
+        {
+            Some((module, view_id)) => shown_module_view_card(module, view_id),
+            None => view().into_element(),
+        }
+    }))
 }
 
 // --- Output Tab -------------------------------------------------------------------------
@@ -1183,137 +1241,6 @@ fn diff_file_card(
     card
 }
 
-// --- Coverage Module Tab ----------------------------------------------------------------
-
-fn coverage_tab_view(run: &WorkflowRunViewData) -> impl IntoElement {
-    let mut table = view()
-        .rounded(px(9.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::card_bg())
-        .overflow_hidden()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(14.0))
-                .py(px(10.0))
-                .bg(palette::card_inset_bg())
-                .border_b_1()
-                .border_color(palette::divider_color())
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(7.0))
-                        .child(icons::module_puzzle(13.0, palette::text_secondary()))
-                        .child(
-                            text("Test Coverage Report")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::text_primary()),
-                        )
-                        .child(module_pill()),
-                )
-                .child(
-                    text(if run.coverage.is_empty() {
-                        "No coverage data yet"
-                    } else {
-                        "Overall 93.4% statements · +0.6% vs main"
-                    })
-                    .text_size(px(11.5))
-                    .tabular_nums()
-                    .text_color(if run.coverage.is_empty() {
-                        palette::text_muted()
-                    } else {
-                        palette::success_text()
-                    }),
-                ),
-        );
-
-    if run.coverage.is_empty() {
-        table = table.child(
-            view()
-                .p(px(20.0))
-                .border_t_1()
-                .border_color(palette::divider_color())
-                .items_center()
-                .child(
-                    text("No coverage report recorded for this run yet.")
-                        .text_size(px(12.5))
-                        .text_color(palette::text_muted()),
-                ),
-        );
-    } else {
-        for row in &run.coverage {
-            table = table.child(coverage_row(row));
-        }
-    }
-
-    table
-}
-
-fn coverage_row(row: &CoverageFileRow) -> impl IntoElement {
-    let status_color = if row.status == "PASS" {
-        palette::success_text()
-    } else {
-        palette::link_blue()
-    };
-
-    view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .px(px(14.0))
-        .py(px(9.0))
-        .border_t_1()
-        .border_color(palette::divider_color())
-        .child(
-            text(row.path.clone())
-                .flex_1()
-                .app_class("font-mono")
-                .text_size(px(12.0))
-                .text_color(palette::text_primary()),
-        )
-        .child(
-            text(format!("{} tests", row.tests_count))
-                .w(px(66.0))
-                .text_size(px(11.5))
-                .tabular_nums()
-                .text_color(palette::text_muted()),
-        )
-        .child(
-            text(format!(
-                "Stmts {}",
-                WorkflowRunViewData::format_tenths_pct(row.statements_tenths_pct)
-            ))
-            .w(px(86.0))
-            .text_size(px(11.5))
-            .tabular_nums()
-            .text_color(palette::text_secondary()),
-        )
-        .child(
-            text(format!(
-                "Br {}",
-                WorkflowRunViewData::format_tenths_pct(row.branches_tenths_pct)
-            ))
-            .w(px(72.0))
-            .text_size(px(11.5))
-            .tabular_nums()
-            .text_color(palette::text_muted()),
-        )
-        .child(
-            text(row.status.clone())
-                .w(px(42.0))
-                .app_class("font-mono")
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(status_color),
-        )
-}
-
 // --- Docked Steering Composer -----------------------------------------------------------
 
 fn steering_composer_bar(steer_draft: Signal<String>) -> impl IntoElement {
@@ -1375,58 +1302,82 @@ fn steering_composer_bar(steer_draft: Signal<String>) -> impl IntoElement {
 // --- Right Step Inspector ---------------------------------------------------------------
 
 fn step_inspector_panel() -> impl IntoElement {
+    // The selected step's callout, kept apart so it comes after the modules' panels, which are
+    // built once rather than on every event of the run.
+    let callout = computed(|| {
+        let run = store::active_workflow_run();
+        let selected_idx =
+            store::workflow_run_selected_step().min(run.steps.len().saturating_sub(1));
+        run.steps
+            .get(selected_idx)
+            .and_then(|step| step.next_callout.clone())
+    });
     view()
         .w(px(INSPECTOR_WIDTH))
         .flex_shrink_0()
         .border_l_1()
         .border_color(palette::border_color())
         .bg(palette::card_bg())
-        .child(scroll().flex_1().child(dynamic(move || {
-            let run = store::active_workflow_run();
-            let selected_idx =
-                store::workflow_run_selected_step().min(run.steps.len().saturating_sub(1));
-            let Some(step) = run.steps.get(selected_idx) else {
-                return view().into_element();
-            };
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .p(px(16.0))
+                    .gap(px(14.0))
+                    .child(dynamic(move || {
+                        let run = store::active_workflow_run();
+                        let selected_idx = store::workflow_run_selected_step()
+                            .min(run.steps.len().saturating_sub(1));
+                        let Some(step) = run.steps.get(selected_idx) else {
+                            return view().into_element();
+                        };
 
-            let mut panel = view()
-                .p(px(16.0))
-                .gap(px(14.0))
-                // Step heading
-                .child(
-                    view()
-                        .gap(px(3.0))
-                        .child(
-                            text(format!("Step {}", step.number))
-                                .text_size(px(11.5))
-                                .text_color(palette::text_muted()),
-                        )
-                        .child(
-                            text(step.title.clone())
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::text_primary()),
-                        ),
-                )
-                // Agent section
-                .child(inspector_agent_section(step))
-                // Git section
-                .child(inspector_git_section(step))
-                // Progress section
-                .child(inspector_progress_section(step))
-                // Inputs section
-                .child(inspector_inputs_section(step))
-                // Outputs section
-                .child(inspector_outputs_section(step))
-                // Budget Guard module card
-                .child(budget_guard_card(&run));
-
-            if let Some((callout_title, callout_body)) = &step.next_callout {
-                panel = panel.child(next_callout_card(callout_title, callout_body));
-            }
-
-            panel.into_element()
-        })))
+                        view()
+                            .gap(px(14.0))
+                            // Step heading
+                            .child(
+                                view()
+                                    .gap(px(3.0))
+                                    .child(
+                                        text(format!("Step {}", step.number))
+                                            .text_size(px(11.5))
+                                            .text_color(palette::text_muted()),
+                                    )
+                                    .child(
+                                        text(step.title.clone())
+                                            .text_size(px(15.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette::text_primary()),
+                                    ),
+                            )
+                            // Agent section
+                            .child(inspector_agent_section(step))
+                            // Git section
+                            .child(inspector_git_section(step))
+                            // Progress section
+                            .child(inspector_progress_section(step))
+                            // Inputs section
+                            .child(inspector_inputs_section(step))
+                            // Outputs section
+                            .child(inspector_outputs_section(step))
+                            // Bruk's Budget Guard card
+                            .child(budget_guard_card(&run))
+                            .into_element()
+                    }))
+                    // The modules' panels for the step's kind (`inspector.panel`)
+                    .child(module_inspector_panels())
+                    .child(when(
+                        move || callout.get().is_some(),
+                        move || {
+                            dynamic(move || match callout.get() {
+                                Some((title, body)) => {
+                                    next_callout_card(&title, &body).into_element()
+                                }
+                                None => view().into_element(),
+                            })
+                        },
+                    )),
+            ),
+        )
 }
 
 fn inspector_agent_section(step: &RunStepDetail) -> impl IntoElement {
@@ -1668,17 +1619,12 @@ fn budget_guard_card(run: &WorkflowRunViewData) -> impl IntoElement {
                 .justify_between()
                 .gap(px(8.0))
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.5))
-                        .child(icons::module_puzzle(12.5, palette::text_secondary()))
-                        .child(
-                            text("Budget Guard")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::text_primary()),
-                        ),
+                    view().flex_row().items_center().gap(px(5.5)).child(
+                        text("Budget Guard")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::text_primary()),
+                    ),
                 )
                 .child(
                     text(format!(
@@ -1800,20 +1746,4 @@ fn inspector_kv_row(label: &'static str, value: String, monospace: bool) -> impl
                 .text_color(palette::text_muted()),
         )
         .child(val_el)
-}
-
-fn module_pill() -> impl IntoElement {
-    view()
-        .px(px(6.0))
-        .py(px(1.5))
-        .rounded(px(4.5))
-        .bg(palette::subtle_surface_bg())
-        .border_1()
-        .border_color(palette::divider_color())
-        .child(
-            text("Module")
-                .text_size(px(10.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::text_muted()),
-        )
 }
