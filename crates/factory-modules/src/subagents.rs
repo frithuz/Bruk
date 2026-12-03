@@ -24,6 +24,12 @@
 //! - **Stop and close.** [`Subagents::close`] stops every child and waits for them to end, so
 //!   their usage counts: call it before stopping or closing the parent, so children end first.
 //!   [`Subagents::stop`] only asks them to stop.
+//! - **What people see** (BRUK-113). The launcher hears each child as its start call starts it
+//!   ([`ChildChange::Delegated`], before any of the child's own events), what the child's session
+//!   does, how it ended (with how long it ran), and what each wait returned
+//!   ([`SubagentLauncher::on_wait`]): Bruk's own record, which the step's transcript and the chat
+//!   show nested under the start call, rather than what the parent's agent shows of its calls.
+//!   [`ChildSignal`] carries all of it to the thread that shows the parent's turn.
 
 use std::{
     collections::BTreeMap,
@@ -35,9 +41,10 @@ use std::{
 
 use factory_module_api::{
     CancelToken,
-    agent::{AgentEvent, PromptRequest, SessionConfigOption, StopReason, UsageReport},
+    agent::{AgentEvent, PromptRequest, SessionConfigOption, StopReason, ToolCall, UsageReport},
     settings::SelectChoice,
 };
+use factory_types::{SubagentRef, SubagentStatus, SubagentWait};
 use serde_json::{Value, json};
 
 use crate::{
@@ -166,6 +173,29 @@ impl ChildModels {
     }
 }
 
+/// Whether `call`, a tool call the parent's agent shows, is one of its calls of Bruk's subagent
+/// tools: a start tool or the wait tool. Each agent names them its own way (`bruk: wait_for_subagents`
+/// for Claude, `mcp.bruk.wait_for_subagents` or `bruk: …` for Codex, `bruk_wait_for_subagents` for
+/// Antigravity, with Codex also saying the server in its input). Bruk shows those calls from its
+/// own record (BRUK-113), so a transcript leaves out what the agent shows of them.
+pub fn is_subagent_tool_call(call: &ToolCall) -> bool {
+    let is_ours = |tool: &str| tool.starts_with(START_TOOL_PREFIX) || tool == WAIT_TOOL;
+    let title = call.title.trim();
+    let named = ["mcp__bruk__", "bruk: ", "mcp.bruk.", "bruk_", "bruk."]
+        .iter()
+        .find_map(|prefix| title.strip_prefix(prefix))
+        .is_some_and(|tool| is_ours(tool.trim()));
+    let from_input = call.raw_input.as_ref().is_some_and(|input| {
+        input.get("server").and_then(Value::as_str)
+            == Some(factory_module_api::agent::BRUK_MCP_SERVER)
+            && input
+                .get("tool")
+                .and_then(Value::as_str)
+                .is_some_and(is_ours)
+    });
+    named || from_input
+}
+
 /// The first line of `text`, cut to 160 characters: what a notice quotes of a child's task or
 /// report.
 pub fn excerpt(text: &str) -> String {
@@ -243,6 +273,15 @@ impl ChildOutcome {
             Self::Stopped => "stopped",
         }
     }
+
+    /// How its run reads for people: a refusal is a failure, whose report says it refused.
+    pub fn status(self) -> SubagentStatus {
+        match self {
+            Self::Finished => SubagentStatus::Finished,
+            Self::Failed | Self::Refused => SubagentStatus::Failed,
+            Self::Stopped => SubagentStatus::Stopped,
+        }
+    }
 }
 
 /// What a child reports.
@@ -254,6 +293,9 @@ pub struct ChildReport {
     pub text: String,
     /// What its turn used, priced as a step's is; `None` when the agent reported nothing.
     pub usage: Option<UsageReport>,
+    /// How long it ran, from its session starting to open until it ended; `None` for one that
+    /// never started.
+    pub duration: Option<Duration>,
 }
 
 impl ChildReport {
@@ -262,6 +304,7 @@ impl ChildReport {
             outcome,
             text,
             usage,
+            duration: None,
         }
     }
 }
@@ -269,9 +312,11 @@ impl ChildReport {
 /// A change in a child, for its [`SubagentLauncher`].
 #[derive(Debug)]
 pub enum ChildChange<'a> {
-    /// It waits for one of the `running` children to finish.
-    Queued { running: usize },
-    /// Its session is opening.
+    /// The parent's agent started it, through its start tool, before that call returns and before
+    /// any other change or event of it: it runs at once, or (`queued`) waits for one of the
+    /// `running` children to finish.
+    Delegated { queued: bool, running: usize },
+    /// Its session is opening: at once, or once a running child has finished, for a queued one.
     Started,
     /// It ended.
     Finished(&'a ChildReport),
@@ -289,8 +334,37 @@ pub trait SubagentLauncher: Send + Sync {
     /// One of the child's events, redacted. Keep it short (see [`SessionEventSink`]).
     fn on_event(&self, child: &SubagentChild, event: AgentEvent);
 
-    /// The child was queued, started, or ended.
+    /// The child was started by the parent's agent, its session started, or it ended.
+    /// [`ChildChange::Delegated`] comes while the parent's subagents are locked, so that nothing of
+    /// the child can come before it: hand it on, and never call back into [`Subagents`].
     fn on_change(&self, child: &SubagentChild, change: ChildChange<'_>);
+
+    /// A wait of the parent's agent returned this (one whose call was cancelled returned nothing,
+    /// and isn't said).
+    fn on_wait(&self, wait: &SubagentWait);
+}
+
+/// What a parent's side hears of its children, owned, so that its [`SubagentLauncher`] can hand it
+/// to the thread that shows the parent's turn: that thread shows it in order with the parent's
+/// own events, and never in the middle of a reply it is showing.
+#[derive(Debug)]
+pub enum ChildSignal {
+    /// The parent's agent started `child`: it runs at once, or waits its turn (`queued`).
+    Delegated { child: SubagentChild, queued: bool },
+    /// The child's session started opening.
+    Started { child_id: String },
+    /// One of the child's events, redacted.
+    Event { child_id: String, event: AgentEvent },
+    /// Something Bruk says about the child: an MCP server it starts without, a model it can't
+    /// have.
+    Notice { child_id: String, message: String },
+    /// The child ended.
+    Finished {
+        child: SubagentChild,
+        report: ChildReport,
+    },
+    /// A wait of the parent's agent returned this.
+    Waited(SubagentWait),
 }
 
 enum Phase {
@@ -529,19 +603,24 @@ impl Inner {
                 task,
             };
             let running = state.running();
-            let phase = if running < this.limit {
+            let queued = running >= this.limit;
+            let phase = if queued {
+                Phase::Queued
+            } else {
                 Phase::Running {
                     cancel: CancelToken::new(),
                     session: None,
                 }
-            } else {
-                Phase::Queued
             };
             state.children.push(Child {
                 info: child.clone(),
                 phase,
                 delivered: false,
             });
+            // Said while the state is locked, so that nothing of the child (a queued one may
+            // start as soon as the lock is let go) can come before it.
+            this.launcher
+                .on_change(&child, ChildChange::Delegated { queued, running });
             (child, running)
         };
         let name = &child.subagent.name;
@@ -554,8 +633,6 @@ impl Inner {
             ))
         } else {
             log::info!(target: "bruk::modules", "subagent.queued id={id} running={running}");
-            this.launcher
-                .on_change(&child, ChildChange::Queued { running });
             Ok(format!(
                 "Queued {name} as `{id}`: {running} subagents are already running, the most that run at once, and it starts when one of them finishes. Call {WAIT_TOOL} with its id to get its report."
             ))
@@ -581,12 +658,14 @@ impl Inner {
     }
 
     fn run_child(self: Arc<Self>, child: &SubagentChild) {
+        let began = Instant::now();
         self.launcher.on_change(child, ChildChange::Started);
         let cancel = match lock(&self.state).child(&child.id).map(|c| &c.phase) {
             Some(Phase::Running { cancel, .. }) => cancel.clone(),
             _ => CancelToken::new(),
         };
-        let report = self.run(child, &cancel);
+        let mut report = self.run(child, &cancel);
+        report.duration = Some(began.elapsed());
         log::info!(
             target: "bruk::modules",
             "subagent.ended id={} outcome={}",
@@ -791,18 +870,28 @@ impl Inner {
         }
         // Nothing new and nothing left to come: give the reports again rather than nothing.
         let (fresh, all_done) = ready(&state);
-        answer(&mut state, &ids, !fresh && all_done)
+        let (text, waited) = answer(&mut state, &ids, !fresh && all_done);
+        drop(state);
+        self.launcher.on_wait(&waited);
+        text
     }
 }
 
-/// The wait tool's answer, marking the reports it gives as delivered. With `again`, reports the
-/// agent had already are given again, as nothing new came.
-fn answer(state: &mut State, ids: &[String], again: bool) -> String {
+/// The wait tool's answer, marking the reports it gives as delivered, and what it returned, for
+/// people. With `again`, reports the agent had already are given again, as nothing new came.
+fn answer(state: &mut State, ids: &[String], again: bool) -> (String, SubagentWait) {
+    let mut waited = SubagentWait::default();
     if ids.is_empty() {
-        return format!(
+        let text = format!(
             "There's nothing to wait for: no subagent is running, and every report has been given. Start one with a {START_TOOL_PREFIX} tool."
         );
+        return (text, waited);
     }
+    let named = |child: &Child, status: SubagentStatus| SubagentRef {
+        child_id: child.info.id.clone(),
+        name: child.info.subagent.name.clone(),
+        status,
+    };
     let mut parts = Vec::new();
     let mut earlier = Vec::new();
     let mut unknown = Vec::new();
@@ -816,6 +905,7 @@ fn answer(state: &mut State, ids: &[String], again: bool) -> String {
         seen.push(id);
         let Some(child) = state.children.iter_mut().find(|c| c.info.id == *id) else {
             unknown.push(format!("`{id}`"));
+            waited.unknown.push(id.clone());
             continue;
         };
         match &child.phase {
@@ -826,11 +916,25 @@ fn answer(state: &mut State, ids: &[String], again: bool) -> String {
                     report.outcome.label(),
                     report.text.trim()
                 ));
+                waited.reported.push(named(child, report.outcome.status()));
                 child.delivered = true;
             }
-            Phase::Done(_) => earlier.push(format!("`{id}`")),
-            Phase::Running { .. } => running.push(format!("`{id}`")),
-            Phase::Queued => queued.push(format!("`{id}`")),
+            Phase::Done(report) => {
+                earlier.push(format!("`{id}`"));
+                waited.earlier.push(named(child, report.outcome.status()));
+            }
+            Phase::Running { .. } => {
+                running.push(format!("`{id}`"));
+                waited
+                    .still_running
+                    .push(named(child, SubagentStatus::Running));
+            }
+            Phase::Queued => {
+                queued.push(format!("`{id}`"));
+                waited
+                    .still_running
+                    .push(named(child, SubagentStatus::Queued));
+            }
         }
     }
     if !earlier.is_empty() {
@@ -855,7 +959,7 @@ fn answer(state: &mut State, ids: &[String], again: bool) -> String {
         ));
         parts.push(still);
     }
-    parts.join("\n\n")
+    (parts.join("\n\n"), waited)
 }
 
 /// The ids a wait call names: `ids` as a list, or as one string of ids separated by commas or

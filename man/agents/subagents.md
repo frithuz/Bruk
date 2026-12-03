@@ -43,9 +43,29 @@ Bruk's own, named `bruk`, and nobody is asked about their calls.
 
 ## Reports
 
-A subagent's final reply is its report. One that fails, refuses or is stopped reports that, and
-why. The step's transcript, or the chat, notes each subagent as it starts, waits its turn and
-finishes.
+A subagent's reply is its report. One that fails, refuses or is stopped reports that, and why.
+
+## Seeing what subagents do
+
+- **In the transcript.** Each subagent shows in the step's transcript, or in the chat, where the
+  agent started it: a folded line naming it, "Subagent Reviewer (reviewer-1)", with its task and
+  how it stands (queued, running, finished, failed or stopped) and, once it has ended, how long it
+  ran, its tokens and its cost. Open it to see its whole task, what it said, the tool calls it made
+  (each opens to its output in a step), anything Bruk noted about it, such as a question it asked,
+  and its report. A queued subagent says it's waiting for another to finish.
+- **Waits.** Each time the agent waits for its subagents, the transcript says which reports it got
+  and which subagents were still running or queued, so a long one shows up in several waits before
+  its report.
+- **Bruk's own record.** What the transcript shows of a subagent, its report included, is what
+  Bruk ran and handed back to the agent, not what the agent shows of its calls: Antigravity shows a
+  summary its model wrote in place of a call's result. The agent's own lines for the start and wait
+  calls are left out.
+- **The step inspector** lists the step's subagents, each with its status, how long it ran, its
+  tokens and its cost. The step's **Tokens** and **Cost** include them, counting each one as it
+  ends.
+- **Kept with the run or chat.** A run's history keeps each subagent's run with its step's
+  transcript, and a chat keeps them in its transcript, so opening the run or chat later shows them
+  as they were.
 
 ## How many at once
 
@@ -76,9 +96,12 @@ nodes:
 
 - **Questions.** A subagent's permission questions go where its parent's do, naming it and the
   agent that started it: a step's to the Inbox, a chat's into the reply with **Allow Once** and
-  **Deny**. "Allow Claude's subagent Reviewer (reviewer-1) to reach registry.npmjs.org?" The
-  project's network policy decides first, as it does for steps and chats (see
-  [Network access and sandbox escapes](network-and-sandbox.md)).
+  **Deny**. "Allow Claude's subagent Reviewer (reviewer-1) to reach registry.npmjs.org?" In the
+  Inbox, the item also says which of the step's agents started it ("Step 'Review' · Subagent
+  Reviewer (reviewer-1) of Lead"), and the subagent's run in the transcript notes that it waits.
+  The project's network policy decides first, as it does for steps and chats (see
+  [Network access and sandbox escapes](network-and-sandbox.md)). Bruk answers the agent's own
+  questions about its start and wait tools itself, so they never reach you.
 - **Costs.** What a subagent uses counts toward its step, the run's cost and the per-run budget,
   or toward its chat turn and the chat's totals (see [Costs and budgets](../costs/README.md)).
 - **Stop** ends the subagents first, then the step's or chat's own turn. A subagent still running

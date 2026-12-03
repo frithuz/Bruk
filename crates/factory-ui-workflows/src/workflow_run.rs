@@ -4,11 +4,14 @@
 
 use std::collections::BTreeSet;
 
-use factory_types::{DiffFileChange, DiffLineKind, ProviderLabel};
+use factory_types::{
+    DiffFileChange, DiffLineKind, ProviderLabel, SubagentStatus, SubagentWait, format_cost_micros,
+};
 use factory_ui_common::module_slots::{module_inspector_panels, shown_module_view_card};
 use factory_workflows::{
     RunDetailTab, RunExecutionState, RunStepDetail, RunStepStatus, StepTranscriptEntry,
     TerminalBadgeTone, TerminalLine, ToolStatusTone, WorkflowRunViewData,
+    workflow_run::StepSubagentRun,
 };
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
@@ -18,11 +21,15 @@ use factory_ui_kit::{icons, palette};
 
 const INSPECTOR_WIDTH: f32 = 286.0;
 
+/// A transcript card people open and close: its step, its entry in the step's transcript, and
+/// for an entry of a subagent's run, its place in that run plus one (0 for the step's own).
+type CardKey = (usize, usize, usize);
+
 /// Main Workflow Run split canvas (run detail + steering composer on left, step inspector on right).
 pub fn workflow_run_view() -> impl IntoElement {
     let steer_draft = signal(String::new());
     let attempt_details_open = signal(false);
-    let toggled_tool_cards = signal(BTreeSet::<(usize, usize)>::new());
+    let toggled_tool_cards = signal(BTreeSet::<CardKey>::new());
     let collapsed_diff_files = signal(BTreeSet::<String>::new());
     // The module tab people chose, while it is in the tab bar. Its view is drawn outside the run's
     // canvas, which is built again on every event of the run, so it stays on screen meanwhile.
@@ -688,8 +695,8 @@ fn output_tab_view(
     step_index: usize,
     attempt_open: bool,
     attempt_details_open: Signal<bool>,
-    toggled_cards: &BTreeSet<(usize, usize)>,
-    toggled_tool_cards: Signal<BTreeSet<(usize, usize)>>,
+    toggled_cards: &BTreeSet<CardKey>,
+    toggled_tool_cards: Signal<BTreeSet<CardKey>>,
 ) -> impl IntoElement {
     let mut stack = view().gap(px(12.0));
 
@@ -769,11 +776,11 @@ fn output_tab_view(
                 output_lines,
                 expanded,
             } => {
-                let is_toggled = toggled_cards.contains(&(step_index, entry_idx));
-                let is_expanded = *expanded ^ is_toggled;
+                let key = (step_index, entry_idx, 0);
+                let is_expanded = *expanded ^ toggled_cards.contains(&key);
                 stream_col = stream_col.child(tool_call_card(
-                    step_index,
-                    entry_idx,
+                    format!("wf-tool-card-{step_index}-{entry_idx}"),
+                    key,
                     verb,
                     target,
                     status_text,
@@ -782,6 +789,17 @@ fn output_tab_view(
                     is_expanded,
                     toggled_tool_cards,
                 ));
+            }
+            StepTranscriptEntry::Subagent { run } => {
+                stream_col = stream_col.child(subagent_card(
+                    (step_index, entry_idx),
+                    run,
+                    toggled_cards,
+                    toggled_tool_cards,
+                ));
+            }
+            StepTranscriptEntry::SubagentWait { wait } => {
+                stream_col = stream_col.child(subagent_wait_card(step_index, entry_idx, wait));
             }
             StepTranscriptEntry::McpProblem { problem } => {
                 stream_col = stream_col.child(factory_ui_common::mcp::mcp_problem_banner(
@@ -1004,17 +1022,26 @@ fn mcp_gate_card(gate: &store::RunMcpGate) -> impl IntoElement {
         )
 }
 
+/// Opens the card `key` when it's closed, and closes it when it's open.
+fn toggle_card(cards: Signal<BTreeSet<CardKey>>, key: CardKey) {
+    cards.update(|set| {
+        if !set.remove(&key) {
+            set.insert(key);
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tool_call_card(
-    step_index: usize,
-    entry_idx: usize,
+    card_test_id: String,
+    key: CardKey,
     verb: &str,
     target: &str,
     status_text: &str,
     status_tone: ToolStatusTone,
     output_lines: &[TerminalLine],
     expanded: bool,
-    toggled_tool_cards: Signal<BTreeSet<(usize, usize)>>,
+    toggled_tool_cards: Signal<BTreeSet<CardKey>>,
 ) -> impl IntoElement {
     let status_color = match status_tone {
         ToolStatusTone::Neutral => palette::text_secondary(),
@@ -1023,19 +1050,13 @@ fn tool_call_card(
         ToolStatusTone::Error => palette::destructive_text(),
     };
     let has_lines = !output_lines.is_empty();
-    let card_test_id = format!("wf-tool-card-{step_index}-{entry_idx}");
 
     let header = button()
         .test_id(&card_test_id)
         .accessibility_label(format!("{verb} {target}"))
         .on_press(move || {
             if has_lines {
-                toggled_tool_cards.update(|set| {
-                    let key = (step_index, entry_idx);
-                    if !set.remove(&key) {
-                        set.insert(key);
-                    }
-                });
+                toggle_card(toggled_tool_cards, key);
             }
         })
         .flex_row()
@@ -1105,6 +1126,270 @@ fn tool_call_card(
     }
 
     card
+}
+
+/// The colour that says how a subagent's run stands.
+fn subagent_status_color(status: SubagentStatus) -> AdaptiveColor {
+    match status {
+        SubagentStatus::Queued | SubagentStatus::Stopped => palette::text_secondary(),
+        SubagentStatus::Running => palette::link_blue(),
+        SubagentStatus::Finished => palette::success_text(),
+        SubagentStatus::Failed => palette::destructive_text(),
+    }
+}
+
+/// The icon that says how a subagent's run stands.
+fn subagent_status_icon(status: SubagentStatus) -> AnyElement {
+    let color = subagent_status_color(status);
+    match status {
+        SubagentStatus::Queued => icons::status_queued(color).into_element(),
+        SubagentStatus::Running => icons::status_running(color).into_element(),
+        SubagentStatus::Finished => icons::check(color).into_element(),
+        SubagentStatus::Failed => icons::close_x(color).into_element(),
+        SubagentStatus::Stopped => icons::stop_square(color).into_element(),
+    }
+}
+
+/// A labelled block of a subagent's card: its task, or its report.
+fn subagent_section(title: &'static str, body: String) -> impl IntoElement {
+    view()
+        .gap(px(4.0))
+        .child(
+            text(title)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_muted()),
+        )
+        .child(
+            text(body)
+                .selectable(true)
+                .text_size(px(12.5))
+                .text_color(palette::text_primary()),
+        )
+}
+
+/// A subagent the step's agent started (BRUK-113), where its start call was: folded, it names the
+/// subagent, says how it stands and what it took, and quotes its task; open, it shows the whole
+/// task, what the subagent did, and its report.
+fn subagent_card(
+    (step_index, entry_idx): (usize, usize),
+    run: &StepSubagentRun,
+    toggled_cards: &BTreeSet<CardKey>,
+    toggled_tool_cards: Signal<BTreeSet<CardKey>>,
+) -> impl IntoElement {
+    let key = (step_index, entry_idx, 0);
+    let open = toggled_cards.contains(&key);
+    let card_id = format!("wf-subagent-{step_index}-{entry_idx}");
+    let label = run.label();
+    let first_line = run
+        .task
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+
+    let header = button()
+        .test_id(&card_id)
+        .accessibility_label(format!("Subagent {label}"))
+        .on_press(move || toggle_card(toggled_tool_cards, key))
+        .gap(px(4.0))
+        .px(px(12.0))
+        .py(px(9.0))
+        .hover(|s| s.bg(palette::card_inset_bg()))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.5))
+                        .child(if open {
+                            icons::chevron_down(palette::text_muted()).into_element()
+                        } else {
+                            icons::chevron_right(palette::text_muted()).into_element()
+                        })
+                        .child(subagent_status_icon(run.status))
+                        .child(
+                            text("Subagent")
+                                .text_size(px(12.5))
+                                .text_color(palette::text_muted()),
+                        )
+                        .child(
+                            text(label.clone())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(12.5))
+                                .text_color(palette::text_primary()),
+                        ),
+                )
+                .child(
+                    view()
+                        .test_id(&format!("wf-subagent-status-{}", run.child_id))
+                        .flex_shrink_0()
+                        .child(
+                            text(run.status_line())
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .tabular_nums()
+                                .text_color(subagent_status_color(run.status)),
+                        ),
+                ),
+        )
+        .child(
+            text(first_line)
+                .truncate()
+                .pl(px(42.0))
+                .text_size(px(12.0))
+                .text_color(palette::text_muted()),
+        );
+
+    let mut card = view()
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(palette::border_color())
+        .bg(palette::card_bg())
+        .overflow_hidden()
+        .child(header);
+
+    if open {
+        let mut body = view()
+            .test_id(&format!("{card_id}-details"))
+            .border_t_1()
+            .border_color(palette::divider_color())
+            .bg(palette::card_inset_bg())
+            .px(px(14.0))
+            .py(px(11.0))
+            .gap(px(10.0))
+            .child(subagent_section("Task", run.task.clone()));
+        for (nested_idx, entry) in run.entries.iter().enumerate() {
+            match entry {
+                StepTranscriptEntry::AgentTurn { body: said, .. } => {
+                    body = body.child(
+                        text(said.clone())
+                            .selectable(true)
+                            .text_size(px(12.5))
+                            .text_color(palette::text_primary()),
+                    );
+                }
+                StepTranscriptEntry::ToolCall {
+                    verb,
+                    target,
+                    status_text,
+                    status_tone,
+                    output_lines,
+                    expanded,
+                } => {
+                    let key = (step_index, entry_idx, nested_idx + 1);
+                    let is_expanded = *expanded ^ toggled_cards.contains(&key);
+                    body = body.child(tool_call_card(
+                        format!("{card_id}-tool-{nested_idx}"),
+                        key,
+                        verb,
+                        target,
+                        status_text,
+                        *status_tone,
+                        output_lines,
+                        is_expanded,
+                        toggled_tool_cards,
+                    ));
+                }
+                StepTranscriptEntry::Notice { message } => {
+                    body = body.child(
+                        view()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(6.0))
+                            .child(
+                                text("Note")
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::warning_text()),
+                            )
+                            .child(
+                                text(message.clone())
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(12.0))
+                                    .text_color(palette::text_primary()),
+                            ),
+                    );
+                }
+                // A subagent has no subagents, steering or banners of its own.
+                _ => {}
+            }
+        }
+        if run.status.is_over() {
+            body = body.child(
+                view()
+                    .test_id(&format!("{card_id}-report"))
+                    .child(subagent_section("Report", run.report.clone())),
+            );
+        } else if run.entries.is_empty() {
+            body = body.child(
+                text(if run.status == SubagentStatus::Queued {
+                    "Waiting for another subagent to finish\u{2026}"
+                } else {
+                    "Working\u{2026}"
+                })
+                .text_size(px(12.0))
+                .text_color(palette::text_muted()),
+            );
+        }
+        card = card.child(body);
+    }
+    card
+}
+
+/// A wait of the step's agent for its subagents (BRUK-113): the reports it got and the subagents
+/// still to come.
+fn subagent_wait_card(
+    step_index: usize,
+    entry_idx: usize,
+    wait: &SubagentWait,
+) -> impl IntoElement {
+    let mut lines = view().gap(px(2.0)).pl(px(20.0));
+    for line in wait.lines() {
+        lines = lines.child(
+            text(line)
+                .text_size(px(12.0))
+                .text_color(palette::text_secondary()),
+        );
+    }
+    view()
+        .test_id(&format!("wf-subagent-wait-{step_index}-{entry_idx}"))
+        .px(px(12.0))
+        .py(px(8.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(palette::divider_color())
+        .gap(px(4.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(7.5))
+                .child(icons::clock_progress(13.0, palette::text_muted()))
+                .child(
+                    text("Waited for subagents")
+                        .text_size(px(12.5))
+                        .text_color(palette::text_muted()),
+                )
+                .child(
+                    text(wait.headline())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(12.5))
+                        .text_color(palette::text_primary()),
+                ),
+        )
+        .child(lines)
 }
 
 fn terminal_output_row(line: &TerminalLine) -> impl IntoElement {
@@ -1479,6 +1764,8 @@ fn step_inspector_panel() -> impl IntoElement {
                             .child(inspector_git_section(step))
                             // Progress section
                             .child(inspector_progress_section(step))
+                            // The subagents the step's agent started (BRUK-113)
+                            .child(inspector_subagents_section(step))
                             // Inputs section
                             .child(inspector_inputs_section(step))
                             // Outputs section
@@ -1630,16 +1917,95 @@ fn inspector_progress_section(step: &RunStepDetail) -> impl IntoElement {
         col = col.child(inspector_kv_row("Exit when", exit_when.clone(), false));
     }
 
-    col.child(inspector_kv_row(
-        "Elapsed",
-        step.progress.elapsed.clone(),
-        false,
-    ))
-    .child(inspector_kv_row(
-        "Tokens",
-        step.progress.tokens.clone(),
-        false,
-    ))
+    col = col
+        .child(inspector_kv_row(
+            "Elapsed",
+            step.progress.elapsed.clone(),
+            false,
+        ))
+        .child(inspector_kv_row(
+            "Tokens",
+            step.progress.tokens.clone(),
+            false,
+        ));
+    // Its subagents' included, as they end.
+    if step.progress.cost_micros > 0 {
+        col = col.child(inspector_kv_row(
+            "Cost",
+            format_cost_micros(step.progress.cost_micros, step.progress.cost_is_estimate),
+            false,
+        ));
+    }
+    col
+}
+
+/// Each subagent the step's agent started (BRUK-113), with how it stands, how long it ran, and
+/// what it used and cost. The step's totals above include them.
+fn inspector_subagents_section(step: &RunStepDetail) -> AnyElement {
+    let runs: Vec<&StepSubagentRun> = step.subagents().collect();
+    if runs.is_empty() {
+        return view().into_element();
+    }
+    let mut col = view()
+        .test_id("wf-inspector-subagents")
+        .gap(px(7.0))
+        .pb(px(12.0))
+        .border_b_1()
+        .border_color(palette::divider_color())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .pb(px(2.0))
+                .child(icons::user_agent(palette::text_muted()))
+                .child(
+                    text(format!("Subagents \u{b7} {}", runs.len()))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_secondary()),
+                ),
+        );
+    for run in runs {
+        let usage = run.usage_label();
+        col = col.child(
+            view()
+                .test_id(&format!("wf-inspector-subagent-{}", run.child_id))
+                .gap(px(2.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            text(run.label())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(palette::text_primary()),
+                        )
+                        .child(
+                            text(run.status.label())
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(subagent_status_color(run.status)),
+                        ),
+                )
+                .child(
+                    text(if usage.is_empty() {
+                        "\u{2014}".to_owned()
+                    } else {
+                        usage
+                    })
+                    .tabular_nums()
+                    .text_size(px(11.5))
+                    .text_color(palette::text_muted()),
+                ),
+        );
+    }
+    col.into_element()
 }
 
 fn inspector_inputs_section(step: &RunStepDetail) -> impl IntoElement {

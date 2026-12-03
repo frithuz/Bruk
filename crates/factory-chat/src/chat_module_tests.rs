@@ -1672,6 +1672,7 @@ fn a_chats_questions_are_not_saved_with_it() {
         escapes_sandbox: false,
         working_dir: temp_dir(),
         timeout: Duration::from_secs(600),
+        subagent: None,
     };
     chat.apply_event(&ChatEvent::PermissionRequested(prompt.clone()), 102);
     assert_eq!(chat.permission_prompts, std::slice::from_ref(&prompt));

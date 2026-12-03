@@ -22,6 +22,8 @@ use factory_module_api::{
 };
 use serde_json::{Value, json};
 
+use factory_types::{SubagentStatus, SubagentWait};
+
 use crate::{
     BrukTool, BrukToolCall, BrukTools, ChildChange, ChildModels, ChildOutcome, ModelPick,
     ModuleHost, ModuleHostConfig, SessionRequest, SubagentChild, SubagentDef, SubagentLauncher,
@@ -143,10 +145,11 @@ impl Module for FakeModule {
 }
 
 /// Children's sessions in `dir`, each given Bruk's tools (which the supervisor takes out), and
-/// what happened to them.
+/// what happened to them and to the waits for them.
 struct Launcher {
     dir: std::path::PathBuf,
     changes: Mutex<Vec<String>>,
+    waits: Mutex<Vec<SubagentWait>>,
 }
 
 impl SubagentLauncher for Launcher {
@@ -170,11 +173,26 @@ impl SubagentLauncher for Launcher {
 
     fn on_change(&self, child: &SubagentChild, change: ChildChange<'_>) {
         let change = match change {
-            ChildChange::Queued { running } => format!("queued after {running}"),
+            ChildChange::Delegated { queued: false, .. } => "delegated".to_owned(),
+            ChildChange::Delegated {
+                queued: true,
+                running,
+            } => format!("queued after {running}"),
             ChildChange::Started => "started".to_owned(),
-            ChildChange::Finished(report) => report.outcome.label().to_owned(),
+            ChildChange::Finished(report) => {
+                let ran = if report.duration.is_some() {
+                    ""
+                } else {
+                    " (never ran)"
+                };
+                format!("{}{ran}", report.outcome.label())
+            }
         };
         lock(&self.changes).push(format!("{} {change}", child.id));
+    }
+
+    fn on_wait(&self, wait: &SubagentWait) {
+        lock(&self.waits).push(wait.clone());
     }
 }
 
@@ -197,6 +215,7 @@ fn fixture(limit: u32, wait: Duration) -> Fixture {
     let launcher = Arc::new(Launcher {
         dir: dir.path().to_path_buf(),
         changes: Mutex::default(),
+        waits: Mutex::default(),
     });
     let subagents = Subagents::new(
         Arc::new(host),
@@ -248,6 +267,23 @@ impl Fixture {
 
     fn changes(&self) -> Vec<String> {
         lock(&self.launcher.changes).clone()
+    }
+
+    /// Each wait as it returned: the ids it reported and how each ended, then the ids still to
+    /// come and how each stood.
+    fn waits(&self) -> Vec<(Vec<String>, Vec<String>)> {
+        let line = |child: &factory_types::SubagentRef| {
+            format!("{} {}", child.child_id, child.status.label())
+        };
+        lock(&self.launcher.waits)
+            .iter()
+            .map(|wait| {
+                (
+                    wait.reported.iter().map(line).collect(),
+                    wait.still_running.iter().map(line).collect(),
+                )
+            })
+            .collect()
     }
 }
 
@@ -326,7 +362,15 @@ fn a_start_returns_the_childs_id_at_once_and_a_wait_returns_its_report() {
         finished[0].1.usage.as_ref().unwrap().cost_micros,
         Some(10_000)
     );
-    assert_eq!(f.changes(), ["reviewer-1 started", "reviewer-1 finished"]);
+    assert_eq!(
+        f.changes(),
+        [
+            "reviewer-1 delegated",
+            "reviewer-1 started",
+            "reviewer-1 finished"
+        ]
+    );
+    assert!(finished[0].1.duration.is_some(), "it says how long it ran");
     // Asked again, it gives the report again rather than nothing.
     assert!(f.wait(&[&id]).contains("Report from `reviewer-1`"));
     // An empty task is turned away.
@@ -355,6 +399,19 @@ fn a_wait_returns_when_another_child_finishes_or_at_its_limit_with_the_ids_still
     assert!(
         f.wait(&[&held])
             .contains("Report from `reviewer-1` (Reviewer, finished)")
+    );
+    // Each wait says what it returned, for people.
+    let report = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        f.waits(),
+        [
+            (
+                report(&["test-writer-1 finished"]),
+                report(&["reviewer-1 running"])
+            ),
+            (report(&[]), report(&["reviewer-1 running"])),
+            (report(&["reviewer-1 finished"]), report(&[])),
+        ]
     );
     // No ids at all: whatever is still to come, which is nothing now.
     assert!(
@@ -389,15 +446,30 @@ fn starts_beyond_the_limit_are_queued_and_listed_as_still_running() {
         == 2));
     // The first starts on a thread of its own, so it may say so after the second is queued.
     let mut changes = f.changes();
-    changes[..2].sort();
+    changes[1..3].sort();
     assert_eq!(
         changes,
         [
+            "reviewer-1 delegated",
             "reviewer-1 started",
             "reviewer-2 queued after 1",
             "reviewer-1 finished",
             "reviewer-2 started",
             "reviewer-2 finished",
+        ]
+    );
+    // The wait said which was queued.
+    let waits = lock(&f.launcher.waits).clone();
+    let still: Vec<(&str, SubagentStatus)> = waits[0]
+        .still_running
+        .iter()
+        .map(|child| (child.child_id.as_str(), child.status))
+        .collect();
+    assert_eq!(
+        still,
+        [
+            ("reviewer-1", SubagentStatus::Running),
+            ("reviewer-2", SubagentStatus::Queued)
         ]
     );
 }
@@ -503,6 +575,10 @@ fn stop_ends_running_and_queued_children_and_nothing_more_starts() {
         "the queued one never started"
     );
     assert!(
+        f.changes()
+            .contains(&"test-writer-1 stopped (never ran)".to_owned())
+    );
+    assert!(
         f.call("delegate_to_reviewer", json!({ "task": "more" }))
             .is_err()
     );
@@ -604,6 +680,38 @@ fn subagent_settings_take_the_workflows_then_the_projects_then_the_apps() {
         SubagentSettings::default().wait_limit,
         crate::MAX_SUBAGENT_WAIT
     );
+}
+
+#[test]
+fn the_parents_calls_of_bruks_tools_are_told_apart_however_its_agent_names_them() {
+    use crate::subagents::is_subagent_tool_call;
+    use factory_module_api::agent::{ToolCall, ToolKind};
+    for title in [
+        "bruk: delegate_to_reviewer",
+        "mcp.bruk.wait_for_subagents",
+        "bruk_delegate_to_test_writer",
+        "mcp__bruk__wait_for_subagents",
+    ] {
+        assert!(
+            is_subagent_tool_call(&ToolCall::new("t", title, ToolKind::Other)),
+            "{title}"
+        );
+    }
+    let codex = ToolCall::new("t", "Tool call", ToolKind::Execute).with_raw_input(json!({
+        "server": "bruk", "tool": "delegate_to_reviewer", "arguments": { "task": "Look." },
+    }));
+    assert!(is_subagent_tool_call(&codex));
+    for title in [
+        "bruk: other_tool",
+        "brukish_delegate_to_x",
+        "Read src/bruk_wait.rs",
+        "linear: wait_for_subagents",
+    ] {
+        assert!(
+            !is_subagent_tool_call(&ToolCall::new("t", title, ToolKind::Other)),
+            "{title}"
+        );
+    }
 }
 
 #[test]

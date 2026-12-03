@@ -11,12 +11,12 @@ use std::collections::BTreeSet;
 
 use factory_chat::{
     ChatAttachment, ChatContextKind, ChatContextUsage, ChatEntry, ChatGitStatus, ChatNoticeTone,
-    ChatSessionSummary, ChatToolStatus, ChatWorkspace, ChatWorktree, format_bytes,
+    ChatSessionSummary, ChatSubagentRun, ChatToolStatus, ChatWorkspace, ChatWorktree, format_bytes,
 };
 use factory_storage::format_tokens;
 use factory_types::{
     AgentProviderId, DiffFileChange, DiffLineKind, ProjectSandboxMode, ProviderLabel,
-    current_unix_seconds, format_cost_cents,
+    SubagentStatus, SubagentWait, current_unix_seconds, format_cost_cents,
 };
 use nsh_base::{
     SelectItem, SelectValue, TextViewPart, TextViewParts, button, input, select, text_view,
@@ -2424,7 +2424,270 @@ fn chat_entry_view(row: ReadSignal<ChatEntryRow>) -> AnyElement {
                 problem, None,
             ))
             .into_element(),
+        ChatEntry::Subagent { .. } => subagent_row(row).into_element(),
+        ChatEntry::SubagentWait { .. } => subagent_wait_row(row).into_element(),
     }
+}
+
+/// The colour that says how a subagent's run stands.
+fn subagent_status_color(status: SubagentStatus) -> AdaptiveColor {
+    match status {
+        SubagentStatus::Queued | SubagentStatus::Stopped => palette::text_secondary(),
+        SubagentStatus::Running => palette::link_blue(),
+        SubagentStatus::Finished => palette::success_text(),
+        SubagentStatus::Failed => palette::destructive_text(),
+    }
+}
+
+fn subagent_status_icon(status: SubagentStatus) -> AnyElement {
+    let color = subagent_status_color(status);
+    match status {
+        SubagentStatus::Queued => icons::status_queued(color).into_element(),
+        SubagentStatus::Running => icons::status_running(color).into_element(),
+        SubagentStatus::Finished => icons::check(color).into_element(),
+        SubagentStatus::Failed => icons::close_x(color).into_element(),
+        SubagentStatus::Stopped => icons::stop_square(color).into_element(),
+    }
+}
+
+/// A subagent the agent started (BRUK-113), where its start call was: a folded line naming it,
+/// saying how it stands and what it took, that opens to its task, what it did (its replies,
+/// reasoning, tool calls and notices) and its report.
+fn subagent_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
+    let open = signal(false);
+    let first = row.get_untracked();
+    let index = first.index;
+    let (label, child_id) = match &first.entry {
+        ChatEntry::Subagent { run } => (format!("Subagent {}", run.label()), run.child_id.clone()),
+        _ => (String::new(), String::new()),
+    };
+    let run = move || match row.get().entry {
+        ChatEntry::Subagent { run } => run,
+        _ => ChatSubagentRun::default(),
+    };
+
+    let summary = step_summary()
+        .child(dynamic(move || subagent_status_icon(run().status)))
+        .child(
+            text("Subagent")
+                .flex_shrink_0()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::text_secondary()),
+        )
+        .child(
+            text(move || run().label())
+                .flex_shrink_0()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::text_primary()),
+        )
+        .child(
+            text(move || first_line(&run().task))
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(11.5))
+                .text_color(palette::text_muted()),
+        )
+        .child(
+            view()
+                .test_id(&format!("chat-subagent-status-{child_id}"))
+                .flex_shrink_0()
+                .child(
+                    text(move || run().status_line())
+                        .tabular_nums()
+                        .text_size(px(11.5))
+                        .text_color(move || subagent_status_color(run().status)),
+                ),
+        );
+
+    view()
+        .pl(px(34.0))
+        .min_w(px(0.0))
+        .gap(px(6.0))
+        .child(step_header(
+            &format!("chat-subagent-{index}"),
+            label,
+            open,
+            summary,
+        ))
+        .child(when(
+            move || open.get(),
+            move || {
+                view()
+                    .test_id(&format!("chat-subagent-{index}-details"))
+                    .ml(px(22.0))
+                    .min_w(px(0.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(palette::divider_color())
+                    .bg(palette::card_inset_bg())
+                    .overflow_hidden()
+                    .child(step_section(|| "Task", move || run().task, false))
+                    .child(dynamic(move || {
+                        subagent_activity(index, &run()).into_element()
+                    }))
+                    .child(when(
+                        move || run().status.is_over(),
+                        move || {
+                            view()
+                                .test_id(&format!("chat-subagent-{index}-report"))
+                                .child(step_section(|| "Report", move || run().report, true))
+                        },
+                    ))
+            },
+        ))
+}
+
+/// What a subagent did, in order: its replies, its reasoning's first line, its tool calls and how
+/// each ended, and its notices.
+fn subagent_activity(index: usize, run: &ChatSubagentRun) -> impl IntoElement {
+    let mut list = view()
+        .test_id(&format!("chat-subagent-{index}-activity"))
+        .min_w(px(0.0))
+        .gap(px(6.0))
+        .px(px(11.0))
+        .py(px(8.0))
+        .border_t_1()
+        .border_color(palette::divider_color());
+    if run.entries.is_empty() {
+        let waiting = match run.status {
+            SubagentStatus::Queued => "Waiting for another subagent to finish\u{2026}",
+            SubagentStatus::Running => "Working\u{2026}",
+            _ => "It did nothing it could show.",
+        };
+        return list.child(
+            text(waiting)
+                .text_size(px(11.5))
+                .text_color(palette::text_muted()),
+        );
+    }
+    for entry in &run.entries {
+        list = list.child(match entry {
+            ChatEntry::Assistant { text: said, .. } => text(said.clone())
+                .selectable(true)
+                .text_size(px(12.5))
+                .text_color(palette::text_primary())
+                .into_element(),
+            ChatEntry::Reasoning { text: thought } => {
+                text(format!("Thinking: {}", first_line(thought)))
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(palette::text_muted())
+                    .into_element()
+            }
+            ChatEntry::Tool {
+                verb,
+                target,
+                status,
+                detail,
+                ..
+            } => {
+                let mut line = view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .min_w(px(0.0))
+                    .child(match status {
+                        ChatToolStatus::Running => {
+                            icons::status_running(palette::link_blue()).into_element()
+                        }
+                        ChatToolStatus::Succeeded => {
+                            icons::check(palette::success_text()).into_element()
+                        }
+                        ChatToolStatus::Failed => {
+                            icons::close_x(palette::destructive_text()).into_element()
+                        }
+                    })
+                    .child(
+                        text(verb.clone())
+                            .flex_shrink_0()
+                            .text_size(px(12.0))
+                            .text_color(palette::text_secondary()),
+                    )
+                    .child(
+                        text(target.clone())
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .app_class("font-mono")
+                            .text_size(px(11.5))
+                            .text_color(palette::text_muted()),
+                    );
+                if *status == ChatToolStatus::Failed && !detail.is_empty() {
+                    line = line.child(
+                        text(detail.clone())
+                            .max_w(px(220.0))
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(palette::destructive_text()),
+                    );
+                }
+                line.into_element()
+            }
+            ChatEntry::Notice { text: said, tone } => text(said.clone())
+                .text_size(px(12.0))
+                .text_color(if *tone == ChatNoticeTone::Error {
+                    palette::destructive_text()
+                } else {
+                    palette::warning_text()
+                })
+                .into_element(),
+            // A subagent has no subagents, messages from the user or banners of its own.
+            _ => view().into_element(),
+        });
+    }
+    list
+}
+
+/// A wait of the agent for its subagents (BRUK-113): the reports it got and the subagents still
+/// to come.
+fn subagent_wait_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
+    let index = row.get_untracked().index;
+    let wait = move || match row.get().entry {
+        ChatEntry::SubagentWait { wait } => wait,
+        _ => SubagentWait::default(),
+    };
+    view()
+        .test_id(&format!("chat-subagent-wait-{index}"))
+        .pl(px(34.0))
+        .min_w(px(0.0))
+        .gap(px(3.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .min_w(px(0.0))
+                .child(icons::clock_progress(13.0, palette::text_muted()))
+                .child(
+                    text("Waited for subagents")
+                        .flex_shrink_0()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_secondary()),
+                )
+                .child(
+                    text(move || wait().headline())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(palette::text_muted()),
+                ),
+        )
+        .child(dynamic(move || {
+            let mut lines = view().pl(px(21.0)).gap(px(1.0));
+            for line in wait().lines() {
+                lines = lines.child(
+                    text(line)
+                        .text_size(px(11.5))
+                        .text_color(palette::text_muted()),
+                );
+            }
+            lines.into_element()
+        }))
 }
 
 /// Start Without It for a server that stopped the chat's latest turn (it sends the message again),

@@ -67,6 +67,7 @@ fn question(network_host: Option<&str>, command: Option<&str>, escapes: bool) ->
         escapes_sandbox: escapes,
         working_dir: std::path::PathBuf::from("/w/repo"),
         timeout: std::time::Duration::from_secs(600),
+        subagent: None,
     }
 }
 
@@ -256,6 +257,40 @@ fn a_runs_network_request_names_its_host() {
             .risk_tags
             .iter()
             .all(|tag| !tag.is_warning && tag.has_globe)
+    );
+}
+
+#[test]
+fn a_subagents_question_names_it_and_the_agent_that_started_it() {
+    let req = permission_attention_request(
+        &PermissionContext {
+            provider: AgentProviderId::from_static("claude"),
+            ..context()
+        },
+        &PermissionPrompt {
+            agent: "Claude's subagent Scout (scout-1)".to_owned(),
+            subagent: Some(factory_modules::PromptSubagent {
+                label: "Scout (scout-1)".to_owned(),
+                parent: "Lead".to_owned(),
+            }),
+            ..question(Some("registry.npmjs.org"), None, false)
+        },
+    );
+    assert_eq!(
+        req.inbox_title,
+        "Allow Claude's subagent Scout (scout-1) to reach registry.npmjs.org?"
+    );
+    assert!(
+        req.inbox_subtitle
+            .contains("\u{b7} Subagent Scout (scout-1) of Lead \u{b7} registry.npmjs.org"),
+        "{}",
+        req.inbox_subtitle
+    );
+    assert!(
+        req.why_text
+            .starts_with("Subagent Scout (scout-1), which Lead started, asked to reach registry.npmjs.org in step '"),
+        "{}",
+        req.why_text
     );
 }
 

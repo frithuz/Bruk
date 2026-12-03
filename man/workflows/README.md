@@ -17,7 +17,8 @@ only the [MCP servers](../agents/mcp-servers.md) its `mcp:` lists allow. Bruk an
 permission requests from the step's sandbox mode and the project's network policy (see
 [Network access and sandbox escapes](../agents/network-and-sandbox.md)), and checks that a
 read-only step changed nothing. A step whose agent declares subagents can hand them work, each in
-a session of its own (see [Subagents](../agents/subagents.md)).
+a session of its own; the step's transcript shows what each did, and the step inspector what each
+used (see [Subagents](../agents/subagents.md)).
 
 **Stop** cancels the step's turn, ending its subagents first. Steering a run reaches the running turn when the agent can take
 it, and otherwise goes with the next step's prompt.

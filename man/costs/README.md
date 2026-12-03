@@ -5,7 +5,8 @@
 Each agent step's and chat turn's tokens and cost, and whether that cost is an estimate, come from
 the agent's own usage reports, a failed turn's included, with each token counted once (cached tokens
 apart from the input, reasoning apart from the output). A step's or chat turn's count includes
-what its [subagents](../agents/subagents.md) used, a stopped subagent's too. A module step that
+what its [subagents](../agents/subagents.md) used, a stopped subagent's too; the step inspector
+and each subagent's line in the transcript show what each one used and cost. A module step that
 reports what it used of a paid service, such as OpenRouter's *Model call*, counts toward its run
 the same way.
 

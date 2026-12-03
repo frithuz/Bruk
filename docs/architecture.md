@@ -65,6 +65,20 @@ a chat has no workflow).
 A chat's children report through its turn thread rather than straight to the chat, since a notice
 or a question sent from a child's thread would land in the middle of a streaming reply block.
 
+What people see of the children (BRUK-113) is Bruk's own record, not what the parent's agent shows
+of its calls (Antigravity's finished call shows a summary its model wrote): `Subagents` tells the
+launcher when a start call starts a child (`ChildChange::Delegated`, sent under its lock so nothing
+of the child can come before it), what the child's session does, how it ended and how long it ran,
+and what each wait returned. Both launchers hand all of it, as `ChildSignal`, to the thread that
+shows the parent's turn, a step's included, which keeps it in order with the parent's own events
+and leaves out the agent's own lines for Bruk's tools (`subagents::is_subagent_tool_call`). Each
+child becomes a `factory_types::SubagentRun` entry where its start call was, holding its own
+entries (`StepTranscriptEntry::Subagent` in a step's transcript, `ChatEntry::Subagent` in a
+chat), and each wait a `SubagentWait` entry; later events update the run in place
+(`RunnerEvent::Subagent*`, `ChatEvent::Subagent*`). So children's transcripts are saved with
+their step's, in the run's view, and with the chat's transcript. A step's progress counts each
+child's tokens and cost as it ends, until the step's own total replaces them.
+
 Children end before their parent: on Stop the runner or the chat turn closes the children (stops
 them and waits) before it stops its own turn, and closes any still running once its turn is over;
 the host cancels and closes sessions newest first when Bruk quits, since a child always opens after

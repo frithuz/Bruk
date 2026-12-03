@@ -44,7 +44,8 @@ use factory_secrets::{
     SecretResolver,
 };
 use factory_types::{
-    AgentProviderId, ProjectId, ProjectSandboxMode, ProviderLabel, micros_to_cents,
+    AgentProviderId, ProjectId, ProjectSandboxMode, ProviderLabel, SubagentEnd, SubagentRun,
+    SubagentStatus, SubagentWait, micros_to_cents,
 };
 use factory_workflows::{
     definitions::{AgentTaskStepDef, BrukCatalog},
@@ -168,7 +169,16 @@ pub enum ChatEntry {
     },
     /// A secret or secret manager failure surfaced as a banner with a direct fix action.
     SecretProblem { problem: SecretProblem },
+    /// A subagent the agent started (BRUK-113), where its start call was: what it did, nested,
+    /// and how it ended, from Bruk's own record of it.
+    Subagent { run: ChatSubagentRun },
+    /// A wait of the agent for its subagents (BRUK-113): the reports it got, and the subagents
+    /// still to report.
+    SubagentWait { wait: SubagentWait },
 }
+
+/// A subagent run in a chat, with its own replies, reasoning, tool calls and notices.
+pub type ChatSubagentRun = SubagentRun<ChatEntry>;
 
 /// Where a chat's agent works.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -850,6 +860,32 @@ impl ChatSession {
                 });
             }
             ChatEvent::McpServersReady(_) => return delta,
+            ChatEvent::SubagentStarted { run } => {
+                self.finish_streaming();
+                self.entries.push(ChatEntry::Subagent { run: run.clone() });
+            }
+            ChatEvent::SubagentRunning { child_id } => {
+                if let Some(run) = self.subagent_run_mut(child_id)
+                    && run.status == SubagentStatus::Queued
+                {
+                    run.status = SubagentStatus::Running;
+                }
+            }
+            ChatEvent::SubagentEntry { child_id, entry } => {
+                if let Some(run) = self.subagent_run_mut(child_id) {
+                    run.entries.push(kept_whole(entry));
+                }
+            }
+            ChatEvent::SubagentFinished { child_id, end } => {
+                if let Some(run) = self.subagent_run_mut(child_id) {
+                    run.finish(end);
+                }
+            }
+            ChatEvent::SubagentWaited(wait) => {
+                self.finish_streaming();
+                self.entries
+                    .push(ChatEntry::SubagentWait { wait: wait.clone() });
+            }
             ChatEvent::ContextUsage(usage) => {
                 // Not activity: the chat keeps its place in the list.
                 self.context = Some(usage.clone());
@@ -1010,10 +1046,15 @@ impl ChatSession {
                     ChatToolStatus::Failed
                 };
                 for entry in &mut self.entries {
-                    if let ChatEntry::Tool { status, .. } = entry
-                        && *status == ChatToolStatus::Running
-                    {
-                        *status = settled;
+                    match entry {
+                        ChatEntry::Tool { status, .. } if *status == ChatToolStatus::Running => {
+                            *status = settled;
+                        }
+                        // A subagent still running or queued didn't get to say how it ended.
+                        ChatEntry::Subagent { run } if !run.status.is_over() => {
+                            run.status = SubagentStatus::Stopped;
+                        }
+                        _ => {}
                     }
                 }
                 if let Some(message) = error.as_deref().filter(|m| !m.trim().is_empty()) {
@@ -1058,6 +1099,43 @@ impl ChatSession {
         if let Some(ChatEntry::Assistant { streaming, .. }) = self.entries.last_mut() {
             *streaming = false;
         }
+    }
+
+    /// The run of the running turn's subagent `child_id` (`reviewer-1`).
+    fn subagent_run_mut(&mut self, child_id: &str) -> Option<&mut ChatSubagentRun> {
+        let turn = self.turn_start.min(self.entries.len());
+        self.entries[turn..]
+            .iter_mut()
+            .rev()
+            .find_map(|entry| match entry {
+                ChatEntry::Subagent { run } if run.child_id == child_id => Some(run),
+                _ => None,
+            })
+    }
+}
+
+/// A subagent's entry as its run keeps it: a tool call's input and output kept whole up to the
+/// transcript's limit, and its detail on one line, as the chat's own are.
+fn kept_whole(entry: &ChatEntry) -> ChatEntry {
+    match entry {
+        ChatEntry::Tool {
+            tool_id,
+            verb,
+            target,
+            status,
+            detail,
+            input,
+            output,
+        } => ChatEntry::Tool {
+            tool_id: tool_id.clone(),
+            verb: verb.clone(),
+            target: target.clone(),
+            status: *status,
+            detail: single_line(detail, TOOL_DETAIL_MAX_CHARS),
+            input: keep_full_text(input),
+            output: keep_full_text(output),
+        },
+        other => other.clone(),
     }
 }
 
@@ -1194,6 +1272,27 @@ pub enum ChatEvent {
     McpServerFailed(McpProblem),
     /// MCP servers that started for this turn, so earlier notifications about them can clear.
     McpServersReady(Vec<(String, McpOrigin)>),
+    /// The agent started a subagent (BRUK-113): its run goes where the start call was, running or
+    /// queued.
+    SubagentStarted {
+        run: ChatSubagentRun,
+    },
+    /// A queued subagent started running.
+    SubagentRunning {
+        child_id: String,
+    },
+    /// A subagent did something: a complete reply, a finished tool call, a notice, for its run.
+    SubagentEntry {
+        child_id: String,
+        entry: ChatEntry,
+    },
+    /// A subagent ended, with its report and what it used (which the turn's usage counts too).
+    SubagentFinished {
+        child_id: String,
+        end: SubagentEnd,
+    },
+    /// A wait of the agent for its subagents returned this.
+    SubagentWaited(SubagentWait),
     /// The turn ended: `Idle` when it succeeded.
     TurnFinished {
         status: ChatSessionStatus,
@@ -1898,6 +1997,118 @@ mod tests {
             ProjectSandboxMode::WorkspaceWrite,
             100,
         )
+    }
+
+    /// A subagent's run goes where the agent started it, takes its entries (a tool call's output
+    /// kept as the chat's own are), says when a queued one starts and how it ended, is saved with
+    /// the transcript, and one still running when the reply ends is stopped (BRUK-113).
+    #[test]
+    fn a_subagents_run_takes_its_entries_and_settles_with_its_turn() {
+        let mut chat = session();
+        chat.push_user_message("Lead the work.", 101);
+        chat.apply_event(&ChatEvent::TurnStarted, 101);
+        chat.apply_event(
+            &ChatEvent::AssistantDelta {
+                text: "Handing it out.".to_owned(),
+            },
+            101,
+        );
+        for (id, queued) in [("helper-1", false), ("helper-2", true)] {
+            chat.apply_event(
+                &ChatEvent::SubagentStarted {
+                    run: SubagentRun::started(id, "helper", "Helper", "A part.", queued),
+                },
+                102,
+            );
+        }
+        // The reply streaming before it ended where the run began.
+        assert!(matches!(
+            &chat.entries[1],
+            ChatEntry::Assistant {
+                streaming: false,
+                ..
+            }
+        ));
+        let long = "x".repeat(TOOL_FULL_MAX_CHARS + 10);
+        chat.apply_event(
+            &ChatEvent::SubagentEntry {
+                child_id: "helper-1".to_owned(),
+                entry: ChatEntry::Tool {
+                    tool_id: Some("t1".to_owned()),
+                    verb: "Read".to_owned(),
+                    target: "src/lib.rs".to_owned(),
+                    status: ChatToolStatus::Succeeded,
+                    detail: "line one\nline two".to_owned(),
+                    input: String::new(),
+                    output: long,
+                },
+            },
+            103,
+        );
+        chat.apply_event(
+            &ChatEvent::SubagentFinished {
+                child_id: "helper-1".to_owned(),
+                end: SubagentEnd {
+                    status: SubagentStatus::Finished,
+                    report: "Done.".to_owned(),
+                    duration_ms: Some(1_000),
+                    tokens: 110,
+                    cost_micros: 0,
+                    cost_is_estimate: false,
+                },
+            },
+            104,
+        );
+        chat.apply_event(
+            &ChatEvent::SubagentRunning {
+                child_id: "helper-2".to_owned(),
+            },
+            104,
+        );
+        chat.apply_event(&ChatEvent::SubagentWaited(SubagentWait::default()), 104);
+        let runs: Vec<&ChatSubagentRun> = chat
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::Subagent { run } => Some(run),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(runs[0].status, SubagentStatus::Finished);
+        assert_eq!(runs[0].report, "Done.");
+        let ChatEntry::Tool { detail, output, .. } = &runs[0].entries[0] else {
+            panic!("{:?}", runs[0].entries);
+        };
+        assert_eq!(detail, "line one …");
+        assert!(output.contains("characters not kept"));
+        assert_eq!(runs[1].status, SubagentStatus::Running);
+        assert!(matches!(
+            chat.entries.last(),
+            Some(ChatEntry::SubagentWait { .. })
+        ));
+
+        // Saved and read back as it was.
+        let saved = serde_json::to_string(&chat.entries).unwrap();
+        let loaded: Vec<ChatEntry> = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded, chat.entries);
+
+        // The reply ends with Helper's second part still running: it's stopped with it.
+        chat.apply_event(
+            &ChatEvent::TurnFinished {
+                status: ChatSessionStatus::Stopped,
+                error: None,
+            },
+            105,
+        );
+        let still: Vec<SubagentStatus> = chat
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::Subagent { run } => Some(run.status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(still, [SubagentStatus::Finished, SubagentStatus::Stopped]);
     }
 
     #[test]

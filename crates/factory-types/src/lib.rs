@@ -10,6 +10,7 @@ pub mod child_process;
 pub mod model;
 pub mod provider;
 pub mod secrets;
+pub mod subagents;
 pub mod util;
 pub mod workflow;
 
@@ -36,6 +37,7 @@ pub use secrets::{
     SecretFix, SecretId, SecretKind, SecretProblem, SecretSource, SecretState, Sharing,
     env_references,
 };
+pub use subagents::{SubagentEnd, SubagentRef, SubagentRun, SubagentStatus, SubagentWait};
 pub use util::{
     BRUK_APP_VERSION, BRUK_DATA_SCHEMA, cents_to_micros, current_unix_seconds, expand_tilde,
     format_cost_cents, format_cost_micros, format_dollars_cents, format_whole_or_cents,

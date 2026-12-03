@@ -10,6 +10,8 @@
 mod common;
 
 use std::{
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -24,11 +26,11 @@ use factory_module_api::{
     agent::{
         AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthEvent, AuthEventSink, AuthMethod, AuthMethodKind,
-        AuthStatus, DownloadPreview, InstallRequest, InstallStatus, McpServerState,
-        PermissionDecision, PermissionOption, PermissionOptionKind, PermissionRequest,
-        PromptCapabilities, PromptContent, PromptOutcome, PromptRequest, SessionStartRequest,
-        SignInRequest, StopReason, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind, UsageReport,
-        UsageScope,
+        AuthStatus, BRUK_MCP_TOKEN_ENV, DownloadPreview, InstallRequest, InstallStatus,
+        McpServerState, McpServerTransport, PermissionDecision, PermissionOption,
+        PermissionOptionKind, PermissionRequest, PromptCapabilities, PromptContent, PromptOutcome,
+        PromptRequest, SessionStartRequest, SignInRequest, StopReason, ToolCall, ToolCallStatus,
+        ToolCallUpdate, ToolKind, UsageReport, UsageScope,
     },
     definitions::DefinitionBundle,
     issues::{
@@ -106,6 +108,10 @@ struct FakeState {
     agent: Option<(&'static str, &'static str)>,
     /// The models the status lists.
     models: Vec<SelectChoice>,
+    /// How Bruk answered the agent's question about calling one of Bruk's own tools.
+    bruk_answer: Option<PermissionDecision>,
+    /// What each of the agent's waits for its subagents answered, in order.
+    waits: Vec<String>,
 }
 
 /// A chat session as the fake opened it.
@@ -578,6 +584,7 @@ impl AgentProvider for FakeAgent {
             fake: self.0.clone(),
             callbacks,
             id,
+            bruk: BrukServer::of(&request),
             working_dir: request.working_dir,
         }))
     }
@@ -587,6 +594,8 @@ struct FakeChatSession {
     fake: Fake,
     callbacks: Arc<dyn AgentSessionCallbacks>,
     id: String,
+    /// Bruk's own MCP server, when the session was given its tools.
+    bruk: Option<BrukServer>,
     working_dir: PathBuf,
 }
 
@@ -610,6 +619,7 @@ impl AgentSession for FakeChatSession {
             callbacks: self.callbacks.as_ref(),
             text: text_of(&request.content),
             working_dir: &self.working_dir,
+            bruk: self.bruk.as_ref(),
         };
         Ok(match script {
             Some(script) => script(&turn),
@@ -646,6 +656,8 @@ struct Turn<'a> {
     text: String,
     /// Where the session works: the project checkout, or the chat's worktree.
     working_dir: &'a Path,
+    /// Bruk's own MCP server, when the session was given its tools.
+    bruk: Option<&'a BrukServer>,
 }
 
 impl Turn<'_> {
@@ -679,6 +691,112 @@ impl Turn<'_> {
     /// Runs git where the session works, as an agent's shell would.
     fn git(&self, args: &[&str]) {
         git(self.working_dir, args);
+    }
+
+    /// A connection to Bruk's own MCP server, which the session was given.
+    fn bruk(&self) -> BrukClient {
+        BrukClient::connect(self.bruk.expect("the session was given Bruk's tools"))
+    }
+}
+
+/// Bruk's own MCP server as a session was given it: the socket its relay connects to, and the
+/// session's token. The fake connects to the socket itself, as the relay does.
+#[derive(Debug, Clone)]
+struct BrukServer {
+    socket: PathBuf,
+    token: String,
+}
+
+impl BrukServer {
+    fn of(request: &SessionStartRequest) -> Option<Self> {
+        let McpServerTransport::Stdio { args, env, .. } =
+            &request.bruk_mcp_server.as_ref()?.transport
+        else {
+            return None;
+        };
+        Some(Self {
+            socket: PathBuf::from(args.last()?),
+            token: env.get(BRUK_MCP_TOKEN_ENV)?.clone(),
+        })
+    }
+}
+
+/// A connection to Bruk's own MCP server, speaking MCP as an agent does.
+struct BrukClient {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+    next_id: u64,
+}
+
+impl BrukClient {
+    fn connect(server: &BrukServer) -> Self {
+        let stream = UnixStream::connect(&server.socket).expect("Bruk's socket");
+        // Longer than a wait, which returns within 110 s.
+        stream
+            .set_read_timeout(Some(Duration::from_secs(150)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        writer
+            .write_all(format!("{}\n", server.token).as_bytes())
+            .unwrap();
+        let mut client = Self {
+            reader: BufReader::new(stream),
+            writer,
+            next_id: 0,
+        };
+        client.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "fake-agent", "version": "1.0.0" },
+            }),
+        );
+        client.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        client
+    }
+
+    fn send(&mut self, message: &Value) {
+        self.writer
+            .write_all(format!("{message}\n").as_bytes())
+            .unwrap();
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        loop {
+            let mut line = String::new();
+            let read = self.reader.read_line(&mut line).expect("Bruk answers");
+            assert!(read > 0, "Bruk closed the connection");
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["id"] == id {
+                return message;
+            }
+        }
+    }
+
+    /// Calls Bruk's tool `tool`, and returns what it answered.
+    fn call(&mut self, tool: &str, arguments: Value) -> String {
+        let answer = self.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        );
+        answer["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// Starts Helper on `task`, and returns its id.
+    fn delegate(&mut self, task: &str) -> String {
+        let answer = self.call("delegate_to_helper", json!({ "task": task }));
+        answer.split('`').nth(1).unwrap_or_default().to_owned()
+    }
+
+    fn wait(&mut self, ids: &[&str]) -> String {
+        self.call("wait_for_subagents", json!({ "ids": ids }))
     }
 }
 
@@ -4445,4 +4563,422 @@ fn a_modules_step_types_join_the_palette_and_their_steps_are_set_up_on_their_for
         .unwrap();
     app.wait_for("id:wfe-module-step-missing").unwrap();
     assert!(!app.screen().shows("From modules"));
+}
+
+// ---- Subagents (BRUK-113) --------------------------------------------------------------------
+
+/// Lead, which hands parts of its work to Helper, and Helper: the project's agents.
+fn write_lead_agents(repo_dir: &Path) {
+    let dir = repo_dir.join(".agents/bruk/agents");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("lead.md"),
+        "---\nname: Lead\ndescription: Leads the work.\nsandbox: workspace_write\nsubagents: [helper]\n---\nYou lead the work.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("helper.md"),
+        "---\nname: Helper\ndescription: Does one part of the work.\nsandbox: workspace_write\n---\nYou help.\n",
+    )
+    .unwrap();
+}
+
+/// A workflow of one step whose agent is Lead, running one subagent at a time.
+fn write_delegate_workflow(repo_dir: &Path) {
+    let dir = repo_dir.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("delegate.yaml"),
+        "id: delegate\nname: Delegate\nmax_concurrent_subagents: 1\ntriggers:\n  ad_hoc: true\nnodes:\n  - kind: agent_task\n    id: lead\n    name: Lead the work\n    agent: lead\n    provider: claude\n    prompt: Lead the work.\n",
+    )
+    .unwrap();
+}
+
+/// Has the open project ask about hosts it doesn't trust (Project Settings › Agents & limits).
+fn ask_about_untrusted_hosts(app: &mut Headless) {
+    app.press_key("mod+shift+,").unwrap();
+    press_until(app, "id:ps-tab-agents-limits", "Network & sandbox escapes");
+    app.press("id:ps-network-requests-ask").unwrap();
+}
+
+/// Whether the app at `db_path` has saved run `number`, as it does once the run ends.
+fn run_saved(db_path: &Path, number: u32) -> bool {
+    ProjectDatabase::open(db_path)
+        .ok()
+        .and_then(|db| db.list_all_workflow_runs().ok())
+        .is_some_and(|runs| runs.iter().any(|run| run.run_number == number))
+}
+
+/// Lead and its subagent Helper, as the fake answers them (BRUK-113). Lead says what it's about to
+/// do, asks before starting Helper (as Antigravity asks about every call; Bruk answers), starts
+/// Helper on two parts (one at a time, so the second waits its turn), waits for both (the first
+/// wait returns the first report with the second still running, the next the second report), and
+/// sums up. Helper reads a file and holds its first part until the test lets it go, and asks to
+/// reach api.example.com for its second.
+fn lead_and_helper(turn: &Turn<'_>) -> PromptOutcome {
+    match turn.text.as_str() {
+        "First part." => {
+            turn.emit(AgentEvent::ToolCallStarted(
+                ToolCall::new("read-1", "src/lib.rs", ToolKind::Read)
+                    .with_status(ToolCallStatus::Completed),
+            ));
+            turn.reply("Looked at src/lib.rs.");
+            turn.hold();
+            turn.reply("First part done.");
+            turn.usage(used(100, 10).with_cost_micros(10_000));
+            done()
+        }
+        "Second part." => {
+            let decision = turn.callbacks.request_permission(
+                PermissionRequest::new("net", "Network access", ToolKind::Other)
+                    .with_network_host("api.example.com")
+                    .with_option(PermissionOption::new(
+                        "once",
+                        "Yes",
+                        PermissionOptionKind::AllowOnce,
+                    ))
+                    .with_option(PermissionOption::new(
+                        "no",
+                        "No",
+                        PermissionOptionKind::RejectOnce,
+                    )),
+            );
+            turn.reply(if decision == PermissionDecision::selected("once") {
+                "Second part done with the data."
+            } else {
+                "Second part done without the data."
+            });
+            turn.usage(used(100, 10).with_cost_micros(10_000));
+            done()
+        }
+        _ => {
+            turn.reply("Handing it out.");
+            let asked = turn.callbacks.request_permission(
+                PermissionRequest::new("start-1", "bruk_delegate_to_helper", ToolKind::Other)
+                    .with_tool_name("mcp__bruk__delegate_to_helper")
+                    .with_option(PermissionOption::new(
+                        "once",
+                        "Allow",
+                        PermissionOptionKind::AllowOnce,
+                    ))
+                    .with_option(PermissionOption::new(
+                        "no",
+                        "Deny",
+                        PermissionOptionKind::RejectOnce,
+                    )),
+            );
+            turn.fake.state().bruk_answer = Some(asked);
+            let mut bruk = turn.bruk();
+            let first = bruk.delegate("First part.");
+            let second = bruk.delegate("Second part.");
+            let waits = vec![bruk.wait(&[&first, &second]), bruk.wait(&[&second])];
+            turn.fake.state().waits = waits;
+            turn.reply("Both parts are in.");
+            turn.usage(used(1000, 50).with_cost_micros(30_000));
+            done()
+        }
+    }
+}
+
+/// A step whose agent hands work to its subagent shows what each child did (BRUK-113): each one
+/// where Lead started it, folded under its name and task, queued while another runs, and opening to
+/// what it did and its report; each wait with what it returned, the queued child reported over two;
+/// the step inspector lists each with its status, time, tokens and cost, inside the step's totals.
+/// A child's question in the Inbox names it and the agent that started it, Bruk's own tools never
+/// ask, and the run opened again from its history after a restart still shows what each child did.
+#[test]
+fn a_steps_subagents_show_in_its_transcript_inspector_inbox_and_run_history() {
+    let fake = Fake::ready();
+    fake.script(lead_and_helper);
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("lead-repo");
+    init_repo(&repo_dir);
+    write_lead_agents(&repo_dir);
+    write_delegate_workflow(&repo_dir);
+
+    {
+        let mut app = start_with_claude(db_path.clone());
+        link_project(&mut app, "lead-repo", &repo_dir);
+        ask_about_untrusted_hosts(&mut app);
+        start_ad_hoc(&mut app, "delegate");
+
+        // Helper's first part runs while its second waits its turn, each where Lead started it,
+        // after what Lead said first, and each in the step inspector.
+        wait_until(&mut app, "Helper's first part to start", || {
+            fake.state().turn_held
+        });
+        app.wait_for_within("id:wf-inspector-subagent-helper-2 >> text:queued", WAIT)
+            .unwrap();
+        let screen = app.screen();
+        assert!(
+            screen
+                .matches("id:wf-inspector-subagent-helper-1 >> text:running")
+                .unwrap()
+        );
+        assert!(
+            screen
+                .matches("id:wf-subagent-status-helper-2 >> text:queued")
+                .unwrap()
+        );
+        assert!(screen.shows("Handing it out."));
+        assert!(screen.shows("Helper (helper-1)"));
+        assert!(screen.shows("Helper (helper-2)"));
+        // Folded, a run quotes its task; what it did shows once it's opened.
+        assert!(screen.shows("First part."));
+        assert!(screen.shows("Second part."));
+        assert!(!screen.shows("Looked at src/lib.rs."));
+        // Bruk answered Lead's question about its own tool, and nothing went to the Inbox for it.
+        assert_eq!(
+            fake.state().bruk_answer,
+            Some(PermissionDecision::selected("once"))
+        );
+        app.press("role:button[Subagent Helper (helper-1)]")
+            .unwrap();
+        app.wait_for("Looked at src/lib.rs.").unwrap();
+        assert!(app.screen().shows("src/lib.rs"));
+        fake.state().release_turn = true;
+
+        // Helper's second part asks to reach a host: its Inbox item names it, and Lead, which
+        // started it, in Lead's step.
+        app.press("id:sidebar-inbox-btn").unwrap();
+        app.wait_for_within(
+            "Allow Claude's subagent Helper (helper-2) to reach api.example.com?",
+            WAIT,
+        )
+        .unwrap();
+        let screen = app.screen();
+        assert!(screen.shows(
+            "Step 'Lead the work' \u{b7} Subagent Helper (helper-2) of Lead \u{b7} api.example.com"
+        ));
+        assert!(screen.shows(
+            "Subagent Helper (helper-2), which Lead started, asked to reach api.example.com in step 'Lead the work'."
+        ));
+        assert_eq!(
+            screen
+                .count("text:/^Allow Claude's subagent/")
+                .unwrap()
+                .min(1),
+            1,
+            "only Helper's question waits"
+        );
+        assert!(!screen.shows("bruk_delegate_to_helper"));
+        app.press("id:inbox-allow-once").unwrap();
+        wait_until(&mut app, "the run to end", || run_saved(&db_path, 1));
+
+        // Back in the run: each wait says what it returned, so the second part was still running
+        // at the first wait, and reported at the next.
+        app.press("id:sidebar-workflows-1").unwrap();
+        app.wait_for_within("id:wfo-row-delegate", WAIT).unwrap();
+        app.press("id:wfo-row-delegate").unwrap();
+        app.wait_for_within("id:wfo-recent-run-1", WAIT).unwrap();
+        app.press("id:wfo-recent-run-1").unwrap();
+        app.wait_for_within("Got reports from Helper (helper-2)", WAIT)
+            .unwrap();
+        let screen = app.screen();
+        assert!(screen.shows("Got reports from Helper (helper-1)"));
+        assert!(screen.shows("Still running: Helper (helper-2) (running)"));
+        assert!(screen.shows("Reported: Helper (helper-2) (finished)"));
+        assert!(screen.shows("Both parts are in."));
+        let waits = fake.state().waits.clone();
+        assert!(waits[0].contains("Still running: `helper-2`"), "{waits:#?}");
+        assert!(
+            waits[1].contains(
+                "## Report from `helper-2` (Helper, finished)\n\nSecond part done with the data."
+            ),
+            "{waits:#?}"
+        );
+        // The inspector lists each with its status, time, tokens and cost; the step's totals
+        // include them.
+        for child in ["helper-1", "helper-2"] {
+            assert!(
+                screen
+                    .matches(&format!(
+                        "id:wf-inspector-subagent-{child} >> text:finished"
+                    ))
+                    .unwrap(),
+                "{child}"
+            );
+            assert!(
+                screen
+                    .matches(&format!(
+                        "id:wf-inspector-subagent-{child} >> text:/^0:\\d\\d \u{b7} 110 tok \u{b7} \\$0\\.01$/"
+                    ))
+                    .unwrap(),
+                "{child}: {:?}",
+                screen.texts()
+            );
+        }
+        assert!(screen.shows("1270 tok"), "{:?}", screen.texts());
+        assert!(screen.shows("$0.05"), "{:?}", screen.texts());
+        // Opened, a run shows what it did, the question it asked, and its report.
+        app.press("role:button[Subagent Helper (helper-2)]")
+            .unwrap();
+        app.wait_for("Second part done with the data.").unwrap();
+        let screen = app.screen();
+        assert!(screen.shows("Second part done with the data."));
+        assert!(
+            screen
+                .matches("text:/^Allow Claude's subagent Helper \\(helper-2\\) to reach api\\.example\\.com\\? It waits in the Inbox/")
+                .unwrap(),
+            "{:?}",
+            screen.texts()
+        );
+    }
+
+    // The run's history keeps what its subagents did with its step: saved, and shown again when
+    // the run is opened after a restart.
+    let saved = saved_run(&db_path, 1);
+    let step = &saved.view.steps[0];
+    let runs: Vec<(String, String, usize)> = step
+        .subagents()
+        .map(|run| (run.child_id.clone(), run.report.clone(), run.entries.len()))
+        .collect();
+    assert_eq!(runs.len(), 2, "{runs:#?}");
+    assert_eq!(runs[0].0, "helper-1");
+    // Its report is its turn's reply, as Lead got it.
+    assert!(runs[0].1.ends_with("First part done."), "{runs:#?}");
+    assert_eq!(runs[1].1, "Second part done with the data.");
+    assert!(runs.iter().all(|(_, _, entries)| *entries > 0), "{runs:#?}");
+    let mut app = start_with_claude(db_path.clone());
+    app.wait_for_within("id:sidebar-workflows-1", WAIT).unwrap();
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for_within("id:wfo-row-delegate", WAIT).unwrap();
+    app.press("id:wfo-row-delegate").unwrap();
+    app.wait_for_within("id:wfo-recent-run-1", WAIT).unwrap();
+    app.press("id:wfo-recent-run-1").unwrap();
+    app.wait_for_within("role:button[Subagent Helper (helper-1)]", WAIT)
+        .unwrap();
+    assert!(app.screen().shows("Got reports from Helper (helper-2)"));
+    app.press("role:button[Subagent Helper (helper-1)]")
+        .unwrap();
+    app.wait_for("Looked at src/lib.rs.").unwrap();
+    assert!(app.screen().shows("First part done."));
+}
+
+/// Sets how many subagents run at once in Preferences, for the app at `db_path`.
+fn set_subagents_at_once(db_path: &Path, limit: u32) {
+    let db = ProjectDatabase::open(db_path).unwrap();
+    let mut prefs = db
+        .load_preferences()
+        .unwrap()
+        .unwrap_or_else(factory_core::AppPreferences::empty);
+    prefs.general.max_concurrent_subagents = limit;
+    db.save_preferences(&prefs).unwrap();
+}
+
+/// A chat whose agent hands work to its subagent shows what each child did (BRUK-113): each one
+/// where the agent started it, folded under its name and task, queued while another runs (the
+/// project sets no limit, so Preferences' one applies), and opening to what it did and its report;
+/// each wait with what it returned; a child's question in the chat names it; the chat's totals
+/// include what the children used; and the chat, opened again after a restart, still shows them.
+#[test]
+fn a_chats_subagents_show_in_the_chat_and_stay_with_it() {
+    let fake = Fake::ready();
+    fake.script(lead_and_helper);
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("lead-chat");
+    init_repo(&repo_dir);
+    write_lead_agents(&repo_dir);
+    add_agents(&db_path, &[AgentProviderId::from_static("claude")]);
+    set_subagents_at_once(&db_path, 1);
+
+    {
+        let mut app = start_with_db(db_path.clone());
+        link_project(&mut app, "lead-chat", &repo_dir);
+        ask_about_untrusted_hosts(&mut app);
+        app.press("id:sidebar-chats-1").unwrap();
+        app.wait_for("Chat with an agent in lead-chat").unwrap();
+        press_until(&mut app, "id:chat-new-agent", "role:option[Lead]");
+        app.press("role:option[Lead]").unwrap();
+        app.wait_for_gone("role:option[Lead]", WAIT).unwrap();
+        app.type_text("id:chat-composer-input", "Lead the work.")
+            .unwrap();
+        app.press("id:chat-send-btn").unwrap();
+
+        // Helper's first part runs while its second waits its turn, each where the agent started
+        // it, folded under its name and task.
+        wait_until(&mut app, "Helper's first part to start", || {
+            fake.state().turn_held
+        });
+        app.wait_for_within("id:chat-subagent-status-helper-2 >> text:queued", WAIT)
+            .unwrap();
+        let screen = app.screen();
+        assert!(
+            screen
+                .matches("id:chat-subagent-status-helper-1 >> text:running")
+                .unwrap()
+        );
+        assert!(screen.shows("Handing it out."));
+        assert!(screen.shows("Helper (helper-1)"));
+        assert!(screen.shows("First part."));
+        assert!(!screen.shows("Looked at src/lib.rs."));
+        assert_eq!(
+            fake.state().bruk_answer,
+            Some(PermissionDecision::selected("once"))
+        );
+        app.press("role:button[Subagent Helper (helper-1)]")
+            .unwrap();
+        app.wait_for("Looked at src/lib.rs.").unwrap();
+        fake.state().release_turn = true;
+
+        // Helper's second part asks to reach a host, in the chat, naming it.
+        app.wait_for_within("id:chat-permission-prompt", WAIT)
+            .unwrap();
+        assert!(
+            app.screen()
+                .shows("Allow Claude's subagent Helper (helper-2) to reach api.example.com?")
+        );
+        press_until(
+            &mut app,
+            "id:chat-permission-allow-once",
+            "Both parts are in.",
+        );
+
+        // Each wait says what it returned: the second part was still running at the first, and
+        // reported at the next. Each run says how it ended and what it took, and the chat's totals
+        // include what they used.
+        let screen = app.screen();
+        assert!(screen.shows("Got reports from Helper (helper-1)"));
+        assert!(screen.shows("Still running: Helper (helper-2) (running)"));
+        assert!(screen.shows("Got reports from Helper (helper-2)"));
+        for child in ["helper-1", "helper-2"] {
+            assert!(
+                screen
+                    .matches(&format!(
+                        "id:chat-subagent-status-{child} >> text:/^finished \u{b7} 0:\\d\\d \u{b7} 110 tok \u{b7} \\$0\\.01$/"
+                    ))
+                    .unwrap(),
+                "{child}: {:?}",
+                screen.texts()
+            );
+        }
+        app.wait_for_within(
+            "Lead \u{b7} Claude \u{b7} 1 message \u{b7} 1K tokens \u{b7} $0.05",
+            WAIT,
+        )
+        .unwrap();
+        app.press("role:button[Subagent Helper (helper-2)]")
+            .unwrap();
+        app.wait_for("Second part done with the data.").unwrap();
+    }
+
+    // The chat keeps what its subagents did.
+    let chat_id = only_chat_id(&db_path);
+    let mut app = start_with_db(db_path.clone());
+    app.wait_for_within("id:sidebar-chats-1", WAIT).unwrap();
+    app.press("id:sidebar-chats-1").unwrap();
+    app.wait_for_within(&format!("id:chat-row-{chat_id}"), WAIT)
+        .unwrap();
+    app.press(&format!("id:chat-row-{chat_id}")).unwrap();
+    app.wait_for_within("role:button[Subagent Helper (helper-1)]", WAIT)
+        .unwrap();
+    assert!(app.screen().shows("Got reports from Helper (helper-2)"));
+    app.press("role:button[Subagent Helper (helper-1)]")
+        .unwrap();
+    app.wait_for("Looked at src/lib.rs.").unwrap();
+    assert!(app.screen().shows("First part done."));
 }

@@ -1,6 +1,8 @@
 //! Live workflow run domain model, step transcripts, diffs, and mocked fixtures.
 
-use factory_types::{cents_to_micros, format_cost_micros};
+use factory_types::{
+    SubagentRun, SubagentStatus, SubagentWait, cents_to_micros, format_cost_micros,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -169,7 +171,20 @@ pub enum StepTranscriptEntry {
     Notice {
         message: String,
     },
+    /// A subagent the step's agent started (BRUK-113), where its start call was: what it did,
+    /// nested, and how it ended, from Bruk's own record of it.
+    Subagent {
+        run: StepSubagentRun,
+    },
+    /// A wait of the step's agent for its subagents (BRUK-113): the reports it got, and the
+    /// subagents still to report.
+    SubagentWait {
+        wait: SubagentWait,
+    },
 }
+
+/// A subagent run in a step's transcript, with its own replies, tool calls and notices.
+pub type StepSubagentRun = SubagentRun<StepTranscriptEntry>;
 
 /// Agent and execution sandbox metadata shown in the right-hand step inspector.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +218,13 @@ pub struct StepProgressInfo {
     pub exit_when: Option<String>,
     pub elapsed: String,
     pub tokens: String,
+    /// The tokens the step has used, its subagents' included: what its subagents used so far
+    /// while it runs, and everything once it ends.
+    pub tokens_used: u64,
+    /// What the step has cost, in millionths of a dollar, counted as `tokens_used` is.
+    pub cost_micros: u64,
+    /// Some of `cost_micros` was worked out from list prices rather than billed.
+    pub cost_is_estimate: bool,
 }
 
 /// Named input binding passed into a step.
@@ -249,6 +271,37 @@ impl RunStepDetail {
     /// What kind of step it is, when Bruk knows.
     pub fn kind(&self) -> Option<factory_module_api::steps::StepKind> {
         factory_module_api::steps::StepKind::parse(&self.step_kind).ok()
+    }
+
+    /// The subagents the step's agent started, in the order it started them.
+    pub fn subagents(&self) -> impl Iterator<Item = &StepSubagentRun> {
+        self.transcript.iter().filter_map(|entry| match entry {
+            StepTranscriptEntry::Subagent { run } => Some(run),
+            _ => None,
+        })
+    }
+
+    /// Marks the subagents still queued or running as stopped, once the step is over and nothing
+    /// more will say how they ended.
+    pub fn settle_subagents(&mut self) {
+        for entry in &mut self.transcript {
+            if let StepTranscriptEntry::Subagent { run } = entry
+                && !run.status.is_over()
+            {
+                run.status = SubagentStatus::Stopped;
+            }
+        }
+    }
+
+    /// The subagent run of the child `child_id` (`reviewer-1`).
+    pub fn subagent_mut(&mut self, child_id: &str) -> Option<&mut StepSubagentRun> {
+        self.transcript
+            .iter_mut()
+            .rev()
+            .find_map(|entry| match entry {
+                StepTranscriptEntry::Subagent { run } if run.child_id == child_id => Some(run),
+                _ => None,
+            })
     }
 }
 
@@ -479,6 +532,7 @@ impl WorkflowRunViewData {
                     exit_when: None,
                     elapsed: "0:41".to_owned(),
                     tokens: "14.8k in · 2.1k out".to_owned(),
+                    ..StepProgressInfo::default()
                 },
                 inputs: vec![
                     StepIoBinding {
@@ -545,6 +599,7 @@ impl WorkflowRunViewData {
                     exit_when: None,
                     elapsed: "1:12".to_owned(),
                     tokens: "26.4k in · 4.9k out".to_owned(),
+                    ..StepProgressInfo::default()
                 },
                 inputs: vec![
                     StepIoBinding {
@@ -604,6 +659,7 @@ impl WorkflowRunViewData {
                     exit_when: Some("0 failing tests".to_owned()),
                     elapsed: "2:05".to_owned(),
                     tokens: "48.2k in · 6.1k out".to_owned(),
+                    ..StepProgressInfo::default()
                 },
                 inputs: vec![
                     StepIoBinding {
@@ -731,6 +787,7 @@ impl WorkflowRunViewData {
                     exit_when: Some("Approved by operator".to_owned()),
                     elapsed: "—".to_owned(),
                     tokens: "0 in · 0 out".to_owned(),
+                    ..StepProgressInfo::default()
                 },
                 inputs: vec![
                     StepIoBinding {
@@ -780,6 +837,7 @@ impl WorkflowRunViewData {
                     exit_when: None,
                     elapsed: "—".to_owned(),
                     tokens: "0 in · 0 out".to_owned(),
+                    ..StepProgressInfo::default()
                 },
                 inputs: vec![
                     StepIoBinding {
@@ -1141,6 +1199,7 @@ impl WorkflowRunViewData {
         self.execution_state = RunExecutionState::Stopped;
         if let Some(step) = self.steps.get_mut(self.active_step_index) {
             step.status = RunStepStatus::Stopped;
+            step.settle_subagents();
         }
         true
     }
@@ -1220,6 +1279,59 @@ mod tests {
     use factory_module_api::steps::StepKind;
 
     use super::*;
+
+    /// A step's subagent runs, with their own entries, are saved with its transcript and read back
+    /// as they were; stopping the run settles those that didn't say how they ended (BRUK-113).
+    #[test]
+    fn a_steps_subagent_runs_are_kept_with_its_transcript_and_settled_when_it_stops() {
+        let mut finished: StepSubagentRun =
+            SubagentRun::started("helper-1", "helper", "Helper", "Count the files.", false);
+        finished.entries.push(StepTranscriptEntry::AgentTurn {
+            badge: "Claude".to_owned(),
+            attempt_banner: None,
+            body: "There are 3.".to_owned(),
+        });
+        finished.finish(&factory_types::SubagentEnd {
+            status: SubagentStatus::Finished,
+            report: "There are 3.".to_owned(),
+            duration_ms: Some(2_000),
+            tokens: 110,
+            cost_micros: 10_000,
+            cost_is_estimate: false,
+        });
+        let queued: StepSubagentRun =
+            SubagentRun::started("helper-2", "helper", "Helper", "Count again.", true);
+        let mut run = WorkflowRunViewData::empty("api", "Delegate");
+        run.execution_state = RunExecutionState::Running;
+        run.steps = vec![RunStepDetail {
+            transcript: vec![
+                StepTranscriptEntry::Subagent { run: finished },
+                StepTranscriptEntry::Subagent { run: queued },
+                StepTranscriptEntry::SubagentWait {
+                    wait: SubagentWait::default(),
+                },
+            ],
+            ..RunStepDetail::default()
+        }];
+
+        let saved = serde_json::to_string(&run).unwrap();
+        let loaded: WorkflowRunViewData = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded, run);
+        let runs: Vec<&str> = loaded.steps[0]
+            .subagents()
+            .map(|run| run.child_id.as_str())
+            .collect();
+        assert_eq!(runs, ["helper-1", "helper-2"]);
+
+        assert!(run.stop());
+        let statuses: Vec<SubagentStatus> =
+            run.steps[0].subagents().map(|run| run.status).collect();
+        assert_eq!(
+            statuses,
+            [SubagentStatus::Finished, SubagentStatus::Stopped]
+        );
+        assert!(run.steps[0].subagent_mut("helper-3").is_none());
+    }
 
     /// A run held before a step says so beside its number and in the footer, before it started
     /// or in its worktree, and can be stopped but not steered or approved (BRUK-105).

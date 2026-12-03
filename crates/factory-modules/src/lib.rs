@@ -112,7 +112,9 @@ mod workspace;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-pub use approval::{PermissionAnswer, PermissionPrompt, PermissionPrompter, PromptSettled};
+pub use approval::{
+    PermissionAnswer, PermissionPrompt, PermissionPrompter, PromptSettled, PromptSubagent,
+};
 pub use bruk_mcp::{
     BrukTool, BrukToolCall, BrukToolHandler, BrukTools, MAX_BRUK_TOOL_CALL_SECS, McpRelay,
     relay_main,
@@ -139,7 +141,7 @@ pub use slot::{
 };
 pub use steps::{StepRunRequest, StepTypeInfo};
 pub use subagents::{
-    ChildChange, ChildModels, ChildOutcome, ChildReport, MAX_SUBAGENT_WAIT, ModelPick,
+    ChildChange, ChildModels, ChildOutcome, ChildReport, ChildSignal, MAX_SUBAGENT_WAIT, ModelPick,
     SubagentChild, SubagentDef, SubagentLauncher, SubagentSettings, Subagents,
 };
 pub use views::{ModuleViews, ViewRefreshSink};

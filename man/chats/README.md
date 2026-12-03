@@ -30,9 +30,9 @@ the whole conversation. Turns get the same context as workflow steps: the chat's
 instructions and the skills it declares, the repository's `CLAUDE.md` or
 `AGENTS.md` (unless the agent leaves them out), the project's MCP servers and the "Agent and
 steps" secrets. A chat whose agent declares [subagents](../agents/subagents.md) can hand them
-work: each runs in a session of its own with no more access than the chat's, the chat notes each
-one as it starts and finishes, and up to Project Settings' **Subagents at once** (or
-Preferences') run at the same time. The host answers the agent's permission requests from the
+work: each runs in a session of its own with no more access than the chat's, shows in the reply
+as a folded line that opens to what it did and its report, and up to Project Settings'
+**Subagents at once** (or Preferences') run at the same time. The host answers the agent's permission requests from the
 chat's access and the project's network policy; a question that policy leaves to you shows in the
 reply with **Allow Once** and **Deny**, naming the subagent when one of them asks (see
 [Network access and sandbox escapes](../agents/network-and-sandbox.md)).

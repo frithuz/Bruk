@@ -25,8 +25,8 @@ use factory_acp::{
     tools,
 };
 use factory_chat::{
-    ChatEvent, ChatSession, ChatSessionStatus, ChatTurnControl, ChatTurnRequest, UsageCount,
-    spawn_chat_turn,
+    ChatEntry, ChatEvent, ChatSession, ChatSessionStatus, ChatSubagentRun, ChatTurnControl,
+    ChatTurnRequest, UsageCount, spawn_chat_turn,
 };
 use factory_config::{SandboxNetworkPolicy, SandboxRequestAnswer};
 use factory_module_api::{
@@ -41,9 +41,9 @@ use factory_module_api::{
 };
 use factory_modules::{
     AgentModules, McpRelay, ModuleHost, ModuleHostConfig, ModuleHostSlot, PermissionAnswer,
-    SubagentSettings,
+    PromptSubagent, SubagentSettings,
 };
-use factory_types::ProjectSandboxMode;
+use factory_types::{ProjectSandboxMode, SubagentStatus, SubagentWait};
 use factory_workflows::definitions::{BRUK_CONFIG_DIR, BrukCatalog};
 use serde_json::{Map, Value, json};
 
@@ -423,11 +423,34 @@ fn finished(events: &[ChatEvent]) -> (ChatSessionStatus, Option<String>) {
         .unwrap()
 }
 
-fn notices(events: &[ChatEvent]) -> Vec<String> {
-    events
+/// The run of child `id` in the chat.
+fn chat_run(chat: &ChatSession, id: &str) -> ChatSubagentRun {
+    chat.entries
         .iter()
-        .filter_map(|event| match event {
-            ChatEvent::Notice { text } => Some(text.clone()),
+        .find_map(|entry| match entry {
+            ChatEntry::Subagent { run } if run.child_id == id => Some(run.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no run of {id}: {:#?}", chat.entries))
+}
+
+/// The notices in a subagent's run.
+fn run_notices(run: &ChatSubagentRun) -> Vec<String> {
+    run.entries
+        .iter()
+        .filter_map(|entry| match entry {
+            ChatEntry::Notice { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The waits in the chat.
+fn chat_waits(chat: &ChatSession) -> Vec<SubagentWait> {
+    chat.entries
+        .iter()
+        .filter_map(|entry| match entry {
+            ChatEntry::SubagentWait { wait } => Some(wait.clone()),
             _ => None,
         })
         .collect()
@@ -553,7 +576,7 @@ fn child<'a>(
 #[test]
 fn a_chat_hands_work_to_its_subagents_and_their_usage_counts_toward_the_turn_and_the_chat() {
     for agent in AGENTS {
-        let f = fixture(agent, |turn| {
+        let f = fixture(agent, move |turn| {
             if turn.prompt_text() != CHAT_PROMPT {
                 let reply = format!("done: {}", turn.prompt_text());
                 turn.message(&reply);
@@ -565,6 +588,19 @@ fn a_chat_hands_work_to_its_subagents_and_their_usage_counts_toward_the_turn_and
                 .iter()
                 .map(|tool| tool["name"].as_str().unwrap_or_default().to_owned())
                 .collect();
+            turn.message("Handing it out.");
+            // The agent shows its call of the start tool, as each agent names it.
+            let title = match agent {
+                Agent::Claude => "bruk: delegate_to_helper",
+                Agent::Codex => "mcp.bruk.delegate_to_helper",
+                Agent::Antigravity => "bruk_delegate_to_helper",
+            };
+            turn.tool_call(json!({
+                "toolCallId": "start-1", "title": title, "kind": "other", "status": "completed",
+            }));
+            // An agent announces a call before it makes it; the call comes through another
+            // process (the relay), so give the announcement its head start.
+            thread::sleep(Duration::from_millis(100));
             let ids = vec![
                 delegate(&server, "delegate_to_helper", "Count the files."),
                 delegate(&server, "delegate_to_scout", "Look around."),
@@ -590,21 +626,54 @@ fn a_chat_hands_work_to_its_subagents_and_their_usage_counts_toward_the_turn_and
             reply.contains("## Report from `scout-1` (Scout, finished)\n\ndone: Look around."),
             "{agent:?} {reply}"
         );
-        let notices = notices(&events);
-        for expected in [
-            "Started subagent Helper (helper-1): \u{201c}Count the files.\u{201d}",
-            "Subagent Helper (helper-1) finished.",
-            "Subagent Scout (scout-1) finished.",
-        ] {
-            assert!(
-                notices.iter().any(|n| n == expected),
-                "{agent:?} {notices:#?}"
-            );
-        }
+        // Each child's run shows where its start call was, after what the agent said before
+        // it, with what it did and its report from Bruk's own record.
+        let chat = chat_after(&events);
+        let helper = chat_run(&chat, "helper-1");
+        assert_eq!(helper.task, "Count the files.", "{agent:?}");
+        assert_eq!(helper.status, SubagentStatus::Finished, "{agent:?}");
+        assert_eq!(helper.report, "done: Count the files.", "{agent:?}");
+        assert_eq!(helper.tokens, CHILD_TOKENS, "{agent:?}");
+        assert!(helper.duration_ms.is_some(), "{agent:?}");
+        assert!(
+            helper.entries.iter().any(|entry| matches!(
+                entry,
+                ChatEntry::Assistant { text, .. } if text == "done: Count the files."
+            )),
+            "{agent:?} {:#?}",
+            helper.entries
+        );
+        assert_eq!(chat_run(&chat, "scout-1").report, "done: Look around.");
+        let first_run = chat
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, ChatEntry::Subagent { .. }))
+            .unwrap();
+        assert!(
+            matches!(
+                &chat.entries[first_run - 1],
+                ChatEntry::Assistant { text, .. } if text == "Handing it out."
+            ),
+            "{agent:?} {:#?}",
+            chat.entries
+        );
+        // The agent's own showing of its call of Bruk's tool is left out.
+        assert!(
+            !chat.entries.iter().any(|entry| matches!(
+                entry,
+                ChatEntry::Tool { target, .. } if target.contains("delegate_to")
+            )),
+            "{agent:?} {:#?}",
+            chat.entries
+        );
+        let reported: usize = chat_waits(&chat)
+            .iter()
+            .map(|wait| wait.reported.len())
+            .sum();
+        assert_eq!(reported, 2, "{agent:?}");
         // What the children used counts toward the turn, and so toward the chat's totals.
         let used = CHAT_TOKENS + 2 * CHILD_TOKENS;
         assert_eq!(turn_tokens(&events), used, "{agent:?}");
-        let chat = chat_after(&events);
         assert_eq!(chat.total_tokens, used, "{agent:?}");
         assert_eq!(chat.token_breakdown.total(), used, "{agent:?}");
 
@@ -746,17 +815,22 @@ fn children_beyond_the_limit_queue_under_the_projects_setting_or_else_the_apps()
                     "{agent:?} {reply}"
                 );
             }
-            let queued: Vec<String> = notices(&events)
-                .into_iter()
-                .filter(|n| n.starts_with("Queued subagent Helper"))
-                .collect();
-            assert_eq!(queued.len(), 3 - expected as usize, "{agent:?} {queued:#?}");
-            assert!(
-                queued
-                    .iter()
-                    .all(|n| n.ends_with("the most this chat runs at once.")),
-                "{agent:?} {queued:#?}"
-            );
+            // The runs past the limit start queued, and every one ends finished.
+            let queued = events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        ChatEvent::SubagentStarted { run } if run.status == SubagentStatus::Queued
+                    )
+                })
+                .count();
+            assert_eq!(queued, 3 - expected as usize, "{agent:?}");
+            let chat = chat_after(&events);
+            for n in 1..=3 {
+                let run = chat_run(&chat, &format!("helper-{n}"));
+                assert_eq!(run.status, SubagentStatus::Finished, "{agent:?}");
+            }
         }
     }
 }
@@ -830,6 +904,14 @@ fn a_childs_questions_show_in_the_chat_naming_it_and_its_tool_lists_and_access_a
         let events = turn_with(req, |_, event| {
             if let ChatEvent::PermissionRequested(prompt) = event {
                 asked.push((prompt.agent.clone(), prompt.question()));
+                assert_eq!(
+                    prompt.subagent,
+                    Some(PromptSubagent {
+                        label: "Scout (scout-1)".to_owned(),
+                        parent: "Lead".to_owned(),
+                    }),
+                    "{agent:?}"
+                );
                 assert!(host.answer_permission(&prompt.id, PermissionAnswer::Deny));
             }
         });
@@ -863,13 +945,12 @@ fn a_childs_questions_show_in_the_chat_naming_it_and_its_tool_lists_and_access_a
                 .any(|event| matches!(event, ChatEvent::PermissionSettled { .. })),
             "{agent:?}"
         );
-        assert!(chat_after(&events).permission_prompts.is_empty());
-        let notices = notices(&events);
+        let chat = chat_after(&events);
+        assert!(chat.permission_prompts.is_empty());
+        let helper = run_notices(&chat_run(&chat, "helper-1"));
         assert!(
-            notices
-                .iter()
-                .any(|n| n.starts_with("Subagent Helper (helper-1): Bruk refused")),
-            "{agent:?} {notices:#?}"
+            helper.iter().any(|n| n.starts_with("Bruk refused")),
+            "{agent:?} {helper:#?}"
         );
     }
 }
@@ -974,8 +1055,10 @@ fn stop_ends_the_children_before_the_chats_turn_and_children_have_no_bruk_tools(
             child_closed < chat_cancelled,
             "{agent:?}: child closed at {child_closed}, chat cancelled at {chat_cancelled}"
         );
-        assert!(
-            notices(&events).contains(&"Subagent Helper (helper-1) was stopped.".to_owned()),
+        let helper = chat_run(&chat_after(&events), "helper-1");
+        assert_eq!(helper.status, SubagentStatus::Stopped, "{agent:?}");
+        assert_eq!(
+            helper.report, "Helper was stopped before it finished.",
             "{agent:?}"
         );
     }
@@ -1009,9 +1092,23 @@ fn children_the_agent_never_waited_for_end_with_its_turn() {
             child_closed < chat_closed,
             "{agent:?}: child closed at {child_closed}, chat closed at {chat_closed}"
         );
+        let chat = chat_after(&events);
+        let helper = chat_run(&chat, "helper-1");
+        assert_eq!(helper.status, SubagentStatus::Stopped, "{agent:?}");
+        assert_eq!(helper.tokens, CHILD_TOKENS, "{agent:?}");
+        // Its run comes before the reply the agent ended its turn with.
+        let run_at = chat
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, ChatEntry::Subagent { .. }))
+            .unwrap();
         assert!(
-            notices(&events).contains(&"Subagent Helper (helper-1) was stopped.".to_owned()),
-            "{agent:?}"
+            chat.entries[run_at..].iter().any(|entry| matches!(
+                entry,
+                ChatEntry::Assistant { text, .. } if text == "Started Helper."
+            )),
+            "{agent:?} {:#?}",
+            chat.entries
         );
         // What both used counts toward the turn.
         assert_eq!(

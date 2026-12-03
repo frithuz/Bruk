@@ -674,6 +674,7 @@ impl HostCallbacks {
                 escapes_sandbox: request.escapes_sandbox,
                 working_dir: self.policy.working_dir().to_path_buf(),
                 timeout: self.permission_timeout,
+                subagent: None,
             }
         };
         log::info!(

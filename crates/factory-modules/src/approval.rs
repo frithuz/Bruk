@@ -50,6 +50,18 @@ pub struct PermissionPrompt {
     pub working_dir: PathBuf,
     /// How long the question waits before it's denied.
     pub timeout: Duration,
+    /// The subagent whose session asks, for a question from a child (BRUK-113).
+    pub subagent: Option<PromptSubagent>,
+}
+
+/// The subagent a question comes from, and the agent that started it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSubagent {
+    /// `Reviewer (reviewer-1)`.
+    pub label: String,
+    /// The agent that started it: the step's or the chat's Bruk agent (`Lead`), or its agent's
+    /// name when it has none.
+    pub parent: String,
 }
 
 impl PermissionPrompt {
@@ -351,6 +363,7 @@ mod tests {
             escapes_sandbox: true,
             working_dir: PathBuf::from("/w"),
             timeout: Duration::from_secs(600),
+            subagent: None,
         };
         assert_eq!(
             prompt.question(),

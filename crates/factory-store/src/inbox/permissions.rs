@@ -47,9 +47,19 @@ pub(crate) fn permission_attention_request(
             has_globe: false,
         });
     }
+    // A subagent's question names it and the agent that started it (BRUK-113).
+    let (asker, origin) = match &prompt.subagent {
+        Some(subagent) => (
+            format!(
+                "Subagent {}, which {} started,",
+                subagent.label, subagent.parent
+            ),
+            format!(" \u{b7} Subagent {} of {}", subagent.label, subagent.parent),
+        ),
+        None => (prompt.agent.clone(), String::new()),
+    };
     let mut why = format!(
-        "{} asked to {} in step '{}'.",
-        prompt.agent,
+        "{asker} asked to {} in step '{}'.",
         prompt.action(),
         ctx.step_title
     );
@@ -67,7 +77,7 @@ pub(crate) fn permission_attention_request(
         run_number: ctx.run_number,
         machine_name: "This Mac".to_owned(),
         inbox_title: question.clone(),
-        inbox_subtitle: format!("Step '{}' \u{b7} {target}", ctx.step_title),
+        inbox_subtitle: format!("Step '{}'{origin} \u{b7} {target}", ctx.step_title),
         menubar_title: format!("{} \u{b7} {question}", ctx.project_name),
         menubar_subtitle: format!("{} #{}", ctx.workflow_name, ctx.run_number),
         waiting_minutes: 0,

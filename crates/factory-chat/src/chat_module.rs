@@ -19,9 +19,15 @@
 //! the children before the chat's own turn, and children still running when the turn ends are
 //! stopped with it.
 //!
+//! What the children do shows in the chat (BRUK-113): each child's run where the start call that
+//! began it was ([`ChatEvent::SubagentStarted`]), with its replies, reasoning, tool calls and
+//! notices nested in it and its report from Bruk's own record, and each wait with what it
+//! returned. What the chat's agent shows of its calls of Bruk's tools is left out.
+//!
 //! [`ModuleHost::open_session`]: factory_modules::ModuleHost::open_session
 
 use std::{
+    collections::HashMap,
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
@@ -39,22 +45,25 @@ use factory_module_api::{
     },
 };
 use factory_modules::{
-    ChildChange, ChildModels, ChildOutcome, HostError, HostSession, ModuleHost, NoHost,
-    PermissionPrompt, PermissionPrompter, PromptSettled, STARTING_AGENTS, SessionEnvironment,
-    SessionEventSink, SessionRequest, SubagentChild, SubagentDef, SubagentLauncher, Subagents,
-    TurnError, TurnOutcome, sandbox_mode, subagents::excerpt, unreachable_mcp_servers,
+    ChildChange, ChildModels, ChildOutcome, ChildSignal, HostError, HostSession, ModuleHost,
+    NoHost, PermissionPrompt, PermissionPrompter, PromptSettled, PromptSubagent, STARTING_AGENTS,
+    SessionEnvironment, SessionEventSink, SessionRequest, SubagentChild, SubagentDef,
+    SubagentLauncher, Subagents, TurnError, TurnOutcome, sandbox_mode,
+    subagents::is_subagent_tool_call, unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretRedactor};
-use factory_types::{ProviderLabel, SSH_AUTH_SOCK_ENV, current_unix_seconds};
+use factory_types::{
+    ProviderLabel, SSH_AUTH_SOCK_ENV, SubagentEnd, SubagentRun, SubagentWait, current_unix_seconds,
+};
 use factory_workflows::step_context::{StepContextBundle, SubagentContextSpec};
 use serde_json::Value;
 
 use crate::{
     chat::{
-        ChatContextUsage, ChatEvent, ChatSessionStatus, ChatTokenBreakdown, ChatTurnControl,
-        ChatTurnError, ChatTurnRequest, ERROR_MAX_CHARS, TokenScope, UsageCount,
-        compile_chat_context, format_tool_input, report_mcp_failure, report_preflight,
-        resolve_chat_secrets, truncate_chars,
+        ChatContextUsage, ChatEntry, ChatEvent, ChatNoticeTone, ChatSessionStatus,
+        ChatTokenBreakdown, ChatToolStatus, ChatTurnControl, ChatTurnError, ChatTurnRequest,
+        ERROR_MAX_CHARS, TokenScope, UsageCount, compile_chat_context, format_tool_input,
+        report_mcp_failure, report_preflight, resolve_chat_secrets, truncate_chars,
     },
     chat_attachment::{CHAT_ATTACHMENTS_DIR, ChatAttachment, prompt_with_attachments},
 };
@@ -97,12 +106,13 @@ impl PermissionPrompter for ChatPrompter {
 enum Signal {
     Event(AgentEvent),
     Done(Result<TurnOutcome, TurnError>),
-    /// Something one of the chat's subagents did that the chat shows: a notice, a question, or
-    /// that a question doesn't wait any more. It goes through the turn thread, which ends the
-    /// reply block shown so far first, as it does for the agent's own notices.
+    /// One of the chat's subagents' questions, or that a question doesn't wait any more. It goes
+    /// through the turn thread, which ends the reply block shown so far first, as it does for the
+    /// agent's own notices.
     Child(ChatEvent),
-    /// One of the chat's subagents ended, having used this.
-    ChildUsed(UsageReport),
+    /// Something one of the chat's subagents did (BRUK-113): started, did something, ended, or
+    /// was waited for, shown as its run in the chat.
+    Subagent(ChildSignal),
 }
 
 /// Puts a subagent's permission questions in the chat, as the chat's own are, naming the
@@ -111,12 +121,14 @@ struct ChildPrompter {
     signals: mpsc::Sender<Signal>,
     /// `Claude's subagent Reviewer (reviewer-1)`.
     who: String,
+    subagent: PromptSubagent,
 }
 
 impl PermissionPrompter for ChildPrompter {
     fn show(&self, prompt: &PermissionPrompt) {
         let mut prompt = prompt.clone();
         prompt.agent = self.who.clone();
+        prompt.subagent = Some(self.subagent.clone());
         let _ = self
             .signals
             .send(Signal::Child(ChatEvent::PermissionRequested(prompt)));
@@ -133,12 +145,15 @@ impl PermissionPrompter for ChildPrompter {
 }
 
 /// What a chat turn's subagents need from it (BRUK-112): each child's session, built from its
-/// subagent's definition on top of the chat's own, and where what the children do goes (notices
-/// and questions to the chat, through the turn thread, and what they used to the turn's usage).
+/// subagent's definition on top of the chat's own, and where what the children do goes: to the
+/// turn thread, which shows each child's run in the chat and counts what it used toward the turn
+/// (BRUK-113), and their questions to the chat.
 struct ChildLauncher {
     signals: mpsc::Sender<Signal>,
     /// The chat's agent's name (`Claude`), for the children's questions and notices.
     agent_label: String,
+    /// The agent that starts the children: the chat's Bruk agent (`Lead`), or its agent's name.
+    parent: String,
     /// The chat's own session: its agent, working directory, environment and secrets, redactor,
     /// project, network policy and extra folders, which every child keeps.
     base: SessionRequest,
@@ -151,8 +166,16 @@ struct ChildLauncher {
 }
 
 impl ChildLauncher {
-    fn notice(&self, text: String) {
-        let _ = self.signals.send(Signal::Child(ChatEvent::Notice { text }));
+    fn signal(&self, signal: ChildSignal) {
+        let _ = self.signals.send(Signal::Subagent(signal));
+    }
+
+    /// Says something about `child` in its run.
+    fn notice(&self, child: &SubagentChild, message: String) {
+        self.signal(ChildSignal::Notice {
+            child_id: child.id.clone(),
+            message,
+        });
     }
 
     /// The child's model: the one its subagent asks for when the chat's agent offers it, and
@@ -184,17 +207,20 @@ impl SubagentLauncher for ChildLauncher {
         }
         let mut mcp = spec.mcp.clone();
         for failure in unreachable_mcp_servers(&self.agent, &mcp) {
-            self.notice(format!(
-                "Subagent {} starts without MCP server '{}', which {}.",
-                child.label(),
-                failure.server,
-                failure.reason
-            ));
+            self.notice(
+                child,
+                format!(
+                    "Subagent {} starts without MCP server '{}', which {}.",
+                    child.label(),
+                    failure.server,
+                    failure.reason
+                ),
+            );
             mcp.leave_out(&[failure.server]);
         }
         let (model, notice) = self.model_for(spec);
         if let Some(notice) = notice {
-            self.notice(notice);
+            self.notice(child, notice);
         }
         let mut request = self.base.clone();
         request.sandbox_mode = sandbox_mode(spec.sandbox);
@@ -210,52 +236,38 @@ impl SubagentLauncher for ChildLauncher {
         Ok(request.with_permission_prompter(Arc::new(ChildPrompter {
             signals: self.signals.clone(),
             who,
+            subagent: PromptSubagent {
+                label: child.label(),
+                parent: self.parent.clone(),
+            },
         })))
     }
 
     fn on_event(&self, child: &SubagentChild, event: AgentEvent) {
-        match event {
-            AgentEvent::Warning { message } => {
-                self.notice(format!("Subagent {}: {message}", child.label()));
-            }
-            AgentEvent::McpServerStatus {
-                server_name,
-                state: McpServerState::Failed,
-                message,
-            } => self.notice(format!(
-                "Subagent {} couldn't start MCP server '{server_name}': {}",
-                child.label(),
-                start_failure_reason(message.as_deref())
-            )),
-            // What else children do is theirs to show (BRUK-113).
-            _ => {}
-        }
+        self.signal(ChildSignal::Event {
+            child_id: child.id.clone(),
+            event,
+        });
     }
 
     fn on_change(&self, child: &SubagentChild, change: ChildChange<'_>) {
-        let label = child.label();
-        match change {
-            ChildChange::Queued { running } => self.notice(format!(
-                "Queued subagent {label}: {running} are already running, the most this chat runs at once."
-            )),
-            ChildChange::Started => self.notice(format!(
-                "Started subagent {label}: \u{201c}{}\u{201d}",
-                excerpt(&self.redactor.redact(&child.task))
-            )),
-            ChildChange::Finished(report) => {
-                let said = excerpt(&report.text);
-                self.notice(match report.outcome {
-                    ChildOutcome::Finished => format!("Subagent {label} finished."),
-                    ChildOutcome::Stopped => format!("Subagent {label} was stopped."),
-                    ChildOutcome::Failed | ChildOutcome::Refused => {
-                        format!("Subagent {label} {}: {said}", report.outcome.label())
-                    }
-                });
-                if let Some(usage) = &report.usage {
-                    let _ = self.signals.send(Signal::ChildUsed(usage.clone()));
-                }
-            }
-        }
+        self.signal(match change {
+            ChildChange::Delegated { queued, .. } => ChildSignal::Delegated {
+                child: child.clone(),
+                queued,
+            },
+            ChildChange::Started => ChildSignal::Started {
+                child_id: child.id.clone(),
+            },
+            ChildChange::Finished(report) => ChildSignal::Finished {
+                child: child.clone(),
+                report: report.clone(),
+            },
+        });
+    }
+
+    fn on_wait(&self, wait: &SubagentWait) {
+        self.signal(ChildSignal::Waited(wait.clone()));
     }
 }
 
@@ -282,6 +294,10 @@ fn chat_children(
     let launcher = Arc::new(ChildLauncher {
         signals: signals.clone(),
         agent_label: request.provider.label(),
+        parent: bundle
+            .agent
+            .as_ref()
+            .map_or_else(|| request.provider.label(), |agent| agent.name.clone()),
         base: base.clone(),
         models: ChildModels::new(bundle.model.clone()),
         agent: agent.clone(),
@@ -434,6 +450,197 @@ struct RunningTool {
     diffs: Vec<FileDiff>,
 }
 
+impl RunningTool {
+    fn is_done(&self) -> bool {
+        matches!(
+            self.status,
+            ToolCallStatus::Completed | ToolCallStatus::Failed
+        )
+    }
+
+    /// Takes in an update of the call.
+    fn update(&mut self, update: factory_module_api::agent::ToolCallUpdate) {
+        if let Some(status) = update.status {
+            self.status = status;
+        }
+        if let Some(output) = update.output_text {
+            self.output = Some(output);
+        } else if self.output.is_none()
+            && let Some(raw) = update.raw_output.as_ref().filter(|raw| !raw.is_null())
+        {
+            self.output = Some(match raw {
+                Value::String(text) => text.clone(),
+                other => format_tool_input(other),
+            });
+        }
+        self.diffs.extend(update.diffs);
+    }
+
+    /// What it gave back, for the transcript: the one line it shows folded, and everything.
+    fn result(&self) -> (String, String) {
+        let changes = diff_summary(&self.diffs);
+        let output = match self.output.as_deref().map(str::trim_end) {
+            Some(output) if !output.is_empty() && !changes.is_empty() => {
+                format!("{changes}\n\n{output}")
+            }
+            Some(output) if !output.is_empty() => output.to_owned(),
+            _ => changes.clone(),
+        };
+        let detail = if changes.is_empty() {
+            output.clone()
+        } else {
+            changes
+        };
+        (detail, output)
+    }
+}
+
+/// One of a subagent's tool calls that its run doesn't show yet.
+struct ChildTool {
+    tool: RunningTool,
+    verb: String,
+    target: String,
+    input: String,
+}
+
+impl ChildTool {
+    /// The call as its run shows it: finished, or (`stopped`) cut short when the subagent ended.
+    fn entry(&self, stopped: bool) -> ChatEntry {
+        let (mut detail, output) = self.tool.result();
+        let status = match self.tool.status {
+            ToolCallStatus::Completed => ChatToolStatus::Succeeded,
+            _ => ChatToolStatus::Failed,
+        };
+        if stopped && !self.tool.is_done() && detail.is_empty() {
+            detail = "Stopped before it finished.".to_owned();
+        }
+        ChatEntry::Tool {
+            tool_id: Some(self.tool.id.clone()),
+            verb: self.verb.clone(),
+            target: self.target.clone(),
+            status,
+            detail,
+            input: self.input.clone(),
+            output,
+        }
+    }
+}
+
+/// What one of the chat's subagents' sessions did that its run doesn't show yet (BRUK-113): its
+/// reply and reasoning until each is complete, and its tool calls until each has finished.
+#[derive(Default)]
+struct ChildChatLog {
+    message: String,
+    thought: String,
+    tools: Vec<ChildTool>,
+}
+
+impl ChildChatLog {
+    /// The entries of the child's run that `event` completes.
+    fn on_event(&mut self, event: AgentEvent) -> Vec<ChatEntry> {
+        let mut entries = Vec::new();
+        match event {
+            AgentEvent::MessageChunk { text } => self.message.push_str(&text),
+            AgentEvent::MessageBoundary => entries.extend(self.close_message()),
+            AgentEvent::ThoughtChunk { text } => self.thought.push_str(&text),
+            AgentEvent::ThoughtBoundary => entries.extend(self.close_thought()),
+            AgentEvent::ToolCallStarted(call) => {
+                entries.extend(self.close_blocks());
+                let input = call
+                    .raw_input
+                    .as_ref()
+                    .filter(|input| !input.is_null())
+                    .map(format_tool_input)
+                    .unwrap_or_default();
+                self.tools.retain(|tool| tool.tool.id != call.id);
+                self.tools.push(ChildTool {
+                    verb: tool_verb(call.kind).to_owned(),
+                    target: call.title,
+                    input,
+                    tool: RunningTool {
+                        id: call.id,
+                        status: call.status,
+                        output: None,
+                        diffs: call.diffs,
+                    },
+                });
+                entries.extend(self.take_if_done(self.tools.len() - 1));
+            }
+            AgentEvent::ToolCallUpdated(update) => {
+                if let Some(index) = self.tools.iter().position(|tool| tool.tool.id == update.id) {
+                    self.tools[index].tool.update(update);
+                    entries.extend(self.take_if_done(index));
+                }
+            }
+            AgentEvent::Warning { message } => {
+                entries.extend(self.close_blocks());
+                entries.push(ChatEntry::Notice {
+                    text: message,
+                    tone: ChatNoticeTone::Info,
+                });
+            }
+            AgentEvent::McpServerStatus {
+                server_name,
+                state: McpServerState::Failed,
+                message,
+            } => {
+                entries.extend(self.close_blocks());
+                entries.push(ChatEntry::Notice {
+                    text: format!(
+                        "Couldn't start MCP server '{server_name}': {}",
+                        start_failure_reason(message.as_deref())
+                    ),
+                    tone: ChatNoticeTone::Error,
+                });
+            }
+            // Usage (counted from its report), plans, mode and option changes don't go into its
+            // run.
+            _ => {}
+        }
+        entries
+    }
+
+    fn take_if_done(&mut self, index: usize) -> Option<ChatEntry> {
+        self.tools[index]
+            .tool
+            .is_done()
+            .then(|| self.tools.remove(index).entry(false))
+    }
+
+    fn close_message(&mut self) -> Option<ChatEntry> {
+        let text = std::mem::take(&mut self.message);
+        (!text.trim().is_empty()).then_some(ChatEntry::Assistant {
+            text,
+            streaming: false,
+        })
+    }
+
+    fn close_thought(&mut self) -> Option<ChatEntry> {
+        let text = std::mem::take(&mut self.thought);
+        (!text.trim().is_empty()).then(|| ChatEntry::Reasoning {
+            text: text.trim().to_owned(),
+        })
+    }
+
+    /// Both blocks, ended: its reasoning before the reply it led to.
+    fn close_blocks(&mut self) -> Vec<ChatEntry> {
+        self.close_thought()
+            .into_iter()
+            .chain(self.close_message())
+            .collect()
+    }
+
+    /// What's left once the child has ended: its blocks so far, and tool calls that never
+    /// finished.
+    fn finish(&mut self, stopped: bool) -> Vec<ChatEntry> {
+        let mut entries = self.close_blocks();
+        for tool in std::mem::take(&mut self.tools) {
+            entries.push(tool.entry(stopped));
+        }
+        entries
+    }
+}
+
 /// Turns a session's events, already redacted by the host, into the chat's events.
 struct TurnTranscript<'a> {
     tx: &'a mpsc::Sender<ChatEvent>,
@@ -454,6 +661,9 @@ struct TurnTranscript<'a> {
     agent_tokens: ChatTokenBreakdown,
     /// What each of the turn's subagents used, as it ended.
     children_used: Vec<UsageReport>,
+    /// What each of the turn's subagents' sessions has done that its run doesn't show yet, by
+    /// child id.
+    children: HashMap<String, ChildChatLog>,
 }
 
 impl<'a> TurnTranscript<'a> {
@@ -475,6 +685,7 @@ impl<'a> TurnTranscript<'a> {
             mcp_blocking: Vec::new(),
             agent_tokens: ChatTokenBreakdown::default(),
             children_used: Vec::new(),
+            children: HashMap::new(),
         }
     }
 
@@ -483,8 +694,96 @@ impl<'a> TurnTranscript<'a> {
         match signal {
             Signal::Event(event) => self.on_event(event),
             Signal::Child(event) => self.on_child(event),
-            Signal::ChildUsed(usage) => self.child_used(usage),
+            Signal::Subagent(signal) => self.on_subagent(signal),
             Signal::Done(_) => {}
+        }
+    }
+
+    /// Shows what one of the turn's subagents did (BRUK-113): its run where its start call was,
+    /// what its session does nested in that run, how it ended (counting what it used toward the
+    /// turn), and what each wait returned.
+    fn on_subagent(&mut self, signal: ChildSignal) {
+        match signal {
+            ChildSignal::Delegated { child, queued } => {
+                self.close_blocks();
+                self.children
+                    .insert(child.id.clone(), ChildChatLog::default());
+                let run = SubagentRun::started(
+                    &child.id,
+                    &child.subagent.id,
+                    &child.subagent.name,
+                    self.redactor.redact(&child.task),
+                    queued,
+                );
+                self.send(ChatEvent::SubagentStarted { run });
+            }
+            ChildSignal::Started { child_id } => {
+                self.send(ChatEvent::SubagentRunning { child_id });
+            }
+            ChildSignal::Event { child_id, event } => {
+                let entries = self
+                    .children
+                    .entry(child_id.clone())
+                    .or_default()
+                    .on_event(event);
+                for entry in entries {
+                    self.send(ChatEvent::SubagentEntry {
+                        child_id: child_id.clone(),
+                        entry,
+                    });
+                }
+            }
+            ChildSignal::Notice { child_id, message } => {
+                let mut entries = self
+                    .children
+                    .entry(child_id.clone())
+                    .or_default()
+                    .close_blocks();
+                entries.push(ChatEntry::Notice {
+                    text: message,
+                    tone: ChatNoticeTone::Info,
+                });
+                for entry in entries {
+                    self.send(ChatEvent::SubagentEntry {
+                        child_id: child_id.clone(),
+                        entry,
+                    });
+                }
+            }
+            ChildSignal::Finished { child, report } => {
+                if let Some(mut log) = self.children.remove(&child.id) {
+                    for entry in log.finish(report.outcome == ChildOutcome::Stopped) {
+                        self.send(ChatEvent::SubagentEntry {
+                            child_id: child.id.clone(),
+                            entry,
+                        });
+                    }
+                }
+                let usage = report.usage.as_ref();
+                let cost_micros = usage.and_then(|usage| usage.cost_micros).unwrap_or(0);
+                let end = SubagentEnd {
+                    status: report.outcome.status(),
+                    report: self.redactor.redact(&report.text),
+                    duration_ms: report
+                        .duration
+                        .map(|ran| u64::try_from(ran.as_millis()).unwrap_or(u64::MAX)),
+                    tokens: usage.map_or(0, UsageReport::total_tokens),
+                    cost_micros,
+                    cost_is_estimate: cost_micros > 0
+                        && usage.is_some_and(|usage| usage.cost_is_estimate),
+                };
+                self.send(ChatEvent::SubagentFinished {
+                    child_id: child.id.clone(),
+                    end,
+                });
+                if let Some(usage) = report.usage {
+                    self.child_used(usage);
+                }
+            }
+            ChildSignal::Waited(wait) => {
+                self.close_blocks();
+                self.send(ChatEvent::SubagentWaited(wait));
+            }
         }
     }
 
@@ -568,6 +867,11 @@ impl<'a> TurnTranscript<'a> {
             AgentEvent::ThoughtBoundary => self.close_thought(),
             AgentEvent::ToolCallStarted(call) => {
                 self.close_blocks();
+                // The chat's calls of Bruk's subagent tools show from Bruk's own record of them:
+                // each child's run, and each wait.
+                if is_subagent_tool_call(&call) {
+                    return;
+                }
                 let input = call
                     .raw_input
                     .as_ref()
@@ -593,21 +897,7 @@ impl<'a> TurnTranscript<'a> {
                 let Some(index) = self.tools.iter().position(|tool| tool.id == update.id) else {
                     return;
                 };
-                let tool = &mut self.tools[index];
-                if let Some(status) = update.status {
-                    tool.status = status;
-                }
-                if let Some(output) = update.output_text {
-                    tool.output = Some(output);
-                } else if tool.output.is_none()
-                    && let Some(raw) = update.raw_output.as_ref().filter(|raw| !raw.is_null())
-                {
-                    tool.output = Some(match raw {
-                        Value::String(text) => text.clone(),
-                        other => format_tool_input(other),
-                    });
-                }
-                tool.diffs.extend(update.diffs);
+                self.tools[index].update(update);
                 self.finish_if_done(index);
             }
             AgentEvent::McpServerStatus {
@@ -645,26 +935,11 @@ impl<'a> TurnTranscript<'a> {
     }
 
     fn finish_if_done(&mut self, index: usize) {
-        if !matches!(
-            self.tools[index].status,
-            ToolCallStatus::Completed | ToolCallStatus::Failed
-        ) {
+        if !self.tools[index].is_done() {
             return;
         }
         let tool = self.tools.remove(index);
-        let changes = diff_summary(&tool.diffs);
-        let output = match tool.output.as_deref().map(str::trim_end) {
-            Some(output) if !output.is_empty() && !changes.is_empty() => {
-                format!("{changes}\n\n{output}")
-            }
-            Some(output) if !output.is_empty() => output.to_owned(),
-            _ => changes.clone(),
-        };
-        let detail = if changes.is_empty() {
-            output.clone()
-        } else {
-            changes
-        };
+        let (detail, output) = tool.result();
         self.send(ChatEvent::ToolFinished {
             tool_id: Some(tool.id),
             success: tool.status == ToolCallStatus::Completed,

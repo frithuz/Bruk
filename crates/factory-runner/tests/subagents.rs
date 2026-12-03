@@ -35,18 +35,22 @@ use factory_module_api::{
     },
     services::ProcessSpec,
 };
+use factory_modules::PromptSubagent;
 use factory_modules::{McpRelay, ModuleHost, ModuleHostConfig, ModuleHostSlot, PermissionAnswer};
 use factory_runner::{
     AgentModules, RunAccess, RunControlHandle, RunnerEvent, SubagentSettings, WorkflowRunRequest,
-    spawn_workflow_run,
+    apply_runner_event_to_view_data, spawn_workflow_run,
 };
-use factory_types::{IssueSourceAuthMode, ProjectSandboxMode};
+use factory_types::{IssueSourceAuthMode, ProjectSandboxMode, SubagentStatus, SubagentWait};
 use factory_workflows::{
     definitions::{
         AgentTaskStepDef, BRUK_CONFIG_DIR, BrukCatalog, DefinitionOrigin, WorkflowDef,
         WorkflowNodeDef, WorkflowTriggersDef,
     },
-    workflow_run::{RunExecutionState, RunStepStatus, StepTranscriptEntry},
+    workflow_run::{
+        RunExecutionState, RunStepDetail, RunStepStatus, StepSubagentRun, StepTranscriptEntry,
+        WorkflowRunViewData,
+    },
 };
 use serde_json::{Map, Value, json};
 
@@ -461,14 +465,40 @@ fn step_finished(events: &[RunnerEvent]) -> (RunStepStatus, String, u64) {
         .unwrap()
 }
 
-fn notices(events: &[RunnerEvent]) -> Vec<String> {
-    events
+/// The step as the run view shows it once every event has been applied, as the app applies them.
+fn shown_step(events: &[RunnerEvent]) -> RunStepDetail {
+    let mut view = WorkflowRunViewData::empty("repo", "Lead");
+    for event in events {
+        apply_runner_event_to_view_data(&mut view, event, 0);
+    }
+    view.steps[0].clone()
+}
+
+/// The run of child `id` in the step's transcript.
+fn subagent_run(step: &RunStepDetail, id: &str) -> StepSubagentRun {
+    step.subagents()
+        .find(|run| run.child_id == id)
+        .unwrap_or_else(|| panic!("no run of {id}: {:#?}", step.transcript))
+        .clone()
+}
+
+/// The notices in a subagent's run.
+fn run_notices(run: &StepSubagentRun) -> Vec<String> {
+    run.entries
         .iter()
-        .filter_map(|event| match event {
-            RunnerEvent::TranscriptAppended {
-                entry: StepTranscriptEntry::Notice { message },
-                ..
-            } => Some(message.clone()),
+        .filter_map(|entry| match entry {
+            StepTranscriptEntry::Notice { message } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The waits in the step's transcript.
+fn waits(step: &RunStepDetail) -> Vec<SubagentWait> {
+    step.transcript
+        .iter()
+        .filter_map(|entry| match entry {
+            StepTranscriptEntry::SubagentWait { wait } => Some(wait.clone()),
             _ => None,
         })
         .collect()
@@ -549,7 +579,7 @@ fn child_usage() -> Value {
 #[test]
 fn a_step_hands_work_to_its_subagents_and_gets_their_reports() {
     for agent in AGENTS {
-        let f = fixture(agent, |turn| {
+        let f = fixture(agent, move |turn| {
             if turn.prompt_text() != STEP_PROMPT {
                 let reply = format!("done: {}", turn.prompt_text());
                 turn.message(&reply);
@@ -561,6 +591,19 @@ fn a_step_hands_work_to_its_subagents_and_gets_their_reports() {
                 .iter()
                 .map(|tool| tool["name"].as_str().unwrap_or_default().to_owned())
                 .collect();
+            turn.message("Handing it out.");
+            // The agent shows its call of the start tool, as each agent names it.
+            let title = match agent {
+                Agent::Claude => "bruk: delegate_to_helper",
+                Agent::Codex => "mcp.bruk.delegate_to_helper",
+                Agent::Antigravity => "bruk_delegate_to_helper",
+            };
+            turn.tool_call(json!({
+                "toolCallId": "start-1", "title": title, "kind": "other", "status": "completed",
+            }));
+            // An agent announces a call before it makes it; the call comes through another
+            // process (the relay), so give the announcement its head start.
+            thread::sleep(Duration::from_millis(100));
             let ids = vec![
                 delegate(&server, "delegate_to_helper", "Count the files."),
                 delegate(&server, "delegate_to_scout", "Look around."),
@@ -586,17 +629,57 @@ fn a_step_hands_work_to_its_subagents_and_gets_their_reports() {
             reply.contains("## Report from `scout-1` (Scout, finished)\n\ndone: Look around."),
             "{agent:?} {reply}"
         );
-        let notices = notices(&events);
-        for expected in [
-            "Started subagent Helper (helper-1): \u{201c}Count the files.\u{201d}",
-            "Subagent Helper (helper-1) finished.",
-            "Subagent Scout (scout-1) finished.",
-        ] {
-            assert!(
-                notices.iter().any(|n| n == expected),
-                "{agent:?} {notices:#?}"
-            );
-        }
+        // Each child's run shows where its start call was, after what the step's agent said
+        // before it, with what it did and its report from Bruk's own record.
+        let step = shown_step(&events);
+        let helper = subagent_run(&step, "helper-1");
+        assert_eq!(helper.name, "Helper", "{agent:?}");
+        assert_eq!(helper.task, "Count the files.", "{agent:?}");
+        assert_eq!(helper.status, SubagentStatus::Finished, "{agent:?}");
+        assert_eq!(helper.report, "done: Count the files.", "{agent:?}");
+        assert_eq!(helper.tokens, CHILD_TOKENS, "{agent:?}");
+        assert!(helper.duration_ms.is_some(), "{agent:?}");
+        assert!(
+            helper.entries.iter().any(|entry| matches!(
+                entry,
+                StepTranscriptEntry::AgentTurn { body, .. } if body == "done: Count the files."
+            )),
+            "{agent:?} {:#?}",
+            helper.entries
+        );
+        let scout = subagent_run(&step, "scout-1");
+        assert_eq!(scout.report, "done: Look around.", "{agent:?}");
+        let first_run = step
+            .transcript
+            .iter()
+            .position(|entry| matches!(entry, StepTranscriptEntry::Subagent { .. }))
+            .unwrap();
+        assert!(
+            matches!(
+                &step.transcript[first_run - 1],
+                StepTranscriptEntry::AgentTurn { body, .. } if body == "Handing it out."
+            ),
+            "{agent:?} {:#?}",
+            step.transcript
+        );
+        // The agent's own showing of its call of Bruk's tool is left out.
+        assert!(
+            !step.transcript.iter().any(|entry| matches!(
+                entry,
+                StepTranscriptEntry::ToolCall { target, .. } if target.contains("delegate_to")
+            )),
+            "{agent:?} {:#?}",
+            step.transcript
+        );
+        // Each wait says what it returned and what was still to come.
+        let waits = waits(&step);
+        let reported: Vec<String> = waits
+            .iter()
+            .flat_map(|wait| wait.reported.iter().map(|child| child.child_id.clone()))
+            .collect();
+        assert_eq!(reported.len(), 2, "{agent:?} {waits:#?}");
+        assert!(reported.contains(&"helper-1".to_owned()), "{agent:?}");
+        assert!(reported.contains(&"scout-1".to_owned()), "{agent:?}");
         // What the children used counts toward the step, and is kept per subagent.
         let (_, _, tokens) = step_finished(&events);
         assert_eq!(tokens, STEP_TOKENS + 2 * CHILD_TOKENS, "{agent:?}");
@@ -739,11 +822,38 @@ fn children_beyond_the_limit_queue_and_the_workflow_project_and_app_settings_app
                     "{agent:?} {reply}"
                 );
             }
-            let queued = notices(&events)
+            // The runs past the limit start queued, and every one ends finished.
+            let queued = events
                 .iter()
-                .filter(|n| n.starts_with("Queued subagent Helper"))
+                .filter(|event| {
+                    matches!(
+                        event,
+                        RunnerEvent::TranscriptAppended {
+                            entry: StepTranscriptEntry::Subagent { run },
+                            ..
+                        } if run.status == SubagentStatus::Queued
+                    )
+                })
                 .count();
             assert_eq!(queued, 3 - expected as usize, "{agent:?} {expected}");
+            let step = shown_step(&events);
+            assert!(
+                step.subagents()
+                    .all(|run| run.status == SubagentStatus::Finished),
+                "{agent:?} {:#?}",
+                step.transcript
+            );
+            if expected == 1 {
+                // A wait listed a queued one as still to come: with one at once, the third still
+                // waits when the first has finished.
+                assert!(
+                    waits(&step).iter().any(|wait| wait
+                        .still_running
+                        .iter()
+                        .any(|child| child.status == SubagentStatus::Queued)),
+                    "{agent:?} {expected}"
+                );
+            }
         }
     }
 }
@@ -820,6 +930,14 @@ fn a_childs_tool_lists_and_mode_apply_and_its_questions_reach_the_inbox_naming_i
             } = event
             {
                 asked.push((step_title.clone(), prompt.agent.clone(), prompt.question()));
+                assert_eq!(
+                    prompt.subagent,
+                    Some(PromptSubagent {
+                        label: "Scout (scout-1)".to_owned(),
+                        parent: "Lead".to_owned(),
+                    }),
+                    "{agent:?}"
+                );
                 assert!(host.answer_permission(&prompt.id, PermissionAnswer::Deny));
             }
         });
@@ -846,13 +964,19 @@ fn a_childs_tool_lists_and_mode_apply_and_its_questions_reach_the_inbox_naming_i
             )],
             "{agent:?}"
         );
-        // The refusals and the question show in the step's transcript, naming the subagent.
-        let notices = notices(&events);
+        // The refusals and the question show in the subagents' runs.
+        let step = shown_step(&events);
+        let helper = run_notices(&subagent_run(&step, "helper-1"));
         assert!(
-            notices
-                .iter()
-                .any(|n| n.starts_with("Subagent Helper (helper-1): Bruk refused")),
-            "{agent:?} {notices:#?}"
+            helper.iter().any(|n| n.starts_with("Bruk refused")),
+            "{agent:?} {helper:#?}"
+        );
+        let scout = run_notices(&subagent_run(&step, "scout-1"));
+        assert!(
+            scout.iter().any(|n| n.starts_with(&format!(
+                "Allow {parent}'s subagent Scout (scout-1) to run a command outside its sandbox? It waits in the Inbox"
+            ))),
+            "{agent:?} {scout:#?}"
         );
     }
 }
@@ -946,10 +1070,13 @@ fn stop_ends_the_child_before_its_parent_and_children_have_no_bruk_tools() {
             child_closed < step_cancelled,
             "{agent:?}: child closed at {child_closed}, step cancelled at {step_cancelled}"
         );
-        assert!(
-            notices(&events).contains(&"Subagent Helper (helper-1) was stopped.".to_owned()),
+        let helper = subagent_run(&shown_step(&events), "helper-1");
+        assert_eq!(helper.status, SubagentStatus::Stopped, "{agent:?}");
+        assert_eq!(
+            helper.report, "Helper was stopped before it finished.",
             "{agent:?}"
         );
+        assert_eq!(helper.tokens, CHILD_TOKENS, "{agent:?}");
     }
 }
 

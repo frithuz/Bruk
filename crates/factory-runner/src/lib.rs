@@ -40,7 +40,8 @@ use factory_secrets::{
 use factory_types::{
     AgentProviderId, ChildCommand, ChildError, ChildOutput, DiffFileChange, ExitField,
     ExitOperator, IssueSourceAuthMode, LoopExhaustedAction, LoopRepeatMode, ProjectId,
-    ProjectSandboxMode, ProviderLabel, cents_to_micros, format_cost_micros, format_dollars_cents,
+    ProjectSandboxMode, ProviderLabel, SubagentEnd, SubagentStatus, cents_to_micros,
+    format_cost_micros, format_dollars_cents,
 };
 use factory_workflows::{
     definitions::{
@@ -576,8 +577,23 @@ pub enum RunnerEvent {
         prompt_id: String,
         how: PromptSettled,
     },
-    /// A subagent the step's agent started has ended (also said in the step's transcript). What
-    /// it used is in the step's `StepFinished` too; this keeps it per subagent.
+    /// A queued subagent of the step's agent started running (BRUK-113). Its run was put in the
+    /// step's transcript, where its start call was, with a [`StepTranscriptEntry::Subagent`].
+    SubagentRunning {
+        step_index: usize,
+        child_id: String,
+    },
+    /// A subagent of the step's agent did something: one of its replies, tool calls or notices,
+    /// for its run in the step's transcript (BRUK-113).
+    SubagentTranscriptAppended {
+        step_index: usize,
+        /// The child's own id (`reviewer-1`).
+        child_id: String,
+        entry: StepTranscriptEntry,
+    },
+    /// A subagent the step's agent started has ended, with its report from Bruk's record of it.
+    /// What it used is in the step's `StepFinished` too; this keeps it per subagent, and counts
+    /// toward the step's totals while it runs.
     SubagentFinished {
         step_index: usize,
         /// Its Bruk agent's id (`reviewer`).
@@ -587,6 +603,10 @@ pub enum RunnerEvent {
         /// The child's own id (`reviewer-1`).
         child_id: String,
         outcome: ChildOutcome,
+        /// What it reported, redacted: its final reply, or why it has none.
+        report: String,
+        /// How long it ran; `None` for one that never started.
+        duration_ms: Option<u64>,
         tokens_used: u64,
         /// In millionths of a dollar.
         cost_micros: u64,
@@ -3853,6 +3873,7 @@ pub fn apply_runner_event_to_view_data(
                         exit_when: None,
                         elapsed: "0:00".to_owned(),
                         tokens: "0 tok".to_owned(),
+                        ..StepProgressInfo::default()
                     },
                     inputs: Vec::new(),
                     outputs: Vec::new(),
@@ -3889,6 +3910,7 @@ pub fn apply_runner_event_to_view_data(
                         exit_when: None,
                         elapsed: "0:00".to_owned(),
                         tokens: "0 tok".to_owned(),
+                        ..StepProgressInfo::default()
                     },
                     inputs: Vec::new(),
                     outputs: Vec::new(),
@@ -3919,6 +3941,65 @@ pub fn apply_runner_event_to_view_data(
                 step.transcript.push(entry.clone());
             }
         }
+        RunnerEvent::SubagentRunning {
+            step_index,
+            child_id,
+        } => {
+            if let Some(run) = view
+                .steps
+                .get_mut(*step_index)
+                .and_then(|step| step.subagent_mut(child_id))
+                && run.status == SubagentStatus::Queued
+            {
+                run.status = SubagentStatus::Running;
+            }
+        }
+        RunnerEvent::SubagentTranscriptAppended {
+            step_index,
+            child_id,
+            entry,
+        } => {
+            if let Some(run) = view
+                .steps
+                .get_mut(*step_index)
+                .and_then(|step| step.subagent_mut(child_id))
+            {
+                run.entries.push(entry.clone());
+            }
+        }
+        RunnerEvent::SubagentFinished {
+            step_index,
+            child_id,
+            outcome,
+            report,
+            duration_ms,
+            tokens_used,
+            cost_micros,
+            cost_is_estimate,
+            ..
+        } => {
+            if let Some(step) = view.steps.get_mut(*step_index) {
+                if let Some(run) = step.subagent_mut(child_id) {
+                    run.finish(&SubagentEnd {
+                        status: outcome.status(),
+                        report: report.clone(),
+                        duration_ms: *duration_ms,
+                        tokens: *tokens_used,
+                        cost_micros: *cost_micros,
+                        cost_is_estimate: *cost_is_estimate,
+                    });
+                }
+                // The step's totals count its subagents as they end; its own turn adds to them
+                // once it's over.
+                let progress = &mut step.progress;
+                progress.tokens_used = progress.tokens_used.saturating_add(*tokens_used);
+                progress.cost_micros = progress.cost_micros.saturating_add(*cost_micros);
+                progress.cost_is_estimate |= *cost_is_estimate && *cost_micros > 0;
+                if progress.tokens_used > 0 {
+                    progress.tokens = format!("{} tok", progress.tokens_used);
+                }
+            }
+        }
         RunnerEvent::StepFinished {
             step_index,
             status,
@@ -3935,6 +4016,12 @@ pub fn apply_runner_event_to_view_data(
                 if *tokens_used > 0 {
                     step.progress.tokens = format!("{tokens_used} tok");
                 }
+                // Everything the step used, its subagents' included.
+                step.progress.tokens_used = *tokens_used;
+                step.progress.cost_micros = *cost_micros;
+                step.progress.cost_is_estimate = *cost_is_estimate && *cost_micros > 0;
+                // A subagent still marked as running or queued didn't get to say how it ended.
+                step.settle_subagents();
                 if !output_preview.is_empty() && step.outputs.is_empty() {
                     step.outputs.push(StepOutputChip {
                         name: "output".to_owned(),
@@ -3953,8 +4040,7 @@ pub fn apply_runner_event_to_view_data(
         RunnerEvent::McpProblem { .. }
         | RunnerEvent::SecretProblem { .. }
         | RunnerEvent::McpServerFailed { .. }
-        | RunnerEvent::McpServersReady { .. }
-        | RunnerEvent::SubagentFinished { .. } => {}
+        | RunnerEvent::McpServersReady { .. } => {}
         RunnerEvent::McpServersBlocked { step_index, .. } => {
             view.execution_state = RunExecutionState::Paused;
             if let Some(step) = view.steps.get_mut(*step_index) {
@@ -4135,6 +4221,113 @@ mod tests {
     };
     use factory_types::LoopWaitBetween;
     use factory_workflows::definitions::{ApprovalGateStepDef, WorkflowTriggersDef};
+
+    /// A subagent's run goes where its start call was, takes its entries as they come, says when a
+    /// queued one starts and how each ended, and counts toward the step's totals as it ends, until
+    /// the step's own total (its subagents' included) replaces them (BRUK-113).
+    #[test]
+    fn subagent_events_build_their_runs_and_count_toward_the_step_as_they_end() {
+        use factory_types::SubagentRun;
+        let mut view = WorkflowRunViewData::empty("api", "Delegate");
+        let apply = |view: &mut WorkflowRunViewData, event: RunnerEvent| {
+            apply_runner_event_to_view_data(view, &event, 0);
+        };
+        apply(
+            &mut view,
+            RunnerEvent::StepStarted {
+                step_index: 0,
+                step_id: "lead".to_owned(),
+                title: "Lead the work".to_owned(),
+                actor_badge: "Claude".to_owned(),
+                attempt: None,
+                max_attempts: None,
+                agent_info: Box::default(),
+                git_info: Box::default(),
+            },
+        );
+        for (id, queued) in [("helper-1", false), ("helper-2", true)] {
+            apply(
+                &mut view,
+                RunnerEvent::TranscriptAppended {
+                    step_index: 0,
+                    entry: StepTranscriptEntry::Subagent {
+                        run: SubagentRun::started(id, "helper", "Helper", "A part.", queued),
+                    },
+                },
+            );
+        }
+        apply(
+            &mut view,
+            RunnerEvent::SubagentTranscriptAppended {
+                step_index: 0,
+                child_id: "helper-1".to_owned(),
+                entry: StepTranscriptEntry::Notice {
+                    message: "Bruk refused something.".to_owned(),
+                },
+            },
+        );
+        let finished = |id: &str, tokens: u64| RunnerEvent::SubagentFinished {
+            step_index: 0,
+            subagent_id: "helper".to_owned(),
+            subagent_name: "Helper".to_owned(),
+            child_id: id.to_owned(),
+            outcome: ChildOutcome::Finished,
+            report: format!("{id} done."),
+            duration_ms: Some(1_500),
+            tokens_used: tokens,
+            cost_micros: 10_000,
+            cost_is_estimate: true,
+        };
+        apply(&mut view, finished("helper-1", 110));
+        apply(
+            &mut view,
+            RunnerEvent::SubagentRunning {
+                step_index: 0,
+                child_id: "helper-2".to_owned(),
+            },
+        );
+        let step = &view.steps[0];
+        let helper = step.subagents().next().unwrap();
+        assert_eq!(helper.status, SubagentStatus::Finished);
+        assert_eq!(helper.report, "helper-1 done.");
+        assert_eq!(helper.entries.len(), 1);
+        assert_eq!(
+            helper.status_line(),
+            "finished \u{b7} 0:01 \u{b7} 110 tok \u{b7} ~$0.01"
+        );
+        assert_eq!(
+            step.subagents().nth(1).unwrap().status,
+            SubagentStatus::Running
+        );
+        // The step counts what its subagents used as they end.
+        assert_eq!(step.progress.tokens_used, 110);
+        assert_eq!(step.progress.tokens, "110 tok");
+        assert_eq!(step.progress.cost_micros, 10_000);
+        assert!(step.progress.cost_is_estimate);
+
+        // Once the step is over, its total stands, and a subagent that never said how it ended is
+        // stopped.
+        apply(
+            &mut view,
+            RunnerEvent::StepFinished {
+                step_index: 0,
+                status: RunStepStatus::Stopped,
+                duration_ms: 3_000,
+                output_preview: String::new(),
+                tokens_used: 1_160,
+                cost_micros: 40_000,
+                cost_is_estimate: false,
+            },
+        );
+        let step = &view.steps[0];
+        assert_eq!(step.progress.tokens_used, 1_160);
+        assert_eq!(step.progress.tokens, "1160 tok");
+        assert_eq!(step.progress.cost_micros, 40_000);
+        assert_eq!(
+            step.subagents().nth(1).unwrap().status,
+            SubagentStatus::Stopped
+        );
+    }
 
     #[test]
     fn gate_decision_made_before_wait_starts_is_not_lost() {

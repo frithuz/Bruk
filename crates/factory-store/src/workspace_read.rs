@@ -311,6 +311,16 @@ fn output_entry(entry: &StepTranscriptEntry) -> Option<StepOutputEntry> {
         StepTranscriptEntry::Notice { message } => StepOutputEntry::Notice {
             message: message.clone(),
         },
+        // A subagent's run reads as a call of it, with its report as what it gave back.
+        StepTranscriptEntry::Subagent { run } => StepOutputEntry::ToolCall {
+            verb: "Subagent".to_owned(),
+            target: run.label(),
+            status: run.status_line(),
+            output: run.report.lines().map(str::to_owned).collect(),
+        },
+        StepTranscriptEntry::SubagentWait { wait } => StepOutputEntry::Notice {
+            message: format!("Waited for subagents: {}", wait.headline()),
+        },
         #[allow(unreachable_patterns)]
         _ => return None,
     })
