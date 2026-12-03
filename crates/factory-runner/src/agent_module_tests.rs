@@ -3447,3 +3447,131 @@ fn a_stopped_run_whose_turn_finds_its_agent_signed_out_is_stopped() {
             .any(|event| matches!(event, RunnerEvent::RunHeld { .. }))
     );
 }
+
+// ---- Read-only steps on an agent that doesn't enforce read-only (BRUK-131) ------------------
+
+/// What Antigravity's module declares: it doesn't keep a read-only step read-only itself.
+fn read_only_unenforced() -> AgentCapabilities {
+    AgentCapabilities::new()
+        .with_cancel(true)
+        .with_mcp_stdio(true)
+}
+
+/// The step's working directory, as its session was opened in.
+fn session_dir(turn: &Turn<'_>) -> PathBuf {
+    lock(&turn.rec.starts).last().unwrap().working_dir.clone()
+}
+
+/// Bruk checks a read-only step's workspace after its turn, however it ended, and puts back what
+/// changed: a turn that fails says what Bruk put back in the step's transcript too.
+#[test]
+fn a_read_only_step_whose_turn_fails_still_shows_what_bruk_put_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        fs::write(session_dir(turn).join("README.md"), "vandalised\n").unwrap();
+        Err(AgentError::other("the model is overloaded"))
+    });
+    let (host, _rec) = fake_host(temp.path(), read_only_unenforced(), script);
+    let req = module_request(
+        &repo,
+        vec![agent_step("review", Some("reviewer"), "Review it", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |_, _| {});
+
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Failed);
+    assert!(error.unwrap().contains("overloaded"));
+    assert_eq!(
+        fs::read_to_string(repo.join("README.md")).unwrap(),
+        "hello\n"
+    );
+    let notes = notices(&events, 0);
+    assert!(
+        notes.iter().any(|note| note
+            == "The agent changed the workspace in a read-only step (README.md); Bruk put the files back."),
+        "{notes:?}"
+    );
+    assert!(
+        notes.iter().any(|note| note.contains("overloaded")),
+        "{notes:?}"
+    );
+}
+
+/// A read-only step whose agent checks out another branch, which Bruk doesn't undo, holds the run
+/// at it, frozen, saying what moved, rather than going on in the wrong checkout.
+#[test]
+fn a_read_only_step_that_checks_out_another_branch_holds_the_run_at_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        let dir = session_dir(turn);
+        git(&dir, &["checkout", "--quiet", "-b", "elsewhere"]);
+        fs::write(dir.join("README.md"), "changed on the way\n").unwrap();
+        turn.send(AgentEvent::message("Looked around."));
+        turn.send(AgentEvent::MessageBoundary);
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, _rec) = fake_host(temp.path(), read_only_unenforced(), script);
+    let req = module_request(
+        &repo,
+        vec![
+            agent_step("review", Some("reviewer"), "Review it", &[]),
+            shell("after", "echo after > after.txt"),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let mut view = WorkflowRunViewData::empty("repo", "Work");
+    let events = run_with(req, |_, event| {
+        apply_runner_event_to_view_data(&mut view, event, 500)
+    });
+
+    let (status, ..) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Frozen);
+    let report = held(&events);
+    assert_eq!(
+        report.moved.as_deref(),
+        Some("checked out `elsewhere` in place of `main`")
+    );
+    assert_eq!(
+        report.before,
+        HeldStep {
+            index: 0,
+            title: "Step review".to_owned()
+        }
+    );
+    assert_eq!(
+        report.hold.cause,
+        "Claude checked out `elsewhere` in place of `main` in a read-only step"
+    );
+    assert_eq!(report.state(), RunExecutionState::Frozen);
+    // Going on runs the step again.
+    assert_eq!(report.resume.unwrap().next_step_index, 0);
+    assert_eq!(step_finished(&events, 0).0, RunStepStatus::Failed);
+    assert_eq!(started_steps(&events), [0]);
+    assert!(!repo.join("after.txt").exists());
+    // The file is put back, the branch left as it is.
+    assert_eq!(
+        fs::read_to_string(repo.join("README.md")).unwrap(),
+        "hello\n"
+    );
+    let notes = notices(&events, 0);
+    assert!(
+        notes.iter().any(|note| note
+            == "The agent changed the workspace in a read-only step (README.md); it also checked out `elsewhere` in place of `main`, which Bruk left as it is."),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.starts_with("Claude checked out `elsewhere`")
+                && note.contains("Retry Step")),
+        "{notes:?}"
+    );
+    assert_eq!(view.status_pill_label(), "Frozen \u{b7} step 1 of 2");
+}

@@ -907,6 +907,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                     resume: report.resume,
                                     quiet_secs: report.quiet.map(|quiet| quiet.as_secs()),
                                     signed_out: report.signed_out,
+                                    moved: report.moved,
                                 },
                             });
                         if record_is_ours

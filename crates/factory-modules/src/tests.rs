@@ -17,10 +17,10 @@ use factory_module_api::{
     ModuleError, ModuleId, ModuleManifest, ModuleSettingsHandler,
     agent::{
         AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
-        AgentSessionCallbacks, AgentStatus, AuthStatus, InstallStatus, McpServerTransport,
-        PermissionDecision, PermissionOption, PermissionOptionKind, PermissionRequest,
-        PromptOutcome, PromptRequest, SandboxMode, SessionStartRequest, StopReason, ToolKind,
-        UsageReport, UsageScope, WorkspaceSideEffects,
+        AgentSessionCallbacks, AgentStatus, AuthStatus, FileLocation, InstallStatus,
+        McpServerTransport, PermissionDecision, PermissionOption, PermissionOptionKind,
+        PermissionRequest, PromptOutcome, PromptRequest, SandboxMode, SessionStartRequest,
+        StopReason, ToolCall, ToolKind, UsageReport, UsageScope, WorkspaceSideEffects,
     },
     definitions::DefinitionBundle,
     services::{PipedProcess, ProcessEnvMode, ProcessSpec, SettingsScope},
@@ -1915,6 +1915,100 @@ fn read_only_turns_of_agents_that_dont_enforce_it_are_checked_and_reverted() {
     ));
 }
 
+/// A read-only repository for the fake agent, which doesn't enforce read-only: `README.md`
+/// committed, and `build/` ignored, with `build/out.txt` in it.
+fn read_only_repo(f: &Fixture) -> (PathBuf, HostSession) {
+    let repo = f.home.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+    std::fs::write(repo.join(".gitignore"), "build/\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "--quiet", "-m", "ignore build"]);
+    std::fs::create_dir(repo.join("build")).unwrap();
+    std::fs::write(repo.join("build/out.txt"), "built\n").unwrap();
+    let (session, _) = open(
+        f,
+        SessionRequest::new(
+            AgentProviderId::from_static("fake"),
+            &repo,
+            SandboxMode::ReadOnly,
+        ),
+    );
+    (repo, session)
+}
+
+#[test]
+fn read_only_turns_put_back_the_ignored_files_their_tool_calls_name_and_undo_their_commits() {
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        let dir = turn.working_dir;
+        // A tool call names the ignored file before the agent writes it.
+        turn.callbacks.on_event(AgentEvent::ToolCallStarted(
+            ToolCall::new("t1", "Write build/out.txt", ToolKind::Edit)
+                .with_location(FileLocation::new("build/out.txt")),
+        ));
+        std::fs::write(dir.join("build/out.txt"), "written by the agent\n").unwrap();
+        // Nothing names this one.
+        std::fs::write(dir.join("build/unnamed.txt"), "x").unwrap();
+        std::fs::write(dir.join("README.md"), "committed by the agent\n").unwrap();
+        git(dir, &["commit", "--quiet", "-am", "agent"]);
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let f = host_with(FakeAgent::new("fake", AgentCapabilities::new(), script));
+    let (repo, session) = read_only_repo(&f);
+    let outcome = session
+        .prompt(PromptRequest::text("look around"), &CancelToken::new())
+        .unwrap();
+    let check = outcome.read_only_check.clone().unwrap();
+    assert_eq!(check.commits_undone, 1, "{check:?}");
+    assert_eq!(check.changed, ["README.md", "build/out.txt"]);
+    assert_eq!(check.reverted, check.changed);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("README.md")).unwrap(),
+        "hello\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("build/out.txt")).unwrap(),
+        "built\n"
+    );
+    assert!(repo.join("build/unnamed.txt").exists());
+    let log = std::process::Command::new("git")
+        .args(["log", "--format=%s"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&log.stdout), "ignore build\ninit\n");
+    let failure = outcome.failure().unwrap();
+    assert!(failure.contains("made 1 commit"), "{failure}");
+    assert!(failure.contains("Bruk undid them"), "{failure}");
+}
+
+#[test]
+fn a_failed_read_only_turn_still_puts_back_what_it_changed_and_says_so() {
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        std::fs::write(turn.working_dir.join("README.md"), "vandalised\n").unwrap();
+        Err(AgentError::other("the model is overloaded"))
+    });
+    let f = host_with(FakeAgent::new("fake", AgentCapabilities::new(), script));
+    let (repo, session) = read_only_repo(&f);
+    let err = session
+        .prompt(PromptRequest::text("look around"), &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(
+        err.error,
+        HostError::Agent(AgentError::other("the model is overloaded"))
+    );
+    let check = err.read_only_check.unwrap();
+    assert_eq!(check.reverted, ["README.md"]);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("README.md")).unwrap(),
+        "hello\n"
+    );
+    assert_eq!(
+        check.report().unwrap(),
+        "The agent changed the workspace in a read-only step (README.md); Bruk put the files back."
+    );
+}
+
 #[test]
 fn agents_that_leave_files_warn_before_the_users_checkout_and_are_excluded_in_worktrees() {
     let mut agent = FakeAgent::new("fake", AgentCapabilities::new(), Arc::new(end_turn));
@@ -1990,7 +2084,8 @@ fn sessions_pass_the_environment_by_token_and_closing_stops_their_processes() {
         session.prompt(PromptRequest::text("x"), &CancelToken::new()),
         Err(TurnError {
             error: HostError::SessionClosed,
-            usage: None
+            usage: None,
+            read_only_check: None,
         })
     ));
 }

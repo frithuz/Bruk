@@ -31,6 +31,13 @@
 //! ([`AgentError::AuthRequired`]: ACP's auth error, or the module's own judgment) holds the run
 //! at it as needing sign-in (BRUK-117), rather than failing it: whoever started the run checks the
 //! agent again at once, and Retry Step runs the step again once it is signed in.
+//!
+//! For an agent that doesn't keep a read-only step read-only itself (Antigravity), the host checks
+//! the workspace after the step's turn, however it ended, and puts back what changed. What it
+//! found shows in the step's transcript whether the turn finished, failed, was stopped or timed out
+//! (BRUK-131). A step that moved its checkout in a way Bruk doesn't undo (another branch checked
+//! out, or the branch's history rewritten) holds the run at it, frozen, for people to put the
+//! checkout back and Retry Step.
 
 use std::{
     collections::HashMap,
@@ -51,10 +58,10 @@ use factory_module_api::{
 };
 use factory_modules::{
     ChildChange, ChildModels, ChildOutcome, ChildSignal, HostError, HostSession, ModuleHost,
-    NoHost, PermissionPrompt, PermissionPrompter, PromptSettled, PromptSubagent, STARTING_AGENTS,
-    SessionEnvironment, SessionEventSink, SessionRequest, SubagentChild, SubagentDef,
-    SubagentLauncher, Subagents, TurnError, TurnOutcome, open_timed_out_message, sandbox_mode,
-    subagents::is_subagent_tool_call, unreachable_mcp_servers,
+    NoHost, PermissionPrompt, PermissionPrompter, PromptSettled, PromptSubagent, ReadOnlyCheck,
+    STARTING_AGENTS, SessionEnvironment, SessionEventSink, SessionRequest, SubagentChild,
+    SubagentDef, SubagentLauncher, Subagents, TurnError, TurnOutcome, open_timed_out_message,
+    sandbox_mode, subagents::is_subagent_tool_call, unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretsCache};
 use factory_types::{ProviderLabel, SubagentRun, SubagentWait, format_span};
@@ -1614,6 +1621,21 @@ pub(crate) fn execute_module_step(
         });
     };
     let stopped = cursor.control.is_stopped();
+    // What the read-only check after the turn found and put back reaches the transcript however
+    // the turn ended (BRUK-131): in a turn that finishes, as the step's failure.
+    let checked = read_only_check(&end).filter(|check| !check.is_clean());
+    let moved = checked.and_then(|check| check.head_moved.clone());
+    let holds = !stopped
+        && transcript.mcp_blocking.is_empty()
+        && (signed_out(&end).is_some() || transcript.went_quiet.is_some() || moved.is_some());
+    let in_failure = matches!(end, SessionEnd::Turn(Some(Ok(_))))
+        && transcript.mcp_blocking.is_empty()
+        && !holds;
+    if let Some(report) = checked.and_then(ReadOnlyCheck::report)
+        && !in_failure
+    {
+        transcript.notice(cursor, cursor.redactor.redact(&report));
+    }
     // A step whose agent turned out to be signed out holds the run at it (BRUK-117).
     if !stopped
         && transcript.mcp_blocking.is_empty()
@@ -1644,6 +1666,23 @@ pub(crate) fn execute_module_step(
             started,
             &used,
             quiet,
+        ));
+    }
+    // A read-only step that moved its checkout in a way Bruk doesn't undo holds the run at it
+    // (BRUK-131).
+    if !stopped
+        && transcript.mcp_blocking.is_empty()
+        && let Some(moved) = moved
+    {
+        return Err(hold_moved_step(
+            cursor,
+            step,
+            &bundle,
+            &transcript,
+            step_index,
+            started,
+            &used,
+            &moved,
         ));
     }
 
@@ -1863,6 +1902,91 @@ fn time_out_step(
         ahead,
         quiet: Some(quiet),
         signed_out: false,
+        moved: None,
+        frames: Vec::new(),
+    }))
+}
+
+/// What the read-only check after the step's turn found, however the turn ended, for a read-only
+/// step on an agent that doesn't enforce read-only (BRUK-131).
+fn read_only_check(end: &SessionEnd) -> Option<&ReadOnlyCheck> {
+    match end {
+        SessionEnd::Turn(Some(Ok(outcome))) => outcome.read_only_check.as_ref(),
+        SessionEnd::Turn(Some(Err(err))) => err.read_only_check.as_deref(),
+        _ => None,
+    }
+}
+
+/// Ends a read-only step that moved its checkout in a way Bruk doesn't undo (BRUK-131): another
+/// branch checked out, or the branch's history rewritten, as `moved` says for people to read after
+/// the agent's name. It shows as failed, with what it used, and the run is held at it, frozen, for
+/// people to put the checkout back and run the step again under the same number (Retry Step), or
+/// stop. Nothing it said becomes its output.
+#[allow(clippy::too_many_arguments)]
+fn hold_moved_step(
+    cursor: &mut ExecutionCursor<'_>,
+    step: &AgentTaskStepDef,
+    bundle: &StepContextBundle,
+    transcript: &StepTranscript<'_>,
+    step_index: usize,
+    started: Instant,
+    used: &StepUsage,
+    moved: &str,
+) -> RunnerError {
+    let moved = cursor.redactor.redact(moved);
+    let cause = format!(
+        "{} {moved} in a read-only step",
+        transcript.provider.label()
+    );
+    transcript.notice(
+        cursor,
+        format!(
+            "{cause}, which Bruk doesn't undo, so it held the run here. Put the checkout back as it was, then Retry Step runs this step again, and the steps before it keep their work."
+        ),
+    );
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let _ = cursor.tx.send(RunnerEvent::StepFinished {
+        step_index,
+        status: RunStepStatus::Failed,
+        duration_ms,
+        output_preview: truncate_for_prompt(&cause, 240),
+        tokens_used: used.tokens,
+        cost_micros: used.cost_micros,
+        cost_is_estimate: used.cost_is_estimate,
+    });
+    emit_live_diffs(cursor);
+    log::info!(
+        "workflow.step.checkout_moved run_id={} step_index={step_index} step={:?} provider={} duration_ms={duration_ms} tokens={} cost_micros={}",
+        cursor.request.run_id,
+        step.name,
+        transcript.provider.as_str(),
+        used.tokens,
+        used.cost_micros,
+    );
+    // Going on runs this step again, as the same step of the run view.
+    cursor.next_step_index = step_index;
+    let ahead = cursor.agent_steps_from(&WorkflowNodeDef::AgentTask(step.clone()));
+    RunnerError::Held(Box::new(RunHeldAt {
+        before: HeldStep {
+            index: step_index,
+            title: step.name.clone(),
+        },
+        blocked: AgentStepRef {
+            step_id: step.id.clone(),
+            title: step.name.clone(),
+            agent: StepAgent {
+                provider: bundle.provider.clone(),
+                model: bundle.model.clone(),
+            },
+        },
+        hold: AgentHold {
+            needs_sign_in: false,
+            cause,
+        },
+        ahead,
+        quiet: None,
+        signed_out: false,
+        moved: Some(moved),
         frames: Vec::new(),
     }))
 }
@@ -1953,6 +2077,7 @@ fn sign_in_step(
         ahead,
         quiet: None,
         signed_out: true,
+        moved: None,
         frames: Vec::new(),
     }))
 }

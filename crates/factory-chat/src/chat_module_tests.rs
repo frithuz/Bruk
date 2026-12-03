@@ -1922,3 +1922,75 @@ fn a_chat_turn_isnt_stopped_while_it_works_or_waits_for_the_user() {
         [PermissionDecision::selected("once")]
     );
 }
+
+// ---- Read-only chats on an agent that doesn't enforce read-only (BRUK-131) ------------------
+
+/// What Antigravity's module declares: it doesn't keep a read-only chat read-only itself.
+fn read_only_unenforced() -> AgentCapabilities {
+    AgentCapabilities::new()
+        .with_session_load(true)
+        .with_cancel(true)
+        .with_mcp_stdio(true)
+}
+
+/// A read-only chat turn in a repository whose `README.md` says "demo".
+fn read_only_request(temp: &Path, host: &Arc<ModuleHost>) -> ChatTurnRequest {
+    let mut req = request(temp, modules(host));
+    git_repo(&req.working_dir);
+    req.sandbox = ProjectSandboxMode::ReadOnly;
+    req
+}
+
+const PUT_BACK: &str =
+    "The agent changed the workspace in a read-only step (README.md); Bruk put the files back.";
+
+/// Bruk checks a read-only chat's workspace after each turn, however it ended, and puts back what
+/// changed: a reply that fails says what Bruk put back too.
+#[test]
+fn a_read_only_reply_that_fails_still_says_what_bruk_put_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        let dir = lock(&turn.rec.starts)[0].working_dir.clone();
+        fs::write(dir.join("README.md"), "vandalised\n").unwrap();
+        Err(AgentError::other("the model is overloaded"))
+    });
+    let (host, _rec) = fake_host(temp.path(), read_only_unenforced(), script);
+    let req = read_only_request(temp.path(), &host);
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Failed);
+    assert!(finished(&events).1.unwrap().contains("overloaded"));
+    assert_eq!(
+        fs::read_to_string(req.working_dir.join("README.md")).unwrap(),
+        "demo\n"
+    );
+    let notes = notices(&events);
+    assert!(notes.iter().any(|note| note == PUT_BACK), "{notes:?}");
+}
+
+/// A stopped reply says what Bruk put back too, though it doesn't fail.
+#[test]
+fn a_stopped_read_only_reply_still_says_what_bruk_put_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        let dir = lock(&turn.rec.starts)[0].working_dir.clone();
+        fs::write(dir.join("README.md"), "vandalised\n").unwrap();
+        turn.send(AgentEvent::message("Writing anyway"));
+        if turn.wait_for_stop(Duration::from_secs(20)) {
+            Ok(PromptOutcome::new(StopReason::Cancelled))
+        } else {
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        }
+    });
+    let (host, _rec) = fake_host(temp.path(), read_only_unenforced(), script);
+    let req = read_only_request(temp.path(), &host);
+    let readme = req.working_dir.join("README.md");
+    let (_, events) = run_spawned(req, |control, event| {
+        if matches!(event, ChatEvent::AssistantDelta { .. }) {
+            control.stop();
+        }
+    });
+    assert_eq!(finished(&events), (ChatSessionStatus::Stopped, None));
+    assert_eq!(fs::read_to_string(readme).unwrap(), "demo\n");
+    let notes = notices(&events);
+    assert!(notes.iter().any(|note| note == PUT_BACK), "{notes:?}");
+}

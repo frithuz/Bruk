@@ -47,7 +47,7 @@ use crate::{
     pricing,
     process::ProcessTracker,
     redaction::EventRedactor,
-    workspace::{self, ReadOnlyCheck, WorkspaceSnapshot},
+    workspace::{self, NamedFiles, ReadOnlyCheck, WorkspaceSnapshot},
 };
 
 /// Hands out each session's key in the host's broker of questions.
@@ -418,7 +418,8 @@ pub struct TurnOutcome {
     /// The agent kept asking for what the step doesn't allow, past [`MAX_REFUSAL_RECOVERIES`].
     pub gave_up_after_refusals: bool,
     /// For a read-only session with an agent that doesn't enforce read-only itself: what the
-    /// host found changed after the turn, and put back.
+    /// host found changed after the turn, and put back. A turn that fails has it in
+    /// [`TurnError::read_only_check`].
     pub read_only_check: Option<ReadOnlyCheck>,
 }
 
@@ -436,44 +437,23 @@ impl TurnOutcome {
     }
 
     /// Why the step or chat turn failed, when the host decided it did: the agent kept asking for
-    /// what the step doesn't allow, or changed files in a read-only step.
+    /// what the step doesn't allow, or changed the workspace in a read-only step (as
+    /// [`ReadOnlyCheck::report`] says it), or both.
     pub fn failure(&self) -> Option<String> {
-        if self.gave_up_after_refusals {
-            return Some(format!(
+        let refused = self.gave_up_after_refusals.then(|| {
+            format!(
                 "The agent kept asking for things this step doesn't allow ({} refused).",
                 self.refusals.len()
-            ));
+            )
+        });
+        let changed = self
+            .read_only_check
+            .as_ref()
+            .and_then(ReadOnlyCheck::report);
+        match (refused, changed) {
+            (Some(refused), Some(changed)) => Some(format!("{refused} {changed}")),
+            (refused, changed) => refused.or(changed),
         }
-        let check = self.read_only_check.as_ref()?;
-        if check.is_clean() {
-            return None;
-        }
-        if let Some(err) = &check.error {
-            return Some(format!(
-                "Bruk couldn't check the workspace after a read-only step: {err}"
-            ));
-        }
-        let mut reason = String::from("The agent changed the workspace in a read-only step");
-        if !check.changed.is_empty() {
-            reason.push_str(&format!(" ({})", check.changed.join(", ")));
-        }
-        if check.not_reverted.is_empty() && !check.head_moved {
-            reason.push_str("; Bruk put the files back.");
-        } else {
-            let left: Vec<&str> = check
-                .not_reverted
-                .iter()
-                .map(|(path, _)| path.as_str())
-                .collect();
-            if !left.is_empty() {
-                reason.push_str(&format!("; Bruk couldn't put back {}", left.join(", ")));
-            }
-            if check.head_moved {
-                reason.push_str("; it also made commits, which Bruk left in place");
-            }
-            reason.push('.');
-        }
-        Some(reason)
     }
 }
 
@@ -486,11 +466,19 @@ pub struct TurnError {
     pub error: HostError,
     /// `None` when the agent reported nothing.
     pub usage: Option<Box<UsageReport>>,
+    /// For a read-only session with an agent that doesn't enforce read-only itself: what the
+    /// host found changed after the failed turn, and put back, as
+    /// [`TurnOutcome::read_only_check`] says for a turn that ends (BRUK-131).
+    pub read_only_check: Option<Box<ReadOnlyCheck>>,
 }
 
 impl TurnError {
     pub fn new(error: HostError) -> Self {
-        Self { error, usage: None }
+        Self {
+            error,
+            usage: None,
+            read_only_check: None,
+        }
     }
 }
 
@@ -550,6 +538,10 @@ pub(crate) struct HostCallbacks {
     /// When the turn last heard from the agent, for the quiet timeout; shared with the sessions
     /// of its subagents.
     activity: TurnActivity,
+    /// For a read-only session the host checks after each turn: the files its tool calls named,
+    /// as they were when first named, so the check covers those `git status` doesn't see
+    /// (BRUK-131).
+    named_files: Option<Mutex<NamedFiles>>,
     state: Mutex<CallbackState>,
 }
 
@@ -665,11 +657,17 @@ impl HostCallbacks {
 impl AgentSessionCallbacks for HostCallbacks {
     fn on_event(&self, event: AgentEvent) {
         self.activity.touch();
+        if let Some(named) = &self.named_files {
+            lock(named).note_event(&event);
+        }
         self.emit(event);
     }
 
     fn request_permission(&self, request: PermissionRequest) -> PermissionDecision {
         self.activity.touch();
+        if let Some(named) = &self.named_files {
+            lock(named).note_request(&request);
+        }
         // An agent without a command sandbox runs every approved command with no sandbox at all.
         let request = if !self.command_sandbox && request.kind == ToolKind::Execute {
             request.with_escapes_sandbox(true)
@@ -1105,8 +1103,9 @@ impl HostSession {
     /// and neither `cancel` nor [`HostSession::cancel`] stopped it, the host tells the agent
     /// what was refused and prompts it to carry on, up to [`MAX_REFUSAL_RECOVERIES`] times. After
     /// a read-only turn with an agent that doesn't enforce read-only, it checks the workspace and
-    /// puts back what changed. [`TurnOutcome::failure`] says when either should fail the step.
-    /// A turn that fails keeps what it used until then in [`TurnError::usage`].
+    /// puts back what changed, for a turn that fails too. [`TurnOutcome::failure`] says when
+    /// either should fail the step. A turn that fails keeps what it used until then in
+    /// [`TurnError::usage`], and what the check found in [`TurnError::read_only_check`].
     pub fn prompt(
         &self,
         request: PromptRequest,
@@ -1141,11 +1140,12 @@ impl HostSession {
             let turn = match result {
                 Ok(turn) => turn,
                 Err(error) => {
-                    self.check_read_only(&mut outcome);
-                    // What it reported before failing still counts, with the prompts before it.
+                    // What it reported before failing still counts, with the prompts before it,
+                    // and what it changed is put back all the same.
                     return Err(TurnError {
                         error,
                         usage: add_prompt_usage(outcome.usage, reported_usage).map(Box::new),
+                        read_only_check: self.check_read_only().map(Box::new),
                     });
                 }
             };
@@ -1178,28 +1178,35 @@ impl HostSession {
             );
             request = PromptRequest::text(recovery_prompt(&refusals, inner.sandbox_mode));
         }
-        self.check_read_only(&mut outcome);
+        outcome.read_only_check = self.check_read_only();
         Ok(outcome)
     }
 
-    fn check_read_only(&self, outcome: &mut TurnOutcome) {
-        let Some(baseline) = &self.inner.baseline else {
-            return;
-        };
+    /// For a read-only session with an agent that doesn't enforce read-only: checks the
+    /// workspace after a turn, however it ended, and puts back what changed.
+    fn check_read_only(&self) -> Option<ReadOnlyCheck> {
+        let baseline = self.inner.baseline.as_ref()?;
         let ignored = &self.inner.agent.descriptor.side_effects.git_exclude_paths;
-        match workspace::check_and_revert(baseline, ignored) {
+        let named = self
+            .inner
+            .callbacks
+            .named_files
+            .as_ref()
+            .map(|named| lock(named));
+        let check = match workspace::check_and_revert(baseline, named.as_deref(), ignored) {
             Ok(check) => {
                 if !check.is_clean() {
                     log::warn!(
                         target: "bruk::modules",
-                        "{} read_only.violated changed={} not_reverted={} head_moved={}",
+                        "{} read_only.violated changed={} not_reverted={} commits_undone={} head_moved={}",
                         self.inner.callbacks.label,
                         check.changed.len(),
                         check.not_reverted.len(),
-                        check.head_moved
+                        check.commits_undone,
+                        check.head_moved.is_some()
                     );
                 }
-                outcome.read_only_check = Some(check);
+                check
             }
             Err(err) => {
                 log::warn!(
@@ -1207,12 +1214,13 @@ impl HostSession {
                     "{} read_only.check_failed error={err}",
                     self.inner.callbacks.label
                 );
-                outcome.read_only_check = Some(ReadOnlyCheck {
+                ReadOnlyCheck {
                     error: Some(err),
                     ..ReadOnlyCheck::default()
-                });
+                }
             }
-        }
+        };
+        Some(check)
     }
 
     /// Adds a note to the running turn. Fails with [`AgentError::Unsupported`] when the agent
@@ -1348,8 +1356,9 @@ impl ModuleHost {
     ///   until people have seen its warning ([`HostError::CheckoutWarning`]);
     /// - adds those files to an isolated worktree's `.git/info/exclude`;
     /// - for a read-only session with an agent that doesn't enforce read-only, notes the
-    ///   workspace's state so it can be checked after each turn, unless the session works in a
-    ///   throwaway copy (a read-only subagent's, BRUK-122);
+    ///   workspace's state so it can be checked after each turn, and from then on the files the
+    ///   session's tool calls name (BRUK-131), unless the session works in a throwaway copy (a
+    ///   read-only subagent's, BRUK-122);
     /// - fills in the MCP servers' `${VAR}`s from the session's environment and leaves out
     ///   servers the agent can't start, with a warning;
     /// - for a read-only session, leaves out the servers neither the agent nor the step names,
@@ -1524,6 +1533,9 @@ impl ModuleHost {
             reports_cost: capabilities.supports_cost_reporting,
             command_sandbox: capabilities.supports_command_sandbox,
             activity: request.activity.clone(),
+            named_files: baseline
+                .as_ref()
+                .map(|_| Mutex::new(NamedFiles::new(&request.working_dir))),
             state: Mutex::new(CallbackState {
                 redactor: EventRedactor::new(redactor),
                 refusals: Vec::new(),

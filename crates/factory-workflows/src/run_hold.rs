@@ -183,6 +183,11 @@ pub struct HeldRunRecord {
     /// that step again (Retry Step), once the agent is signed in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub signed_out: bool,
+    /// For a run whose read-only step `before_step` moved its checkout in a way Bruk doesn't undo
+    /// (BRUK-131): what its agent did, for people to read after its name ("checked out `fix` in
+    /// place of `main`"). Going on runs that step again (Retry Step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<String>,
 }
 
 /// Where a run that stopped before a step goes on from: its checkout, its place in its workflow,
@@ -406,6 +411,7 @@ nodes:
             }),
             quiet_secs: Some(1_800),
             signed_out: true,
+            moved: Some("checked out `fix` in place of `main`".to_owned()),
         };
         let saved = serde_json::to_string(&record).unwrap();
         let read: HeldRunRecord = serde_json::from_str(&saved).unwrap();
@@ -416,6 +422,15 @@ nodes:
             !serde_json::from_value::<HeldRunRecord>(older)
                 .unwrap()
                 .signed_out
+        );
+        // And one saved before BRUK-131 as one whose step didn't move its checkout.
+        let mut older: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        older.as_object_mut().unwrap().remove("moved");
+        assert_eq!(
+            serde_json::from_value::<HeldRunRecord>(older)
+                .unwrap()
+                .moved,
+            None
         );
         // Where the workflow's file is isn't saved with it.
         let mut expected = record;

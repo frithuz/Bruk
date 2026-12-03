@@ -1301,6 +1301,7 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
             resume: None,
             quiet_secs: None,
             signed_out: false,
+            moved: None,
         }),
     )
     .unwrap();
@@ -1427,6 +1428,7 @@ fn a_run_that_timed_out_offers_retry_step_once_its_agent_can_run() {
             resume: None,
             quiet_secs: Some(1_800),
             signed_out: false,
+            moved: None,
         }),
     )
     .unwrap();
@@ -1474,6 +1476,123 @@ fn a_run_that_timed_out_offers_retry_step_once_its_agent_can_run() {
     assert_eq!(
         banner.message,
         "Step 'Implement' timed out: Claude sent nothing for 30 minutes, so Bruk stopped it. Retry Step runs it again, and the steps before it keep their work."
+    );
+}
+
+/// A run whose read-only step moved its checkout in a way Bruk doesn't undo (BRUK-131) is held
+/// frozen at that step: its Inbox item and banner say what moved, and its banner offers Retry Step
+/// and Stop Run, never Restart Fresh.
+#[test]
+fn a_run_whose_read_only_step_moved_its_checkout_offers_retry_step() {
+    use factory_workflows::{
+        AgentStepRef, HeldRunRecord, HeldStep, StepAgent, WorkflowTriggersDef,
+    };
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let project = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let antigravity = AgentProviderId::from_static("antigravity");
+    let mut view = WorkflowRunViewData::empty("web", "Fix issue");
+    view.run_number = 5;
+    view.execution_state = RunExecutionState::Frozen;
+    let summary = "Frozen at step 'Review': Antigravity checked out `fix` in place of `main` in a read-only step";
+    db.save_workflow_run(&PersistedWorkflowRun {
+        id: "run-moved".to_owned(),
+        project_id: project.id,
+        project_name: "web".to_owned(),
+        workflow_id: "fix-issue".to_owned(),
+        workflow_name: "Fix issue".to_owned(),
+        run_number: 5,
+        status: RunExecutionState::Frozen,
+        provider: "Antigravity".to_owned(),
+        issue_number: None,
+        branch_name: String::new(),
+        total_tokens: 120,
+        total_cost_micros: 30_000,
+        duration_ms: 60_000,
+        summary: summary.to_owned(),
+        view,
+        started_at: 10,
+        finished_at: Some(10),
+    })
+    .unwrap();
+    db.save_workflow_run_hold(
+        "run-moved",
+        Some(&HeldRunRecord {
+            task: "Fix the login page".to_owned(),
+            issue_number: None,
+            workflow: WorkflowDef {
+                id: "fix-issue".to_owned(),
+                name: "Fix issue".to_owned(),
+                description: String::new(),
+                draft: false,
+                triggers: WorkflowTriggersDef::default(),
+                inputs: BTreeMap::new(),
+                nodes: Vec::new(),
+                max_concurrent_subagents: None,
+                origin: DefinitionOrigin::BuiltIn,
+            },
+            before_step: HeldStep {
+                index: 1,
+                title: "Review".to_owned(),
+            },
+            ahead: vec![AgentStepRef {
+                step_id: "review".to_owned(),
+                title: "Review".to_owned(),
+                agent: StepAgent {
+                    provider: antigravity.clone(),
+                    model: None,
+                },
+            }],
+            resume: None,
+            quiet_secs: None,
+            signed_out: false,
+            moved: Some("checked out `fix` in place of `main`".to_owned()),
+        }),
+    )
+    .unwrap();
+    drop(db);
+
+    let mut s = state_for(&db_path);
+    let run = s.held.runs.get("run-moved").cloned().expect("held");
+    let item = s
+        .inbox
+        .inbox
+        .pending
+        .iter()
+        .find(|req| req.id == "run-held:run-moved")
+        .expect("its Inbox item is filed");
+    assert_eq!(item.inbox_title, "Run #5's checkout moved");
+    assert_eq!(item.status_pill, "Frozen");
+    assert_eq!(item.why_text, summary);
+    assert_eq!(
+        item.timeout_footer,
+        "Clears once the step is retried or the run is stopped."
+    );
+
+    // Antigravity isn't added: the step can't run again until it is.
+    let banner = run.banner(&s.core);
+    assert_eq!(
+        banner.message,
+        "Step 'Review' moved its checkout, and it can't run again now: Antigravity isn't added in Settings \u{203a} Providers. Add it to retry the step."
+    );
+    assert!(!banner.can_resume);
+    assert!(!banner.offers_restart_fresh);
+
+    // Added, Retry Step runs the step again, once the checkout is put back.
+    s.core.preferences.add_agent_account(&antigravity);
+    let banner = run.banner(&s.core);
+    assert_eq!(banner.state, RunExecutionState::Frozen);
+    assert!(banner.can_resume);
+    assert!(banner.retries_step);
+    assert!(!banner.offers_restart_fresh);
+    assert_eq!(banner.action, None);
+    assert_eq!(
+        banner.message,
+        "Step 'Review' is read-only, but Antigravity checked out `fix` in place of `main`, which Bruk doesn't undo. Put the checkout back as it was, then Retry Step runs the step again, and the steps before it keep their work."
     );
 }
 

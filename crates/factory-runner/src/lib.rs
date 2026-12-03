@@ -123,7 +123,8 @@ pub enum RunnerError {
     ModuleStep(String),
     /// The run stopped before a step: a step it could still reach uses an agent or model that
     /// can't be reached (BRUK-105). Or it stopped at an agent step whose agent went quiet for the
-    /// project's step timeout (BRUK-116), or turned out to be signed out (BRUK-117).
+    /// project's step timeout (BRUK-116), turned out to be signed out (BRUK-117), or moved its
+    /// checkout in a read-only step in a way Bruk doesn't undo (BRUK-131).
     #[error("held at step '{}': {}", .0.before.title, .0.hold.cause)]
     Held(Box<RunHeldAt>),
     /// A held run couldn't go on from where it stopped: its workflow no longer has the steps it
@@ -207,6 +208,10 @@ pub struct RunHeldAt {
     /// Set when the step `before` found its agent signed out (BRUK-117): its session or turn
     /// failed with the agent's auth error. Going on runs it again, once the agent is signed in.
     pub signed_out: bool,
+    /// Set when the step `before`, read-only, moved its checkout in a way Bruk doesn't undo
+    /// (BRUK-131): what its agent did, for people to read after its name ("checked out `fix` in
+    /// place of `main`"). Going on runs it again.
+    pub moved: Option<String>,
     /// Where the run is in its workflow, innermost first, filled in on the way up.
     frames: Vec<ResumeFrame>,
 }
@@ -236,6 +241,9 @@ pub struct RunHoldReport {
     /// Set when the step `before` found its agent signed out (BRUK-117), so whoever started the
     /// run checks the agent again at once.
     pub signed_out: bool,
+    /// Set when the step `before`, read-only, moved its checkout in a way Bruk doesn't undo
+    /// (BRUK-131): what its agent did, for people to read after its name.
+    pub moved: Option<String>,
     /// Where it goes on from; `None` when it stopped before it started.
     pub resume: Option<RunResume>,
 }
@@ -1025,6 +1033,7 @@ pub fn execute_workflow_blocking(
             ahead,
             quiet,
             signed_out,
+            moved,
             mut frames,
         } = *at;
         frames.reverse();
@@ -1060,6 +1069,7 @@ pub fn execute_workflow_blocking(
                 ahead,
                 quiet,
                 signed_out,
+                moved,
                 resume: Some(resume),
             }),
         });
@@ -1112,6 +1122,7 @@ fn hold_before_start(
         ahead,
         quiet: None,
         signed_out: false,
+        moved: None,
         frames: Vec::new(),
     }))
 }
@@ -1151,6 +1162,7 @@ fn finish_held_before_start(
             ahead: held.ahead,
             quiet: None,
             signed_out: false,
+            moved: None,
             resume: None,
         }),
     });
@@ -1195,10 +1207,11 @@ fn resumed_checkout(resume: &RunResume) -> Result<(PathBuf, String, bool), Strin
 
 /// What a held run says it is: `"Frozen before step 'Review': Claude runs through the Claude
 /// module, which is turned off in Preferences › Modules"`, `"Timed out at step 'Implement':
-/// Claude sent nothing for 30 minutes"`, or `"Needs sign-in at step 'Implement': Claude isn't
-/// signed in"`.
+/// Claude sent nothing for 30 minutes"`, `"Needs sign-in at step 'Implement': Claude isn't
+/// signed in"`, or `"Frozen at step 'Review': Antigravity checked out commit 1a2b3c4 in place of
+/// main in a read-only step"` (where the branch's name is in backticks).
 fn held_summary(held: &RunHeldAt) -> String {
-    let place = if held.quiet.is_some() || held.signed_out {
+    let place = if held.quiet.is_some() || held.signed_out || held.moved.is_some() {
         "at"
     } else {
         "before"
@@ -1319,6 +1332,7 @@ impl ExecutionCursor<'_> {
             ahead,
             quiet: None,
             signed_out: false,
+            moved: None,
             frames: Vec::new(),
         })))
     }

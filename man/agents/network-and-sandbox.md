@@ -29,3 +29,13 @@ comes after its wait ran out, or after Stop, changes nothing. A denied request i
 other; Codex, whose turn ends when it's refused, is told to carry on without it, up to three times a
 turn, and a fourth refusal fails the step or reply. Read-only steps and chats never ask: they deny
 both. Full access allows everything.
+
+## Read-only on Antigravity
+
+Claude and Codex keep a read-only step or chat from changing anything themselves. Antigravity
+doesn't, so Bruk refuses its edits and commands and, after each turn, puts back what changed
+anyway: what `git status` shows, the files its tool calls named (even ignored ones and ones outside
+the repository), and commits made on top of where the step or chat started. Other writes to ignored
+files or to paths outside the repository aren't checked, and another branch checked out holds the
+run, or fails the chat's reply, rather than being undone. See
+[Antigravity](google-antigravity.md#sandbox).

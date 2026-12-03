@@ -42,7 +42,9 @@ pub enum RunExecutionState {
     Stopped,
     /// Stopped before its next step because an agent or model a step it could still reach uses
     /// can't be reached (BRUK-105). Its finished steps, their outputs and its worktree stay, and
-    /// Resume goes on from that step once everything is reachable again.
+    /// Resume goes on from that step once everything is reachable again. Or held, the same way, at
+    /// a read-only step that moved its checkout in a way Bruk doesn't undo (BRUK-131), which Retry
+    /// Step runs again.
     Frozen,
     /// Stopped before its next step, as [`Self::Frozen`], because the agent of a step it could
     /// still reach needs signing in (or installing) again.
@@ -1124,6 +1126,15 @@ impl WorkflowRunViewData {
             RunExecutionState::Succeeded => format!("Succeeded · {total} of {total}"),
             RunExecutionState::Failed => format!("Failed · step {step_num} of {total}"),
             RunExecutionState::Stopped => format!("Stopped · step {step_num} of {total}"),
+            // Held at a read-only step that moved its checkout (BRUK-131), rather than before one.
+            RunExecutionState::Frozen
+                if self
+                    .steps
+                    .get(self.active_step_index)
+                    .is_some_and(|step| step.status == RunStepStatus::Failed) =>
+            {
+                format!("Frozen · step {step_num} of {total}")
+            }
             RunExecutionState::Frozen => format!("Frozen · before step {step_num} of {total}"),
             // Held at a step that found its agent signed out (BRUK-117), rather than before one.
             RunExecutionState::NeedsSignIn
@@ -1410,6 +1421,11 @@ mod tests {
         );
         assert_eq!(RunStepStatus::TimedOut.label(), "Timed out");
         assert_eq!(RunStepStatus::NeedsSignIn.label(), "Needs sign-in");
+
+        // Frozen at a read-only step that moved its checkout (BRUK-131): at it, not before it.
+        run.execution_state = RunExecutionState::Frozen;
+        run.steps[run.active_step_index].status = RunStepStatus::Failed;
+        assert_eq!(run.status_pill_label(), "Frozen · step 3 of 5");
         assert!(run.stop());
         assert_eq!(run.execution_state, RunExecutionState::Stopped);
     }

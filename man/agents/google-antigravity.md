@@ -42,8 +42,26 @@ start: it stops with a warning saying so. Antigravity's harness also writes
 ## Sandbox
 
 Antigravity has no read-only mode or command sandbox. In read-only steps and chats Bruk refuses its
-edits and commands, checks the workspace after each turn, puts back what changed anyway and fails
-the step or turn, naming the files. A read-only subagent works in a throwaway copy of the working
+edits and commands, and checks the workspace after each turn, whether the turn finished, failed, was
+stopped or timed out. It puts back what changed anyway and says so in the step's transcript or the
+chat, naming the files, and a step or turn that would have finished fails. The check covers:
+
+- every file `git status` shows: changed, new, deleted and staged files, keeping any uncommitted
+  work that was there before;
+- the files Antigravity's tool calls named, as they were when a tool call first named them, even
+  files git ignores and files outside the repository;
+- commits made on top of where the step or chat started, on the branch it started on: Bruk moves
+  the branch back where it was, keeping what was staged, and puts the files back as above.
+
+It doesn't cover other writes to ignored files or to paths outside the repository, such as a file a
+command or an MCP tool wrote that no tool call named: keeping a copy of every ignored folder, such
+as dependencies, would cost too much. Nor does it undo another branch checked out, or a branch's
+history rewritten: a workflow run is held at that step, saying what moved, for you to put the
+checkout back and retry the step (see
+[Held runs](../workflows/held-runs.md#read-only-steps-that-move-their-checkout)), and a chat's
+reply fails, saying what moved.
+
+A read-only subagent works in a throwaway copy of the working
 directory instead, so nothing it writes reaches the working directory and nothing it does can undo
 the work of the step, the chat or their other subagents (see
 [Subagents](subagents.md#read-only-subagents-on-antigravity)). Every command it asks to run counts as leaving the sandbox,

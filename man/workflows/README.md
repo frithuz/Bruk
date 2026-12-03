@@ -6,7 +6,7 @@ checkout.
 - [Module steps](module-steps.md): steps of a kind a module adds, such as OpenRouter's *Model call*.
 - [Subagents](../agents/subagents.md): the agents a step's agent can hand work to.
 - [Held runs](held-runs.md): runs that stop before a step whose agent or model can't be reached, or
-  at a step that went quiet, and workflows held back from new runs.
+  at a step that went quiet or moved its checkout, and workflows held back from new runs.
 - [Costs and budgets](../costs/README.md): what a run spends, and its per-run budget.
 
 ## Agent steps
@@ -21,7 +21,10 @@ only the servers those lists name. Bruk answers the agent's permission requests 
 sandbox mode and the project's network policy (see
 [Network access and sandbox escapes](../agents/network-and-sandbox.md)). For an agent that doesn't
 keep a read-only step read-only itself (Antigravity), Bruk checks the workspace after the turn,
-puts back what changed and fails the step, saying so. A step whose agent declares subagents can
+however it ended, puts back what changed (commits made on top of where the step started included)
+and fails the step, saying so in its transcript; a step that checked out another branch or rewrote
+its branch's history holds the run at it instead (see
+[Held runs](held-runs.md#read-only-steps-that-move-their-checkout)). A step whose agent declares subagents can
 hand them work, each in a session of its own; the step's transcript shows what each did, and the
 step inspector what each used (see [Subagents](../agents/subagents.md)).
 

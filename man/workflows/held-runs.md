@@ -1,9 +1,11 @@
 # Held runs
 
 A run waits, as **Timed out**, at an agent step whose agent went quiet for the project's step
-timeout (see [Timed out runs](#timed-out-runs)), and as **Needs sign-in** at an agent step that
+timeout (see [Timed out runs](#timed-out-runs)), as **Needs sign-in** at an agent step that
 found its agent signed out (see
-[Runs whose agent turns out to be signed out](#runs-whose-agent-turns-out-to-be-signed-out)).
+[Runs whose agent turns out to be signed out](#runs-whose-agent-turns-out-to-be-signed-out)), and
+as **Frozen** at a read-only step that moved its checkout (see
+[Read-only steps that move their checkout](#read-only-steps-that-move-their-checkout)).
 
 A workflow run stops before its next step, rather than failing when it gets there, as soon as a
 step it could still reach uses an agent or model that can't be reached: every step ahead counts,
@@ -67,6 +69,23 @@ be one), never wording: an MCP server's error that says "please sign in" fails t
 other error does. An agent whose sign-in Bruk can't check (Antigravity's, until a run or chat has
 used it since Bruk started) holds nothing back for that: only a session or turn that finds it
 signed out does.
+
+## Read-only steps that move their checkout
+
+Antigravity doesn't keep a read-only step read-only itself, so Bruk checks the workspace after the
+step and puts back what changed, commits made on top of where the step started included (see
+[Antigravity](../agents/google-antigravity.md#sandbox)). A step that checked out another branch, or
+rewrote its branch's history, made a change Bruk doesn't undo, and going on in that checkout could
+put the later steps' work on the wrong branch. So the run is held at that step as **Frozen**, the
+way a timed-out run is held: the step shows as failed with what it used, its transcript says what
+Bruk put back and what moved ("Antigravity checked out `fix` in place of `main`"), and the run
+keeps its finished steps, their outputs, its worktree and what it has spent. The run view says what
+moved, and so does its Inbox item ("Run #12's checkout moved"), which opens it.
+
+Put the checkout back as it was (check out the branch it was on, or move the branch back to where
+it was), then **Retry Step** runs the step again, as the same step of the run view and with what
+the steps before it gave; Bruk doesn't check that you did. **Stop Run** ends it, as it would any
+run. Restart Fresh isn't offered.
 
 ## Held-back workflows
 

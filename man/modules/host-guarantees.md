@@ -44,8 +44,15 @@ modules from outside Bruk:
   transcript as a `Warning` event. For agents with `refusal_cancels_turn`, a turn that a refusal
   ended (rather than Stop) is followed by a prompt telling the agent to carry on without it, up to
   three times before the step fails. For agents that don't enforce read-only, the host notes the
-  repository's state when a read-only session opens, checks it after every turn, puts back what
-  changed (keeping any uncommitted work that was there before), and fails the step. A read-only
+  repository's state when a read-only session opens, and from then on each file the session's tool
+  calls name (the locations and diffs of `ToolCall`, `ToolCallUpdate` and `PermissionRequest`) as
+  it is when first named. After every turn, however it ended, it undoes commits made on top of
+  where the session started on the branch it started on, puts back what changed (keeping any
+  uncommitted work that was there before, and covering named files git ignores or outside the
+  repository), and fails the step, saying what it put back in the transcript or the chat. Name
+  every file a tool call writes in its locations or diffs, and send the call before the tool runs: a file no call names is only checked
+  when git sees it. Another branch checked out, or the branch's history rewritten, isn't undone: the
+  runner holds the run at that step. A read-only
   subagent's session on such an agent opens in a throwaway copy of the working directory instead
   (a detached worktree with the uncommitted and untracked changes copied in), so its
   `SessionStartRequest::working_dir` is the copy's. The host doesn't check the copy, removes it

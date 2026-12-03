@@ -1,16 +1,17 @@
 //! What the host does to a session's workspace: hides the files an agent leaves there from git,
 //! checks a read-only step's workspace afterwards for agents that don't enforce read-only
-//! themselves, putting back what they changed, and makes the throwaway copies that read-only
-//! subagents on those agents work in instead (BRUK-122).
+//! themselves, putting back what they changed (the files `git status` shows, the files the
+//! step's tool calls named, and commits made on top of where it started: BRUK-131), and makes the
+//! throwaway copies that read-only subagents on those agents work in instead (BRUK-122).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Component, Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
-use factory_module_api::agent::AgentEvent;
+use factory_module_api::agent::{AgentEvent, FileDiff, FileLocation, PermissionRequest};
 use factory_types::ChildCommand;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -20,6 +21,10 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Files up to this size are kept in memory when a read-only step starts, so the host can put
 /// back what the agent changed even in files that already had uncommitted changes.
 const KEPT_CONTENT_LIMIT: usize = 1024 * 1024;
+
+/// How much content, all told, the host keeps of the files a read-only session's tool calls name
+/// (BRUK-131). Past it, it keeps only their hashes, to tell whether they changed.
+const NAMED_CONTENT_BUDGET: usize = 32 * 1024 * 1024;
 
 const EXCLUDE_HEADER: &str = "# Files Bruk's agent modules write into worktrees";
 
@@ -129,19 +134,62 @@ enum Kept {
     Content(Vec<u8>),
     /// Too large to keep: only its hash, to tell whether it changed.
     Hash([u8; 32]),
+    /// A file a tool call named that is too large to keep or read through: its size and when it
+    /// last changed, to tell whether it changed.
+    Large {
+        len: u64,
+        modified: Option<SystemTime>,
+    },
     /// Deleted in the working tree.
     Missing,
 }
 
 impl Kept {
     fn of(path: &Path) -> Result<Self, String> {
+        Self::of_within(path, KEPT_CONTENT_LIMIT)
+    }
+
+    /// [`Kept::of`], keeping the file's content only when it's no larger than `limit`.
+    fn of_within(path: &Path, limit: usize) -> Result<Self, String> {
         match fs::read(path) {
-            Ok(bytes) if bytes.len() <= KEPT_CONTENT_LIMIT => Ok(Self::Content(bytes)),
-            Ok(bytes) => Ok(Self::Hash(Sha256::digest(&bytes).into())),
+            Ok(bytes) => Ok(Self::of_bytes(bytes, limit)),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::Missing),
             // A folder (a submodule, say) or something unreadable: compare it by nothing.
             Err(_) if path.is_dir() => Ok(Self::Hash([0; 32])),
             Err(err) => Err(format!("couldn't read {}: {err}", path.display())),
+        }
+    }
+
+    /// `bytes` as content, when they're no larger than `limit` (or [`KEPT_CONTENT_LIMIT`]),
+    /// else as their hash.
+    fn of_bytes(bytes: Vec<u8>, limit: usize) -> Self {
+        if bytes.len() <= limit.min(KEPT_CONTENT_LIMIT) {
+            Self::Content(bytes)
+        } else {
+            Self::Hash(Sha256::digest(&bytes).into())
+        }
+    }
+
+    /// A file a tool call named, as [`Kept::of_within`] keeps it, but only by its size and when
+    /// it last changed ([`Kept::Large`]) when it's too large to keep, rather than reading it
+    /// through.
+    fn of_named(path: &Path, limit: usize) -> Result<Self, String> {
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_file() && meta.len() > KEPT_CONTENT_LIMIT as u64 => {
+                Ok(Self::Large {
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                })
+            }
+            _ => Self::of_within(path, limit),
+        }
+    }
+
+    /// How much content it keeps.
+    fn size(&self) -> usize {
+        match self {
+            Self::Content(bytes) => bytes.len(),
+            Self::Hash(_) | Self::Large { .. } | Self::Missing => 0,
         }
     }
 
@@ -150,6 +198,7 @@ impl Kept {
             (Self::Content(a), Self::Content(b)) => a == b,
             (Self::Missing, Self::Missing) => true,
             (Self::Hash(a), Self::Hash(b)) => a == b,
+            (Self::Large { .. }, Self::Large { .. }) => self == other,
             (Self::Content(bytes), Self::Hash(hash)) | (Self::Hash(hash), Self::Content(bytes)) => {
                 <[u8; 32]>::from(Sha256::digest(bytes)) == *hash
             }
@@ -165,8 +214,13 @@ pub(crate) struct WorkspaceSnapshot {
     /// The working directory, relative to `top` (`""` or `"sub/dir/"`).
     prefix: String,
     head: Option<String>,
+    /// The branch checked out (`refs/heads/main`), or `None` for a detached `HEAD`.
+    branch: Option<String>,
     /// Every path `git status` reported, relative to `top`.
     dirty: BTreeMap<String, Kept>,
+    /// What was staged, as `git update-index -z --index-info` reads it, to stage again once
+    /// commits the step made are undone.
+    staged: Vec<u8>,
 }
 
 /// Paths `git status --porcelain=v1 -z` reports, renames' original paths included.
@@ -195,6 +249,7 @@ pub(crate) fn snapshot(working_dir: &Path) -> Result<WorkspaceSnapshot, String> 
     let top = PathBuf::from(git_line(working_dir, &["rev-parse", "--show-toplevel"])?);
     let prefix = git_line(working_dir, &["rev-parse", "--show-prefix"])?;
     let head = git_line(&top, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
+    let branch = git_line(&top, &["symbolic-ref", "--quiet", "HEAD"]).ok();
     let status = git(
         &top,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
@@ -204,25 +259,70 @@ pub(crate) fn snapshot(working_dir: &Path) -> Result<WorkspaceSnapshot, String> 
         let kept = Kept::of(&top.join(&path))?;
         dirty.insert(path, kept);
     }
+    let staged = match head {
+        Some(_) => git(
+            &top,
+            &[
+                "diff-index",
+                "--cached",
+                "--raw",
+                "-z",
+                "--no-renames",
+                "HEAD",
+            ],
+        )
+        .map(|raw| index_info(&raw))
+        .unwrap_or_default(),
+        None => Vec::new(),
+    };
     Ok(WorkspaceSnapshot {
         top,
         prefix,
         head,
+        branch,
         dirty,
+        staged,
     })
+}
+
+/// What `git diff-index --raw -z --no-renames` reports, as `git update-index -z --index-info`
+/// reads it: each staged path with the mode and object it's staged as, or mode 0 for a path whose
+/// removal is staged.
+fn index_info(raw: &[u8]) -> Vec<u8> {
+    let mut info = Vec::new();
+    let mut records = raw.split(|byte| *byte == 0);
+    while let (Some(fields), Some(path)) = (records.next(), records.next()) {
+        let fields = String::from_utf8_lossy(fields);
+        // `:old_mode new_mode old_object new_object status`
+        let parts: Vec<&str> = fields.trim_start_matches(':').split(' ').collect();
+        let [_, mode, _, object, _] = parts[..] else {
+            continue;
+        };
+        info.extend_from_slice(format!("{mode} {object}\t").as_bytes());
+        info.extend_from_slice(path);
+        info.push(0);
+    }
+    info
 }
 
 /// The outcome of checking a read-only step's workspace.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReadOnlyCheck {
-    /// Files the step changed, created or deleted, relative to the repository root.
+    /// Files the step changed, created or deleted: relative to the repository root, or as they
+    /// are named in full for files outside it.
     pub changed: Vec<String>,
     /// Of those, the ones put back as they were.
     pub reverted: Vec<String>,
     /// Of those, the ones Bruk couldn't put back, with why.
     pub not_reverted: Vec<(String, String)>,
-    /// The step made commits (or moved `HEAD`), which Bruk doesn't undo.
-    pub head_moved: bool,
+    /// How many commits the step made on top of where it started, on the branch it started on,
+    /// which Bruk undid by moving the branch back (BRUK-131). What they changed is among
+    /// [`changed`](Self::changed), put back as the rest is.
+    pub commits_undone: usize,
+    /// What the step did to `HEAD` that Bruk doesn't undo, for people to read after "the agent":
+    /// another branch checked out, or the branch's history rewritten
+    /// (``checked out `fix` in place of `main` ``). A workflow run is held at the step for it.
+    pub head_moved: Option<String>,
     /// Bruk couldn't check the workspace at all (`git` failed), so the step can't be trusted.
     pub error: Option<String>,
 }
@@ -230,19 +330,92 @@ pub struct ReadOnlyCheck {
 impl ReadOnlyCheck {
     /// The step left the workspace as it found it.
     pub fn is_clean(&self) -> bool {
-        self.changed.is_empty() && !self.head_moved && self.error.is_none()
+        self.changed.is_empty()
+            && self.commits_undone == 0
+            && self.head_moved.is_none()
+            && self.error.is_none()
+    }
+
+    /// What people are told of it, unless the step left the workspace as it found it: what the
+    /// step changed, and what Bruk put back and couldn't.
+    pub fn report(&self) -> Option<String> {
+        if self.is_clean() {
+            return None;
+        }
+        if let Some(err) = &self.error {
+            return Some(format!(
+                "Bruk couldn't check the workspace after a read-only step: {err}"
+            ));
+        }
+        if self.changed.is_empty()
+            && self.commits_undone == 0
+            && let Some(moved) = &self.head_moved
+        {
+            return Some(format!(
+                "The agent {moved} in a read-only step, which Bruk left as it is."
+            ));
+        }
+        let mut reason = String::from("The agent changed the workspace in a read-only step");
+        if !self.changed.is_empty() {
+            reason.push_str(&format!(" ({})", self.changed.join(", ")));
+        }
+        if self.commits_undone > 0 {
+            reason.push_str(&format!(" and made {}", commits(self.commits_undone)));
+        }
+        if self.not_reverted.is_empty() && self.head_moved.is_none() {
+            reason.push_str(if self.commits_undone > 0 {
+                "; Bruk undid them and put the files back."
+            } else {
+                "; Bruk put the files back."
+            });
+            return Some(reason);
+        }
+        if self.commits_undone > 0 {
+            reason.push_str("; Bruk undid the commits");
+        }
+        let left: Vec<&str> = self
+            .not_reverted
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect();
+        if !left.is_empty() {
+            reason.push_str(&format!("; Bruk couldn't put back {}", left.join(", ")));
+        }
+        if let Some(moved) = &self.head_moved {
+            reason.push_str(&format!("; it also {moved}, which Bruk left as it is"));
+        }
+        reason.push('.');
+        Some(reason)
     }
 }
 
-/// Compares the workspace with `baseline` and puts back every file the step changed. Paths
-/// under `ignored` (relative to the working directory: what the agent is known to write, such as
-/// its skill files) don't count.
+/// `"1 commit"` or `"3 commits"`.
+fn commits(count: usize) -> String {
+    match count {
+        1 => "1 commit".to_owned(),
+        count => format!("{count} commits"),
+    }
+}
+
+/// Compares the workspace with `baseline` and puts back every file the step changed: those
+/// `git status` shows, and those of `named` (the files the step's tool calls named) that it
+/// doesn't, ignored ones and those outside the repository (BRUK-131). Commits the step made on
+/// top of where it started, on the branch it started on, are undone first, by moving the branch
+/// back, so that what they changed is put back as the rest is. Paths under `ignored` (relative to
+/// the working directory: what the agent is known to write, such as its skill files) don't
+/// count.
 pub(crate) fn check_and_revert(
     baseline: &WorkspaceSnapshot,
+    named: Option<&NamedFiles>,
     ignored: &[String],
 ) -> Result<ReadOnlyCheck, String> {
     let top = &baseline.top;
-    let head = git_line(top, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
+    let mut check = ReadOnlyCheck::default();
+    match check_head(baseline) {
+        HeadCheck::Same => {}
+        HeadCheck::Undone(commits) => check.commits_undone = commits,
+        HeadCheck::Moved(what) => check.head_moved = Some(what),
+    }
     let status = git(
         top,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
@@ -264,10 +437,6 @@ pub(crate) fn check_and_revert(
         current.insert(path, kept);
     }
 
-    let mut check = ReadOnlyCheck {
-        head_moved: head != baseline.head,
-        ..ReadOnlyCheck::default()
-    };
     let mut candidates: Vec<&String> = current.keys().chain(baseline.dirty.keys()).collect();
     candidates.sort();
     candidates.dedup();
@@ -291,7 +460,135 @@ pub(crate) fn check_and_revert(
             Err(reason) => check.not_reverted.push((path.clone(), reason)),
         }
     }
+    if let Some(named) = named {
+        check_named(top, named, &is_ignored, &mut check);
+    }
     Ok(check)
+}
+
+/// What became of `HEAD` in a read-only step.
+#[derive(Debug, PartialEq, Eq)]
+enum HeadCheck {
+    Same,
+    /// It made this many commits on top of where it started, on the branch it started on, and
+    /// Bruk moved the branch back.
+    Undone(usize),
+    /// It moved in a way Bruk doesn't undo, as [`ReadOnlyCheck::head_moved`] says it.
+    Moved(String),
+}
+
+/// Undoes the commits a read-only step made on top of where it started, on the branch it started
+/// on (or on the detached `HEAD` it started on), by moving the branch back where it was and
+/// leaving the files as they are, for the check to put back. Any other move it only describes:
+/// another branch checked out, or the branch's history rewritten.
+fn check_head(baseline: &WorkspaceSnapshot) -> HeadCheck {
+    let top = &baseline.top;
+    let head = git_line(top, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
+    let branch = git_line(top, &["symbolic-ref", "--quiet", "HEAD"]).ok();
+    if head == baseline.head && branch == baseline.branch {
+        return HeadCheck::Same;
+    }
+    if branch != baseline.branch {
+        return HeadCheck::Moved(format!(
+            "checked out {} in place of {}",
+            checkout_name(branch.as_deref(), head.as_deref()),
+            checkout_name(baseline.branch.as_deref(), baseline.head.as_deref())
+        ));
+    }
+    let name = branch.as_deref().map_or_else(
+        || "HEAD".to_owned(),
+        |branch| format!("`{}`", short_branch(branch)),
+    );
+    match (baseline.head.as_deref(), head.as_deref()) {
+        (Some(start), Some(now))
+            if git(top, &["merge-base", "--is-ancestor", start, now]).is_ok() =>
+        {
+            let made = git_line(top, &["rev-list", "--count", &format!("{start}..{now}")])
+                .ok()
+                .and_then(|count| count.parse().ok())
+                .unwrap_or(1);
+            // The files stay as the commits left them, for the check to see what they changed
+            // and put it back, file by file; the index goes back to what was staged.
+            match git(
+                top,
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "reset",
+                    "--mixed",
+                    "--quiet",
+                    start,
+                ],
+            ) {
+                Ok(_) => {
+                    restage(baseline);
+                    HeadCheck::Undone(made)
+                }
+                Err(err) => HeadCheck::Moved(format!(
+                    "made {} on {name}, which Bruk couldn't undo: {err}",
+                    commits(made)
+                )),
+            }
+        }
+        (Some(start), Some(now)) => HeadCheck::Moved(format!(
+            "moved {name} from {} to {}, rewriting its history",
+            short_commit(start),
+            short_commit(now)
+        )),
+        (None, Some(_)) => HeadCheck::Moved(format!("made commits on {name}, which had none")),
+        (Some(start), None) => HeadCheck::Moved(format!(
+            "took {name} off its commit {}",
+            short_commit(start)
+        )),
+        (None, None) => HeadCheck::Same,
+    }
+}
+
+/// Stages again what was staged when the step started.
+fn restage(baseline: &WorkspaceSnapshot) {
+    if baseline.staged.is_empty() {
+        return;
+    }
+    let restaged = ChildCommand::new("git")
+        .args(["update-index", "-z", "--index-info"])
+        .current_dir(&baseline.top)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .timeout(GIT_TIMEOUT)
+        .new_session()
+        .stdin_bytes(baseline.staged.clone())
+        .run()
+        .map_err(|err| err.to_string())
+        .and_then(|output| {
+            if output.success() {
+                Ok(())
+            } else {
+                Err(output.stderr_text().trim().to_owned())
+            }
+        });
+    if let Err(err) = restaged {
+        log::warn!(
+            target: "bruk::modules",
+            "workspace.restage_failed error={err}"
+        );
+    }
+}
+
+/// A checkout as people read it: the branch's name in backticks, or `commit 1a2b3c4` for a
+/// detached `HEAD`.
+fn checkout_name(branch: Option<&str>, head: Option<&str>) -> String {
+    match (branch, head) {
+        (Some(branch), _) => format!("`{}`", short_branch(branch)),
+        (None, Some(head)) => format!("commit {}", short_commit(head)),
+        (None, None) => "no commit".to_owned(),
+    }
+}
+
+fn short_branch(branch: &str) -> &str {
+    branch.strip_prefix("refs/heads/").unwrap_or(branch)
+}
+
+fn short_commit(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
 }
 
 fn revert(top: &Path, path: &str, before: Option<&Kept>) -> Result<(), String> {
@@ -308,7 +605,7 @@ fn revert(top: &Path, path: &str, before: Option<&Kept>) -> Result<(), String> {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err.to_string()),
         },
-        Some(Kept::Hash(_)) => Err(
+        Some(Kept::Hash(_) | Kept::Large { .. }) => Err(
             "it already had uncommitted changes and is too large for Bruk to have kept a copy"
                 .to_owned(),
         ),
@@ -327,6 +624,241 @@ fn revert(top: &Path, path: &str, before: Option<&Kept>) -> Result<(), String> {
                     Err(err) => Err(err.to_string()),
                 }
             }
+        }
+    }
+}
+
+/// The files a read-only session's tool calls named (their locations and diffs), each as it was
+/// when a tool call first named it, so that the check after each turn covers those `git status`
+/// doesn't see: ignored files, and paths outside the repository (BRUK-131). Other writes there
+/// aren't checked: a file no tool call names, or one first named after the agent changed it (unless
+/// a diff of the call says what it was before). Keeping a copy of every ignored folder, such as
+/// dependencies and build output, would cost too much.
+#[derive(Debug)]
+pub(crate) struct NamedFiles {
+    /// Where relative paths are from: the session's working directory.
+    working_dir: PathBuf,
+    /// Each file by its path, as [`resolved`] gives it.
+    files: BTreeMap<PathBuf, Kept>,
+    /// How much content they keep, all told, against [`NAMED_CONTENT_BUDGET`].
+    kept: usize,
+}
+
+impl NamedFiles {
+    pub(crate) fn new(working_dir: &Path) -> Self {
+        Self {
+            working_dir: working_dir.to_path_buf(),
+            files: BTreeMap::new(),
+            kept: 0,
+        }
+    }
+
+    /// Notes the files a tool call, or an update to one, names.
+    pub(crate) fn note_event(&mut self, event: &AgentEvent) {
+        match event {
+            AgentEvent::ToolCallStarted(call) => self.note(&call.locations, &call.diffs),
+            AgentEvent::ToolCallUpdated(update) => self.note(&update.locations, &update.diffs),
+            _ => {}
+        }
+    }
+
+    /// Notes the files a permission request names.
+    pub(crate) fn note_request(&mut self, request: &PermissionRequest) {
+        self.note(&request.locations, &request.diffs);
+    }
+
+    fn note(&mut self, locations: &[FileLocation], diffs: &[FileDiff]) {
+        let named = locations
+            .iter()
+            .map(|location| &location.path)
+            .chain(diffs.iter().map(|diff| &diff.path));
+        for path in named {
+            let path = self.resolve(path);
+            // A folder (a search's, say) is no file to put back.
+            if self.files.contains_key(&path) || path.is_dir() {
+                continue;
+            }
+            let left = NAMED_CONTENT_BUDGET.saturating_sub(self.kept);
+            let Ok(now) = Kept::of_named(&path, left) else {
+                continue;
+            };
+            // A diff whose new text the file has already says what it was before: the agent wrote
+            // it before the call naming it reached Bruk.
+            let before = diffs
+                .iter()
+                .filter(|diff| diff.old_text.as_deref() != Some(diff.new_text.as_str()))
+                .find(|diff| {
+                    self.resolve(&diff.path) == path
+                        && now.same_as(&Kept::Content(diff.new_text.as_bytes().to_vec()))
+                })
+                .map_or(now, |diff| match &diff.old_text {
+                    Some(text) => Kept::of_bytes(text.as_bytes().to_vec(), left),
+                    None => Kept::Missing,
+                });
+            self.kept += before.size();
+            self.files.insert(path, before);
+        }
+    }
+
+    /// `path` in full, a relative one from the working directory.
+    fn resolve(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            resolved(path)
+        } else {
+            resolved(&self.working_dir.join(path))
+        }
+    }
+}
+
+/// `path` (a full one) with `.` and `..` worked out and the symbolic links of the folders it's in
+/// resolved (`/private/var` rather than `/var` on macOS), so a file reads the same however it's
+/// named, as git names the repository's top folder. The file itself, which may not be there yet,
+/// isn't resolved.
+fn resolved(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                plain.pop();
+            }
+            other => plain.push(other.as_os_str()),
+        }
+    }
+    let Some(name) = plain.file_name().map(ToOwned::to_owned) else {
+        return plain;
+    };
+    // The nearest folder that's there, resolved, then the rest as named.
+    let mut folder = plain.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(mut real) = fs::canonicalize(&folder) {
+            real.extend(rest.iter().rev());
+            real.push(name);
+            return real;
+        }
+        match (folder.file_name().map(ToOwned::to_owned), folder.parent()) {
+            (Some(part), Some(parent)) => {
+                rest.push(part);
+                folder = parent.to_path_buf();
+            }
+            _ => return plain,
+        }
+    }
+}
+
+/// Checks the files of `named` that `git status` doesn't see (ignored ones, those in the
+/// repository's `.git` folder and those outside the repository), and puts back those that changed.
+/// Paths `skipped` says (relative to `top`) don't count.
+fn check_named(
+    top: &Path,
+    named: &NamedFiles,
+    skipped: &dyn Fn(&str) -> bool,
+    check: &mut ReadOnlyCheck,
+) {
+    let top = fs::canonicalize(top).unwrap_or_else(|_| top.to_path_buf());
+    // Each with how people see it: relative to the repository's top folder, or in full.
+    let mut unseen: Vec<(&PathBuf, String)> = Vec::new();
+    let mut inside: Vec<(&PathBuf, String)> = Vec::new();
+    for path in named.files.keys() {
+        match path.strip_prefix(&top) {
+            Ok(relative) => {
+                let shown = relative.to_string_lossy().into_owned();
+                if skipped(&shown) {
+                    continue;
+                }
+                if relative.components().next() == Some(Component::Normal(".git".as_ref())) {
+                    unseen.push((path, shown));
+                } else {
+                    inside.push((path, shown));
+                }
+            }
+            Err(_) => unseen.push((path, path.display().to_string())),
+        }
+    }
+    let relative: Vec<&str> = inside.iter().map(|(_, shown)| shown.as_str()).collect();
+    match ignored_by_git(&top, &relative) {
+        Ok(ignored) => unseen.extend(
+            inside
+                .into_iter()
+                .filter(|(_, shown)| ignored.contains(shown)),
+        ),
+        // The rest are left to git status: putting back what git sees as well could undo it.
+        Err(err) => log::warn!(
+            target: "bruk::modules",
+            "workspace.check_ignore_failed error={err}"
+        ),
+    }
+    unseen.sort_by(|a, b| a.1.cmp(&b.1));
+    for (path, shown) in unseen {
+        let before = &named.files[path];
+        let changed = match Kept::of_named(path, KEPT_CONTENT_LIMIT) {
+            Ok(now) => !before.same_as(&now),
+            Err(_) => true,
+        };
+        if !changed {
+            continue;
+        }
+        check.changed.push(shown.clone());
+        match revert_named(path, before) {
+            Ok(()) => check.reverted.push(shown),
+            Err(reason) => check.not_reverted.push((shown, reason)),
+        }
+    }
+}
+
+/// Which of `paths` (relative to `top`) git ignores.
+fn ignored_by_git(top: &Path, paths: &[&str]) -> Result<BTreeSet<String>, String> {
+    if paths.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    let output = ChildCommand::new("git")
+        .args(["check-ignore", "-z", "--stdin"])
+        .current_dir(top)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .timeout(GIT_TIMEOUT)
+        .new_session()
+        .stdin_bytes(input)
+        .run()
+        .map_err(|err| err.to_string())?;
+    match output.status.code() {
+        Some(0) => Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect()),
+        // None of them is.
+        Some(1) => Ok(BTreeSet::new()),
+        _ => Err(format!(
+            "`git check-ignore` failed: {}",
+            output.stderr_text().trim()
+        )),
+    }
+}
+
+/// Puts back a file a tool call named as it was when first named.
+fn revert_named(path: &Path, before: &Kept) -> Result<(), String> {
+    match before {
+        Kept::Content(bytes) => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            }
+            fs::write(path, bytes).map_err(|err| err.to_string())
+        }
+        Kept::Missing => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.to_string()),
+        },
+        Kept::Hash(_) | Kept::Large { .. } => {
+            Err("it was too large for Bruk to have kept a copy".to_owned())
         }
     }
 }
@@ -814,7 +1346,7 @@ mod tests {
         fs::create_dir_all(path.join("skills")).unwrap();
         fs::write(path.join("skills/SKILL.md"), "known side effect\n").unwrap();
 
-        let check = check_and_revert(&baseline, &["skills".to_owned()]).unwrap();
+        let check = check_and_revert(&baseline, None, &["skills".to_owned()]).unwrap();
         assert_eq!(
             check.changed,
             [
@@ -825,8 +1357,12 @@ mod tests {
             ]
         );
         assert_eq!(check.reverted.len(), 4, "{check:?}");
-        assert!(!check.head_moved);
+        assert_eq!((check.commits_undone, &check.head_moved), (0, &None));
         assert!(!check.is_clean());
+        assert_eq!(
+            check.report().unwrap(),
+            "The agent changed the workspace in a read-only step (created.txt, tracked.txt, users-new.txt, users-work.txt); Bruk put the files back."
+        );
 
         assert_eq!(
             fs::read_to_string(path.join("tracked.txt")).unwrap(),
@@ -842,27 +1378,272 @@ mod tests {
         );
         assert!(!path.join("created.txt").exists());
 
-        let again = check_and_revert(&baseline, &["skills".to_owned()]).unwrap();
+        let again = check_and_revert(&baseline, None, &["skills".to_owned()]).unwrap();
         assert!(again.is_clean(), "{again:?}");
+        assert_eq!(again.report(), None);
     }
 
     #[test]
-    fn staged_new_files_and_commits_are_noticed() {
+    fn staged_new_files_are_put_back() {
         let dir = repo();
         let path = dir.path();
         let baseline = snapshot(path).unwrap();
         fs::write(path.join("staged.txt"), "x").unwrap();
         run(path, &["add", "staged.txt"]);
-        let check = check_and_revert(&baseline, &[]).unwrap();
+        let check = check_and_revert(&baseline, None, &[]).unwrap();
         assert_eq!(check.reverted, ["staged.txt"]);
         assert!(!path.join("staged.txt").exists());
         let status = git(path, &["status", "--porcelain"]).unwrap();
         assert!(status.is_empty(), "{}", String::from_utf8_lossy(&status));
+    }
+
+    fn head(dir: &Path) -> String {
+        git_line(dir, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    #[test]
+    fn commits_on_top_of_where_the_step_started_are_undone_and_their_files_put_back() {
+        let dir = repo();
+        let path = dir.path();
+        // Someone's uncommitted work, staged and not, which the commits take with them.
+        fs::write(path.join("users-work.txt"), "uncommitted\n").unwrap();
+        fs::write(path.join("users-new.txt"), "draft\n").unwrap();
+        run(path, &["add", "users-new.txt"]);
+        let started = head(path);
+        let status = git(path, &["status", "--porcelain"]).unwrap();
+        let baseline = snapshot(path).unwrap();
 
         fs::write(path.join("tracked.txt"), "committed by the agent\n").unwrap();
+        fs::write(path.join("made.txt"), "new\n").unwrap();
+        run(path, &["add", "-A"]);
+        run(path, &["commit", "--quiet", "-m", "agent"]);
+        fs::remove_file(path.join("users-work.txt")).unwrap();
+        run(path, &["commit", "--quiet", "-am", "again"]);
+
+        let check = check_and_revert(&baseline, None, &[]).unwrap();
+        assert_eq!(check.commits_undone, 2, "{check:?}");
+        assert_eq!(check.head_moved, None);
+        assert_eq!(check.changed, ["made.txt", "tracked.txt", "users-work.txt"]);
+        assert_eq!(check.reverted, check.changed);
+        assert_eq!(head(path), started);
+        assert_eq!(
+            git_line(path, &["symbolic-ref", "HEAD"]).unwrap(),
+            "refs/heads/main"
+        );
+        assert_eq!(
+            fs::read_to_string(path.join("tracked.txt")).unwrap(),
+            "original\n"
+        );
+        assert!(!path.join("made.txt").exists());
+        assert_eq!(
+            fs::read_to_string(path.join("users-work.txt")).unwrap(),
+            "uncommitted\n"
+        );
+        assert_eq!(
+            fs::read_to_string(path.join("users-new.txt")).unwrap(),
+            "draft\n"
+        );
+        // What was staged is staged again, and nothing else.
+        assert_eq!(
+            String::from_utf8_lossy(&git(path, &["status", "--porcelain"]).unwrap()),
+            String::from_utf8_lossy(&status)
+        );
+        assert_eq!(
+            check.report().unwrap(),
+            "The agent changed the workspace in a read-only step (made.txt, tracked.txt, users-work.txt) and made 2 commits; Bruk undid them and put the files back."
+        );
+        assert!(check_and_revert(&baseline, None, &[]).unwrap().is_clean());
+    }
+
+    #[test]
+    fn another_branch_checked_out_or_history_rewritten_is_described_and_left_as_it_is() {
+        let dir = repo();
+        let path = dir.path();
+        let started = head(path);
+        let baseline = snapshot(path).unwrap();
+        run(path, &["checkout", "--quiet", "-b", "other"]);
+        fs::write(path.join("tracked.txt"), "on the other branch\n").unwrap();
+        let check = check_and_revert(&baseline, None, &[]).unwrap();
+        assert_eq!(check.commits_undone, 0);
+        assert_eq!(
+            check.head_moved.as_deref(),
+            Some("checked out `other` in place of `main`")
+        );
+        // The files are put back all the same; the branch stays.
+        assert_eq!(check.reverted, ["tracked.txt"]);
+        assert_eq!(
+            git_line(path, &["symbolic-ref", "HEAD"]).unwrap(),
+            "refs/heads/other"
+        );
+        assert_eq!(
+            check.report().unwrap(),
+            "The agent changed the workspace in a read-only step (tracked.txt); it also checked out `other` in place of `main`, which Bruk left as it is."
+        );
+
+        run(path, &["checkout", "--quiet", "main"]);
+        run(path, &["commit", "--quiet", "--amend", "-m", "rewritten"]);
+        let rewritten = head(path);
+        let check = check_and_revert(&baseline, None, &[]).unwrap();
+        assert_eq!(
+            check.head_moved,
+            Some(format!(
+                "moved `main` from {} to {}, rewriting its history",
+                &started[..7],
+                &rewritten[..7]
+            ))
+        );
+        assert_eq!(head(path), rewritten);
+        assert!(check.changed.is_empty());
+        assert!(
+            check
+                .report()
+                .unwrap()
+                .starts_with("The agent moved `main` from")
+        );
+
+        // A detached HEAD that moved on stays a detached HEAD.
+        run(path, &["checkout", "--quiet", "--detach", &started]);
+        let baseline = snapshot(path).unwrap();
+        run(path, &["checkout", "--quiet", "main"]);
+        let check = check_and_revert(&baseline, None, &[]).unwrap();
+        assert_eq!(
+            check.head_moved,
+            Some(format!(
+                "checked out `main` in place of commit {}",
+                &started[..7]
+            ))
+        );
+    }
+
+    #[test]
+    fn commits_on_a_detached_head_are_undone_too() {
+        let dir = repo();
+        let path = dir.path();
+        let started = head(path);
+        run(path, &["checkout", "--quiet", "--detach"]);
+        let baseline = snapshot(path).unwrap();
+        fs::write(path.join("tracked.txt"), "committed by the agent\n").unwrap();
         run(path, &["commit", "--quiet", "-am", "agent"]);
-        let check = check_and_revert(&baseline, &[]).unwrap();
-        assert!(check.head_moved);
+        let check = check_and_revert(&baseline, None, &[]).unwrap();
+        assert_eq!((check.commits_undone, &check.head_moved), (1, &None));
+        assert_eq!(head(path), started);
+        assert_eq!(
+            fs::read_to_string(path.join("tracked.txt")).unwrap(),
+            "original\n"
+        );
+    }
+
+    #[test]
+    fn files_the_tool_calls_named_are_put_back_even_when_ignored_or_outside_the_repository() {
+        use factory_module_api::agent::{ToolCall, ToolCallUpdate, ToolKind};
+
+        let dir = repo();
+        let path = dir.path();
+        fs::write(path.join(".gitignore"), "deps/\n").unwrap();
+        run(path, &["add", ".gitignore"]);
+        run(path, &["commit", "--quiet", "-m", "ignore deps"]);
+        fs::create_dir_all(path.join("deps")).unwrap();
+        fs::write(path.join("deps/lib.js"), "lib\n").unwrap();
+        fs::write(path.join("deps/late.js"), "before\n").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let elsewhere = outside.path().join("notes.txt");
+        fs::write(&elsewhere, "mine\n").unwrap();
+        let baseline = snapshot(path).unwrap();
+
+        let mut named = NamedFiles::new(&path.join("deps"));
+        // Named as the working directory has them, before the agent writes.
+        named.note_event(&AgentEvent::ToolCallStarted(
+            ToolCall::new("t1", "Read lib.js", ToolKind::Read)
+                .with_location(FileLocation::new("lib.js"))
+                .with_location(FileLocation::new(".")),
+        ));
+        named.note_event(&AgentEvent::ToolCallUpdated(
+            ToolCallUpdate::new("t1").with_location(FileLocation::new(&elsewhere)),
+        ));
+        named.note_request(
+            &PermissionRequest::new("t2", "Write made.js", ToolKind::Edit)
+                .with_diff(FileDiff::new(path.join("deps/../deps/made.js"), "x")),
+        );
+        named.note_event(&AgentEvent::ToolCallStarted(
+            ToolCall::new("t3", "Edit README", ToolKind::Edit)
+                .with_location(FileLocation::new(path.join("tracked.txt"))),
+        ));
+
+        fs::write(path.join("deps/lib.js"), "changed\n").unwrap();
+        fs::write(&elsewhere, "overwritten\n").unwrap();
+        fs::write(path.join("deps/made.js"), "x").unwrap();
+        fs::write(path.join("tracked.txt"), "changed\n").unwrap();
+        // Written before the call naming it reached Bruk, whose diff says what it was.
+        fs::write(path.join("deps/late.js"), "after\n").unwrap();
+        named.note_event(&AgentEvent::ToolCallStarted(
+            ToolCall::new("t4", "Edit late.js", ToolKind::Edit)
+                .with_diff(FileDiff::new("late.js", "after\n").with_old_text("before\n")),
+        ));
+        // Nothing names this one, so it isn't checked.
+        fs::write(path.join("deps/unnamed.js"), "x").unwrap();
+
+        let check = check_and_revert(&baseline, Some(&named), &[]).unwrap();
+        let shown_elsewhere = fs::canonicalize(&elsewhere).unwrap().display().to_string();
+        let mut expected = vec![
+            "tracked.txt".to_owned(),
+            shown_elsewhere,
+            "deps/late.js".to_owned(),
+            "deps/lib.js".to_owned(),
+            "deps/made.js".to_owned(),
+        ];
+        expected[1..].sort();
+        assert_eq!(check.changed, expected);
+        assert_eq!(check.reverted, check.changed);
+        assert_eq!(
+            fs::read_to_string(path.join("deps/lib.js")).unwrap(),
+            "lib\n"
+        );
+        assert_eq!(
+            fs::read_to_string(path.join("deps/late.js")).unwrap(),
+            "before\n"
+        );
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "mine\n");
+        assert!(!path.join("deps/made.js").exists());
+        assert!(path.join("deps/unnamed.js").exists());
+        assert_eq!(
+            fs::read_to_string(path.join("tracked.txt")).unwrap(),
+            "original\n"
+        );
+        assert!(
+            check_and_revert(&baseline, Some(&named), &[])
+                .unwrap()
+                .is_clean()
+        );
+    }
+
+    #[test]
+    fn named_files_past_the_budget_or_too_large_to_keep_are_only_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut named = NamedFiles::new(dir.path());
+        named.kept = NAMED_CONTENT_BUDGET - 2;
+        fs::write(dir.path().join("over.txt"), "three").unwrap();
+        fs::write(
+            dir.path().join("large.bin"),
+            vec![0_u8; KEPT_CONTENT_LIMIT + 1],
+        )
+        .unwrap();
+        named.note(
+            &[
+                FileLocation::new("over.txt"),
+                FileLocation::new("large.bin"),
+            ],
+            &[],
+        );
+        let over = resolved(&dir.path().join("over.txt"));
+        let large = resolved(&dir.path().join("large.bin"));
+        assert!(matches!(named.files[&over], Kept::Hash(_)));
+        assert!(matches!(named.files[&large], Kept::Large { .. }));
+        assert!(named.files[&large].same_as(&Kept::of_named(&large, KEPT_CONTENT_LIMIT).unwrap()));
+        fs::write(&over, "changed").unwrap();
+        fs::write(&large, "now small").unwrap();
+        assert!(!named.files[&large].same_as(&Kept::of_named(&large, KEPT_CONTENT_LIMIT).unwrap()));
+        assert!(revert_named(&over, &named.files[&over]).is_err());
+        assert!(revert_named(&large, &named.files[&large]).is_err());
     }
 
     fn worktrees(repo: &Path) -> usize {

@@ -54,10 +54,10 @@ use factory_module_api::{
 };
 use factory_modules::{
     ChildChange, ChildModels, ChildOutcome, ChildSignal, HostError, HostSession, ModuleHost,
-    NoHost, PermissionPrompt, PermissionPrompter, PromptSettled, PromptSubagent, STARTING_AGENTS,
-    SessionEnvironment, SessionEventSink, SessionRequest, SubagentChild, SubagentDef,
-    SubagentLauncher, Subagents, TurnError, TurnOutcome, open_timed_out_message, sandbox_mode,
-    subagents::is_subagent_tool_call, unreachable_mcp_servers,
+    NoHost, PermissionPrompt, PermissionPrompter, PromptSettled, PromptSubagent, ReadOnlyCheck,
+    STARTING_AGENTS, SessionEnvironment, SessionEventSink, SessionRequest, SubagentChild,
+    SubagentDef, SubagentLauncher, Subagents, TurnError, TurnOutcome, open_timed_out_message,
+    sandbox_mode, subagents::is_subagent_tool_call, unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretRedactor};
 use factory_types::{
@@ -1401,6 +1401,16 @@ pub(crate) fn run_module_turn(
     transcript.close_blocks();
     session.close();
 
+    // What the read-only check after the turn found and put back, however the turn ended
+    // (BRUK-131): a reply that finishes fails with it, and otherwise the chat shows it.
+    let read_only = match &result {
+        Some(Ok(outcome)) => outcome.read_only_check.as_ref(),
+        Some(Err(err)) => err.read_only_check.as_deref(),
+        None => None,
+    }
+    .and_then(ReadOnlyCheck::report);
+    let finished = matches!(result, Some(Ok(_)));
+
     let (usage, failure) = match result {
         Some(Ok(outcome)) => {
             match outcome.stop_reason {
@@ -1462,6 +1472,13 @@ pub(crate) fn run_module_turn(
             )),
         ),
     };
+    if let Some(report) = &read_only
+        && !(finished && !stopped && went_quiet.is_none() && transcript.mcp_blocking.is_empty())
+    {
+        transcript.send(ChatEvent::Notice {
+            text: redactor.redact(report),
+        });
+    }
     // A turn the host cancelled for going quiet ends saying so; what it used still counts.
     let failure = match went_quiet {
         Some(quiet) => Some(format!(

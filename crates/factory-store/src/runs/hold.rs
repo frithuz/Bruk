@@ -26,6 +26,11 @@
 //! ([`agent_found_signed_out`](crate::agent_pages::agent_found_signed_out)), and once its check
 //! no longer says so, Retry Step runs the step again. Until then only signing in and Stop Run are
 //! offered.
+//!
+//! And a run whose read-only step moved its checkout in a way Bruk doesn't undo (BRUK-131):
+//! another branch checked out, or the branch's history rewritten. It's frozen at that step, its
+//! banner and Inbox item say what moved, and it offers Retry Step, for once people have put the
+//! checkout back, and Stop Run.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -89,9 +94,19 @@ impl HeldRun {
             HeldAt::TimedOut
         } else if self.record.signed_out {
             HeldAt::SignedOut
+        } else if self.record.moved.is_some() {
+            HeldAt::Moved
         } else {
             HeldAt::Before
         }
+    }
+
+    /// The agent of the step it is held at or before, as people read it.
+    fn agent_label(&self) -> String {
+        self.record.ahead.first().map_or_else(
+            || "its agent".to_owned(),
+            |step| step.agent.provider.label(),
+        )
     }
 
     /// What the run view says of it and offers.
@@ -106,11 +121,20 @@ impl HeldRun {
                 state: self.saved.status,
                 message: format!(
                     "Step '{before}' timed out: {} sent nothing for {}, so Bruk stopped it. Retry Step runs it again, and the steps before it keep their work.",
-                    self.record.ahead.first().map_or_else(
-                        || "its agent".to_owned(),
-                        |step| step.agent.provider.label()
-                    ),
+                    self.agent_label(),
                     format_span(std::time::Duration::from_secs(quiet_secs))
+                ),
+                action: None,
+                can_resume: true,
+                offers_restart_fresh: false,
+                retries_step: true,
+            },
+            None if let Some(moved) = &self.record.moved => HeldRunBanner {
+                run_id: self.saved.id.clone(),
+                state: self.saved.status,
+                message: format!(
+                    "Step '{before}' is read-only, but {} {moved}, which Bruk doesn't undo. Put the checkout back as it was, then Retry Step runs the step again, and the steps before it keep their work.",
+                    self.agent_label()
                 ),
                 action: None,
                 can_resume: true,
@@ -171,6 +195,7 @@ impl HeldRun {
         let title = match self.held_at() {
             HeldAt::TimedOut => format!("Run #{} timed out", run.run_number),
             HeldAt::SignedOut => format!("Run #{} needs sign-in", run.run_number),
+            HeldAt::Moved => format!("Run #{}'s checkout moved", run.run_number),
             HeldAt::Before => format!("Run #{} is {}", run.run_number, state.to_lowercase()),
         };
         let why = run.summary.clone();
@@ -220,6 +245,8 @@ enum HeldAt {
     TimedOut,
     /// At its step, which found its agent signed out (BRUK-117).
     SignedOut,
+    /// At its step, read-only, which moved its checkout in a way Bruk doesn't undo (BRUK-131).
+    Moved,
 }
 
 impl HeldAt {
@@ -268,6 +295,12 @@ fn held_message(before: &str, step: &str, lock: &ChatLock, held_at: HeldAt) -> S
             (HeldAt::SignedOut, true) => format!("Step '{before}' stopped: {cause}. {fix}"),
             (HeldAt::SignedOut, false) => format!(
                 "Step '{before}' stopped as its agent wasn't signed in, and step '{step}' after it can't run now: {cause}. {fix}"
+            ),
+            (HeldAt::Moved, true) => format!(
+                "Step '{before}' moved its checkout, and it can't run again now: {cause}. {fix}"
+            ),
+            (HeldAt::Moved, false) => format!(
+                "Step '{before}' moved its checkout, and step '{step}' after it can't run now: {cause}. {fix}"
             ),
             (_, true) => {
                 format!("Step '{before}' timed out, and it can't run again now: {cause}. {fix}")
