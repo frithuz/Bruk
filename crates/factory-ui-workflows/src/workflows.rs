@@ -1352,9 +1352,10 @@ fn inspector_ad_hoc_card(
     let held = store::workflow_hold(&workflow.id).is_some();
     let start = move || {
         let prompt = ad_hoc_summary.get_untracked();
-        // What was typed stays when the run doesn't start.
+        // What was typed stays when the run doesn't start. A run that starts may open its run
+        // view in place of this page, box and all (BRUK-118).
         if store::launch_overview_ad_hoc_run(&wf_id, &prompt) && !prompt.trim().is_empty() {
-            ad_hoc_summary.set(String::new());
+            ad_hoc_summary.try_set(String::new());
         }
     };
 

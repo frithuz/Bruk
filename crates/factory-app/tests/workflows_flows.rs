@@ -1816,6 +1816,72 @@ fn real_workflow_run_executes_shell_and_approval_gate_via_inbox_and_persists_to_
     assert_eq!(runs[0].status, factory_core::RunExecutionState::Succeeded);
 }
 
+/// Starting an ad-hoc run opens its run view in place of the page it was started from, box and
+/// all: neither the Workflows page nor the workflow editor touches its box once it's gone, so
+/// nothing panics on the UI thread (BRUK-118). What was typed stays when no run starts.
+#[test]
+fn starting_an_ad_hoc_run_touches_nothing_of_the_page_it_replaces() {
+    let temp = TempDir::new().unwrap();
+    let repo_dir = temp.path().join("gate-repo");
+    std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
+    std::fs::write(
+        repo_dir.join(".agents/bruk/workflows/gate.yaml"),
+        "id: gate\nname: Gate\ndescription: Waits at a gate\ntriggers:\n  work_queue: false\n  ad_hoc: true\nnodes:\n  - kind: approval_gate\n    id: approve\n    name: Approval\n    prompt: Approve it\n",
+    )
+    .unwrap();
+
+    let (mut app, panics) = start_with_db_watching_panics(temp.path().join("factory.db"));
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "gate-repo").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'gate-repo'").unwrap();
+
+    // From the Workflows page: a blank task starts nothing and stays in the box.
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-row-gate").unwrap();
+    app.press("id:wfo-row-gate").unwrap();
+    app.press("id:wfo-inspector-adhoc").unwrap();
+    app.wait_for("id:wfo-adhoc-input").unwrap();
+    app.type_text("id:wfo-adhoc-input", "   ").unwrap();
+    app.press("id:wfo-adhoc-start").unwrap();
+    app.wait_for("Enter a task or issue reference for the ad-hoc run.")
+        .unwrap();
+    assert_eq!(
+        app.screen().input_text("id:wfo-adhoc-input").unwrap(),
+        Some("   ")
+    );
+
+    // A task starts the run, whose view replaces the page.
+    app.clear("id:wfo-adhoc-input").unwrap();
+    app.type_text("id:wfo-adhoc-input", "From the page")
+        .unwrap();
+    app.press("id:wfo-adhoc-start").unwrap();
+    app.wait_for("id:wf-approve-gate-btn").unwrap();
+    assert!(!app.screen().matches("id:wfo-adhoc-input").unwrap());
+    assert_eq!(panics.all(), Vec::<String>::new());
+
+    // From the workflow editor, whose box goes the same way.
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-row-gate").unwrap();
+    app.press("id:wfo-row-gate").unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for("id:wfe-header-adhoc").unwrap();
+    app.press("id:wfe-header-adhoc").unwrap();
+    app.wait_for("id:wfe-adhoc-input").unwrap();
+    app.type_text("id:wfe-adhoc-input", "From the editor")
+        .unwrap();
+    app.press("id:wfe-adhoc-start").unwrap();
+    app.wait_for_gone("id:wfe-adhoc-input", std::time::Duration::from_secs(10))
+        .unwrap();
+    app.wait_for("id:wf-approve-gate-btn").unwrap();
+    assert!(app.screen().shows("Run #2"));
+    assert_eq!(panics.all(), Vec::<String>::new());
+}
+
 /// Approving a review gate from the run header answers the gate's Inbox item too, so the Inbox
 /// offers only the gate the run waits at next, and approving there finishes the run.
 #[test]

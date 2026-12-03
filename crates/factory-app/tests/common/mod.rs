@@ -1,8 +1,14 @@
 #![allow(dead_code)]
 
-use std::{ffi::OsString, path::PathBuf};
+use std::{
+    cell::RefCell,
+    ffi::OsString,
+    path::PathBuf,
+    sync::{Arc, Mutex, Once, PoisonError},
+};
 
 use nsh_core::{
+    ApproxTextEngine,
     platform::Os,
     prelude::{Size, px},
 };
@@ -25,15 +31,75 @@ pub fn start_with_db(db_path: PathBuf) -> Headless {
 
 /// Starts the app on `db_path`, looking helper CLIs such as `gh` up on `path_env`.
 pub fn start_with_db_and_path_env(db_path: PathBuf, path_env: OsString) -> Headless {
+    let mut app = Headless::start(db_config(db_path, path_env)).unwrap();
+    app.wait_for("Dashboard").unwrap();
+    app
+}
+
+/// [`start_with_db`], recording the panics on the app's UI thread.
+pub fn start_with_db_watching_panics(db_path: PathBuf) -> (Headless, EnginePanics) {
+    let (mut app, panics) = EnginePanics::start(db_config(db_path, OsString::new()));
+    app.wait_for("Dashboard").unwrap();
+    (app, panics)
+}
+
+fn db_config(db_path: PathBuf, path_env: OsString) -> EngineConfig {
     without_builtin_modules();
     let mut config = EngineConfig::new(factory_app::root_with_db_path_and_path_env(
         db_path, path_env,
     ));
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
-    let mut app = Headless::start(config).unwrap();
-    app.wait_for("Dashboard").unwrap();
-    app
+    config
+}
+
+/// The panics on one app's engine thread, the UI thread its views' code runs on. The core
+/// catches a panic in that code, logs it and goes on, so a test passes through one unless it
+/// looks.
+#[derive(Clone, Default)]
+pub struct EnginePanics(Arc<Mutex<Vec<String>>>);
+
+thread_local! {
+    /// Where a panic on this thread is recorded: set on the engine thread of an app
+    /// [`EnginePanics::start`] started.
+    static ENGINE_PANICS: RefCell<Option<EnginePanics>> = const { RefCell::new(None) };
+}
+
+impl EnginePanics {
+    /// Starts `config`'s app, recording the panics on its engine thread. The apps other tests
+    /// start meanwhile have engine threads of their own, whose panics it leaves out.
+    pub fn start(config: EngineConfig) -> (Headless, EnginePanics) {
+        static HOOK: Once = Once::new();
+        HOOK.call_once(|| {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let _ = ENGINE_PANICS.try_with(|panics| {
+                    if let Some(panics) = &*panics.borrow() {
+                        panics.lock().push(info.to_string());
+                    }
+                });
+                previous(info);
+            }));
+        });
+        let panics = EnginePanics::default();
+        let recorded = panics.clone();
+        // The text engine is made on the engine thread, before the app starts there.
+        let app = Headless::start_with_text_engine(config, move || {
+            ENGINE_PANICS.with(|panics| *panics.borrow_mut() = Some(recorded));
+            ApproxTextEngine
+        })
+        .unwrap();
+        (app, panics)
+    }
+
+    /// The panics so far, as Rust prints them.
+    pub fn all(&self) -> Vec<String> {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Waits for the launch-time agent checks to settle, then presses an agent's row in Preferences

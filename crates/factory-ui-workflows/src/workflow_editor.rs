@@ -984,9 +984,10 @@ fn version_history_card(doc: &WorkflowEditorDocument) -> impl IntoElement {
 fn editor_ad_hoc_card(workflow_name: &str, ad_hoc_prompt: Signal<String>) -> impl IntoElement {
     let start = move || {
         let prompt = ad_hoc_prompt.get_untracked();
-        // What was typed stays when the run doesn't start.
+        // What was typed stays when the run doesn't start. A run that starts opens its run view
+        // in place of the editor, box and all (BRUK-118).
         if store::launch_editor_ad_hoc_run(&prompt) && !prompt.trim().is_empty() {
-            ad_hoc_prompt.set(String::new());
+            ad_hoc_prompt.try_set(String::new());
         }
     };
 
