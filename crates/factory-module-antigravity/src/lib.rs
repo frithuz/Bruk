@@ -23,8 +23,10 @@
 //!   thinking level and mode go through the session's config options (`model`,
 //!   `thinking_level`, `mode`), the mode from [`factory_acp::sandbox::antigravity`]. It loads
 //!   the repository's `GEMINI.md` and `AGENTS.md` by itself.
-//! - **Workspaces.** Each session writes `skills/system/run-workflow/SKILL.md` where it works:
-//!   the host hides it from git in worktrees and warns before a run in the user's own checkout.
+//! - **Workspaces.** Each session writes `skills/system/run-workflow/SKILL.md` where it works, in
+//!   a worktree or the user's own checkout alike: the host hides it from git, saying why in the
+//!   exclude file, doesn't open a session where the repository tracks a file at that path, and
+//!   deletes it from the user's own checkout once the last session using the folder has closed.
 //! - **Read-only.** It has no read-only mode and not every write asks, so the host refuses its
 //!   edits and commands in read-only steps, checks the workspace afterwards, and puts back what
 //!   changed.

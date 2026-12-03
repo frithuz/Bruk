@@ -286,19 +286,16 @@ fn the_descriptor_says_what_antigravity_does_and_doesnt() {
     assert!(caps.prompt.images && caps.prompt.audio && caps.prompt.embedded_resources);
     assert!(caps.prompt.additional_directories);
 
-    // The file every session writes is hidden from git in worktrees, and the host warns before a
-    // run in the user's own checkout.
-    assert_eq!(
-        descriptor.side_effects.git_exclude_paths,
-        [agent::WORKSPACE_FILE]
-    );
+    // The file every session writes is hidden from git wherever it works, under a comment saying
+    // why.
+    let excluded = &descriptor.side_effects.git_exclude_paths;
+    assert_eq!(excluded.len(), 1);
+    assert_eq!(excluded[0].path, agent::WORKSPACE_FILE);
     assert_eq!(agent::WORKSPACE_FILE, "skills/system/run-workflow/SKILL.md");
-    let warning = descriptor
-        .side_effects
-        .user_checkout_warning
-        .as_deref()
-        .unwrap();
-    assert!(warning.contains(agent::WORKSPACE_FILE), "{warning}");
+    assert_eq!(
+        excluded[0].reason,
+        "Antigravity writes this skill file at the start of every session."
+    );
 
     let caveats: Vec<_> = descriptor.caveats.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(

@@ -21,7 +21,7 @@ use factory_module_api::{
         PermissionDecision, PermissionOption, PermissionOptionKind, PermissionRequest,
         PromptCapabilities, PromptContent, PromptOutcome, PromptRequest, SandboxMode,
         SessionStartRequest, StopReason, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCheck,
-        ToolKind, UsageReport, UsageScope,
+        ToolKind, UsageReport, UsageScope, WorkspaceSideEffects,
     },
 };
 use factory_modules::{
@@ -130,6 +130,7 @@ type OpenCheck = dyn Fn(&SessionStartRequest) -> Option<AgentError> + Send + Syn
 
 struct FakeClaude {
     capabilities: AgentCapabilities,
+    side_effects: WorkspaceSideEffects,
     script: Arc<Script>,
     rec: Arc<Recorded>,
     open_check: Option<Arc<OpenCheck>>,
@@ -139,6 +140,7 @@ impl AgentProvider for FakeClaude {
     fn descriptor(&self) -> AgentDescriptor {
         AgentDescriptor::new(AgentProviderId::from_static("claude"), "Claude", "Cl")
             .with_capabilities(self.capabilities.clone())
+            .with_side_effects(self.side_effects.clone())
     }
 
     fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
@@ -267,10 +269,28 @@ fn fake_host_opening(
     script: Arc<Script>,
     open_check: Option<Arc<OpenCheck>>,
 ) -> (Arc<ModuleHost>, Arc<Recorded>) {
+    fake_host_leaving(
+        dir,
+        capabilities,
+        WorkspaceSideEffects::default(),
+        script,
+        open_check,
+    )
+}
+
+/// [`fake_host_opening`], with an agent that leaves `side_effects` where it works.
+fn fake_host_leaving(
+    dir: &Path,
+    capabilities: AgentCapabilities,
+    side_effects: WorkspaceSideEffects,
+    script: Arc<Script>,
+    open_check: Option<Arc<OpenCheck>>,
+) -> (Arc<ModuleHost>, Arc<Recorded>) {
     let rec = Arc::new(Recorded::default());
     let module = FakeModule {
         agent: Arc::new(FakeClaude {
             capabilities,
+            side_effects,
             script,
             rec: Arc::clone(&rec),
             open_check,
@@ -570,6 +590,68 @@ fn a_chat_turn_runs_through_its_module_with_the_chats_context_and_policy() {
     );
     assert_eq!(context.model.as_deref(), Some("claude-opus"));
     assert!(!context.has_breakdown);
+}
+
+/// What Antigravity leaves where it works, for a fake that writes it.
+fn skill_file() -> WorkspaceSideEffects {
+    WorkspaceSideEffects::new().with_git_exclude_path(
+        "skills/system/run-workflow/SKILL.md",
+        "Claude writes this skill file at the start of every session.",
+    )
+}
+
+/// A script that writes the skill file in `repo`, as Antigravity does where it works, and keeps
+/// what `git status` said then.
+fn writes_skill_file(repo: &Path, seen: Arc<Mutex<Option<String>>>) -> Arc<Script> {
+    let repo = repo.to_path_buf();
+    Arc::new(move |turn: &Turn<'_>| {
+        let skill = repo.join("skills/system/run-workflow/SKILL.md");
+        fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        fs::write(&skill, "how to run a workflow\n").unwrap();
+        let status = std::process::Command::new("git")
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        *lock(&seen) = Some(String::from_utf8_lossy(&status.stdout).into_owned());
+        turn.send(AgentEvent::message("Done."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    })
+}
+
+#[test]
+fn an_agent_that_writes_files_where_it_works_chats_in_the_projects_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let seen = Arc::new(Mutex::new(None));
+    let (host, rec) = fake_host_leaving(
+        temp.path(),
+        caps(),
+        skill_file(),
+        writes_skill_file(&repo, Arc::clone(&seen)),
+        None,
+    );
+    let req = request(temp.path(), modules(&host));
+    let (status, events) = run(&req);
+
+    // Nothing to confirm: the turn runs in the project's own checkout.
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    assert!(!rec.start().is_isolated_worktree);
+    assert_eq!(lock(&seen).as_deref(), Some(""), "git saw the agent's file");
+    let exclude = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+    assert!(
+        exclude.contains("# Added by Bruk: Claude writes this skill file at the start of every session.\n# It isn't part of this repository, and Bruk deletes it when Claude is done with this folder.\n/skills/system/run-workflow/SKILL.md\n"),
+        "{exclude}"
+    );
+    // The chat's session closed with the turn, and the file with it.
+    assert!(!repo.join("skills").exists());
 }
 
 #[test]

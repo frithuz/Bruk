@@ -47,7 +47,7 @@ use crate::{
     pricing,
     process::ProcessTracker,
     redaction::EventRedactor,
-    workspace::{self, NamedFiles, ReadOnlyCheck, WorkspaceSnapshot},
+    workspace::{self, AgentFilesLease, NamedFiles, ReadOnlyCheck, WorkspaceSnapshot},
 };
 
 /// Hands out each session's key in the host's broker of questions.
@@ -123,8 +123,6 @@ pub struct SessionRequest {
     /// When the turn last heard from its agent. Shared by clones of the request, so what the
     /// subagents opened from them do counts toward the parent's quiet timeout.
     pub(crate) activity: TurnActivity,
-    /// People saw the agent's warning about running in their own checkout and went ahead.
-    pub user_checkout_confirmed: bool,
     /// How a workspace-write session answers network requests and sandbox escapes: the
     /// project's policy. The default refuses them all without asking.
     pub network_policy: SandboxNetworkPolicy,
@@ -239,7 +237,6 @@ impl SessionRequest {
             replay_history: false,
             quiet_timeout: None,
             activity: TurnActivity::default(),
-            user_checkout_confirmed: false,
             network_policy: SandboxNetworkPolicy::default(),
             permission_prompter: None,
             permission_timeout: SandboxNetworkPolicy::default().prompt_timeout(),
@@ -354,12 +351,6 @@ impl SessionRequest {
     #[must_use]
     pub fn with_quiet_timeout(mut self, timeout: Duration) -> Self {
         self.quiet_timeout = Some(timeout);
-        self
-    }
-
-    #[must_use]
-    pub fn with_user_checkout_confirmed(mut self, confirmed: bool) -> Self {
-        self.user_checkout_confirmed = confirmed;
         self
     }
 
@@ -894,6 +885,9 @@ pub(crate) struct SessionInner {
     quiet_timeout: Option<Duration>,
     /// The quiet timeout the host cancelled the running or last turn after, if it did.
     went_quiet: Mutex<Option<Duration>>,
+    /// In the user's own checkout or a folder without git: the session counted among those that
+    /// write its agent's files there, which go once the last of them has closed (BRUK-139).
+    agent_files: Mutex<Option<AgentFilesLease>>,
 }
 
 impl SessionInner {
@@ -971,6 +965,8 @@ impl SessionInner {
         if let Some(endpoint) = &self.bruk_mcp {
             endpoint.close();
         }
+        // Nothing of the agent's runs now to write its files again.
+        drop(lock(&self.agent_files).take());
         log::debug!(
             target: "bruk::modules",
             "{} session.closed processes={stopped}",
@@ -1186,14 +1182,22 @@ impl HostSession {
     /// workspace after a turn, however it ended, and puts back what changed.
     fn check_read_only(&self) -> Option<ReadOnlyCheck> {
         let baseline = self.inner.baseline.as_ref()?;
-        let ignored = &self.inner.agent.descriptor.side_effects.git_exclude_paths;
+        let ignored: Vec<String> = self
+            .inner
+            .agent
+            .descriptor
+            .side_effects
+            .git_exclude_paths
+            .iter()
+            .map(|file| file.path.clone())
+            .collect();
         let named = self
             .inner
             .callbacks
             .named_files
             .as_ref()
             .map(|named| lock(named));
-        let check = match workspace::check_and_revert(baseline, named.as_deref(), ignored) {
+        let check = match workspace::check_and_revert(baseline, named.as_deref(), &ignored) {
             Ok(check) => {
                 if !check.is_clean() {
                     log::warn!(
@@ -1352,9 +1356,14 @@ impl ModuleHost {
     ///
     /// Before the agent starts, the host:
     ///
-    /// - refuses to run an agent that leaves files in the workspace in the user's own checkout
-    ///   until people have seen its warning ([`HostError::CheckoutWarning`]);
-    /// - adds those files to an isolated worktree's `.git/info/exclude`;
+    /// - for an agent that writes files where it works
+    ///   ([`WorkspaceSideEffects::git_exclude_paths`](factory_module_api::agent::WorkspaceSideEffects::git_exclude_paths)),
+    ///   in a git working directory, worktree or the user's own checkout alike, refuses to open
+    ///   the session when the repository tracks a file at one of them, which the agent would
+    ///   overwrite, saying why ([`HostError::Workspace`]), and otherwise adds them to git's
+    ///   exclude file, each under a comment saying Bruk added it, which agent writes it and why;
+    ///   in the user's own checkout, and in a folder without git, it deletes them once the last
+    ///   session that writes them there has closed (BRUK-139);
     /// - for a read-only session with an agent that doesn't enforce read-only, notes the
     ///   workspace's state so it can be checked after each turn, and from then on the files the
     ///   session's tool calls name (BRUK-131), unless the session works in a throwaway copy (a
@@ -1393,21 +1402,17 @@ impl ModuleHost {
         let capabilities = &descriptor.capabilities;
         let label = format!("module={} agent={}", agent.module_id, descriptor.id);
 
-        if !request.is_isolated_worktree
-            && let Some(warning) = &descriptor.side_effects.user_checkout_warning
-            && !request.user_checkout_confirmed
-        {
-            return Err(HostError::CheckoutWarning {
-                warning: warning.clone(),
-            });
-        }
-        if request.is_isolated_worktree {
-            workspace::add_git_excludes(
-                &request.working_dir,
-                &descriptor.side_effects.git_exclude_paths,
-            )
+        // The files the agent writes where it works: never over a file the repository tracks,
+        // kept out of git, and in the user's own checkout deleted once the last session writing
+        // them there has closed (BRUK-139). A worktree (a run's or chat's, or a read-only
+        // subagent's throwaway copy) keeps them until it goes.
+        let agent_files = &descriptor.side_effects.git_exclude_paths;
+        workspace::prepare_agent_files(&request.working_dir, &descriptor.name, agent_files)
             .map_err(HostError::Workspace)?;
-        }
+        let agent_files = (!agent_files.is_empty()
+            && !request.is_isolated_worktree
+            && !request.in_throwaway_copy)
+            .then(|| self.agent_files.hold(&request.working_dir, agent_files));
         let baseline = if request.sandbox_mode == SandboxMode::ReadOnly
             && !capabilities.enforces_read_only
             && !request.in_throwaway_copy
@@ -1620,6 +1625,7 @@ impl ModuleHost {
             bruk_mcp,
             quiet_timeout: request.quiet_timeout,
             went_quiet: Mutex::new(None),
+            agent_files: Mutex::new(agent_files),
         });
         let mut sessions = lock(&self.sessions);
         sessions.retain(|session| session.strong_count() > 0);

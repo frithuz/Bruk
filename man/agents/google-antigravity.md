@@ -34,10 +34,16 @@ The server reads the repository's `AGENTS.md` and `GEMINI.md` itself, whatever t
 Bruk agent says: Bruk can't keep them out, and a session whose Bruk agent leaves the repository's
 instructions out says it has them anyway.
 
-Each session writes `skills/system/run-workflow/SKILL.md` where it works. It is hidden from git in
-worktrees. In your own checkout it would show up as a new file, so a step or chat turn there doesn't
-start: it stops with a warning saying so. Antigravity's harness also writes
-`~/.gemini/antigravity/bin/`.
+Each session writes `skills/system/run-workflow/SKILL.md` where it works, in a worktree or in your
+own checkout alike, and Bruk keeps it out of git. It adds the file to the repository's exclude file
+(`.git/info/exclude`, which its worktrees share) under a comment saying Bruk added it, that
+Antigravity writes it and why, and deletes it from your own checkout once the last Antigravity
+session using the folder has closed: a chat, a step and their subagents can share the folder, so
+one ending doesn't delete it while another still works there. A worktree keeps the file, hidden,
+until the worktree goes. In a folder without git, Bruk only deletes the file afterwards. If the
+repository tracks a file at exactly that path, Antigravity would overwrite it, so a step or chat turn
+there doesn't start, and says why: move or rename that file to use Antigravity there.
+Antigravity's harness also writes `~/.gemini/antigravity/bin/`.
 
 ## Sandbox
 

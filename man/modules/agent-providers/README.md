@@ -26,13 +26,10 @@ fn descriptor(&self) -> AgentDescriptor {
                 .with_context_window(true)
                 .with_prompt(PromptCapabilities::new().with_images(true)),
         )
-        .with_side_effects(
-            WorkspaceSideEffects::new()
-                .with_git_exclude_path("skills/system/run-workflow/SKILL.md")
-                .with_user_checkout_warning(
-                    "Antigravity writes skills/system/run-workflow/SKILL.md into the folder it works in.",
-                ),
-        )
+        .with_side_effects(WorkspaceSideEffects::new().with_git_exclude_path(
+            "skills/system/run-workflow/SKILL.md",
+            "Antigravity writes this skill file at the start of every session.",
+        ))
         .with_caveat(Notice::new(
             "shared-login",
             NoticeTone::Info,
@@ -72,11 +69,14 @@ A few capabilities change what Bruk does:
   names it stops and offers to start without it.
 - `supports_sign_out`, `supports_version_pinning` and `supports_rollback`: whether the agent's
   page offers Sign Out, Keep This Version and going back to the version before the last update.
-- `side_effects.git_exclude_paths`: files the agent writes into the workspace, which Bruk adds to a
-  worktree's `.git/info/exclude` so they don't show up as changes.
-- `side_effects.user_checkout_warning`: what to tell people before the agent runs in their own
-  checkout, where nothing hides those files. The host doesn't start such a session until the
-  request says the warning was seen (`HostError::CheckoutWarning`).
+- `side_effects.git_exclude_paths`: files the agent writes into the folder it works in, each with
+  why, as a sentence that names the agent (`GitExcludePath::reason`, since API 0.3; a module built
+  before it sends a bare path). In a git working directory, a worktree or someone's own checkout
+  alike, Bruk adds each to git's exclude file under a comment giving that reason, so they don't
+  show up as changes, and doesn't open a session where the repository tracks a file at one of those
+  paths, which the agent would overwrite (`HostError::Workspace`, saying why). In someone's own
+  checkout, and in a folder without git, it deletes them once the last session that writes them
+  there has closed. Nothing asks people first.
 
 ## More on agent providers
 

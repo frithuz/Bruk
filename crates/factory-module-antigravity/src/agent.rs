@@ -225,11 +225,12 @@ impl AgentProvider for AntigravityAgent {
                     .with_embedded_resources(true)
                     .with_additional_directories(true),
             );
-        let side_effects = WorkspaceSideEffects::new()
-            .with_git_exclude_path(WORKSPACE_FILE)
-            .with_user_checkout_warning(format!(
-                "Antigravity writes {WORKSPACE_FILE} into the folder it works in at the start of every session. In your own checkout it shows up as a new file, and stays until you delete it."
-            ));
+        // Kept out of git wherever it works, and deleted from the user's own checkout once the
+        // last session there has closed (BRUK-139).
+        let side_effects = WorkspaceSideEffects::new().with_git_exclude_path(
+            WORKSPACE_FILE,
+            "Antigravity writes this skill file at the start of every session.",
+        );
         caveats().into_iter().fold(
             AgentDescriptor::new(
                 AgentProviderId::from_static(PROVIDER_ID),

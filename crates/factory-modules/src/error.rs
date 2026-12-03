@@ -56,12 +56,10 @@ pub enum HostError {
         "the {module} module is in use: turn it off once its workflow steps, chats, installs and sign-ins have finished"
     )]
     ModuleBusy { module: String },
-    /// The agent leaves files in the workspace and the run is in the user's own checkout:
-    /// show `warning` and open the session again with
-    /// [`SessionRequest::with_user_checkout_confirmed`](crate::SessionRequest::with_user_checkout_confirmed).
-    #[error("{warning}")]
-    CheckoutWarning { warning: String },
-    /// The session's workspace couldn't be prepared or checked.
+    /// The session's workspace couldn't be prepared or checked, or the repository tracks a file
+    /// where the agent writes one of its own
+    /// ([`WorkspaceSideEffects::git_exclude_paths`](factory_module_api::agent::WorkspaceSideEffects::git_exclude_paths)),
+    /// which it would overwrite, so the session didn't open.
     #[error("{0}")]
     Workspace(String),
     /// Bruk couldn't serve the session the tools of its own it was given

@@ -49,6 +49,7 @@ use crate::{
     steps::{LoadedStepType, collect_step_types},
     storage::HostStorageService,
     views::{HostUiRefreshService, HostWorkspaceService, ViewCenter},
+    workspace::AgentFiles,
 };
 
 /// Runs `f`, turning a panic in module code into an error so one module can't take Bruk down.
@@ -409,6 +410,9 @@ pub struct ModuleHost {
     status: Arc<StatusGenerations>,
     sign_ins: SignIns,
     pub(crate) sessions: Mutex<Vec<Weak<SessionInner>>>,
+    /// The files agents write in the folders their open sessions work in, deleted once no
+    /// session writes them there (BRUK-139).
+    pub(crate) agent_files: Arc<AgentFiles>,
     pub(crate) shut_down: AtomicBool,
     /// Fires when the host shuts down, cancelling the commands still running.
     pub(crate) quit: CancelToken,
@@ -470,6 +474,7 @@ impl ModuleHost {
             status: Arc::default(),
             sign_ins: SignIns::new(config.sign_in_stop_grace),
             sessions: Mutex::new(Vec::new()),
+            agent_files: Arc::default(),
             shut_down: AtomicBool::new(false),
             quit: CancelToken::new(),
         };

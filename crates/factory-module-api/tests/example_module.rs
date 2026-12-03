@@ -112,9 +112,10 @@ impl AgentProvider for EchoAgent {
                     .with_cost_reporting(true)
                     .with_prompt(PromptCapabilities::new().with_images(true)),
             )
-            .with_side_effects(
-                WorkspaceSideEffects::new().with_git_exclude_path(".echo/session.json"),
-            )
+            .with_side_effects(WorkspaceSideEffects::new().with_git_exclude_path(
+                ".echo/session.json",
+                "Echo keeps the session it repeats in this file.",
+            ))
             .with_caveat(Notice::new(
                 "no_sandbox",
                 NoticeTone::Warning,
@@ -486,10 +487,10 @@ fn the_module_loads_and_describes_its_agent() {
     assert_eq!(descriptor.id, "echo");
     assert!(descriptor.capabilities.supports_cancel);
     assert!(descriptor.capabilities.prompt.images);
-    assert_eq!(
-        descriptor.side_effects.git_exclude_paths,
-        [".echo/session.json"]
-    );
+    let excluded = &descriptor.side_effects.git_exclude_paths;
+    assert_eq!(excluded.len(), 1);
+    assert_eq!(excluded[0].path, ".echo/session.json");
+    assert!(excluded[0].reason.starts_with("Echo "), "{excluded:?}");
     assert_eq!(host.module_root(), host.storage().root());
 }
 

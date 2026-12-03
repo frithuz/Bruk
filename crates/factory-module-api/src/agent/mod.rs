@@ -25,7 +25,8 @@ use std::sync::Arc;
 
 pub use auth::{AuthEvent, AuthEventSink, AuthMethod, AuthMethodKind, AuthStatus, SignInRequest};
 pub use descriptor::{
-    AgentCapabilities, AgentDescriptor, IconRef, PromptCapabilities, WorkspaceSideEffects,
+    AgentCapabilities, AgentDescriptor, GitExcludePath, IconRef, PromptCapabilities,
+    WorkspaceSideEffects,
 };
 pub use error::AgentError;
 pub use events::{

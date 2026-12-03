@@ -58,9 +58,15 @@ modules from outside Bruk:
   `SessionStartRequest::working_dir` is the copy's. The host doesn't check the copy, removes it
   once the session has closed, and shows the copy's paths in the session's events and report as
   the working directory's.
-- **Workspaces.** Paths in `WorkspaceSideEffects::git_exclude_paths` are added to an isolated
-  worktree's `.git/info/exclude` before the agent starts. An agent with a
-  `user_checkout_warning` doesn't start in someone's own checkout until they have seen it.
+- **Workspaces.** Before the agent starts in a git working directory, a worktree or someone's own
+  checkout alike, the paths in `WorkspaceSideEffects::git_exclude_paths` are added to git's
+  exclude file, which a repository shares with its worktrees, each once, under a comment saying
+  Bruk added it, which agent writes it and why (its `reason`). Entries Bruk wrote before it said
+  why get their comment, and the old header above them goes. A session doesn't open where the
+  repository tracks a file at one of those paths, which the agent would overwrite, and says why
+  (`HostError::Workspace`). In someone's own checkout, and in a folder without git, the host
+  deletes those files, and the folders that leaves empty, once the last open session that writes
+  them there has closed: sessions of steps, chats and subagents can share a folder.
 - **Sessions.** The host fills in the MCP servers' `${VAR}`s from the session's environment and
   leaves out, each with a warning, servers the agent can't start, a server named `bruk` (the name of
   Bruk's own), and in a read-only session the servers neither the agent nor the step names. A

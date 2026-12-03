@@ -2009,15 +2009,36 @@ fn a_failed_read_only_turn_still_puts_back_what_it_changed_and_says_so() {
     );
 }
 
-#[test]
-fn agents_that_leave_files_warn_before_the_users_checkout_and_are_excluded_in_worktrees() {
-    let mut agent = FakeAgent::new("fake", AgentCapabilities::new(), Arc::new(end_turn));
+const SKILL_FILE: &str = "skills/system/run-workflow/SKILL.md";
+
+/// A fake that writes a skill file where it works at every turn, as Antigravity does when its
+/// session starts.
+fn skill_writer() -> FakeAgent {
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        let path = turn.working_dir.join(SKILL_FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "how to run a workflow\n").unwrap();
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let mut agent = FakeAgent::new("fake", AgentCapabilities::new(), script);
     agent.descriptor = agent.descriptor.clone().with_side_effects(
-        WorkspaceSideEffects::new()
-            .with_git_exclude_path("skills/system/run-workflow/SKILL.md")
-            .with_user_checkout_warning("Fake writes skill files into the workspace."),
+        WorkspaceSideEffects::new().with_git_exclude_path(
+            SKILL_FILE,
+            "Fake writes this skill file at the start of every session.",
+        ),
     );
-    let f = host_with(agent);
+    agent
+}
+
+fn write_turn(session: &HostSession) {
+    session
+        .prompt(PromptRequest::text("go"), &CancelToken::new())
+        .unwrap();
+}
+
+#[test]
+fn an_agent_that_writes_files_works_in_the_users_checkout_and_git_never_sees_them() {
+    let f = host_with(skill_writer());
     let repo = f.home.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
     init_repo(&repo);
@@ -2028,18 +2049,94 @@ fn agents_that_leave_files_warn_before_the_users_checkout_and_are_excluded_in_wo
             SandboxMode::WorkspaceWrite,
         )
     };
+    let comment = "# Added by Bruk: Fake writes this skill file at the start of every session.\n# It isn't part of this repository, and Bruk deletes it when Fake is done with this folder.\n/skills/system/run-workflow/SKILL.md\n";
+
+    // Nothing to confirm: a step's or chat's session and a subagent's share the checkout.
+    let (step, _) = open(&f, ask());
+    let (subagent, _) = open(&f, ask());
+    write_turn(&step);
+    write_turn(&subagent);
+    let status = std::process::Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(status.stdout.is_empty(), "{status:?}");
+    let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+    assert_eq!(exclude.matches(comment).count(), 1, "{exclude}");
+
+    // The file stays while a session still uses the folder, and goes after the last one.
+    step.close();
+    assert!(repo.join(SKILL_FILE).exists());
+    subagent.close();
+    assert!(!repo.join(SKILL_FILE).exists());
+    assert!(!repo.join("skills").exists());
+
+    // A worktree keeps it, and hides it all the same.
+    let (isolated, _) = open(&f, ask().with_isolated_worktree(true));
+    write_turn(&isolated);
+    isolated.close();
+    assert!(repo.join(SKILL_FILE).exists());
+    let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+    assert_eq!(exclude.matches(comment).count(), 1, "{exclude}");
+}
+
+#[test]
+fn outside_git_an_agents_files_are_only_deleted_after_its_last_session() {
+    let f = host_with(skill_writer());
+    let folder = f.home.path().join("notes");
+    std::fs::create_dir(&folder).unwrap();
+    let (session, _) = open(
+        &f,
+        SessionRequest::new(
+            AgentProviderId::from_static("fake"),
+            &folder,
+            SandboxMode::WorkspaceWrite,
+        ),
+    );
+    write_turn(&session);
+    assert!(folder.join(SKILL_FILE).exists());
+    // Dropping it closes it too.
+    drop(session);
+    assert!(!folder.join(SKILL_FILE).exists());
+    assert!(!folder.join(".git").exists());
+}
+
+#[test]
+fn a_file_the_repository_tracks_where_the_agent_writes_stops_the_session_saying_why() {
+    let f = host_with(skill_writer());
+    let repo = f.home.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+    std::fs::create_dir_all(repo.join("skills/system/run-workflow")).unwrap();
+    std::fs::write(repo.join(SKILL_FILE), "the team's own skill\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "a skill"]);
 
     let (_, sink) = collecting();
-    match f.host.open_session(ask(), sink, &CancelToken::new()) {
-        Err(HostError::CheckoutWarning { warning }) => assert!(warning.contains("skill files")),
-        other => panic!("expected a checkout warning, got {:?}", other.err()),
+    let opened = f.host.open_session(
+        SessionRequest::new(
+            AgentProviderId::from_static("fake"),
+            &repo,
+            SandboxMode::WorkspaceWrite,
+        ),
+        sink,
+        &CancelToken::new(),
+    );
+    match opened {
+        Err(HostError::Workspace(reason)) => assert_eq!(
+            reason,
+            "Fake can't work in this folder: the repository tracks `skills/system/run-workflow/SKILL.md`, and Fake would overwrite it. Fake writes this skill file at the start of every session. Move or rename that file to use Fake here."
+        ),
+        other => panic!(
+            "expected the tracked file to stop it, got {:?}",
+            other.err()
+        ),
     }
-    let (_confirmed, _) = open(&f, ask().with_user_checkout_confirmed(true));
-    let (_isolated, _) = open(&f, ask().with_isolated_worktree(true));
-    let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
-    assert!(
-        exclude.contains("/skills/system/run-workflow/SKILL.md"),
-        "{exclude}"
+    assert!(lock(&f.agent.starts).is_empty(), "the agent never started");
+    assert_eq!(
+        std::fs::read_to_string(repo.join(SKILL_FILE)).unwrap(),
+        "the team's own skill\n"
     );
 }
 

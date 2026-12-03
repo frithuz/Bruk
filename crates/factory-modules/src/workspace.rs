@@ -1,5 +1,6 @@
-//! What the host does to a session's workspace: hides the files an agent leaves there from git,
-//! checks a read-only step's workspace afterwards for agents that don't enforce read-only
+//! What the host does to a session's workspace: hides the files an agent writes there from git,
+//! saying why, and deletes them from the user's own checkout once no session uses them
+//! (BRUK-139), checks a read-only step's workspace afterwards for agents that don't enforce read-only
 //! themselves, putting back what they changed (the files `git status` shows, the files the
 //! step's tool calls named, and commits made on top of where it started: BRUK-131), and makes the
 //! throwaway copies that read-only subagents on those agents work in instead (BRUK-122).
@@ -8,10 +9,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
-use factory_module_api::agent::{AgentEvent, FileDiff, FileLocation, PermissionRequest};
+use factory_module_api::agent::{
+    AgentEvent, FileDiff, FileLocation, GitExcludePath, PermissionRequest,
+};
 use factory_types::ChildCommand;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -26,7 +30,12 @@ const KEPT_CONTENT_LIMIT: usize = 1024 * 1024;
 /// (BRUK-131). Past it, it keeps only their hashes, to tell whether they changed.
 const NAMED_CONTENT_BUDGET: usize = 32 * 1024 * 1024;
 
-const EXCLUDE_HEADER: &str = "# Files Bruk's agent modules write into worktrees";
+/// The header Bruk wrote above the files it hid from git before it said why each one was there.
+/// The entries under it get their comment, and the header goes (BRUK-139).
+const OLD_EXCLUDE_HEADER: &str = "# Files Bruk's agent modules write into worktrees";
+
+/// How the comment above each file Bruk hides from git starts ([`exclude_comment`]).
+const EXCLUDE_COMMENT: &str = "# Added by Bruk: ";
 
 /// The folder of the system's temporary one that throwaway copies go in.
 const COPIES_DIR: &str = "bruk-subagent-copies";
@@ -73,16 +82,98 @@ fn checked_relative(path: &str) -> Result<&str, String> {
     Ok(trimmed.trim_end_matches('/'))
 }
 
-/// Adds `paths` (relative to `working_dir`) to the repository's `info/exclude`, so what an agent
-/// writes there stays out of diffs and commits. Paths already listed aren't added again.
-pub(crate) fn add_git_excludes(working_dir: &Path, paths: &[String]) -> Result<(), String> {
-    if paths.is_empty() {
+/// Gets `working_dir` ready for the files `agent` writes there (BRUK-139). In a git working
+/// directory, fails when the repository tracks a file at one of them, which the agent would
+/// overwrite, saying why, and otherwise hides them from git ([`add_git_excludes`]). A folder
+/// without git needs nothing: the files are only deleted afterwards ([`AgentFiles`]).
+pub(crate) fn prepare_agent_files(
+    working_dir: &Path,
+    agent: &str,
+    files: &[GitExcludePath],
+) -> Result<(), String> {
+    if files.is_empty() {
         return Ok(());
     }
-    let paths = paths
+    let paths = files
         .iter()
-        .map(|path| checked_relative(path))
+        .map(|file| checked_relative(&file.path))
         .collect::<Result<Vec<_>, _>>()?;
+    if !is_work_tree(working_dir) {
+        return Ok(());
+    }
+    let tracked = tracked_files(working_dir, &paths)?;
+    if let Some((file, path)) = files
+        .iter()
+        .zip(&paths)
+        .find(|(_, path)| tracked.contains(**path))
+    {
+        return Err(format!(
+            "{agent} can't work in this folder: the repository tracks `{path}`, and {agent} would overwrite it. {} Move or rename that file to use {agent} here.",
+            reason_of(agent, file)
+        ));
+    }
+    add_git_excludes(working_dir, agent, files)
+}
+
+/// Whether `dir` is in a git working tree.
+fn is_work_tree(dir: &Path) -> bool {
+    git_line(dir, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|answer| answer == "true")
+}
+
+/// Those of `paths` (relative to `dir`) the repository tracks, staged ones included.
+fn tracked_files(dir: &Path, paths: &[&str]) -> Result<BTreeSet<String>, String> {
+    let specs: Vec<String> = paths
+        .iter()
+        .map(|path| format!(":(literal){path}"))
+        .collect();
+    let mut args = vec!["ls-files", "-z", "--"];
+    args.extend(specs.iter().map(String::as_str));
+    Ok(git(dir, &args)?
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect())
+}
+
+/// Why `agent` writes `file`, on one line, as its module says, or else only that it does.
+fn reason_of(agent: &str, file: &GitExcludePath) -> String {
+    let reason = file.reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    if reason.is_empty() {
+        format!("{agent} writes this file into the folder it works in.")
+    } else {
+        reason
+    }
+}
+
+/// The comment above `file`'s entry in git's exclude file: that Bruk added it, which agent writes
+/// the file and why, and that Bruk deletes it.
+fn exclude_comment(agent: &str, file: &GitExcludePath) -> [String; 2] {
+    [
+        format!("{EXCLUDE_COMMENT}{}", reason_of(agent, file)),
+        format!(
+            "# It isn't part of this repository, and Bruk deletes it when {agent} is done with this folder."
+        ),
+    ]
+}
+
+/// Adds `files` (relative to `working_dir`) to the repository's `info/exclude`, which its
+/// worktrees share, so what `agent` writes there stays out of diffs and commits. Each entry goes
+/// under its comment ([`exclude_comment`]), once: an entry already there keeps the comment it has,
+/// or gets the new one in place of an older one of Bruk's, and one without a comment is the user's
+/// own and is left as it is. The entries Bruk wrote under [`OLD_EXCLUDE_HEADER`] that are
+/// `agent`'s files, at whatever folder, get their comment, and the header goes.
+pub(crate) fn add_git_excludes(
+    working_dir: &Path,
+    agent: &str,
+    files: &[GitExcludePath],
+) -> Result<(), String> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let files = files
+        .iter()
+        .map(|file| Ok((checked_relative(&file.path)?, exclude_comment(agent, file))))
+        .collect::<Result<Vec<_>, String>>()?;
     let exclude = PathBuf::from(git_line(
         working_dir,
         &["rev-parse", "--git-path", "info/exclude"],
@@ -99,33 +190,166 @@ pub(crate) fn add_git_excludes(working_dir: &Path, paths: &[String]) -> Result<(
         Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(format!("couldn't read {}: {err}", exclude.display())),
     };
-    let listed: Vec<&str> = existing.lines().map(str::trim).collect();
-    let missing: Vec<String> = paths
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    if let Some(header) = lines
         .iter()
-        .map(|path| format!("/{prefix}{path}"))
-        .filter(|entry| !listed.contains(&entry.as_str()))
-        .collect();
-    if missing.is_empty() {
+        .position(|line| line.trim() == OLD_EXCLUDE_HEADER)
+    {
+        lines.remove(header);
+        let mut at = header;
+        while at < lines.len() {
+            let entry = lines[at].trim();
+            let comment = files
+                .iter()
+                .find(|(path, _)| entry.starts_with('/') && entry.ends_with(&format!("/{path}")))
+                .map(|(_, comment)| comment.clone());
+            if let Some(comment) = comment {
+                at = comment_entry(&mut lines, at, &comment);
+            }
+            at += 1;
+        }
+    }
+    for (path, comment) in &files {
+        let entry = format!("/{prefix}{path}");
+        match lines.iter().position(|line| line.trim() == entry) {
+            Some(at) => {
+                if bruk_comment_above(&lines, at) {
+                    comment_entry(&mut lines, at, comment);
+                }
+            }
+            None => {
+                if lines.last().is_some_and(|line| !line.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.extend(comment.iter().cloned());
+                lines.push(entry);
+            }
+        }
+    }
+    let mut text = lines.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    if text == existing {
         return Ok(());
-    }
-    let has_header = listed.contains(&EXCLUDE_HEADER);
-    let mut text = existing;
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    if !has_header {
-        text.push_str(EXCLUDE_HEADER);
-        text.push('\n');
-    }
-    for entry in missing {
-        text.push_str(&entry);
-        text.push('\n');
     }
     if let Some(parent) = exclude.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("couldn't create {}: {err}", parent.display()))?;
     }
     fs::write(&exclude, text).map_err(|err| format!("couldn't write {}: {err}", exclude.display()))
+}
+
+/// Puts `comment` right above the entry at `at`, in place of an older comment of Bruk's there,
+/// and returns where the entry is now.
+fn comment_entry(lines: &mut Vec<String>, at: usize, comment: &[String; 2]) -> usize {
+    let above = at.saturating_sub(comment.len());
+    if lines[above..at] == comment[..] {
+        return at;
+    }
+    if bruk_comment_above(lines, at) {
+        lines.splice(above..at, comment.iter().cloned());
+        return at;
+    }
+    lines.splice(at..at, comment.iter().cloned());
+    at + comment.len()
+}
+
+/// Whether a comment of Bruk's ([`exclude_comment`]) is right above the line at `at`.
+fn bruk_comment_above(lines: &[String], at: usize) -> bool {
+    at >= 2 && lines[at - 2].starts_with(EXCLUDE_COMMENT) && lines[at - 1].starts_with('#')
+}
+
+/// The files agents write where they work that the host deletes once no open session writes them
+/// there (BRUK-139): in the user's own checkout, and in folders without git. Chats, steps and
+/// subagents can share a folder, so each file counts the open sessions that write it, and goes
+/// when the last of them closes.
+#[derive(Debug, Default)]
+pub(crate) struct AgentFiles(Mutex<BTreeMap<PathBuf, usize>>);
+
+impl AgentFiles {
+    /// Counts a session that writes `files` (relative to `working_dir`) there, until the lease
+    /// is dropped.
+    pub(crate) fn hold(
+        self: &Arc<Self>,
+        working_dir: &Path,
+        files: &[GitExcludePath],
+    ) -> AgentFilesLease {
+        // As the system names it, so two sessions reaching it through different links count as
+        // one folder.
+        let dir = fs::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
+        let files: Vec<PathBuf> = files
+            .iter()
+            .filter_map(|file| checked_relative(&file.path).ok())
+            .map(PathBuf::from)
+            .collect();
+        let mut open = crate::lock(&self.0);
+        for file in &files {
+            *open.entry(dir.join(file)).or_default() += 1;
+        }
+        AgentFilesLease {
+            registry: Arc::clone(self),
+            dir,
+            files,
+        }
+    }
+}
+
+/// A session counted in [`AgentFiles`]. Dropping it deletes the files no other open session
+/// writes there.
+#[derive(Debug)]
+pub(crate) struct AgentFilesLease {
+    registry: Arc<AgentFiles>,
+    dir: PathBuf,
+    /// Relative to `dir`.
+    files: Vec<PathBuf>,
+}
+
+impl Drop for AgentFilesLease {
+    fn drop(&mut self) {
+        // Held while deleting, so a session opening there meanwhile counts before or after.
+        let mut open = crate::lock(&self.registry.0);
+        for file in &self.files {
+            let path = self.dir.join(file);
+            let Some(count) = open.get_mut(&path) else {
+                continue;
+            };
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                open.remove(&path);
+                delete_agent_file(&self.dir, file);
+            }
+        }
+    }
+}
+
+/// Deletes `file` (relative to `dir`), and the folders above it that that leaves empty, up to
+/// `dir`.
+fn delete_agent_file(dir: &Path, file: &Path) {
+    let path = dir.join(file);
+    match fs::remove_file(&path) {
+        Ok(()) => log::info!(
+            target: "bruk::modules",
+            "workspace.agent_file_deleted path={}",
+            path.display()
+        ),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+        Err(err) => {
+            log::warn!(
+                target: "bruk::modules",
+                "workspace.agent_file_delete_failed path={} error={err}",
+                path.display()
+            );
+            return;
+        }
+    }
+    let mut folder = file.parent();
+    while let Some(relative) = folder.filter(|relative| !relative.as_os_str().is_empty()) {
+        if fs::remove_dir(dir.join(relative)).is_err() {
+            break;
+        }
+        folder = relative.parent();
+    }
 }
 
 /// What a file looked like when a read-only step started.
@@ -1301,32 +1525,138 @@ mod tests {
         );
     }
 
+    const SKILL: &str = "skills/system/run-workflow/SKILL.md";
+
+    fn skill_file() -> Vec<GitExcludePath> {
+        vec![GitExcludePath::new(
+            SKILL,
+            "Antigravity writes this skill file at the start of every session.",
+        )]
+    }
+
+    const SKILL_COMMENT: &str = "# Added by Bruk: Antigravity writes this skill file at the start of every session.\n# It isn't part of this repository, and Bruk deletes it when Antigravity is done with this folder.\n";
+
     #[test]
-    fn excludes_are_added_once_and_relative_to_the_working_directory() {
+    fn excludes_are_added_once_with_why_and_relative_to_the_working_directory() {
         let dir = repo();
         let sub = dir.path().join("pkg");
         fs::create_dir(&sub).unwrap();
-        let paths = vec!["skills/system/run-workflow/SKILL.md".to_owned()];
-        add_git_excludes(dir.path(), &paths).unwrap();
-        add_git_excludes(dir.path(), &paths).unwrap();
-        add_git_excludes(&sub, &["GEMINI.md".to_owned()]).unwrap();
+        fs::create_dir_all(dir.path().join(".git/info")).unwrap();
+        fs::write(dir.path().join(".git/info/exclude"), "*.log\n/notes.txt").unwrap();
+        prepare_agent_files(dir.path(), "Antigravity", &skill_file()).unwrap();
+        prepare_agent_files(dir.path(), "Antigravity", &skill_file()).unwrap();
+        // A module built before API 0.3 says no reason.
+        add_git_excludes(&sub, "Gemini", &[GitExcludePath::new("GEMINI.md", "")]).unwrap();
         let exclude = fs::read_to_string(dir.path().join(".git/info/exclude")).unwrap();
         assert_eq!(
-            exclude
-                .matches("/skills/system/run-workflow/SKILL.md")
-                .count(),
-            1
+            exclude,
+            format!(
+                "*.log\n/notes.txt\n\n{SKILL_COMMENT}/{SKILL}\n\n# Added by Bruk: Gemini writes this file into the folder it works in.\n# It isn't part of this repository, and Bruk deletes it when Gemini is done with this folder.\n/pkg/GEMINI.md\n"
+            )
         );
-        assert!(exclude.contains("/pkg/GEMINI.md"), "{exclude}");
-        assert_eq!(exclude.matches(EXCLUDE_HEADER).count(), 1);
 
         fs::create_dir_all(dir.path().join("skills/system/run-workflow")).unwrap();
-        fs::write(dir.path().join("skills/system/run-workflow/SKILL.md"), "x").unwrap();
+        fs::write(dir.path().join(SKILL), "x").unwrap();
         let status = git(dir.path(), &["status", "--porcelain"]).unwrap();
         assert!(status.is_empty(), "{}", String::from_utf8_lossy(&status));
 
-        assert!(add_git_excludes(dir.path(), &["../outside".to_owned()]).is_err());
-        assert!(add_git_excludes(dir.path(), &["/abs".to_owned()]).is_err());
+        // A reason reworded in a newer module replaces the old one, and a line of the user's own
+        // gets no comment.
+        let reworded = [GitExcludePath::new(SKILL, "Antigravity\nwrites it.")];
+        add_git_excludes(dir.path(), "Antigravity", &reworded).unwrap();
+        let notes = [GitExcludePath::new(
+            "notes.txt",
+            "Antigravity writes notes.",
+        )];
+        add_git_excludes(dir.path(), "Antigravity", &notes).unwrap();
+        let exclude = fs::read_to_string(dir.path().join(".git/info/exclude")).unwrap();
+        assert!(
+            exclude.starts_with(
+                "*.log\n/notes.txt\n\n# Added by Bruk: Antigravity writes it.\n# It isn't"
+            ),
+            "{exclude}"
+        );
+        assert_eq!(exclude.matches("# Added by Bruk:").count(), 2, "{exclude}");
+
+        for bad in ["../outside", "/abs"] {
+            let file = [GitExcludePath::new(bad, "")];
+            assert!(add_git_excludes(dir.path(), "Antigravity", &file).is_err());
+            assert!(prepare_agent_files(dir.path(), "Antigravity", &file).is_err());
+        }
+    }
+
+    #[test]
+    fn entries_under_the_old_header_get_their_comment_and_the_header_goes() {
+        let dir = repo();
+        fs::create_dir_all(dir.path().join(".git/info")).unwrap();
+        fs::write(
+            dir.path().join(".git/info/exclude"),
+            format!(
+                "# git ls-files --others --exclude-from=.git/info/exclude\n.DS_Store\n{OLD_EXCLUDE_HEADER}\n/{SKILL}\n/pkg/{SKILL}\n/.echo/session.json\n"
+            ),
+        )
+        .unwrap();
+        prepare_agent_files(dir.path(), "Antigravity", &skill_file()).unwrap();
+        prepare_agent_files(dir.path(), "Antigravity", &skill_file()).unwrap();
+        let exclude = fs::read_to_string(dir.path().join(".git/info/exclude")).unwrap();
+        assert_eq!(
+            exclude,
+            format!(
+                "# git ls-files --others --exclude-from=.git/info/exclude\n.DS_Store\n{SKILL_COMMENT}/{SKILL}\n{SKILL_COMMENT}/pkg/{SKILL}\n/.echo/session.json\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_file_the_repository_tracks_where_the_agent_writes_is_refused_with_why() {
+        let dir = repo();
+        fs::create_dir_all(dir.path().join("skills/system/run-workflow")).unwrap();
+        fs::write(dir.path().join(SKILL), "the team's own skill\n").unwrap();
+        // Staged is tracked too.
+        run(dir.path(), &["add", SKILL]);
+        let err = prepare_agent_files(dir.path(), "Antigravity", &skill_file()).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "Antigravity can't work in this folder: the repository tracks `{SKILL}`, and Antigravity would overwrite it. Antigravity writes this skill file at the start of every session. Move or rename that file to use Antigravity here."
+            )
+        );
+        let exclude = fs::read_to_string(dir.path().join(".git/info/exclude")).unwrap_or_default();
+        assert!(!exclude.contains(SKILL), "{exclude}");
+
+        // A file of another name, or in another folder, is no reason not to start.
+        let sub = dir.path().join("pkg");
+        fs::create_dir(&sub).unwrap();
+        prepare_agent_files(&sub, "Antigravity", &skill_file()).unwrap();
+    }
+
+    #[test]
+    fn outside_git_the_agents_files_need_nothing_before_and_go_after_its_last_session() {
+        let dir = tempfile::tempdir().unwrap();
+        prepare_agent_files(dir.path(), "Antigravity", &skill_file()).unwrap();
+        assert!(!dir.path().join(".git").exists());
+
+        let files = Arc::new(AgentFiles::default());
+        let first = files.hold(dir.path(), &skill_file());
+        let second = files.hold(dir.path(), &skill_file());
+        fs::create_dir_all(dir.path().join("skills/system/run-workflow")).unwrap();
+        fs::write(dir.path().join(SKILL), "x").unwrap();
+        fs::write(dir.path().join("skills/mine.md"), "kept").unwrap();
+        drop(first);
+        assert!(
+            dir.path().join(SKILL).exists(),
+            "another session still writes it"
+        );
+        drop(second);
+        assert!(!dir.path().join(SKILL).exists());
+        // The folders it leaves empty go too, but not those with something else in them.
+        assert!(!dir.path().join("skills/system").exists());
+        assert!(dir.path().join("skills/mine.md").exists());
+        assert!(crate::lock(&files.0).is_empty());
+
+        // Gone already, or never written: nothing to do.
+        drop(files.hold(dir.path(), &skill_file()));
+        assert!(dir.path().join("skills/mine.md").exists());
     }
 
     #[test]

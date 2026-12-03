@@ -126,23 +126,79 @@ setters!(AgentCapabilities {
 #[serde(default)]
 #[non_exhaustive]
 pub struct WorkspaceSideEffects {
-    /// Paths, relative to the working directory, the host adds to a worktree's
-    /// `.git/info/exclude` before the agent starts.
-    pub git_exclude_paths: Vec<String>,
-    /// Shown before the agent runs in the user's own checkout rather than a worktree.
-    pub user_checkout_warning: Option<String>,
+    /// Files the agent writes into the folder it works in, whether that's a worktree or the
+    /// user's own checkout. Before the agent starts in a git working directory, the host adds
+    /// each to git's exclude file under a comment giving its [`reason`](GitExcludePath::reason),
+    /// and doesn't open the session when the repository tracks a file at one of them, which the
+    /// agent would overwrite. In the user's own checkout, and in a folder without git, it deletes
+    /// them once the last session that writes them there has closed.
+    pub git_exclude_paths: Vec<GitExcludePath>,
 }
 
 impl WorkspaceSideEffects {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Adds a file the agent writes where it works, with why ([`GitExcludePath`]).
+    #[must_use]
+    pub fn with_git_exclude_path(
+        mut self,
+        path: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        self.git_exclude_paths
+            .push(GitExcludePath::new(path, reason));
+        self
+    }
 }
 
-setters!(WorkspaceSideEffects {
-    with_git_exclude_path(git_exclude_paths): push String;
-    with_user_checkout_warning(user_checkout_warning): some String;
-});
+/// A file the agent writes into the folder it works in
+/// ([`WorkspaceSideEffects::git_exclude_paths`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "GitExcludePathForm")]
+#[non_exhaustive]
+pub struct GitExcludePath {
+    /// Relative to the working directory, and inside it.
+    pub path: String,
+    /// Why the agent writes it, as a sentence that names the agent (`"Antigravity writes this
+    /// skill file at the start of every session."`): the comment above its entry in git's
+    /// exclude file, and the reason a session doesn't open where the repository tracks a file at
+    /// that path. Since API 0.3; a module built before it sends a bare path, and the host then
+    /// says only that the agent writes the file.
+    pub reason: String,
+}
+
+impl GitExcludePath {
+    pub fn new(path: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
+/// How a [`GitExcludePath`] arrives: a bare path, as modules built before API 0.3 send it, or a
+/// path with its reason.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum GitExcludePathForm {
+    Path(String),
+    WithReason {
+        path: String,
+        #[serde(default)]
+        reason: String,
+    },
+}
+
+impl From<GitExcludePathForm> for GitExcludePath {
+    fn from(form: GitExcludePathForm) -> Self {
+        match form {
+            GitExcludePathForm::Path(path) => Self::new(path, String::new()),
+            GitExcludePathForm::WithReason { path, reason } => Self::new(path, reason),
+        }
+    }
+}
 
 /// Who an agent is and what it supports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +282,34 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<AgentCapabilities>(json).unwrap(),
             codex
+        );
+    }
+
+    #[test]
+    fn exclude_paths_carry_their_reason_and_bare_paths_from_older_modules_still_read() {
+        let side_effects = WorkspaceSideEffects::new().with_git_exclude_path(
+            "skills/system/run-workflow/SKILL.md",
+            "Antigravity writes this skill file at the start of every session.",
+        );
+        let json = serde_json::to_value(&side_effects).unwrap();
+        assert_eq!(
+            json["git_exclude_paths"][0]["reason"],
+            "Antigravity writes this skill file at the start of every session."
+        );
+        assert_eq!(
+            serde_json::from_value::<WorkspaceSideEffects>(json).unwrap(),
+            side_effects
+        );
+
+        // As API 0.2 sent it, with the warning nothing reads any more.
+        let older: WorkspaceSideEffects = serde_json::from_value(serde_json::json!({
+            "git_exclude_paths": [".echo/session.json"],
+            "user_checkout_warning": "Echo writes .echo/session.json.",
+        }))
+        .unwrap();
+        assert_eq!(
+            older.git_exclude_paths,
+            [GitExcludePath::new(".echo/session.json", "")]
         );
     }
 }

@@ -22,7 +22,7 @@ use factory_module_api::{
         McpServerTransport, PermissionDecision, PermissionOption, PermissionOptionKind,
         PermissionRequest, PromptContent, PromptOutcome, PromptRequest, SandboxMode,
         SessionStartRequest, StopReason, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCheck,
-        ToolKind, ToolPolicy, UsageReport, UsageScope,
+        ToolKind, ToolPolicy, UsageReport, UsageScope, WorkspaceSideEffects,
     },
 };
 use factory_modules::{
@@ -144,6 +144,7 @@ type OpenCheck = dyn Fn(&SessionStartRequest) -> Option<AgentError> + Send + Syn
 
 struct FakeClaude {
     capabilities: AgentCapabilities,
+    side_effects: WorkspaceSideEffects,
     script: Arc<Script>,
     rec: Arc<Recorded>,
     open_check: Option<Arc<OpenCheck>>,
@@ -153,6 +154,7 @@ impl AgentProvider for FakeClaude {
     fn descriptor(&self) -> AgentDescriptor {
         AgentDescriptor::new(AgentProviderId::from_static("claude"), "Claude", "Cl")
             .with_capabilities(self.capabilities.clone())
+            .with_side_effects(self.side_effects.clone())
     }
 
     fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
@@ -271,10 +273,28 @@ fn fake_host_opening(
     script: Arc<Script>,
     open_check: Option<Arc<OpenCheck>>,
 ) -> (Arc<ModuleHost>, Arc<Recorded>) {
+    fake_host_leaving(
+        dir,
+        capabilities,
+        WorkspaceSideEffects::default(),
+        script,
+        open_check,
+    )
+}
+
+/// [`fake_host_opening`], with an agent that leaves `side_effects` where it works.
+fn fake_host_leaving(
+    dir: &Path,
+    capabilities: AgentCapabilities,
+    side_effects: WorkspaceSideEffects,
+    script: Arc<Script>,
+    open_check: Option<Arc<OpenCheck>>,
+) -> (Arc<ModuleHost>, Arc<Recorded>) {
     let rec = Arc::new(Recorded::default());
     let module = FakeModule {
         agent: Arc::new(FakeClaude {
             capabilities,
+            side_effects,
             script,
             rec: Arc::clone(&rec),
             open_check,
@@ -531,6 +551,74 @@ fn steps_reported_only_in_tokens_are_priced_and_unknown_models_are_called_out() 
             .any(|note| note.contains("no price for gpt-99-mystery")),
         "{notes:?}"
     );
+}
+
+#[test]
+fn an_agent_that_writes_files_where_it_works_runs_a_step_in_the_projects_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let skill = repo.join("skills/system/run-workflow/SKILL.md");
+    let seen = Arc::new(Mutex::new(None));
+    let script: Arc<Script> = {
+        let (repo, skill, seen) = (repo.clone(), skill.clone(), Arc::clone(&seen));
+        Arc::new(move |_turn: &Turn<'_>| {
+            fs::create_dir_all(skill.parent().unwrap()).unwrap();
+            fs::write(&skill, "how to run a workflow\n").unwrap();
+            let status = Command::new("git")
+                .args(["status", "--porcelain", "--untracked-files=all"])
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            *lock(&seen) = Some(String::from_utf8_lossy(&status.stdout).into_owned());
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        })
+    };
+    let (host, rec) = fake_host_leaving(
+        temp.path(),
+        caps(),
+        WorkspaceSideEffects::new().with_git_exclude_path(
+            "skills/system/run-workflow/SKILL.md",
+            "Claude writes this skill file at the start of every session.",
+        ),
+        script,
+        None,
+    );
+    let req = module_request(
+        &repo,
+        vec![
+            agent_step("first", None, "Write it", &[]),
+            agent_step("second", None, "Write it again", &[]),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |_, _| {});
+
+    // Nothing to confirm: both steps run in the project's own checkout.
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    let starts = lock(&rec.starts).clone();
+    assert_eq!(starts.len(), 2);
+    assert!(starts.iter().all(|start| !start.is_isolated_worktree));
+    assert_eq!(lock(&seen).as_deref(), Some(""), "git saw the agent's file");
+    let exclude = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+    assert_eq!(
+        exclude
+            .matches("/skills/system/run-workflow/SKILL.md")
+            .count(),
+        1,
+        "{exclude}"
+    );
+    assert!(
+        exclude.contains(
+            "# Added by Bruk: Claude writes this skill file at the start of every session.\n"
+        ),
+        "{exclude}"
+    );
+    // Each step's session closed with the step, and the file with the last.
+    assert!(!skill.exists());
+    assert!(!repo.join("skills").exists());
 }
 
 #[test]
