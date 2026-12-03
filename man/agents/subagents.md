@@ -33,7 +33,8 @@ say, and nobody is asked about their calls.
 
 - **The agent and working directory of its step or chat:** the run's worktree, the chat's
   worktree or the project's checkout, with the project's variables and its "Agent and steps"
-  secrets.
+  secrets. A read-only subagent on Antigravity works in a throwaway copy of that working
+  directory instead (see [Read-only subagents on Antigravity](#read-only-subagents-on-antigravity)).
 - **Its own definition:** its instructions and skills, its `mcp:` list (chosen as a step's are),
   whether it reads the repository's `CLAUDE.md` or `AGENTS.md` (Antigravity reads `AGENTS.md`
   and `GEMINI.md` itself either way), and its effort.
@@ -52,6 +53,32 @@ say, and nobody is asked about their calls.
 ## Reports
 
 A subagent's reply is its report. One that fails, refuses or is stopped reports that, and why.
+
+## Read-only subagents on Antigravity
+
+Antigravity doesn't keep a read-only session from changing files, so after a read-only step's or
+chat's turn Bruk checks the workspace and puts back whatever changed (see
+[Antigravity](google-antigravity.md#sandbox)). That can't work for a subagent: while it runs, the
+step's or chat's agent and its other subagents keep working in the same folder, and putting back
+what changed would undo their work.
+
+So a read-only subagent on Antigravity works in a throwaway copy of the working directory, made
+when it starts and removed when it ends: a worktree at the commit checked out there, with the
+uncommitted and untracked changes copied in. Files git ignores, such as dependencies, aren't
+copied, since a read-only subagent runs no commands.
+
+- **Nothing it does reaches the working directory.** Whatever it writes goes with its copy, so
+  there's nothing to put back, and Bruk doesn't fail it for writing.
+- **It sees the working directory as it was when it started,** not what changes there after that.
+- **Paths read as the working directory's.** Paths into the working directory in its task are
+  given to it as the copy's, and its report and its run in the transcript name the working
+  directory's paths rather than the copy's. A file its run shows as edited was only changed in its
+  copy.
+- **It needs a commit.** The copy is a worktree, so in a repository with no commit yet the
+  subagent fails to start, saying why.
+
+Subagents on Claude and Codex, which keep read-only sessions read-only themselves, and subagents
+that can write, work in the working directory itself.
 
 ## Seeing what subagents do
 

@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     io::{BufRead, BufReader, PipeReader, PipeWriter, Read, Write},
+    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -219,6 +220,8 @@ struct SessionRecord {
     cost: f64,
     options: Vec<Value>,
     mode: Option<String>,
+    /// The folder `session/new` opened it in.
+    cwd: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -651,6 +654,7 @@ impl FakeAcpAgent {
                 cost,
                 options,
                 mode: None,
+                cwd: None,
             },
         );
     }
@@ -1327,6 +1331,7 @@ impl Proc {
                 .as_array()
                 .cloned()
                 .unwrap_or_default(),
+            cwd: params["cwd"].as_str().map(PathBuf::from),
             ..SessionRecord::default()
         };
         let session_id = {
@@ -1598,6 +1603,15 @@ impl std::fmt::Debug for FakeTurn {
 impl FakeTurn {
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// The folder the session was opened in (`session/new`'s `cwd`), where its agent works.
+    pub fn cwd(&self) -> Option<PathBuf> {
+        self.process
+            .world()
+            .sessions
+            .get(&self.session_id)
+            .and_then(|session| session.cwd.clone())
     }
 
     /// The prompt's content blocks.

@@ -140,6 +140,10 @@ pub struct SessionRequest {
     pub permission_timeout: Duration,
     /// Tools of Bruk's for the agent to call, through Bruk's own MCP server (BRUK-110).
     pub bruk_tools: Option<BrukTools>,
+    /// `working_dir` is a throwaway copy that goes once the session is done: a read-only
+    /// subagent's, on an agent that doesn't enforce read-only (BRUK-122). Nothing done there
+    /// reaches the folder it was copied from, so a read-only session there isn't checked.
+    pub(crate) in_throwaway_copy: bool,
 }
 
 /// When a turn last heard from its agent, and whether a question of its waits for a person: the
@@ -241,6 +245,7 @@ impl SessionRequest {
             permission_timeout: SandboxNetworkPolicy::default().prompt_timeout(),
             tool_policy: ToolPolicy::default(),
             bruk_tools: None,
+            in_throwaway_copy: false,
         }
     }
 
@@ -1343,7 +1348,8 @@ impl ModuleHost {
     ///   until people have seen its warning ([`HostError::CheckoutWarning`]);
     /// - adds those files to an isolated worktree's `.git/info/exclude`;
     /// - for a read-only session with an agent that doesn't enforce read-only, notes the
-    ///   workspace's state so it can be checked after each turn;
+    ///   workspace's state so it can be checked after each turn, unless the session works in a
+    ///   throwaway copy (a read-only subagent's, BRUK-122);
     /// - fills in the MCP servers' `${VAR}`s from the session's environment and leaves out
     ///   servers the agent can't start, with a warning;
     /// - for a read-only session, leaves out the servers neither the agent nor the step names,
@@ -1395,6 +1401,7 @@ impl ModuleHost {
         }
         let baseline = if request.sandbox_mode == SandboxMode::ReadOnly
             && !capabilities.enforces_read_only
+            && !request.in_throwaway_copy
         {
             Some(workspace::snapshot(&request.working_dir).map_err(|err| {
                 HostError::Workspace(format!(

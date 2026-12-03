@@ -45,7 +45,12 @@ modules from outside Bruk:
   ended (rather than Stop) is followed by a prompt telling the agent to carry on without it, up to
   three times before the step fails. For agents that don't enforce read-only, the host notes the
   repository's state when a read-only session opens, checks it after every turn, puts back what
-  changed (keeping any uncommitted work that was there before), and fails the step.
+  changed (keeping any uncommitted work that was there before), and fails the step. A read-only
+  subagent's session on such an agent opens in a throwaway copy of the working directory instead
+  (a detached worktree with the uncommitted and untracked changes copied in), so its
+  `SessionStartRequest::working_dir` is the copy's. The host doesn't check the copy, removes it
+  once the session has closed, and shows the copy's paths in the session's events and report as
+  the working directory's.
 - **Workspaces.** Paths in `WorkspaceSideEffects::git_exclude_paths` are added to an isolated
   worktree's `.git/info/exclude` before the agent starts. An agent with a
   `user_checkout_warning` doesn't start in someone's own checkout until they have seen it.

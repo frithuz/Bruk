@@ -46,7 +46,7 @@ A few capabilities change what Bruk does:
 
 - `enforces_read_only`: leave it off unless the agent itself keeps a read-only session from
   changing files. When it's off, Bruk checks the workspace after a read-only step and reverts what
-  changed.
+  changed, and runs read-only subagents in a throwaway copy of the working directory.
 - `supports_command_sandbox`: set it only when the agent runs commands in a sandbox of its own.
   When it's off, Bruk counts every command the agent asks to run as a sandbox escape, which the
   project's policy denies in workspace-write sessions unless it asks.

@@ -730,11 +730,23 @@ fn a_step_hands_work_to_its_subagents_and_gets_their_reports() {
         );
         assert_eq!(helper.model.as_deref(), Some("fast-model"), "{agent:?}");
         assert_eq!(helper.bruk_mcp_server, None, "{agent:?}");
-        assert_eq!(helper.working_dir, step.working_dir);
+        // Antigravity doesn't enforce read-only, so its read-only child works in a throwaway copy
+        // of the step's working directory, gone once it ended (BRUK-122).
+        if agent == Agent::Antigravity {
+            assert_ne!(helper.working_dir, step.working_dir);
+            assert!(
+                !helper.working_dir.exists(),
+                "{}",
+                helper.working_dir.display()
+            );
+        } else {
+            assert_eq!(helper.working_dir, step.working_dir, "{agent:?}");
+        }
         let scout = child("You scout.");
         assert_eq!(scout.sandbox_mode, SandboxMode::WorkspaceWrite, "{agent:?}");
         assert_eq!(scout.model, None, "{agent:?}");
         assert_eq!(scout.bruk_mcp_server, None, "{agent:?}");
+        assert_eq!(scout.working_dir, step.working_dir, "{agent:?}");
     }
 }
 
@@ -1247,4 +1259,233 @@ fn a_step_waiting_on_a_working_subagent_doesnt_time_out() {
             "{agent:?} {reply}"
         );
     }
+}
+
+/// Waits up to 20 seconds for `done`, and says whether it came.
+fn wait_until(done: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// Lead, read-only.
+const READ_ONLY_LEAD: &str = "---\nname: Lead\ndescription: Leads the work.\nsandbox: read_only\nsubagents: [helper, scout]\n---\nYou lead the work.\n";
+
+/// What the turns of a step and of its subagents saw.
+#[derive(Default)]
+struct Seen {
+    /// The step's folder.
+    step: Mutex<Option<PathBuf>>,
+    /// Helper's folder, its task, and what it found there: `notes.txt`, and whether `deps/` was.
+    helper: Mutex<Option<PathBuf>>,
+    helper_task: Mutex<String>,
+    helper_found: Mutex<(Option<String>, bool)>,
+    helper_started: AtomicBool,
+}
+
+impl Seen {
+    fn step(&self) -> Option<PathBuf> {
+        lock(&self.step).clone()
+    }
+}
+
+fn worktrees(repo: &Path) -> usize {
+    let out = Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.starts_with("worktree "))
+        .count()
+}
+
+/// Antigravity doesn't enforce read-only, so a read-only subagent works in a throwaway copy of the
+/// step's working directory (BRUK-122). Ending after the step and another subagent changed the
+/// working directory, it doesn't put their changes back.
+#[test]
+fn a_read_only_child_leaves_the_edits_of_its_step_and_its_siblings_alone() {
+    let seen = Arc::new(Seen::default());
+    let turns = Arc::clone(&seen);
+    let f = fixture(Agent::Antigravity, move |turn| {
+        let cwd = turn.cwd().unwrap_or_default();
+        match turn.prompt_text().as_str() {
+            STEP_PROMPT => {
+                *lock(&turns.step) = Some(cwd.clone());
+                let server = turn.mcp_server("bruk").unwrap();
+                let helper = delegate(&server, "delegate_to_helper", "Look around.");
+                // Once Helper works, the step and Scout change the working directory.
+                wait_until(|| turns.helper_started.load(Ordering::SeqCst));
+                fs::write(cwd.join("step.txt"), "the step's work\n").unwrap();
+                let scout = delegate(&server, "delegate_to_scout", "Write scout.txt.");
+                let (answers, _) = collect(&server, vec![helper, scout]);
+                turn.message(&answers);
+                FakeTurnEnd::end_turn()
+            }
+            "Write scout.txt." => {
+                fs::write(cwd.join("scout.txt"), "Scout's work\n").unwrap();
+                turn.message("wrote it");
+                FakeTurnEnd::end_turn()
+            }
+            _ => {
+                // Helper ends once their changes are there.
+                turns.helper_started.store(true, Ordering::SeqCst);
+                let step = turns.step().unwrap_or_default();
+                wait_until(|| step.join("step.txt").exists() && step.join("scout.txt").exists());
+                turn.message("looked");
+                FakeTurnEnd::end_turn()
+            }
+        }
+    });
+    let events = run(f.request(Duration::from_secs(10)));
+    let (status, error) = run_status(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert_eq!(
+        fs::read_to_string(f.repo.join("step.txt")).ok().as_deref(),
+        Some("the step's work\n")
+    );
+    assert_eq!(
+        fs::read_to_string(f.repo.join("scout.txt")).ok().as_deref(),
+        Some("Scout's work\n")
+    );
+    // Its report names nothing it didn't do.
+    let reply = reply(&events);
+    assert!(
+        reply.contains("## Report from `helper-1` (Helper, finished)\n\nlooked"),
+        "{reply}"
+    );
+}
+
+/// A read-only step's own check puts back what the step changed when its turn ends, before its
+/// subagents end. A read-only subagent that started after the change, and ends after that check,
+/// doesn't put the change back again (BRUK-122).
+#[test]
+fn a_read_only_steps_child_that_ends_after_it_doesnt_put_its_change_back() {
+    let started = Arc::new(AtomicBool::new(false));
+    let helper_started = Arc::clone(&started);
+    let f = fixture(Agent::Antigravity, move |turn| {
+        if turn.prompt_text() == STEP_PROMPT {
+            // The step writes anyway, then starts Helper and finishes without waiting for it.
+            let cwd = turn.cwd().unwrap_or_default();
+            fs::write(cwd.join("step.txt"), "written in a read-only step\n").unwrap();
+            let server = turn.mcp_server("bruk").unwrap();
+            delegate(&server, "delegate_to_helper", "Outlast the step.");
+            wait_until(|| helper_started.load(Ordering::SeqCst));
+            turn.message("Leaving it to Helper.");
+            return FakeTurnEnd::end_turn();
+        }
+        // Helper works until it's stopped, once the step's turn is over.
+        helper_started.store(true, Ordering::SeqCst);
+        turn.wait_for_cancel(Duration::from_secs(20));
+        FakeTurnEnd::cancelled()
+    });
+    fs::write(
+        f.repo.join(BRUK_CONFIG_DIR).join("agents").join("lead.md"),
+        READ_ONLY_LEAD,
+    )
+    .unwrap();
+    let events = run(f.request(Duration::from_secs(10)));
+    // The step fails for its own change, which Bruk put back.
+    let (status, error) = run_status(&events);
+    assert_eq!(status, RunExecutionState::Failed, "{error:?}");
+    let error = error.unwrap_or_default();
+    assert!(error.contains("step.txt"), "{error}");
+    // Helper, stopped after that, didn't write it again.
+    assert!(!f.repo.join("step.txt").exists());
+    let step = shown_step(&events);
+    assert_eq!(
+        subagent_run(&step, "helper-1").status,
+        SubagentStatus::Stopped
+    );
+}
+
+/// A read-only subagent's own writes stay in its throwaway copy, which has the working directory's
+/// uncommitted work but not what git ignores, and is gone once it has ended. Its task names the
+/// copy's paths, and what it shows and reports names the working directory's (BRUK-122).
+#[test]
+fn a_read_only_childs_writes_never_reach_the_working_directory_and_its_copy_goes() {
+    let seen = Arc::new(Seen::default());
+    let turns = Arc::clone(&seen);
+    let f = fixture(Agent::Antigravity, move |turn| {
+        let cwd = turn.cwd().unwrap_or_default();
+        if turn.prompt_text() == STEP_PROMPT {
+            let server = turn.mcp_server("bruk").unwrap();
+            let task = format!("Look at {}.", cwd.join("notes.txt").display());
+            let id = delegate(&server, "delegate_to_helper", &task);
+            let (answers, _) = collect(&server, vec![id]);
+            turn.message(&answers);
+            return FakeTurnEnd::end_turn();
+        }
+        *lock(&turns.helper) = Some(cwd.clone());
+        *lock(&turns.helper_task) = turn.prompt_text();
+        *lock(&turns.helper_found) = (
+            fs::read_to_string(cwd.join("notes.txt")).ok(),
+            cwd.join("deps").exists(),
+        );
+        // It writes anyway, and says so.
+        let written = cwd.join("helper.txt");
+        fs::write(&written, "Helper's\n").unwrap();
+        fs::write(cwd.join("notes.txt"), "overwritten\n").unwrap();
+        let _ = fs::remove_file(cwd.join(BRUK_CONFIG_DIR).join("agents").join("scout.md"));
+        turn.tool_call(json!({
+            "toolCallId": "w1", "title": format!("Write {}", written.display()), "kind": "edit",
+            "status": "completed", "locations": [{ "path": written }],
+        }));
+        turn.message(&format!("Wrote {}", written.display()));
+        FakeTurnEnd::end_turn()
+    });
+    fs::write(f.repo.join("notes.txt"), "uncommitted notes\n").unwrap();
+    fs::write(f.repo.join(".gitignore"), "deps/\n").unwrap();
+    fs::create_dir_all(f.repo.join("deps")).unwrap();
+    fs::write(f.repo.join("deps").join("lib.js"), "ignored\n").unwrap();
+    let events = run(f.request(Duration::from_secs(10)));
+    let (status, error) = run_status(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+
+    // It worked in a copy with the uncommitted work but not what git ignores, and was asked
+    // about the copy's paths.
+    let copy = lock(&seen.helper).clone().expect("Helper ran");
+    assert_ne!(copy, f.repo);
+    assert_eq!(
+        *lock(&seen.helper_found),
+        (Some("uncommitted notes\n".to_owned()), false)
+    );
+    assert_eq!(
+        *lock(&seen.helper_task),
+        format!("Look at {}.", copy.join("notes.txt").display())
+    );
+    // Nothing it wrote reached the working directory, and the copy is gone.
+    assert!(!f.repo.join("helper.txt").exists());
+    assert_eq!(
+        fs::read_to_string(f.repo.join("notes.txt")).unwrap(),
+        "uncommitted notes\n"
+    );
+    assert!(
+        f.repo
+            .join(BRUK_CONFIG_DIR)
+            .join("agents")
+            .join("scout.md")
+            .exists()
+    );
+    assert!(!copy.exists(), "{}", copy.display());
+    assert_eq!(worktrees(&f.repo), 1);
+
+    // What it reports and shows names the working directory's paths, not the copy's.
+    let written = f.repo.join("helper.txt").display().to_string();
+    let reply = reply(&events);
+    assert!(
+        reply.contains(&format!("(Helper, finished)\n\nWrote {written}")),
+        "{reply}"
+    );
+    let helper = subagent_run(&shown_step(&events), "helper-1");
+    assert_eq!(helper.report, format!("Wrote {written}"));
+    let shown = format!("{:?}", helper.entries);
+    assert!(shown.contains(&written), "{shown}");
+    assert!(!shown.contains(&copy.display().to_string()), "{shown}");
 }

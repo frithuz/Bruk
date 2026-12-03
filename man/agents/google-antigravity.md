@@ -43,7 +43,10 @@ start: it stops with a warning saying so. Antigravity's harness also writes
 
 Antigravity has no read-only mode or command sandbox. In read-only steps and chats Bruk refuses its
 edits and commands, checks the workspace after each turn, puts back what changed anyway and fails
-the step or turn, naming the files. Every command it asks to run counts as leaving the sandbox,
+the step or turn, naming the files. A read-only subagent works in a throwaway copy of the working
+directory instead, so nothing it writes reaches the working directory and nothing it does can undo
+the work of the step, the chat or their other subagents (see
+[Subagents](subagents.md#read-only-subagents-on-antigravity)). Every command it asks to run counts as leaving the sandbox,
 which the project's sandbox-escape policy decides in workspace-write steps and chats: under the
 default policy it can't run commands there, and its session says so when it starts (see
 [Network access and sandbox escapes](network-and-sandbox.md)). A command you allow, and any command
