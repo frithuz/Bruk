@@ -815,11 +815,13 @@ impl Inner {
             self.launcher
                 .on_change(child, ChildChange::Finished(report));
         }
+        // The token first, so a turn that ends as soon as its agent is cancelled reports that it
+        // was stopped rather than that it gave up.
         for (cancel, session) in running {
+            cancel.cancel();
             if let Some(session) = session {
                 session.stop(grace);
             }
-            cancel.cancel();
         }
     }
 

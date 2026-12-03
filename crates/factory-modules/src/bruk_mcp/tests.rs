@@ -127,10 +127,11 @@ fn only_the_user_can_open_the_socket_and_its_folder() {
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(dir), 0o700);
     assert_eq!(mode(endpoint.socket()), 0o600);
-    // Both belong to whoever runs Bruk, as the temporary folder they're in does.
+    // Both belong to whoever runs Bruk, as a file it makes itself does. (Not necessarily whoever
+    // owns the temporary folder: Linux's /tmp belongs to root.)
     {
         use std::os::unix::fs::MetadataExt;
-        let owner = std::fs::metadata(std::env::temp_dir()).unwrap().uid();
+        let owner = tempfile::tempfile().unwrap().metadata().unwrap().uid();
         assert_eq!(std::fs::metadata(dir).unwrap().uid(), owner);
         assert_eq!(std::fs::metadata(endpoint.socket()).unwrap().uid(), owner);
     }
