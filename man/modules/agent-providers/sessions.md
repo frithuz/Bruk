@@ -5,8 +5,9 @@
 directory and any extra readable folders, whether that directory is a worktree Bruk made, the
 `SandboxMode`, the Bruk agent's instructions, the model and reasoning effort, the MCP servers to
 start (already chosen and with every `${VAR}` filled in, so treat them as secret: their `Debug`
-output hides values; a read-only session only gets the ones the Bruk agent or step names), the Bruk agent's tool lists (`tool_policy`, see below), and the session's
-`SessionEnvToken`.
+output hides values; a read-only session only gets the ones the Bruk agent or step names), Bruk's
+own MCP server when Bruk gives the session tools of its own (`bruk_mcp_server`, see below), the
+Bruk agent's tool lists (`tool_policy`, see below), and the session's `SessionEnvToken`.
 
 The session reports through the `AgentSessionCallbacks` it is given, which it keeps until it is
 closed. `AgentSession::prompt` runs one turn and blocks until the turn ends; along the way the
@@ -45,6 +46,10 @@ so fill in the ones that apply:
   `mcp__linear__create_issue`). Claude's adapter puts it in `toolCall._meta.claudeCode.toolName`.
   Leave it out of network requests. In a read-only session Bruk refuses an MCP tool whose server
   the session didn't start, which it can only tell when the tool is named.
+- `mcp_server` when the agent says, in a way only it uses, which MCP server's tool it asks to call
+  (Codex's `_meta.is_mcp_tool_approval`, Antigravity's `_meta.mcp.server`). Bruk allows every
+  request for its own server (see below), which it tells by `mcp_server` or by a `tool_name` of
+  `mcp__bruk__<tool>`.
 
 ```rust
 // Claude's sandbox asking to reach a host.
@@ -79,6 +84,32 @@ That only covers what the agent asks about first. So a module also:
   and rules Bruk can't check for it. The ACP client sends the adapter's `tool_policy_warning` as a
   `Warning` on `session/new`; `factory_acp::tools::gaps_by_kind` works it out for an agent that
   doesn't name its tools, from the kinds it asks about first in the session's mode.
+
+## Bruk's own MCP server
+
+When Bruk gives a session tools of its own (subagents' start and wait tools, say), the request
+carries `bruk_mcp_server`: an MCP server always named `bruk` (`BRUK_MCP_SERVER`), served by a
+small relay the agent starts over stdio. Its socket is in its arguments and the session's token in
+its environment (`BRUK_MCP_TOKEN`), which is a secret: Bruk redacts it, so don't log the entry
+yourself, and never put it on a command line or in a file. It isn't in `mcp_servers`.
+
+Give it to the agent on every open (`session/new`, `session/load` and `session/resume`) the way the
+agent takes it, and keep the agent from asking about its calls where it can be told, since nobody
+should be asked about them:
+
+| | Claude | Codex | Antigravity |
+|---|---|---|---|
+| Where it goes | ACP `mcpServers` | `mcp_servers.bruk` in `CODEX_CONFIG` (`factory_acp::bruk_mcp::codex_mcp_servers`), with its calls approved, run side by side and allowed 600 s | ACP `mcpServers`, with `bruk` in `_meta.antigravity.eagerMcpServers` (`factory_acp::bruk_mcp::antigravity_meta`) |
+| Not asking | `permissions.allow: ["mcp__bruk"]` in its settings (`ClaudeSandbox::session_meta` adds it) | `default_tools_approval_mode = "approve"` in the entry | Can't be told: Bruk allows each request |
+| How a request names it | `tool_name` from `toolCall._meta.claudeCode.toolName` | `mcp_server`, from `sandbox::codex::refine_permission` | `mcp_server`, from `sandbox::antigravity::refine_permission` |
+
+The ACP client puts the server in `mcpServers` with the others unless the adapter's
+`bruk_mcp_server_over_acp` says not to (Codex's does). Bruk allows every permission request for the
+server, in every mode, whatever the tool lists and the step's `mcp:` list say, so a request that
+names it never reaches a person; a Codex MCP approval for it isn't a sandbox escape. Its tools ask
+Claude to run them side by side (`readOnlyHint`) and to load them up front
+(`anthropic/alwaysLoad`), and its `instructions` describe them. Antigravity ends every MCP call at
+3 minutes whatever it's told, so Bruk's tools answer well within that.
 
 `cancel` and `steer` are called from another thread while `prompt` runs; `cancel` asks the agent
 to stop the turn, and `prompt` then returns `StopReason::Cancelled`. `close` ends the session and
@@ -232,11 +263,12 @@ policy sees what it has to decide, and the agent's own sandbox stops the rest:
 - **Codex.** Start the adapter with `sandbox::codex::INITIAL_MODE_ENV` (`INITIAL_AGENT_MODE=read-only`)
   so no session ever starts in `agent`, where a reviewer model approves writes outside the
   workspace. `codex::refine_permission` marks every `execute` request `escapes_sandbox`: Codex
-  only asks to run a command outside its sandbox, with none at all once approved. Declare
+  only asks to run a command outside its sandbox, with none at all once approved. An MCP tool
+  approval names its server instead, and one for Bruk's own server isn't an escape. Declare
   `refusal_cancels_turn`, since refusing ends the whole turn.
 - **Antigravity.** It has no read-only mode or command sandbox, and not every write asks, so leave
   `enforces_read_only` off and let Bruk check read-only steps. `antigravity::refine_permission`
-  marks every `execute` request `escapes_sandbox`, so the project's sandbox-escape policy decides
+  names the MCP server of a tool call and marks every `execute` request `escapes_sandbox`, so the project's sandbox-escape policy decides
   each command: denied unless the project asks.
 
 ## Repository instructions

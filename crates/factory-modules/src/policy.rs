@@ -15,6 +15,12 @@
 //! Every mode refuses [`ToolKind::SwitchMode`]: the step's mode decides what the agent may do,
 //! so the agent can't switch itself into another one.
 //!
+//! Every mode allows a call to a tool of Bruk's own MCP server ([`BRUK_MCP_SERVER`]) in a session
+//! the host serves it to (BRUK-110), before anything else is looked at: the tools are Bruk's, so
+//! neither the tool lists, nor the read-only rules for MCP servers, nor the network policy apply,
+//! and nobody is asked. A request is taken to be for it by
+//! [`PermissionRequest::is_for_mcp_server`].
+//!
 //! A read-only session only starts the MCP servers its agent or step names (BRUK-93), since not
 //! every agent asks before calling an MCP tool. When the agent does ask, and names the tool
 //! ([`PermissionRequest::tool_name`], as Claude does), a read-only session also refuses the tools
@@ -50,8 +56,8 @@ use std::{
 
 use factory_config::{SandboxNetworkPolicy, SandboxRequestAnswer};
 use factory_module_api::agent::{
-    PermissionDecision, PermissionOptionKind, PermissionRequest, SandboxMode, ToolCheck, ToolKind,
-    ToolPolicy, is_mcp_tool, is_mcp_tool_of,
+    BRUK_MCP_SERVER, PermissionDecision, PermissionOptionKind, PermissionRequest, SandboxMode,
+    ToolCheck, ToolKind, ToolPolicy, is_mcp_tool, is_mcp_tool_of,
 };
 
 /// What the policy needs to know about the session.
@@ -64,6 +70,8 @@ pub struct PolicyContext {
     tools: ToolPolicy,
     /// The MCP servers the session started, by name.
     mcp_servers: Vec<String>,
+    /// The host serves the session Bruk's own MCP server.
+    bruk_server: bool,
 }
 
 impl PolicyContext {
@@ -78,7 +86,15 @@ impl PolicyContext {
             network: SandboxNetworkPolicy::default(),
             tools: ToolPolicy::default(),
             mcp_servers: Vec::new(),
+            bruk_server: false,
         }
+    }
+
+    /// Whether the host serves the session Bruk's own MCP server, whose calls are always allowed.
+    #[must_use]
+    pub fn with_bruk_server(mut self, serves: bool) -> Self {
+        self.bruk_server = serves;
+        self
     }
 
     /// The MCP servers the session started, whose tools a read-only session may call.
@@ -156,6 +172,9 @@ fn kind_label(kind: ToolKind) -> &'static str {
 
 /// Decides `request` from the session's mode.
 pub fn evaluate(request: &PermissionRequest, ctx: &PolicyContext) -> Verdict {
+    if ctx.bruk_server && request.is_for_mcp_server(BRUK_MCP_SERVER) {
+        return Verdict::Allow;
+    }
     if request.kind.always_refused() {
         return Verdict::Refuse(
             "the agent can't switch to another mode: the step's mode decides what it may do"
@@ -498,6 +517,53 @@ mod tests {
             let (decision, reason) = decide(&request(ToolKind::SwitchMode), &ctx(mode, dir.path()));
             assert!(refused(&decision), "{mode:?}");
             assert!(reason.is_some());
+        }
+    }
+
+    #[test]
+    fn calls_to_bruks_own_server_are_allowed_in_every_mode_whatever_else_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        // Tool lists without it, read-only rules for MCP servers, a policy that would ask.
+        let tools = ToolPolicy::new(["Read"], ["mcp__linear"]);
+        let network = SandboxNetworkPolicy {
+            network_requests: SandboxRequestAnswer::Ask,
+            sandbox_escapes: SandboxRequestAnswer::Ask,
+            ..SandboxNetworkPolicy::default()
+        };
+        let calls = [
+            // Claude names the tool.
+            request(ToolKind::Other).with_tool_name("mcp__bruk__wait_for_subagents"),
+            // Codex's MCP tool approval is an `execute` request.
+            request(ToolKind::Execute)
+                .with_mcp_server("bruk")
+                .with_command("wait_for_subagents"),
+            // Antigravity's.
+            request(ToolKind::Other).with_mcp_server("bruk"),
+        ];
+        for mode in [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::FullAccess,
+        ] {
+            let serving = ctx(mode, dir.path())
+                .with_tool_policy(tools.clone())
+                .with_network_policy(network.clone())
+                .with_bruk_server(true);
+            for call in &calls {
+                assert_eq!(
+                    rule(call, &serving),
+                    Ruling::Answer(PermissionDecision::selected("once"), None),
+                    "{mode:?} {call:?}"
+                );
+            }
+            // Only in a session the host serves it to: there the tool lists decide as usual.
+            let not_serving = ctx(mode, dir.path()).with_tool_policy(tools.clone());
+            for call in &calls[..2] {
+                assert!(refused(&decide(call, &not_serving).0), "{mode:?} {call:?}");
+            }
+            // Another server's tools are still the tool lists' to decide.
+            let other = request(ToolKind::Other).with_tool_name("mcp__linear__get_issue");
+            assert!(refused(&decide(&other, &serving).0), "{mode:?}");
         }
     }
 

@@ -21,12 +21,13 @@ use factory_module_api::{
 };
 use serde_json::{Value, json};
 
+use super::mcp::{FakeMcpLaunch, FakeMcpServer};
 use crate::client::merge_json;
 
 /// How long the fake agent waits for the client before giving up on something.
 const PATIENCE: Duration = Duration::from_secs(30);
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -205,6 +206,8 @@ struct Config {
     terminal_login: Option<TerminalLogin>,
     stderr_on_start: Vec<String>,
     refused_options: Vec<String>,
+    start_mcp_servers: bool,
+    leave_mcp_servers_running: bool,
     turn: TurnHandler,
 }
 
@@ -225,6 +228,10 @@ struct World {
     cancelled_requests: Vec<Value>,
     /// The stdout of the process that last opened each session, by session id.
     session_outputs: HashMap<String, Arc<Pipe>>,
+    /// The MCP servers each session's last open started, by session id.
+    session_mcp: HashMap<String, Vec<FakeMcpServer>>,
+    /// Every MCP server any process started, in order.
+    mcp_started: Vec<FakeMcpServer>,
 }
 
 struct Inner {
@@ -316,6 +323,8 @@ impl FakeAcpAgent {
                     terminal_login: None,
                     stderr_on_start: Vec::new(),
                     refused_options: Vec::new(),
+                    start_mcp_servers: false,
+                    leave_mcp_servers_running: false,
                     turn: Arc::new(echo),
                 }),
                 world: Mutex::default(),
@@ -431,6 +440,38 @@ impl FakeAcpAgent {
     #[must_use]
     pub fn with_stderr_on_start(self, line: impl Into<String>) -> Self {
         self.configure(|config| config.stderr_on_start.push(line.into()))
+    }
+
+    /// Starts the stdio MCP servers a session is opened with, as a real agent does: each entry of
+    /// ACP `mcpServers` with a `command`, and each of `mcp_servers` in a `CODEX_CONFIG` the
+    /// process was started with, as real processes, initialized and asked for their tools before
+    /// `session/new`, `session/load` or `session/resume` is answered. A turn calls their tools
+    /// through [`FakeTurn::mcp_server`]. Closing the session, or the agent's stdin, closes their
+    /// stdin. Off by default.
+    #[must_use]
+    pub fn starting_mcp_servers(self) -> Self {
+        self.configure(|config| config.start_mcp_servers = true)
+    }
+
+    /// Leaves the MCP servers it started running when a session or the agent closes, as an
+    /// agent that doesn't end them would: they stop only by themselves.
+    #[must_use]
+    pub fn leaving_mcp_servers_running(self) -> Self {
+        self.configure(|config| config.leave_mcp_servers_running = true)
+    }
+
+    /// The MCP servers the last open of `session_id` started.
+    pub fn mcp_servers(&self, session_id: &str) -> Vec<FakeMcpServer> {
+        lock(&self.inner.world)
+            .session_mcp
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Every MCP server any of the agent's processes started, in order.
+    pub fn started_mcp_servers(&self) -> Vec<FakeMcpServer> {
+        lock(&self.inner.world).mcp_started.clone()
     }
 
     /// Runs `handler` for every turn, on a thread of its own.
@@ -623,6 +664,7 @@ impl FakeAcpAgent {
             next_id: AtomicU64::new(1),
             turns: Mutex::default(),
             env: spec.env.clone(),
+            mcp: Mutex::default(),
         });
         for line in lock(&self.inner.config).stderr_on_start.clone() {
             process.err.text(&line);
@@ -901,6 +943,8 @@ struct Proc {
     turns: Mutex<HashMap<String, Arc<TurnSignals>>>,
     /// The variables it was started with.
     env: BTreeMap<String, String>,
+    /// The MCP servers it started.
+    mcp: Mutex<Vec<FakeMcpServer>>,
 }
 
 fn text_of(blocks: &[Value]) -> String {
@@ -1032,7 +1076,13 @@ impl Proc {
                 (None, None) => {}
             }
         }
-        // Stdin closed: the agent exits.
+        // Stdin closed: the agent exits, ending the MCP servers it started.
+        if !self.config().leave_mcp_servers_running {
+            let servers = std::mem::take(&mut *lock(&self.mcp));
+            for server in servers {
+                server.stop();
+            }
+        }
         self.exit.set(ProcessExit::exited(0));
         self.out.close();
         self.err.close();
@@ -1110,7 +1160,16 @@ impl Proc {
                     None => self.respond(id, json!({ "outcome": "promptRequired" })),
                 }
             }
-            "session/close" => self.respond(id, json!({})),
+            "session/close" => {
+                let session_id = params["sessionId"].as_str().unwrap_or_default();
+                if !config.leave_mcp_servers_running {
+                    let servers = self.world().session_mcp.remove(session_id);
+                    for server in servers.into_iter().flatten() {
+                        server.stop();
+                    }
+                }
+                self.respond(id, json!({}));
+            }
             _ => self.fail(id, -32601, "Method not found"),
         }
     }
@@ -1263,7 +1322,25 @@ impl Proc {
         if Self::hangs(config, &servers) {
             return;
         }
+        self.start_mcp_servers(config, &session_id, params);
         self.respond(id, Self::session_answer(config, Some(&session_id), &record));
+    }
+
+    /// Starts the session's stdio MCP servers, when the agent is set to
+    /// ([`FakeAcpAgent::starting_mcp_servers`]): ACP `mcpServers` entries, then `CODEX_CONFIG`'s.
+    fn start_mcp_servers(&self, config: &Config, session_id: &str, params: &Value) {
+        if !config.start_mcp_servers {
+            return;
+        }
+        let mut launches = FakeMcpLaunch::from_acp(&params["mcpServers"]);
+        if let Some(codex) = self.env.get("CODEX_CONFIG") {
+            launches.extend(FakeMcpLaunch::from_codex_config(codex));
+        }
+        let servers: Vec<FakeMcpServer> = launches.into_iter().map(FakeMcpServer::start).collect();
+        lock(&self.mcp).extend(servers.iter().cloned());
+        let mut world = self.world();
+        world.mcp_started.extend(servers.iter().cloned());
+        world.session_mcp.insert(session_id.to_owned(), servers);
     }
 
     /// The notice that the configured MCP server failed to start, when the session asks for it.
@@ -1315,6 +1392,7 @@ impl Proc {
         if Self::hangs(config, &servers) {
             return;
         }
+        self.start_mcp_servers(config, &session_id, params);
         if method == "session/load" {
             for (role, text) in &record.history {
                 let kind = if role == "user" {
@@ -1475,6 +1553,18 @@ impl FakeTurn {
     /// The prompt's text blocks, one per line.
     pub fn prompt_text(&self) -> String {
         text_of(&self.prompt)
+    }
+
+    /// The MCP server `name` the session's open started
+    /// ([`FakeAcpAgent::starting_mcp_servers`]), to list and call its tools.
+    pub fn mcp_server(&self, name: &str) -> Option<FakeMcpServer> {
+        self.process
+            .world()
+            .session_mcp
+            .get(&self.session_id)?
+            .iter()
+            .find(|server| server.name() == name)
+            .cloned()
     }
 
     /// Sends a `session/update` with this `update` object.

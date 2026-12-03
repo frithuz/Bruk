@@ -120,6 +120,19 @@ impl fmt::Debug for McpServerTransport {
     }
 }
 
+/// The name of Bruk's own MCP server, which serves a session the tools Bruk gives it (the start and
+/// wait tools of subagents, say) through [`SessionStartRequest::bruk_mcp_server`]. No other server
+/// a session starts has it.
+pub const BRUK_MCP_SERVER: &str = "bruk";
+
+/// The variable Bruk's own MCP server's helper reads the session's token from. It's a secret: the
+/// host redacts it everywhere, and it never goes on a command line or in a file.
+pub const BRUK_MCP_TOKEN_ENV: &str = "BRUK_MCP_TOKEN";
+
+/// How long an agent that can be told should let a call to Bruk's own MCP server run, in seconds
+/// (Codex's `tool_timeout_sec`). Bruk's own tools answer well within it.
+pub const BRUK_MCP_TOOL_TIMEOUT_SECS: u64 = 600;
+
 /// An MCP server for the session to start, already chosen and with every `${VAR}` filled in by
 /// the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +185,16 @@ pub struct SessionStartRequest {
     pub config_overrides: SettingsMap,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    /// Bruk's own MCP server ([`BRUK_MCP_SERVER`]), when Bruk gives the session tools of its own:
+    /// a stdio helper the agent starts, with the session's token in its environment
+    /// ([`BRUK_MCP_TOKEN_ENV`]). Give it to the agent the way it takes it, on every open
+    /// (Claude and Antigravity in ACP `mcpServers`, Codex in `CODEX_CONFIG`), and keep the agent
+    /// from asking about its calls where it can be told (Claude's `permissions.allow`, Codex's
+    /// `default_tools_approval_mode`). The host allows every permission request for it, so its
+    /// calls never reach a person, and the session's tool lists and read-only rules don't apply to
+    /// it. It isn't in [`mcp_servers`](Self::mcp_servers).
+    #[serde(default)]
+    pub bruk_mcp_server: Option<McpServerConfig>,
     /// The tools the Bruk agent's definition lets the agent use and keeps it from. The host
     /// refuses permission requests they rule out; modules also pass them on to agents that take
     /// them, and warn about what their agent can't be held to (see [`ToolPolicy`]).
@@ -213,6 +236,7 @@ impl SessionStartRequest {
             reasoning_effort: None,
             config_overrides: SettingsMap::new(),
             mcp_servers: Vec::new(),
+            bruk_mcp_server: None,
             tool_policy: ToolPolicy::default(),
             env_token,
             resume_session_id: None,
@@ -238,6 +262,7 @@ setters!(SessionStartRequest {
     with_model(model): some String;
     with_reasoning_effort(reasoning_effort): some String;
     with_mcp_server(mcp_servers): push McpServerConfig;
+    with_bruk_mcp_server(bruk_mcp_server): some McpServerConfig;
     with_tool_policy(tool_policy): exact ToolPolicy;
     with_resume_session_id(resume_session_id): some String;
     with_replay_history(replay_history): exact bool;

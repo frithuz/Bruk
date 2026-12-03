@@ -221,6 +221,65 @@ fn new_resume_and_load_apply_the_session_policy() {
 }
 
 #[test]
+fn bruks_own_server_goes_in_codex_config_and_not_in_acp() {
+    use factory_module_api::agent::{McpServerConfig, McpServerTransport};
+
+    let f = Fixture::new();
+    let server = McpServerConfig::new(
+        "bruk",
+        McpServerTransport::Stdio {
+            command: "/Applications/Bruk.app/Contents/MacOS/Bruk".into(),
+            args: vec!["--bruk-mcp-relay".into(), "/tmp/bruk-1/1.sock".into()],
+            env: [("BRUK_MCP_TOKEN".to_owned(), "tok".to_owned())]
+                .into_iter()
+                .collect(),
+        },
+    );
+    let session = f
+        .agent
+        .open_session(
+            &f.ctx,
+            f.request().with_bruk_mcp_server(server),
+            Arc::new(RecordingSessionCallbacks::new()),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    session.close().unwrap();
+    let spec = f
+        .fake
+        .spawned()
+        .into_iter()
+        .find(|s| s.args.first().is_some_and(|s| s.ends_with(ENTRY)))
+        .unwrap();
+    let config: Value = serde_json::from_str(&spec.env["CODEX_CONFIG"]).unwrap();
+    assert_eq!(
+        config["mcp_servers"],
+        json!({ "bruk": {
+            "command": "/Applications/Bruk.app/Contents/MacOS/Bruk",
+            "args": ["--bruk-mcp-relay", "/tmp/bruk-1/1.sock"],
+            "env": { "BRUK_MCP_TOKEN": "tok" },
+            "default_tools_approval_mode": "approve",
+            "supports_parallel_tool_calls": true,
+            "tool_timeout_sec": 600,
+        } })
+    );
+    // The commands Codex runs never see it.
+    assert_eq!(
+        config["shell_environment_policy"]["exclude"],
+        json!(["CODEX_CONFIG"])
+    );
+    let new = &f.fake.received("session/new")[0];
+    assert!(
+        !new["mcpServers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|server| server["name"] == "bruk"),
+        "{new}"
+    );
+}
+
+#[test]
 fn a_new_session_says_which_of_the_agents_tool_lists_codex_cant_be_held_to() {
     let f = Fixture::new();
     let callbacks = Arc::new(RecordingSessionCallbacks::new());

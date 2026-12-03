@@ -64,6 +64,10 @@ pub enum HostError {
     /// The session's workspace couldn't be prepared or checked.
     #[error("{0}")]
     Workspace(String),
+    /// Bruk couldn't serve the session the tools of its own it was given
+    /// ([`SessionRequest::with_bruk_tools`](crate::SessionRequest::with_bruk_tools)).
+    #[error("{0}")]
+    BrukTools(String),
     /// Values that don't fit the agent's settings page.
     #[error("{}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
     InvalidSettings(Vec<FieldProblem>),

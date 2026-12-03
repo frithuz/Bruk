@@ -137,8 +137,8 @@ impl AcpAdapter for Adapter {
     fn refine_permission(&self, raw: &Value, request: PermissionRequest) -> PermissionRequest {
         match self.0 {
             Agent::Claude => tools::claude::name_tool(raw, CLAUDE.refine_permission(request)),
-            Agent::Codex => codex::refine_permission(request),
-            Agent::Antigravity => antigravity::refine_permission(request),
+            Agent::Codex => codex::refine_permission(raw, request),
+            Agent::Antigravity => antigravity::refine_permission(raw, request),
         }
     }
 

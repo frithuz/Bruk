@@ -3,9 +3,10 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use factory_acp::{
+    bruk_mcp,
     client::{
         AcpAdapter, ConfigSetting, ConfigValue, ErrorContext, EventFilter, InputTokens, RpcError,
-        default_config_settings, merge_json,
+        SessionOpen, default_config_settings, merge_json,
     },
     instructions::{ANTIGRAVITY_FILES, RepoInstructions},
     sandbox::antigravity as sandbox,
@@ -117,6 +118,12 @@ impl AcpAdapter for AntigravityAdapter {
         (!source_line).then_some(LogLevel::Debug)
     }
 
+    // Bruk's own MCP server's tools load at once, rather than after the model reads its
+    // instructions from a file.
+    fn session_meta(&self, open: &SessionOpen<'_>) -> Map<String, Value> {
+        bruk_mcp::antigravity_meta(open.request)
+    }
+
     // The server ignores ACP's `systemPrompt`; it appends `_meta.antigravity.systemPrompt.append`
     // to its own.
     fn apply_system_prompt(&self, text: &str, params: &mut Map<String, Value>) {
@@ -139,9 +146,10 @@ impl AcpAdapter for AntigravityAdapter {
     }
 
     // It has no command sandbox, so every command it asks to run is a sandbox escape, which the
-    // project's sandbox-escape policy decides in workspace-write steps.
-    fn refine_permission(&self, _: &Value, request: PermissionRequest) -> PermissionRequest {
-        sandbox::refine_permission(request)
+    // project's sandbox-escape policy decides in workspace-write steps. An MCP tool call names its
+    // server, so the host allows calls to Bruk's own.
+    fn refine_permission(&self, raw: &Value, request: PermissionRequest) -> PermissionRequest {
+        sandbox::refine_permission(raw, request)
     }
 
     // `auto_edit` approves every edit, wherever it is, without asking the host. Bruk never uses it,

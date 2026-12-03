@@ -19,6 +19,8 @@ unreleased = ["factory-app/unreleased"]
 
 [dependencies]
 factory-app.workspace = true
+# Its `main` runs the relay to Bruk's own MCP server when an agent starts it in helper mode.
+factory-modules.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-platform-macos.workspace = true

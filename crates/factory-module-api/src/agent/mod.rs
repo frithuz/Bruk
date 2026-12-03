@@ -38,8 +38,9 @@ pub use permission::{
     PermissionDecision, PermissionOption, PermissionOptionKind, PermissionRequest,
 };
 pub use session::{
-    AgentSession, McpServerConfig, McpServerTransport, PromptContent, PromptOutcome, PromptRequest,
-    SandboxMode, SessionConfigOption, SessionStartRequest, StopReason, file_uri,
+    AgentSession, BRUK_MCP_SERVER, BRUK_MCP_TOKEN_ENV, BRUK_MCP_TOOL_TIMEOUT_SECS, McpServerConfig,
+    McpServerTransport, PromptContent, PromptOutcome, PromptRequest, SandboxMode,
+    SessionConfigOption, SessionStartRequest, StopReason, file_uri,
 };
 pub use tools::{
     COMMAND_TOOLS, ToolCheck, ToolPolicy, ToolRule, claude_mcp_server_name, claude_tools_for,

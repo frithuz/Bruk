@@ -32,6 +32,20 @@ requests from the sandbox mode and the project's network policy, and checks read
 takes the host when it reaches an agent, not when it's queued, so work started while modules load,
 or while a host for another Bruk folder starts, waits for it.
 
+## Bruk's own MCP server
+
+Bruk can give a session tools of its own (BRUK-110; subagents' start and wait tools use it), which
+the agent calls as an MCP server named `bruk`. The agent starts a relay over stdio, which connects
+to a Unix socket the host opens for that session, in a `0700` folder per host under `$TMPDIR`, and
+sends the session's token first. A socket can't be reached from another machine, another user or
+a web page, which a loopback HTTP port could be; the token keeps out the user's own other
+processes, a command the model runs outside a sandbox among them. The relay is the app's own
+binary in helper mode (`factory-desktop`'s `main` checks for it before starting the app), so
+nothing more ships; tests use the same relay built as `factory-modules`' `bruk-mcp-relay`. The
+host answers every permission request for the server itself, and each agent's module gives it the
+server the way the agent takes it (`factory_acp::bruk_mcp`). The measurements behind these choices
+are in BRUK-109's spike document.
+
 ## Boundaries
 
 - `factory-module-api` depends on no other `factory-*` crate.

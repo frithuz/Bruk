@@ -33,6 +33,7 @@ use factory_secrets::{MemoryStore, SecretRedactor, SecretStore};
 use crate::{
     HostError,
     approval::PermissionBroker,
+    bruk_mcp::{BrukMcpHost, McpRelay},
     environment::{HostEnvironmentService, SessionEnvRegistry},
     gate::{Gate, Gated},
     http::{HostHttpService, HttpTransport, UreqTransport},
@@ -67,6 +68,7 @@ pub struct ModuleHostConfig {
     sign_in_stop_grace: Duration,
     picked_secrets: Option<Arc<dyn PickedSecrets>>,
     tool_path: Option<Arc<[PathBuf]>>,
+    mcp_relay: Option<McpRelay>,
 }
 
 impl ModuleHostConfig {
@@ -84,6 +86,7 @@ impl ModuleHostConfig {
             sign_in_stop_grace: sign_in::STOP_GRACE,
             picked_secrets: None,
             tool_path: None,
+            mcp_relay: None,
         }
     }
 
@@ -130,6 +133,15 @@ impl ModuleHostConfig {
         self
     }
 
+    /// How agents start the relay to Bruk's own MCP server, for sessions given tools of Bruk's
+    /// ([`SessionRequest::with_bruk_tools`](crate::SessionRequest::with_bruk_tools)): the app
+    /// passes [`McpRelay::current_exe`]. Without one, such a session doesn't open.
+    #[must_use]
+    pub fn with_mcp_relay(mut self, relay: McpRelay) -> Self {
+        self.mcp_relay = Some(relay);
+        self
+    }
+
     #[must_use]
     pub fn with_app_version(mut self, app_version: impl Into<String>) -> Self {
         self.app_version = app_version.into();
@@ -172,6 +184,8 @@ pub(crate) struct Shared {
     /// What Bruk's window registered for modules' views: where requests to draw one again go, and
     /// what the window shows.
     pub(crate) views: Arc<ViewCenter>,
+    /// The sockets of Bruk's own MCP server, one for each session given tools of Bruk's.
+    pub(crate) bruk_mcp: BrukMcpHost,
 }
 
 impl Shared {
@@ -427,6 +441,7 @@ impl ModuleHost {
             log::warn!(target: "bruk::modules", "module_state.load_failed error={err}");
             BTreeSet::new()
         });
+        let bruk_mcp = BrukMcpHost::new(config.mcp_relay, config.app_version.clone());
         let shared = Arc::new(Shared {
             host_info: HostInfo::new(config.app_version),
             modules_dir: config.modules_dir,
@@ -442,6 +457,7 @@ impl ModuleHost {
             picked_secrets: config.picked_secrets,
             tool_path: config.tool_path,
             views: ViewCenter::new(),
+            bruk_mcp,
         });
         let mut host = Self {
             shared,
@@ -1035,6 +1051,7 @@ impl ModuleHost {
         for session in sessions {
             session.close();
         }
+        self.shared.bruk_mcp.shut_down();
         for loaded in self.modules.iter().rev() {
             let id = &loaded.manifest.id;
             if lock(&loaded.running).take().is_some()

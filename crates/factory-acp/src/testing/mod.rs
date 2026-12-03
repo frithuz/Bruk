@@ -16,7 +16,10 @@
 //! after the answer. Opening a session can fail over an MCP server it asks for, report that the
 //! server failed to start, or never answer while it waits for the server. A terminal sign-in
 //! command can be faked too ([`TerminalLogin`]). A test can also have it refuse to change an
-//! option from then on, or send a session update between turns.
+//! option from then on, or send a session update between turns. It can also start the stdio MCP
+//! servers a session is given, from ACP `mcpServers` or Codex's `CODEX_CONFIG`, as real processes,
+//! and call their tools during a turn ([`FakeAcpAgent::starting_mcp_servers`],
+//! [`FakeTurn::mcp_server`]).
 //!
 //! ```ignore
 //! let agent = FakeAcpAgent::new().on_prompt(|turn| {
@@ -28,5 +31,7 @@
 //! ```
 
 mod agent;
+mod mcp;
 
 pub use agent::{AuthBehavior, FakeAcpAgent, FakeTurn, FakeTurnEnd, TerminalLogin};
+pub use mcp::{FakeMcpCall, FakeMcpLaunch, FakeMcpServer};

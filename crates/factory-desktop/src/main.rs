@@ -4,6 +4,11 @@
 fn main() -> impl std::process::Termination {
     use nsh_platform_macos as platform;
 
+    // Started by an agent as the relay to Bruk's own MCP server: relay, and never start the app.
+    if let Some(code) = factory_modules::McpRelay::run_if_asked() {
+        std::process::exit(code);
+    }
+
     factory_app::boot_log::init("cargo_main");
     let root = factory_app::with_embedded_fonts(platform::Root::of::<factory_app::App>());
     let icon = app_icon_path();

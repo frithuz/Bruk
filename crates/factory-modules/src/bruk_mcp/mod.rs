@@ -1,0 +1,149 @@
+//! Bruk's own MCP server (BRUK-110): tools of Bruk's that a session's agent calls, answered by
+//! whoever opened the session (the runner and chat give subagents' start and wait tools, BRUK-111).
+//!
+//! - **The socket.** For each session given tools
+//!   ([`SessionRequest::with_bruk_tools`](crate::SessionRequest::with_bruk_tools)), the host
+//!   listens on a Unix socket in a folder of its own under `$TMPDIR` (one per host, `0700`; each
+//!   socket `0600`), which answers only that session's token, lists only the tools the session was
+//!   given, and is removed with the session.
+//! - **The helper.** The agent starts a small relay as a stdio MCP server
+//!   ([`McpRelay`]: Bruk's own binary in helper mode), with the socket's path in its arguments and
+//!   the token in its environment (`BRUK_MCP_TOKEN`), never its arguments. It sends the token,
+//!   then relays MCP messages both ways until its stdin closes or the app closes the socket.
+//! - **The token** is a secret: the session's redactor removes it from events, errors and the
+//!   log, and it's never written to a file.
+//! - **The server** is always named `bruk`
+//!   ([`BRUK_MCP_SERVER`](factory_module_api::agent::BRUK_MCP_SERVER)). Its tools are marked
+//!   `readOnlyHint` (Claude only runs those side by side) and `anthropic/alwaysLoad` (so Claude
+//!   doesn't hide them behind ToolSearch), and its `instructions` describe them. How each agent is
+//!   given it is in `factory_acp::bruk_mcp`.
+//! - **Policy.** The host allows every permission request for it, in every mode, whatever the
+//!   session's tool lists and `mcp:` lists say (see [`crate::policy`]).
+//! - **Calls** run the session's [`BrukToolHandler`] on a thread each; its answer, or its error as a
+//!   failed tool result, goes back to the agent. A call the agent cancels
+//!   (`notifications/cancelled`) cancels the handler's token, and so does the session closing.
+
+mod relay;
+mod server;
+#[cfg(test)]
+mod tests;
+
+use std::{fmt, sync::Arc};
+
+use factory_module_api::CancelToken;
+use serde_json::{Value, json};
+
+pub use relay::{MCP_RELAY_FLAG, McpRelay, relay_main};
+pub(crate) use server::{BrukMcpEndpoint, BrukMcpHost};
+
+/// How long a [`BrukToolHandler`] may take to answer a call: Antigravity ends every MCP call at 3
+/// minutes whatever Bruk asks, so a tool that waits (BRUK-111's wait for subagents) returns within
+/// this and lets the agent call it again.
+pub const MAX_BRUK_TOOL_CALL_SECS: u64 = 110;
+
+/// A tool Bruk serves a session through its own MCP server.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct BrukTool {
+    /// What the agent calls it: letters, digits, `_` and `-`.
+    pub name: String,
+    /// What it does, for the agent's model.
+    pub description: String,
+    /// A JSON Schema of its arguments: an object without properties unless set.
+    pub input_schema: Value,
+}
+
+impl BrukTool {
+    pub fn new(name: impl Into<String>, description: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+        }
+    }
+
+    #[must_use]
+    pub fn with_input_schema(mut self, schema: Value) -> Self {
+        self.input_schema = schema;
+        self
+    }
+}
+
+/// A call of one of a session's [`BrukTool`]s.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct BrukToolCall {
+    /// The tool's [`name`](BrukTool::name).
+    pub tool: String,
+    /// What the agent passed, as it passed it: an object, unless the agent sent none.
+    pub arguments: Value,
+}
+
+/// Answers the calls of a session's [`BrukTool`]s.
+///
+/// Each call runs on a thread of its own, and calls can come several at once. Return the text to
+/// answer with, or the error to show the agent as the tool's failed result, within
+/// [`MAX_BRUK_TOOL_CALL_SECS`]. `cancel` fires when the agent gives up on the call or the session
+/// closes: return soon after. What's returned then goes nowhere.
+pub trait BrukToolHandler: Send + Sync {
+    fn call(&self, call: &BrukToolCall, cancel: &CancelToken) -> Result<String, String>;
+}
+
+impl<F> BrukToolHandler for F
+where
+    F: Fn(&BrukToolCall, &CancelToken) -> Result<String, String> + Send + Sync,
+{
+    fn call(&self, call: &BrukToolCall, cancel: &CancelToken) -> Result<String, String> {
+        self(call, cancel)
+    }
+}
+
+/// The tools Bruk gives a session, what describes them to the agent, and what answers their
+/// calls. See [`SessionRequest::with_bruk_tools`](crate::SessionRequest::with_bruk_tools).
+#[derive(Clone)]
+pub struct BrukTools {
+    pub(crate) tools: Vec<BrukTool>,
+    pub(crate) instructions: Option<String>,
+    pub(crate) handler: Arc<dyn BrukToolHandler>,
+}
+
+impl BrukTools {
+    /// No tools yet, with `handler` answering their calls.
+    pub fn new(handler: Arc<dyn BrukToolHandler>) -> Self {
+        Self {
+            tools: Vec::new(),
+            instructions: None,
+            handler,
+        }
+    }
+
+    #[must_use]
+    pub fn with_tool(mut self, tool: BrukTool) -> Self {
+        self.tools.push(tool);
+        self
+    }
+
+    /// The server's `instructions`: how the tools fit together. Claude puts them in its system
+    /// prompt, and Antigravity's model reads them before its first call.
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = Some(instructions.into());
+        self
+    }
+
+    pub fn tools(&self) -> &[BrukTool] {
+        &self.tools
+    }
+}
+
+impl fmt::Debug for BrukTools {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrukTools")
+            .field(
+                "tools",
+                &self.tools.iter().map(|tool| &tool.name).collect::<Vec<_>>(),
+            )
+            .field("instructions", &self.instructions.is_some())
+            .finish_non_exhaustive()
+    }
+}

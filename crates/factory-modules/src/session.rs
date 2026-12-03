@@ -22,9 +22,9 @@ use factory_module_api::{
     AgentProviderId, CancelToken,
     agent::{
         AgentDescriptor, AgentError, AgentEvent, AgentSession, AgentSessionCallbacks,
-        McpServerConfig, PermissionDecision, PermissionRequest, PromptRequest, SandboxMode,
-        SessionConfigOption, SessionStartRequest, StopReason, ToolKind, ToolPolicy, UsageReport,
-        UsageScope,
+        BRUK_MCP_SERVER, BRUK_MCP_TOKEN_ENV, McpServerConfig, PermissionDecision,
+        PermissionRequest, PromptRequest, SandboxMode, SessionConfigOption, SessionStartRequest,
+        StopReason, ToolKind, ToolPolicy, UsageReport, UsageScope,
     },
     services::{SessionEnvToken, SettingsScope},
     settings::SettingsMap,
@@ -37,6 +37,7 @@ use crate::{
         PermissionAnswer, PermissionBroker, PermissionPrompt, PermissionPrompter, PromptSettled,
         wait_label,
     },
+    bruk_mcp::{BrukMcpEndpoint, BrukTools},
     effort,
     environment::SessionEnvLease,
     host::{LoadedAgent, guard},
@@ -125,6 +126,8 @@ pub struct SessionRequest {
     /// How long a question waits for an answer before it's denied: the network policy's wait
     /// unless set otherwise.
     pub permission_timeout: Duration,
+    /// Tools of Bruk's for the agent to call, through Bruk's own MCP server (BRUK-110).
+    pub bruk_tools: Option<BrukTools>,
 }
 
 /// The [`PermissionPrompter`] a session asks people through.
@@ -167,7 +170,19 @@ impl SessionRequest {
             permission_prompter: None,
             permission_timeout: SandboxNetworkPolicy::default().prompt_timeout(),
             tool_policy: ToolPolicy::default(),
+            bruk_tools: None,
         }
+    }
+
+    /// Gives the agent tools of Bruk's, answered by `tools`' handler, through Bruk's own MCP
+    /// server (see [`crate::bruk_mcp`]): served on a socket of the session's own while it's
+    /// open, never asking anyone about their calls, and outside the agent's tool lists and the
+    /// step's `mcp:` list. The host needs an [`McpRelay`](crate::McpRelay) for it
+    /// ([`ModuleHostConfig::with_mcp_relay`](crate::ModuleHostConfig::with_mcp_relay)).
+    #[must_use]
+    pub fn with_bruk_tools(mut self, tools: BrukTools) -> Self {
+        self.bruk_tools = Some(tools);
+        self
     }
 
     /// The agent's tool lists.
@@ -788,6 +803,8 @@ pub(crate) struct SessionInner {
     in_turn: AtomicBool,
     closed: AtomicBool,
     leases: Mutex<Option<(SessionEnvLease, RedactorLease)>>,
+    /// Bruk's own MCP server's socket, closed with the session.
+    bruk_mcp: Option<BrukMcpEndpoint>,
 }
 
 impl SessionInner {
@@ -849,6 +866,10 @@ impl SessionInner {
             );
         }
         let stopped = self.processes.stop_session(&self.token);
+        // Ends the relay too, if the agent left it running.
+        if let Some(endpoint) = &self.bruk_mcp {
+            endpoint.close();
+        }
         log::debug!(
             target: "bruk::modules",
             "{} session.closed processes={stopped}",
@@ -1069,6 +1090,11 @@ impl HostSession {
     pub fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::SeqCst)
     }
+
+    /// The socket of the session's own MCP server, when it was given tools of Bruk's.
+    pub fn bruk_mcp_socket(&self) -> Option<&std::path::Path> {
+        self.inner.bruk_mcp.as_ref().map(BrukMcpEndpoint::socket)
+    }
 }
 
 /// The names, each in backticks, joined as `x`, `x and y` or `x, y and z`.
@@ -1143,7 +1169,11 @@ impl ModuleHost {
     ///   project's policy denies sandbox escapes, since every command the agent asks to run counts
     ///   as one (BRUK-93);
     /// - moves a reasoning effort the agent's settings page doesn't offer to the nearest level it
-    ///   does, with a warning (BRUK-98).
+    ///   does, with a warning (BRUK-98);
+    /// - leaves out a server of the step's named `bruk`, the name of Bruk's own, with a warning;
+    /// - for a session given tools of Bruk's, opens a socket for them and hands the module Bruk's
+    ///   own MCP server, its token added to what the session redacts, and allows every permission
+    ///   request for that server (BRUK-110). It fails to open when the socket can't be.
     ///
     /// `cancel` covers starting up; each prompt gets its own token.
     pub fn open_session(
@@ -1221,6 +1251,12 @@ impl ModuleHost {
         );
         let mut servers: Vec<McpServerConfig> = Vec::new();
         for server in acp_session_servers(&mcp, &request.environment.agent_env()) {
+            if server.name == BRUK_MCP_SERVER {
+                warnings.push(format!(
+                    "`{BRUK_MCP_SERVER}` is the name of Bruk's own MCP server, so this session starts without the MCP server of that name. Rename it to use it."
+                ));
+                continue;
+            }
             if capabilities.supports_mcp(&server.transport) {
                 servers.push(server);
             } else {
@@ -1242,17 +1278,44 @@ impl ModuleHost {
             ));
         }
 
+        // Bruk's own MCP server, when the session is given tools of Bruk's.
+        let bruk_mcp = match &request.bruk_tools {
+            Some(_) if !capabilities.supports_mcp_stdio => {
+                warnings.push(format!(
+                    "{} can't start stdio MCP servers, so this session starts without Bruk's own tools.",
+                    descriptor.name
+                ));
+                None
+            }
+            Some(tools) => Some(
+                self.shared
+                    .bruk_mcp
+                    .open(tools.clone(), &label)
+                    .map_err(HostError::BrukTools)?,
+            ),
+            None => None,
+        };
+
         let redactor = request
             .redactor
             .clone()
             .unwrap_or_else(|| Arc::new(request.environment.redactor()));
+        // The token is a secret only while the session lasts, so it's added to a copy.
+        let redactor = match &bruk_mcp {
+            Some(endpoint) => Arc::new(
+                redactor
+                    .with_raw_pairs([(BRUK_MCP_TOKEN_ENV.to_owned(), endpoint.token().to_owned())]),
+            ),
+            None => redactor,
+        };
         let redactor_lease = self.shared.redactors.register(Arc::clone(&redactor));
         let callbacks = Arc::new(HostCallbacks {
             sink,
             policy: PolicyContext::new(request.sandbox_mode, &request.working_dir)
                 .with_network_policy(request.network_policy.clone())
                 .with_tool_policy(tool_policy.clone())
-                .with_mcp_servers(servers.iter().map(|server| server.name.clone())),
+                .with_mcp_servers(servers.iter().map(|server| server.name.clone()))
+                .with_bruk_server(bruk_mcp.is_some()),
             label: label.clone(),
             agent_name: descriptor.name.clone(),
             session_key: NEXT_SESSION_KEY.fetch_add(1, Ordering::SeqCst),
@@ -1298,6 +1361,7 @@ impl ModuleHost {
         start.reasoning_effort = request.reasoning_effort.clone();
         start.config_overrides = request.config_overrides.clone();
         start.mcp_servers = servers;
+        start.bruk_mcp_server = bruk_mcp.as_ref().map(BrukMcpEndpoint::server_config);
         start.tool_policy = tool_policy;
         start.resume_session_id = request.resume_session_id.clone();
         start.replay_history = request.replay_history;
@@ -1328,10 +1392,11 @@ impl ModuleHost {
         callbacks.close_streams();
         log::info!(
             target: "bruk::modules",
-            "{label} session.opened mode={:?} isolated={} mcp={}",
+            "{label} session.opened mode={:?} isolated={} mcp={} bruk_tools={}",
             request.sandbox_mode,
             request.is_isolated_worktree,
-            mcp.servers.len()
+            mcp.servers.len(),
+            bruk_mcp.is_some()
         );
 
         let inner = Arc::new(SessionInner {
@@ -1346,6 +1411,7 @@ impl ModuleHost {
             in_turn: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             leases: Mutex::new(Some((env_lease, redactor_lease))),
+            bruk_mcp,
         });
         let mut sessions = lock(&self.sessions);
         sessions.retain(|session| session.strong_count() > 0);

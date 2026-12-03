@@ -109,8 +109,13 @@ sign-in can succeed at once, wait for `$/cancel_request`, go through a URL elici
 URL on stderr (`AuthBehavior::prints_url`, or `prints_url_and_waits` for an abandoned browser),
 fail with an error, or run a fake terminal command (`TerminalLogin::waiting` for one that never
 finishes), and its `auth/status` can depend on the variables the process starts with
-(`with_status_for_env`, as Claude reports a key in its environment). Agents from one `FakeAcpAgent` share who is signed in and the sessions they kept,
-so a session can be loaded or resumed in a new process:
+(`with_status_for_env`, as Claude reports a key in its environment). With `starting_mcp_servers`,
+it starts the stdio MCP servers a session is given, from ACP `mcpServers` or from `mcp_servers` in a
+`CODEX_CONFIG` it was started with, as real processes, and a turn lists and calls their tools
+(`turn.mcp_server("bruk")`, then `tools()`, `call`, or `start_call` and `cancel`); closing the
+session closes their stdin, unless `leaving_mcp_servers_running` says otherwise. Agents from one
+`FakeAcpAgent` share who is signed in and the sessions they kept, so a session can be loaded or
+resumed in a new process:
 
 ```rust
 use factory_acp::testing::{FakeAcpAgent, FakeTurnEnd};

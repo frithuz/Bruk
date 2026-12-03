@@ -10,10 +10,16 @@
 //!   [`escapes_sandbox`](PermissionRequest::escapes_sandbox) ([`refine_permission`]).
 //! - Approving an edit in `read-only` writes the file; the host refuses every edit in a read-only
 //!   step.
+//! - It asks before calling an MCP tool too, in `read-only` and `workspace-write`, as an `execute`
+//!   request with `_meta.is_mcp_tool_approval` (or, from the real model, as an MCP elicitation
+//!   whose input names `serverName`). [`refine_permission`] names the server
+//!   ([`PermissionRequest::mcp_server`]); a call to Bruk's own server isn't a sandbox escape, and
+//!   the host allows it (BRUK-110).
 //! - Refusing (`cancel`, its only refuse option) ends the whole turn as cancelled. The module
 //!   declares `refusal_cancels_turn`, so the host prompts the agent to carry on without it.
 
-use factory_module_api::agent::{PermissionRequest, SandboxMode, ToolKind};
+use factory_module_api::agent::{BRUK_MCP_SERVER, PermissionRequest, SandboxMode, ToolKind};
+use serde_json::Value;
 
 /// `read-only`: the sandbox blocks every write; edits and escalations ask first.
 pub const MODE_READ_ONLY: &str = "read-only";
@@ -38,11 +44,55 @@ pub fn session_mode(mode: SandboxMode) -> &'static str {
     }
 }
 
-/// Marks every command request as escaping the sandbox, for
-/// [`AcpAdapter::refine_permission`](crate::client::AcpAdapter::refine_permission): Codex only asks
-/// about a command to run it outside its sandbox.
-pub fn refine_permission(request: PermissionRequest) -> PermissionRequest {
-    if request.kind == ToolKind::Execute {
+/// The title of the MCP elicitation Codex asks with before calling an MCP tool, from a real model.
+pub const MCP_APPROVAL_TITLE: &str = "MCP tool call approval";
+
+/// The MCP server a Codex permission request asks to call a tool of, if it is one: a request with
+/// `_meta.is_mcp_tool_approval` (on the tool call or the request), naming the server in the
+/// call's input as `server` (`{server, tool, arguments}`, from the tool call announced before it)
+/// or `serverName`, or the MCP elicitation ([`MCP_APPROVAL_TITLE`]) with `serverName` in its
+/// input. `raw` is the `session/request_permission` params.
+pub fn mcp_server(raw: &Value, request: &PermissionRequest) -> Option<String> {
+    let approval = [
+        "/toolCall/_meta/is_mcp_tool_approval",
+        "/_meta/is_mcp_tool_approval",
+    ]
+    .iter()
+    .any(|pointer| raw.pointer(pointer) == Some(&Value::Bool(true)));
+    let input = request.raw_input.as_ref()?;
+    let named = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    };
+    if approval {
+        named("server").or_else(|| named("serverName"))
+    } else if request.title == MCP_APPROVAL_TITLE {
+        named("serverName")
+    } else {
+        None
+    }
+}
+
+/// Fits a Codex permission request to the host's policy, for
+/// [`AcpAdapter::refine_permission`](crate::client::AcpAdapter::refine_permission). `raw` is the
+/// `session/request_permission` params.
+///
+/// - A request to call an MCP tool names its server ([`mcp_server`]).
+/// - Every other command request escapes the sandbox: Codex only asks about a command to run it
+///   outside its sandbox. So does an MCP call's `execute` request, unless it's for Bruk's own
+///   server, which the host allows rather than treat as one.
+pub fn refine_permission(raw: &Value, request: PermissionRequest) -> PermissionRequest {
+    let server = mcp_server(raw, &request);
+    let bruk = server.as_deref() == Some(BRUK_MCP_SERVER);
+    let request = match server {
+        Some(server) => request.with_mcp_server(server),
+        None => request,
+    };
+    if request.kind == ToolKind::Execute && !bruk {
         request.with_escapes_sandbox(true)
     } else {
         request
@@ -51,6 +101,8 @@ pub fn refine_permission(request: PermissionRequest) -> PermissionRequest {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -68,9 +120,41 @@ mod tests {
 
     #[test]
     fn commands_are_escalations() {
+        let raw = json!({});
         let command = PermissionRequest::new("t1", "curl example.com", ToolKind::Execute);
-        assert!(refine_permission(command).escapes_sandbox);
+        assert!(refine_permission(&raw, command).escapes_sandbox);
         let edit = PermissionRequest::new("t2", "Edit a.rs", ToolKind::Edit);
-        assert!(!refine_permission(edit).escapes_sandbox);
+        assert!(!refine_permission(&raw, edit).escapes_sandbox);
+    }
+
+    #[test]
+    fn mcp_tool_approvals_name_their_server_and_bruks_own_isnt_an_escape() {
+        // The call announced before the request carries the server; the request only the flag.
+        let approval = json!({ "toolCall": { "toolCallId": "c1", "kind": "execute",
+            "_meta": { "is_mcp_tool_approval": true } } });
+        let call = |server: &str| {
+            PermissionRequest::new("c1", format!("mcp.{server}.wait"), ToolKind::Execute)
+                .with_raw_input(json!({ "server": server, "tool": "wait", "arguments": {} }))
+        };
+        let bruk = refine_permission(&approval, call("bruk"));
+        assert_eq!(bruk.mcp_server.as_deref(), Some("bruk"));
+        assert!(!bruk.escapes_sandbox);
+        let linear = refine_permission(&approval, call("linear"));
+        assert_eq!(linear.mcp_server.as_deref(), Some("linear"));
+        assert!(linear.escapes_sandbox);
+
+        // The real model's elicitation.
+        let elicitation = PermissionRequest::new("e1", MCP_APPROVAL_TITLE, ToolKind::Execute)
+            .with_raw_input(json!({ "serverName": "bruk", "description": "wait" }));
+        let refined = refine_permission(&json!({}), elicitation);
+        assert_eq!(refined.mcp_server.as_deref(), Some("bruk"));
+        assert!(!refined.escapes_sandbox);
+
+        // A command whose input happens to name a server is still a command.
+        let command = PermissionRequest::new("x", "Run ssh", ToolKind::Execute)
+            .with_raw_input(json!({ "command": "ssh", "server": "bruk" }));
+        let refined = refine_permission(&json!({}), command);
+        assert_eq!(refined.mcp_server, None);
+        assert!(refined.escapes_sandbox);
     }
 }

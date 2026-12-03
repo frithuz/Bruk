@@ -4,6 +4,8 @@
 //! the machine only through the host services in the [`ModuleContext`] it is handed, so the
 //! capabilities in the calling module's manifest apply to everything it does.
 //!
+//! - [`bruk_mcp`]: how Claude, Codex and Antigravity are given Bruk's own MCP server, which serves a
+//!   session the tools Bruk gives it, and how each says a permission request is about it.
 //! - [`client`]: the ACP client: a connection to an agent over its stdin and stdout, signing in,
 //!   and the module API's `AgentSession` on top, with hooks for each agent's quirks.
 //! - [`registry`]: the live ACP Registry, with the last copy kept for offline use and refreshed
@@ -32,6 +34,7 @@
 //! [`ModuleContext`]: factory_module_api::ModuleContext
 
 pub mod archive;
+pub mod bruk_mcp;
 pub mod client;
 mod fsutil;
 pub mod install;

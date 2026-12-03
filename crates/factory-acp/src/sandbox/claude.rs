@@ -14,7 +14,9 @@
 //!   `other` tool call with the host in its input), which becomes
 //!   [`PermissionRequest::network_host`].
 
-use factory_module_api::agent::{PermissionRequest, SandboxMode, SessionStartRequest, ToolKind};
+use factory_module_api::agent::{
+    BRUK_MCP_SERVER, PermissionRequest, SandboxMode, SessionStartRequest, ToolKind,
+};
 use serde_json::{Map, Value, json};
 
 use crate::tools;
@@ -85,6 +87,10 @@ impl ClaudeSandbox {
     ///   lists allow only some commands ([`tools::claude::commands_must_ask`]);
     /// - full access, or without a working sandbox: the sandbox off.
     ///
+    /// A session with Bruk's own MCP server
+    /// ([`SessionStartRequest::bruk_mcp_server`]) also allows its tools (`permissions.allow:
+    /// ["mcp__bruk"]`), so Claude never asks about them (see [`crate::bruk_mcp`]).
+    ///
     /// Merge it into the module's own options with [`merge_json`](crate::client::merge_json), or
     /// use [`ClaudeSandbox::session_meta`].
     pub fn session_options(&self, request: &SessionStartRequest) -> Value {
@@ -98,8 +104,19 @@ impl ClaudeSandbox {
                 denied.push(rule);
             }
         }
+        let mut permissions = Map::new();
         if !denied.is_empty() {
-            settings["permissions"] = json!({ "deny": denied });
+            permissions.insert("deny".to_owned(), json!(denied));
+        }
+        // Calls to Bruk's own MCP server never ask, in any mode (BRUK-110).
+        if request.bruk_mcp_server.is_some() {
+            permissions.insert(
+                "allow".to_owned(),
+                json!([format!("mcp__{BRUK_MCP_SERVER}")]),
+            );
+        }
+        if !permissions.is_empty() {
+            settings["permissions"] = Value::Object(permissions);
         }
         json!({
             "allowDangerouslySkipPermissions": false,
@@ -307,6 +324,43 @@ mod tests {
         assert_eq!(
             options["settings"]["sandbox"]["autoAllowBashIfSandboxed"],
             true
+        );
+    }
+
+    #[test]
+    fn bruks_own_server_is_allowed_in_every_mode() {
+        use factory_module_api::agent::{McpServerConfig, McpServerTransport};
+
+        let server = McpServerConfig::new(
+            "bruk",
+            McpServerTransport::Stdio {
+                command: "/bin/bruk".into(),
+                args: vec!["/tmp/b/1.sock".into()],
+                env: Default::default(),
+            },
+        );
+        for mode in [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::FullAccess,
+        ] {
+            for sandbox in [ClaudeSandbox::new(true), ClaudeSandbox::new(false)] {
+                let options =
+                    sandbox.session_options(&request(mode).with_bruk_mcp_server(server.clone()));
+                assert_eq!(
+                    options["settings"]["permissions"]["allow"],
+                    json!(["mcp__bruk"]),
+                    "{mode:?}"
+                );
+            }
+            let without = ClaudeSandbox::new(true).session_options(&request(mode));
+            assert_eq!(without["settings"]["permissions"].get("allow"), None);
+        }
+        let read_only = ClaudeSandbox::new(true)
+            .session_options(&request(SandboxMode::ReadOnly).with_bruk_mcp_server(server));
+        assert_eq!(
+            read_only["settings"]["permissions"]["deny"],
+            json!(["Edit", "Write", "NotebookEdit"])
         );
     }
 

@@ -44,8 +44,15 @@ impl AcpAdapter for CodexAdapter {
         }
     }
 
-    fn refine_permission(&self, _: &Value, request: PermissionRequest) -> PermissionRequest {
-        codex::refine_permission(request)
+    // Commands escape its sandbox, and an MCP tool approval names its server, so the host allows
+    // calls to Bruk's own.
+    fn refine_permission(&self, raw: &Value, request: PermissionRequest) -> PermissionRequest {
+        codex::refine_permission(raw, request)
+    }
+
+    // Bruk's own MCP server goes in `CODEX_CONFIG` (see `home`), where it can be told not to ask.
+    fn bruk_mcp_server_over_acp(&self) -> bool {
+        false
     }
 
     // Codex doesn't name its tools, and runs commands in its sandbox (and in workspace-write steps

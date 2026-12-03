@@ -773,7 +773,8 @@ impl AcpConnection {
     ///   second, without replaying anything), and `session/load` otherwise, dropping what it
     ///   replays unless [`SessionStartRequest::replay_history`] asks for it.
     /// - Every open passes the working directory, the extra folders, the MCP servers the agent can
-    ///   reach, the adapter's `_meta` and Bruk's instructions (where the adapter puts them),
+    ///   reach (with Bruk's own, unless the adapter takes it elsewhere:
+    ///   [`bruk_mcp_server_over_acp`](super::AcpAdapter::bruk_mcp_server_over_acp)), the adapter's `_meta` and Bruk's instructions (where the adapter puts them),
     ///   followed by the repository's `CLAUDE.md` or `AGENTS.md` when the request includes them
     ///   and the adapter's [`repo_instructions`](super::AcpAdapter::repo_instructions) has Bruk
     ///   read them (read again on every open, see [`crate::instructions`]).
@@ -819,7 +820,14 @@ impl AcpConnection {
             }
         };
 
-        let (servers, server_warnings) = content::mcp_servers(&request.mcp_servers, info, &label);
+        let adapter = shared.adapter.clone();
+        let mut acp_servers = request.mcp_servers.clone();
+        if adapter.bruk_mcp_server_over_acp()
+            && let Some(server) = &request.bruk_mcp_server
+        {
+            acp_servers.push(server.clone());
+        }
+        let (servers, server_warnings) = content::mcp_servers(&acp_servers, info, &label);
         warnings.extend(server_warnings);
         let started_servers: Vec<String> = servers
             .iter()
@@ -843,7 +851,6 @@ impl AcpConnection {
         if let Some(id) = &request.resume_session_id {
             params.insert("sessionId".to_owned(), json!(id));
         }
-        let adapter = shared.adapter.clone();
         // Once per conversation: a reopened session says nothing new.
         if kind == OpenKind::New
             && let Some(warning) = adapter.tool_policy_warning(request)

@@ -8,6 +8,14 @@ description = "The module host: loads Bruk's built-in modules, gives them host s
 [lib]
 doctest = false
 
+# The relay to Bruk's own MCP server as an executable of its own, for tests that run agents through
+# it. The app starts its own binary in helper mode instead (`McpRelay::current_exe`).
+[[bin]]
+name = "bruk-mcp-relay"
+path = "src/bin/bruk-mcp-relay.rs"
+test = false
+doc = false
+
 [dependencies]
 base64.workspace = true
 dirs.workspace = true

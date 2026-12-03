@@ -83,6 +83,14 @@ pub(crate) fn start_module_host() {
             if let Some(path) = tool_path {
                 config = config.with_tool_path(path);
             }
+            // Agents reach Bruk's own MCP server through this binary in helper mode (the
+            // desktop app's `main` runs it first), for the tools Bruk gives sessions.
+            match factory_modules::McpRelay::current_exe() {
+                Ok(relay) => config = config.with_mcp_relay(relay),
+                Err(err) => {
+                    log::warn!(target: "bruk::modules", "host.no_mcp_relay error={err}");
+                }
+            }
             let host = Arc::new(factory_modules::ModuleHost::start(
                 config,
                 crate::agent_pages::modules_to_load(),

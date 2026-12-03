@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use factory_acp::{sandbox::codex::INITIAL_MODE_ENV, sign_in::codex as login};
+use factory_acp::{bruk_mcp, sandbox::codex::INITIAL_MODE_ENV, sign_in::codex as login};
 use factory_module_api::{
     CancelToken, ModuleContext, ModuleError,
     agent::SessionStartRequest,
@@ -158,11 +158,17 @@ impl LockedHome {
         if !exclude.iter().any(|name| name == "CODEX_CONFIG") {
             exclude.push("CODEX_CONFIG".into());
         }
-        let config = json!({
+        let mut config = json!({
             "developer_instructions": "",
             "skills": {"include_instructions": false, "bundled": {"enabled": false}},
             "shell_environment_policy": {"exclude": exclude}
         });
+        // Bruk's own MCP server, with its token, goes here rather than in ACP: only here can it
+        // be told not to ask, to run calls side by side and to wait long enough. The commands
+        // Codex runs never see this variable (`exclude` above).
+        if let Some(servers) = request.and_then(bruk_mcp::codex_mcp_servers) {
+            config["mcp_servers"] = servers;
+        }
         Ok(spec
             .with_current_dir(&self.path)
             .with_env_mode(request.map_or(ProcessEnvMode::Minimal, |r| {

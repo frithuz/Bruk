@@ -3,7 +3,7 @@
 //! Redaction NEVER runs raw string replacement on unparsed JSON streams; it operates on
 //! parsed text fields, JSON string leaves, diffs, errors, and rolling streaming buffers.
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use base64::Engine as _;
@@ -21,11 +21,23 @@ pub trait Redactable {
 pub const MIN_REDACT_CHARS: usize = 8;
 
 /// Multi-pattern longest-first secret redactor built per execution from resolved secret values.
-#[derive(Debug, Clone)]
+/// `Debug` shows how many patterns it has, never the patterns themselves.
+#[derive(Clone)]
 pub struct SecretRedactor {
     automaton: Option<AhoCorasick>,
+    /// Every pattern with its replacement, longest first, so a redactor with more can be built
+    /// from this one ([`SecretRedactor::with_raw_pairs`]).
+    entries: Vec<(String, String)>,
     replacements: Vec<String>,
     max_pattern_len: usize,
+}
+
+impl fmt::Debug for SecretRedactor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretRedactor")
+            .field("patterns", &self.entries.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for SecretRedactor {
@@ -39,6 +51,7 @@ impl SecretRedactor {
     pub fn empty() -> Self {
         Self {
             automaton: None,
+            entries: Vec::new(),
             replacements: Vec::new(),
             max_pattern_len: 0,
         }
@@ -69,18 +82,16 @@ impl SecretRedactor {
 
     /// Builds a redactor from raw `(placeholder_label, value)` pairs (used in migration Step 6).
     pub fn from_raw_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
-        let mut entries: Vec<(String, String)> = Vec::new();
-        for (label, raw) in pairs {
-            if raw.chars().count() < MIN_REDACT_CHARS {
-                continue;
-            }
-            let replacement = format!("[secret:{label}]");
-            for variant in secret_variants(&raw) {
-                if variant.chars().count() >= MIN_REDACT_CHARS {
-                    entries.push((variant, replacement.clone()));
-                }
-            }
-        }
+        Self::from_pattern_pairs(raw_entries(pairs))
+    }
+
+    /// This redactor's secrets and raw `(placeholder_label, value)` pairs besides, as
+    /// [`SecretRedactor::from_raw_pairs`] takes them: for a value that only exists while
+    /// something runs (a session's token), on top of the run's secrets.
+    #[must_use]
+    pub fn with_raw_pairs(&self, pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+        let mut entries = self.entries.clone();
+        entries.extend(raw_entries(pairs));
         Self::from_pattern_pairs(entries)
     }
 
@@ -103,6 +114,7 @@ impl SecretRedactor {
 
         Self {
             automaton,
+            entries,
             replacements,
             max_pattern_len,
         }
@@ -189,6 +201,24 @@ impl SecretRedactor {
         }
         item.redact_with(self);
     }
+}
+
+/// The patterns for raw `(placeholder_label, value)` pairs: each value's variants, skipping values
+/// shorter than [`MIN_REDACT_CHARS`].
+fn raw_entries(pairs: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for (label, raw) in pairs {
+        if raw.chars().count() < MIN_REDACT_CHARS {
+            continue;
+        }
+        let replacement = format!("[secret:{label}]");
+        for variant in secret_variants(&raw) {
+            if variant.chars().count() >= MIN_REDACT_CHARS {
+                entries.push((variant, replacement.clone()));
+            }
+        }
+    }
+    entries
 }
 
 /// Rolling-tail streaming redactor for token-delta streams (e.g. Claude `--include-partial-messages`).
@@ -339,6 +369,33 @@ mod tests {
 
         let out = redactor.redact("found tok_123456_extra_suffix and tok_123456");
         assert_eq!(out, "found [secret:LONG] and [secret:SHORT]");
+    }
+
+    #[test]
+    fn more_pairs_add_to_the_secrets_a_redactor_has() {
+        let key = SecretString::from("lin_api_0123456789".to_owned());
+        let run = SecretRedactor::from_secrets([("LINEAR_API_KEY", &key)]);
+        let session = run.with_raw_pairs([(
+            "BRUK_MCP_TOKEN".to_owned(),
+            "0f1e2d3c4b5a69788796a5b4c3d2e1f0".to_owned(),
+        )]);
+        assert_eq!(
+            session.redact("lin_api_0123456789 0f1e2d3c4b5a69788796a5b4c3d2e1f0"),
+            "[secret:LINEAR_API_KEY] [secret:BRUK_MCP_TOKEN]"
+        );
+        // The run's own redactor is left as it was.
+        assert_eq!(
+            run.redact("0f1e2d3c4b5a69788796a5b4c3d2e1f0"),
+            "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+        );
+        let empty = SecretRedactor::empty().with_raw_pairs([("T".to_owned(), "short".to_owned())]);
+        assert!(empty.is_empty());
+        // Debug never shows a pattern.
+        let shown = format!("{session:?}");
+        assert!(
+            !shown.contains("lin_api") && !shown.contains("0f1e2d"),
+            "{shown}"
+        );
     }
 
     #[test]

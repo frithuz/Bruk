@@ -207,6 +207,15 @@ pub trait AcpAdapter: Send + Sync {
         Map::new()
     }
 
+    /// Whether Bruk's own MCP server
+    /// ([`SessionStartRequest::bruk_mcp_server`]) goes in ACP `mcpServers` with the session's
+    /// other servers, on every open: yes for Claude and Antigravity. Codex takes it in
+    /// `CODEX_CONFIG` instead ([`crate::bruk_mcp::codex_server`]), where it can carry the
+    /// approval mode, parallel calls and time limit an ACP entry can't.
+    fn bruk_mcp_server_over_acp(&self) -> bool {
+        true
+    }
+
     /// Puts the session's system prompt into the request's params: Bruk's instructions, and the
     /// repository's when [`repo_instructions`](Self::repo_instructions) has Bruk read them. The
     /// default is ACP's own `systemPrompt: {mode: "append", content: [...]}`, which Claude and

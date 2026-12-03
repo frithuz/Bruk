@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{FileDiff, FileLocation, ToolKind};
+use super::{FileDiff, FileLocation, ToolKind, is_mcp_tool_of};
 
 /// What choosing a [`PermissionOption`] means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -80,6 +80,13 @@ pub struct PermissionRequest {
     /// policy decides.
     #[serde(default)]
     pub tool_name: Option<String>,
+    /// The MCP server whose tool the call is, when the agent says so in a way only its module
+    /// can read (Codex's MCP tool approvals, Antigravity's `_meta.mcp.server`). A Claude request
+    /// says it in [`tool_name`](Self::tool_name) (`mcp__<server>__<tool>`) instead. The host
+    /// answers requests for Bruk's own server ([`BRUK_MCP_SERVER`](super::BRUK_MCP_SERVER))
+    /// itself; see [`PermissionRequest::is_for_mcp_server`].
+    #[serde(default)]
+    pub mcp_server: Option<String>,
     pub options: Vec<PermissionOption>,
 }
 
@@ -96,8 +103,20 @@ impl PermissionRequest {
             network_host: None,
             escapes_sandbox: false,
             tool_name: None,
+            mcp_server: None,
             options: Vec::new(),
         }
+    }
+
+    /// Whether the request is about a tool of the MCP server `server`: by
+    /// [`mcp_server`](Self::mcp_server), or by a [`tool_name`](Self::tool_name) of
+    /// `mcp__<server>__<tool>`.
+    pub fn is_for_mcp_server(&self, server: &str) -> bool {
+        self.mcp_server.as_deref() == Some(server)
+            || self
+                .tool_name
+                .as_deref()
+                .is_some_and(|tool| is_mcp_tool_of(tool, server))
     }
 
     /// The first option of `kind`.
@@ -125,6 +144,7 @@ setters!(PermissionRequest {
     with_network_host(network_host): some String;
     with_escapes_sandbox(escapes_sandbox): exact bool;
     with_tool_name(tool_name): some String;
+    with_mcp_server(mcp_server): some String;
     with_option(options): push PermissionOption;
 });
 
@@ -223,6 +243,23 @@ mod tests {
         assert_eq!(request.network_host, None);
         assert!(!request.escapes_sandbox);
         assert_eq!(request.tool_name, None);
+        assert_eq!(request.mcp_server, None);
+    }
+
+    #[test]
+    fn requests_name_their_mcp_server_by_field_or_by_tool_name() {
+        let codex = PermissionRequest::new("t1", "mcp.bruk.wait", ToolKind::Execute)
+            .with_mcp_server("bruk");
+        let claude = PermissionRequest::new("t2", "bruk: wait", ToolKind::Other)
+            .with_tool_name("mcp__bruk__wait_for_subagents");
+        for request in [&codex, &claude] {
+            assert!(request.is_for_mcp_server("bruk"), "{request:?}");
+            assert!(!request.is_for_mcp_server("linear"), "{request:?}");
+        }
+        let lookalike = PermissionRequest::new("t3", "Bash", ToolKind::Execute)
+            .with_tool_name("mcp__brukish__x");
+        assert!(!lookalike.is_for_mcp_server("bruk"));
+        assert!(!PermissionRequest::new("t4", "Edit", ToolKind::Edit).is_for_mcp_server("bruk"));
     }
 
     #[test]

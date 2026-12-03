@@ -27,6 +27,10 @@
 //!   [`ModuleHost::answer_permission`]), prompts again after a refusal ends a turn, checks read-only turns
 //!   of agents that don't enforce read-only themselves, and estimates the cost of turns the agent
 //!   reports only tokens for from Bruk's price list ([`pricing`]).
+//! - **Bruk's own tools.** A session can be given tools of Bruk's
+//!   ([`SessionRequest::with_bruk_tools`]), which its agent calls through Bruk's own MCP server: a
+//!   relay the agent starts ([`McpRelay`]) and a private socket for the session, with a token
+//!   of its own, answered by the tools' handler without asking anyone ([`bruk_mcp`]).
 //! - **Signing in.** [`ModuleHost::sign_in`] runs each sign-in on a thread of its own, with a
 //!   timeout and a Cancel ([`ModuleHost::cancel_sign_in`]), and gives up on a module that doesn't
 //!   stop, so an abandoned browser or device-code login never keeps an agent signing in until
@@ -57,6 +61,7 @@
 //! [`MINIMAL_ENV_VARS`]: factory_module_api::services::MINIMAL_ENV_VARS
 
 mod approval;
+pub mod bruk_mcp;
 mod builtin;
 mod commands;
 #[cfg(test)]
@@ -102,6 +107,10 @@ mod workspace;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub use approval::{PermissionAnswer, PermissionPrompt, PermissionPrompter, PromptSettled};
+pub use bruk_mcp::{
+    BrukTool, BrukToolCall, BrukToolHandler, BrukTools, MAX_BRUK_TOOL_CALL_SECS, McpRelay,
+    relay_main,
+};
 pub use builtin::{builtin_agent_descriptors, builtin_modules, offline_builtin_modules};
 pub use commands::ModuleChrome;
 pub use effort::{EFFORT_OPTION, EffortFit, effort_choices, fit_effort};
