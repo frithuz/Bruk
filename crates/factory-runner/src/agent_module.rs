@@ -26,6 +26,11 @@
 //! cancelled by the host ([`SessionRequest::with_quiet_timeout`]). The step shows as timed out,
 //! with what it used, and the run is held at it ([`RunnerError::Held`]), to run it again (Retry
 //! Step) or stop.
+//!
+//! A step whose session won't open, or whose turn fails, because its agent is signed out
+//! ([`AgentError::AuthRequired`]: ACP's auth error, or the module's own judgment) holds the run
+//! at it as needing sign-in (BRUK-117), rather than failing it: whoever started the run checks the
+//! agent again at once, and Retry Step runs the step again once it is signed in.
 
 use std::{
     collections::HashMap,
@@ -1609,6 +1614,22 @@ pub(crate) fn execute_module_step(
         });
     };
     let stopped = cursor.control.is_stopped();
+    // A step whose agent turned out to be signed out holds the run at it (BRUK-117).
+    if !stopped
+        && transcript.mcp_blocking.is_empty()
+        && let Some(message) = signed_out(&end)
+    {
+        return Err(sign_in_step(
+            cursor,
+            step,
+            &bundle,
+            &transcript,
+            step_index,
+            started,
+            &used,
+            &message,
+        ));
+    }
     // A step whose agent went quiet holds the run at it rather than failing (BRUK-116).
     if !stopped
         && transcript.mcp_blocking.is_empty()
@@ -1841,6 +1862,97 @@ fn time_out_step(
         },
         ahead,
         quiet: Some(quiet),
+        signed_out: false,
+        frames: Vec::new(),
+    }))
+}
+
+/// What the agent said when the step's session or turn ended because it is signed out, if that is
+/// how it ended.
+fn signed_out(end: &SessionEnd) -> Option<String> {
+    let error = match end {
+        SessionEnd::NotOpened(error) => error,
+        SessionEnd::Turn(Some(Err(err))) => &err.error,
+        _ => return None,
+    };
+    match error {
+        HostError::Agent(AgentError::AuthRequired { message }) => Some(message.clone()),
+        _ => None,
+    }
+}
+
+/// Ends an agent step whose session or turn found its agent signed out (BRUK-117): it shows as
+/// needing sign-in, with what it used, and the run is held at it as needing sign-in, to run it
+/// again under the same number once the agent is signed in (Retry Step) or stop. Nothing it said
+/// becomes its output.
+#[allow(clippy::too_many_arguments)]
+fn sign_in_step(
+    cursor: &mut ExecutionCursor<'_>,
+    step: &AgentTaskStepDef,
+    bundle: &StepContextBundle,
+    transcript: &StepTranscript<'_>,
+    step_index: usize,
+    started: Instant,
+    used: &StepUsage,
+    message: &str,
+) -> RunnerError {
+    let cause = format!("{} isn't signed in", transcript.provider.label());
+    // What the agent or its module said, which may say what the login lacks.
+    let said = cursor.redactor.redact(message.trim());
+    let said = said.trim_end_matches('.');
+    let stopped = if said.is_empty() {
+        format!("{cause}, so this step stopped.")
+    } else {
+        format!("{cause}, so this step stopped: {said}.")
+    };
+    transcript.notice(
+        cursor,
+        format!(
+            "{stopped} Retry Step runs it again once it's signed in, and the steps before it keep their work."
+        ),
+    );
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let _ = cursor.tx.send(RunnerEvent::StepFinished {
+        step_index,
+        status: RunStepStatus::NeedsSignIn,
+        duration_ms,
+        output_preview: truncate_for_prompt(&cause, 240),
+        tokens_used: used.tokens,
+        cost_micros: used.cost_micros,
+        cost_is_estimate: used.cost_is_estimate,
+    });
+    emit_live_diffs(cursor);
+    log::info!(
+        "workflow.step.signed_out run_id={} step_index={step_index} step={:?} provider={} duration_ms={duration_ms} tokens={} cost_micros={}",
+        cursor.request.run_id,
+        step.name,
+        transcript.provider.as_str(),
+        used.tokens,
+        used.cost_micros,
+    );
+    // Going on runs this step again, as the same step of the run view.
+    cursor.next_step_index = step_index;
+    let ahead = cursor.agent_steps_from(&WorkflowNodeDef::AgentTask(step.clone()));
+    RunnerError::Held(Box::new(RunHeldAt {
+        before: HeldStep {
+            index: step_index,
+            title: step.name.clone(),
+        },
+        blocked: AgentStepRef {
+            step_id: step.id.clone(),
+            title: step.name.clone(),
+            agent: StepAgent {
+                provider: bundle.provider.clone(),
+                model: bundle.model.clone(),
+            },
+        },
+        hold: AgentHold {
+            needs_sign_in: true,
+            cause,
+        },
+        ahead,
+        quiet: None,
+        signed_out: true,
         frames: Vec::new(),
     }))
 }

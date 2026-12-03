@@ -28,6 +28,10 @@
 //! a question waits for the user and with what its subagents do counting as its own, is cancelled
 //! by the host, and the chat says so.
 //!
+//! A turn whose session won't open, or whose turn fails, because the chat's agent is signed out
+//! (BRUK-117: [`AgentError::AuthRequired`]) says so ([`ChatEvent::AgentSignedOut`]) before it
+//! fails, so whoever runs the chat freezes it and checks the agent again.
+//!
 //! [`ModuleHost::open_session`]: factory_modules::ModuleHost::open_session
 
 use std::{
@@ -1269,6 +1273,14 @@ pub(crate) fn run_module_turn(
             if let Some(reason) = transcript.mcp_blocking_reason() {
                 return Ok(failed(&reason));
             }
+            // The agent is signed out: the chat freezes until it is signed in (BRUK-117).
+            if let HostError::Agent(AgentError::AuthRequired { .. }) = &err {
+                log::info!(
+                    "chat.turn.signed_out provider={} opening=true",
+                    provider.as_str()
+                );
+                let _ = tx.send(ChatEvent::AgentSignedOut);
+            }
             // Nothing to blame: the chat can try again.
             if let HostError::Agent(AgentError::Timeout { after_secs }) = &err {
                 let text = format!("{}.", open_timed_out_message(&label, *after_secs));
@@ -1423,6 +1435,14 @@ pub(crate) fn run_module_turn(
                     start_failure_reason(Some(message)),
                     *blocks_session,
                 );
+            }
+            // The agent is signed out: the chat freezes until it is signed in (BRUK-117).
+            if !stopped && let HostError::Agent(AgentError::AuthRequired { .. }) = &err.error {
+                log::info!(
+                    "chat.turn.signed_out provider={} opening=false",
+                    provider.as_str()
+                );
+                transcript.send(ChatEvent::AgentSignedOut);
             }
             let failure = match err.error {
                 _ if stopped => None,

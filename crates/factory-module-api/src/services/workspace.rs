@@ -70,6 +70,9 @@ pub enum StepState {
     /// Bruk stopped it because its agent sent nothing for the project's step timeout. Since API
     /// 0.3.
     TimedOut,
+    /// Its agent turned out to be signed out, so its run waits for a sign-in to run it again.
+    /// Since API 0.3.
+    NeedsSignIn,
 }
 
 /// One of a step's inputs, and where its value comes from (`"issue.body"`,

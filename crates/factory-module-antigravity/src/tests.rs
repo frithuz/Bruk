@@ -977,6 +977,108 @@ fn a_turn_that_finds_the_login_gone_says_to_sign_in_again_and_the_status_follows
 }
 
 #[test]
+fn a_turn_that_works_proves_the_login_until_a_session_finds_it_gone() {
+    let f = Fixture::with(FakeAcpAgent::new().requiring_auth());
+    f.install(VERSION);
+    f.sign_in_with_google();
+    let unknown = |status: &AuthStatus| matches!(status, AuthStatus::Unknown { .. });
+    // No turn has used the login yet: unknown, which holds nothing back.
+    let status = f.agent.status(&f.ctx()).unwrap().auth;
+    assert!(unknown(&status), "{status:?}");
+
+    let session = f.open(
+        f.request(SandboxMode::WorkspaceWrite),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    session
+        .prompt(PromptRequest::text("go"), &CancelToken::new())
+        .unwrap();
+    let status = f.agent.status(&f.ctx()).unwrap().auth;
+    assert!(
+        matches!(&status, AuthStatus::SignedIn { method_id: Some(method), shared_machine_wide: true, .. } if method == GOOGLE_LOGIN),
+        "{status:?}"
+    );
+    // Bruk launched again: unknown until a turn proves it again.
+    let relaunched = AntigravityAgent::new();
+    let status = relaunched.status(&f.ctx()).unwrap().auth;
+    assert!(unknown(&status), "{status:?}");
+
+    // A turn that finds the login gone clears the proof with the method: signed out.
+    f.fake.set_signed_in(false);
+    let failed = session.prompt(PromptRequest::text("again"), &CancelToken::new());
+    assert!(
+        matches!(failed, Err(AgentError::AuthRequired { .. })),
+        "{failed:?}"
+    );
+    session.close().unwrap();
+    let status = f.agent.status(&f.ctx()).unwrap().auth;
+    assert!(matches!(status, AuthStatus::SignedOut { .. }), "{status:?}");
+
+    // Signed in again, it is unknown until a turn uses the new login.
+    f.sign_in_with_google();
+    let status = f.agent.status(&f.ctx()).unwrap().auth;
+    assert!(unknown(&status), "{status:?}");
+    let session = f.open(
+        f.request(SandboxMode::WorkspaceWrite),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    session
+        .prompt(PromptRequest::text("go"), &CancelToken::new())
+        .unwrap();
+    session.close().unwrap();
+    assert!(f.agent.status(&f.ctx()).unwrap().auth.is_signed_in());
+
+    // So is one whose opening finds it gone.
+    f.fake.set_signed_in(false);
+    let opened = f.agent.open_session(
+        &f.ctx(),
+        f.request(SandboxMode::WorkspaceWrite),
+        Arc::new(RecordingSessionCallbacks::new()),
+        &CancelToken::new(),
+    );
+    assert!(
+        matches!(opened, Err(AgentError::AuthRequired { .. })),
+        "{:?}",
+        opened.err()
+    );
+    let status = f.agent.status(&f.ctx()).unwrap().auth;
+    assert!(matches!(status, AuthStatus::SignedOut { .. }), "{status:?}");
+}
+
+#[test]
+fn a_turn_that_fails_otherwise_neither_proves_nor_forgets_the_login() {
+    // An MCP server's error the server passes on, which only reads like a sign-in one, and a
+    // cancelled turn.
+    let fake = FakeAcpAgent::new().on_prompt(|turn| {
+        if turn.prompt_text().contains("cancel") {
+            FakeTurnEnd::cancelled()
+        } else {
+            FakeTurnEnd::failing(-32603, "linear: Not logged in. Please sign in to Linear.")
+        }
+    });
+    let f = Fixture::with(fake);
+    f.install(VERSION);
+    f.sign_in_with_google();
+    let session = f.open(
+        f.request(SandboxMode::WorkspaceWrite),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    let failed = session.prompt(PromptRequest::text("go"), &CancelToken::new());
+    assert!(
+        matches!(failed, Err(AgentError::Other { .. })),
+        "{failed:?}"
+    );
+    session
+        .prompt(PromptRequest::text("cancel"), &CancelToken::new())
+        .unwrap();
+    session.close().unwrap();
+    // Bruk still has the method, and nothing has proved the login.
+    assert_eq!(read_json(f.settings_file())["auth"]["type"], GOOGLE_LOGIN);
+    let status = f.agent.status(&f.ctx()).unwrap().auth;
+    assert!(matches!(status, AuthStatus::Unknown { .. }), "{status:?}");
+}
+
+#[test]
 fn the_api_key_isnt_offered() {
     let f = Fixture::new();
     f.install(VERSION);

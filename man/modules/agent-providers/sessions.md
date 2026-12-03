@@ -129,8 +129,9 @@ to stop the turn, and `prompt` then returns `StopReason::Cancelled`. `close` end
 everything it started. Besides Stop, the host cancels a turn that sends no event for the project's
 step timeout, so pass on what the agent reports as it works rather than holding it back.
 
-Errors are `AgentError`s, and Bruk acts on the variant: `NotInstalled` and `AuthRequired` offer the
-fix, `QuotaExceeded` says when to try again, and `McpServerFailed` with `blocks_session` offers to
+Errors are `AgentError`s, and Bruk acts on the variant: `NotInstalled` offers the fix,
+`AuthRequired` holds the step's run at the step, or freezes the chat, until the agent is signed in
+(see [Signing in](signing-in.md#sign-in-errors)), `QuotaExceeded` says when to try again, and `McpServerFailed` with `blocks_session` offers to
 start again without that server. A session that didn't open in time while MCP servers were still
 starting is `McpServersStalled`, naming the servers the agent hadn't reported ready or failed: one
 alone is what holds the start up, and any of several may be, so Bruk offers to start again without
@@ -249,8 +250,8 @@ What the client does:
   session whose agent doesn't report it while reopening.
 - **Steering** sends `_session/steering` with the adapter's `steering_meta`; **cancel** sends
   `session/cancel`; **close** sends `session/close` and, by default, stops the agent.
-- **Errors** become structured `AgentError`s: `-32000` and sign-in wording are `AuthRequired`, quota
-  wording is `QuotaExceeded`, an error naming one of the session's MCP servers while opening is
+- **Errors** become structured `AgentError`s: `-32000` is `AuthRequired` (sign-in wording alone isn't,
+  since an MCP server's error can carry it too), quota wording is `QuotaExceeded`, an error naming one of the session's MCP servers while opening is
   `McpServerFailed` with `blocks_session`, an open the agent doesn't answer within
   `ClientOptions::open_timeout` is `McpServersStalled` with the session's servers it hadn't reported
   ready or failed, Bruk's own aside (a plain `Timeout` when every server had reported), and an agent

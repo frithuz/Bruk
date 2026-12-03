@@ -660,7 +660,7 @@ fn signing_in_runs_the_login_command_and_only_shows_its_url() {
     // Signed out: the subscription and Console logins, not the interactive one, then Bruk's own.
     let status = f.agent.status(&f.ctx()).unwrap();
     assert_eq!(status.install.usable_version(), Some(VERSION));
-    let AuthStatus::SignedOut { methods } = &status.auth else {
+    let AuthStatus::SignedOut { methods, .. } = &status.auth else {
         panic!("{:?}", status.auth);
     };
     let ids: Vec<_> = methods.iter().map(|method| method.id.as_str()).collect();
@@ -745,7 +745,7 @@ fn signing_out_logs_out_of_bruks_login_only() {
     let status = f.agent.sign_out(&f.ctx()).unwrap();
     assert_eq!(f.fake.received("logout").len(), 1);
     assert!(!f.fake.is_signed_in());
-    let AuthStatus::SignedOut { methods } = status else {
+    let AuthStatus::SignedOut { methods, .. } = status else {
         panic!("still signed in");
     };
     assert_eq!(methods.len(), 5);
@@ -1012,11 +1012,12 @@ fn bedrock_signs_in_with_the_region_and_profile_on_the_settings_page() {
     // Amazon bills it, perhaps not at Anthropic's prices.
     assert!(usage.cost_is_estimate);
 
-    // Without a region, the status says what's missing and sessions don't start.
+    // Without a region, Bedrock can't work: the status says it needs signing in, and what's
+    // missing, and sessions fail as needing sign-in, so runs wait rather than fail (BRUK-117).
     settings.set_value(SettingsScope::Global, "bedrock_region", "");
     let status = f.agent.status(&f.ctx()).unwrap();
     assert!(
-        matches!(&status.auth, AuthStatus::Unknown { reason, methods } if reason.contains("AWS region") && !methods.is_empty()),
+        matches!(&status.auth, AuthStatus::SignedOut { reason: Some(reason), methods } if reason.contains("AWS region") && !methods.is_empty()),
         "{:?}",
         status.auth
     );
@@ -1027,9 +1028,15 @@ fn bedrock_signs_in_with_the_region_and_profile_on_the_settings_page() {
         &CancelToken::new(),
     );
     assert!(
-        matches!(&opened, Err(err) if err.to_string().contains("AWS region")),
-        "the session opened"
+        matches!(&opened, Err(AgentError::AuthRequired { message }) if message.contains("AWS region")),
+        "{:?}",
+        opened.err()
     );
+    // It is still the sign-in chosen: setting the region again is all it takes.
+    assert_eq!(login::method(&f.ctx()).as_deref(), Some(BEDROCK_LOGIN));
+    settings.set_value(SettingsScope::Global, "bedrock_region", "us-east-1");
+    let status = f.agent.status(&f.ctx()).unwrap();
+    assert_eq!(signed_in_as(&status.auth).0, Some(BEDROCK_LOGIN));
 }
 
 #[test]
@@ -1057,6 +1064,28 @@ fn vertex_signs_in_with_the_project_and_region_on_the_settings_page() {
     assert_eq!(spec.env["CLOUD_ML_REGION"], "us-east5");
     assert!(spec.removes_var("CLAUDE_CODE_USE_BEDROCK"));
 
+    // Without a project, Vertex can't work: it needs signing in, saying what's missing.
+    settings.set_value(SettingsScope::Global, "vertex_project", " ");
+    let status = f.agent.status(&f.ctx()).unwrap();
+    assert!(
+        matches!(&status.auth, AuthStatus::SignedOut { reason: Some(reason), .. } if reason.contains("Google Cloud project")),
+        "{:?}",
+        status.auth
+    );
+    assert_eq!(login::method(&f.ctx()).as_deref(), Some(VERTEX_LOGIN));
+    let opened = f.agent.open_session(
+        &f.ctx(),
+        f.request(SandboxMode::WorkspaceWrite),
+        Arc::new(RecordingSessionCallbacks::new()),
+        &CancelToken::new(),
+    );
+    assert!(
+        matches!(&opened, Err(AgentError::AuthRequired { message }) if message.contains("Google Cloud project")),
+        "{:?}",
+        opened.err()
+    );
+    settings.set_value(SettingsScope::Global, "vertex_project", "acme-ai");
+
     // Signing out forgets it; the settings stay for next time.
     f.agent.sign_out(&f.ctx()).unwrap();
     assert_eq!(login::method(&f.ctx()), None);
@@ -1072,7 +1101,7 @@ fn vertex_signs_in_with_the_project_and_region_on_the_settings_page() {
 }
 
 #[test]
-fn a_sign_in_claude_doesnt_report_using_is_unknown() {
+fn a_sign_in_claude_reports_it_isnt_using_needs_signing_in_again() {
     // This Claude reports only whether it has a login of its own.
     let f = Fixture::on(
         "macos",
@@ -1084,7 +1113,11 @@ fn a_sign_in_claude_doesnt_report_using_is_unknown() {
         .set_value(SettingsScope::Global, "bedrock_region", "us-west-2");
     login::remember(&f.ctx(), BEDROCK_LOGIN).unwrap();
     let status = f.agent.status(&f.ctx()).unwrap();
-    let AuthStatus::Unknown { reason, methods } = &status.auth else {
+    let AuthStatus::SignedOut {
+        reason: Some(reason),
+        methods,
+    } = &status.auth
+    else {
         panic!("{:?}", status.auth);
     };
     assert!(reason.contains("Amazon Bedrock"), "{reason}");
@@ -1092,6 +1125,40 @@ fn a_sign_in_claude_doesnt_report_using_is_unknown() {
     assert_eq!(methods.len(), 5);
     // It stays the method Bruk signed in with, for signing out.
     assert_eq!(login::method(&f.ctx()).as_deref(), Some(BEDROCK_LOGIN));
+}
+
+#[test]
+fn claude_reporting_another_login_than_the_one_chosen_needs_signing_in_again() {
+    // Signed in with a key, but Claude reports its subscription login whatever it starts with.
+    let fake = FakeAcpAgent::new()
+        .with_auth_methods(claude_methods())
+        .with_status_for_env(|_| {
+            Some(json!({
+                "state": "authenticated",
+                "accounts": [{ "label": "Claude Max", "active": true, "_meta": { "claudeCode": { "kind": "account" } } }],
+            }))
+        });
+    let f = Fixture::on("macos", fake);
+    f.install(VERSION);
+    f.host.secrets().insert("anthropic-api-key", API_KEY);
+    login::remember(&f.ctx(), API_KEY_LOGIN).unwrap();
+    let status = f.agent.status(&f.ctx()).unwrap();
+    let AuthStatus::SignedOut {
+        reason: Some(reason),
+        methods,
+    } = &status.auth
+    else {
+        panic!("{:?}", status.auth);
+    };
+    assert!(reason.contains("Anthropic API key"), "{reason}");
+    assert!(reason.contains("Claude Max"), "{reason}");
+    assert_eq!(methods.len(), 5);
+    // The key and the method stay, so signing in again or out still knows what Bruk made.
+    assert_eq!(login::method(&f.ctx()).as_deref(), Some(API_KEY_LOGIN));
+    assert_eq!(
+        f.host.secrets().value("anthropic-api-key").as_deref(),
+        Some(API_KEY)
+    );
 }
 
 #[test]

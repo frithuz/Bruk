@@ -37,8 +37,33 @@ signing out does:
 Say `AuthStatus::SignedIn` only when something proves the login. When nothing can (the agent has
 no `auth/status` and keeps its login where others can sign it out), say `AuthStatus::Unknown`
 with a reason and the methods: the page shows "Sign-in unknown", offers signing in again, and keeps
-Sign Out on offer. When a session then fails for lack of a login, note it, so the next status says
-signed out, and make the `AgentError::AuthRequired` say where to sign in again.
+Sign Out on offer. A turn that works proves the login, so a module may say signed in after one
+until a session or turn finds the login gone (Antigravity's does, from launch or its last sign-in).
+When a session fails for lack of a login, note it, so the next status says signed out, and make
+the `AgentError::AuthRequired` say where to sign in again.
+
+What Bruk does with the status:
+
+- `SignedOut` holds runs before the agent's steps, freezes its chats and holds back workflows
+  that use it, until it's signed in again.
+- `Unknown` holds nothing back, since the agent may well be signed in. Keep it for when it may be.
+- A login the module knows can't work (a cloud sign-in missing a setting, or the agent reporting
+  another login than the one chosen) needs signing in, not `Unknown`: return
+  `AuthStatus::needs_sign_in(reason, methods)`, a `SignedOut` whose `reason` (since API 0.3) the
+  page shows under "Not signed in", saying what to fix.
+
+## Sign-in errors
+
+A session that won't open, or a turn that fails, with `AgentError::AuthRequired` holds its
+workflow run at that step as needing sign-in (Retry Step runs the step again once the agent is
+signed in), or freezes its chat, and Bruk checks the agent again at once, counting it as signed out
+until the check answers, so its other chats, runs and held-back workflows follow straight away.
+So return `AuthRequired` only when the agent really isn't signed in: ACP's authentication error
+(`-32000`), which `factory_acp`'s client turns into it, or what the module itself knows means
+it (a cloud sign-in missing a setting, say). Never decide it from an error's wording: an MCP
+server's error the agent passes on can say "not logged in" or "please sign in" too, and
+`factory_acp` doesn't. An adapter that knows its agent's own sign-in errors can classify them in
+`AcpAdapter::classify_error`.
 
 ## Signing in over ACP
 
@@ -73,7 +98,7 @@ no methods without it) and `with_elicitation_url` (Codex's device code).
 |---|---|---|---|
 | `methods` offers | the subscription and Console logins that have a terminal command | the user's own login when there's one to link (`USER_LOGIN`), then the device code, the browser and an API key | Google login, Gemini Enterprise and Agent Platform; not the API key |
 | Signing in | `sign_in_options`: the command's URLs are only shown | `prepare_private_sign_in` first, `sign_in_status` while the browser login waits, `sign_in_options` (the key in `_meta`); the adapter's `sign_in_output_events` and `classify_error` (port 1455 taken) come from here | the client's default: the URL on stderr is opened by Bruk |
-| `auth_status` | Bruk's own login | `linked_login` for a linked login | `shared_machine_wide`; the server has no `auth/status`, so its module says signed out when its `settings.json` names no method (`auth.type`, which both the server and the module write after signing in) and unknown when it names one, and forgets the method when a session finds the login gone |
+| `auth_status` | Bruk's own login | `linked_login` for a linked login | `shared_machine_wide`; the server has no `auth/status`, so its module says signed out when its `settings.json` names no method (`auth.type`, which both the server and the module write after signing in), signed in when it names one and a turn has worked since launch or the last sign-in, and unknown before that, and forgets the method when a session finds the login gone (`-32000`) |
 | Signing out | `logout` | `sign_out`: the user's own login is only removed from the private home, never `logout` (it revokes the user's tokens with OpenAI), even after a token refresh replaced the link with a file; Bruk's own gets `logout` | `logout` |
 
 Codex links the user's `~/.codex/auth.json` into its private `CODEX_HOME` with `link_user_login`

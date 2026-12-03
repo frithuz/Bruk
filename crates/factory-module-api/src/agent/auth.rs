@@ -48,6 +48,10 @@ setters!(AuthMethod {
 });
 
 /// Whether the agent is signed in.
+///
+/// The host acts on it: [`AuthStatus::SignedOut`] holds runs before the agent's steps and freezes
+/// its chats until it is signed in again; [`AuthStatus::Unknown`] never does, since the agent may
+/// well be signed in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -70,11 +74,19 @@ pub enum AuthStatus {
         #[serde(default)]
         linked_login: bool,
     },
+    /// It needs signing in: it has no login, or the module judges that the one it has can't work
+    /// (a cloud sign-in missing a setting, or the agent reporting another login than the one
+    /// chosen).
     SignedOut {
         #[serde(default)]
         methods: Vec<AuthMethod>,
+        /// What it lacks, when there's more to say than that it isn't signed in, for people
+        /// (`"Claude signs in with Amazon Bedrock, but its AWS region isn't set"`). Since API 0.3.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
-    /// The module couldn't tell (the agent isn't installed yet, say).
+    /// The module couldn't tell (the agent isn't installed yet, say). It never holds a run or
+    /// freezes a chat.
     Unknown {
         reason: String,
         #[serde(default)]
@@ -97,6 +109,32 @@ impl AuthStatus {
     pub fn signed_out(methods: impl IntoIterator<Item = AuthMethod>) -> Self {
         Self::SignedOut {
             methods: methods.into_iter().collect(),
+            reason: None,
+        }
+    }
+
+    /// [`AuthStatus::SignedOut`] saying what it lacks: a login the module judges can't work.
+    /// Since API 0.3.
+    pub fn needs_sign_in(
+        reason: impl Into<String>,
+        methods: impl IntoIterator<Item = AuthMethod>,
+    ) -> Self {
+        Self::SignedOut {
+            methods: methods.into_iter().collect(),
+            reason: Some(reason.into()),
+        }
+    }
+
+    pub fn is_signed_out(&self) -> bool {
+        matches!(self, Self::SignedOut { .. })
+    }
+
+    /// Why it is signed out or unknown, when the module says.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::SignedOut { reason, .. } => reason.as_deref(),
+            Self::Unknown { reason, .. } => Some(reason),
+            Self::SignedIn { .. } => None,
         }
     }
 
@@ -107,7 +145,7 @@ impl AuthStatus {
     /// The methods offered for signing in.
     pub fn methods(&self) -> &[AuthMethod] {
         match self {
-            Self::SignedOut { methods } | Self::Unknown { methods, .. } => methods,
+            Self::SignedOut { methods, .. } | Self::Unknown { methods, .. } => methods,
             Self::SignedIn { .. } => &[],
         }
     }
@@ -252,6 +290,35 @@ mod tests {
                 shared_machine_wide: true,
                 linked_login: false,
             }
+        );
+    }
+
+    #[test]
+    fn a_sign_out_may_say_what_the_login_lacks() {
+        let lacking = AuthStatus::needs_sign_in("the AWS region isn't set", []);
+        assert!(lacking.is_signed_out());
+        assert_eq!(lacking.reason(), Some("the AWS region isn't set"));
+        let value = serde_json::to_value(&lacking).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "state": "signed_out",
+                "methods": [],
+                "reason": "the AWS region isn't set",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<AuthStatus>(value).unwrap(),
+            lacking
+        );
+        // A plain sign-out, as modules built before API 0.3 send it.
+        let plain: AuthStatus =
+            serde_json::from_value(serde_json::json!({ "state": "signed_out" })).unwrap();
+        assert_eq!(plain, AuthStatus::signed_out([]));
+        assert_eq!(plain.reason(), None);
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!({ "state": "signed_out", "methods": [] })
         );
     }
 

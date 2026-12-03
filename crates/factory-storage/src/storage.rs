@@ -3778,6 +3778,7 @@ mod tests {
             }],
             resume: None,
             quiet_secs: None,
+            signed_out: false,
         };
         let finished = PersistedWorkflowRun {
             id: "run-2".to_owned(),

@@ -1,7 +1,8 @@
 # Held runs
 
 A run also waits, as **Timed out**, at an agent step whose agent went quiet for the project's step
-timeout (see [Timed out runs](#timed-out-runs)).
+timeout (see [Timed out runs](#timed-out-runs)), and as **Needs sign-in** at an agent step that
+found its agent signed out (see [Runs whose agent turns out to be signed out](#runs-whose-agent-turns-out-to-be-signed-out)).
 
 A workflow run stops before its next step, rather than failing when it gets there, as soon as a
 step it could still reach uses an agent or model that can't be reached: every step ahead counts,
@@ -10,7 +11,8 @@ model as the step, its agent definition and the project's settings resolve them.
 the way it freezes a chat (see [Chats](../chats/README.md#frozen-chats)): the run is **Frozen** when a step's agent isn't
 added in Settings › Providers, its module is turned off in Preferences › Modules or didn't load,
 or its module no longer lists the step's model, and it **Needs sign-in** when the agent's last
-check found it signed out or not installed. A run that loses access while it's open (running, or
+check found it signed out or not installed, or a session or turn of the agent has just found it
+signed out. A run that loses access while it's open (running, or
 waiting at a gate) finishes the step it's on and stops before the next one. While Bruk starts its
 modules at launch, runs wait for them rather than stopping.
 
@@ -41,6 +43,28 @@ It doesn't go on by itself. **Retry Step** runs the step again, as the same step
 and with what the steps before it gave, and the run carries on from there. **Stop Run** ends it, as
 it would any run. Restart Fresh isn't offered. While the step's agent or model can't be reached, the
 run shows as Frozen or Needs sign-in instead, and offers what gives it back before Retry Step.
+
+## Runs whose agent turns out to be signed out
+
+An agent can be signed out without Bruk knowing: in another app that shares its login, or by its
+provider. A step whose session won't open, or whose turn fails, because its agent isn't signed in
+doesn't fail its run: the run is held at that step as **Needs sign-in**, the way a timed-out run is
+held. The step shows as Needs sign-in with what it used and what the agent said, and the run keeps
+its finished steps, their outputs, its worktree and what it has spent. Its Inbox item ("Run #12
+needs sign-in") opens it.
+
+Bruk counts the agent as signed out at once and checks it again, so everything else that needs it
+follows without waiting: its chats freeze, other runs stop before their next step that uses it,
+workflows with a step that uses it are held back, and intake passes over their issues. While the
+agent is signed out, the run offers only its page in Settings › Providers and **Stop Run**. Once
+it's signed in again (or its check no longer finds it signed out), **Retry Step** runs the step
+again, as the same step of the run view and with what the steps before it gave. Restart Fresh isn't
+offered.
+
+Only the agent's own sign-in error counts (ACP's authentication error, or what its module knows to
+be one), never wording: an MCP server's error that says "please sign in" fails the step as any
+other error does. An agent whose sign-in Bruk can't check (Antigravity's, before a run has used
+it) is never held back for it.
 
 ### Held-back workflows
 

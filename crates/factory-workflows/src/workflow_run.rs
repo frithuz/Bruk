@@ -94,6 +94,9 @@ pub enum RunStepStatus {
     Stopped,
     /// Bruk stopped it because its agent sent nothing for the project's step timeout (BRUK-116).
     TimedOut,
+    /// Its session or turn found its agent signed out, so its run waits at it for a sign-in
+    /// (BRUK-117).
+    NeedsSignIn,
 }
 
 impl RunStepStatus {
@@ -107,6 +110,7 @@ impl RunStepStatus {
             Self::Failed => "Failed",
             Self::Stopped => "Stopped",
             Self::TimedOut => "Timed out",
+            Self::NeedsSignIn => "Needs sign-in",
         }
     }
 }
@@ -1121,6 +1125,15 @@ impl WorkflowRunViewData {
             RunExecutionState::Failed => format!("Failed · step {step_num} of {total}"),
             RunExecutionState::Stopped => format!("Stopped · step {step_num} of {total}"),
             RunExecutionState::Frozen => format!("Frozen · before step {step_num} of {total}"),
+            // Held at a step that found its agent signed out (BRUK-117), rather than before one.
+            RunExecutionState::NeedsSignIn
+                if self
+                    .steps
+                    .get(self.active_step_index)
+                    .is_some_and(|step| step.status == RunStepStatus::NeedsSignIn) =>
+            {
+                format!("Needs sign-in · step {step_num} of {total}")
+            }
             RunExecutionState::NeedsSignIn => {
                 format!("Needs sign-in · before step {step_num} of {total}")
             }
@@ -1396,6 +1409,7 @@ mod tests {
             Err(WorkflowRunError::RunHeld)
         );
         assert_eq!(RunStepStatus::TimedOut.label(), "Timed out");
+        assert_eq!(RunStepStatus::NeedsSignIn.label(), "Needs sign-in");
         assert!(run.stop());
         assert_eq!(run.execution_state, RunExecutionState::Stopped);
     }

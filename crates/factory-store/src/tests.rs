@@ -1300,6 +1300,7 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
             }],
             resume: None,
             quiet_secs: None,
+            signed_out: false,
         }),
     )
     .unwrap();
@@ -1425,6 +1426,7 @@ fn a_run_that_timed_out_offers_retry_step_once_its_agent_can_run() {
             }],
             resume: None,
             quiet_secs: Some(1_800),
+            signed_out: false,
         }),
     )
     .unwrap();

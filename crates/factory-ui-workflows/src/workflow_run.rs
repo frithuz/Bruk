@@ -421,7 +421,7 @@ fn step_card(step: &RunStepDetail, index: usize, selected: bool) -> impl IntoEle
             palette::text_muted(),
             icons::stop_square(palette::text_muted()).into_element(),
         ),
-        RunStepStatus::TimedOut => (
+        RunStepStatus::TimedOut | RunStepStatus::NeedsSignIn => (
             palette::pill_warning_text(),
             icons::alert_circle(palette::pill_warning_text()).into_element(),
         ),

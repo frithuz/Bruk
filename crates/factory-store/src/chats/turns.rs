@@ -14,6 +14,7 @@ use factory_secrets::ChatSecretsCache;
 use factory_types::current_unix_seconds;
 use nsh_core::prelude::*;
 
+use crate::agent_pages::agent_found_signed_out;
 use crate::chats::access::new_chat_refusal;
 use crate::chats::attachments::{pasted_attachments_dir, remove_pasted_attachment};
 use crate::chats::git::refresh_chat_git_status;
@@ -720,6 +721,24 @@ pub(crate) fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                         }
                     })
                 });
+                // The chat's agent turned out to be signed out (BRUK-117): it counts as signed out
+                // at once, which freezes this chat and everything else that needs it, and is
+                // checked again.
+                if batch
+                    .iter()
+                    .any(|event| matches!(event, ChatEvent::AgentSignedOut))
+                {
+                    let provider = chats().with_untracked(|chats| {
+                        chats
+                            .chat_sessions
+                            .get(&chat_id)
+                            .or_else(|| chats.deleted_chat_turns.get(&chat_id))
+                            .map(|chat| chat.provider.clone())
+                    });
+                    if let Some(provider) = provider {
+                        agent_found_signed_out(&provider);
+                    }
+                }
                 if finished {
                     // See how the turn left the git working tree.
                     refresh_chat_git_status(chat_id.clone());

@@ -24,7 +24,7 @@ use crate::{
     PROVIDER_ID, REGISTRY_ID,
     adapter::{AntigravityAdapter, McpFailures},
     home::GeminiHome,
-    login::{self, Login},
+    login::{self, Login, LoginProof},
     session::AntigravitySession,
     settings,
 };
@@ -43,6 +43,8 @@ pub(crate) const WORKSPACE_FILE: &str = "skills/system/run-workflow/SKILL.md";
 pub struct AntigravityAgent {
     registry: Arc<RegistryClient>,
     installer: BinaryAgentInstaller,
+    /// Whether a turn has proved the login since launch or the last sign-in ([`login`]).
+    proof: LoginProof,
 }
 
 impl AntigravityAgent {
@@ -60,6 +62,7 @@ impl AntigravityAgent {
         Self {
             registry,
             installer,
+            proof: LoginProof::default(),
         }
     }
 
@@ -99,8 +102,10 @@ impl AntigravityAgent {
 
     /// Whether it is signed in: what the server says, when it answers `auth/status`. Version
     /// 1.5.2 doesn't, and nothing short of a prompt proves its login ([`login`]): with no method
-    /// in `settings.json` no session starts, so it is signed out, and with one it is unknown.
+    /// in `settings.json` no session starts, so it is signed out; with one it is signed in once
+    /// a turn has worked since launch or the last sign-in, and unknown before.
     fn read_status(
+        &self,
         home: &GeminiHome,
         connection: &AcpConnection,
         cancel: &CancelToken,
@@ -113,6 +118,7 @@ impl AntigravityAgent {
             return Ok(with_method(sign_in::auth_status(&status, methods), method));
         }
         Ok(match method {
+            Some(method) if self.proof.is_proven() => login::proven(method),
             Some(_) => login::unproven(methods),
             None => AuthStatus::signed_out(methods),
         })
@@ -122,7 +128,7 @@ impl AntigravityAgent {
         let cancel = CancelToken::new();
         let home = GeminiHome::prepare(ctx, &cancel)?;
         let running = self.connect(ctx, &home, &cancel)?;
-        Self::read_status(&home, &running.connection, &cancel)
+        self.read_status(&home, &running.connection, &cancel)
     }
 }
 
@@ -311,6 +317,8 @@ impl AgentProvider for AntigravityAgent {
             cancel,
         )?;
         if status.is_signed_in() {
+            // A login no turn has used yet: unknown again until one does.
+            self.proof.clear();
             // Signed in: note it even if Cancel comes now.
             home.lock(&CancelToken::new())?
                 .remember_sign_in(&request.method_id)?;
@@ -328,6 +336,7 @@ impl AgentProvider for AntigravityAgent {
         let home = GeminiHome::prepare(ctx, &cancel)?;
         let running = self.connect(ctx, &home, &cancel)?;
         running.connection.logout(&cancel)?;
+        self.proof.clear();
         home.lock(&cancel)?.forget_sign_in()?;
         Ok(AuthStatus::signed_out(sign_in::methods(
             running.connection.agent_info(),
@@ -357,7 +366,7 @@ impl AgentProvider for AntigravityAgent {
             adapter,
             cancel,
         )?;
-        let login = Login::new(ctx, &home);
+        let login = Login::new(ctx, &home, &self.proof);
         let session = connection
             .open_session(&request, callbacks, SessionOptions::new(), cancel)
             .map_err(|err| login.opening_failed(err))?;

@@ -9,7 +9,9 @@
 //! Every call into the host blocks, so each runs on a worker thread and its answer is applied on
 //! the UI thread. Status checks (BRUK-37) go through the host's `refresh_status`, whose sequence
 //! numbers drop an answer that a newer check overtook. An agent is checked at launch, when its
-//! page opens, on Check Again, and after installs, sign-ins and settings changes. What each check finds is kept in Preferences for the agent's row, and the
+//! page opens, on Check Again, and after installs, sign-ins and settings changes, and at once when
+//! a session or turn finds it signed out, which counts as signed out until that check answers
+//! (BRUK-117). What each check finds is kept in Preferences for the agent's row, and the
 //! models it lists and the effort levels its settings page offers fill the agent's pickers.
 //! Installs and sign-ins are followed while they run:
 //! their progress, the page to sign in at and the device code are read every quarter second.
@@ -331,6 +333,34 @@ pub fn refresh_agent_module_status(provider: &AgentProviderId) {
     check_status(provider, false);
 }
 
+/// A session or turn of `provider`'s found it signed out (BRUK-117): ACP's auth error, or its
+/// module's own judgment. It counts as signed out at once, so its chats freeze, runs stop before
+/// its steps, workflows that need it are held back and intake passes them over, without waiting
+/// for a check; and it is checked again, whose answer says whether it still is.
+pub(crate) fn agent_found_signed_out(provider: &AgentProviderId) {
+    let version = core().with_untracked(|s| {
+        s.preferences
+            .agent_modules
+            .last_check(provider.as_str())
+            .and_then(AgentModuleCheck::version)
+            .map(str::to_owned)
+    });
+    log::info!(
+        target: "bruk::modules",
+        "agent.found_signed_out agent={} version={version:?}",
+        provider.as_str()
+    );
+    record_check(
+        provider,
+        AgentModuleCheck::SignedOut {
+            version: version.unwrap_or_default(),
+        },
+        Offered::default(),
+        false,
+    );
+    refresh_agent_module_status(provider);
+}
+
 /// Checks whether the agent is installed and signed in because the user asked (Check Again, or
 /// Test): the page says what the check found, and the result is saved.
 pub fn check_agent_module_status(provider: &AgentProviderId) {
@@ -489,6 +519,10 @@ fn check_feedback(name: &str, status: &AgentStatus) -> Result<String, String> {
             ..
         } => format!("Verified {name} {version}, signed in as {account}."),
         AuthStatus::SignedIn { .. } => format!("Verified {name} {version}, signed in."),
+        AuthStatus::SignedOut {
+            reason: Some(reason),
+            ..
+        } => format!("Found {name} {version}, but it needs signing in. {reason}"),
         AuthStatus::SignedOut { .. } => {
             format!("Found {name} {version}, but it isn\u{2019}t signed in.")
         }

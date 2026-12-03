@@ -89,8 +89,10 @@ user, who can start it again in a new session without each of those servers or w
 them (Start Without It) or stop the run. A session that timed out while opening
 (`AgentError::Timeout`) with no server to blame waits for the user to try again (Try Again).
 A step whose turn the host cancelled for going quiet shows as timed out and holds its run at that
-step, to run it again in a new session (Retry Step) or stop. The tokens of every session the step
-opened count toward it.
+step, to run it again in a new session (Retry Step) or stop. A step whose session or turn fails
+with `AgentError::AuthRequired` shows as needing sign-in and holds its run at that step the same
+way, and Bruk checks the agent again at once. The tokens of every session the step opened count
+toward it.
 
 Chats work the same way, one session per message: a new session for a chat's first message, and
 after that the chat's own session reopened with `resume_session_id` and `replay_history: false`,
@@ -112,4 +114,6 @@ An MCP server that stops a chat's turn fails it with a banner offering Start Wit
 leaves the server out of that chat's later sessions and sends the message again, and Start
 Without All of Them when several stopped it. A turn whose session timed out while opening, with
 no server to blame, fails with Try Again, which sends the message again. A turn the host cancelled
-for going quiet fails saying how long the agent sent nothing.
+for going quiet fails saying how long the agent sent nothing. A turn whose session or turn fails
+with `AgentError::AuthRequired` fails and freezes the chat as needing sign-in, and Bruk checks the
+agent again at once.

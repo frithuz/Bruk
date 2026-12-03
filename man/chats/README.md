@@ -84,7 +84,10 @@ A chat whose agent can't be reached is **Frozen**: its agent isn't added in Sett
 any more, its agent's module is turned off in Preferences › Modules or didn't load, or the
 agent's module no longer lists the chat's model (before the module has listed any models, the
 model counts as unknown, not gone). A chat whose agent's last check found it signed out or not
-installed **Needs sign-in**. Either way the chat list and the chat's header say so, the
+installed **Needs sign-in**, and so does one whose message just found its agent signed out: its
+reply fails, and Bruk counts the agent as signed out at once and checks it again, so every chat
+with that agent freezes and its workflows wait too, without waiting for the check. Only the
+agent's own sign-in error counts, not an error that only reads like one (an MCP server's). Either way the chat list and the chat's header say so, the
 transcript stays readable, and a banner takes the composer's place saying why, naming the agent
 or the model, so nothing is sent. A frozen chat's banner offers what gives it back (adding the
 agent again, or Open Modules) and **Start Fresh**: a new chat in the same project with the

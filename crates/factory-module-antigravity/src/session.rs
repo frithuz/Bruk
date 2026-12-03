@@ -5,15 +5,17 @@ use std::sync::Arc;
 use factory_acp::{client::AcpSession, install::AgentLaunch};
 use factory_module_api::{
     CancelToken,
-    agent::{AgentError, AgentSession, PromptOutcome, PromptRequest, SessionConfigOption},
+    agent::{
+        AgentError, AgentSession, PromptOutcome, PromptRequest, SessionConfigOption, StopReason,
+    },
 };
 
 use crate::{adapter::McpFailures, login::Login};
 
 /// Fails a turn the server ended with an MCP server's failure in its reply, so the host offers to
 /// start again without that server; notes a login a turn found gone, so the status says signed
-/// out and the error says how to sign in again; and keeps the installed version while the server
-/// runs.
+/// out and the error says how to sign in again, and one a turn proved, so the status says signed
+/// in; and keeps the installed version while the server runs.
 pub(crate) struct AntigravitySession {
     // Dropped in this order: the session (which stops the server), then the lease on the version
     // it ran.
@@ -60,6 +62,11 @@ impl AgentSession for AntigravitySession {
             // The session started, so it had a login, and that login is gone now.
             (Err(AgentError::AuthRequired { message }), _) => Err(self.login.lost(&message)),
             (_, Some(failure)) => Err(failure.into_error()),
+            // The model answered, so the login works.
+            (Ok(outcome), None) if outcome.stop_reason != StopReason::Cancelled => {
+                self.login.proved();
+                Ok(outcome)
+            }
             (outcome, None) => outcome,
         }
     }

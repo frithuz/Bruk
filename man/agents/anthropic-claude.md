@@ -13,7 +13,11 @@ apart from Claude Code's. It signs in:
 - through Amazon Bedrock or Google Vertex AI, with the region, AWS profile and Google Cloud project
   on its settings page.
 
-The status says which sign-in is in use once Claude reports using it. An `apiKeyHelper` command,
+The status says which sign-in is in use once Claude reports using it. A sign-in that can't work
+needs signing in, and the status says why: Amazon Bedrock without a region, Google Vertex AI without
+a project or region, or Claude reporting that it isn't signed in or uses another login than the one
+chosen. Runs wait and chats freeze until it's fixed, by setting what's missing or signing in again.
+An `apiKeyHelper` command,
 Microsoft Foundry and the cloud credential refresh commands aren't offered, as its settings page
 says.
 

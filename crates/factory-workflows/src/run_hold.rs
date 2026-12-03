@@ -10,7 +10,8 @@
 //!
 //! A run whose agent step went quiet for the project's step timeout (BRUK-116) is held the same
 //! way, at that step rather than before it: its record says how long the step was quiet, and
-//! going on runs the step again (Retry Step).
+//! going on runs the step again (Retry Step). So is one whose agent step found its agent signed
+//! out (BRUK-117), which its record says, and which goes on once the agent is signed in again.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -178,6 +179,10 @@ pub struct HeldRunRecord {
     /// agent had sent nothing when Bruk stopped it. Going on runs that step again (Retry Step).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_secs: Option<u64>,
+    /// For a run whose step `before_step` found its agent signed out (BRUK-117): going on runs
+    /// that step again (Retry Step), once the agent is signed in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signed_out: bool,
 }
 
 /// Where a run that stopped before a step goes on from: its checkout, its place in its workflow,
@@ -400,9 +405,18 @@ nodes:
                 elapsed_ms: 900,
             }),
             quiet_secs: Some(1_800),
+            signed_out: true,
         };
         let saved = serde_json::to_string(&record).unwrap();
         let read: HeldRunRecord = serde_json::from_str(&saved).unwrap();
+        // A record saved before BRUK-117 reads as one whose agent wasn't found signed out.
+        let mut older: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        older.as_object_mut().unwrap().remove("signed_out");
+        assert!(
+            !serde_json::from_value::<HeldRunRecord>(older)
+                .unwrap()
+                .signed_out
+        );
         // Where the workflow's file is isn't saved with it.
         let mut expected = record;
         expected.workflow.origin = read.workflow.origin.clone();

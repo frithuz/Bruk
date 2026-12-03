@@ -20,6 +20,12 @@
 //! A run whose agent step went quiet for the project's step timeout (BRUK-116) is held the same
 //! way, as timed out at that step: its banner and Inbox item say how long the step was quiet, and
 //! it offers Retry Step, which runs that step again, and Stop Run.
+//!
+//! So is a run whose agent step found its agent signed out (BRUK-117), as needing sign-in at that
+//! step: the agent counts as signed out at once and is checked again
+//! ([`agent_found_signed_out`](crate::agent_pages::agent_found_signed_out)), and once its check
+//! no longer says so, Retry Step runs the step again. Until then only signing in and Stop Run are
+//! offered.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -77,11 +83,23 @@ impl HeldRun {
         self.record.quiet_secs.is_some()
     }
 
+    /// Where it is held: before its step, or at it, which going on runs again (Retry Step).
+    fn held_at(&self) -> HeldAt {
+        if self.timed_out() {
+            HeldAt::TimedOut
+        } else if self.record.signed_out {
+            HeldAt::SignedOut
+        } else {
+            HeldAt::Before
+        }
+    }
+
     /// What the run view says of it and offers.
     pub(crate) fn banner(&self, core: &Core) -> HeldRunBanner {
         let before = &self.record.before_step.title;
         let started = self.record.resume.is_some();
-        let timed_out = self.timed_out();
+        let held_at = self.held_at();
+        let retries_step = held_at.retries_step();
         match self.locked_step(core) {
             None if let Some(quiet_secs) = self.record.quiet_secs => HeldRunBanner {
                 run_id: self.saved.id.clone(),
@@ -93,6 +111,17 @@ impl HeldRun {
                         |step| step.agent.provider.label()
                     ),
                     format_span(std::time::Duration::from_secs(quiet_secs))
+                ),
+                action: None,
+                can_resume: true,
+                offers_restart_fresh: false,
+                retries_step: true,
+            },
+            None if held_at == HeldAt::SignedOut => HeldRunBanner {
+                run_id: self.saved.id.clone(),
+                state: self.saved.status,
+                message: format!(
+                    "Everything this run needs is reachable again. Retry Step runs step '{before}' again, and the steps before it keep their work."
                 ),
                 action: None,
                 can_resume: true,
@@ -118,12 +147,12 @@ impl HeldRun {
             Some((step, lock)) => HeldRunBanner {
                 run_id: self.saved.id.clone(),
                 state: lock_state(&lock),
-                message: held_message(before, &step.title, &lock, timed_out),
+                message: held_message(before, &step.title, &lock, held_at),
                 action: lock.action(),
                 can_resume: false,
-                // A run that timed out offers Retry Step and Stop Run only.
-                offers_restart_fresh: !timed_out && lock.offers_start_fresh(),
-                retries_step: timed_out,
+                // A run held at its step offers Retry Step and Stop Run only.
+                offers_restart_fresh: !retries_step && lock.offers_start_fresh(),
+                retries_step,
             },
         }
     }
@@ -139,10 +168,10 @@ impl HeldRun {
     fn attention_request(&self) -> AttentionRequest {
         let run = &self.saved;
         let state = run.status.label();
-        let title = if self.timed_out() {
-            format!("Run #{} timed out", run.run_number)
-        } else {
-            format!("Run #{} is {}", run.run_number, state.to_lowercase())
+        let title = match self.held_at() {
+            HeldAt::TimedOut => format!("Run #{} timed out", run.run_number),
+            HeldAt::SignedOut => format!("Run #{} needs sign-in", run.run_number),
+            HeldAt::Before => format!("Run #{} is {}", run.run_number, state.to_lowercase()),
         };
         let why = run.summary.clone();
         AttentionRequest {
@@ -167,7 +196,7 @@ impl HeldRun {
             status_pill: state.to_owned(),
             why_text: why.clone(),
             deadline_badge: None,
-            timeout_footer: if self.timed_out() {
+            timeout_footer: if self.held_at().retries_step() {
                 "Clears once the step is retried or the run is stopped.".to_owned()
             } else {
                 "Clears once the run is resumed, restarted or stopped.".to_owned()
@@ -182,6 +211,24 @@ impl HeldRun {
     }
 }
 
+/// Where a run is held: before its step, or at it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldAt {
+    /// Before its step, which a step it could still reach can't run (BRUK-105).
+    Before,
+    /// At its step, whose agent went quiet for the project's step timeout (BRUK-116).
+    TimedOut,
+    /// At its step, which found its agent signed out (BRUK-117).
+    SignedOut,
+}
+
+impl HeldAt {
+    /// Whether going on runs its step again (Retry Step), rather than going on before it.
+    fn retries_step(self) -> bool {
+        self != Self::Before
+    }
+}
+
 /// The state a run held for `lock` is in.
 fn lock_state(lock: &ChatLock) -> RunExecutionState {
     if lock.is_frozen() {
@@ -191,11 +238,11 @@ fn lock_state(lock: &ChatLock) -> RunExecutionState {
     }
 }
 
-/// Why a run held before step `before` (or timed out at it, `timed_out`) can't go on, as step
+/// Why a run held before step `before` (or at it, as `held_at` says) can't go on, as step
 /// `step` can't run for `lock`, and what gives it back.
-fn held_message(before: &str, step: &str, lock: &ChatLock, timed_out: bool) -> String {
+fn held_message(before: &str, step: &str, lock: &ChatLock, held_at: HeldAt) -> String {
     let cause = lock.cause();
-    if timed_out {
+    if held_at.retries_step() {
         let fix = match lock {
             ChatLock::Frozen(FrozenChat::NotAdded(_)) => "Add it to retry the step.",
             ChatLock::Frozen(FrozenChat::ModuleOff { .. }) => {
@@ -217,12 +264,17 @@ fn held_message(before: &str, step: &str, lock: &ChatLock, timed_out: bool) -> S
                 SignInNeeded::Installing => "The step can be retried once it's installed.",
             },
         };
-        return if step == before {
-            format!("Step '{before}' timed out, and it can't run again now: {cause}. {fix}")
-        } else {
-            format!(
+        return match (held_at, step == before) {
+            (HeldAt::SignedOut, true) => format!("Step '{before}' stopped: {cause}. {fix}"),
+            (HeldAt::SignedOut, false) => format!(
+                "Step '{before}' stopped as its agent wasn't signed in, and step '{step}' after it can't run now: {cause}. {fix}"
+            ),
+            (_, true) => {
+                format!("Step '{before}' timed out, and it can't run again now: {cause}. {fix}")
+            }
+            (_, false) => format!(
                 "Step '{before}' timed out, and step '{step}' after it can't run now: {cause}. {fix}"
-            )
+            ),
         };
     }
     let fix = match lock {
@@ -267,10 +319,11 @@ pub struct HeldRunBanner {
     pub action: Option<ChatLockAction>,
     /// Everything it needs is reachable again, so Resume goes on from where it stopped.
     pub can_resume: bool,
-    /// Restart Fresh is offered: not while an agent it needs is signed out, nor for a run that
-    /// timed out.
+    /// Restart Fresh is offered: not while an agent it needs is signed out, nor for a run held at
+    /// its step.
     pub offers_restart_fresh: bool,
-    /// The run timed out at its step (BRUK-116), so Resume runs that step again: Retry Step.
+    /// The run is held at its step, which timed out (BRUK-116) or found its agent signed out
+    /// (BRUK-117), so Resume runs that step again: Retry Step.
     pub retries_step: bool,
 }
 
@@ -629,16 +682,16 @@ pub fn resume_held_run(run_id: &str) {
     let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
         return;
     };
-    let timed_out = run.timed_out();
+    let held_at = run.held_at();
     let locked = core().with_untracked(|core| run.locked_step(core));
     if let Some((step, lock)) = locked {
-        let message = held_message(&run.record.before_step.title, &step.title, &lock, timed_out);
+        let message = held_message(&run.record.before_step.title, &step.title, &lock, held_at);
         shell().update(|shell| shell.status_message = Some(message));
         return;
     }
     let run_number = run.saved.run_number;
-    // A run that timed out goes on by running its step again (Retry Step).
-    let (outcome, status) = if timed_out {
+    // A run held at its step goes on by running it again (Retry Step).
+    let (outcome, status) = if held_at.retries_step() {
         (
             "Retried step",
             format!(

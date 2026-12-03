@@ -207,6 +207,7 @@ fn step_state(status: RunStepStatus) -> StepState {
         RunStepStatus::Failed => StepState::Failed,
         RunStepStatus::Stopped => StepState::Stopped,
         RunStepStatus::TimedOut => StepState::TimedOut,
+        RunStepStatus::NeedsSignIn => StepState::NeedsSignIn,
     }
 }
 

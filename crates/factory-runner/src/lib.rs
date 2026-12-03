@@ -123,7 +123,7 @@ pub enum RunnerError {
     ModuleStep(String),
     /// The run stopped before a step: a step it could still reach uses an agent or model that
     /// can't be reached (BRUK-105). Or it stopped at an agent step whose agent went quiet for the
-    /// project's step timeout (BRUK-116).
+    /// project's step timeout (BRUK-116), or turned out to be signed out (BRUK-117).
     #[error("held at step '{}': {}", .0.before.title, .0.hold.cause)]
     Held(Box<RunHeldAt>),
     /// A held run couldn't go on from where it stopped: its workflow no longer has the steps it
@@ -193,15 +193,20 @@ impl std::fmt::Debug for RunAccess {
 /// from that step.
 #[derive(Debug)]
 pub struct RunHeldAt {
-    /// The step it stopped before, or the agent step that timed out.
+    /// The step it stopped before, or the agent step that timed out or found its agent signed
+    /// out.
     pub before: HeldStep,
-    /// The first step ahead that can't run, and why; the step itself when it timed out.
+    /// The first step ahead that can't run, and why; the step itself when it timed out or found
+    /// its agent signed out.
     pub blocked: AgentStepRef,
     pub hold: AgentHold,
-    /// Every agent step the run could still reach, the one that timed out included.
+    /// Every agent step the run could still reach, the one it is held at included.
     pub ahead: Vec<AgentStepRef>,
     /// Set when the step `before` timed out (BRUK-116): its agent sent nothing for this long.
     pub quiet: Option<Duration>,
+    /// Set when the step `before` found its agent signed out (BRUK-117): its session or turn
+    /// failed with the agent's auth error. Going on runs it again, once the agent is signed in.
+    pub signed_out: bool,
     /// Where the run is in its workflow, innermost first, filled in on the way up.
     frames: Vec<ResumeFrame>,
 }
@@ -213,19 +218,24 @@ impl RunHeldAt {
     }
 }
 
-/// What a run that stopped before a step, or timed out at one, reports
+/// What a run that stopped before a step, or was held at one, reports
 /// ([`RunnerEvent::RunHeld`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunHoldReport {
-    /// The step it stopped before, or the agent step that timed out, which going on runs again.
+    /// The step it stopped before, or the agent step that timed out or found its agent signed
+    /// out, which going on runs again.
     pub before: HeldStep,
-    /// The first step ahead that can't run, and why; the step itself when it timed out.
+    /// The first step ahead that can't run, and why; the step itself when it timed out or found
+    /// its agent signed out.
     pub blocked: AgentStepRef,
     pub hold: AgentHold,
-    /// Every agent step the run could still reach, the one that timed out included.
+    /// Every agent step the run could still reach, the one it is held at included.
     pub ahead: Vec<AgentStepRef>,
     /// Set when the step `before` timed out (BRUK-116): its agent sent nothing for this long.
     pub quiet: Option<Duration>,
+    /// Set when the step `before` found its agent signed out (BRUK-117), so whoever started the
+    /// run checks the agent again at once.
+    pub signed_out: bool,
     /// Where it goes on from; `None` when it stopped before it started.
     pub resume: Option<RunResume>,
 }
@@ -721,8 +731,9 @@ pub enum RunnerEvent {
         approved: bool,
     },
     /// The run stopped before a step, as a step it could still reach uses an agent or model that
-    /// can't be reached, or at an agent step that went quiet for the project's step timeout. Its
-    /// [`RunnerEvent::RunFinished`] follows, frozen, needing sign-in or timed out.
+    /// can't be reached, or at an agent step that went quiet for the project's step timeout or
+    /// found its agent signed out. Its [`RunnerEvent::RunFinished`] follows, frozen, needing
+    /// sign-in or timed out.
     RunHeld {
         report: Box<RunHoldReport>,
     },
@@ -1013,6 +1024,7 @@ pub fn execute_workflow_blocking(
             hold,
             ahead,
             quiet,
+            signed_out,
             mut frames,
         } = *at;
         frames.reverse();
@@ -1047,6 +1059,7 @@ pub fn execute_workflow_blocking(
                 hold,
                 ahead,
                 quiet,
+                signed_out,
                 resume: Some(resume),
             }),
         });
@@ -1098,6 +1111,7 @@ fn hold_before_start(
         hold,
         ahead,
         quiet: None,
+        signed_out: false,
         frames: Vec::new(),
     }))
 }
@@ -1136,6 +1150,7 @@ fn finish_held_before_start(
             hold: held.hold,
             ahead: held.ahead,
             quiet: None,
+            signed_out: false,
             resume: None,
         }),
     });
@@ -1179,10 +1194,15 @@ fn resumed_checkout(resume: &RunResume) -> Result<(PathBuf, String, bool), Strin
 }
 
 /// What a held run says it is: `"Frozen before step 'Review': Claude runs through the Claude
-/// module, which is turned off in Preferences › Modules"`, or `"Timed out at step 'Implement':
-/// Claude sent nothing for 30 minutes"`.
+/// module, which is turned off in Preferences › Modules"`, `"Timed out at step 'Implement':
+/// Claude sent nothing for 30 minutes"`, or `"Needs sign-in at step 'Implement': Claude isn't
+/// signed in"`.
 fn held_summary(held: &RunHeldAt) -> String {
-    let place = if held.quiet.is_some() { "at" } else { "before" };
+    let place = if held.quiet.is_some() || held.signed_out {
+        "at"
+    } else {
+        "before"
+    };
     format!(
         "{} {place} step '{}': {}",
         held.state().label(),
@@ -1298,6 +1318,7 @@ impl ExecutionCursor<'_> {
             hold,
             ahead,
             quiet: None,
+            signed_out: false,
             frames: Vec::new(),
         })))
     }

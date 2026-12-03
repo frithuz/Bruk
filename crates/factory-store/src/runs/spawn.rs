@@ -20,6 +20,7 @@ use factory_workflows::{
 };
 use nsh_core::prelude::*;
 
+use crate::agent_pages::agent_found_signed_out;
 use crate::inbox::inbox;
 use crate::inbox::permissions::PermissionContext;
 use crate::inbox::setup::{McpProblemContext, close_notifications, post_mcp_notifications};
@@ -618,6 +619,11 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                 let is_finished = matches!(event, RunnerEvent::RunFinished { .. });
                 if let RunnerEvent::RunHeld { report } = &event {
                     held_report = Some(report.clone());
+                    // Its step found its agent signed out (BRUK-117): everything else that needs
+                    // the agent follows at once, and the agent is checked again.
+                    if report.signed_out {
+                        agent_found_signed_out(&report.blocked.agent.provider);
+                    }
                 }
                 if let RunnerEvent::StepFinished { tokens_used, .. } = &event
                     && let Ok(mut reg) = runner_registry().lock()
@@ -900,6 +906,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                     ahead: report.ahead,
                                     resume: report.resume,
                                     quiet_secs: report.quiet.map(|quiet| quiet.as_secs()),
+                                    signed_out: report.signed_out,
                                 },
                             });
                         if record_is_ours

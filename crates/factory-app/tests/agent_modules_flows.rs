@@ -83,6 +83,10 @@ struct FakeState {
     shared_machine_wide: bool,
     /// Signed in, but the agent can't say so (Antigravity's `antigravity-acp` 1.5.2).
     unverified: bool,
+    /// The login went somewhere else (signed out in another app, say) without Bruk knowing:
+    /// turns fail with the agent's auth error, and the status says signed out once it's asked.
+    /// Signing in again brings it back.
+    login_gone: bool,
     finish_install: bool,
     finish_sign_in: bool,
     redetected: u32,
@@ -270,12 +274,19 @@ impl FakeAgent {
     }
 
     fn signed_in_as(&self, account: &str) -> AuthStatus {
-        self.0.state().account = Some(account.to_owned());
+        {
+            let mut state = self.0.state();
+            state.account = Some(account.to_owned());
+            state.login_gone = false;
+        }
         self.auth()
     }
 
     fn auth(&self) -> AuthStatus {
         let state = self.0.state();
+        if state.login_gone {
+            return AuthStatus::signed_out(methods());
+        }
         match &state.account {
             Some(_) if state.unverified => AuthStatus::Unknown {
                 reason: "The agent can't say whether it is still signed in.".to_owned(),
@@ -634,6 +645,11 @@ impl AgentSession for FakeChatSession {
         let script = {
             let mut state = self.fake.state();
             state.prompts.push(request.content.clone());
+            if state.login_gone {
+                return Err(AgentError::AuthRequired {
+                    message: "Authentication required".to_owned(),
+                });
+            }
             state.script.clone()
         };
         let turn = Turn {
@@ -3693,6 +3709,81 @@ fn a_chat_needs_sign_in_while_its_agent_is_signed_out_and_goes_on_once_its_signe
     wait_unlocked(&mut app, &chat_id);
 }
 
+/// A chat turn that finds Claude signed out (BRUK-117), though its last check said it was ready,
+/// freezes the chat as needing sign-in at once, before the check it starts has answered, and
+/// Claude counts as signed out everywhere: a workflow with a Claude step is held back. Signed in
+/// again, the chat goes on.
+#[test]
+fn a_chat_turn_that_finds_its_agent_signed_out_freezes_it_and_holds_back_its_workflows_at_once() {
+    let fake = Fake::ready();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("found-signed-out");
+    write_held_workflow(&repo_dir, "review-it", false, None);
+    let mut app = start_with_claude(db_path.clone());
+    wait_until(&mut app, "checking Claude at launch", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+    open_chats_for(&mut app, "found-signed-out", &repo_dir);
+    send_and_wait(&mut app, &fake, "Hello there", 1);
+    let chat_id = only_chat_id(&db_path);
+
+    // Signed out in another app: nothing has checked Claude since. The check the failed turn
+    // starts waits, so what freezes the chat is the turn itself.
+    {
+        let mut state = fake.state();
+        state.login_gone = true;
+        state.hold_next_status = true;
+    }
+    let calls = fake.state().status_calls;
+    app.type_text("id:chat-composer-input", "Still there?")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    let needs = "Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to keep chatting.";
+    wait_locked(&mut app, &chat_id, "Needs sign-in", needs);
+    assert_eq!(fake.prompt_texts().len(), 2);
+    wait_until(&mut app, "checking Claude again", || {
+        fake.state().status_calls > calls
+    });
+    assert!(fake.state().holding, "the check hasn't answered yet");
+    assert!(matches!(
+        saved_check(&db_path),
+        Some(AgentModuleCheck::SignedOut { version }) if version == "1.2.0"
+    ));
+    // A workflow with a Claude step is held back too.
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for_within("id:wfo-row-review-it-held", WAIT)
+        .unwrap();
+    // The check finds it signed out as well.
+    fake.state().release_status = true;
+    wait_until(&mut app, "the check answering", || !fake.state().holding);
+    assert!(matches!(
+        saved_check(&db_path),
+        Some(AgentModuleCheck::SignedOut { .. })
+    ));
+
+    // Signed in again, the chat goes on.
+    app.press("id:sidebar-chats-1").unwrap();
+    press_until(
+        &mut app,
+        &format!("id:chat-row-{chat_id}"),
+        "id:chat-locked-open-agent",
+    );
+    app.press("id:chat-locked-open-agent").unwrap();
+    app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
+        .unwrap();
+    app.idle(Duration::from_millis(750)).unwrap();
+    app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
+        .unwrap();
+    app.press("id:prefs-claude-module-sign-in-key").unwrap();
+    app.wait_for_within("Signed in to Claude as API key user.", WAIT)
+        .unwrap();
+    app.press_window_close("preferences").unwrap();
+    wait_unlocked(&mut app, &chat_id);
+    send_and_wait(&mut app, &fake, "Signed in again", 3);
+}
+
 // ---- Workflow runs held before a step (BRUK-105) ---------------------------------------------
 
 /// Writes the workflow `id` to `repo_dir`: a shell step that prints "built", a gate when `gate`,
@@ -4096,6 +4187,76 @@ fn a_run_needs_sign_in_before_a_step_whose_agent_is_signed_out_and_goes_on_once_
         4,
     );
     assert_eq!(fake.prompt_texts(), ["Review built"]);
+}
+
+/// A step whose turn finds Claude signed out (BRUK-117) holds its run at that step as needing
+/// sign-in, rather than failing it, offering only Claude's page and Stop Run. Signed in there,
+/// Retry Step runs the step again, and the run finishes.
+#[test]
+fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_signed_in() {
+    let fake = Fake::ready();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("held-at-sign-in");
+    write_held_workflow(&repo_dir, "review-it", false, None);
+    let mut app = start_with_claude(db_path.clone());
+    wait_until(&mut app, "checking Claude at launch", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+    link_project(&mut app, "held-at-sign-in", &repo_dir);
+
+    // Signed out in another app: the run starts, and finds out at its Claude step.
+    fake.state().login_gone = true;
+    start_ad_hoc(&mut app, "review-it");
+    wait_held(
+        &mut app,
+        "Needs sign-in",
+        "Step 'Review' stopped: Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to retry the step.",
+        "Needs sign-in \u{b7} step 2 of 3",
+    );
+    let screen = app.screen();
+    assert!(!screen.matches("id:wf-held-retry-step").unwrap());
+    assert!(!screen.matches("id:wf-held-restart-fresh").unwrap());
+    assert!(screen.matches("id:wf-held-stop").unwrap());
+    assert!(
+        screen
+            .matches("id:wf-held-open-agent >> text:Sign In")
+            .unwrap()
+    );
+    assert_eq!(
+        saved_run(&db_path, 1).status,
+        factory_core::RunExecutionState::NeedsSignIn
+    );
+    wait_until(&mut app, "Claude's check saying it's signed out", || {
+        matches!(
+            saved_check(&db_path),
+            Some(AgentModuleCheck::SignedOut { .. })
+        )
+    });
+
+    // Sign In opens Claude's page; signed in there, Retry Step runs the step again.
+    app.press("id:wf-held-open-agent").unwrap();
+    app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
+        .unwrap();
+    app.idle(Duration::from_millis(750)).unwrap();
+    app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
+        .unwrap();
+    app.press("id:prefs-claude-module-sign-in-key").unwrap();
+    app.wait_for_within("Signed in to Claude as API key user.", WAIT)
+        .unwrap();
+    app.press_window_close("preferences").unwrap();
+    app.wait_for_within(
+        "Everything this run needs is reachable again. Retry Step runs step 'Review' again, and the steps before it keep their work.",
+        WAIT,
+    )
+    .unwrap();
+    assert!(!app.screen().matches("id:wf-held-restart-fresh").unwrap());
+    app.press("id:wf-held-retry-step").unwrap();
+    app.wait_for_within("Completed 'review-it' (3 steps)", WAIT)
+        .unwrap();
+    app.wait_for_gone("id:wf-held-banner", WAIT).unwrap();
+    assert_eq!(fake.prompt_texts(), ["Review built", "Review built"]);
 }
 
 /// Stop Run on a held run ends it as stopped, and it leaves the sidebar and the Inbox.

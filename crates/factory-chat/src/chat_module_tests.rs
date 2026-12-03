@@ -869,6 +869,75 @@ fn a_turn_that_fails_still_counts_what_it_used() {
 }
 
 #[test]
+fn a_turn_that_finds_its_agent_signed_out_says_so_before_it_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::Usage(
+            UsageReport::new(UsageScope::Turn)
+                .with_input_tokens(10)
+                .with_cost_micros(1_000),
+        ));
+        Err(AgentError::AuthRequired {
+            message: "Authentication required".into(),
+        })
+    });
+    let (host, _rec) = fake_host(temp.path(), caps(), script);
+    let (status, events) = run(&request(temp.path(), modules(&host)));
+    assert_eq!(status, ChatSessionStatus::Failed);
+    let signed_out = events
+        .iter()
+        .position(|event| matches!(event, ChatEvent::AgentSignedOut))
+        .expect("the chat heard the agent is signed out");
+    let ended = events
+        .iter()
+        .position(|event| matches!(event, ChatEvent::TurnFinished { .. }))
+        .unwrap();
+    assert!(signed_out < ended);
+    let (_, error) = finished(&events);
+    assert!(error.unwrap().contains("Authentication required"));
+    // It leaves nothing in the transcript of its own, and what the turn used still counts.
+    let mut chat = session();
+    apply(&mut chat, &events);
+    assert_eq!(chat.total_cost_micros, 1_000);
+
+    // A turn that fails otherwise doesn't say it.
+    let script: Arc<Script> =
+        Arc::new(|_: &Turn<'_>| Err(AgentError::other("linear: not logged in")));
+    let other = tempfile::tempdir().unwrap();
+    let (host, _rec) = fake_host(other.path(), caps(), script);
+    let (status, events) = run(&request(other.path(), modules(&host)));
+    assert_eq!(status, ChatSessionStatus::Failed);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::AgentSignedOut))
+    );
+}
+
+#[test]
+fn a_session_that_wont_open_for_a_sign_in_says_so_before_it_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let check: Arc<OpenCheck> = Arc::new(|_: &SessionStartRequest| {
+        Some(AgentError::AuthRequired {
+            message: "Antigravity isn't signed in".into(),
+        })
+    });
+    let script: Arc<Script> = Arc::new(|_: &Turn<'_>| Ok(PromptOutcome::new(StopReason::EndTurn)));
+    let (host, rec) = fake_host_opening(temp.path(), caps(), script, Some(check));
+    let (status, events) = run(&request(temp.path(), modules(&host)));
+    assert_eq!(status, ChatSessionStatus::Failed);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::AgentSignedOut)),
+        "{events:#?}"
+    );
+    assert!(lock(&rec.prompts).is_empty());
+    let (_, error) = finished(&events);
+    assert!(error.unwrap().contains("Antigravity isn't signed in"));
+}
+
+#[test]
 fn a_chat_whose_module_isnt_loaded_fails_naming_the_agent() {
     let temp = tempfile::tempdir().unwrap();
     let req = request(

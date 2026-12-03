@@ -321,6 +321,19 @@ impl AgentModuleCheck {
         matches!(self, Self::Ready { .. })
     }
 
+    /// The version the check found installed, when it says.
+    pub fn version(&self) -> Option<&str> {
+        match self {
+            Self::SignedOut { version }
+            | Self::SignInUnknown { version }
+            | Self::Ready { version, .. } => Some(version),
+            Self::NotInstalled
+            | Self::Installing
+            | Self::InstallFailed { .. }
+            | Self::CheckFailed { .. } => None,
+        }
+    }
+
     /// The agent's subtitle in the account lists.
     pub fn list_subtitle(&self) -> String {
         match self {

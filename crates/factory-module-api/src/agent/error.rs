@@ -12,6 +12,10 @@ use crate::{ModuleError, services::ProcessError};
 pub enum AgentError {
     #[error("{message}")]
     NotInstalled { message: String },
+    /// The agent isn't signed in: ACP's auth error (`-32000`), or the module's own judgment, never
+    /// an error's wording alone (an MCP server's error the agent passes on can read like one). The
+    /// host holds the run at the step, or freezes the chat, as needing sign-in, and checks the
+    /// agent again at once.
     #[error("{message}")]
     AuthRequired { message: String },
     /// An MCP server failed. When `blocks_session` is set the session didn't start, and the host

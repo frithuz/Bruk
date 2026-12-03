@@ -9,11 +9,15 @@ Its sign-in is kept machine-wide in the keychain, shared with other apps that ru
 not with the `agy` CLI). After you sign in, Bruk keeps the sign-in method in the server's settings,
 with the Google Cloud project and location for Gemini Enterprise and Agent Platform.
 
-The server can't report whether it's signed in, and nothing short of a prompt proves its login, so
-its status is **Sign-in unknown** rather than Ready while a sign-in method is kept (a later server
-that can report it is believed). A session or turn that finds the login gone (signed out in another
-app, revoked or deleted) forgets the method, so the status says it isn't signed in, and fails saying
-where to sign in again.
+The server can't report whether it's signed in, and nothing short of a prompt proves its login (a
+later server that can report it is believed). So while a sign-in method is kept, its status is
+**Ready** once a run or chat has used the login since Bruk launched or it was signed in, and
+**Sign-in unknown** before that, which holds back no run or chat. A session or turn that finds the
+login gone (signed out in another app, revoked or deleted) forgets the method, so the status says
+it isn't signed in, and fails saying where to sign in again: its run waits at that step and its
+chats freeze until it's signed in (see [Held runs](../workflows/held-runs.md#runs-whose-agent-turns-out-to-be-signed-out)).
+Only the server's own sign-in error counts: an MCP server's error passed on in the reply, however
+it's worded, forgets nothing.
 
 ## Sessions
 

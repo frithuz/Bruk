@@ -677,8 +677,12 @@ fn account_card(
             page.signing_out,
             ui,
         ),
-        AuthStatus::SignedOut { methods } => {
-            let card = card.child(value_row("Account", "Not signed in".to_owned(), false));
+        AuthStatus::SignedOut { methods, reason } => {
+            let mut card = card.child(value_row("Account", "Not signed in".to_owned(), false));
+            // What the login lacks, when the module says (a cloud sign-in missing a setting).
+            if let Some(reason) = reason {
+                card = card.child(muted_row(reason));
+            }
             sign_in_methods(provider, card, status, methods, name, ui)
         }
         AuthStatus::Unknown { reason, methods } => {

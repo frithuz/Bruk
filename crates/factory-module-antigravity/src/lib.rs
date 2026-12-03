@@ -35,9 +35,10 @@
 //! - **Sign-in** is the client's default: `authenticate`, whose Google sign-in URL on stderr Bruk
 //!   opens. The login lives in the login keychain, machine-wide, whatever `GEMINI_HOME` says, so
 //!   another app that runs the server can sign it out. The server has no `auth/status` and nothing
-//!   short of a prompt proves the login, so the status is unknown while `settings.json` names a
-//!   method, and a session that finds the login gone forgets the method and says where to sign in
-//!   again ([`login`]).
+//!   short of a prompt proves the login, so while `settings.json` names a method the status is
+//!   signed in once a turn has worked since launch or the last sign-in, and unknown before; a
+//!   session that finds the login gone (ACP's `-32000`, never an error's wording) forgets the
+//!   method and says where to sign in again ([`login`]).
 //! - **Logs.** Its Python `SyntaxWarning`s at every start are left out.
 
 mod adapter;

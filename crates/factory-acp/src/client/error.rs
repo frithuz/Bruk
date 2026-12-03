@@ -97,15 +97,6 @@ pub(crate) enum CallError {
     Closed,
 }
 
-const AUTH_PHRASES: &[&str] = &[
-    "authentication required",
-    "not authenticated",
-    "not logged in",
-    "login required",
-    "please log in",
-    "please sign in",
-];
-
 const QUOTA_PHRASES: &[&str] = &[
     "quota",
     "rate limit",
@@ -141,10 +132,14 @@ pub(crate) fn mentions(text: &str, name: &str) -> bool {
 }
 
 /// The structured error for one the agent answered with: the adapter's opinion first, then
-/// `-32000` or sign-in wording as [`AgentError::AuthRequired`], quota wording as
+/// `-32000` as [`AgentError::AuthRequired`], quota wording as
 /// [`AgentError::QuotaExceeded`], an MCP failure naming one of the session's servers as
 /// [`AgentError::McpServerFailed`] (blocking the session when it came while opening),
 /// cancellation, and an unknown method as [`AgentError::Unsupported`].
+///
+/// Only the code says the agent is signed out, never the wording: an MCP server's error the agent
+/// passes on can say "not logged in" just as well, and Bruk holds runs and freezes chats for a
+/// signed-out agent. An adapter that knows its agent's own sign-in errors says so itself.
 pub fn classify(
     error: &RpcError,
     context: &ErrorContext<'_>,
@@ -158,7 +153,7 @@ pub fn classify(
     if error.code == RpcError::REQUEST_CANCELLED {
         return AgentError::Cancelled;
     }
-    if error.code == RpcError::AUTH_REQUIRED || AUTH_PHRASES.iter().any(|p| text.contains(p)) {
+    if error.code == RpcError::AUTH_REQUIRED {
         return AgentError::AuthRequired { message };
     }
     if QUOTA_PHRASES.iter().any(|p| text.contains(p)) {
@@ -210,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn auth_required_comes_from_the_code_or_the_wording() {
+    fn auth_required_comes_from_the_code_alone() {
         let none = [];
         assert_eq!(
             classify_std(
@@ -221,12 +216,39 @@ mod tests {
                 message: "Authentication required".into()
             }
         );
+        // Whatever the code, an error that only reads like a sign-in one isn't: an MCP server's
+        // error the agent passes on can say the same.
+        for (message, data) in [
+            ("Not logged in · Please run /login", None),
+            ("Authentication required", None),
+            (
+                "Internal error",
+                Some(json!({ "details": "linear: please sign in to Linear first" })),
+            ),
+            (
+                "tool call failed: not authenticated",
+                Some(json!("login required")),
+            ),
+        ] {
+            let mut error = RpcError::new(-32603, message);
+            if let Some(data) = data {
+                error = error.with_data(data);
+            }
+            assert!(
+                matches!(
+                    classify_std(&error, &context(&none, false)),
+                    AgentError::Other { .. }
+                ),
+                "{error}"
+            );
+        }
+        let servers = ["linear".to_owned()];
         assert!(matches!(
             classify_std(
-                &RpcError::new(-32603, "Not logged in · Please run /login"),
-                &context(&none, false)
+                &RpcError::new(-32603, "MCP server linear: not logged in"),
+                &context(&servers, false)
             ),
-            AgentError::AuthRequired { .. }
+            AgentError::McpServerFailed { .. }
         ));
     }
 

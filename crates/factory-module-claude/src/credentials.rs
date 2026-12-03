@@ -9,7 +9,10 @@
 
 use factory_acp::sign_in::claude::{API_KEY_LOGIN, BEDROCK_LOGIN, VERTEX_LOGIN};
 use factory_module_api::{
-    ModuleContext, ModuleError, agent::SignInRequest, secret::SecretString, services::ProcessSpec,
+    ModuleContext, ModuleError,
+    agent::{AgentError, SignInRequest},
+    secret::SecretString,
+    services::ProcessSpec,
 };
 
 use crate::settings;
@@ -82,15 +85,19 @@ impl Credentials {
     }
 
     /// What Claude starts with for `method_id`, the method Bruk last signed in with. `None` when
-    /// it was an API key that's no longer in the Keychain.
+    /// it was an API key that's no longer in the Keychain. A cloud sign-in missing a setting can't
+    /// work, so it is [`AgentError::AuthRequired`], saying what's missing: the status says it
+    /// needs signing in, and a session that won't open holds its run rather than failing it.
     pub(crate) fn current(
         ctx: &ModuleContext,
         method_id: Option<&str>,
     ) -> Result<Option<Self>, ModuleError> {
         let not_set = |provider: &str, missing: &str| {
-            ModuleError::invalid_input(format!(
-                "Claude signs in with {provider}, but its {missing} isn't set: set it under {provider} on Claude's settings page."
-            ))
+            ModuleError::from(AgentError::AuthRequired {
+                message: format!(
+                    "Claude signs in with {provider}, but its {missing} isn't set: set it under {provider} on Claude's settings page."
+                ),
+            })
         };
         match method_id {
             Some(API_KEY_LOGIN) => Ok(ctx.secrets().get(API_KEY_SECRET)?.map(Self::ApiKey)),

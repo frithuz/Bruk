@@ -873,7 +873,7 @@ impl ChatSession {
                     problem: problem.clone(),
                 });
             }
-            ChatEvent::McpServersReady(_) => return delta,
+            ChatEvent::McpServersReady(_) | ChatEvent::AgentSignedOut => return delta,
             ChatEvent::SubagentStarted { run } => {
                 self.finish_streaming();
                 self.entries.push(ChatEntry::Subagent { run: run.clone() });
@@ -1314,6 +1314,11 @@ pub enum ChatEvent {
     },
     /// A wait of the agent for its subagents returned this.
     SubagentWaited(SubagentWait),
+    /// The turn's session or turn found the chat's agent signed out (BRUK-117): ACP's auth error,
+    /// or its module's own judgment. Whoever runs the chat checks the agent again at once, which
+    /// freezes the chat as needing sign-in, with every other chat and workflow that needs the
+    /// agent, until it is signed in again. Its [`ChatEvent::TurnFinished`] follows, failed.
+    AgentSignedOut,
     /// The turn ended: `Idle` when it succeeded.
     TurnFinished {
         status: ChatSessionStatus,

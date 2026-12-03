@@ -124,7 +124,10 @@ impl ClaudeAgent {
     }
 
     /// The status, read from Claude started as sessions are: with the key or cloud settings of
-    /// the sign-in Bruk made, so it says whether Claude uses them.
+    /// the sign-in Bruk made, so it says whether Claude uses them. A sign-in that can't work (a
+    /// cloud one missing a setting, or one Claude reports another login than) needs signing in
+    /// again, rather than being unknown, so runs and chats wait for it (BRUK-117); Bruk keeps the
+    /// method, which is still the one chosen.
     fn auth_status(&self, ctx: &ModuleContext) -> Result<AuthStatus, AgentError> {
         let cancel = CancelToken::new();
         let mut method = login::method(ctx);
@@ -136,12 +139,22 @@ impl ClaudeAgent {
                 method = None;
                 (Credentials::ClaudeLogin, None)
             }
-            Err(err) => (Credentials::ClaudeLogin, Some(err.to_string())),
+            Err(err) => (Credentials::ClaudeLogin, Some(err)),
         };
         let running = self.connect(ctx, &credentials, &cancel)?;
         let methods = sign_in::methods(running.connection.agent_info());
-        if let Some(reason) = problem {
-            return Ok(AuthStatus::Unknown { reason, methods });
+        match problem {
+            Some(ModuleError::Agent {
+                error: AgentError::AuthRequired { message },
+            }) => return Ok(AuthStatus::needs_sign_in(message, methods)),
+            // The Keychain couldn't be read, say: that says nothing of the login.
+            Some(err) => {
+                return Ok(AuthStatus::Unknown {
+                    reason: err.to_string(),
+                    methods,
+                });
+            }
+            None => {}
         }
         let reported = running.connection.auth_status(AUTH_STATUS_WAIT, &cancel)?;
         let status = match (reported, method.as_deref()) {
@@ -152,12 +165,16 @@ impl ClaudeAgent {
             (Some(reported), Some(own)) if credentials::is_own(own) => {
                 own_status(own, &credentials, &reported, methods)
             }
-            (Some(reported), _) => sign_in::auth_status(&reported, methods),
+            (Some(reported), _) => {
+                let status = sign_in::auth_status(&reported, methods);
+                // Claude's own login is gone, so Bruk forgets how it was made.
+                if status.is_signed_out() {
+                    login::forget(ctx);
+                    method = None;
+                }
+                status
+            }
         };
-        if matches!(status, AuthStatus::SignedOut { .. }) {
-            login::forget(ctx);
-            method = None;
-        }
         Ok(login::with_method(status, method))
     }
 
@@ -261,8 +278,10 @@ fn own_signed_in(method_id: &str, credentials: &Credentials) -> AuthStatus {
     }
 }
 
-/// The status for one of Bruk's own sign-ins: signed in when Claude reports using it, and
-/// otherwise unknown, saying what Claude reports, so it can be signed in again or out.
+/// The status for one of Bruk's own sign-ins: signed in when Claude reports using it. When Claude
+/// reports that it isn't signed in, or another login than the one chosen, the sign-in doesn't work,
+/// so it needs signing in again; when Claude says nothing of its login, it is unknown. Either way
+/// it says what Claude reports, so it can be signed in again or out.
 fn own_status(
     method_id: &str,
     credentials: &Credentials,
@@ -272,13 +291,15 @@ fn own_status(
     if sign_in::reports_login(method_id, reported) {
         return own_signed_in(method_id, credentials);
     }
-    AuthStatus::Unknown {
-        reason: format!(
-            "Bruk signed Claude in with the {}, but Claude reports {}. Sign in again.",
-            method_label(method_id),
-            describe(Some(reported))
-        ),
-        methods,
+    let reason = format!(
+        "Bruk signed Claude in with the {}, but Claude reports {}. Sign in again.",
+        method_label(method_id),
+        describe(Some(reported))
+    );
+    if reported.state == AcpAuthState::Unknown {
+        AuthStatus::Unknown { reason, methods }
+    } else {
+        AuthStatus::needs_sign_in(reason, methods)
     }
 }
 
@@ -482,6 +503,7 @@ impl AgentProvider for ClaudeAgent {
         cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
         let mut method = login::method(ctx);
+        // A cloud sign-in missing a setting fails as needing sign-in, so its run waits for it.
         let credentials = match Credentials::current(ctx, method.as_deref())? {
             Some(credentials) => credentials,
             None => {

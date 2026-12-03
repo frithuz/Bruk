@@ -1707,8 +1707,9 @@ fn a_turn_the_host_fails_fails_the_step_and_says_why() {
     let repo = temp.path().join("repo");
     init_repo(&repo);
     let script: Arc<Script> = Arc::new(|_turn: &Turn<'_>| {
-        Err(AgentError::AuthRequired {
-            message: "Sign in to Claude in Settings.".into(),
+        Err(AgentError::QuotaExceeded {
+            message: "You've hit your usage limit.".into(),
+            resets_at: None,
         })
     });
     let (host, _rec) = fake_host(temp.path(), caps(), script);
@@ -1721,12 +1722,12 @@ fn a_turn_the_host_fails_fails_the_step_and_says_why() {
     let events = run_with(req, |_, _| {});
     let (status, error, _, _) = run_finished(&events);
     assert_eq!(status, RunExecutionState::Failed);
-    assert!(error.unwrap().contains("Sign in to Claude"));
+    assert!(error.unwrap().contains("usage limit"));
     assert_eq!(step_finished(&events, 0).0, RunStepStatus::Failed);
     assert!(
         notices(&events, 0)
             .iter()
-            .any(|note| note.contains("Sign in to Claude"))
+            .any(|note| note.contains("usage limit"))
     );
 }
 
@@ -3256,4 +3257,193 @@ fn a_step_without_a_step_timeout_isnt_stopped_for_going_quiet() {
     let (status, error, ..) = run_finished(&events);
     assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
     assert_eq!(rec.cancels.load(Ordering::SeqCst), 0);
+}
+
+// ---- Agents found signed out (BRUK-117) -------------------------------------------------------
+
+/// A step whose turn finds its agent signed out holds the run at that step as needing sign-in,
+/// rather than failing it: what it used counts, nothing after it runs, and the earlier steps' work
+/// stays. Retry Step, once the agent is signed in again, runs the step again under the same
+/// number, and the run carries on from there.
+#[test]
+fn a_signed_out_turn_holds_its_run_as_needing_sign_in_and_retry_step_runs_it_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let prompts = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&prompts);
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            turn.send(AgentEvent::Usage(
+                UsageReport::new(UsageScope::Turn)
+                    .with_input_tokens(100)
+                    .with_cost_micros(10_000),
+            ));
+            Err(AgentError::AuthRequired {
+                message: "Authentication required".into(),
+            })
+        } else {
+            turn.send(AgentEvent::message("Shipped."));
+            turn.send(AgentEvent::MessageBoundary);
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        }
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let runtime_root = temp.path().join("rt");
+    let nodes = vec![
+        shell("build", "echo built"),
+        agent_step("work", None, "Ship {{ steps.build.output }}", &[]),
+        shell("after", "echo done > after.txt"),
+    ];
+    let req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
+
+    let mut view = WorkflowRunViewData::empty("repo", "Work");
+    let events = run_with(req, |_, event| {
+        apply_runner_event_to_view_data(&mut view, event, 500)
+    });
+    let (status, error, total_cost, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::NeedsSignIn, "{error:?}");
+    assert_eq!(error, None);
+    assert_eq!(started_steps(&events), [0, 1], "nothing after it ran");
+    assert!(!repo.join("after.txt").exists());
+    // It shows as needing sign-in, with what it used, and says why and what to do.
+    let (step_status, tokens, cost, _) = step_finished(&events, 1);
+    assert_eq!(step_status, RunStepStatus::NeedsSignIn);
+    assert_eq!((tokens, cost), (100, 10_000));
+    assert_eq!(total_cost, 10_000);
+    assert!(
+        notices(&events, 1).contains(
+            &"Claude isn't signed in, so this step stopped: Authentication required. Retry Step runs it again once it's signed in, and the steps before it keep their work."
+                .to_owned()
+        ),
+        "{:#?}",
+        notices(&events, 1)
+    );
+    // The run is held at the step, saying the agent was found signed out, to go on by running
+    // the step again.
+    let report = held(&events);
+    assert_eq!(report.state(), RunExecutionState::NeedsSignIn);
+    assert!(report.signed_out);
+    assert_eq!(report.quiet, None);
+    assert_eq!(
+        report.hold,
+        AgentHold {
+            needs_sign_in: true,
+            cause: "Claude isn't signed in".to_owned(),
+        }
+    );
+    assert_eq!(
+        report.before,
+        HeldStep {
+            index: 1,
+            title: "Step work".to_owned()
+        }
+    );
+    assert_eq!(report.blocked.step_id, "work");
+    let resume = report.resume.clone().expect("it can go on");
+    assert_eq!(resume.frames, [ResumeFrame::Steps { next: 1 }]);
+    assert_eq!(resume.next_step_index, 1);
+    assert_eq!(resume.total_cost_micros, 10_000);
+    assert!(!resume.template.step_outputs.contains_key("work.output"));
+    // The run view says so.
+    assert_eq!(view.execution_state, RunExecutionState::NeedsSignIn);
+    assert_eq!(view.steps[1].status, RunStepStatus::NeedsSignIn);
+    assert_eq!(view.status_pill_label(), "Needs sign-in · step 2 of 3");
+    assert_eq!(
+        view.subtitle,
+        "Needs sign-in at step 'Step work': Claude isn't signed in"
+    );
+
+    // Signed in again, Retry Step runs the step again, as step 2, with what the steps before it
+    // gave.
+    let mut req = module_request(&repo, nodes, runtime_root, modules(&host));
+    req.resume = Some(resume);
+    let events = run_with(req, |_, event| {
+        apply_runner_event_to_view_data(&mut view, event, 500)
+    });
+    let (status, error, total_cost, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert!(matches!(
+        events.first(),
+        Some(RunnerEvent::RunResumed { step_index: 1, .. })
+    ));
+    assert_eq!(started_steps(&events), [1, 2]);
+    assert_eq!(rec.prompt_texts(), ["Ship built", "Ship built"]);
+    assert_eq!(step_finished(&events, 1).0, RunStepStatus::Done);
+    // What the signed-out attempt used still counts.
+    assert_eq!(total_cost, 10_000);
+    assert!(repo.join("after.txt").exists());
+    assert_eq!(view.steps[1].status, RunStepStatus::Done);
+}
+
+/// A step whose session won't open because its agent is signed out is held the same way, before
+/// anything of it ran.
+#[test]
+fn a_session_that_wont_open_for_a_sign_in_holds_its_run_at_the_step() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let check: Arc<OpenCheck> = Arc::new(|_: &SessionStartRequest| {
+        Some(AgentError::AuthRequired {
+            message: "Claude signs in with Amazon Bedrock, but its AWS region isn't set".into(),
+        })
+    });
+    let (host, rec) = fake_host_opening(temp.path(), caps(), ends_well(), Some(check));
+    let req = module_request(
+        &repo,
+        vec![
+            agent_step("work", None, "Go", &[]),
+            shell("after", "echo done > after.txt"),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |_, _| {});
+    let (status, error, ..) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::NeedsSignIn, "{error:?}");
+    assert!(rec.prompt_texts().is_empty());
+    assert!(!repo.join("after.txt").exists());
+    assert_eq!(step_finished(&events, 0).0, RunStepStatus::NeedsSignIn);
+    assert!(
+        notices(&events, 0).iter().any(|note| note
+            .starts_with("Claude isn't signed in, so this step stopped: Claude signs in with Amazon Bedrock, but its AWS region isn't set.")),
+        "{:#?}",
+        notices(&events, 0)
+    );
+    let report = held(&events);
+    assert!(report.signed_out);
+    assert_eq!(report.before.index, 0);
+    assert_eq!(report.resume.expect("it can go on").next_step_index, 0);
+}
+
+/// Stop while a step's turn fails for a sign-in stops the run: nothing is held.
+#[test]
+fn a_stopped_run_whose_turn_finds_its_agent_signed_out_is_stopped() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.wait_for_stop(Duration::from_secs(20));
+        Err(AgentError::AuthRequired {
+            message: "Authentication required".into(),
+        })
+    });
+    let (host, _rec) = fake_host(temp.path(), caps(), script);
+    let req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |control, event| {
+        if matches!(event, RunnerEvent::StepStarted { .. }) {
+            control.stop();
+        }
+    });
+    assert_eq!(run_finished(&events).0, RunExecutionState::Stopped);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RunnerEvent::RunHeld { .. }))
+    );
 }

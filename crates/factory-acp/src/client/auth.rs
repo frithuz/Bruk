@@ -280,7 +280,7 @@ impl AcpAuthStatus {
                 shared_machine_wide: false,
                 linked_login: false,
             },
-            AcpAuthState::Unauthenticated => AuthStatus::SignedOut { methods },
+            AcpAuthState::Unauthenticated => AuthStatus::signed_out(methods),
             AcpAuthState::Unknown => AuthStatus::Unknown {
                 reason: "the agent didn't say whether it is signed in".to_owned(),
                 methods,
@@ -994,7 +994,7 @@ mod tests {
         )];
         assert_eq!(
             status.to_auth_status(methods.clone()),
-            AuthStatus::SignedOut { methods }
+            AuthStatus::signed_out(methods)
         );
     }
 
