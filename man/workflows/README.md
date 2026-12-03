@@ -12,30 +12,36 @@ checkout.
 ## Agent steps
 
 Each agent step opens one session with its agent, in the run's working directory, with the step's
-instructions and sandbox mode, the repository's instructions as the step's Bruk agent says, and
-only the [MCP servers](../agents/mcp-servers.md) its `mcp:` lists allow. Bruk answers the agent's
-permission requests from the step's sandbox mode and the project's network policy (see
-[Network access and sandbox escapes](../agents/network-and-sandbox.md)), and checks that a
-read-only step changed nothing. A step whose agent declares subagents can hand them work, each in
-a session of its own; the step's transcript shows what each did, and the step inspector what each
-used (see [Subagents](../agents/subagents.md)).
+instructions and sandbox mode, and the repository's instructions as the step's Bruk agent says
+(Antigravity loads its own `AGENTS.md` and `GEMINI.md` whatever it says; see
+[Definitions](../projects/definitions.md#agents)). It gets the project's
+[MCP servers](../agents/mcp-servers.md) that its agent's and its own `mcp:` lists allow (all of
+them when neither names any), less those the agent's tool lists rule out; a read-only step gets
+only the servers those lists name. Bruk answers the agent's permission requests from the step's
+sandbox mode and the project's network policy (see
+[Network access and sandbox escapes](../agents/network-and-sandbox.md)). For an agent that doesn't
+keep a read-only step read-only itself (Antigravity), Bruk checks the workspace after the turn,
+puts back what changed and fails the step, saying so. A step whose agent declares subagents can
+hand them work, each in a session of its own; the step's transcript shows what each did, and the
+step inspector what each used (see [Subagents](../agents/subagents.md)).
 
-**Stop** cancels the step's turn, ending its subagents first. Steering a run reaches the running turn when the agent can take
-it, and otherwise goes with the next step's prompt.
+**Stop** cancels the step's turn, ending its subagents first. Steering a run reaches the running
+turn when the agent can take it, and otherwise goes with the next agent step's prompt.
 
 A step whose agent sends nothing (no reply, thought, tool call, plan or usage report) for the
-project's **Step timeout** (Project Settings › Agents & limits, 30 minutes unless changed) is
-stopped as Stop would stop it. Time a question waits for you in the Inbox doesn't count, and what
-the step's subagents do counts as the step's own, so a step waiting on a subagent that works isn't
-stopped. The step shows as **Timed out**, with what it used counted, and the run waits at that step
-as **Timed out**, keeping the earlier steps' work: **Retry Step** runs the step again, and **Stop
-Run** ends the run (see [Held runs](held-runs.md#timed-out-runs)).
+project's **Step timeout** (Project Settings › Agents & limits: 5 to 120 minutes, 30 unless
+changed) is stopped as Stop would stop it. Time a question waits for you in the Inbox doesn't
+count, and what the step's subagents do counts as the step's own, so a step waiting on a subagent
+that works isn't stopped. The step shows as **Timed out**, with what it used counted, and the run
+waits at that step as **Timed out**, keeping the earlier steps' work: **Retry Step** runs the step
+again, and **Stop Run** ends the run (see [Held runs](held-runs.md#timed-out-runs)).
 
-An agent step's `stdout` is the agent's reply text, and its `exit_code` is 0, or 1 when the step
-failed.
+An agent step's `output` and `stdout` are the agent's reply text, its `stderr` says why it failed,
+and its `exit_code` is 0, or 1 when the step failed. A failed step fails the run, except in a loop,
+whose exit conditions judge it.
 
 A step whose agent couldn't start an MCP server the step needs (or any server, when that keeps the
-session from starting, or holds it up) waits for you, with a way to start it again without each
-server or without all of them, and **Stop Run**. A step whose session didn't open in time, with no
-server to blame, waits with **Try Again** and **Stop Run** (see
-[MCP servers](../agents/mcp-servers.md)).
+session from starting, or holds it up) waits for you, with **Start Without It** (or **Start Without
+'<server>'** for each server, and **Start Without All of Them**) and **Stop Run**. A step whose
+session didn't open in time, with no server to blame, waits with **Try Again** and **Stop Run**
+(see [MCP servers](../agents/mcp-servers.md)).

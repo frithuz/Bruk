@@ -1,31 +1,40 @@
 # Managing modules
 
-Preferences › Modules lists the modules Bruk loaded, and those that didn't load with the reason,
-each with its version, description, author and license, the capabilities it asks for and what it
-contributes: its agents, settings pane, definitions, issue sources, step types, commands (with the
-shortcut Bruk kept for each), where its menu, toolbar and status bar items go, and its views.
+Preferences › Modules (**Bruk › Modules…**, or the Modules tab of **Bruk › Settings…**) lists the
+modules Bruk loaded, and those that didn't load with the reason. Each shows its version, id, the
+module API it was built against, description, author, license and website, the capabilities it
+asks for (*Asks for*) and what it contributes: its agents, settings pane, definitions, issue
+sources, step types, commands (with the shortcut Bruk kept for each), where its menu, toolbar and
+status bar items go, its views and where they show.
 
 ## Turning a module off
 
 Any module can be turned off there and on again. A module that is off isn't started at launch and
 contributes nothing:
 
-- its agents' pages and rows say it's off, chats with one of its agents are frozen, and runs with a
-  step ahead that uses one stop before that step until it's back on (see
-  [Held runs](../workflows/held-runs.md));
-- its definitions leave every project's catalog, and its step types, commands and items leave the
-  window.
+- its agents leave Settings › Providers, Project Settings › Providers and a new chat's agent
+  picker (they stay added, and come back when it's on again), and chats with one of its agents
+  are frozen;
+- a new run of a workflow with a step that uses one of its agents doesn't start, and a run already
+  going whose steps ahead use one stops before its next step, held until you resume it once the
+  module is back on (see [Held runs](../workflows/held-runs.md));
+- its definitions leave every project's catalog, its issue sources leave Project Settings (a
+  project that uses one says the module is off), and its step types, commands, items and views
+  leave the window.
 
-Turning a module off is refused while one of its agents has a session open or is installing or
-signing in, or while it is running a step, a sync or a command. The choice is kept in the Bruk
-folder, and the module's settings are kept either way.
+Turning a module off is refused while one of its agents has a session open or is opening one,
+installing or signing in, or while it is running a step, a sync or another call to its issue
+source, a command, a view or a settings pane action. Turning one on that fails leaves it off, saying
+why. The choice is kept in the Bruk folder, and the module's settings are kept either way.
 
 ## Settings
 
-A module's settings pane shows under it in Preferences › Modules. The module checks what you enter
-before Bruk saves it. A secret picker on a settings pane (or on an agent's page) lists the app's
-"Agent and steps" secrets and GitHub tokens by name; the module gets the one you pick through Bruk,
-which removes its value from everything the module says from then on.
+A module's settings pane shows under it in Preferences › Modules while the module is on. Bruk saves
+each change once it fits its field and the module has checked it; what's wrong shows under the
+field. A secret picker (on a settings pane, an agent's page, an issue source's settings or a module
+step's form) lists the app's "Agent and steps" secrets and GitHub tokens by name, with **Manage
+Secrets…** to add one; the module gets the one you pick through Bruk, which removes its value from
+everything the module says from then on.
 
 ## What modules add
 
@@ -35,8 +44,8 @@ which removes its value from everything the module says from then on.
   modules > built-in`), so a name the repository also uses means the repository's, and
   `<module id>/<name>` reaches the module's. They show with the module's badge ("Module · Review
   Kit") on the Workflows page, in the Workflow Editor's palette and wherever agents are picked.
-- **Issue sources** are the choices under Project Settings › Issues & intake (see
-  [Issues and intake](../projects/issues.md)).
+- **Issue sources** are the choices under Project Settings › Issues & intake, each card naming its
+  module ("Module · GitHub") (see [Issues and intake](../projects/issues.md)).
 - **Workflow step types** join the Workflow Editor's palette under *From modules* (see
   [Module steps](../workflows/module-steps.md)).
 - **Commands** are in the command palette (⌘K), which opens from every page and lists Bruk's own
@@ -48,17 +57,17 @@ which removes its value from everything the module says from then on.
   shows in the status line.
 - **Menu items** go in the *From modules* group at the bottom of the View, Project, Workflow and Run
   menus, dimmed where they don't apply. **Toolbar items**, a button or a button opening a menu of
-  commands, go at the trailing end of the header toolbar and the Workflow Editor's, with the
-  module's badge and a tooltip naming it. **Status bar items**, a short text and optional icon,
-  go in the footer bar, which shows on every page while a module has an item there; pressing one
-  runs a command or opens one of the module's views above it.
+  commands, go at the trailing end of the header toolbar and the Workflow Editor's where they apply,
+  with the module's badge and a tooltip naming it. **Status bar items**, a short text and optional
+  icon, go in the footer bar where they apply, and the footer bar shows on every page while a
+  module has one there; pressing one runs a command or opens one of the module's views above it.
 - **Views** are drawn by Bruk with its own controls, in a card with the module's badge: in a status
   bar item's popover, in foldable sidebar sections under Projects for the selected project, in run
   view tabs beside Output and Diff (which the command palette and the View menu's *From modules*
   group switch to too), and in step inspector panels below Bruk's own sections in the run view and
   the Workflow Editor. A view that fails shows its error and *Try Again* in its card, without
   touching the rest of the window. A view is drawn again when it opens, when the selected project,
-  page, run or step changes, and when its module asks.
+  page, run, the run's state or the selected step changes, and when its module asks.
 
 A module with the `workspace_read` capability can read the selected project, the run open in the run
 view, its selected step, a step's output and the run's changes, with secrets removed.

@@ -13,30 +13,45 @@ the same way.
 When an agent reports tokens but no cost (Codex, Antigravity), Bruk works the cost out from its
 price list, the list prices per million tokens of the Codex and Gemini models, and marks it an
 estimate; so does a module step that reports tokens without a cost. A step on a model the list
-doesn't have says so in its transcript, and its cost is left out of the run's total rather than
-counted as zero.
+doesn't have says so in its transcript ("Codex reported no cost for this step and Bruk has no price
+for …, so the run's cost leaves it out"): its tokens count, and the run's total and budget leave
+its cost out. A chat turn on such a model counts as $0 without saying so.
 
 ## Per-run budget
 
-Once an agent step, or a module step that reports a cost, brings a run's cost to the project's
-per-run budget, the run waits at a budget gate ("Budget reached ($6.12 of $5.00)", in the Inbox and
-on the step) when Project Settings' "Pause run when per-run budget reaches 100%" is on, or the run's
-Budget Guard checkbox says so for that run. Approving lets it carry on without asking again, and
-anything else (Stop Run included) stops it. With waiting off, the run goes on and its Budget Guard
-shows it over the budget.
+Each project has a per-run budget (Project Settings › Agents & limits › **Per-run budget limit**,
+$5.00 unless changed). Once an agent step, or a module step that reports a cost, brings a run's
+cost to it, the run waits at a budget gate ("Budget reached ($6.12 of $5.00)", in the Inbox and on
+the step) when the run's Budget Guard has **Pause the run if the budget is reached** ticked. A run
+starts with it ticked when Project Settings' "Pause run when per-run budget reaches 100%" is on, as
+it is unless changed, and unticking or ticking it changes only that run. Approving lets it carry on
+without asking again, and anything else (Stop Run included) stops it. With waiting off, the run
+goes on and its Budget Guard shows it over the budget.
+
+Estimates count toward the budget the same as billed costs. A total that includes one is shown
+with a `~` on the gate and in the Budget Guard, which adds "~ Includes costs worked out from list
+prices rather than billed."
 
 The budget is checked when a step ends, not while it runs, so one long step can go past it by
 whatever that step spends. The step timeout (Project Settings › Agents & limits) stops only a step
-that goes quiet, not one that keeps working. A step that timed out counts what it used, and the
-budget is checked once **Retry Step** has run it to its end.
+that goes quiet, not one that keeps working. A step held as Timed out or Needs sign-in (see
+[Held runs](../workflows/held-runs.md)) counts what it used, and the budget is checked once
+**Retry Step** has run it to its end.
 
 ## The Dashboard
 
 Every token and cent a chat uses is recorded per turn and counted on the **Dashboard** next to
 workflow runs, even after the chat is deleted, together with whether the cost was worked out
-from list prices rather than billed. Such estimates (a Claude subscription's usage at API rates,
-Claude through Amazon Bedrock or Google Vertex AI, or Bruk's price list for Codex and Antigravity) are shown with a `~` in the chat's header, the
-run's Budget Guard and the Dashboard, whose "billed" figure leaves them out.
+from list prices rather than billed. Such estimates (Claude's costs on any sign-in but an
+Anthropic Console account or an API key, such as a subscription's usage at API rates or Claude
+through Amazon Bedrock or Google Vertex AI, and Bruk's price list for Codex and Antigravity) are
+shown with a `~` in the chat's header, the run's Budget Guard and the Dashboard, whose
+**Estimated cost** counts them and whose "billed" figure leaves them out.
+
+The Dashboard's cards are **Issues resolved**, **Pull requests merged**, **Runs**, **Tokens used**,
+**Estimated cost** (at API rates, with what was billed under it) and **Agent working time**; below
+them come tokens per day, by project and by provider, the projects worked on, the runs and chats
+that used the most tokens, how long agents waited on you, and suggestions under **Worth a look**.
 
 The Dashboard shows one week (Monday to Sunday) or one month at a time by the local calendar,
 back to the first recorded run or chat: a run counts in the period it started in, and a chat turn

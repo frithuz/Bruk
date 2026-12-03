@@ -12,12 +12,15 @@ How to use Bruk, and how to build on its module API.
 | [Workflows](workflows/README.md) | Agent steps, [module steps](workflows/module-steps.md), [held runs](workflows/held-runs.md) |
 | [Costs and budgets](costs/README.md) | Tokens, cost estimates, per-run budgets and the Dashboard |
 | [Modules](modules/managing.md) | Turning modules on and off, and what they add to the window |
-| [Troubleshooting](troubleshooting/logging.md) | Reading Bruk's system logs |
+| [Troubleshooting](troubleshooting/README.md) | Reading Bruk's [system logs](troubleshooting/logging.md) |
+
+Settings › … and Preferences › … name the same window, which **Bruk › Settings…** (⌘,) opens; the
+app's messages use both names, and so does this manual.
 
 ## Building on Bruk
 
 | Area | What's in it |
 | --- | --- |
-| [Writing a module](modules/README.md) | The module API: the crate, manifest, host services, agent providers, settings panes, definitions, issue sources, step types, commands, views and testing |
+| [Writing a module](modules/README.md) | The module API: [the crate](modules/crate.md), [the manifest](modules/manifest.md), [loading](modules/loading.md), [host services](modules/host-services.md), [agent providers](modules/agent-providers/README.md) ([status and installing](modules/agent-providers/installing.md), [signing in](modules/agent-providers/signing-in.md), [settings](modules/agent-providers/settings.md), [sessions](modules/agent-providers/sessions.md)), [settings panes](modules/settings-panes.md), [definitions](modules/definitions.md), [issue sources](modules/issue-sources.md), [step types](modules/step-types.md), [commands and window chrome](modules/commands.md), [views](modules/views.md), [testing](modules/testing.md), [compatibility](modules/compatibility.md) and [what Bruk does for every module](modules/host-guarantees.md) |
 
 Documentation for working on Bruk itself is in [`docs/`](../docs/README.md).

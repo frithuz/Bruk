@@ -5,9 +5,11 @@ standalone ACP server (not the `agy` CLI).
 
 ## Signing in
 
+It signs in with a Google login, whose page Bruk opens in your browser, with Gemini Enterprise or
+with Agent Platform; the last two need the Google Cloud project and location on its settings page.
 Its sign-in is kept machine-wide in the keychain, shared with other apps that run this server (but
-not with the `agy` CLI). After you sign in, Bruk keeps the sign-in method in the server's settings,
-with the Google Cloud project and location for Gemini Enterprise and Agent Platform.
+not with the `agy` CLI), so signing out here signs them out too. After you sign in, Bruk keeps the
+sign-in method in the server's settings, with the project and location.
 
 The server can't report whether it's signed in, and nothing short of a prompt proves its login (a
 later server that can report it is believed). So while a sign-in method is kept, its status is
@@ -28,17 +30,24 @@ in as untrusted, so a repository's own hooks never run. Each session gets the pr
 `.agents/mcp_config.json`), and runs in the server's `default` mode for read-only and workspace write,
 or `yolo` for full access, never `auto_edit`. The model and thinking level are set for each session.
 
+The server reads the repository's `AGENTS.md` and `GEMINI.md` itself, whatever the step's or chat's
+Bruk agent says: Bruk can't keep them out, and a session whose Bruk agent leaves the repository's
+instructions out says it has them anyway.
+
 Each session writes `skills/system/run-workflow/SKILL.md` where it works. It is hidden from git in
-worktrees, and Bruk warns before a run in your own checkout. Antigravity's harness also writes
+worktrees. In your own checkout it would show up as a new file, so a step or chat turn there doesn't
+start: it stops with a warning saying so. Antigravity's harness also writes
 `~/.gemini/antigravity/bin/`.
 
 ## Sandbox
 
-Antigravity has no read-only mode or command sandbox. In read-only steps Bruk refuses its edits and
-commands and reverts whatever changed anyway. Every command it asks to run counts as leaving the
-sandbox, which the project's sandbox-escape policy decides in workspace-write steps: under the
+Antigravity has no read-only mode or command sandbox. In read-only steps and chats Bruk refuses its
+edits and commands, checks the workspace after each turn, puts back what changed anyway and fails
+the step or turn, naming the files. Every command it asks to run counts as leaving the sandbox,
+which the project's sandbox-escape policy decides in workspace-write steps and chats: under the
 default policy it can't run commands there, and its session says so when it starts (see
-[Network access and sandbox escapes](network-and-sandbox.md)). Its settings page says all of this.
+[Network access and sandbox escapes](network-and-sandbox.md)). A command you allow, and any command
+in full access, runs with your full access to this Mac. Its settings page says all of this.
 
 ## MCP servers
 

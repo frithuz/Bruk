@@ -3,14 +3,15 @@
 A view is something a module shows inside Bruk's window, written as data: a
 `views::ViewDocument`, a list of `views::ViewNode`s, which Bruk draws with its own controls. A
 module never draws anything itself and never depends on Bruk's UI, so its views look like the rest
-of Bruk (light and dark, Atkinson Hyperlegible, VoiceOver labels on every part) and carry Bruk's
-module badge.
+of Bruk (light and dark, the fonts chosen in Preferences › Appearance, Atkinson Hyperlegible unless
+changed, VoiceOver labels on every part) and carry Bruk's module badge.
 
-The manifest lists the module's views (`with_view(...)`), and the places that show them, all since
-API 0.3: a status bar item that opens one in a popover above it (`with_view(...)` on the item, in
-place of a command), and a section of the sidebar, a tab of the run view or a panel of the step
-inspector ([Where views show](#where-views-show)). `Module::view_provider` returns the
-`views::ViewProvider` that draws them, exactly when the manifest lists some:
+The manifest lists the module's views (`with_view(...)`, each titled with one line of at most 60
+characters), and the places that show them, all since API 0.3: a status bar item that opens one in a
+popover above it (`with_view(...)` on the item, in place of a command), and a section of the
+sidebar, a tab of the run view or a panel of the step inspector
+([Where views show](#where-views-show)). `Module::view_provider` returns the `views::ViewProvider`
+that draws them, exactly when the manifest lists some:
 
 ```rust
 use factory_module_api::{
@@ -102,23 +103,24 @@ impl ViewProvider for CoverageView {
 | `CodeBlock` | Text in the monospace font, as written | |
 | `Toggle` | A switch | Control. |
 | `Button` | A button: `Normal`, `Primary` or `Destructive` | Control. |
-| `Select` | A pop-up menu of options (`settings::SelectChoice`), showing the selected one | Control. |
+| `Select` | A pop-up menu of options (`settings::SelectChoice`), showing the selected one, or "Choose…" without one | Control. At most 100 options. |
 | `Divider` | A thin line | |
 
 Colors come from a `Tone` (`Neutral`, `Info`, `Success`, `Warning`, `Error`), never from the
 module: Bruk picks them for the window's appearance. `ViewDocument::validate` checks what Bruk
 checks before drawing a document: at most 400 nodes, texts no longer than 64 KiB, labels and titles
 present and on one line, every control with an `action_id` of its own (lowercase letters, digits,
-`.`, `-` and `_`), progress no further than its total, and every pop-up menu with options, each
-value once, showing one of them. A document that fails is shown as an error in the view's card.
+`.`, `-` and `_`), progress no further than its total, and every pop-up menu with 1 to 100
+options, each value once, showing one of them if it shows any. A document that fails is shown as an
+error in the view's card.
 
 ## Drawing a view
 
 Bruk calls `ViewProvider::render_view` from a worker thread, never the UI thread, while the module
 is on and counts as busy, each time the view is shown (each time its popover opens, its tab is
-chosen, its sidebar section is opened or its inspector panel appears), and again while it shows
-when what the window shows changes (the selected project, the page, the open run, its selected step
-or where it is, the step selected in the Workflow Editor) or when the module asks. The
+chosen, its sidebar section is opened or its inspector panel appears), and again while it shows when
+what the window shows changes (the selected project, the page, the open run, its state, its selected
+step or the step it's on, the step selected in the Workflow Editor) or when the module asks. The
 `ViewRequest` names the view and carries the `CommandContext` of the moment, as a command's does,
 with the selected step on the Workflow Run and Workflow Editor pages. Keep it quick: do slow work on
 a thread of the module's own and draw what it last found.

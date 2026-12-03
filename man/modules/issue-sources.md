@@ -5,8 +5,10 @@ work from. Each source is a choice under Project Settings › Issues & intake, w
 on its card. A project that picks it gets the source's settings page there, which Bruk draws from
 the `SettingsSchema` the source returns for that project and stores per project
 (`SettingsScope::Project`); the Work Queue then syncs the project's open issues from it, and the
-workflow steps *Comment on issue* and *Set issue status*, and the `agent-working` label, go
-through it to the run's issue. GitHub Issues is Bruk's own module source
+workflow steps *Comment on issue* and *Set issue status*, and the `agent-working` label (when the
+project adds it while a run is active), go through it to the run's issue. While the module is off,
+its sources leave Project Settings, a project that uses one says the module is turned off, and its
+syncs and issue steps fail saying so. GitHub Issues is Bruk's own module source
 (`crates/factory-module-github`).
 
 Implement `issues::IssueSourceProvider`, list its id in the manifest, and return it from
@@ -73,12 +75,13 @@ impl Module for BoardsModule {
 ```
 
 Source ids are unique across modules, as agent ids are: Bruk refuses a module whose source another
-module already provides, or whose manifest and `issue_sources` disagree. Every call gets the
-project in `IssueProject`: Bruk's id for it, its name and folder, its `origin` remote's URL (for
-settings to start from, as GitHub's repository does), and the values on the source's settings page
-for it, defaults filled in. A secret picker field lets people pick a token from Bruk's secrets; read
-it with `get_picked` when it's needed. A module with two sources shares one settings map per project
-between them, so their field ids must differ.
+module already provides, or whose manifest and `issue_sources` disagree. Bruk asks for each source's
+`descriptor` and `filter_qualifiers` once, when the module is turned on, so keep them constant.
+Every call gets the project in `IssueProject`: Bruk's id for it, its name and folder, its `origin`
+remote's URL (for settings to start from, as GitHub's repository does), and the values on the
+source's settings page for it, defaults filled in. A secret picker field lets people pick a token
+from Bruk's secrets; read it with `get_picked` when it's needed. A module with two sources shares
+one settings map per project between them, so their field ids must differ.
 
 | Method | Called for |
 |---|---|
@@ -86,24 +89,25 @@ between them, so their field ids must differ.
 | `test_and_sync` | *Test & Sync* on the settings page: say what's wrong with the settings, then list as `list_issues` does |
 | `list_issues` | The Work Queue's sync: the open issues that pass the project's intake filters |
 | `comment_on_issue` | *Comment on issue* steps |
-| `update_labels` | *Set issue status* steps' labels, and the `agent-working` label while a run works on an issue |
+| `update_labels` | *Set issue status* steps' labels, and the `agent-working` label while a run works on an issue, when the project adds it |
 | `set_status` | *Set issue status* steps' `status:`, in the tracker's own words (GitHub: `open`, `closed`, `not_planned`) |
 
 Bruk calls them from worker threads while the module is on, holding the module busy, so it can't
 be turned off under a sync. Errors are shown to people with the secrets the module read removed.
-An `Issue` has a number below `ISSUE_NUMBER_LIMIT` (Bruk calls it `#<number>`), a URL, labels,
-assignees, the author and milestone, comment count and dates, and `author_trusted`: whether
-whoever opened it has a say over the project. Projects can queue only trusted authors' issues,
-since anyone who can open an issue writes what the agent reads. Return `with_complete(false)` when
-the list stopped short of every match, and Bruk takes nothing out of the queue because the list
-lacks it.
+An `Issue` has a number below `ISSUE_NUMBER_LIMIT` (Bruk calls it `#<number>`, and leaves out an
+issue whose number isn't), a URL, labels, assignees, the author and milestone, comment count and
+dates, and `author_trusted`: whether whoever opened it has a say over the project. Projects can
+queue only trusted authors' issues, since anyone who can open an issue writes what the agent reads.
+Return `with_complete(false)` when the list stopped short of every match, and Bruk takes nothing out
+of the queue because the list lacks it.
 
 ## Filters
 
 Intake filters narrow what becomes work, and intake rules route issues to workflows; both are
 lists of `IssueFilterClause`s, with qualifiers from your `filter_qualifiers`, which the editors
-offer in that order. Bruk passes a project's filters to `list_issues`; apply the ones the tracker
-can and set `with_server_filtered(true)` when you did.
+offer in that order. Bruk passes a project's filters to `list_issues` and `test_and_sync`, leaving
+out any clause whose qualifier you don't offer; apply the ones the tracker can and set
+`with_server_filtered(true)` when you did.
 
 Bruk checks the *standard qualifiers* (`issues::standard`) on the issues you return, and evaluates
 intake rules with them: `label`, `assignee`, `author`, `milestone`, `mentions`, `no`,

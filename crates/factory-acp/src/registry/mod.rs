@@ -7,7 +7,9 @@
 //! that on a thread of its own: once when it starts, at launch, then periodically.
 //!
 //! The registry lists only each agent's latest version. Bruk reads it live rather than pinning
-//! versions in its own releases, so agents update as fast as their authors ship them.
+//! versions in its own releases, so a new version is on offer as soon as its authors publish it.
+//! Nothing updates by itself: the user updates an agent, or keeps the version it has, from the
+//! agent's page.
 
 mod client;
 mod refresher;

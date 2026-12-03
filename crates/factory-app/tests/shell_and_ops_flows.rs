@@ -551,6 +551,8 @@ fn inbox_view_renders_reference_layout_and_interactive_flows() {
             .shows("Changes package.json, package-lock.json")
     );
     assert!(app.screen().shows("Not in this step's allowed commands"));
+    // A request from one agent shows that agent's badge.
+    assert!(app.screen().matches("id:inbox-why-agent-badge").unwrap());
     assert!(app.screen().shows("Allow Once"));
     assert!(app.screen().shows("Allow for This Run"));
     assert!(app.screen().shows("Always Allow..."));

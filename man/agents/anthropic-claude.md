@@ -1,42 +1,55 @@
 # Claude
 
-The Claude module (`bruk.claude`) runs the ACP Registry's `claude-agent-acp`, which brings its own
-`claude`, so Claude Code needn't be installed.
+The Claude module (`bruk.claude`) runs the ACP Registry's `claude-acp` entry, the
+`claude-agent-acp` adapter, which brings its own `claude`, so Claude Code needn't be installed.
 
 ## Signing in
 
 Claude runs with a private config folder in its module's data folder, so its login is its own,
 apart from Claude Code's. It signs in:
 
-- with Claude's own browser login, which **Sign Out** signs out of;
+- with a Claude subscription or an Anthropic Console account, through Claude's own browser login;
 - with an Anthropic API key, kept in the Keychain;
 - through Amazon Bedrock or Google Vertex AI, with the region, AWS profile and Google Cloud project
-  on its settings page.
+  on its settings page, once you've signed in with the AWS CLI or
+  `gcloud auth application-default login`.
+
+Each sign-in replaces the one before it, a kept key included. **Sign Out** signs Claude's own login
+out and deletes a kept key; your Claude Code, AWS and Google logins aren't touched. With a key or a
+cloud sign-in, Claude starts with it in its environment (`ANTHROPIC_API_KEY`, `AWS_PROFILE` and
+the like), so commands it runs may be able to read it, as they can a project's secrets.
 
 The status says which sign-in is in use once Claude reports using it. A sign-in that can't work
-needs signing in, and the status says why: Amazon Bedrock without a region, Google Vertex AI without
-a project or region, or Claude reporting that it isn't signed in or uses another login than the one
-chosen. Runs wait and chats freeze until it's fixed, by setting what's missing or signing in again.
-An `apiKeyHelper` command,
-Microsoft Foundry and the cloud credential refresh commands aren't offered, as its settings page
-says.
+needs signing in: Amazon Bedrock without a region, Google Vertex AI without a project or region, or
+Claude reporting that it isn't signed in or uses another login than the one chosen. The agent's page
+says which; the run and chat banners only say that Claude isn't signed in. Until it's fixed, by
+setting what's missing or signing in again, runs are held and chats freeze (see
+[Held runs](../workflows/held-runs.md)). An `apiKeyHelper` command, Microsoft Foundry, a custom
+gateway and the cloud credential refresh commands aren't offered, as its settings page says.
 
 ## Settings
 
-Its settings page has the default model, effort, `fast` and `ultracode`, and how long Claude waits
-for an MCP server to start (`MCP_TIMEOUT`, 5 seconds unless changed). Opening a session waits that
-long plus 30 seconds when that's more than a minute (330 seconds for the page's longest, 300), so a
-server Claude may still be waiting for isn't blamed for holding the session up.
+Its settings page has the default model, effort, `fast` and `ultracode`, how long Claude waits
+for an MCP server to start (`MCP_TIMEOUT`, 5 seconds unless changed, from 1 second to 5 minutes),
+the Amazon Bedrock and Google Vertex AI settings, and the config folder where Bruk's Claude keeps
+its login, settings and transcripts. Opening a session waits that long plus 30 seconds when that's
+more than a minute (330 seconds for the page's longest, 300), so a server Claude may still be
+waiting for isn't blamed for holding the session up.
 
 ## Sessions
 
 Every session leaves out your `~/.claude` and the repository's Claude settings, hooks, `CLAUDE.md`
-and `.mcp.json`, and turns auto memory off. Bruk adds the repository's `CLAUDE.md` to the system
-prompt itself and gives the session the project's [MCP servers](mcp-servers.md).
+and `.mcp.json`, and turns auto memory off. Bruk adds the repository's `CLAUDE.md` (or
+`.claude/CLAUDE.md`) to the system prompt itself, unless the step's or chat's Bruk agent leaves it
+out, and gives the session the project's [MCP servers](mcp-servers.md).
 
 Claude's `auto` and `bypassPermissions` modes are turned off. Each session runs in `default` mode,
-or in `acceptEdits` with the command sandbox on for workspace write. The command sandbox asks before
-a command first reaches a host (see [Network access and sandbox escapes](network-and-sandbox.md)).
+or in `acceptEdits` with the command sandbox on for workspace write. Read-only sessions have no
+`Edit`, `Write` or `NotebookEdit`, and the command sandbox keeps their folders read-only; full
+access turns the command sandbox off. The command sandbox asks before a command first reaches a host
+(see [Network access and sandbox escapes](network-and-sandbox.md)). The first command Claude runs in
+it creates `~/.config/anthropic`, `/tmp/claude-host-<uid>` and `/tmp/cc-daemon-<uid>`, which stay
+empty.
 
 Claude can be steered: a message sent while it replies reaches the running turn.
 

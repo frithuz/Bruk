@@ -91,7 +91,8 @@ When Bruk gives a session tools of its own (subagents' start and wait tools, say
 carries `bruk_mcp_server`: an MCP server always named `bruk` (`BRUK_MCP_SERVER`), served by a
 small relay the agent starts over stdio. Its socket is in its arguments and the session's token in
 its environment (`BRUK_MCP_TOKEN`), which is a secret: Bruk redacts it, so don't log the entry
-yourself, and never put it on a command line or in a file. It isn't in `mcp_servers`.
+yourself, and never put it on a command line or in a file. It isn't in `mcp_servers`, and a
+server of the project's with that name is left out of the session, with a warning.
 
 Give it to the agent on every open (`session/new`, `session/load` and `session/resume`) the way the
 agent takes it, and keep the agent from asking about its calls where it can be told, since nobody
@@ -126,20 +127,23 @@ A child session never gets Bruk's own tools, so there's one level of subagents o
 
 `cancel` and `steer` are called from another thread while `prompt` runs; `cancel` asks the agent
 to stop the turn, and `prompt` then returns `StopReason::Cancelled`. `close` ends the session and
-everything it started. Besides Stop, the host cancels a turn that sends no event for the project's
-step timeout, so pass on what the agent reports as it works rather than holding it back.
+everything it started. Besides Stop, the host cancels a turn that sends no event or permission
+request for the project's step timeout (time a request waits for a person doesn't count, and what
+its subagents send counts as its own), and stops the session's processes if the turn hasn't ended
+5 s later, so pass on what the agent reports as it works rather than holding it back.
 
 Errors are `AgentError`s, and Bruk acts on the variant: `NotInstalled` offers the fix,
-`AuthRequired` holds the step's run at the step, or freezes the chat, until the agent is signed in
-(see [Signing in](signing-in.md#sign-in-errors)), `QuotaExceeded` says when to try again, and `McpServerFailed` with `blocks_session` offers to
-start again without that server. A session that didn't open in time while MCP servers were still
-starting is `McpServersStalled`, naming the servers the agent hadn't reported ready or failed: one
-alone is what holds the start up, and any of several may be, so Bruk offers to start again without
-each of them or without all of them. One that didn't open in time with every server reported is a
-plain `Timeout`, and Bruk offers to try again. An MCP server that fails without stopping the
-session is an `McpServerStatus` event with `McpServerState::Failed` instead; report
-`McpServerState::Ready` once a server starts, which clears the last error Bruk shows for it
-straight away and keeps it from being blamed for a session that doesn't open in time.
+`AuthRequired` holds the step's run at the step, or locks the chat as needing sign-in, until the
+agent is signed in (see [Signing in](signing-in.md#sign-in-errors)), `QuotaExceeded` says when to
+try again, and `McpServerFailed` with `blocks_session` offers to start again without that server. A
+session that didn't open in time while MCP servers were still starting is `McpServersStalled`,
+naming the servers the agent hadn't reported ready or failed: one alone is what holds the start up,
+and any of several may be, so Bruk offers to start again without each of them or without all of
+them. One that didn't open in time with every server reported is a plain `Timeout`, and Bruk offers
+to try again. An MCP server that fails without stopping the session is an `McpServerStatus` event
+with `McpServerState::Failed` instead; report `McpServerState::Ready` once a server starts, which
+clears the last error Bruk shows for it straight away and keeps it from being blamed for a session
+that doesn't open in time.
 
 ## Sessions over ACP
 
@@ -259,8 +263,8 @@ What the client does:
   it never answered counts too, and a failure notice naming several servers fails each of them.
   The open limit is `request_timeout` (60 s), or longer when the module sets
   `ClientOptions::mcp_start_timeout` to the longest its agent waits for one server to start: that
-  plus `mcp_start_margin` (30 s). Claude's module sets it from `MCP_TIMEOUT`, and Codex's to Codex's
-  own 10 s, which leaves Codex at a minute.
+  plus `mcp_start_margin` (30 s). Claude's module sets it from `MCP_TIMEOUT`, and Codex's to 10 s,
+  which leaves Codex at a minute.
   `classify_error` runs first for anything an agent words its own way.
 
 ## Sandbox modes

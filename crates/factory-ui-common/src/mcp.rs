@@ -242,11 +242,6 @@ fn project_file_card(mcp: &store::ProjectMcpView) -> View {
         // The banner above says what's wrong.
         ProjectMcpState::Invalid { .. } => {}
         ProjectMcpState::Loaded(config) => {
-            if config.file == ProjectMcpFile::RootMcpJson {
-                card = card.child(divider()).child(note_row(
-                    "Antigravity only reads .agents/mcp_config.json; move the servers there to use them with every provider.",
-                ));
-            }
             if config.servers.is_empty() && config.invalid.is_empty() {
                 card = card
                     .child(divider())

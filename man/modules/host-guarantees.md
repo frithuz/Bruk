@@ -10,22 +10,22 @@ modules from outside Bruk:
   control's action reaches the module only when the view people saw showed that control, enabled,
   with a value that fits it.
 
-- **Redaction.** Bruk removes secret values from every event, tool input and output, diff,
-  warning, error and log line a module sends, and from a workflow step's log, summary and
-  outputs (with the run's secrets live while the step runs), keeping separate streaming redactors for messages
-  and thoughts. A stream is flushed only at its own boundary (`MessageBoundary`,
-  `ThoughtBoundary`) and when the turn ends; usage, tool calls, plans and other metadata never
-  flush it, so a secret split across chunks never shows. Bruk stores the redacted reply, not the
-  chunks joined together. Text sent outside a turn, like a reopened session's replayed history,
-  is closed off once the session has opened and before each turn, so it shows right away and is
-  never stored as part of a turn's reply.
+- **Redaction.** Bruk removes secret values from every event, tool input and output, diff, warning,
+  error and log line a module sends, and from a workflow step's log, summary and outputs (with the
+  run's secrets live while the step runs), keeping separate streaming redactors for messages and
+  thoughts. A stream is flushed only at its own boundary (`MessageBoundary`, `ThoughtBoundary`) and
+  when the turn ends; usage, tool calls, plans and other metadata never flush it, so a secret split
+  across chunks never shows. Bruk stores the redacted reply, not the chunks joined together. Text
+  sent outside a turn, like a reopened session's replayed history, is closed off once the session
+  has opened and before each turn, so it shows right away and is never stored as part of a turn's
+  reply.
 - **Permission policy.** Bruk answers every permission request from the session's `SandboxMode`,
   its tool lists and the project's network policy, and only ever with an "allow once" or "reject
   once" option:
 
   | Mode | Allowed | Asked about | Refused |
   |---|---|---|---|
-  | Read-only | reads, searches, fetches, other tools | — | edits, deletes, moves, commands, `network_host` requests, `escapes_sandbox` requests |
+  | Read-only | reads, searches, fetches, other tools, the tools of the MCP servers the session started | — | edits, deletes, moves, commands, `network_host` requests, `escapes_sandbox` requests, a named tool of an MCP server the session didn't start |
   | Workspace write | the above, edits inside the working directory, sandboxed commands, `network_host` requests for the project's trusted hosts | other `network_host` requests and `escapes_sandbox` requests, when the project says to ask | edits elsewhere (or that name no file), and those requests when it doesn't (the default) |
   | Full access | everything | — | — |
 
@@ -36,26 +36,34 @@ modules from outside Bruk:
   only those. Each question has an id of its own, and an answer for one that no longer waits is
   ignored. A module's part is only to fill in `network_host`, `escapes_sandbox` and `tool_name`.
 
-  Every mode refuses `ToolKind::SwitchMode`, and whatever the tool lists rule out. Each refusal shows in the transcript as a `Warning`
-  event. For agents with `refusal_cancels_turn`, a turn that a refusal ended (rather than
-  Stop) is followed by a prompt telling the agent to carry on without it, up to three times before
-  the step fails. For agents that don't enforce read-only, the host notes the repository's state
-  when a read-only session opens, checks it after every turn, puts back what changed (keeping any
-  uncommitted work that was there before), and fails the step.
+  Every mode refuses `ToolKind::SwitchMode`, and whatever the tool lists rule out; the tools of an
+  MCP server the agent's or step's `mcp:` list names count as allowed, so only a deny rule keeps
+  them out. A call to a tool of Bruk's own MCP server (`bruk`), in a session Bruk serves it to, is
+  allowed in every mode before any of this, and nobody is asked. Every command of an agent whose
+  module leaves `supports_command_sandbox` off counts as a sandbox escape. Each refusal shows in the
+  transcript as a `Warning` event. For agents with `refusal_cancels_turn`, a turn that a refusal
+  ended (rather than Stop) is followed by a prompt telling the agent to carry on without it, up to
+  three times before the step fails. For agents that don't enforce read-only, the host notes the
+  repository's state when a read-only session opens, checks it after every turn, puts back what
+  changed (keeping any uncommitted work that was there before), and fails the step.
 - **Workspaces.** Paths in `WorkspaceSideEffects::git_exclude_paths` are added to an isolated
   worktree's `.git/info/exclude` before the agent starts. An agent with a
   `user_checkout_warning` doesn't start in someone's own checkout until they have seen it.
 - **Sessions.** The host fills in the MCP servers' `${VAR}`s from the session's environment and
-  leaves out servers the agent can't start (with a warning). Model, effort and other options a step
-  or chat doesn't set come from the agent's settings page, project values over global ones. An
-  effort the page's `reasoning_effort` choice doesn't offer moves to the nearest level it does,
-  with a warning. Stop
-  calls `AgentSession::cancel`, and if the turn hasn't ended after a grace period, the host stops
-  every process the module started with the session's environment; closing a session stops them
-  too. A turn that sends no event for the project's step timeout, not counting the time a
-  permission question waits for a person, and with the events of its subagents' sessions counting
-  as its own, is cancelled the same way, grace period and all. Send events as the turn goes, and
-  end a cancelled turn promptly with `StopReason::Cancelled` and what it used.
+  leaves out, each with a warning, servers the agent can't start, a server named `bruk` (the name of
+  Bruk's own), and in a read-only session the servers neither the agent nor the step names. A
+  session Bruk gives tools of its own (subagents' start and wait tools) gets Bruk's own MCP server
+  (see [Bruk's own MCP server](agent-providers/sessions.md#bruks-own-mcp-server)), or starts without
+  those tools, with a warning, when the agent can't start stdio servers. Model, effort and other
+  options a step or chat doesn't set come from the agent's settings page, project values over global
+  ones. An effort the page's `reasoning_effort` choice doesn't offer moves to the nearest level it
+  does, with a warning. Stop calls `AgentSession::cancel`, and if the turn hasn't ended after a
+  grace period (5 s), the host stops every process the module started with the session's
+  environment; closing a session stops them too. A turn that sends no event for the project's step
+  timeout, not counting the time a permission question waits for a person, and with the events of
+  its subagents' sessions counting as its own, is cancelled the same way, grace period and all. Send
+  events as the turn goes, and end a cancelled turn promptly with `StopReason::Cancelled` and what
+  it used.
 - **Process containment.** Every process a module starts runs in its own process group and
   session, and is stopped on Stop, at its deadline, and when Bruk quits. Its environment is built
   from scratch: `MINIMAL_ENV_VARS` and the module's own variables, plus, for
@@ -74,46 +82,49 @@ modules from outside Bruk:
 None of this can be turned off from a module, so a module can't skip it.
 
 Bruk's built-in modules are listed in `factory_modules::builtin_modules`. Every build loads them,
-and every agent runs through its module. The runner opens one session per workflow step: the step's working directory, sandbox mode and instructions (in
-`system_instructions`; the prompt is the step's task), `include_repo_instructions` from the
-agent definition, and only the MCP servers the step's `mcp:` lists allow. It cancels the turn
-on Stop, sends steering notes with `AgentSession::steer` when `supports_steering` is set (and
-into the next step's prompt otherwise), shows `Warning` events, finished tool calls and their
-diffs in the step's transcript, and counts the turn's `UsageReport`, follow-up prompts after a
-refusal included, as the step's tokens and cost, keeping `cost_is_estimate` (a cost the host
-estimated from its price list is one too). Report a server
-that fails to start with `McpServerStatus` (or `AgentError::McpServerFailed`): a server the
-step names, or one with `blocks_session`, stops the step's turn (or keeps it from being
-prompted), as do the servers of an `AgentError::McpServersStalled`, and the step waits for the
-user, who can start it again in a new session without each of those servers or without all of
-them (Start Without It) or stop the run. A session that timed out while opening
-(`AgentError::Timeout`) with no server to blame waits for the user to try again (Try Again).
-A step whose turn the host cancelled for going quiet shows as timed out and holds its run at that
-step, to run it again in a new session (Retry Step) or stop. A step whose session or turn fails
-with `AgentError::AuthRequired` shows as needing sign-in and holds its run at that step the same
-way, and Bruk checks the agent again at once. The tokens of every session the step opened count
-toward it.
+and every agent runs through its module. The runner opens one session per workflow step: the step's
+working directory, sandbox mode and instructions (in `system_instructions`; the prompt is the step's
+task), `include_repo_instructions` from the agent definition, and the project's MCP servers that the
+agent's and the step's `mcp:` lists name (every enabled one when neither names any), less those the
+agent's tool allow list doesn't mention and nothing names. It cancels the turn on Stop, sends
+steering notes with `AgentSession::steer` when `supports_steering` is set (and into the next step's
+prompt otherwise), shows `Warning` events, finished tool calls and their diffs in the step's
+transcript, and counts the turn's `UsageReport`, follow-up prompts after a refusal included, as the
+step's tokens and cost, keeping `cost_is_estimate` (a cost the host estimated from its price list is
+one too). When the step's agent declares subagents, each runs in a child session of its own on the
+same agent, never in a wider mode than the step's, and Stop ends them before the step's own turn.
+Report a server that fails to start with `McpServerStatus` (or `AgentError::McpServerFailed`): a
+server the step names, or one with `blocks_session`, stops the step's turn (or keeps it from being
+prompted), as do the servers of an `AgentError::McpServersStalled`, and the step waits for the user,
+who can start it again in a new session without that server (Start Without It), or, when there are
+several, without one of them (Start Without '…', a button for each) or all of them (Start Without
+All of Them), or stop the run (Stop Run). A session that timed out while opening
+(`AgentError::Timeout`) with no server to blame waits for the user to try again (Try Again). A step
+whose turn the host cancelled for going quiet shows as timed out and holds its run at that step, to
+run it again in a new session (Retry Step) or stop. A step whose session or turn fails with
+`AgentError::AuthRequired` shows as needing sign-in and holds its run at that step the same way, and
+Bruk checks the agent again at once. The tokens of every session the step opened count toward it.
 
 Chats work the same way, one session per message: a new session for a chat's first message, and
-after that the chat's own session reopened with `resume_session_id` and `replay_history: false`,
-so keep sessions loadable (`supports_session_load`) and apply `model`, `reasoning_effort` and the
-sandbox mode again on every reopen. The prompt is the user's message with every attachment
-listed by path, then one part for each attachment: `PromptContent::Image` for an image up to
-3.75 MB when `prompt.images` is set, `PromptContent::EmbeddedResource` with a text file's
-contents (up to 64 KB, under its `file_uri`) when `prompt.embedded_resources` is set, and
-`PromptContent::File` for anything else; the attachments folder comes in `additional_dirs` when
-`prompt.additional_directories` is set. Messages the user
-sends while a reply runs go to `AgentSession::steer` when `supports_steering` is set, and
-otherwise make the chat's next message. The chat's context window comes from your `UsageReport`s
-(`context_used_tokens` and `context_window_tokens`, during the turn or at its end), and its
-tokens, cost and `cost_is_estimate` from the turn's usage, so report them when
-`supports_context_window` and `supports_cost_reporting` say you do. Message and thought boundaries
-decide where the chat's transcript starts a new reply or reasoning block. Tool call ids need only
-be unique within a turn: the chat matches a call's updates within the turn that started it.
-An MCP server that stops a chat's turn fails it with a banner offering Start Without It, which
-leaves the server out of that chat's later sessions and sends the message again, and Start
-Without All of Them when several stopped it. A turn whose session timed out while opening, with
-no server to blame, fails with Try Again, which sends the message again. A turn the host cancelled
-for going quiet fails saying how long the agent sent nothing. A turn whose session or turn fails
-with `AgentError::AuthRequired` fails and freezes the chat as needing sign-in, and Bruk checks the
-agent again at once.
+after that the chat's own session reopened with `resume_session_id` and `replay_history: false`, so
+keep sessions loadable (`supports_session_load`) and apply `model`, `reasoning_effort` and the
+sandbox mode again on every reopen. The prompt is the user's message with every attachment listed by
+path, then one part for each attachment: `PromptContent::Image` for an image up to 3.75 MB when
+`prompt.images` is set, `PromptContent::EmbeddedResource` with a text file's contents (up to 64 KB,
+under its `file_uri`) when `prompt.embedded_resources` is set, and `PromptContent::File` for
+anything else; the attachments folder comes in `additional_dirs` when
+`prompt.additional_directories` is set. Messages the user sends while a reply runs go to
+`AgentSession::steer` when `supports_steering` is set, and otherwise make the chat's next message.
+The chat's context window comes from your `UsageReport`s (`context_used_tokens` and
+`context_window_tokens`, during the turn or at its end), and its tokens, cost and `cost_is_estimate`
+from the turn's usage, so report them when `supports_context_window` and `supports_cost_reporting`
+say you do. Message and thought boundaries decide where the chat's transcript starts a new reply or
+reasoning block. Tool call ids need only be unique within a turn: the chat matches a call's updates
+within the turn that started it. An MCP server that stops a chat's turn fails it with a banner
+offering Start Without It, which leaves the server out of that chat's later sessions and sends the
+message again, and Start Without All of Them when several stopped it; one that failed without
+stopping the reply gets Leave It Out, which only leaves it out of later sessions. A turn whose
+session timed out while opening, with no server to blame, fails with Try Again, which sends the
+message again. A turn the host cancelled for going quiet fails saying how long the agent sent
+nothing. A turn whose session or turn fails with `AgentError::AuthRequired` fails and freezes the
+chat as needing sign-in, and Bruk checks the agent again at once.

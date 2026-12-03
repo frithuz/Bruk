@@ -15,7 +15,7 @@ calls it through them, and in return Bruk gives it host services for everything 
 machine. Bruk's own agents (Claude, Codex and Antigravity) are written as modules this way, each in
 its own crate, and compiled into the app. Modules from outside Bruk will use the same API.
 
-This guide covers version 0.3 of the module API. It has ten contribution points:
+This guide covers version 0.3 of the module API. It has thirteen contribution points:
 
 - **agent providers** (`agent.provider`): an agent Bruk can install, sign in to, configure and run
   sessions with;
@@ -34,11 +34,13 @@ This guide covers version 0.3 of the module API. It has ten contribution points:
   `statusbar.item`): items in the *From modules* group of the `View`, `Project`, `Workflow` and
   `Run` menus, buttons at the trailing end of the window's header toolbar, and short texts in its
   footer bar, each running one of the module's commands, drawn by Bruk from the manifest;
-- **views**: declarative documents of texts, lists, metrics, tables, progress bars, badges,
-  callouts, Markdown, code and controls, which Bruk draws with its own controls where the module
-  puts them (a status bar item's popover), which can show what Bruk's window shows (the selected
-  project, the open run, its steps, output and changes), and which the module can have drawn again
-  when its state changes.
+- **views**, and the places they show besides a status bar item's popover (`sidebar.section`,
+  `run.tab`, `inspector.panel`): declarative documents of texts, lists, metrics, tables, progress
+  bars, badges, callouts, Markdown, code and controls, which Bruk draws with its own controls where
+  the module puts them (a status bar item's popover, a section under *Projects* in the sidebar, a
+  tab beside *Output* and *Diff* in the run view, or a card in the step inspector), which can show
+  what Bruk's window shows (the selected project, the open run, its steps, output and changes), and
+  which the module can have drawn again when its state changes.
 
 Most examples come from the agent modules. For complete modules with tests (an agent, a module
 with only a settings pane, one with only definitions, one with a workflow step type, and one with

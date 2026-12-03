@@ -87,14 +87,16 @@ Where each one shows:
 |---|---|---|
 | `command` | The command palette (⌘K, from any page), under *From modules* with the module's name, after Bruk's own commands. People find it by its title, description, keywords or the module's name. | Left out of the palette; its shortcut does nothing. |
 | `menu.item` | The *From modules* group at the bottom of the `View`, `Project`, `Workflow` or `Run` menu (`ModuleMenu`), with its command's shortcut. Modules can't add items anywhere else, and the group only shows when a module has items in it. | Dimmed, as Bruk's own items are. |
-| `toolbar.item` | A button at the trailing end of the window's header toolbar (and the Workflow Editor's), with an optional icon (`IconRef`), the module's badge, and a tooltip naming the module. It runs a command (`ToolbarItemContribution::button`) or opens a menu of them (`ToolbarItemContribution::menu`). | Hidden. |
-| `statusbar.item` | A short text (at most 40 characters, one line), with an optional icon, in the window's footer bar, which shows on every page while a module has an item there. Pressing it runs its command, if it has one, or opens its [view](views.md) in a popover above it. | Hidden. |
+| `toolbar.item` | A button at the trailing end of the window's header toolbar (and the Workflow Editor's), with an optional icon (`IconRef`), the module's badge, and a tooltip naming the module. It runs a command (`ToolbarItemContribution::button`) or opens a menu of them (`ToolbarItemContribution::menu`). | Hidden. Where only its command's `when` doesn't hold, it shows dimmed (a menu's entries each dim on their own, and the button once all of them have). |
+| `statusbar.item` | A short text (at most 40 characters, one line), with an optional icon, in the window's footer bar, which shows on every page while a module has an item there. Pressing it runs its command, if it has one, or opens its [view](views.md) in a popover above it. | Hidden. Where only its command's `when` doesn't hold, pressing it does nothing. |
 
 Every item runs one of the module's own commands, and `ModuleManifest::validate` refuses an item
 that names a command the module doesn't list, a menu that runs the same command twice, an id used
-twice, a missing or long title, or two of the module's commands asking for the same shortcut.
-Titles are at most 60 characters. Preferences › Modules lists a module's commands, with the
-shortcut Bruk kept for each, and where its items go.
+twice, a missing or long title or one of more than one line, a toolbar menu with nothing in it, an
+icon Bruk can't draw (a monogram of other than one or two letters, or an SVG that isn't SVG markup
+or is over 16 KiB), or two of the module's commands asking for the same shortcut. Titles are at most
+60 characters. Preferences › Modules lists a module's commands, with the shortcut Bruk kept for
+each, and where its items go.
 
 A status bar item can open one of the module's [views](views.md) in a popover above it instead of
 running a command (`with_view(...)`, with a view the module lists; never both). Its text is fixed
@@ -112,7 +114,7 @@ small expression, or built:
 | `has_selected_project` | A project is selected in the sidebar. |
 | `has_run` | The window shows a run. |
 | `view == "…"` | The window shows that page: `dashboard`, `inbox`, `machines`, `work_queue`, `workflows`, `workflow_editor`, `workflow_run`, `project_settings`, `register_project`, `chat` or `workspace` (`View`). |
-| `run_state == "…"` | The run the window shows is `running`, `paused`, `needs_approval`, `succeeded`, `failed` or `stopped`, or, since API 0.3, `frozen` or `needs_sign_in`: stopped before its next step because an agent or model a step ahead uses can't be reached, or needs signing in again (or at an agent step that found its agent signed out), or `timed_out`: stopped at an agent step whose agent sent nothing for the project's step timeout (`RunState`). Without a run, no `run_state == …` holds. |
+| `run_state == "…"` | The run the window shows is `running`, `paused`, `needs_approval`, `succeeded`, `failed` or `stopped`, or, since API 0.3, `frozen` or `needs_sign_in`: stopped before its next step because an agent or model a step ahead uses can't be reached, or because that agent needs signing in or installing again (`needs_sign_in`, also at an agent step that found its agent signed out), or `timed_out`: stopped at an agent step whose agent sent nothing for the project's step timeout (`RunState`). Without a run, no `run_state == …` holds. |
 
 Join them with `!`, `&&` and `||` (in that order of precedence) and parentheses, and compare with
 `==` or `!=`:
@@ -148,12 +150,13 @@ without it. A shortcut works only where its command's `when` holds.
 ## Running a command
 
 Bruk calls `CommandHandler::run_command` from a worker thread, never the UI thread, while the module
-is on and counts as busy (so it can't be turned off under the command), with a `CommandRequest`:
-the command's id, where it was chosen (`CommandSource`: the palette, its shortcut, a menu, the
-toolbar or the status bar) and the `CommandContext` of that moment (the page, the selected project
-and the run's state). While a command runs, choosing it again does nothing. `cancel` fires when Bruk
-quits.
+is on and counts as busy (so it can't be turned off under the command), with a `CommandRequest`: the
+command's id, where it was chosen (`CommandSource`: the palette, its shortcut, a menu, the toolbar
+or the status bar) and the `CommandContext` of that moment (the page, whether Bruk tracks a project,
+the selected project, the run's state and the selected step). While a command runs, choosing it
+again does nothing. `cancel` fires when Bruk quits.
 
 `CommandOutcome::with_message` says what the command did in Bruk's status line, and an error shows
 there too (`"Sync Deploy Status didn't finish: …"`). Bruk removes secrets from both. Bruk checks a
-command's `when` before running it, so it never runs where it doesn't apply.
+command's `when` before running it, so it never runs where it doesn't apply; the status line says
+it isn't available here instead.

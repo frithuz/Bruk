@@ -220,8 +220,8 @@ impl NpmAgentInstaller {
     }
 
     /// When installing again can work, after an install failed because a release was too new
-    /// (seconds since the Unix epoch). The module retries then; until it does, the version
-    /// already installed keeps running.
+    /// (seconds since the Unix epoch). Nothing retries by itself: the next install or update people
+    /// start after then can work, and until one does, the version already installed keeps running.
     pub fn retry_after_unix(&self) -> Option<u64> {
         lock(&self.activity)
             .failure

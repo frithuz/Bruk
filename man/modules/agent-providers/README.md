@@ -70,6 +70,8 @@ A few capabilities change what Bruk does:
   chat before the session opens (`uses SSE, which Codex doesn't support`), with the server's last
   error in Project Settings › MCP servers; only that server is left out, and a step or agent that
   names it stops and offers to start without it.
+- `supports_sign_out`, `supports_version_pinning` and `supports_rollback`: whether the agent's
+  page offers Sign Out, Keep This Version and going back to the version before the last update.
 - `side_effects.git_exclude_paths`: files the agent writes into the workspace, which Bruk adds to a
   worktree's `.git/info/exclude` so they don't show up as changes.
 - `side_effects.user_checkout_warning`: what to tell people before the agent runs in their own

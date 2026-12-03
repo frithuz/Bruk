@@ -701,7 +701,7 @@ fn pending_detail_surface(req: &AttentionRequest) -> impl IntoElement {
         );
     }
 
-    body = body.child(agent_why_callout(&req.agent, &req.why_text));
+    body = body.child(agent_why_callout(req.badge_agent(), &req.why_text));
 
     match &req.body {
         AttentionRequestBody::Permission(detail) => {
@@ -808,17 +808,19 @@ fn detail_header(req: &AttentionRequest) -> impl IntoElement {
         )
 }
 
-fn agent_why_callout(agent: &AgentProviderId, why_text: &str) -> impl IntoElement {
-    view()
+fn agent_why_callout(agent: Option<&AgentProviderId>, why_text: &str) -> impl IntoElement {
+    let mut callout = view()
         .px(px(14.0))
         .py(px(11.0))
         .rounded(px(9.0))
         .bg(palette::subtle_surface_bg())
         .flex_row()
         .items_center()
-        .gap(px(10.0))
-        .child(
+        .gap(px(10.0));
+    if let Some(agent) = agent {
+        callout = callout.child(
             view()
+                .test_id("inbox-why-agent-badge")
                 .w(px(22.0))
                 .h(px(22.0))
                 .flex_shrink_0()
@@ -834,26 +836,27 @@ fn agent_why_callout(agent: &AgentProviderId, why_text: &str) -> impl IntoElemen
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_secondary()),
                 ),
-        )
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_row()
-                .flex_wrap()
-                .gap(px(4.0))
-                .child(
-                    text("Why:")
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    text(why_text.to_owned())
-                        .text_size(px(12.5))
-                        .text_color(palette::text_secondary()),
-                ),
-        )
+        );
+    }
+    callout.child(
+        view()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_row()
+            .flex_wrap()
+            .gap(px(4.0))
+            .child(
+                text("Why:")
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_primary()),
+            )
+            .child(
+                text(why_text.to_owned())
+                    .text_size(px(12.5))
+                    .text_color(palette::text_secondary()),
+            ),
+    )
 }
 
 // --- Permission Detail ------------------------------------------------------------------

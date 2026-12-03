@@ -74,12 +74,13 @@ impl Module for ChatModule {
 }
 ```
 
-A step type's id only has to be unique within its module, since workflows name it with the
-module's id. Bruk asks for each type's descriptor and form once, when the module is turned on, and
-refuses the module when they don't hold up: the manifest and `step_handlers` disagree, a
-descriptor has no title, a badge that isn't one or two letters, or an input or output id that
-isn't one (lowercase letters, digits, `_` and `-`, starting with a letter), or the form has a field
-that isn't an input of its type. A module that is off contributes no step types; a workflow step
+A step type's id only has to be unique within its module, since workflows name it with the module's
+id. Bruk asks for each type's descriptor and form once, when the module is turned on, and refuses
+the module when they don't hold up: the manifest and `step_handlers` disagree, a descriptor has no
+title, a badge that isn't one or two letters, an input or output id that isn't one (up to 64
+lowercase letters, digits, `_` and `-`, starting with a letter) or that it lists twice, or an output
+Bruk records itself (see below), or the form has a field that isn't one of the type's inputs or
+doesn't give values of its type. A module that is off contributes no step types; a workflow step
 whose type isn't on fails when the run reaches it, saying which module it needs, and the step
 inspector says so too.
 
@@ -115,11 +116,11 @@ What the step returns becomes its outputs for the steps after it:
 | `steps.<step id>.<output>` | each output the descriptor declares, from the outcome's `outputs` |
 | `steps.<step id>.exit_code` | `0` when the step succeeded, `1` when it failed |
 
-Return `StepExecOutcome::failed(...)` when the step ran and its work failed (a check found
-problems, a service said no): the run fails, unless the step is in a loop, whose exit conditions
-decide whether to try again. Return `Err` when the step couldn't run at all. Outputs the
-descriptor doesn't declare are left out, with a warning in the step's log, and an output can't be
-named `output`, `exit_code`, `stdout` or `stderr`, which Bruk records itself.
+Return `StepExecOutcome::failed(...)` when the step ran and its work failed (a check found problems,
+a service said no): the run fails, unless the step is in a loop, whose exit conditions decide
+whether to try again. Return `Err` when the step couldn't run at all: the run fails, in a loop too.
+Outputs the descriptor doesn't declare are left out, with a warning in the step's log, and an output
+can't be named `output`, `exit_code`, `stdout` or `stderr`, which Bruk records itself.
 
 ## Running a step
 
@@ -130,12 +131,13 @@ shell step gets them. Pass the token to `ProcessEnvMode::Session` so a process g
 module holding them, or read them with `EnvironmentService` (`agent_env` needs
 `Capability::AgentEnvironment`). The token is good only during the call.
 
-Lines given to the `StepLogSink` show in the step's transcript, an error or a warning with its
-badge. Bruk removes the run's secrets, and any the module read, from every line, from the summary
-and outputs, and from the error, before anyone sees them or a later step reads them; it redacts each
-line on its own, so don't split a value across lines. The module counts as busy while a step runs,
-so it can't be turned off mid-step, and Stop fires the `CancelToken`: stop and return
-`ModuleError::Cancelled`.
+Lines given to the `StepLogSink` show in the step's transcript, an error or a warning with its badge
+(`ERR`, `WARN`), in one *Run* entry named after the step's `uses:`, which opens by itself when the
+step fails; Bruk keeps the first 120 lines. Bruk removes the run's secrets, and any the module read,
+from every line, from the summary and outputs, and from the error, before anyone sees them or a
+later step reads them; it redacts each line on its own, so don't split a value across lines. The
+module counts as busy while a step runs, so it can't be turned off mid-step, and Stop fires the
+`CancelToken`: stop and return `ModuleError::Cancelled`.
 
 ## Usage and cost
 
@@ -157,7 +159,7 @@ something brings the run to the project's per-run budget, waits there as it does
 step. Count each token once (cached tokens apart from the input, reasoning apart from the output),
 and leave `cost_micros` unset when the service doesn't say what the call cost: Bruk works it out
 from its price list for the model and marks it an estimate, and for a model the list doesn't have,
-says in the step's transcript that the run's cost leaves the step out. A failed outcome can carry
-usage too, since the tokens were spent; an `Err` can't. A report's `scope` and context window
-mean nothing for a step. The OpenRouter module reports each model call's tokens and the cost
-OpenRouter billed this way.
+or a report that names no model, says in the step's transcript that the run's cost leaves the step
+out. A failed outcome can carry usage too, since the tokens were spent; an `Err` can't. A report's
+`scope` and context window mean nothing for a step. The OpenRouter module reports each model call's
+tokens and the cost OpenRouter billed this way.

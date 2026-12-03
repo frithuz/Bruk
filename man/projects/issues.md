@@ -9,11 +9,28 @@ The Work Queue's sync, **Test & Sync**, the `agent-working` label and the *Comme
 *Set issue status* workflow steps (whose `status:` moves the issue, as `closed`) go through the
 project's source while its module is on, and the module can't be turned off in the middle of a sync.
 
-## Intake filters
+## Intake
 
-Intake filters and rules use the source's qualifiers. Bruk checks the standard ones (labels,
-assignees, author, milestone, text, comments, dates and search expressions of those) on the issues
-the source lists, and leaves the source's own (GitHub's `involves:`) to it.
+Project Settings › Issues & intake also decides which of the source's open issues become work, and
+which workflow each one runs:
+
+- **Search filters** narrow what becomes work. An issue that doesn't pass them, or (with **Only
+  queue issues from members and collaborators**, on unless turned off) whose author the source
+  doesn't trust, waits in Unmatched, where you can still queue it yourself.
+- **Intake rules**, in order: an issue runs the workflow of the first rule it matches, else the
+  **Fallback workflow**. One that matches no rule, with no fallback, waits in Unmatched. With no
+  rules and no fallback at all, every issue queues as Unassigned, for you to pick its workflow.
+- **Start matching work automatically** starts queued issues at each sync, until as many as **Runs
+  at once for this project** says (1 to 16, 2 unless changed; also under Agents & limits) are in
+  progress. Off, they wait in Ready for agents until you press **Start Now**, which starts one
+  whatever that limit says.
+- **Update the issue as work moves**: **Add the label agent-working while a run is active**, and
+  **Link the pull request so merging closes the issue**, which adds "Closes #N" to the pull request
+  a run opens (with a GitHub Issues source only).
+
+Filters and rules use the source's qualifiers. Bruk checks the standard ones (labels, assignees,
+author, milestone, mentions, missing fields, text, comments, dates and search expressions of those)
+on the issues the source lists, and leaves the source's own (GitHub's `involves:`) to it.
 
 ## GitHub Issues
 
@@ -21,9 +38,10 @@ The built-in GitHub Issues module (`bruk.github`) makes a repository's open issu
 Its settings, per project under Project Settings › Issues & intake, are:
 
 - **Repository**, filled in from the project's `origin`.
-- **Sign-in**: your own `gh`, found on your login shell's `PATH` and run with its prompts off, or a
-  personal access token picked from Bruk's secrets and sent to `api.github.com`, with no `gh`
-  needed.
+- **Sign in with**: **GitHub CLI (gh)**, your own `gh`, found on your login shell's `PATH` and run
+  with its prompts off, or a **Personal access token** picked from the GitHub tokens in
+  Preferences › Secrets and sent to `api.github.com`, with no `gh` needed. The token needs read and
+  write access to the repository's issues.
 
 A sync lists the repository's open issues, oldest first, or searches them when the project has
 intake filters (GitHub's search applies every one, `involves:` and the like included), up to 1000,
@@ -32,5 +50,4 @@ says they're the repository's owner, a member of its organization or a collabora
 
 A project's GitHub repository and sign-in from before GitHub Issues was a module became the GitHub
 module's settings for it on the first launch after the change. Pull requests keep using them, under
-Project Settings › General › Pull requests, and only a GitHub Issues source adds "Closes #N" to
-them.
+Project Settings › General › Pull requests.

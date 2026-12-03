@@ -9,13 +9,14 @@ use factory_module_api::{services::ProcessOutput, testing::TestHost};
 #[test]
 fn reports_the_installed_version() {
     let dir = tempfile::tempdir().unwrap();
-    let module = CodexModule;
+    let module = AcmeModule::new();
     // Grants exactly the capabilities in the manifest, as Bruk does.
     let host = TestHost::for_module(&module, dir.path());
-    host.process().stub("codex-acp", ["--version"], ProcessOutput::ok("0.40.0\n"));
+    // Acme's agent reads its version from `acme-agent --version`.
+    host.process().stub("acme-agent", ["--version"], ProcessOutput::ok("0.40.0\n"));
 
-    let codex = host.load(&module).unwrap().remove(0);
-    let status = codex.status(&host.context()).unwrap();
+    let agent = host.load(&module).unwrap().remove(0);
+    let status = agent.status(&host.context()).unwrap();
 
     assert_eq!(status.install.usable_version(), Some("0.40.0"));
 }
@@ -23,7 +24,9 @@ fn reports_the_installed_version() {
 
 `TestHost::load` loads the module as Bruk does (manifest, API version, `init`, and the providers,
 settings handler, definitions, issue sources, step types, command handler and view provider against
-the manifest, each step type's form against its descriptor). The fakes behind `host.context()`:
+the manifest, each step type's form against its descriptor). `TestHost::new` grants every
+capability; `for_module` and `with_capabilities` grant only those listed. The fakes behind
+`host.context()`:
 
 | Fake | What it does |
 |---|---|
@@ -42,7 +45,9 @@ reply) and answers permission requests with `allowing_once()` (as Bruk does in f
 still refuses a `SwitchMode`), the default refusal, or a policy of your own (`with_policy`).
 `RecordingAuthEvents` and `RecordingProgress` do the same for sign-in and installs.
 
-For a step type, `host.step_handlers(&module)` gives its handlers, checked as `load` checks them.
+For an issue source, `host.issue_sources(&module)` gives its providers, checked as `load` checks
+them. For a step type, `host.step_handlers(&module)` gives its handlers, checked as `load` checks
+them. Neither calls `init`, nor do `command_handler` and `view_provider` below.
 Make the step's environment with `host.environment().add_session(...)`, which returns its token,
 and pass a `RecordingStepLog` to keep what the step logs:
 
@@ -104,21 +109,19 @@ lists, once.
 For an agent that speaks ACP, `factory_acp::testing::FakeAcpAgent` is a process service whose every
 process is a fake agent speaking ACP v1 over in-memory pipes. Each turn runs a closure the test
 writes, which streams updates, asks for permission, switches modes by itself, waits for Stop or
-steering and ends with usage;
-sign-in can succeed at once, wait for `$/cancel_request`, go through a URL elicitation, print its
-URL on stderr (`AuthBehavior::prints_url`, or `prints_url_and_waits` for an abandoned browser),
-fail with an error, or run a fake terminal command (`TerminalLogin::waiting` for one that never
-finishes), and its `auth/status` can depend on the variables the process starts with
-(`with_status_for_env`, as Claude reports a key in its environment). Opening a session can report
-an MCP server connected (`with_ready_mcp_server`) or failed (`with_mcp_notice`), fail over one
-(`failing_mcp_server`), never answer while one hangs (`with_hanging_mcp_server`), or answer late
-(`with_slow_open`). With `starting_mcp_servers`,
-it starts the stdio MCP servers a session is given, from ACP `mcpServers` or from `mcp_servers` in a
-`CODEX_CONFIG` it was started with, as real processes, and a turn lists and calls their tools
-(`turn.mcp_server("bruk")`, then `tools()`, `call`, or `start_call` and `cancel`); closing the
-session closes their stdin, unless `leaving_mcp_servers_running` says otherwise. Agents from one
-`FakeAcpAgent` share who is signed in and the sessions they kept, so a session can be loaded or
-resumed in a new process:
+steering and ends with usage; sign-in can succeed at once, wait for `$/cancel_request`, go through a
+URL elicitation, print its URL on stderr (`AuthBehavior::prints_url`, or `prints_url_and_waits` for
+an abandoned browser), fail with an error, or run a fake terminal command (`TerminalLogin::waiting`
+for one that never finishes), and its `auth/status` can depend on the variables the process starts
+with (`with_status_for_env`, as Claude reports a key in its environment). Opening a session can
+report an MCP server connected (`with_ready_mcp_server`) or failed (`with_mcp_notice`), fail over
+one (`failing_mcp_server`), never answer while one hangs (`with_hanging_mcp_server`), or answer late
+(`with_slow_open`). With `starting_mcp_servers`, it starts the stdio MCP servers a session is given,
+from ACP `mcpServers` or from `mcp_servers` in a `CODEX_CONFIG` it was started with, as real
+processes, and a turn lists and calls their tools (`turn.mcp_server("bruk")`, then `tools()`,
+`call`, or `start_call` and `cancel`); closing the session closes their stdin, unless
+`leaving_mcp_servers_running` says otherwise. Agents from one `FakeAcpAgent` share who is signed in
+and the sessions they kept, so a session can be loaded or resumed in a new process:
 
 ```rust
 use factory_acp::testing::{FakeAcpAgent, FakeTurnEnd};
@@ -132,7 +135,7 @@ let agent = FakeAcpAgent::new().on_prompt(|turn| {
     }
 });
 // agent.services(...) puts it behind your other test services; agent.context() uses it alone.
-let connection = AcpConnection::spawn(&agent.context(), spec, options, Arc::new(Claude), &cancel)?;
+let connection = AcpConnection::spawn(&agent.context(), spec, options, Arc::new(StandardAdapter), &cancel)?;
 // ... then check what the client sent:
 assert_eq!(agent.received("session/cancel").len(), 1);
 ```

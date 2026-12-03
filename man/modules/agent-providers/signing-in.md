@@ -23,7 +23,7 @@ browser unless the agent already has: once per sign-in, and only `https` pages o
 this Mac (a login's callback page). Send `AuthEvent::open_url` when the agent only prints the URL
 (Antigravity), and `AuthEvent::already_opened_url` when its login opens the browser itself (Claude
 and Codex), so people don't get a second tab. Everything the sign-in shows, and its error, has the
-typed key and the project's secrets removed.
+typed key, and the secrets of every session running at the time, removed.
 
 Say where the login lives on `AuthStatus::SignedIn`, so the settings page can tell people what
 signing out does:
@@ -44,8 +44,9 @@ the `AgentError::AuthRequired` say where to sign in again.
 
 What Bruk does with the status:
 
-- `SignedOut` holds runs before the agent's steps, freezes its chats and holds back workflows
-  that use it, until it's signed in again.
+- `SignedOut` stops runs with a step of the agent ahead before their next step, locks its chats as
+  needing sign-in and holds back new runs of workflows that use it. The chats and workflows go on
+  once a check finds it signed in again; the runs wait for Resume.
 - `Unknown` holds nothing back, since the agent may well be signed in. Keep it for when it may be.
 - A login the module knows can't work (a cloud sign-in missing a setting, or the agent reporting
   another login than the one chosen) needs signing in, not `Unknown`: return
@@ -54,15 +55,15 @@ What Bruk does with the status:
 
 ## Sign-in errors
 
-A session that won't open, or a turn that fails, with `AgentError::AuthRequired` holds its
-workflow run at that step as needing sign-in (Retry Step runs the step again once the agent is
-signed in), or freezes its chat, and Bruk checks the agent again at once, counting it as signed out
-until the check answers, so its other chats, runs and held-back workflows follow straight away.
+A session that won't open, or a turn that fails, with `AgentError::AuthRequired` holds its workflow
+run at that step as needing sign-in (Retry Step runs the step again once the agent is signed in), or
+locks its chat as needing sign-in, and Bruk checks the agent again at once, counting it as signed
+out until the check answers, so its other chats, runs and held-back workflows follow straight away.
 So return `AuthRequired` only when the agent really isn't signed in: ACP's authentication error
-(`-32000`), which `factory_acp`'s client turns into it, or what the module itself knows means
-it (a cloud sign-in missing a setting, say). Never decide it from an error's wording: an MCP
-server's error the agent passes on can say "not logged in" or "please sign in" too, and
-`factory_acp` doesn't. An adapter that knows its agent's own sign-in errors can classify them in
+(`-32000`), which `factory_acp`'s client turns into it, or what the module itself knows means it (a
+cloud sign-in missing a setting, say). Never decide it from an error's wording: an MCP server's
+error the agent passes on can say "not logged in" or "please sign in" too, and `factory_acp`
+doesn't. An adapter that knows its agent's own sign-in errors can classify them in
 `AcpAdapter::classify_error`.
 
 ## Signing in over ACP
@@ -96,8 +97,8 @@ no methods without it) and `with_elicitation_url` (Codex's device code).
 
 | | Claude (`sign_in::claude`) | Codex (`sign_in::codex`) | Antigravity (`sign_in::antigravity`) |
 |---|---|---|---|
-| `methods` offers | the subscription and Console logins that have a terminal command | the user's own login when there's one to link (`USER_LOGIN`), then the device code, the browser and an API key | Google login, Gemini Enterprise and Agent Platform; not the API key |
-| Signing in | `sign_in_options`: the command's URLs are only shown | `prepare_private_sign_in` first, `sign_in_status` while the browser login waits, `sign_in_options` (the key in `_meta`); the adapter's `sign_in_output_events` and `classify_error` (port 1455 taken) come from here | the client's default: the URL on stderr is opened by Bruk |
+| `methods` offers | the subscription and Console logins that have a terminal command, then Bruk's own (`own_methods`): an Anthropic API key, which the module keeps in the Keychain, Amazon Bedrock and Google Vertex AI | the user's own login when there's one to link (`USER_LOGIN`), then the device code, the browser and an API key | Google login, Gemini Enterprise and Agent Platform; not the API key |
+| Signing in | `sign_in_options`: the command's URLs are only shown; Bruk's own methods start the adapter with the key or the cloud settings instead | `prepare_private_sign_in` first, `sign_in_status` while the browser login waits, `sign_in_options` (the key in `_meta`); the adapter's `sign_in_output_events` and `classify_error` (port 1455 taken) come from here | the client's default: the URL on stderr is opened by Bruk |
 | `auth_status` | Bruk's own login | `linked_login` for a linked login | `shared_machine_wide`; the server has no `auth/status`, so its module says signed out when its `settings.json` names no method (`auth.type`, which both the server and the module write after signing in), signed in when it names one and a turn has worked since launch or the last sign-in, and unknown before that, and forgets the method when a session finds the login gone (`-32000`) |
 | Signing out | `logout` | `sign_out`: the user's own login is only removed from the private home, never `logout` (it revokes the user's tokens with OpenAI), even after a token refresh replaced the link with a file; Bruk's own gets `logout` | `logout` |
 

@@ -26,7 +26,7 @@ fn settings_schema(&self, ctx: &ModuleContext) -> Result<SettingsSchema, ModuleE
                     options: self.known_models(),
                     allow_custom: true,
                 })
-                .with_default("gpt-5.3-codex")
+                .with_default("gpt-6.2-sol")
                 .with_session_option_key("model"),
             ),
         )
@@ -38,24 +38,29 @@ fn settings_schema(&self, ctx: &ModuleContext) -> Result<SettingsSchema, ModuleE
 }
 ```
 
-Bruk draws the agent's page in Preferences › Providers. Above the schema's sections it draws, from
-what `status` and the descriptor say, the installed version with *Check for Updates*, the update
-and, as the capabilities allow, *Keep This Version* (`pin_version`) and going back
-(`rollback_version`); before the first install, the `DownloadPreview` (what, from where, how big,
-under which license) and a *Download and Install* button that calls `install_or_update` with its
-progress and a Cancel; the sign-in state with each `AuthMethod` (a browser login's page, which
-Bruk opens unless the agent already did, a device code to copy, a masked box for an API key),
-the time left and Cancel; Sign Out, saying what it does to a `linked_login` or a
-`shared_machine_wide` one; the status's `warnings` at the top and the descriptor's `caveats` at
-the bottom. Switches and choices save when changed, typed values when people press Return or
+Bruk draws the agent's page in Settings › Providers. Its header has the descriptor's name and
+description, whether the agent is ready, and *Check Again*. Above the schema's sections it draws,
+from what `status` and the descriptor say, the installed version with *Update to* the
+`available_update` when there is one and *Check for Updates* otherwise, and, as the capabilities
+allow, *Keep This Version* (`pin_version`, which *Let It Update* undoes) and *Go Back to* the
+version before (`rollback_version`, after asking); before the first install, the
+`DownloadPreview` (what, from where, how big, under which license) and a *Download and Install*
+button that calls `install_or_update` with its progress and a Cancel; after a failed install, the
+error, the version that still works and, when it's `retryable`, *Try Again*; the sign-in state
+with each `AuthMethod` (a browser login's page, which Bruk opens unless the agent already did, a
+device code to copy, a masked box for an API key), the time left and Cancel; Sign Out when
+`supports_sign_out` is set, saying what it does to a `linked_login` or a `shared_machine_wide`
+one; the status's `warnings` at the top and the descriptor's `caveats` at the bottom, under
+*Good to know*. Switches and choices save when changed, typed values when people press Return or
 Save, each checked against its field first; a `destructive` action asks before it runs. None of
 it needs UI code in the module: a new agent module gets its page from its schema alone.
 
 Bruk stores the values through the module's `SettingsStore` (ask for `Capability::Settings`), so
-the module reads them with `ctx.settings().load(..)`. A field with a `session_option_key` (`model`, `reasoning_effort`,
-`mode`, ...) is the default that a workflow step or a chat can override for one session; Bruk puts
-the result in the `SessionStartRequest`. Make the `reasoning_effort` field a choice: its options
-are the effort levels Bruk's pickers offer for the agent, and a level a step, chat or older page
-asks for that isn't one of them moves to the nearest one (`minimal` to `low`, say), or to the
-agent's default when Bruk can't place it, with a warning in the session. `SettingsSchema::validate` checks a schema and
-`check_values` checks values against it; call both in the module's tests.
+the module reads them with `ctx.settings().load(..)`. A field with a `session_option_key`
+(`model`, `reasoning_effort`, `mode`, ...) is the default that a workflow step or a chat can
+override for one session; Bruk puts the result in the `SessionStartRequest`. Make the
+`reasoning_effort` field a choice: its options are the effort levels Bruk's pickers offer for the
+agent, and a level a step, chat or older page asks for that isn't one of them moves to the nearest
+one (`minimal` to `low`, say), or to the agent's default when Bruk can't place it, with a warning
+in the session. `SettingsSchema::validate` checks a schema and `check_values` checks values
+against it; call both in the module's tests.

@@ -49,9 +49,10 @@ setters!(AuthMethod {
 
 /// Whether the agent is signed in.
 ///
-/// The host acts on it: [`AuthStatus::SignedOut`] holds runs before the agent's steps and freezes
-/// its chats until it is signed in again; [`AuthStatus::Unknown`] never does, since the agent may
-/// well be signed in.
+/// The host acts on it: [`AuthStatus::SignedOut`] stops runs with a step of the agent ahead before
+/// their next step (they wait for Resume), locks its chats as needing sign-in and holds back new
+/// runs of workflows that use it, until it is signed in again; [`AuthStatus::Unknown`] never does,
+/// since the agent may well be signed in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 #[non_exhaustive]

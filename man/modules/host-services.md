@@ -3,8 +3,8 @@
 A module reaches the machine only through the services on its context. It doesn't start processes
 with `std::process::Command`, open network connections, read the Keychain, or open Bruk's
 database. Bruk applies the same rules to everything that goes through the services: processes run
-in their own process group and stop with Stop or when Bruk quits, downloads are verified before
-they land, secrets are removed from log lines.
+in their own process group and stop with Stop, at their deadline or when Bruk quits, downloads are
+verified before they land, secrets are removed from log lines.
 
 | Service | Methods |
 |---|---|
@@ -24,6 +24,10 @@ they land, secrets are removed from log lines.
 the spec sets; use it for installs and probes. `Session(token)` gives it the session's
 environment: the project's variables, its "Agent and steps" secrets and `SSH_AUTH_SOCK`, with
 Bruk's own credentials removed. The module passes the token along and never sees the values.
+`with_required_env` sets a variable the process mustn't start without: when Bruk's rules would
+remove or change it (Bruk's own credentials, secrets the project excludes, or `HOME`, which is
+always the user's real home folder), the process doesn't start and `run` or `spawn_piped` fails
+instead.
 
 ```rust
 // Probing Node.js for the Codex module: no project secrets needed.
@@ -37,7 +41,7 @@ let output = ctx.process().run(probe, cancel)?;
 let agent = ProcessSpec::new(&codex_acp)
     .with_current_dir(&request.working_dir)
     .with_env_mode(ProcessEnvMode::Session(request.env_token.clone()))
-    .with_env("CODEX_HOME", codex_home.display().to_string());
+    .with_required_env("CODEX_HOME", codex_home.display().to_string());
 let child = ctx.process().spawn_piped(agent, cancel)?;
 ```
 
@@ -48,9 +52,12 @@ rather than reach a child process.
 **Secrets.** A secret the module has to keep itself, such as an API key the agent can only read
 from its environment, goes through `ctx.secrets()` rather than a file in `data_dir`. Bruk keeps it
 in the Keychain, apart from every other module's and every other Bruk folder's, under a name of
-the module's choosing (lowercase letters, digits, `.`, `-` and `_`), and removes the value from
-everything the module logs or reports once it has been kept or read. An agent that keeps its own
-login, as Codex does with an API key, needs none of this.
+the module's choosing (1 to 64 lowercase letters, digits, `.`, `-` and `_`), and removes the value
+from everything the module logs or reports once it has been kept or read. It needs
+`Capability::Secrets`, as does `get_picked`, which reads one of Bruk's own secrets that people
+picked on the module's settings pane (see
+[Picking one of Bruk's secrets](settings-panes.md#picking-one-of-bruks-secrets)). An agent that
+keeps its own login, as Codex does with an API key, needs none of this.
 
 ```rust
 // Claude: the key typed into the sign-in form, kept for starting the adapter with.
@@ -62,13 +69,18 @@ let spec = match ctx.secrets().get("anthropic-api-key")? {
 ```
 
 **Storage.** `data_dir` is kept until the module is removed; `cache_dir` may be cleared by Bruk at
-any time. Both are created on first use.
+any time. Both are created on first use. `create_temp_dir` makes a new, empty folder in the
+module's own scratch area, its name starting with the prefix given.
 
 **HTTP requests.** `get` fetches JSON or text; `send` (since 0.2) sends any method with a body,
-for an API that's written to, such as an issue tracker's. Every host involved, redirects included,
-has to be in the module's `Capability::Network` list, and an `Authorization` header doesn't
-follow a redirect to another host. A 307 or 308 repeats the request where it points; any other
-redirect turns it into a GET without the body. Any status comes back as a response, so check it.
+for an API that's written to, such as an issue tracker's. URLs are `https://` only. Every host
+involved, redirects included, has to be in the module's `Capability::Network` list, and
+`Authorization` and `Cookie` headers don't follow a redirect to another host. A 307 or 308
+repeats the request where it points; any other redirect turns it into a GET without the body, and
+a request fails after 10 redirects. Unless the request sets its own (`with_timeout_secs`,
+`with_max_bytes`), it fails after 120 s or past 8 MiB of response, and any request, downloads
+included, fails when it can't connect within 15 s or its response doesn't start within 30 s. Any
+status comes back as a response, so check it.
 
 ```rust
 // The GitHub module, signed in with a token picked from Bruk's secrets.
@@ -92,7 +104,9 @@ ctx.http().download_file(download, progress, cancel)?;
 ```
 
 **Notifications.** A notification with `with_inbox_setup(true)` stays in Inbox › Setup until the
-module clears it by its `dedupe_key`. Give it an action to take people to the fix:
+module clears it by its `dedupe_key`, or is turned off; posting again with the same key replaces
+it. Give it an action to take people to the fix: the settings page of one of the module's own
+agents, or an `https://` URL. Bruk refuses any other, and a notification without a key or title:
 
 ```rust
 ctx.notifications().notify(
@@ -107,3 +121,11 @@ ctx.notifications().notify(
 // ... and once Node.js is found:
 ctx.notifications().clear("node-missing")?;
 ```
+
+For now Bruk doesn't show them: the host keeps what a module posts and clears, as above, but no
+macOS notification or Inbox › Setup item appears. Say what to fix where people already look as well,
+such as in the error a step or settings pane action returns.
+
+**Logging.** What a module logs goes to Bruk's system log under `bruk::module::<module id>`, in
+the `modules` category (see [Reading Bruk's system logs](../troubleshooting/logging.md)), with
+secrets removed. The `target` it passes starts the line, in brackets.

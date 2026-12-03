@@ -37,13 +37,12 @@ impl Inbox {
         }
         if prefs.agent_account("codex").is_some() {
             notes.push(
-                "Codex: install it in Settings \u{203a} Providers. It uses your existing Codex login."
-                    .to_owned(),
+                "Codex: install it in Settings \u{203a} Providers (about 160 MB, and Node.js and pnpm if you don\u{2019}t have them). It uses your existing Codex login.".to_owned(),
             );
         }
         if prefs.agent_account("antigravity").is_some() {
             notes.push(
-                "Antigravity: install it in Settings \u{203a} Providers (200 MB or more) and sign in again. Its login is its own now, apart from the Antigravity CLI's.".to_owned(),
+                "Antigravity: install it in Settings \u{203a} Providers (a 96 MB download that unpacks to about 300 MB) and sign in again. Its login is its own now, apart from the Antigravity CLI's.".to_owned(),
             );
         }
         notes.push(
@@ -74,7 +73,7 @@ impl Inbox {
                 waiting_minutes: 0,
                 past_reminder_threshold: false,
                 status_pill: "Needs setup".to_owned(),
-                why_text: "Bruk no longer runs the Claude, Codex and Antigravity CLIs. Each agent runs through its agent module, which Bruk installs and keeps up to date.".to_owned(),
+                why_text: "Bruk no longer runs the Claude, Codex and Antigravity CLIs. Each agent runs through its agent module, and you install and update it on its page in Settings \u{203a} Providers.".to_owned(),
                 deadline_badge: None,
                 timeout_footer: "Shown once, until you open Settings or dismiss it.".to_owned(),
                 note_placeholder: String::new(),

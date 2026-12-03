@@ -21,11 +21,13 @@ description. A subagent's own `provider:` doesn't apply: it runs on its parent's
 
 The step's or chat's agent gets a tool for each subagent, `delegate_to_<id>` (any `-` in the id
 becomes `_`), which starts the subagent on a task and returns its id at once, and one shared
-`wait_for_subagents` tool. A wait returns as soon as another of the subagents it names finishes,
-or after about two minutes, with the reports that are in and the ids still running; the agent
-calls it again until every report is in. Waiting doesn't stop anything, so the agent can start
-several subagents and have them work side by side. The tools come from an MCP server of
-Bruk's own, named `bruk`, and nobody is asked about their calls.
+`wait_for_subagents` tool. A wait returns as soon as one of the subagents it names has a report
+the agent hasn't had, or after 110 seconds at most, with the reports that are in and the ids still
+running; the agent calls it again until every report is in. Waiting doesn't stop anything, so the
+agent can start several subagents and have them work side by side. The tools come from an MCP
+server of Bruk's own, named `bruk`, which a project's server can't use (see
+[MCP servers](mcp-servers.md)). They're allowed in every mode, whatever the agent's tool lists
+say, and nobody is asked about their calls.
 
 ## What a subagent works with
 
@@ -33,11 +35,13 @@ Bruk's own, named `bruk`, and nobody is asked about their calls.
   worktree or the project's checkout, with the project's variables and its "Agent and steps"
   secrets.
 - **Its own definition:** its instructions and skills, its `mcp:` list (chosen as a step's are),
-  whether it reads the repository's `CLAUDE.md` or `AGENTS.md`, and its effort.
+  whether it reads the repository's `CLAUDE.md` or `AGENTS.md` (Antigravity reads `AGENTS.md`
+  and `GEMINI.md` itself either way), and its effort.
 - **Its own tool lists,** `tools.allow` and `tools.deny`, not those of the agent that starts it.
   Bruk holds it to them as it holds a step's agent, whichever agent it runs on.
-- **Its model** when the agent offers it. Otherwise it runs on the step's or chat's model, and
-  the step's transcript or the chat says so.
+- **Its model** when the agent offers it, by value or name. One that asks for none, or for
+  `inherit`, runs on the step's or chat's model; so does one whose model the agent doesn't offer,
+  and the step's transcript or the chat says so.
 - **The step's sandbox mode or the chat's access,** or its own when that's narrower, never a wider
   one: a `full_access` subagent works in workspace write in a workspace-write step or chat, and
   every subagent of a read-only chat is read-only.
@@ -77,7 +81,7 @@ Up to a limit of subagents run at the same time. Starts beyond it wait their tur
 tool lists them as still running. The limit is the most specific of these that is set:
 
 1. for a workflow step, the workflow's own, `max_concurrent_subagents` in its file;
-2. Project Settings › Concurrency › **Subagents at once** (stepping it below 1 goes back to
+2. Project Settings › Agents & limits › **Subagents at once** (stepping it below 1 goes back to
    **Default**, which follows Preferences);
 3. Preferences › General › **Subagents at once**, 4 unless you change it.
 
@@ -122,8 +126,8 @@ nodes:
 Validate in the workflow editor checks the subagents each agent step's agent declares, on the
 agent that step runs on:
 
-- **A subagent Bruk can't find** is an issue: a step or chat whose agent declares it fails before
-  the agent starts.
+- **A subagent Bruk can't find**, or whose definition doesn't load (a broken `extends`), is an
+  issue: a step or chat whose agent declares it fails before the agent starts.
 - **A subagent that declares subagents of its own** gets a warning that they're ignored. There's
   one level only, so it never gets their tools; an agent's `subagents:` count only when it runs a
   step or chat itself.

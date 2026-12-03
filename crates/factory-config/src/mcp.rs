@@ -1,7 +1,7 @@
 //! MCP servers for workflow steps and chats.
 //!
-//! The repository's MCP file is the only source: `.agents/mcp_config.json` (the file Antigravity
-//! reads itself), or the root `.mcp.json` when that file doesn't exist. Never both. Bruk reads it
+//! The repository's MCP file is the only source: `.agents/mcp_config.json`, or the root `.mcp.json`
+//! when that file doesn't exist. Never both. Bruk reads it
 //! from the step's or chat turn's working directory, so a branch's MCP changes apply on that
 //! branch, and keeps no servers of its own.
 //!

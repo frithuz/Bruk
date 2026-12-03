@@ -234,7 +234,8 @@ impl AlwaysAllowScope {
 pub struct AttentionRequest {
     pub id: String,
     pub kind: AttentionRequestKind,
-    /// The agent it came from, whose badge the Inbox detail view and menu bar rows show.
+    /// The agent it came from. The Inbox detail view shows its badge, unless the item is about
+    /// no agent in particular (see [`Self::badge_agent`]).
     pub agent: AgentProviderId,
     pub project_name: String,
     pub workflow_name: String,
@@ -259,6 +260,15 @@ pub struct AttentionRequest {
 }
 
 impl AttentionRequest {
+    /// The agent whose badge the Inbox detail view shows, or `None` for an item about every agent
+    /// the user has, such as the one about the agents moving to their modules.
+    pub fn badge_agent(&self) -> Option<&AgentProviderId> {
+        match self.body {
+            AttentionRequestBody::AgentsMoved(_) => None,
+            _ => Some(&self.agent),
+        }
+    }
+
     /// Breadcrumb string shown in Inbox rows and detail header:
     /// `api-gateway › Dependency upgrade › run #44 · build-box-01`. Items that belong to no
     /// project or run leave those parts out.
@@ -349,7 +359,7 @@ impl AttentionRequest {
 pub struct AnsweredInboxItem {
     pub id: String,
     pub kind: AttentionRequestKind,
-    /// The agent it came from, whose badge the Inbox detail view and menu bar rows show.
+    /// The agent it came from.
     pub agent: AgentProviderId,
     pub project_name: String,
     pub workflow_name: String,

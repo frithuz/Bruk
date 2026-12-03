@@ -1620,6 +1620,7 @@ fn preferences_from_before_the_move_to_modules_file_the_agents_moved_notice_once
     assert_eq!(req.kind, AttentionRequestKind::Setup);
     assert_eq!(req.primary_action_label(), "Open Settings");
     assert_eq!(req.breadcrumb(), "Agents · This Mac");
+    assert_eq!(req.badge_agent(), None);
 
     // It comes back on every launch until it's dealt with, and never after.
     assert!(agents_moved_notes(&state_for(&db_path)).is_some());

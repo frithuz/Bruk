@@ -2,22 +2,26 @@
 
 `status` reports an `AgentStatus`: whether the agent is installed (`InstallStatus`), whether it is
 signed in (`AuthStatus`), the models it offers, and any warnings. Bruk calls it whenever it needs
-to know (at launch, when the agent's page opens, on Check Again, and after an install, sign-in or
-settings change), off the UI thread, and ignores answers that come back after a newer call, so it
-can run probes. The models fill the agent's model pickers, and what the call found is saved for
-the agent's row in Preferences › Providers.
+to know (at launch, when the agent is added or its module turned on, when its page opens, on Check
+Again, after an install, sign-in or settings change, when a chat or held run its last call locked
+is opened, and at once when a session or turn finds it signed out), off the UI thread, and ignores
+answers that come back after a newer call, so it can run probes. The models fill the agent's model
+pickers, and what the call found is saved for the agent's row in Settings › Providers.
 
-What the last call found also decides whether chats with the agent take messages, and whether
-workflow runs with a step ahead that uses it go on. While it says the agent isn't installed (or
-is installing, or failed to install) or `AuthStatus::SignedOut`, those chats need sign-in and
-send nothing, and those runs stop before their next step, until a later call finds the agent
-ready; `AuthStatus::Unknown` leaves them alone. Once the models list isn't empty, a chat or a
-step on a model that isn't in it is frozen, so list every model the agent takes, or none: an
-empty list leaves every model unknown rather than gone.
+What the last call found also decides whether chats with the agent take messages, whether workflow
+runs with a step ahead that uses it go on, and whether workflows that use it start new runs. While
+it says the agent isn't installed (or is installing, or failed to install) or
+`AuthStatus::SignedOut`, those runs stop before their next step and wait there for Resume, and until
+a later call finds the agent ready, those chats need sign-in and send nothing and those workflows
+start no new runs; `AuthStatus::Unknown`, or a call that fails, leaves them alone. Once the models
+list isn't empty, a chat on a model that isn't in it is frozen, and so is a run with a step ahead on
+one, so list every model the agent takes, or none: an empty list leaves every model unknown rather
+than gone.
 
 When the agent isn't installed and the module can install it, return
 `InstallStatus::NotInstalled` with a `DownloadPreview`: what will be downloaded, from where, how
-big it is and under which license. Bruk shows it before the first download.
+big it is and under which license. Bruk shows it before the first download. Without one, the
+agent's page says Bruk can't install the agent itself.
 
 ```rust
 InstallStatus::NotInstalled {
@@ -30,9 +34,12 @@ InstallStatus::NotInstalled {
 ```
 
 `install_or_update` gets an `InstallRequest` (install or update to the latest, install an exact
-version, or only check for an update) and returns the new `InstallStatus`. Report progress as you
-go; Bruk throttles what it shows. A module that keeps earlier versions in `data_dir` can also offer
-`pin_version` and `rollback_version` (and sets `supports_version_pinning` and `supports_rollback`).
+version, or only check for an update) and returns the new `InstallStatus`. Bruk calls it only when
+people press *Download and Install*, *Update to* a version, *Check for Updates* or *Try Again* on
+the agent's page, so nothing installs or updates by itself, and Cancel fires its token. Report
+progress as you go; Bruk throttles what it shows. A module that keeps earlier versions in
+`data_dir` can also offer `pin_version` and `rollback_version` (and sets
+`supports_version_pinning` and `supports_rollback`).
 
 ## Agents from the ACP Registry
 
@@ -64,9 +71,13 @@ let agent = launch
     .with_env_mode(ProcessEnvMode::Session(request.env_token.clone()));
 ```
 
-- **The registry** is read live, so agents update as fast as their authors ship. The client fetches
-  it at most once an hour, keeps the last copy in the module's cache folder, and uses that copy
-  when the registry can't be reached.
+- **The registry** lists only each agent's latest version. `RegistryRefresher` fetches it when the
+  module starts and every hour after (5 minutes after a fetch that fails), and the client keeps the
+  last copy in the module's cache folder and uses it when the registry can't be reached. When the
+  copy's version isn't the one installed, `status` reports it as `available_update`, which the
+  agent's page offers as *Update to* that version; *Check for Updates*
+  (`InstallRequest::CheckForUpdate`) fetches the registry first. Nothing updates by itself, and an
+  install or update fetches the registry again before it downloads anything.
 - **Before the first install**, `status` is `NotInstalled` with a `DownloadPreview` of the archive
   for this Mac (`darwin-aarch64` or `darwin-x86_64`): where it comes from, the estimated size, and
   the vendor's license or terms, which Bruk links rather than ships.
@@ -75,8 +86,11 @@ let agent = launch
   program runs from beside it stay together. Entries without a SHA-256 aren't installed, and an
   archive with an entry that would land outside its folder is refused.
 - **Updates** install beside the current version, which stays usable meanwhile; the next session
-  starts the new one. The previous version is kept for `rollback_version` (which pins it, so updates
-  leave it there until it is unpinned), and older ones are pruned once no session holds their lease.
+  starts the new one. An agent pinned with *Keep This Version* (`pin_version`) stays on its
+  version: the page says the update is there but held back, and *Let It Update* unpins it. The
+  previous version is kept for `rollback_version` (*Go Back to* that version, which asks first and
+  pins it, so updates leave it there until it is unpinned), and older ones are pruned once no
+  session holds their lease.
 - **Failures** show as `InstallStatus::Error`, with `retryable` set when trying again might work and
   the version that still works, if any.
 
@@ -135,6 +149,8 @@ if let Some(outcome) = installer.invoke_setting_action(ctx, action_id) {
   version as `nodeVersion` with `engineStrict: true`. `~/.npmrc` still applies, so private
   registries and proxies keep working. `ProcessSpec::with_env_keep` is what keeps
   `PNPM_CONFIG_HOME` while the `pnpm_config_` prefix goes.
+- **Before the first install**, the `DownloadPreview` links the package's page on npmjs.com, and
+  its size adds about 50 MB for Node.js and 25 MB for pnpm when Bruk would download its own.
 - **Installing** puts the registry's package, at the registry's version, in
   `<data>/versions/<version>/` with its `package.json`, `pnpm-workspace.yaml` and pnpm's lockfile.
   Updates, pinning, rollback and pruning work as for binary agents.

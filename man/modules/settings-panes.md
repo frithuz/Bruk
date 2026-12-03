@@ -3,15 +3,17 @@
 A module can have a settings pane (`settings.pane`): a page under it in Preferences › Modules, for
 settings that belong to the module rather than to one of its agents, such as an endpoint, a default
 model, or which of Bruk's secrets to call an API with. A module that only adds a pane needs no
-agent at all.
+agent at all. The OpenRouter module's pane, with the OpenRouter key picked from Bruk's secrets, a
+default model and *Test Connection*, is one. The pane shows only while the module is on.
 
 List the pane in the manifest with `with_settings_pane()`, and return a `ModuleSettingsHandler`
 from `Module::settings_handler`. The handler is the contract of an agent's settings page:
-`settings_schema` describes the page as a `SettingsSchema` (see [Settings](agent-providers/settings.md)), and
-`invoke_setting_action` runs its buttons. `validate_settings` is called before Bruk saves, with the
-pane's values (defaults filled in, each already fitting its field), for checks the schema can't make
-by itself, such as two fields that only make sense together; return a `FieldProblem` per field
-that's wrong.
+`settings_schema` describes the page as a `SettingsSchema` (see
+[Settings](agent-providers/settings.md)), and `invoke_setting_action` runs its buttons.
+`validate_settings` is called before Bruk saves, with the pane's values (defaults filled in, each
+already fitting its field), for checks the schema can't make by itself, such as two fields that
+only make sense together; return a `FieldProblem` per field that's wrong. It runs on every change,
+so keep it quick.
 
 ```rust
 impl Module for WebhookModule {
@@ -57,16 +59,20 @@ impl ModuleSettingsHandler for WebhookSettings {
 Bruk draws the pane with the same controls as an agent's page, saves each change once it fits its
 field and passes `validate_settings` (showing what doesn't under its field), and stores the values
 through the module's `SettingsStore` under `SettingsScope::Global`, so the module reads them with
-`ctx.settings().load(SettingsScope::Global)`. Ask for `Capability::Settings`. A module with both a
-pane and agents shares one settings map between them, so keep their field ids apart. An action that
-returns `RefreshSchema` or `RefreshStatus` has Bruk ask for the pane again.
+`ctx.settings().load(SettingsScope::Global)`. Ask for `Capability::Settings`. Bruk saves only the
+pane's own fields and leaves anything else in the module's settings as it is. A module with both a
+pane and agents shares one settings map between them, so keep their field ids apart. When an action
+finishes, the pane says so ("Test Connection: done.") or shows its error; one that returns
+`RefreshSchema` or `RefreshStatus` has Bruk ask for the pane again.
 
 ## Picking one of Bruk's secrets
 
 A `FieldKind::SecretPicker` field lets people pick one of the secrets Bruk keeps (Preferences ›
 Secrets: the app's "Agent and steps" secrets and its GitHub tokens) from a list of their names, so
-an API key is never typed into, or shown on, the module's page. The field's value is the picked
-secret's reference, an opaque string; read the secret it stands for when it's needed:
+an API key is never typed into, or shown on, the module's page. The list groups them as *App
+secrets* and *GitHub tokens*, with *Manage Secrets…* to open Preferences › Secrets, and a field
+whose secret was deleted says *Secret not found*. The field's value is the picked secret's
+reference, an opaque string; read the secret it stands for when it's needed:
 
 ```rust
 fn invoke_setting_action(

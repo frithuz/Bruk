@@ -19,10 +19,11 @@ nodes:
 The runner renders the `{{ }}` expressions in `with:` and hands the values to the module as data,
 never to a shell, so they may hold untrusted text. The step's summary becomes
 `steps.<id>.output`, each output its type declares `steps.<id>.<output>`, and `exit_code` is 0, or
-1 when the step failed. A step whose type no module that is on provides fails, saying which
-module it needs. A step type can also say what a step used of a paid service, its tokens and its
-cost: the run counts them with its agent steps', and waits at the project's per-run budget after
-such a step as it does after an agent step.
+1 when the step failed. A failed step fails the run, except in a loop, whose exit conditions judge
+it. A step whose type no module that is on provides fails, saying which module it needs. A step
+type can also say what a step used of a paid service, its tokens and its cost: the run counts them
+with its agent steps', and waits at the project's per-run budget after such a step as it does
+after an agent step.
 
 Bruk gives a module step the step's environment, the project's variables and "Agent and steps"
 secrets, as a shell step gets, and removes the run's secrets from its log, summary, outputs and
@@ -50,10 +51,11 @@ nodes:
 
 Pick your OpenRouter key from Bruk's secrets under Preferences › Modules › OpenRouter, where
 *Test Connection* shows what the key has used and may still spend, and set the model steps use
-unless they name one. A step can also pick its own key. Each call's tokens and cost, as OpenRouter
-reports them, show on the step and count toward the run.
+unless they name one (`openrouter/auto`, which lets OpenRouter pick, unless changed). A step can
+also pick its own key. Each call's tokens and cost, as OpenRouter reports them, show on the step
+and count toward the run.
 
 The step's outputs also include the model that answered, the finish reason, the token counts and
 the cost; with your own provider key on the OpenRouter account, the provider's charge is included.
-A key OpenRouter refuses, an account out of credits and a picked key that was deleted each leave an
-Inbox › Setup item until a call with that key works.
+A key OpenRouter refuses, an account out of credits and a picked key that was deleted each fail the
+step, saying why.

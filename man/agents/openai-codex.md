@@ -7,15 +7,38 @@ sessions in a private Codex home in the module's data folder.
 
 ## Signing in
 
-Codex links your existing Codex login (`~/.codex/auth.json`) into its private home, or signs in
-separately. A linked login is never copied, and Bruk's **Sign Out** only removes the link, even after
-a token refresh has replaced it with a file: Codex's own logout would revoke your tokens, so you stay
-signed in to Codex everywhere else.
+When `~/.codex/auth.json` exists, Bruk links your existing Codex login into its private home
+(**Use your Codex login**). Codex can also sign in separately: with a ChatGPT code entered on
+OpenAI's device page, with ChatGPT in the browser, which waits on port 1455 (the page says so when
+another Codex sign-in holds it), or with an OpenAI API key. A login of Bruk's own has to be signed
+out of before yours can be linked.
+
+A linked login is never copied, and Bruk's **Sign Out** only removes the link, even after a token
+refresh has replaced it with a file: Codex's own logout would revoke your tokens, so you stay signed
+in to Codex everywhere else. Once you've signed out of it, Bruk links your login again only when you
+choose **Use your Codex login**.
 
 ## Settings
 
-Its settings page shows the installed adapter and Codex versions, and has the session defaults and
-the environment variables kept out of the shell Codex runs commands in.
+Its settings page has the session defaults (model, reasoning effort and fast mode) and **Hide from
+shell commands**, the environment variables kept out of the shell Codex runs commands in (Bruk
+always hides `CODEX_CONFIG`). It shows the installed ACP adapter and Codex versions, and the
+Node.js and pnpm in use, each with a button to switch between yours and Bruk's copy, and
+**Re-detect**. When a Codex release refuses your Node.js, Bruk installs and runs that release on its
+own copy, and the page says why. Bruk installs a release only once it, and everything it needs, is a
+day old: a newer one fails, saying when it will be available, and the installed version keeps
+working.
+
+## Sessions
+
+Bruk's private Codex config marks every folder a session works in as untrusted and turns Codex's
+hooks, apps and plugins off, so the repository's hooks don't run. Bruk adds
+the repository's `AGENTS.override.md` (or `AGENTS.md`) to the system prompt itself, unless the
+step's or chat's Bruk agent leaves it out. Each session runs in Codex's `read-only`,
+`workspace-write` or `agent-full-access` mode, as the step's or chat's sandbox mode says, never
+`agent` (Auto review).
+
+Codex can be steered: a message sent while it replies reaches the running turn.
 
 ## Sandbox
 
@@ -23,6 +46,9 @@ Codex asks to run a command outside its sandbox when the sandbox blocked it (net
 write outside the workspace), and approving runs that command with **no sandbox at all**. Codex's
 own `network_access` and `writable_roots` settings don't apply: a command that needs the network asks
 to leave the sandbox like any other. See [Network access and sandbox escapes](network-and-sandbox.md).
+
+Workspace-write sessions can also write to `/tmp` and `$TMPDIR`, and sandboxed commands can read
+`$CODEX_HOME/auth.json`, your own Codex credentials included when the login is linked.
 
 ## MCP servers
 

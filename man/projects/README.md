@@ -4,7 +4,7 @@ Everything Bruk stores lives in one folder, `~/Bruk` by default:
 
 ```text
 ~/Bruk/
-├── bruk.db           SQLite: projects, preferences, project settings, secrets, run history, chats and their token use
+├── bruk.db           SQLite: projects, preferences, project settings, secrets' names (not their values), run history, chats and their token use
 ├── projects/<name>/  Repositories Bruk cloned for you
 ├── runs/<run-id>/    Per-run step bundles and isolated git worktrees
 ├── chats/<chat-id>/  Per-chat attachments and the chat's worktree
@@ -22,7 +22,9 @@ Projects come in two kinds:
   URL, scp-style address, local path, or GitHub `owner/repo` shorthand).
 - **External** — a clone you already have stays where it is; Bruk only records its path.
 
-Removing a project from Bruk never deletes its files.
+Removing a project (**Remove**, which doesn't ask first) never deletes its files, and for a clone
+Bruk made, the status line says where it still is. Its run history, chats and project secrets go
+with it.
 
 Data from the old location (`~/Library/Application Support/software-factory/factory.db`) is
 offered for a one-time import during setup; the original file is left untouched.

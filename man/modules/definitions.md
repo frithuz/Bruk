@@ -46,11 +46,11 @@ impl Module for ReviewKitModule {
 | `with_workflow` | YAML | `.agents/bruk/workflows/<id>.yaml` |
 | `with_skill` | Markdown with YAML frontmatter | `.agents/bruk/skills/<id>.md` |
 
-The manifest lists the ids (`with_definitions`, which `DefinitionBundle::manifest` builds for
-you), and `Module::definitions` returns exactly those, each once; Bruk refuses a module whose two
-lists differ. Ids are lowercase letters, digits, `-` and `_`, as in a repository, and an `id:`
-inside a file has to say the same as the id it's listed with. One id may name one definition of
-each kind.
+The manifest lists the ids (`with_definitions`, which `DefinitionBundle::manifest` builds for you),
+and `Module::definitions` returns exactly those, each once; Bruk refuses a module whose two lists
+differ. Ids are 1 to 64 lowercase letters, digits, `-` and `_`, as in a repository, and an `id:`
+inside a file has to say the same as the id it's listed with. One id may name one definition of each
+kind.
 
 While the module is on, its definitions are in every project's catalog under its id
 (`acme.review-kit/security-reviewer`), below the repository's own:
@@ -65,7 +65,8 @@ A definition's unqualified `extends` of its own id reaches the layer below it, s
 `reviewer` with `extends: reviewer` builds on the module's, which can build on Bruk's. References
 inside a module's definitions follow the same rules, so qualify the ones that must reach the
 module's own (`agent: acme.review-kit/security-reviewer`). A module whose id is the name of a
-project's definition pack, or `builtin` or `project`, adds nothing to that project's catalog.
+project's definition pack, or `builtin` or `project`, adds nothing to that project's catalog, and
+the project's catalog problems say why.
 
 Bruk shows a module's definitions with its badge ("Module · Review Kit"): workflows on the Workflows
 page, agents and composites in the workflow editor's palette (under Agents and Composites), and
