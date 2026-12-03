@@ -112,6 +112,10 @@ nodes:
 - **Stop** ends the subagents first, then the step's or chat's own turn. A subagent still running
   when the step's agent finishes, or when the chat's reply ends, is stopped. Quitting Bruk ends
   subagents before the agents that started them.
+- **Step timeout.** What a subagent does counts as its step's or chat's own, so a step waiting on a
+  subagent that's working doesn't time out (see [Workflows](../workflows/README.md#agent-steps)).
+  The subagent has no step timeout of its own: once it and its parent have both gone quiet for
+  the project's step timeout, the step or reply is stopped, its subagents with it.
 
 ## Checks
 

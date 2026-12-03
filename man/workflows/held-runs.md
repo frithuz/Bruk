@@ -1,5 +1,8 @@
 # Held runs
 
+A run also waits, as **Timed out**, at an agent step whose agent went quiet for the project's step
+timeout (see [Timed out runs](#timed-out-runs)).
+
 A workflow run stops before its next step, rather than failing when it gets there, as soon as a
 step it could still reach uses an agent or model that can't be reached: every step ahead counts,
 those behind conditions, in loops and in a loop's fallback included, with each step's agent and
@@ -22,6 +25,22 @@ for the same issue (or with the same task, for an ad-hoc run) and stops the held
 worktree as it is. **Stop Run** ends it, as it would any run. While an agent it needs is signed
 out, it offers only that agent's page in Settings › Providers (and Stop Run), and opening the run
 checks the agent again.
+
+## Timed out runs
+
+A run whose agent step sent nothing for the project's **Step timeout** (Project Settings › Agents
+& limits), not counting time a question waited for you and with its subagents' activity counting as
+the step's, is held at that step as **Timed out**, the way a frozen run is held before one: Bruk
+cancels the step's turn, the step shows as Timed out with what it used, and the run keeps its
+finished steps, their outputs, its worktree and what it has spent, saved with its record, so it is
+still there after Bruk restarts, and its work queue item stays in progress. The run view says which
+step timed out and how long it was quiet ("Claude sent nothing for 30 minutes"), and so does its
+Inbox item ("Run #12 timed out"), which opens it; the Workflows page and the sidebar count it.
+
+It doesn't go on by itself. **Retry Step** runs the step again, as the same step of the run view
+and with what the steps before it gave, and the run carries on from there. **Stop Run** ends it, as
+it would any run. Restart Fresh isn't offered. While the step's agent or model can't be reached, the
+run shows as Frozen or Needs sign-in instead, and offers what gives it back before Retry Step.
 
 ### Held-back workflows
 

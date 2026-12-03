@@ -350,10 +350,13 @@ pub enum RunState {
     /// Stopped before its next step, as [`RunState::Frozen`], until the agent of a step it could
     /// still reach is signed in again. Since API 0.3.
     NeedsSignIn,
+    /// Stopped at an agent step whose agent sent nothing for the project's step timeout; Retry
+    /// Step runs that step again. Since API 0.3.
+    TimedOut,
 }
 
 impl RunState {
-    pub const ALL: [RunState; 8] = [
+    pub const ALL: [RunState; 9] = [
         RunState::Running,
         RunState::Paused,
         RunState::NeedsApproval,
@@ -362,6 +365,7 @@ impl RunState {
         RunState::Stopped,
         RunState::Frozen,
         RunState::NeedsSignIn,
+        RunState::TimedOut,
     ];
 
     /// The state's name in a [`When`] (`"needs_approval"`).
@@ -375,6 +379,7 @@ impl RunState {
             RunState::Stopped => "stopped",
             RunState::Frozen => "frozen",
             RunState::NeedsSignIn => "needs_sign_in",
+            RunState::TimedOut => "timed_out",
         }
     }
 }

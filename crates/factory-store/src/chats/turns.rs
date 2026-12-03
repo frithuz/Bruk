@@ -8,6 +8,7 @@ use factory_chat::{
     ChatTurnRequest, ChatUsageDelta, ChatWorkspace, ChatWorktree, ChatWorktreeSetup,
     chat_worktree_branch, plan_chat_attachments, spawn_chat_turn,
 };
+use factory_config::ProjectSettings;
 use factory_modules::SubagentSettings;
 use factory_secrets::ChatSecretsCache;
 use factory_types::current_unix_seconds;
@@ -384,6 +385,11 @@ impl Chats {
                 app_limit: core.preferences.general.max_concurrent_subagents,
                 ..SubagentSettings::default()
             },
+            // The project's step timeout applies to chat turns too (BRUK-116).
+            quiet_timeout: Some(settings.as_ref().map_or_else(
+                ProjectSettings::default_step_timeout,
+                ProjectSettings::step_timeout,
+            )),
         })
     }
 

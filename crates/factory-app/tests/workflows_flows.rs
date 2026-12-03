@@ -628,6 +628,31 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     app.wait_for("Edit Workflow").unwrap();
 }
 
+/// Project Settings › Agents & limits offers the step timeout in every build, release builds
+/// included (BRUK-116), saying it covers chat replies too, and steps it 5 minutes at a time between
+/// 5 and 120.
+#[test]
+fn the_step_timeout_shows_and_steps_in_every_build() {
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_demo_db(temp.path().join("factory.db"));
+
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("api-gateway · Issues & intake").unwrap();
+    app.press("id:ps-tab-agents-limits").unwrap();
+    app.wait_for("Concurrency & timeouts").unwrap();
+    assert!(app.screen().shows("Step timeout"));
+    assert!(app.screen().shows(
+        "Stop an agent step or chat reply once its agent and subagents have sent nothing for this long. Time spent waiting for your answer to a question doesn't count. A stopped step holds its run as Timed out, to retry the step or stop the run."
+    ));
+    assert!(app.screen().shows("15 min"));
+    app.press("role:button[Increase step timeout]").unwrap();
+    app.wait_for("20 min").unwrap();
+    for _ in 0..5 {
+        app.press("role:button[Decrease step timeout]").unwrap();
+    }
+    app.wait_for("5 min").unwrap();
+}
+
 #[test]
 fn pending_settings_stay_hidden_without_the_pending_settings_build_flag() {
     // Flags are fixed per build, so there is nothing to hide when the feature is compiled in.
@@ -671,19 +696,19 @@ fn pending_settings_stay_hidden_without_the_pending_settings_build_flag() {
     assert!(!app.screen().shows("Load .env.local from repository root"));
     assert!(!app.screen().shows("Inherit host PATH and toolchain shims"));
 
-    // Agents & limits: no loop, step timeout, monthly budget or CI approval rows.
+    // Agents & limits: no loop, monthly budget or CI approval rows (the step timeout is real, so
+    // it shows; see `the_step_timeout_shows_and_steps_in_every_build`).
     app.press("id:ps-tab-agents-limits").unwrap();
     app.wait_for("Budget & guardrails").unwrap();
-    assert!(app.screen().shows("Concurrency"));
+    assert!(app.screen().shows("Concurrency & timeouts"));
     assert!(app.screen().shows("Runs at once for this project"));
+    assert!(app.screen().shows("Step timeout"));
     assert!(app.screen().shows("Per-run budget limit"));
     assert!(
         app.screen()
             .shows("Pause run when per-run budget reaches 100%")
     );
-    assert!(!app.screen().shows("Concurrency & timeouts"));
     assert!(!app.screen().shows("Max loop attempts per step"));
-    assert!(!app.screen().shows("Step timeout"));
     assert!(!app.screen().shows("Monthly project budget"));
     assert!(!app.screen().shows("$120.00"));
     assert!(

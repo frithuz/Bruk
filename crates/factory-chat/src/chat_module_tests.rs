@@ -312,6 +312,7 @@ fn request(temp: &Path, agent_modules: AgentModules) -> ChatTurnRequest {
         mcp_left_out: Vec::new(),
         sandbox_network: SandboxNetworkPolicy::default(),
         subagents: SubagentSettings::default(),
+        quiet_timeout: None,
     }
 }
 
@@ -1735,4 +1736,120 @@ fn a_chats_questions_are_not_saved_with_it() {
         103,
     );
     assert!(chat.permission_prompts.is_empty());
+}
+
+/// A turn whose agent sends nothing for the project's step timeout is cancelled, and the chat says
+/// so in a notice (BRUK-116): it ends as failed, keeps what it used, and the next message goes on
+/// in the same session.
+#[test]
+fn a_quiet_chat_turn_is_stopped_with_a_notice_and_keeps_what_it_used() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Reading the README."));
+        turn.send(AgentEvent::MessageBoundary);
+        let usage = UsageReport::new(UsageScope::Turn)
+            .with_input_tokens(100)
+            .with_output_tokens(20)
+            .with_cost_micros(30_000);
+        if turn.wait_for_stop(Duration::from_secs(20)) {
+            Ok(PromptOutcome::new(StopReason::Cancelled).with_usage(usage))
+        } else {
+            Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(usage))
+        }
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = request(temp.path(), modules(&host));
+    req.quiet_timeout = Some(Duration::from_millis(300));
+
+    let started = Instant::now();
+    let (status, events) = run(&req);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let expected = "Claude sent nothing for 300 ms, so Bruk stopped this reply.";
+    assert_eq!(status, ChatSessionStatus::Failed);
+    assert_eq!(
+        finished(&events),
+        (ChatSessionStatus::Failed, Some(expected.to_owned()))
+    );
+    assert_eq!(rec.cancels.load(Ordering::SeqCst), 1);
+
+    let mut chat = session();
+    apply(&mut chat, &events);
+    assert_eq!(chat.status, ChatSessionStatus::Failed);
+    assert_eq!(chat.total_tokens, 120);
+    assert_eq!(chat.total_cost_micros, 30_000);
+    assert!(
+        chat.entries.iter().any(|entry| matches!(
+            entry,
+            ChatEntry::Assistant { text, .. } if text == "Reading the README."
+        )),
+        "{:#?}",
+        chat.entries
+    );
+    assert_eq!(
+        chat.entries.last(),
+        Some(&ChatEntry::Notice {
+            text: expected.to_owned(),
+            tone: ChatNoticeTone::Error,
+            try_again: false,
+        })
+    );
+}
+
+/// A chat turn that keeps working past the step timeout isn't stopped, and nor is one whose
+/// question waits for the user longer than it.
+#[test]
+fn a_chat_turn_isnt_stopped_while_it_works_or_waits_for_the_user() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        for n in 0..9 {
+            turn.send(AgentEvent::thought(format!("Step {n}.")));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let decision = turn.callbacks.request_permission(
+            PermissionRequest::new("esc", "curl", ToolKind::Execute)
+                .with_command("curl https://example.com")
+                .with_escapes_sandbox(true)
+                .with_option(PermissionOption::new(
+                    "once",
+                    "Allow",
+                    PermissionOptionKind::AllowOnce,
+                ))
+                .with_option(PermissionOption::new(
+                    "reject",
+                    "Reject",
+                    PermissionOptionKind::RejectOnce,
+                )),
+        );
+        lock(&turn.rec.decisions).push(decision);
+        turn.send(AgentEvent::message("Done."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = request(temp.path(), modules(&host));
+    req.quiet_timeout = Some(Duration::from_millis(300));
+    req.sandbox_network = SandboxNetworkPolicy {
+        sandbox_escapes: SandboxRequestAnswer::Ask,
+        ..SandboxNetworkPolicy::default()
+    };
+    let answering = Arc::clone(&host);
+    let (_, events) = run_spawned(req, |_, event| {
+        if let ChatEvent::PermissionRequested(prompt) = event {
+            let host = Arc::clone(&answering);
+            let id = prompt.id.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1_000));
+                assert!(host.answer_permission(&id, PermissionAnswer::AllowOnce));
+            });
+        }
+    });
+    assert_eq!(finished(&events), (ChatSessionStatus::Idle, None));
+    assert_eq!(rec.cancels.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *lock(&rec.decisions),
+        [PermissionDecision::selected("once")]
+    );
 }

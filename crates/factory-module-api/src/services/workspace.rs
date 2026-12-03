@@ -67,6 +67,9 @@ pub enum StepState {
     Done,
     Failed,
     Stopped,
+    /// Bruk stopped it because its agent sent nothing for the project's step timeout. Since API
+    /// 0.3.
+    TimedOut,
 }
 
 /// One of a step's inputs, and where its value comes from (`"issue.body"`,

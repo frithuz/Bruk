@@ -697,6 +697,9 @@ impl Inner {
         };
         // One level only: a child never gets Bruk's tools.
         request.bruk_tools = None;
+        // What a child does counts toward its parent's quiet timeout, through the clock its
+        // request shares with the parent's, and it isn't timed out on its own (BRUK-116).
+        request.quiet_timeout = None;
         if cancel.is_cancelled() {
             return stopped(None);
         }

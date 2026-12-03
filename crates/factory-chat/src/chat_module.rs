@@ -24,6 +24,10 @@
 //! notices nested in it and its report from Bruk's own record, and each wait with what it
 //! returned. What the chat's agent shows of its calls of Bruk's tools is left out.
 //!
+//! A turn whose agent sends nothing for the project's step timeout (BRUK-116), not counting time
+//! a question waits for the user and with what its subagents do counting as its own, is cancelled
+//! by the host, and the chat says so.
+//!
 //! [`ModuleHost::open_session`]: factory_modules::ModuleHost::open_session
 
 use std::{
@@ -54,6 +58,7 @@ use factory_modules::{
 use factory_secrets::{ResolvedSecrets, SecretRedactor};
 use factory_types::{
     ProviderLabel, SSH_AUTH_SOCK_ENV, SubagentEnd, SubagentRun, SubagentWait, current_unix_seconds,
+    format_span,
 };
 use factory_workflows::step_context::{StepContextBundle, SubagentContextSpec};
 use serde_json::Value;
@@ -1173,6 +1178,10 @@ pub(crate) fn run_module_turn(
     if let Some(id) = resume {
         session_request = session_request.with_resume_session_id(id);
     }
+    // Set before the chat's subagents copy the request, so what they do counts as the chat's.
+    if let Some(timeout) = request.quiet_timeout {
+        session_request = session_request.with_quiet_timeout(timeout);
+    }
     // Attachments live in the chat's folder, outside the working directory; earlier turns'
     // stay readable too.
     let attachments_dir = request.runtime_dir.join(CHAT_ATTACHMENTS_DIR);
@@ -1326,6 +1335,7 @@ pub(crate) fn run_module_turn(
 
     let mut steering_open = session.agent().capabilities.supports_steering;
     let mut stop_sent: Option<Instant> = None;
+    let mut quiet_since: Option<Instant> = None;
     let mut cancelled_for_mcp = false;
     let result = loop {
         match rx.recv_timeout(POLL) {
@@ -1333,6 +1343,17 @@ pub(crate) fn run_module_turn(
             Ok(signal) => transcript.hear(signal),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+        }
+        // The host cancelled a turn that went quiet: its children end too, and a turn that doesn't
+        // come back is given up on, as a stopped one is.
+        match quiet_since {
+            Some(at) if at.elapsed() > STOP_GRACE + STOP_GIVE_UP => break None,
+            Some(_) => {}
+            None if session.went_quiet().is_some() => {
+                close_children();
+                quiet_since = Some(Instant::now());
+            }
+            None => {}
         }
         if control.is_stopped() {
             match stop_sent {
@@ -1364,6 +1385,7 @@ pub(crate) fn run_module_turn(
     close_children();
     drain(&rx, &mut transcript);
     let stopped = control.is_stopped();
+    let went_quiet = session.went_quiet().filter(|_| !stopped);
     transcript.close_blocks();
     session.close();
 
@@ -1420,10 +1442,19 @@ pub(crate) fn run_module_turn(
             )),
         ),
     };
+    // A turn the host cancelled for going quiet ends saying so; what it used still counts.
+    let failure = match went_quiet {
+        Some(quiet) => Some(format!(
+            "{label} sent nothing for {}, so Bruk stopped this reply.",
+            format_span(quiet)
+        )),
+        None => failure,
+    };
     transcript.turn_usage(usage.as_ref());
     log::info!(
-        "chat.turn.agent_module_finished provider={} stopped={stopped} failed={} tokens={} subagent_tokens={} cost_micros={} estimate={}",
+        "chat.turn.agent_module_finished provider={} stopped={stopped} went_quiet_ms={:?} failed={} tokens={} subagent_tokens={} cost_micros={} estimate={}",
         provider.as_str(),
+        went_quiet.map(|quiet| quiet.as_millis()),
         failure.is_some() || !transcript.mcp_blocking.is_empty(),
         usage.as_ref().map_or(0, UsageReport::total_tokens),
         transcript.children_tokens().total(),

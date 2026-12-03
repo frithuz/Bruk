@@ -208,10 +208,10 @@ fn run_header(run: &WorkflowRunViewData) -> impl IntoElement {
         RunExecutionState::Failed | RunExecutionState::Stopped => {
             (palette::status_error_bg(), palette::destructive_text())
         }
-        // Held before a step, as visibly either way (BRUK-105).
-        RunExecutionState::Frozen | RunExecutionState::NeedsSignIn => {
-            (palette::pill_warning_bg(), palette::pill_warning_text())
-        }
+        // Held before a step (BRUK-105) or at one that timed out (BRUK-116), as visibly either way.
+        RunExecutionState::Frozen
+        | RunExecutionState::NeedsSignIn
+        | RunExecutionState::TimedOut => (palette::pill_warning_bg(), palette::pill_warning_text()),
     };
 
     let pill_icon = match run.execution_state {
@@ -219,9 +219,10 @@ fn run_header(run: &WorkflowRunViewData) -> impl IntoElement {
         RunExecutionState::Paused => icons::pause(pill_fg).into_element(),
         RunExecutionState::NeedsApproval => icons::shield_approval(pill_fg).into_element(),
         RunExecutionState::Succeeded => icons::status_merged(pill_fg).into_element(),
-        RunExecutionState::Failed | RunExecutionState::Frozen | RunExecutionState::NeedsSignIn => {
-            icons::alert_circle(pill_fg).into_element()
-        }
+        RunExecutionState::Failed
+        | RunExecutionState::Frozen
+        | RunExecutionState::NeedsSignIn
+        | RunExecutionState::TimedOut => icons::alert_circle(pill_fg).into_element(),
         RunExecutionState::Stopped => icons::stop_square(pill_fg).into_element(),
     };
 
@@ -267,17 +268,24 @@ fn run_header(run: &WorkflowRunViewData) -> impl IntoElement {
 }
 
 /// Says why the run is held before a step (BRUK-105): frozen, or needing its agent signed in,
-/// naming the step and what can't be reached. It offers what gives the run back (adding the agent,
-/// Preferences › Modules, or the agent's page), Resume once everything it needs is reachable,
-/// Restart Fresh unless an agent needs signing in, and Stop Run.
+/// naming the step and what can't be reached; or that it timed out at a step whose agent went
+/// quiet, and for how long (BRUK-116). It offers what gives the run back (adding the agent,
+/// Preferences › Modules, or the agent's page), Resume once everything it needs is reachable (Retry
+/// Step for a run that timed out), Restart Fresh unless an agent needs signing in or the run timed
+/// out, and Stop Run.
 fn held_run_banner(banner: store::HeldRunBanner) -> impl IntoElement {
     let mut actions = view().flex_row().items_center().gap(px(8.0));
     if banner.can_resume {
         let run_id = banner.run_id.clone();
+        let (test_id, label) = if banner.retries_step {
+            ("wf-held-retry-step", "Retry Step")
+        } else {
+            ("wf-held-resume", "Resume")
+        };
         actions = actions.child(
             button()
-                .test_id("wf-held-resume")
-                .accessibility_label("Resume")
+                .test_id(test_id)
+                .accessibility_label(label)
                 .on_press(move || store::resume_held_run(&run_id))
                 .px(px(14.0))
                 .py(px(7.0))
@@ -285,7 +293,7 @@ fn held_run_banner(banner: store::HeldRunBanner) -> impl IntoElement {
                 .bg(palette::nav_active_bg())
                 .active(|s| s.opacity(0.85))
                 .child(
-                    text("Resume")
+                    text(label)
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::nav_active_fg()),
@@ -412,6 +420,10 @@ fn step_card(step: &RunStepDetail, index: usize, selected: bool) -> impl IntoEle
         RunStepStatus::Stopped => (
             palette::text_muted(),
             icons::stop_square(palette::text_muted()).into_element(),
+        ),
+        RunStepStatus::TimedOut => (
+            palette::pill_warning_text(),
+            icons::alert_circle(palette::pill_warning_text()).into_element(),
         ),
     };
 

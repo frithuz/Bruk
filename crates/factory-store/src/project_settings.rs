@@ -4,7 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use factory_config::{ProjectSettings, ProjectSettingsTab, SandboxRequestAnswer};
+use factory_config::{
+    MAX_STEP_TIMEOUT_MINUTES, MIN_STEP_TIMEOUT_MINUTES, ProjectSettings, ProjectSettingsTab,
+    SandboxRequestAnswer,
+};
 use factory_github::{IntakeRule, ProjectWorkQueue};
 use factory_module_api::issues::IssueFilterClause;
 use factory_secrets::{InternalPurpose, SecretKind, SecretRecord};
@@ -927,8 +930,10 @@ pub fn step_project_step_timeout(delta: i32) {
     core().with_untracked(|core| {
         project_settings().update(|settings_state| {
             let settings = settings_state.ensure_project_settings_mut(core);
-            settings.step_timeout_minutes =
-                (settings.step_timeout_minutes as i32 + delta).clamp(5, 120) as u32;
+            settings.step_timeout_minutes = (settings.step_timeout_minutes as i32 + delta).clamp(
+                MIN_STEP_TIMEOUT_MINUTES as i32,
+                MAX_STEP_TIMEOUT_MINUTES as i32,
+            ) as u32;
             settings_state.persist_active_project_settings(core);
         })
     });

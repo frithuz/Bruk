@@ -122,8 +122,9 @@ pub enum RunnerError {
     #[error("{0}")]
     ModuleStep(String),
     /// The run stopped before a step: a step it could still reach uses an agent or model that
-    /// can't be reached (BRUK-105).
-    #[error("stopped before step '{}': {}", .0.before.title, .0.hold.cause)]
+    /// can't be reached (BRUK-105). Or it stopped at an agent step whose agent went quiet for the
+    /// project's step timeout (BRUK-116).
+    #[error("held at step '{}': {}", .0.before.title, .0.hold.cause)]
     Held(Box<RunHeldAt>),
     /// A held run couldn't go on from where it stopped: its workflow no longer has the steps it
     /// stopped among.
@@ -192,29 +193,57 @@ impl std::fmt::Debug for RunAccess {
 /// from that step.
 #[derive(Debug)]
 pub struct RunHeldAt {
-    /// The step it stopped before.
+    /// The step it stopped before, or the agent step that timed out.
     pub before: HeldStep,
-    /// The first step ahead that can't run, and why.
+    /// The first step ahead that can't run, and why; the step itself when it timed out.
     pub blocked: AgentStepRef,
     pub hold: AgentHold,
-    /// Every agent step the run could still reach.
+    /// Every agent step the run could still reach, the one that timed out included.
     pub ahead: Vec<AgentStepRef>,
+    /// Set when the step `before` timed out (BRUK-116): its agent sent nothing for this long.
+    pub quiet: Option<Duration>,
     /// Where the run is in its workflow, innermost first, filled in on the way up.
     frames: Vec<ResumeFrame>,
 }
 
-/// What a run that stopped before a step reports ([`RunnerEvent::RunHeld`]).
+impl RunHeldAt {
+    /// The state a run held here takes.
+    pub fn state(&self) -> RunExecutionState {
+        held_state(&self.hold, self.quiet)
+    }
+}
+
+/// What a run that stopped before a step, or timed out at one, reports
+/// ([`RunnerEvent::RunHeld`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunHoldReport {
-    /// The step it stopped before.
+    /// The step it stopped before, or the agent step that timed out, which going on runs again.
     pub before: HeldStep,
-    /// The first step ahead that can't run, and why.
+    /// The first step ahead that can't run, and why; the step itself when it timed out.
     pub blocked: AgentStepRef,
     pub hold: AgentHold,
-    /// Every agent step the run could still reach.
+    /// Every agent step the run could still reach, the one that timed out included.
     pub ahead: Vec<AgentStepRef>,
+    /// Set when the step `before` timed out (BRUK-116): its agent sent nothing for this long.
+    pub quiet: Option<Duration>,
     /// Where it goes on from; `None` when it stopped before it started.
     pub resume: Option<RunResume>,
+}
+
+impl RunHoldReport {
+    /// The state the run is held in.
+    pub fn state(&self) -> RunExecutionState {
+        held_state(&self.hold, self.quiet)
+    }
+}
+
+/// Timed out when the step went quiet, and otherwise as the agent hold says.
+fn held_state(hold: &AgentHold, quiet: Option<Duration>) -> RunExecutionState {
+    if quiet.is_some() {
+        RunExecutionState::TimedOut
+    } else {
+        hold.state()
+    }
 }
 
 /// Complete configuration passed to [`spawn_workflow_run`] or [`execute_workflow_blocking`].
@@ -277,6 +306,11 @@ pub struct WorkflowRunRequest {
     pub resume: Option<RunResume>,
     /// How many subagents an agent step runs at once, and how long one wait for them lasts.
     pub subagents: SubagentSettings,
+    /// How long an agent step's agent may send nothing before Bruk stops the step and holds the
+    /// run as timed out (BRUK-116): the project's step timeout. Time a question waits for a
+    /// person doesn't count, and what the step's subagents do counts as the step's. `None`
+    /// never times a step out.
+    pub step_timeout: Option<Duration>,
 }
 
 /// How a run's agent steps run their subagents (BRUK-111): how many at once (the workflow's own
@@ -687,7 +721,8 @@ pub enum RunnerEvent {
         approved: bool,
     },
     /// The run stopped before a step, as a step it could still reach uses an agent or model that
-    /// can't be reached. Its [`RunnerEvent::RunFinished`] follows, frozen or needing sign-in.
+    /// can't be reached, or at an agent step that went quiet for the project's step timeout. Its
+    /// [`RunnerEvent::RunFinished`] follows, frozen, needing sign-in or timed out.
     RunHeld {
         report: Box<RunHoldReport>,
     },
@@ -935,8 +970,8 @@ pub fn execute_workflow_blocking(
             None,
         ),
         Err(RunnerError::Held(at)) => {
-            let status = at.hold.state();
-            let summary = held_summary(&at.before, &at.hold);
+            let status = at.state();
+            let summary = held_summary(&at);
             held = Some(at);
             (status, summary, None)
         }
@@ -977,6 +1012,7 @@ pub fn execute_workflow_blocking(
             blocked,
             hold,
             ahead,
+            quiet,
             mut frames,
         } = *at;
         frames.reverse();
@@ -1010,6 +1046,7 @@ pub fn execute_workflow_blocking(
                 blocked,
                 hold,
                 ahead,
+                quiet,
                 resume: Some(resume),
             }),
         });
@@ -1060,6 +1097,7 @@ fn hold_before_start(
         blocked,
         hold,
         ahead,
+        quiet: None,
         frames: Vec::new(),
     }))
 }
@@ -1072,8 +1110,8 @@ fn finish_held_before_start(
     planned: Vec<PlannedStepSummary>,
     held: RunHeldAt,
 ) -> RunOutcomeSummary {
-    let status = held.hold.state();
-    let summary = held_summary(&held.before, &held.hold);
+    let status = held.state();
+    let summary = held_summary(&held);
     log::info!(
         "workflow.run.held_before_start run_id={} run_number={} workflow={:?} state={status:?} blocked_step={:?} provider={} model={:?}",
         request.run_id,
@@ -1097,6 +1135,7 @@ fn finish_held_before_start(
             blocked: held.blocked,
             hold: held.hold,
             ahead: held.ahead,
+            quiet: None,
             resume: None,
         }),
     });
@@ -1139,14 +1178,16 @@ fn resumed_checkout(resume: &RunResume) -> Result<(PathBuf, String, bool), Strin
     ))
 }
 
-/// What a run held before `before` says it is: `"Frozen before step 'Review': Claude runs through
-/// the Claude module, which is turned off in Preferences › Modules"`.
-fn held_summary(before: &HeldStep, hold: &AgentHold) -> String {
+/// What a held run says it is: `"Frozen before step 'Review': Claude runs through the Claude
+/// module, which is turned off in Preferences › Modules"`, or `"Timed out at step 'Implement':
+/// Claude sent nothing for 30 minutes"`.
+fn held_summary(held: &RunHeldAt) -> String {
+    let place = if held.quiet.is_some() { "at" } else { "before" };
     format!(
-        "{} before step '{}': {}",
-        hold.state().label(),
-        before.title,
-        hold.cause
+        "{} {place} step '{}': {}",
+        held.state().label(),
+        held.before.title,
+        held.hold.cause
     )
 }
 
@@ -1213,13 +1254,19 @@ impl ExecutionCursor<'_> {
     /// and none starts that can't finish (BRUK-105). Bruk's settings say which can't
     /// ([`RunAccess`]); the host that is up says too, for the agent of the step about to run, in
     /// case its module was turned off a moment ago.
-    fn hold_before_step(&self, node: &WorkflowNodeDef) -> Result<(), RunnerError> {
-        let defaults = agent_defaults(self.request);
-        let mut ahead = agent_steps(std::slice::from_ref(node), defaults);
-        let own = ahead.len();
+    /// The agent steps the run could still reach from `node` on: its own, then every one after
+    /// it, level by level outwards.
+    fn agent_steps_from(&self, node: &WorkflowNodeDef) -> Vec<AgentStepRef> {
+        let mut ahead = agent_steps(std::slice::from_ref(node), agent_defaults(self.request));
         for level in self.ahead.iter().rev() {
             ahead.extend(level.iter().cloned());
         }
+        ahead
+    }
+
+    fn hold_before_step(&self, node: &WorkflowNodeDef) -> Result<(), RunnerError> {
+        let own = agent_steps(std::slice::from_ref(node), agent_defaults(self.request)).len();
+        let ahead = self.agent_steps_from(node);
         let blocked = ahead.iter().enumerate().find_map(|(i, step)| {
             let hold = self.request.access.hold_for(&step.agent).or_else(|| {
                 (i < own)
@@ -1250,6 +1297,7 @@ impl ExecutionCursor<'_> {
             blocked,
             hold,
             ahead,
+            quiet: None,
             frames: Vec::new(),
         })))
     }
@@ -4623,6 +4671,7 @@ mod tests {
             access: RunAccess::new(),
             resume: None,
             subagents: SubagentSettings::default(),
+            step_timeout: None,
         }
     }
 

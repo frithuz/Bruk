@@ -1127,7 +1127,7 @@ impl ProjectDatabase {
                  summary = excluded.summary,
                  view_json = excluded.view_json,
                  finished_at = excluded.finished_at,
-                 hold_json = CASE WHEN excluded.status IN (?21, ?22)
+                 hold_json = CASE WHEN excluded.status IN (?21, ?22, ?23)
                      THEN workflow_runs.hold_json ELSE NULL END",
             params![
                 run.id,
@@ -1154,6 +1154,7 @@ impl ProjectDatabase {
                 // A run that goes on, or ends, no longer keeps where it was held.
                 serde_json::to_string(&RunExecutionState::Frozen)?,
                 serde_json::to_string(&RunExecutionState::NeedsSignIn)?,
+                serde_json::to_string(&RunExecutionState::TimedOut)?,
             ],
         )?;
         Ok(())
@@ -3776,6 +3777,7 @@ mod tests {
                 },
             }],
             resume: None,
+            quiet_secs: None,
         };
         let finished = PersistedWorkflowRun {
             id: "run-2".to_owned(),

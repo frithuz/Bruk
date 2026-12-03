@@ -25,6 +25,11 @@ Budget Guard checkbox says so for that run. Approving lets it carry on without a
 anything else (Stop Run included) stops it. With waiting off, the run goes on and its Budget Guard
 shows it over the budget.
 
+The budget is checked when a step ends, not while it runs, so one long step can go past it by
+whatever that step spends. The step timeout (Project Settings › Agents & limits) stops only a step
+that goes quiet, not one that keeps working. A step that timed out counts what it used, and the
+budget is checked once **Retry Step** has run it to its end.
+
 ## The Dashboard
 
 Every token and cent a chat uses is recorded per turn and counted on the **Dashboard** next to

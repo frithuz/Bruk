@@ -7,6 +7,10 @@
 //! [`agent_steps`] lists them, with the agent and model each runs with. A run held that way keeps
 //! a [`HeldRunRecord`]: the workflow it ran, the steps still ahead, and, once it had started, the
 //! [`RunResume`] it goes on from.
+//!
+//! A run whose agent step went quiet for the project's step timeout (BRUK-116) is held the same
+//! way, at that step rather than before it: its record says how long the step was quiet, and
+//! going on runs the step again (Retry Step).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -170,6 +174,10 @@ pub struct HeldRunRecord {
     /// Where the run goes on from; `None` for a run held before it started, which Resume starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<RunResume>,
+    /// For a run that timed out at `before_step` (BRUK-116): how long, in seconds, the step's
+    /// agent had sent nothing when Bruk stopped it. Going on runs that step again (Retry Step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_secs: Option<u64>,
 }
 
 /// Where a run that stopped before a step goes on from: its checkout, its place in its workflow,
@@ -391,6 +399,7 @@ nodes:
                 went_past_budget: false,
                 elapsed_ms: 900,
             }),
+            quiet_secs: Some(1_800),
         };
         let saved = serde_json::to_string(&record).unwrap();
         let read: HeldRunRecord = serde_json::from_str(&saved).unwrap();

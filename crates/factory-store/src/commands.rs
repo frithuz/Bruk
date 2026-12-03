@@ -226,6 +226,7 @@ pub fn command_context() -> CommandContext {
             RunExecutionState::Stopped => RunState::Stopped,
             RunExecutionState::Frozen => RunState::Frozen,
             RunExecutionState::NeedsSignIn => RunState::NeedsSignIn,
+            RunExecutionState::TimedOut => RunState::TimedOut,
         });
     }
     context

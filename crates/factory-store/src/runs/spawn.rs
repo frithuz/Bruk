@@ -342,6 +342,7 @@ fn run_request(
     );
     let inputs = run_task_inputs(task, issue_number, &source_name);
     let runtime_root = core.home.as_ref().map(|home| home.run_dir(&run_id));
+    let step_timeout = settings.step_timeout();
     let request = WorkflowRunRequest {
         run_id,
         run_number,
@@ -391,6 +392,7 @@ fn run_request(
             app_limit: core.preferences.general.max_concurrent_subagents,
             ..SubagentSettings::default()
         },
+        step_timeout: Some(step_timeout),
     };
     request
         .access
@@ -897,6 +899,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                     before_step: report.before,
                                     ahead: report.ahead,
                                     resume: report.resume,
+                                    quiet_secs: report.quiet.map(|quiet| quiet.as_secs()),
                                 },
                             });
                         if record_is_ours

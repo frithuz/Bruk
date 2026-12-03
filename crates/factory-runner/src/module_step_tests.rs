@@ -263,6 +263,7 @@ fn request(
         access: RunAccess::new(),
         resume: None,
         subagents: crate::SubagentSettings::default(),
+        step_timeout: None,
     }
 }
 

@@ -5,8 +5,8 @@ checkout.
 
 - [Module steps](module-steps.md): steps of a kind a module adds, such as OpenRouter's *Model call*.
 - [Subagents](../agents/subagents.md): the agents a step's agent can hand work to.
-- [Held runs](held-runs.md): runs that stop before a step whose agent or model can't be reached, and
-  workflows held back from new runs.
+- [Held runs](held-runs.md): runs that stop before a step whose agent or model can't be reached, or
+  at a step that went quiet, and workflows held back from new runs.
 - [Costs and budgets](../costs/README.md): what a run spends, and its per-run budget.
 
 ## Agent steps
@@ -22,6 +22,14 @@ used (see [Subagents](../agents/subagents.md)).
 
 **Stop** cancels the step's turn, ending its subagents first. Steering a run reaches the running turn when the agent can take
 it, and otherwise goes with the next step's prompt.
+
+A step whose agent sends nothing (no reply, thought, tool call, plan or usage report) for the
+project's **Step timeout** (Project Settings › Agents & limits, 30 minutes unless changed) is
+stopped as Stop would stop it. Time a question waits for you in the Inbox doesn't count, and what
+the step's subagents do counts as the step's own, so a step waiting on a subagent that works isn't
+stopped. The step shows as **Timed out**, with what it used counted, and the run waits at that step
+as **Timed out**, keeping the earlier steps' work: **Retry Step** runs the step again, and **Stop
+Run** ends the run (see [Held runs](held-runs.md#timed-out-runs)).
 
 An agent step's `stdout` is the agent's reply text, and its `exit_code` is 0, or 1 when the step
 failed.

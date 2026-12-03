@@ -2955,15 +2955,11 @@ fn agents_and_limits_tab() -> impl IntoElement {
                     ));
                 }
 
-                // Saved, but runs neither bound loops or steps by them, keep to a monthly budget
-                // nor ask before CI changes yet.
+                // Saved, but runs neither bound loops by them, keep to a monthly budget nor ask
+                // before CI changes yet.
                 let pending_settings = factory_flags::pending_settings();
 
-                let mut concurrency_card = grouped_card(if pending_settings {
-                    "Concurrency & timeouts"
-                } else {
-                    "Concurrency"
-                })
+                let mut concurrency_card = grouped_card("Concurrency & timeouts")
                 .child(card_divider())
                 .child(setting_row(
                     "Runs at once for this project",
@@ -2993,33 +2989,31 @@ fn agents_and_limits_tab() -> impl IntoElement {
                         || store::step_project_max_concurrent_subagents(-1),
                         || store::step_project_max_concurrent_subagents(1),
                     ),
+                ))
+                .child(card_divider())
+                .child(setting_row(
+                    "Step timeout",
+                    "Stop an agent step or chat reply once its agent and subagents have sent nothing for this long. Time spent waiting for your answer to a question doesn't count. A stopped step holds its run as Timed out, to retry the step or stop the run.",
+                    stepper_control(
+                        format!("{} min", settings.step_timeout_minutes),
+                        "Decrease step timeout",
+                        "Increase step timeout",
+                        || store::step_project_step_timeout(-5),
+                        || store::step_project_step_timeout(5),
+                    ),
                 ));
                 if pending_settings {
-                    concurrency_card = concurrency_card
-                        .child(card_divider())
-                        .child(setting_row(
-                            "Max loop attempts per step",
-                            "Retry limit for fix-until-tests-pass loops before pausing for human help.",
-                            stepper_control(
-                                settings.max_loop_attempts.to_string(),
-                                "Decrease max loop attempts",
-                                "Increase max loop attempts",
-                                || store::step_project_max_loop_attempts(-1),
-                                || store::step_project_max_loop_attempts(1),
-                            ),
-                        ))
-                        .child(card_divider())
-                        .child(setting_row(
-                            "Step timeout",
-                            "Cancel a hung agent step if no tool output arrives within this window.",
-                            stepper_control(
-                                format!("{} min", settings.step_timeout_minutes),
-                                "Decrease step timeout",
-                                "Increase step timeout",
-                                || store::step_project_step_timeout(-5),
-                                || store::step_project_step_timeout(5),
-                            ),
-                        ));
+                    concurrency_card = concurrency_card.child(card_divider()).child(setting_row(
+                        "Max loop attempts per step",
+                        "Retry limit for fix-until-tests-pass loops before pausing for human help.",
+                        stepper_control(
+                            settings.max_loop_attempts.to_string(),
+                            "Decrease max loop attempts",
+                            "Increase max loop attempts",
+                            || store::step_project_max_loop_attempts(-1),
+                            || store::step_project_max_loop_attempts(1),
+                        ),
+                    ));
                 }
 
                 let mut budget_card = grouped_card("Budget & guardrails")

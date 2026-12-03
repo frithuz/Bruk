@@ -149,21 +149,7 @@ pub trait PermissionPrompter: Send + Sync {
 
 /// Formats a wait for people: "10 minutes", "1 minute", "30 seconds".
 pub(crate) fn wait_label(wait: Duration) -> String {
-    let secs = wait.as_secs();
-    let plural = |n: u64, unit: &str| {
-        if n == 1 {
-            format!("1 {unit}")
-        } else {
-            format!("{n} {unit}s")
-        }
-    };
-    if secs >= 60 && secs.is_multiple_of(60) {
-        plural(secs / 60, "minute")
-    } else if secs >= 1 {
-        plural(secs, "second")
-    } else {
-        format!("{} ms", wait.as_millis())
-    }
+    factory_types::format_span(wait)
 }
 
 enum Outcome {

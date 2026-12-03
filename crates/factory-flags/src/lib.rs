@@ -23,8 +23,8 @@ pub enum Flag {
     /// including the Preferred runner choice in Project Settings.
     Machines,
     /// Project Settings and Preferences options that are saved but that nothing acts on yet
-    /// (step timeout, loop attempts, monthly budget, CI approval, review before pull request,
-    /// workflow reloading, `.env.local`, host PATH, issue comments and verbose step logs).
+    /// (loop attempts, monthly budget, CI approval, review before pull request, workflow
+    /// reloading, `.env.local`, host PATH, issue comments and verbose step logs).
     PendingSettings,
     /// Pausing and resuming a workflow run, and pausing all agents, which only change what the
     /// views show so far.

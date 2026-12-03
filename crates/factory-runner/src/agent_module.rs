@@ -20,6 +20,12 @@
 //! returned. Everything a child does reaches the step's thread ([`ChildSignal`]), which shows it
 //! in order with the step's own events; what the step's agent shows of its calls of Bruk's tools
 //! is left out.
+//!
+//! A step whose agent sends nothing for the project's step timeout (BRUK-116), not counting time
+//! a question waits for a person and with what its subagents do counting as its own, has its turn
+//! cancelled by the host ([`SessionRequest::with_quiet_timeout`]). The step shows as timed out,
+//! with what it used, and the run is held at it ([`RunnerError::Held`]), to run it again (Retry
+//! Step) or stop.
 
 use std::{
     collections::HashMap,
@@ -46,9 +52,10 @@ use factory_modules::{
     subagents::is_subagent_tool_call, unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretsCache};
-use factory_types::{ProviderLabel, SubagentRun, SubagentWait};
+use factory_types::{ProviderLabel, SubagentRun, SubagentWait, format_span};
 use factory_workflows::{
-    definitions::AgentTaskStepDef,
+    definitions::{AgentTaskStepDef, WorkflowNodeDef},
+    run_hold::{AgentStepRef, HeldStep, StepAgent},
     step_context::{StepContextBundle, SubagentContextSpec, TemplateContext},
     workflow_run::{
         AttemptBanner, RunStepStatus, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
@@ -57,8 +64,8 @@ use factory_workflows::{
 };
 
 use crate::{
-    ExecutionCursor, GateDecision, RunnerError, RunnerEvent, StepAgentInfo, StepOutputCapture,
-    WorkflowRunRequest, announce_agent_step, begin_agent_step, emit_live_diffs,
+    AgentHold, ExecutionCursor, GateDecision, RunHeldAt, RunnerError, RunnerEvent, StepAgentInfo,
+    StepOutputCapture, WorkflowRunRequest, announce_agent_step, begin_agent_step, emit_live_diffs,
     record_step_outputs, report_mcp_failure, step_agent_info, truncate_for_prompt,
 };
 
@@ -531,6 +538,9 @@ struct StepTranscript<'a> {
     /// and how long it was given, rather than ones it reported failed.
     mcp_stalled: Vec<String>,
     open_timeout_secs: Option<u64>,
+    /// The step timeout after which the host cancelled the step's last turn, because its agent
+    /// and subagents sent nothing for that long (BRUK-116).
+    went_quiet: Option<Duration>,
     /// What each of the step's subagents' sessions has done so far that its run doesn't show
     /// yet, by child id.
     children: HashMap<String, ChildLog>,
@@ -1065,12 +1075,16 @@ fn session_request(
     if let Some(effort) = bundle.reasoning_effort.clone() {
         request = request.with_reasoning_effort(effort);
     }
+    // Set before the step's subagents copy the request, so what they do counts as the step's.
+    if let Some(timeout) = cursor.request.step_timeout {
+        request = request.with_quiet_timeout(timeout);
+    }
     request
 }
 
 /// Opens one session for the step, runs its turn (cancelling it when a server the step needs
-/// fails, and on Stop), and closes it. Its subagents' children, if it has any, are stopped and
-/// closed before it is.
+/// fails, and on Stop; the host cancels it when it goes quiet), and closes it. Its subagents'
+/// children, if it has any, are stopped and closed before it is.
 #[allow(clippy::too_many_arguments)]
 fn run_session(
     cursor: &ExecutionCursor<'_>,
@@ -1188,6 +1202,7 @@ fn run_session(
 
     let mut steering_open = session.agent().capabilities.supports_steering;
     let mut stop_sent: Option<Instant> = None;
+    let mut quiet_since: Option<Instant> = None;
     let mut cancelled_for_mcp = false;
     let result = loop {
         match rx.recv_timeout(POLL) {
@@ -1195,6 +1210,20 @@ fn run_session(
             Ok(signal) => transcript.hear(cursor, signal),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+        }
+        // The host cancelled a turn that went quiet: its children end too, and a turn that doesn't
+        // come back is given up on, as a stopped one is.
+        match quiet_since {
+            Some(at) if at.elapsed() > STOP_GRACE + STOP_GIVE_UP => break None,
+            Some(_) => {}
+            None if session.went_quiet().is_some() => {
+                // Not drained here: the turn's end may be waiting on `rx` already.
+                if let Some(children) = children {
+                    children.subagents.close(STOP_GRACE);
+                }
+                quiet_since = Some(Instant::now());
+            }
+            None => {}
         }
         if cursor.control.is_stopped() {
             match stop_sent {
@@ -1242,7 +1271,11 @@ fn run_session(
             *blocks_session,
         );
     }
-    transcript.finish(cursor, cursor.control.is_stopped());
+    transcript.went_quiet = session.went_quiet();
+    transcript.finish(
+        cursor,
+        cursor.control.is_stopped() || transcript.went_quiet.is_some(),
+    );
     close_children(transcript);
     session.close();
     SessionEnd::Turn(result)
@@ -1475,6 +1508,7 @@ pub(crate) fn execute_module_step(
         mcp_blocking: Vec::new(),
         mcp_stalled: Vec::new(),
         open_timeout_secs: None,
+        went_quiet: None,
         children: HashMap::new(),
     };
     // Servers the agent can't reach over their transport (Codex and SSE) are problems of the
@@ -1575,6 +1609,22 @@ pub(crate) fn execute_module_step(
         });
     };
     let stopped = cursor.control.is_stopped();
+    // A step whose agent went quiet holds the run at it rather than failing (BRUK-116).
+    if !stopped
+        && transcript.mcp_blocking.is_empty()
+        && let Some(quiet) = transcript.went_quiet
+    {
+        return Err(time_out_step(
+            cursor,
+            step,
+            &bundle,
+            &transcript,
+            step_index,
+            started,
+            &used,
+            quiet,
+        ));
+    }
 
     let label = provider.label();
     let (message_text, failure) = match end {
@@ -1722,6 +1772,77 @@ pub(crate) fn execute_module_step(
         stderr,
         output,
     })
+}
+
+/// Ends an agent step whose agent, and subagents, sent nothing for the project's step timeout
+/// (BRUK-116): it shows as timed out, with what it used, and the run is held at it, to run it
+/// again under the same number (Retry Step) or stop. Nothing it said becomes its output, and the
+/// budget is checked once the step runs to its end.
+#[allow(clippy::too_many_arguments)]
+fn time_out_step(
+    cursor: &mut ExecutionCursor<'_>,
+    step: &AgentTaskStepDef,
+    bundle: &StepContextBundle,
+    transcript: &StepTranscript<'_>,
+    step_index: usize,
+    started: Instant,
+    used: &StepUsage,
+    quiet: Duration,
+) -> RunnerError {
+    let cause = format!(
+        "{} sent nothing for {}",
+        transcript.provider.label(),
+        format_span(quiet)
+    );
+    transcript.notice(
+        cursor,
+        format!(
+            "{cause}, so Bruk stopped this step. Retry Step runs it again, and the steps before it keep their work."
+        ),
+    );
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let _ = cursor.tx.send(RunnerEvent::StepFinished {
+        step_index,
+        status: RunStepStatus::TimedOut,
+        duration_ms,
+        output_preview: truncate_for_prompt(&cause, 240),
+        tokens_used: used.tokens,
+        cost_micros: used.cost_micros,
+        cost_is_estimate: used.cost_is_estimate,
+    });
+    emit_live_diffs(cursor);
+    log::info!(
+        "workflow.step.timed_out run_id={} step_index={step_index} step={:?} quiet_ms={} duration_ms={duration_ms} tokens={} cost_micros={}",
+        cursor.request.run_id,
+        step.name,
+        quiet.as_millis(),
+        used.tokens,
+        used.cost_micros,
+    );
+    // Going on runs this step again, as the same step of the run view.
+    cursor.next_step_index = step_index;
+    let ahead = cursor.agent_steps_from(&WorkflowNodeDef::AgentTask(step.clone()));
+    RunnerError::Held(Box::new(RunHeldAt {
+        before: HeldStep {
+            index: step_index,
+            title: step.name.clone(),
+        },
+        blocked: AgentStepRef {
+            step_id: step.id.clone(),
+            title: step.name.clone(),
+            agent: StepAgent {
+                provider: bundle.provider.clone(),
+                model: bundle.model.clone(),
+            },
+        },
+        hold: AgentHold {
+            needs_sign_in: false,
+            cause,
+        },
+        ahead,
+        quiet: Some(quiet),
+        frames: Vec::new(),
+    }))
 }
 
 /// Says why a step that used tokens adds nothing to the run's cost: the agent reported none,

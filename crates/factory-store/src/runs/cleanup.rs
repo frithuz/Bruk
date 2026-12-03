@@ -36,12 +36,14 @@ pub(crate) fn run_worktree_goes(
     match status {
         RunExecutionState::Succeeded => clean_up_after_success,
         RunExecutionState::Failed | RunExecutionState::Stopped => !keep_failed,
-        // A run held before a step keeps its worktree to go on in (BRUK-105).
+        // A run held before a step (BRUK-105), or at one that timed out (BRUK-116), keeps its
+        // worktree to go on in.
         RunExecutionState::Running
         | RunExecutionState::Paused
         | RunExecutionState::NeedsApproval
         | RunExecutionState::Frozen
-        | RunExecutionState::NeedsSignIn => false,
+        | RunExecutionState::NeedsSignIn
+        | RunExecutionState::TimedOut => false,
     }
 }
 

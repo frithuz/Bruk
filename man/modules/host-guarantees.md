@@ -52,7 +52,10 @@ modules from outside Bruk:
   with a warning. Stop
   calls `AgentSession::cancel`, and if the turn hasn't ended after a grace period, the host stops
   every process the module started with the session's environment; closing a session stops them
-  too.
+  too. A turn that sends no event for the project's step timeout, not counting the time a
+  permission question waits for a person, and with the events of its subagents' sessions counting
+  as its own, is cancelled the same way, grace period and all. Send events as the turn goes, and
+  end a cancelled turn promptly with `StopReason::Cancelled` and what it used.
 - **Process containment.** Every process a module starts runs in its own process group and
   session, and is stopped on Stop, at its deadline, and when Bruk quits. Its environment is built
   from scratch: `MINIMAL_ENV_VARS` and the module's own variables, plus, for
@@ -85,7 +88,9 @@ prompted), as do the servers of an `AgentError::McpServersStalled`, and the step
 user, who can start it again in a new session without each of those servers or without all of
 them (Start Without It) or stop the run. A session that timed out while opening
 (`AgentError::Timeout`) with no server to blame waits for the user to try again (Try Again).
-The tokens of every session the step opened count toward it.
+A step whose turn the host cancelled for going quiet shows as timed out and holds its run at that
+step, to run it again in a new session (Retry Step) or stop. The tokens of every session the step
+opened count toward it.
 
 Chats work the same way, one session per message: a new session for a chat's first message, and
 after that the chat's own session reopened with `resume_session_id` and `replay_history: false`,
@@ -106,4 +111,5 @@ be unique within a turn: the chat matches a call's updates within the turn that 
 An MCP server that stops a chat's turn fails it with a banner offering Start Without It, which
 leaves the server out of that chat's later sessions and sends the message again, and Start
 Without All of Them when several stopped it. A turn whose session timed out while opening, with
-no server to blame, fails with Try Again, which sends the message again.
+no server to blame, fails with Try Again, which sends the message again. A turn the host cancelled
+for going quiet fails saying how long the agent sent nothing.

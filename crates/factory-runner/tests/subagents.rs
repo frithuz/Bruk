@@ -400,6 +400,7 @@ impl Fixture {
                 wait_limit: wait,
                 ..SubagentSettings::default()
             },
+            step_timeout: None,
         }
     }
 
@@ -1178,5 +1179,72 @@ fn the_agents_own_subagents_are_off_in_every_session() {
                 }
             }
         }
+    }
+}
+
+// ---- Steps that go quiet (BRUK-116) ----------------------------------------------------------
+
+/// A step whose agent sends nothing for the step timeout has its turn cancelled through the
+/// agent's adapter and holds the run as timed out, the same way for every agent, with what the
+/// turn used counted.
+#[test]
+fn a_quiet_step_times_out_the_same_way_for_every_agent() {
+    for agent in AGENTS {
+        let f = fixture(agent, |turn| {
+            turn.message("Thinking it over.");
+            turn.wait_for_cancel(Duration::from_secs(20));
+            FakeTurnEnd::cancelled().with_usage(step_usage())
+        });
+        let mut req = f.request(Duration::from_secs(10));
+        req.step_timeout = Some(Duration::from_millis(500));
+        let events = run(req);
+        let (status, error) = run_status(&events);
+        assert_eq!(status, RunExecutionState::TimedOut, "{agent:?} {error:?}");
+        let (step_status, preview, tokens) = step_finished(&events);
+        assert_eq!(step_status, RunStepStatus::TimedOut, "{agent:?}");
+        assert_eq!(
+            preview,
+            format!("{} sent nothing for 500 ms", agent.name()),
+            "{agent:?}"
+        );
+        assert_eq!(tokens, STEP_TOKENS, "{agent:?}");
+        assert_eq!(f.fake.received("session/cancel").len(), 1, "{agent:?}");
+        let step = shown_step(&events);
+        assert_eq!(step.status, RunStepStatus::TimedOut, "{agent:?}");
+    }
+}
+
+/// A step that waits on its subagent doesn't time out while the subagent works, however long that
+/// takes, the same way for every agent: what the subagent does counts as the step's.
+#[test]
+fn a_step_waiting_on_a_working_subagent_doesnt_time_out() {
+    for agent in AGENTS {
+        let f = fixture(agent, |turn| {
+            if turn.prompt_text() != STEP_PROMPT {
+                // Busy for well past the step timeout, saying so as it goes.
+                for _ in 0..15 {
+                    turn.thought("Still digging.");
+                    thread::sleep(Duration::from_millis(100));
+                }
+                turn.message("Found it.");
+                return FakeTurnEnd::end_turn().with_usage(child_usage());
+            }
+            let server = turn.mcp_server("bruk").unwrap();
+            let id = delegate(&server, "delegate_to_helper", "Dig.");
+            let (answers, _) = collect(&server, vec![id]);
+            turn.message(&answers);
+            FakeTurnEnd::end_turn().with_usage(step_usage())
+        });
+        let mut req = f.request(Duration::from_secs(10));
+        req.step_timeout = Some(Duration::from_millis(500));
+        let events = run(req);
+        let (status, error) = run_status(&events);
+        assert_eq!(status, RunExecutionState::Succeeded, "{agent:?} {error:?}");
+        assert!(f.fake.received("session/cancel").is_empty(), "{agent:?}");
+        let reply = reply(&events);
+        assert!(
+            reply.contains("(Helper, finished)\n\nFound it."),
+            "{agent:?} {reply}"
+        );
     }
 }

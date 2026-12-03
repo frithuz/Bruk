@@ -370,6 +370,7 @@ impl Fixture {
                 wait_limit: wait,
                 ..SubagentSettings::default()
             },
+            quiet_timeout: None,
         }
     }
 
@@ -1116,5 +1117,74 @@ fn children_the_agent_never_waited_for_end_with_its_turn() {
             CHAT_TOKENS + CHILD_TOKENS,
             "{agent:?}"
         );
+    }
+}
+
+// ---- Turns that go quiet (BRUK-116) ----------------------------------------------------------
+
+/// A chat turn whose agent sends nothing for the step timeout is cancelled through the agent's
+/// adapter and ends with a notice saying so, the same way for every agent, with what it used
+/// counted. A turn waiting on a subagent that works past the timeout isn't stopped.
+#[test]
+fn a_quiet_chat_turn_ends_the_same_way_for_every_agent_unless_its_subagent_works() {
+    for agent in AGENTS {
+        let f = fixture(agent, |turn| {
+            match turn.prompt_text().as_str() {
+                "Go quiet." => {
+                    turn.message("Thinking it over.");
+                    turn.wait_for_cancel(Duration::from_secs(20));
+                    FakeTurnEnd::cancelled().with_usage(chat_usage())
+                }
+                // The subagent, busy for well past the step timeout.
+                "Dig." => {
+                    for _ in 0..15 {
+                        turn.thought("Still digging.");
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    turn.message("Found it.");
+                    FakeTurnEnd::end_turn().with_usage(child_usage())
+                }
+                _ => {
+                    let server = turn.mcp_server("bruk").unwrap();
+                    let id = delegate(&server, "delegate_to_helper", "Dig.");
+                    let (answers, _) = collect(&server, vec![id]);
+                    turn.message(&answers);
+                    FakeTurnEnd::end_turn().with_usage(chat_usage())
+                }
+            }
+        });
+
+        let mut req = f.request(Duration::from_secs(10));
+        req.quiet_timeout = Some(Duration::from_millis(500));
+        req.prompt = "Go quiet.".to_owned();
+        let events = turn(req);
+        assert_eq!(
+            finished(&events),
+            (
+                ChatSessionStatus::Failed,
+                Some(format!(
+                    "{} sent nothing for 500 ms, so Bruk stopped this reply.",
+                    agent.name()
+                ))
+            ),
+            "{agent:?}"
+        );
+        assert_eq!(turn_tokens(&events), CHAT_TOKENS, "{agent:?}");
+        assert_eq!(f.fake.received("session/cancel").len(), 1, "{agent:?}");
+
+        let mut req = f.request(Duration::from_secs(10));
+        req.quiet_timeout = Some(Duration::from_millis(500));
+        let events = turn(req);
+        assert_eq!(
+            finished(&events),
+            (ChatSessionStatus::Idle, None),
+            "{agent:?}"
+        );
+        assert_eq!(
+            f.fake.received("session/cancel").len(),
+            1,
+            "{agent:?}: nothing more was cancelled"
+        );
+        assert!(reply(&events).contains("Found it."), "{agent:?}");
     }
 }

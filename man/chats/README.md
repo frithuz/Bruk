@@ -46,7 +46,12 @@ While it replies, the composer takes more messages: an agent that can be steered
 them in the running turn, and otherwise they're sent as the next message once the reply ends
 (after Stop, the chat lists the ones the agent never got). Stop ends the turn's subagents, then
 cancels the turn, and the host stops the agent's processes if it hasn't ended a few seconds later;
-subagents still running when a reply ends are stopped with it. A chat whose agent's module
+subagents still running when a reply ends are stopped with it. A reply whose agent sends nothing
+(no reply, thought, tool call, plan or usage report) for the project's **Step timeout** (Project
+Settings › Agents & limits, 30 minutes unless changed) is stopped the same way, and the chat says
+so: "Claude sent nothing for 30 minutes, so Bruk stopped this reply." Time a question waits for
+your answer doesn't count, and what the chat's subagents do counts as its own. What the reply used
+still counts, and your next message carries on the same conversation. A chat whose agent's module
 isn't loaded fails, naming the agent. A chat from before agents ran through their modules starts
 a new conversation with its next message, and says so: a module can't reopen a session its
 agent's CLI started.

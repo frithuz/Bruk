@@ -126,7 +126,8 @@ A child session never gets Bruk's own tools, so there's one level of subagents o
 
 `cancel` and `steer` are called from another thread while `prompt` runs; `cancel` asks the agent
 to stop the turn, and `prompt` then returns `StopReason::Cancelled`. `close` ends the session and
-everything it started.
+everything it started. Besides Stop, the host cancels a turn that sends no event for the project's
+step timeout, so pass on what the agent reports as it works rather than holding it back.
 
 Errors are `AgentError`s, and Bruk acts on the variant: `NotInstalled` and `AuthRequired` offer the
 fix, `QuotaExceeded` says when to try again, and `McpServerFailed` with `blocks_session` offers to

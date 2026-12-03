@@ -112,7 +112,7 @@ small expression, or built:
 | `has_selected_project` | A project is selected in the sidebar. |
 | `has_run` | The window shows a run. |
 | `view == "…"` | The window shows that page: `dashboard`, `inbox`, `machines`, `work_queue`, `workflows`, `workflow_editor`, `workflow_run`, `project_settings`, `register_project`, `chat` or `workspace` (`View`). |
-| `run_state == "…"` | The run the window shows is `running`, `paused`, `needs_approval`, `succeeded`, `failed` or `stopped`, or, since API 0.3, `frozen` or `needs_sign_in`: stopped before its next step because an agent or model a step ahead uses can't be reached, or needs signing in again (`RunState`). Without a run, no `run_state == …` holds. |
+| `run_state == "…"` | The run the window shows is `running`, `paused`, `needs_approval`, `succeeded`, `failed` or `stopped`, or, since API 0.3, `frozen` or `needs_sign_in`: stopped before its next step because an agent or model a step ahead uses can't be reached, or needs signing in again, or `timed_out`: stopped at an agent step whose agent sent nothing for the project's step timeout (`RunState`). Without a run, no `run_state == …` holds. |
 
 Join them with `!`, `&&` and `||` (in that order of precedence) and parentheses, and compare with
 `==` or `!=`:

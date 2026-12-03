@@ -1,6 +1,6 @@
 //! Per-project settings domain model and placeholder fixtures.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -14,6 +14,13 @@ use factory_types::{
 use crate::{
     bruk_home::validate_branch_name, mcp::McpServerDef, sandbox_policy::SandboxNetworkPolicy,
 };
+
+/// The step timeout of a project that hasn't set its own, in minutes (BRUK-116).
+pub const DEFAULT_STEP_TIMEOUT_MINUTES: u32 = 30;
+/// The shortest step timeout Project Settings offers, in minutes.
+pub const MIN_STEP_TIMEOUT_MINUTES: u32 = 5;
+/// The longest step timeout Project Settings offers, in minutes.
+pub const MAX_STEP_TIMEOUT_MINUTES: u32 = 120;
 
 /// Left-rail navigation sections inside the Project Settings window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -283,6 +290,20 @@ where
 }
 
 impl ProjectSettings {
+    /// How long an agent step's or chat turn's agent may send nothing before Bruk stops it
+    /// (BRUK-116): the project's step timeout, within what Project Settings offers.
+    pub fn step_timeout(&self) -> Duration {
+        let minutes = self
+            .step_timeout_minutes
+            .clamp(MIN_STEP_TIMEOUT_MINUTES, MAX_STEP_TIMEOUT_MINUTES);
+        Duration::from_secs(u64::from(minutes) * 60)
+    }
+
+    /// [`ProjectSettings::step_timeout`] for a project without settings.
+    pub fn default_step_timeout() -> Duration {
+        Duration::from_secs(u64::from(DEFAULT_STEP_TIMEOUT_MINUTES) * 60)
+    }
+
     /// Clean initial settings for a real project with no mocked issue counts, rules, or secrets.
     pub fn empty(project_name: &str, root_path: &str, default_branch: &str) -> Self {
         let branch = if default_branch.trim().is_empty() {
@@ -337,7 +358,7 @@ impl ProjectSettings {
             inherit_host_path: true,
 
             max_loop_attempts: 5,
-            step_timeout_minutes: 30,
+            step_timeout_minutes: DEFAULT_STEP_TIMEOUT_MINUTES,
             per_run_budget_cents: 500,
             monthly_budget_cents: 12_000,
             pause_on_budget_limit: true,

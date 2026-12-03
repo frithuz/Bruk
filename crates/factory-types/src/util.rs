@@ -3,7 +3,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// Current Bruk desktop application version reported by this build.
@@ -87,6 +87,25 @@ pub fn format_cost_cents(cents: u64, is_estimate: bool) -> String {
 /// nearest cent.
 pub fn format_cost_micros(micros: u64, is_estimate: bool) -> String {
     format_cost_cents(micros_to_cents(micros), is_estimate)
+}
+
+/// Formats a length of time in words: "10 minutes", "1 minute", "90 seconds", "250 ms".
+pub fn format_span(span: Duration) -> String {
+    let secs = span.as_secs();
+    let plural = |n: u64, unit: &str| {
+        if n == 1 {
+            format!("1 {unit}")
+        } else {
+            format!("{n} {unit}s")
+        }
+    };
+    if secs >= 60 && secs.is_multiple_of(60) {
+        plural(secs / 60, "minute")
+    } else if secs >= 1 {
+        plural(secs, "second")
+    } else {
+        format!("{} ms", span.as_millis())
+    }
 }
 
 /// Formats cents as `$200` when whole dollars, or `$25.50` otherwise.

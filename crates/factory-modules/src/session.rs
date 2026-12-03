@@ -7,11 +7,11 @@ use std::{
     fmt,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use factory_config::{
@@ -57,6 +57,10 @@ static NEXT_SESSION_KEY: AtomicU64 = AtomicU64::new(1);
 /// ([`AgentCapabilities::refusal_cancels_turn`](factory_module_api::agent::AgentCapabilities::refusal_cancels_turn))
 /// before it gives up and the step fails.
 pub const MAX_REFUSAL_RECOVERIES: u32 = 3;
+
+/// How long a turn the host cancelled for going quiet has to end before the host stops its
+/// agent's processes (BRUK-116).
+const QUIET_STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Receives a session's events, already redacted, in the order the agent sent them. Closures
 /// `Fn(AgentEvent)` are sinks too.
@@ -110,7 +114,15 @@ pub struct SessionRequest {
     pub project_id: Option<u64>,
     pub resume_session_id: Option<String>,
     pub replay_history: bool,
-    pub timeout_secs: Option<u64>,
+    /// How long the agent may send nothing during a turn before the host cancels it (BRUK-116):
+    /// no message, thought, tool call, plan or usage report, from the agent or from a subagent
+    /// whose session was opened from a clone of this request. Time a question waits for a person
+    /// doesn't count. [`HostSession::went_quiet`] says when a turn ended that way. `None` lets
+    /// a turn go quiet for as long as it likes.
+    pub quiet_timeout: Option<Duration>,
+    /// When the turn last heard from its agent. Shared by clones of the request, so what the
+    /// subagents opened from them do counts toward the parent's quiet timeout.
+    pub(crate) activity: TurnActivity,
     /// People saw the agent's warning about running in their own checkout and went ahead.
     pub user_checkout_confirmed: bool,
     /// How a workspace-write session answers network requests and sandbox escapes: the
@@ -128,6 +140,63 @@ pub struct SessionRequest {
     pub permission_timeout: Duration,
     /// Tools of Bruk's for the agent to call, through Bruk's own MCP server (BRUK-110).
     pub bruk_tools: Option<BrukTools>,
+}
+
+/// When a turn last heard from its agent, and whether a question of its waits for a person: the
+/// clock the host's quiet timeout reads (BRUK-116). Clones share it.
+#[derive(Clone)]
+pub(crate) struct TurnActivity(Arc<Mutex<ActivityClock>>);
+
+struct ActivityClock {
+    last: Instant,
+    /// Questions waiting for a person. The clock stands still while there are any.
+    waiting: usize,
+}
+
+impl Default for TurnActivity {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(ActivityClock {
+            last: Instant::now(),
+            waiting: 0,
+        })))
+    }
+}
+
+impl fmt::Debug for TurnActivity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TurnActivity")
+    }
+}
+
+impl TurnActivity {
+    /// The agent did something: the clock starts again.
+    fn touch(&self) {
+        lock(&self.0).last = Instant::now();
+    }
+
+    /// A question waits for a person until the guard is dropped, and the clock stands still until
+    /// then. It starts again from the answer.
+    fn wait_for_person(&self) -> PersonWait<'_> {
+        lock(&self.0).waiting += 1;
+        PersonWait(self)
+    }
+
+    /// How long the agent has sent nothing, or `None` while a question waits for a person.
+    fn quiet_for(&self) -> Option<Duration> {
+        let clock = lock(&self.0);
+        (clock.waiting == 0).then(|| clock.last.elapsed())
+    }
+}
+
+/// A question waiting for a person ([`TurnActivity::wait_for_person`]).
+struct PersonWait<'a>(&'a TurnActivity);
+
+impl Drop for PersonWait<'_> {
+    fn drop(&mut self) {
+        let mut clock = lock(&(self.0).0);
+        clock.waiting = clock.waiting.saturating_sub(1);
+        clock.last = Instant::now();
+    }
 }
 
 /// The [`PermissionPrompter`] a session asks people through.
@@ -164,7 +233,8 @@ impl SessionRequest {
             project_id: None,
             resume_session_id: None,
             replay_history: false,
-            timeout_secs: None,
+            quiet_timeout: None,
+            activity: TurnActivity::default(),
             user_checkout_confirmed: false,
             network_policy: SandboxNetworkPolicy::default(),
             permission_prompter: None,
@@ -274,9 +344,11 @@ impl SessionRequest {
         self
     }
 
+    /// Cancels a turn once its agent, and the subagents opened from clones of this request, have
+    /// sent nothing for `timeout`, not counting time a question waits for a person.
     #[must_use]
-    pub fn with_timeout_secs(mut self, secs: u64) -> Self {
-        self.timeout_secs = Some(secs);
+    pub fn with_quiet_timeout(mut self, timeout: Duration) -> Self {
+        self.quiet_timeout = Some(timeout);
         self
     }
 
@@ -470,6 +542,9 @@ pub(crate) struct HostCallbacks {
     /// ([`supports_command_sandbox`](factory_module_api::agent::AgentCapabilities::supports_command_sandbox)).
     /// Without one, every command it asks to run is a sandbox escape, whatever its module says.
     command_sandbox: bool,
+    /// When the turn last heard from the agent, for the quiet timeout; shared with the sessions
+    /// of its subagents.
+    activity: TurnActivity,
     state: Mutex<CallbackState>,
 }
 
@@ -584,10 +659,12 @@ impl HostCallbacks {
 
 impl AgentSessionCallbacks for HostCallbacks {
     fn on_event(&self, event: AgentEvent) {
+        self.activity.touch();
         self.emit(event);
     }
 
     fn request_permission(&self, request: PermissionRequest) -> PermissionDecision {
+        self.activity.touch();
         // An agent without a command sandbox runs every approved command with no sandbox at all.
         let request = if !self.command_sandbox && request.kind == ToolKind::Execute {
             request.with_escapes_sandbox(true)
@@ -687,7 +764,11 @@ impl HostCallbacks {
             self.permission_timeout.as_millis()
         );
         prompter.show(&prompt);
-        let settled = self.permissions.wait(&id, self.permission_timeout);
+        let settled = {
+            // The quiet timeout doesn't count the time a person takes to answer (BRUK-116).
+            let _waiting = self.activity.wait_for_person();
+            self.permissions.wait(&id, self.permission_timeout)
+        };
         prompter.settled(&id, settled);
         log::info!(
             target: "bruk::modules",
@@ -806,6 +887,10 @@ pub(crate) struct SessionInner {
     leases: Mutex<Option<(SessionEnvLease, RedactorLease)>>,
     /// Bruk's own MCP server's socket, closed with the session.
     bruk_mcp: Option<BrukMcpEndpoint>,
+    /// [`SessionRequest::quiet_timeout`].
+    quiet_timeout: Option<Duration>,
+    /// The quiet timeout the host cancelled the running or last turn after, if it did.
+    went_quiet: Mutex<Option<Duration>>,
 }
 
 impl SessionInner {
@@ -847,6 +932,18 @@ impl SessionInner {
             );
         }
         true
+    }
+
+    /// Cancels the running turn because its agent sent nothing for `limit` (BRUK-116).
+    fn end_quiet_turn(&self, limit: Duration) {
+        *lock(&self.went_quiet) = Some(limit);
+        log::warn!(
+            target: "bruk::modules",
+            "{} turn.went_quiet after_ms={}",
+            self.callbacks.label,
+            limit.as_millis()
+        );
+        self.cancel_unless_closed();
     }
 
     pub(crate) fn close(&self) {
@@ -891,6 +988,82 @@ struct TurnGuard<'a>(&'a AtomicBool);
 impl Drop for TurnGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Watches a running turn for its session's quiet timeout (BRUK-116): once the agent, and the
+/// subagents sharing its clock, have sent nothing for that long, not counting time a question
+/// waits for a person, it cancels the turn, and stops the agent's processes if the turn is still
+/// running [`QUIET_STOP_GRACE`] later, as Stop does. Dropping it ends the watch.
+struct QuietWatch(Arc<(Mutex<bool>, Condvar)>);
+
+impl QuietWatch {
+    fn start(inner: &Arc<SessionInner>, limit: Duration) -> Self {
+        let ended = Arc::new((Mutex::new(false), Condvar::new()));
+        let weak = Arc::downgrade(inner);
+        let watching = Arc::clone(&ended);
+        // Often enough that a turn ends close to its limit, however short.
+        let poll = (limit / 4).clamp(Duration::from_millis(10), Duration::from_secs(1));
+        let spawned = thread::Builder::new()
+            .name("bruk-agent-quiet".to_owned())
+            .spawn(move || {
+                // Waits up to `wait`, and says whether the watch ended meanwhile.
+                let ended_within = |wait: Duration| {
+                    let (flag, cv) = &*watching;
+                    let ended = lock(flag);
+                    let (ended, _) = cv
+                        .wait_timeout_while(ended, wait, |ended| !*ended)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    *ended
+                };
+                loop {
+                    if ended_within(poll) {
+                        return;
+                    }
+                    let Some(inner) = weak.upgrade() else {
+                        return;
+                    };
+                    if inner
+                        .callbacks
+                        .activity
+                        .quiet_for()
+                        .is_some_and(|quiet| quiet >= limit)
+                    {
+                        inner.end_quiet_turn(limit);
+                        break;
+                    }
+                }
+                if ended_within(QUIET_STOP_GRACE) {
+                    return;
+                }
+                if let Some(inner) = weak.upgrade()
+                    && inner.in_turn.load(Ordering::SeqCst)
+                {
+                    log::warn!(
+                        target: "bruk::modules",
+                        "{} session.force_stop after_ms={} reason=went_quiet",
+                        inner.callbacks.label,
+                        QUIET_STOP_GRACE.as_millis()
+                    );
+                    inner.processes.terminate_session(&inner.token);
+                }
+            });
+        if let Err(err) = spawned {
+            log::warn!(
+                target: "bruk::modules",
+                "{} turn.quiet_watch_failed error={err}",
+                inner.callbacks.label
+            );
+        }
+        Self(ended)
+    }
+}
+
+impl Drop for QuietWatch {
+    fn drop(&mut self) {
+        let (flag, cv) = &*self.0;
+        *lock(flag) = true;
+        cv.notify_all();
     }
 }
 
@@ -941,6 +1114,12 @@ impl HostSession {
         inner.stop_requested.store(false, Ordering::SeqCst);
         inner.in_turn.store(true, Ordering::SeqCst);
         let _turn = TurnGuard(&inner.in_turn);
+        // The quiet timeout counts from the prompt, across the follow-ups after a refusal.
+        *lock(&inner.went_quiet) = None;
+        inner.callbacks.activity.touch();
+        let _quiet_watch = inner
+            .quiet_timeout
+            .map(|limit| QuietWatch::start(&self.inner, limit));
         let refusal_cancels_turn = inner.agent.descriptor.capabilities.refusal_cancels_turn;
 
         let mut request = request;
@@ -1090,6 +1269,13 @@ impl HostSession {
 
     pub fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::SeqCst)
+    }
+
+    /// The quiet timeout ([`SessionRequest::quiet_timeout`]) the host cancelled the running or
+    /// last turn after, because its agent and subagents sent nothing for that long; `None` when
+    /// it didn't. The turn may still be ending: Stop's grace and the forced stop after it apply.
+    pub fn went_quiet(&self) -> Option<Duration> {
+        *lock(&self.inner.went_quiet)
     }
 
     /// The socket of the session's own MCP server, when it was given tools of Bruk's.
@@ -1330,6 +1516,7 @@ impl ModuleHost {
             stopping: AtomicBool::new(false),
             reports_cost: capabilities.supports_cost_reporting,
             command_sandbox: capabilities.supports_command_sandbox,
+            activity: request.activity.clone(),
             state: Mutex::new(CallbackState {
                 redactor: EventRedactor::new(redactor),
                 refusals: Vec::new(),
@@ -1366,7 +1553,6 @@ impl ModuleHost {
         start.tool_policy = tool_policy;
         start.resume_session_id = request.resume_session_id.clone();
         start.replay_history = request.replay_history;
-        start.timeout_secs = request.timeout_secs;
         for warning in self.apply_settings_defaults(&agent, request.project_id, &mut start) {
             callbacks.emit(AgentEvent::warning(warning));
         }
@@ -1413,6 +1599,8 @@ impl ModuleHost {
             closed: AtomicBool::new(false),
             leases: Mutex::new(Some((env_lease, redactor_lease))),
             bruk_mcp,
+            quiet_timeout: request.quiet_timeout,
+            went_quiet: Mutex::new(None),
         });
         let mut sessions = lock(&self.sessions);
         sessions.retain(|session| session.strong_count() > 0);

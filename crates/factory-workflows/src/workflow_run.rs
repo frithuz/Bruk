@@ -47,6 +47,10 @@ pub enum RunExecutionState {
     /// Stopped before its next step, as [`Self::Frozen`], because the agent of a step it could
     /// still reach needs signing in (or installing) again.
     NeedsSignIn,
+    /// Stopped at an agent step whose agent sent nothing for the project's step timeout
+    /// (BRUK-116), held as [`Self::Frozen`] is: its earlier steps' work stays, and Retry Step
+    /// runs that step again.
+    TimedOut,
 }
 
 impl RunExecutionState {
@@ -57,7 +61,7 @@ impl RunExecutionState {
     /// Whether the run stopped before a step it can go on from once access is back: frozen, or
     /// waiting for its agent to be signed in. Nothing runs, but the run isn't over.
     pub fn is_held(self) -> bool {
-        matches!(self, Self::Frozen | Self::NeedsSignIn)
+        matches!(self, Self::Frozen | Self::NeedsSignIn | Self::TimedOut)
     }
 
     /// The state's name, as the run view, its history and the sidebar say it.
@@ -71,6 +75,7 @@ impl RunExecutionState {
             Self::Stopped => "Stopped",
             Self::Frozen => "Frozen",
             Self::NeedsSignIn => "Needs sign-in",
+            Self::TimedOut => "Timed out",
         }
     }
 }
@@ -87,6 +92,8 @@ pub enum RunStepStatus {
     Queued,
     Failed,
     Stopped,
+    /// Bruk stopped it because its agent sent nothing for the project's step timeout (BRUK-116).
+    TimedOut,
 }
 
 impl RunStepStatus {
@@ -99,6 +106,7 @@ impl RunStepStatus {
             Self::Queued => "Queued",
             Self::Failed => "Failed",
             Self::Stopped => "Stopped",
+            Self::TimedOut => "Timed out",
         }
     }
 }
@@ -1116,6 +1124,7 @@ impl WorkflowRunViewData {
             RunExecutionState::NeedsSignIn => {
                 format!("Needs sign-in · before step {step_num} of {total}")
             }
+            RunExecutionState::TimedOut => format!("Timed out · step {step_num} of {total}"),
         }
     }
 
@@ -1151,11 +1160,13 @@ impl WorkflowRunViewData {
                 "Run #{} stopped in worktree {} on {}",
                 self.run_number, self.worktree_name, self.branch_name
             ),
-            RunExecutionState::Frozen | RunExecutionState::NeedsSignIn => {
-                let state = if self.execution_state == RunExecutionState::Frozen {
-                    "frozen"
-                } else {
-                    "needs sign-in"
+            RunExecutionState::Frozen
+            | RunExecutionState::NeedsSignIn
+            | RunExecutionState::TimedOut => {
+                let state = match self.execution_state {
+                    RunExecutionState::Frozen => "frozen",
+                    RunExecutionState::TimedOut => "timed out",
+                    _ => "needs sign-in",
                 };
                 // A run held before it started has no worktree or branch yet.
                 if self.branch_name.is_empty() {
@@ -1367,6 +1378,24 @@ mod tests {
             "Run #42 needs sign-in before it started"
         );
         assert_eq!(RunExecutionState::NeedsSignIn.label(), "Needs sign-in");
+
+        // Timed out at a step whose agent went quiet (BRUK-116): held at that step, not before it.
+        run.execution_state = RunExecutionState::TimedOut;
+        run.branch_name = "agent/fix".to_owned();
+        assert!(run.execution_state.is_held());
+        assert_eq!(run.status_pill_label(), "Timed out · step 3 of 5");
+        assert_eq!(
+            run.footer_summary(),
+            format!(
+                "Run #42 timed out in worktree {} on agent/fix",
+                run.worktree_name
+            )
+        );
+        assert_eq!(
+            run.steer_step(2, "skip the e2e suite"),
+            Err(WorkflowRunError::RunHeld)
+        );
+        assert_eq!(RunStepStatus::TimedOut.label(), "Timed out");
         assert!(run.stop());
         assert_eq!(run.execution_state, RunExecutionState::Stopped);
     }

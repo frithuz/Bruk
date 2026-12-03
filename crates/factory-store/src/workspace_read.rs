@@ -193,6 +193,7 @@ fn run_state(state: RunExecutionState) -> RunState {
         RunExecutionState::Stopped => RunState::Stopped,
         RunExecutionState::Frozen => RunState::Frozen,
         RunExecutionState::NeedsSignIn => RunState::NeedsSignIn,
+        RunExecutionState::TimedOut => RunState::TimedOut,
     }
 }
 
@@ -205,6 +206,7 @@ fn step_state(status: RunStepStatus) -> StepState {
         RunStepStatus::Queued => StepState::Queued,
         RunStepStatus::Failed => StepState::Failed,
         RunStepStatus::Stopped => StepState::Stopped,
+        RunStepStatus::TimedOut => StepState::TimedOut,
     }
 }
 

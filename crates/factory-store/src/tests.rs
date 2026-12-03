@@ -1299,6 +1299,7 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
                 },
             }],
             resume: None,
+            quiet_secs: None,
         }),
     )
     .unwrap();
@@ -1351,6 +1352,126 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
     assert_eq!(
         banner.message,
         "Everything this run needs is reachable again. Resume to start it, or restart it fresh."
+    );
+}
+
+/// A run that timed out at a step (BRUK-116) is held as a frozen one is: its Inbox item says how
+/// long the step was quiet, and its banner offers Retry Step and Stop Run, never Restart Fresh.
+/// While the step's agent can't run, its banner says so and offers what gives it back first.
+#[test]
+fn a_run_that_timed_out_offers_retry_step_once_its_agent_can_run() {
+    use factory_workflows::{
+        AgentStepRef, HeldRunRecord, HeldStep, StepAgent, WorkflowTriggersDef,
+    };
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let project = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let claude = AgentProviderId::from_static("claude");
+    let mut view = WorkflowRunViewData::empty("web", "Fix issue");
+    view.run_number = 4;
+    view.execution_state = RunExecutionState::TimedOut;
+    let summary = "Timed out at step 'Implement': Claude sent nothing for 30 minutes";
+    db.save_workflow_run(&PersistedWorkflowRun {
+        id: "run-quiet".to_owned(),
+        project_id: project.id,
+        project_name: "web".to_owned(),
+        workflow_id: "fix-issue".to_owned(),
+        workflow_name: "Fix issue".to_owned(),
+        run_number: 4,
+        status: RunExecutionState::TimedOut,
+        provider: "Claude".to_owned(),
+        issue_number: None,
+        branch_name: String::new(),
+        total_tokens: 120,
+        total_cost_micros: 30_000,
+        duration_ms: 1_800_000,
+        summary: summary.to_owned(),
+        view,
+        started_at: 10,
+        finished_at: Some(10),
+    })
+    .unwrap();
+    db.save_workflow_run_hold(
+        "run-quiet",
+        Some(&HeldRunRecord {
+            task: "Fix the login page".to_owned(),
+            issue_number: None,
+            workflow: WorkflowDef {
+                id: "fix-issue".to_owned(),
+                name: "Fix issue".to_owned(),
+                description: String::new(),
+                draft: false,
+                triggers: WorkflowTriggersDef::default(),
+                inputs: BTreeMap::new(),
+                nodes: Vec::new(),
+                max_concurrent_subagents: None,
+                origin: DefinitionOrigin::BuiltIn,
+            },
+            before_step: HeldStep {
+                index: 1,
+                title: "Implement".to_owned(),
+            },
+            ahead: vec![AgentStepRef {
+                step_id: "implement".to_owned(),
+                title: "Implement".to_owned(),
+                agent: StepAgent {
+                    provider: claude.clone(),
+                    model: None,
+                },
+            }],
+            resume: None,
+            quiet_secs: Some(1_800),
+        }),
+    )
+    .unwrap();
+    drop(db);
+
+    let mut s = state_for(&db_path);
+    let run = s.held.runs.get("run-quiet").cloned().expect("held");
+    let item = s
+        .inbox
+        .inbox
+        .pending
+        .iter()
+        .find(|req| req.id == "run-held:run-quiet")
+        .expect("its Inbox item is filed");
+    assert_eq!(item.inbox_title, "Run #4 timed out");
+    assert_eq!(item.status_pill, "Timed out");
+    assert_eq!(item.why_text, summary);
+    assert_eq!(
+        item.timeout_footer,
+        "Clears once the step is retried or the run is stopped."
+    );
+
+    // Claude isn't added: the step can't run again until it is.
+    let banner = run.banner(&s.core);
+    assert_eq!(banner.state, RunExecutionState::Frozen);
+    assert_eq!(
+        banner.message,
+        "Step 'Implement' timed out, and it can't run again now: Claude isn't added in Settings \u{203a} Providers. Add it to retry the step."
+    );
+    assert_eq!(
+        banner.action,
+        Some(ChatLockAction::AddAgent(claude.clone()))
+    );
+    assert!(!banner.can_resume);
+    assert!(!banner.offers_restart_fresh);
+
+    // Added, Retry Step runs the step again.
+    s.core.preferences.add_agent_account(&claude);
+    let banner = run.banner(&s.core);
+    assert_eq!(banner.state, RunExecutionState::TimedOut);
+    assert!(banner.can_resume);
+    assert!(banner.retries_step);
+    assert!(!banner.offers_restart_fresh);
+    assert_eq!(banner.action, None);
+    assert_eq!(
+        banner.message,
+        "Step 'Implement' timed out: Claude sent nothing for 30 minutes, so Bruk stopped it. Retry Step runs it again, and the steps before it keep their work."
     );
 }
 

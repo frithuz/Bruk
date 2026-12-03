@@ -375,6 +375,7 @@ fn module_request(
         access: RunAccess::new(),
         resume: None,
         subagents: crate::SubagentSettings::default(),
+        step_timeout: None,
     }
 }
 
@@ -3024,4 +3025,235 @@ fn a_run_whose_workflow_changed_shape_cant_go_on_from_where_it_stopped() {
         "{error}"
     );
     assert!(!repo.join("only.txt").exists());
+}
+
+// ---- Steps that go quiet (BRUK-116) ----------------------------------------------------------
+
+/// A turn that says something, reports what it used, then sends nothing until it's stopped.
+fn goes_quiet(turn: &Turn<'_>) -> Result<PromptOutcome, AgentError> {
+    turn.send(AgentEvent::message("Looking around."));
+    turn.send(AgentEvent::MessageBoundary);
+    let usage = UsageReport::new(UsageScope::Turn)
+        .with_input_tokens(100)
+        .with_output_tokens(20)
+        .with_cost_micros(30_000);
+    if turn.wait_for_stop(Duration::from_secs(20)) {
+        Ok(PromptOutcome::new(StopReason::Cancelled).with_usage(usage))
+    } else {
+        Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(usage))
+    }
+}
+
+/// A step whose agent goes quiet for the step timeout has its turn cancelled and holds the run as
+/// timed out at that step: what it used counts, nothing after it runs, and the earlier steps' work
+/// stays. Retry Step goes on by running the step again, under the same number, and the run carries
+/// on from there.
+#[test]
+fn a_quiet_step_holds_its_run_as_timed_out_and_retry_step_runs_it_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let prompts = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&prompts);
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            goes_quiet(turn)
+        } else {
+            turn.send(AgentEvent::message("Shipped."));
+            turn.send(AgentEvent::MessageBoundary);
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        }
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let runtime_root = temp.path().join("rt");
+    let nodes = vec![
+        shell("build", "echo built"),
+        agent_step("work", None, "Ship {{ steps.build.output }}", &[]),
+        shell("after", "echo done > after.txt"),
+    ];
+    let mut req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
+    req.step_timeout = Some(Duration::from_millis(300));
+
+    let mut view = WorkflowRunViewData::empty("repo", "Work");
+    let events = run_with(req, |_, event| {
+        apply_runner_event_to_view_data(&mut view, event, 500)
+    });
+    let (status, error, total_cost, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::TimedOut, "{error:?}");
+    assert_eq!(error, None);
+    assert_eq!(rec.cancels.load(Ordering::SeqCst), 1);
+    assert_eq!(started_steps(&events), [0, 1], "nothing after it ran");
+    assert!(!repo.join("after.txt").exists());
+    // It shows as timed out, with what it used, and says why.
+    let (step_status, tokens, cost, _) = step_finished(&events, 1);
+    assert_eq!(step_status, RunStepStatus::TimedOut);
+    assert_eq!((tokens, cost), (120, 30_000));
+    assert_eq!(total_cost, 30_000);
+    assert!(
+        notices(&events, 1).contains(
+            &"Claude sent nothing for 300 ms, so Bruk stopped this step. Retry Step runs it again, and the steps before it keep their work."
+                .to_owned()
+        ),
+        "{:#?}",
+        notices(&events, 1)
+    );
+    // The run is held at the step, to go on by running it again.
+    let report = held(&events);
+    assert_eq!(report.state(), RunExecutionState::TimedOut);
+    assert_eq!(report.quiet, Some(Duration::from_millis(300)));
+    assert_eq!(
+        report.before,
+        HeldStep {
+            index: 1,
+            title: "Step work".to_owned()
+        }
+    );
+    assert_eq!(report.blocked.step_id, "work");
+    assert_eq!(
+        report.ahead.first().map(|step| step.step_id.as_str()),
+        Some("work")
+    );
+    let resume = report.resume.clone().expect("it can go on");
+    assert_eq!(resume.frames, [ResumeFrame::Steps { next: 1 }]);
+    assert_eq!(resume.next_step_index, 1);
+    assert_eq!(resume.total_cost_micros, 30_000);
+    assert_eq!(
+        resume
+            .template
+            .step_outputs
+            .get("build.output")
+            .map(String::as_str),
+        Some("built")
+    );
+    assert!(!resume.template.step_outputs.contains_key("work.output"));
+    // The run view says so.
+    assert_eq!(view.execution_state, RunExecutionState::TimedOut);
+    assert_eq!(view.steps[1].status, RunStepStatus::TimedOut);
+    assert_eq!(view.status_pill_label(), "Timed out · step 2 of 3");
+    assert_eq!(
+        view.subtitle,
+        "Timed out at step 'Step work': Claude sent nothing for 300 ms"
+    );
+
+    // Retry Step runs the step again, as step 2, with what the steps before it gave.
+    let mut req = module_request(&repo, nodes, runtime_root, modules(&host));
+    req.step_timeout = Some(Duration::from_millis(300));
+    req.resume = Some(resume);
+    let events = run_with(req, |_, event| {
+        apply_runner_event_to_view_data(&mut view, event, 500)
+    });
+    let (status, error, total_cost, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert!(matches!(
+        events.first(),
+        Some(RunnerEvent::RunResumed { step_index: 1, .. })
+    ));
+    assert_eq!(started_steps(&events), [1, 2]);
+    assert_eq!(rec.prompt_texts(), ["Ship built", "Ship built"]);
+    assert_eq!(step_finished(&events, 1).0, RunStepStatus::Done);
+    // What the timed-out attempt used still counts.
+    assert_eq!(total_cost, 30_000);
+    assert!(repo.join("after.txt").exists());
+    assert_eq!(view.steps.len(), 3);
+    assert_eq!(view.steps[1].status, RunStepStatus::Done);
+}
+
+/// The step timeout counts only the time the agent sends nothing: a step that keeps working past
+/// it isn't stopped, and nor is one whose question waits in the Inbox for longer than it.
+#[test]
+fn the_step_timeout_doesnt_count_activity_or_time_a_question_waits_for_a_person() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        // Busy for three times the timeout.
+        for n in 0..9 {
+            turn.send(AgentEvent::thought(format!("Step {n}.")));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let decision = turn.callbacks.request_permission(
+            PermissionRequest::new("esc", "curl", ToolKind::Execute)
+                .with_command("curl https://example.com")
+                .with_escapes_sandbox(true)
+                .with_option(PermissionOption::new(
+                    "once",
+                    "Allow",
+                    PermissionOptionKind::AllowOnce,
+                ))
+                .with_option(PermissionOption::new(
+                    "reject",
+                    "Reject",
+                    PermissionOptionKind::RejectOnce,
+                )),
+        );
+        lock(&turn.rec.decisions).push(decision);
+        turn.send(AgentEvent::message("Done."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let mut req = module_request(
+        &repo,
+        vec![agent_step("fetch", None, "Fetch it", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    req.step_timeout = Some(Duration::from_millis(300));
+    req.sandbox_network = SandboxNetworkPolicy {
+        sandbox_escapes: SandboxRequestAnswer::Ask,
+        ..SandboxNetworkPolicy::default()
+    };
+    let answering = Arc::clone(&host);
+    let events = run_with(req, |_, event| {
+        if let RunnerEvent::PermissionRequested { prompt, .. } = event {
+            // Answered in the Inbox well after the step timeout.
+            let host = Arc::clone(&answering);
+            let id = prompt.id.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1_000));
+                assert!(host.answer_permission(&id, PermissionAnswer::AllowOnce));
+            });
+        }
+    });
+    let (status, error, ..) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert_eq!(rec.cancels.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *lock(&rec.decisions),
+        [PermissionDecision::selected("once")]
+    );
+    assert_eq!(step_finished(&events, 0).0, RunStepStatus::Done);
+}
+
+/// A step with no step timeout is never stopped for going quiet.
+#[test]
+fn a_step_without_a_step_timeout_isnt_stopped_for_going_quiet() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.wait_for_release(Duration::from_secs(20));
+        turn.send(AgentEvent::message("Done."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    assert_eq!(req.step_timeout, None);
+    let releasing = Arc::clone(&rec);
+    let events = run_with(req, |_, event| {
+        if matches!(event, RunnerEvent::StepStarted { .. }) {
+            let rec = Arc::clone(&releasing);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(600));
+                rec.release.store(true, Ordering::SeqCst);
+            });
+        }
+    });
+    let (status, error, ..) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert_eq!(rec.cancels.load(Ordering::SeqCst), 0);
 }

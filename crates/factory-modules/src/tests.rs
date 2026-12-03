@@ -2095,3 +2095,73 @@ fn status_answers_superseded_by_newer_requests_are_dropped() {
         "the older answer arrived too"
     );
 }
+
+/// A turn whose agent sends nothing for the session's quiet timeout is cancelled by the host
+/// (BRUK-116), and the session says so until its next turn. A session opened from a clone of the
+/// request shares its clock, so what it does keeps the first session's turn going.
+#[test]
+fn a_turn_that_goes_quiet_is_cancelled_unless_a_session_sharing_its_clock_is_busy() {
+    let cancels = Arc::new(AtomicU32::new(0));
+    let seen = Arc::clone(&cancels);
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        // The other session is busy for four times the quiet timeout.
+        if turn.working_dir.ends_with("child") {
+            for _ in 0..8 {
+                turn.callbacks.on_event(AgentEvent::thought("Still at it."));
+                thread::sleep(Duration::from_millis(100));
+            }
+            return Ok(PromptOutcome::new(StopReason::EndTurn));
+        }
+        turn.callbacks.on_event(AgentEvent::message("Working."));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let before = seen.load(Ordering::SeqCst);
+        while seen.load(Ordering::SeqCst) == before && Instant::now() < deadline {
+            if turn.cancel.is_cancelled() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(PromptOutcome::new(StopReason::Cancelled))
+    });
+    let mut agent = FakeAgent::new("fake", AgentCapabilities::new().with_cancel(true), script);
+    agent.cancels = Arc::clone(&cancels);
+    let f = host_with(agent);
+    let limit = Duration::from_millis(200);
+    let request = request(&f, SandboxMode::WorkspaceWrite).with_quiet_timeout(limit);
+    let (session, _) = open(&f, request.clone());
+
+    let started = Instant::now();
+    let outcome = session
+        .prompt(PromptRequest::text("go"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::Cancelled);
+    assert_eq!(session.went_quiet(), Some(limit));
+    assert_eq!(cancels.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
+
+    // Another session opened from a clone of the request, as a subagent's is, keeps the clock
+    // going while it sends events; once it stops, the first session's turn goes quiet.
+    let mut child = request;
+    child.quiet_timeout = None;
+    child.working_dir = f.home.path().join("child");
+    std::fs::create_dir_all(&child.working_dir).unwrap();
+    let (child, _) = open(&f, child);
+    let busy = thread::spawn(move || {
+        child
+            .prompt(PromptRequest::text("dig"), &CancelToken::new())
+            .unwrap();
+        assert_eq!(child.went_quiet(), None);
+    });
+    let started = Instant::now();
+    session
+        .prompt(PromptRequest::text("go"), &CancelToken::new())
+        .unwrap();
+    busy.join().unwrap();
+    assert_eq!(session.went_quiet(), Some(limit));
+    assert_eq!(cancels.load(Ordering::SeqCst), 2);
+    assert!(
+        started.elapsed() >= Duration::from_millis(800),
+        "{:?}",
+        started.elapsed()
+    );
+}
