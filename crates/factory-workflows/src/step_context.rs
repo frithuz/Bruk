@@ -490,15 +490,19 @@ fn session_mcp(
     // A server whose every tool the agent's tool lists rule out doesn't start, whatever the agent:
     // that's how agents that don't name their MCP tools are kept from them (BRUK-92). A server the
     // agent or step names counts as allowed, so only a deny rule keeps it out (BRUK-108). The
-    // servers the allow list leaves out are noted for the session to say so.
+    // servers the allow list leaves out, and the named ones a deny rule keeps out, are noted for
+    // the session to say so.
     let policy = ToolPolicy::from(tools).allowing_mcp_servers(allowlist);
-    let (denied, not_allowed): (Vec<String>, Vec<String>) = mcp
-        .servers
-        .iter()
-        .map(|server| server.def.name.clone())
-        .filter(|name| policy.excludes_mcp_server(name))
-        .partition(|name| policy.denies_mcp_server(name));
-    mcp.leave_out(&denied);
+    let mut denied: Vec<(String, String)> = Vec::new();
+    let mut not_allowed: Vec<String> = Vec::new();
+    for name in mcp.servers.iter().map(|server| &server.def.name) {
+        if let Some(rule) = policy.mcp_server_deny_rule(name) {
+            denied.push((name.clone(), rule));
+        } else if policy.excludes_mcp_server(name) {
+            not_allowed.push(name.clone());
+        }
+    }
+    mcp.leave_out_denied(&denied);
     mcp.leave_out_not_allowed(&not_allowed);
     let mut secret_problems = Vec::new();
     if let Some(resolved) = mcp_scope.resolved_secrets {
@@ -911,24 +915,37 @@ Work.
                 .iter()
                 .map(|server| server.def.name.clone())
                 .collect();
-            (names, bundle.mcp.not_allowed_left_out)
+            (
+                names,
+                bundle.mcp.not_allowed_left_out,
+                bundle.mcp.denied_left_out,
+            )
         };
 
         // The built-in implementer's allow list mentions no MCP server, but the step names one.
-        let (names, left_out) = compile("implementer", &["proj"]);
+        let (names, left_out, denied) = compile("implementer", &["proj"]);
         assert_eq!(names, ["proj"]);
         assert!(left_out.is_empty(), "{left_out:?}");
+        assert!(denied.is_empty(), "{denied:?}");
         // The agent's own `mcp:` list counts too.
-        let (names, left_out) = compile("web-reader", &[]);
+        let (names, left_out, _) = compile("web-reader", &[]);
         assert_eq!(names, ["web"]);
         assert!(left_out.is_empty(), "{left_out:?}");
-        // A deny rule about the whole server still keeps it out, named or not.
-        let (names, left_out) = compile("no-web", &["web", "proj"]);
+        // A deny rule about the whole server still keeps it out, named or not, and the session is
+        // told which named server it left out, and by which rule.
+        let (names, left_out, denied) = compile("no-web", &["web", "proj"]);
         assert_eq!(names, ["proj"]);
         assert!(left_out.is_empty(), "{left_out:?}");
+        assert_eq!(
+            denied,
+            [factory_config::mcp::DeniedMcpServer {
+                server: "web".to_owned(),
+                rule: "mcp__web".to_owned(),
+            }]
+        );
         // Without an `mcp:` list, the allow list still leaves out the servers it doesn't
         // mention, and the session is told which.
-        let (names, left_out) = compile("implementer", &[]);
+        let (names, left_out, _) = compile("implementer", &[]);
         assert!(names.is_empty(), "{names:?}");
         assert_eq!(left_out, ["proj", "web"]);
     }

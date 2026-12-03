@@ -27,7 +27,9 @@ running; the agent calls it again until every report is in. Waiting doesn't stop
 agent can start several subagents and have them work side by side. The tools come from an MCP
 server of Bruk's own, named `bruk`, which a project's server can't use (see
 [MCP servers](mcp-servers.md)). They're allowed in every mode, whatever the agent's tool lists
-say, and nobody is asked about their calls.
+say, and nobody is asked about their calls. A deny rule that would cover them (`mcp__bruk`, or
+`mcp__*` for every server) doesn't apply to them, and Validate warns about it; `mcp__*` still
+keeps the agent from the project's servers.
 
 ## What a subagent works with
 
@@ -161,6 +163,8 @@ agent that step runs on:
 - **A subagent that asks for a model its agent doesn't offer** gets a warning, since it would run
   on the step's model. Validate checks it against the models the step's agent listed at its last
   check, so an agent that hasn't listed any yet, or needs signing in, isn't checked.
+- **An agent whose `tools.deny` covers Bruk's own server** (`mcp__bruk`, `mcp__*`, or one of its
+  tools) gets a warning that those rules don't apply to the start and wait tools.
 
 Warnings show in amber after any issues, and a workflow with warnings only is valid and runs.
 

@@ -4,16 +4,24 @@
 //! - **The socket.** For each session given tools
 //!   ([`SessionRequest::with_bruk_tools`](crate::SessionRequest::with_bruk_tools)), the host
 //!   listens on a Unix socket in a folder of its own under `$TMPDIR` (one per host, `0700`; each
-//!   socket `0600`), which answers only that session's token, lists only the tools the session was
-//!   given, and is removed with the session.
+//!   socket `0600`), which answers only that session's token, and only one connection with it at a
+//!   time, lists only the tools the session was given, and is removed with the session. At most
+//!   a few connections wait for the token at once (`MAX_UNAUTHENTICATED`), each for 10 s at most;
+//!   more are closed as they come.
 //! - **The helper.** The agent starts a small relay as a stdio MCP server
 //!   ([`McpRelay`]: Bruk's own binary in helper mode), with the socket's path in its arguments and
 //!   the token in its environment (`BRUK_MCP_TOKEN`), never its arguments. It sends the token,
 //!   then relays MCP messages both ways until its stdin closes or the app closes the socket.
 //! - **The token** is a secret: the session's redactor removes it from events, errors and the
-//!   log, and it's never written to a file.
+//!   log, and it's never written to a file. It's in the relay's environment, though, which the
+//!   user's other processes can read (`ps -E`). What keeps such a process out is that the relay
+//!   connects as soon as the agent starts it, and a second connection with the token is refused
+//!   while the first is open; the relay can connect again once its connection has closed.
 //! - **The server** is always named `bruk`
-//!   ([`BRUK_MCP_SERVER`](factory_module_api::agent::BRUK_MCP_SERVER)). Its tools are marked
+//!   ([`BRUK_MCP_SERVER`](factory_module_api::agent::BRUK_MCP_SERVER)), and a project's server
+//!   whose tools agents would take for its own (`bruk`, `bruk__x`) doesn't start
+//!   ([`mcp_server_name_reads_as`](factory_module_api::agent::mcp_server_name_reads_as)). It
+//!   speaks MCP `2025-06-18`, `2025-03-26` and `2024-11-05`. Its tools are marked
 //!   `readOnlyHint` (Claude only runs those side by side) and `anthropic/alwaysLoad` (so Claude
 //!   doesn't hide them behind ToolSearch), and its `instructions` describe them. How each agent is
 //!   given it is in `factory_acp::bruk_mcp`.

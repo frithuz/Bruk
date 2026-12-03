@@ -39,6 +39,27 @@ pub fn claude_mcp_server_name(server: &str) -> String {
         .collect()
 }
 
+/// Whether the tools of an MCP server named `name` read as tools of the server `server` in
+/// Claude's tool names: `server` itself, or a name whose tools Claude would name
+/// `mcp__<server>__…` too, as it does a name it spells starting with `<server>__` (`bruk__x`,
+/// whose tools are `mcp__bruk__x__<tool>`) or spells `<server>_`.
+pub fn mcp_server_name_reads_as(name: &str, server: &str) -> bool {
+    format!("{}__", claude_mcp_server_name(name))
+        .starts_with(&format!("{}__", claude_mcp_server_name(server)))
+}
+
+/// An MCP rule's tool part with the server's name as Claude spells it in tool names
+/// ([`claude_mcp_server_name`]): `mcp__my.db__query` is `mcp__my_db__query`. The name runs to
+/// the first `__` after `mcp__`, and a `*` in it stays a wildcard. Other tools stay as they are.
+fn claude_mcp_rule_tool(tool: &str) -> String {
+    let Some(rest) = tool.strip_prefix(MCP_PREFIX) else {
+        return tool.to_owned();
+    };
+    let (server, after) = rest.find("__").map_or((rest, ""), |at| rest.split_at(at));
+    let server: Vec<String> = server.split('*').map(claude_mcp_server_name).collect();
+    format!("{MCP_PREFIX}{}{after}", server.join("*"))
+}
+
 /// Whether `tool` (a Claude tool name) is an MCP server's tool: `mcp__<server>__<tool>`.
 pub fn is_mcp_tool(tool: &str) -> bool {
     tool.starts_with(MCP_PREFIX)
@@ -61,7 +82,10 @@ pub struct ToolRule {
 }
 
 impl ToolRule {
-    /// `None` for a blank rule, or brackets that don't close at the end.
+    /// `None` for a blank rule, or brackets that don't close at the end. An MCP server's name in
+    /// the rule is read as Claude spells it in tool names, so `mcp__my.db__query` is the rule
+    /// `mcp__my_db__query`: written either way, it matches the server's tools, and Claude gets it
+    /// in the spelling it matches.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
         let (tool, specifier) = match text.split_once('(') {
@@ -74,14 +98,20 @@ impl ToolRule {
         if tool.is_empty() || tool.contains(')') {
             return None;
         }
+        let claude = claude_mcp_rule_tool(tool);
+        let text = if claude == tool {
+            text.to_owned()
+        } else {
+            text.replacen(tool, &claude, 1)
+        };
         Some(Self {
-            text: text.to_owned(),
-            tool: tool.to_owned(),
+            text,
+            tool: claude,
             specifier,
         })
     }
 
-    /// The rule as written, trimmed.
+    /// The rule as written, trimmed, with an MCP server's name as Claude spells it.
     pub fn as_str(&self) -> &str {
         &self.text
     }
@@ -136,8 +166,10 @@ impl ToolRule {
             })
     }
 
-    /// Whether the rule could be about some tool of the MCP server `server`.
-    fn touches_server(&self, server: &str) -> bool {
+    /// Whether the rule could be about some tool of the MCP server `server`: one of its tools
+    /// (`mcp__linear__get_issue`), all of them (`mcp__linear`), or a wildcard that could take in
+    /// any of them (`mcp__*`).
+    pub fn touches_mcp_server(&self, server: &str) -> bool {
         server_prefixes(server).iter().any(|prefix| {
             self.tool == prefix[..prefix.len() - 2]
                 || self.tool.starts_with(prefix.as_str())
@@ -235,7 +267,9 @@ pub enum ToolCheck {
 /// - `Bash`, `Edit`, `WebFetch`: the whole tool. `Bash` also covers `Monitor` and
 ///   `PowerShell`, which run commands too, and `Read` covers `LSP`, which reads code.
 /// - `mcp__linear__create_issue`: one MCP tool. `mcp__linear` and `mcp__linear__*`: every tool
-///   of the server `linear`. A trailing `*` matches the rest of any name.
+///   of the server `linear`. A trailing `*` matches the rest of any name. A server's name reads as
+///   Claude spells it in tool names, with anything but letters, digits, `_` and `-` as `_`:
+///   `mcp__my.db__query` is `mcp__my_db__query`.
 /// - `Bash(git log:*)`: commands starting with `git log`. `Bash(git * main)`: `*` matches
 ///   anything. `Bash(npm test)`: exactly that command. A command joined with `&&`, `||`, `;` or
 ///   `|` is checked part by part: it's denied if any part is, and allowed only if every part is.
@@ -395,15 +429,32 @@ impl ToolPolicy {
             return true;
         }
         let allow = self.allow_rules();
-        !allow.is_empty() && !allow.iter().any(|rule| rule.touches_server(server))
+        !allow.is_empty() && !allow.iter().any(|rule| rule.touches_mcp_server(server))
     }
 
     /// Whether a deny rule is about every tool of the MCP server `server`: `mcp__linear`,
     /// `mcp__linear__*`, or a wildcard that takes in all of them (`mcp__*`).
     pub fn denies_mcp_server(&self, server: &str) -> bool {
+        self.mcp_server_deny_rule(server).is_some()
+    }
+
+    /// The first deny rule about every tool of the MCP server `server` ([`Self::denies_mcp_server`]),
+    /// as [`ToolRule::as_str`] has it.
+    pub fn mcp_server_deny_rule(&self, server: &str) -> Option<String> {
         self.deny_rules()
-            .iter()
-            .any(|rule| rule.covers_whole_server(server))
+            .into_iter()
+            .find(|rule| rule.covers_whole_server(server))
+            .map(|rule| rule.text)
+    }
+
+    /// The deny rules that could be about some tool of the MCP server `server`
+    /// ([`ToolRule::touches_mcp_server`]), as [`ToolRule::as_str`] has them.
+    pub fn deny_rules_about_mcp_server(&self, server: &str) -> Vec<String> {
+        self.deny_rules()
+            .into_iter()
+            .filter(|rule| rule.touches_mcp_server(server))
+            .map(|rule| rule.text)
+            .collect()
     }
 
     /// The lists with the MCP servers `servers` allowed: the ones an agent's or a step's `mcp:`
@@ -428,7 +479,7 @@ impl ToolPolicy {
                 || lists
                     .allow_rules()
                     .iter()
-                    .any(|rule| rule.touches_server(server))
+                    .any(|rule| rule.touches_mcp_server(server))
             {
                 continue;
             }
@@ -449,7 +500,7 @@ impl ToolPolicy {
         let mut out: Vec<String> = self
             .deny_rules()
             .into_iter()
-            .filter(|rule| rule.touches_server(server) && !rule.covers_whole_server(server))
+            .filter(|rule| rule.touches_mcp_server(server) && !rule.covers_whole_server(server))
             .map(|rule| rule.text)
             .collect();
         let allow = self.allow_rules();
@@ -457,7 +508,7 @@ impl ToolPolicy {
             out.extend(
                 allow
                     .into_iter()
-                    .filter(|rule| rule.touches_server(server))
+                    .filter(|rule| rule.touches_mcp_server(server))
                     .map(|rule| rule.text),
             );
         }
@@ -499,6 +550,100 @@ mod tests {
         // As Claude writes the server's name.
         assert!(is_mcp_tool_of("mcp__my_db__query", "my.db"));
         assert!(is_mcp_tool_of("mcp__my-db__query", "my-db"));
+    }
+
+    #[test]
+    fn rules_read_a_servers_name_as_claude_spells_it() {
+        let written = ToolRule::parse("mcp__my.db__query").unwrap();
+        assert_eq!(written.tool(), "mcp__my_db__query");
+        assert_eq!(written.as_str(), "mcp__my_db__query");
+        assert!(written.covers("mcp__my_db__query"));
+        assert!(!written.covers("mcp__my_db__drop"));
+        // The tool's own name stays as written, and so do the brackets.
+        let tool = ToolRule::parse("mcp__my.db__get.row(x.y)").unwrap();
+        assert_eq!(tool.as_str(), "mcp__my_db__get.row(x.y)");
+        assert_eq!(tool.specifier(), Some("x.y"));
+        // A wildcard stays one.
+        let wildcard = ToolRule::parse("mcp__my.d*").unwrap();
+        assert_eq!(wildcard.tool(), "mcp__my_d*");
+        assert!(wildcard.covers("mcp__my_db__query"));
+        assert_eq!(ToolRule::parse("mcp__*").unwrap().tool(), "mcp__*");
+        assert_eq!(ToolRule::parse("Bash(a.b)").unwrap().as_str(), "Bash(a.b)");
+
+        // Allowed, a named server's tools are allowed; denied, they're denied.
+        let allowing = policy(&["mcp__my.db__query"], &[]).allowing_mcp_servers(["my.db"]);
+        assert_eq!(
+            allowing.check("mcp__my_db__query", None),
+            ToolCheck::Allowed
+        );
+        assert_eq!(
+            allowing.check("mcp__my_db__drop", None),
+            ToolCheck::NotAllowed
+        );
+        let denying = policy(&[], &["mcp__my.db__drop", "mcp__other.db"]);
+        assert_eq!(
+            denying.check("mcp__my_db__drop", None),
+            ToolCheck::Denied("mcp__my_db__drop".into())
+        );
+        assert_eq!(denying.check("mcp__my_db__query", None), ToolCheck::Allowed);
+        assert!(denying.denies_mcp_server("other.db"));
+        assert_eq!(
+            denying.mcp_server_deny_rule("other_db").as_deref(),
+            Some("mcp__other_db")
+        );
+    }
+
+    #[test]
+    fn deny_rules_about_a_servers_tools_are_found_whole_or_in_part() {
+        let lists = policy(
+            &["mcp__bruk"],
+            &[
+                "Bash",
+                "mcp__bruk",
+                "mcp__bruk__wait_for_subagents",
+                "mcp__*",
+                "mcp__br*",
+                "mcp__brukish",
+                "mcp__linear",
+            ],
+        );
+        assert_eq!(
+            lists.deny_rules_about_mcp_server("bruk"),
+            [
+                "mcp__bruk",
+                "mcp__bruk__wait_for_subagents",
+                "mcp__*",
+                "mcp__br*"
+            ]
+        );
+        assert_eq!(
+            lists.mcp_server_deny_rule("bruk").as_deref(),
+            Some("mcp__bruk")
+        );
+        assert_eq!(
+            lists.mcp_server_deny_rule("linear").as_deref(),
+            Some("mcp__*"),
+            "the first rule about the whole server"
+        );
+        assert_eq!(
+            policy(&[], &["mcp__bruk__x"]).mcp_server_deny_rule("bruk"),
+            None
+        );
+        assert!(
+            policy(&["mcp__bruk"], &[])
+                .deny_rules_about_mcp_server("bruk")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn server_names_whose_tools_claude_would_take_for_anothers_read_as_it() {
+        for name in ["bruk", "bruk_", "bruk__x", "bruk___", "bruk__"] {
+            assert!(mcp_server_name_reads_as(name, "bruk"), "{name}");
+        }
+        for name in ["brukish", "bruk-x", "bruk_x", "xbruk", "Bruk", "linear"] {
+            assert!(!mcp_server_name_reads_as(name, "bruk"), "{name}");
+        }
     }
 
     #[test]

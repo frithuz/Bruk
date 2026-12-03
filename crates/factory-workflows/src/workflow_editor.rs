@@ -3121,6 +3121,37 @@ mod tests {
     }
 
     #[test]
+    fn validation_warns_about_a_steps_agent_whose_deny_rules_cover_bruks_own_tools() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let agents = temp
+            .path()
+            .join(crate::BRUK_CONFIG_DIR)
+            .join(crate::BRUK_AGENTS_SUBDIR);
+        std::fs::create_dir_all(&agents).unwrap();
+        for (id, raw) in [
+            (
+                "lead",
+                "---\nname: Lead\nsubagents: [helper]\ntools:\n  deny:\n    - mcp__bruk\n---\nLead.\n",
+            ),
+            ("helper", "---\nname: Helper\n---\nHelp.\n"),
+        ] {
+            std::fs::write(agents.join(format!("{id}.md")), raw).unwrap();
+        }
+        let catalog = BrukCatalog::load_for_project(temp.path());
+        let original = shell_workflow(vec![agent_step("lead", "Lead", Some("claude"))]);
+        let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+
+        let report = doc.validate_with_catalog(&catalog, &AgentModels::default());
+        assert!(report.is_valid, "{:?}", report.issues);
+        assert_eq!(
+            report.warnings,
+            [
+                "Step 'Lead': the agent's tool deny rule `mcp__bruk` covers `bruk`, Bruk's own MCP server, whose tools start the agent's subagents and wait for them, so Bruk doesn't apply it to those tools."
+            ]
+        );
+    }
+
+    #[test]
     fn validation_reports_a_workflow_with_no_room_for_subagents() {
         let catalog = BrukCatalog::builtin_only();
         let mut original =

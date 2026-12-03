@@ -14,7 +14,7 @@ use std::{
 
 use factory_config::{
     SandboxNetworkPolicy, SandboxRequestAnswer,
-    mcp::{McpServerDef, McpTransport, ResolvedMcpServer, ResolvedMcpSet},
+    mcp::{DeniedMcpServer, McpServerDef, McpTransport, ResolvedMcpServer, ResolvedMcpSet},
 };
 use factory_types::{McpOrigin, ProjectMcpFile};
 
@@ -1819,4 +1819,36 @@ fn sessions_say_which_mcp_servers_the_agents_allow_list_left_out() {
         started_servers(&f.fake),
         [vec!["linear"], vec!["linear"], vec!["linear"]]
     );
+}
+
+#[test]
+fn sessions_say_which_named_mcp_servers_a_deny_rule_kept_out_and_by_which_rule() {
+    let f = fixture(Agent::Claude, |_turn| FakeTurnEnd::end_turn());
+    let mut servers = mcp_set(&[("linear", true)]);
+    servers.denied_left_out = vec![
+        DeniedMcpServer {
+            server: "github".to_owned(),
+            rule: "mcp__github".to_owned(),
+        },
+        DeniedMcpServer {
+            server: "notion".to_owned(),
+            rule: "mcp__*".to_owned(),
+        },
+    ];
+    let (_session, events) = f.open(
+        f.request(SandboxMode::WorkspaceWrite)
+            .with_mcp_servers(servers),
+    );
+    let warned: Vec<String> = warnings(&lock(&events))
+        .into_iter()
+        .filter(|w| w.contains("MCP"))
+        .collect();
+    assert_eq!(
+        warned,
+        [
+            "The agent's tool list denies `mcp__github`, so this session starts without the MCP server `github`, though its agent or step names it under `mcp:`.",
+            "The agent's tool list denies `mcp__*`, so this session starts without the MCP server `notion`, though its agent or step names it under `mcp:`.",
+        ]
+    );
+    assert_eq!(started_servers(&f.fake), [vec!["linear"]]);
 }

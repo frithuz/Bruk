@@ -9,7 +9,7 @@
 //! | | Claude | Codex | Antigravity |
 //! |---|---|---|---|
 //! | Where it goes, on every open | ACP `mcpServers` | `mcp_servers.bruk` in `CODEX_CONFIG` ([`codex_mcp_servers`]) | ACP `mcpServers`, with `bruk` in `_meta.antigravity.eagerMcpServers` ([`antigravity_meta`]) |
-//! | Not asking about its calls | `permissions.allow: ["mcp__bruk"]` in its settings ([`ClaudeSandbox::session_options`]) | `default_tools_approval_mode = "approve"` in its entry | Can't be turned off: it asks in `default`, and the host allows |
+//! | Not asking about its calls | `permissions.allow: ["mcp__bruk"]` in its settings, without the tool lists' deny rules that could be about it, which would win ([`ClaudeSandbox::session_options`]) | `default_tools_approval_mode = "approve"` in its entry | Can't be turned off: it asks in `default`, and the host allows |
 //! | How a request names it | `toolCall._meta.claudeCode.toolName` (`mcp__bruk__<tool>`, [`tools::claude::name_tool`]) | `_meta.is_mcp_tool_approval`, with the server in the call's input ([`codex::refine_permission`]) | `_meta.mcp.server` ([`antigravity::refine_permission`]) |
 //!
 //! - Codex's entry also asks for calls side by side and a time limit of

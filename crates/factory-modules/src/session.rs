@@ -24,7 +24,7 @@ use factory_module_api::{
         AgentDescriptor, AgentError, AgentEvent, AgentSession, AgentSessionCallbacks,
         BRUK_MCP_SERVER, BRUK_MCP_TOKEN_ENV, McpServerConfig, PermissionDecision,
         PermissionRequest, PromptRequest, SandboxMode, SessionConfigOption, SessionStartRequest,
-        StopReason, ToolKind, ToolPolicy, UsageReport, UsageScope,
+        StopReason, ToolKind, ToolPolicy, UsageReport, UsageScope, mcp_server_name_reads_as,
     },
     services::{SessionEnvToken, SettingsScope},
     settings::SettingsMap,
@@ -1449,6 +1449,13 @@ impl ModuleHost {
                 listed(&mcp.not_allowed_left_out)
             ));
         }
+        // A named server has to work, so one a deny rule keeps out is noted, with the rule.
+        for denied in &mcp.denied_left_out {
+            warnings.push(format!(
+                "The agent's tool list denies `{}`, so this session starts without the MCP server `{}`, though its agent or step names it under `mcp:`.",
+                denied.rule, denied.server
+            ));
+        }
         // The servers the agent or step names count as allowed by the agent's tool lists; only a
         // deny rule keeps them out (BRUK-108).
         let tool_policy = request.tool_policy.allowing_mcp_servers(
@@ -1459,9 +1466,18 @@ impl ModuleHost {
         );
         let mut servers: Vec<McpServerConfig> = Vec::new();
         for server in acp_session_servers(&mcp, &request.environment.agent_env()) {
+            // Bruk's own server's name, and names whose tools agents would take for its tools
+            // (`bruk__x`'s are `mcp__bruk__x__<tool>` to Claude), which the policy would allow.
             if server.name == BRUK_MCP_SERVER {
                 warnings.push(format!(
                     "`{BRUK_MCP_SERVER}` is the name of Bruk's own MCP server, so this session starts without the MCP server of that name. Rename it to use it."
+                ));
+                continue;
+            }
+            if mcp_server_name_reads_as(&server.name, BRUK_MCP_SERVER) {
+                warnings.push(format!(
+                    "Agents would take the tools of the MCP server `{}` for those of Bruk's own server, `{BRUK_MCP_SERVER}`, so this session starts without it. Rename it to use it.",
+                    server.name
                 ));
                 continue;
             }

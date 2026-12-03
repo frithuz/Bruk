@@ -30,6 +30,7 @@ use thiserror::Error;
 use factory_config::mcp::ProjectMcpState;
 use factory_module_api::{
     ModuleId,
+    agent::{BRUK_MCP_SERVER, ToolPolicy},
     definitions::{DefinitionBundle, DefinitionKind, DefinitionSource},
 };
 use factory_types::{
@@ -1234,6 +1235,10 @@ pub enum SubagentProblem {
         model: String,
         provider: AgentProviderId,
     },
+    /// The agent's own deny rules could be about the tools of Bruk's own MCP server (`mcp__bruk`,
+    /// `mcp__*`), which start its subagents and wait for them. Bruk doesn't apply them to those
+    /// tools (and leaves them out of Claude's settings), so its subagents still work.
+    DeniesBrukTools { rules: Vec<String> },
 }
 
 impl SubagentProblem {
@@ -1241,9 +1246,9 @@ impl SubagentProblem {
     pub fn severity(&self) -> DiagnosticSeverity {
         match self {
             Self::Unknown { .. } | Self::Unresolved { .. } => DiagnosticSeverity::Error,
-            Self::DeclaresSubagents { .. } | Self::ModelNotOffered { .. } => {
-                DiagnosticSeverity::Warning
-            }
+            Self::DeclaresSubagents { .. }
+            | Self::ModelNotOffered { .. }
+            | Self::DeniesBrukTools { .. } => DiagnosticSeverity::Warning,
         }
     }
 }
@@ -1269,6 +1274,22 @@ impl fmt::Display for SubagentProblem {
                 "{} doesn't offer the model '{model}' that subagent '{subagent}' asks for, so it runs on its parent's model",
                 provider.label()
             ),
+            Self::DeniesBrukTools { rules } => {
+                let quoted: Vec<String> = rules.iter().map(|rule| format!("`{rule}`")).collect();
+                let (rules, cover) = match quoted.split_last() {
+                    Some((last, [])) => (format!("deny rule {last}"), "covers"),
+                    Some((last, rest)) => (
+                        format!("deny rules {} and {last}", rest.join(", ")),
+                        "cover",
+                    ),
+                    None => ("deny rules".to_owned(), "cover"),
+                };
+                write!(
+                    f,
+                    "the agent's tool {rules} {cover} `{BRUK_MCP_SERVER}`, Bruk's own MCP server, whose tools start the agent's subagents and wait for them, so Bruk doesn't apply {} to those tools",
+                    if quoted.len() == 1 { "it" } else { "them" }
+                )
+            }
         }
     }
 }
@@ -2192,7 +2213,8 @@ impl BrukCatalog {
     /// What's wrong with the subagents `agent` declares, when it runs on `provider` (`None` when
     /// that isn't known, which leaves their models unchecked) and that agent offers `models`: one
     /// no agent has the id of, or whose definition doesn't resolve; one that declares subagents of
-    /// its own, which it never gets; and one that asks for a model the agent doesn't offer.
+    /// its own, which it never gets; and one that asks for a model the agent doesn't offer. Also
+    /// deny rules of `agent`'s own that could be about the tools that start its subagents.
     pub fn subagent_problems(
         &self,
         agent: &ResolvedAgent,
@@ -2200,6 +2222,12 @@ impl BrukCatalog {
         models: &AgentModels,
     ) -> Vec<SubagentProblem> {
         let mut problems = Vec::new();
+        if !agent.subagents.is_empty() {
+            let rules = ToolPolicy::from(&agent.tools).deny_rules_about_mcp_server(BRUK_MCP_SERVER);
+            if !rules.is_empty() {
+                problems.push(SubagentProblem::DeniesBrukTools { rules });
+            }
+        }
         for reference in &agent.subagents {
             let subagent = reference.clone();
             let resolved = match self.resolve_agent(reference) {
@@ -4595,6 +4623,55 @@ mod tests {
                 subagent: "reviewer".to_owned(),
                 model: "opus".to_owned(),
                 provider: codex,
+            }]
+        );
+    }
+
+    #[test]
+    fn an_agent_whose_deny_rules_cover_bruks_own_tools_is_warned_that_they_dont_apply_to_them() {
+        let temp = TempDir::new().unwrap();
+        let catalog = project_with_agents(
+            &temp,
+            &[
+                (
+                    "lead",
+                    "---\nname: Lead\nsubagents: [helper]\ntools:\n  deny:\n    - Bash\n    - mcp__*\n    - mcp__bruk__wait_for_subagents\n    - mcp__linear\n---\nLead.\n",
+                ),
+                (
+                    "solo",
+                    "---\nname: Solo\ntools:\n  deny:\n    - mcp__bruk\n---\nSolo.\n",
+                ),
+                (
+                    "careful",
+                    "---\nname: Careful\nsubagents: [helper]\ntools:\n  deny:\n    - mcp__bruk\n---\nCareful.\n",
+                ),
+                ("helper", "---\nname: Helper\n---\nHelp.\n"),
+            ],
+        );
+        assert_eq!(
+            diagnostics_of(&catalog.validate(), "project/lead"),
+            [(
+                DiagnosticSeverity::Warning,
+                "The agent's tool deny rules `mcp__*` and `mcp__bruk__wait_for_subagents` cover `bruk`, Bruk's own MCP server, whose tools start the agent's subagents and wait for them, so Bruk doesn't apply them to those tools".to_owned(),
+            )]
+        );
+        assert_eq!(
+            diagnostics_of(&catalog.validate(), "project/careful"),
+            [(
+                DiagnosticSeverity::Warning,
+                "The agent's tool deny rule `mcp__bruk` covers `bruk`, Bruk's own MCP server, whose tools start the agent's subagents and wait for them, so Bruk doesn't apply it to those tools".to_owned(),
+            )]
+        );
+        // An agent without subagents never gets Bruk's tools.
+        assert_eq!(diagnostics_of(&catalog.validate(), "project/solo"), []);
+        let lead = catalog.resolve_agent("lead").unwrap();
+        assert_eq!(
+            catalog.subagent_problems(&lead, None, &AgentModels::default()),
+            [SubagentProblem::DeniesBrukTools {
+                rules: vec![
+                    "mcp__*".to_owned(),
+                    "mcp__bruk__wait_for_subagents".to_owned()
+                ],
             }]
         );
     }

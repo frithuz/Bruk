@@ -35,9 +35,10 @@ same context as workflow steps: the chat's agent instructions and the skills it 
 repository's `CLAUDE.md` or `AGENTS.md` (unless the agent leaves them out), the project's variables
 and "Agent and steps" secrets, and the servers in the repository's MCP file that the chat's agent
 allows: only those its `mcp:` list names when it names any, and not those its tool lists rule out
-(a server the list names counts as allowed, though a deny rule still keeps it out). A Read-only
-chat gets only the servers its agent's `mcp:` list names, and none without one. See
-[MCP servers](../agents/mcp-servers.md), which also says what a chat shows when a server fails.
+(a server the list names counts as allowed, though a deny rule still keeps it out, and the chat
+says so). A Read-only chat gets only the servers its agent's `mcp:` list names, and none without
+one. See [MCP servers](../agents/mcp-servers.md), which also says what a chat shows when a server
+fails.
 
 The [subagents](../agents/subagents.md) the chat's agent declares don't enter its context: it gets
 a tool to start each, described by the subagent's `description`, and hands them work. Each runs in

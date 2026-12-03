@@ -1,11 +1,11 @@
 //! The socket of Bruk's own MCP server, spoken to directly as the relay would.
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::Path,
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use factory_module_api::{
@@ -14,7 +14,10 @@ use factory_module_api::{
 };
 use serde_json::{Value, json};
 
-use super::{BrukMcpHost, BrukTool, BrukToolCall, BrukTools, McpRelay};
+use super::{
+    BrukMcpHost, BrukTool, BrukToolCall, BrukTools, McpRelay,
+    server::{MAX_UNAUTHENTICATED, SUPPORTED_PROTOCOLS},
+};
 use crate::lock;
 
 /// A host whose sessions' tools are `echo`, which answers with its `text`, `fail`, which
@@ -228,6 +231,120 @@ impl Client {
         );
         self.next().unwrap()
     }
+}
+
+#[test]
+fn initialize_answers_with_a_protocol_version_the_server_speaks() {
+    let (host, tools, _) = host();
+    let endpoint = host.open(tools, "test").unwrap();
+    let mut client = Client::connect(endpoint.socket(), endpoint.token());
+    let mut answered = |asked: Value| {
+        let mut params = json!({ "capabilities": {}, "clientInfo": { "name": "t" } });
+        if !asked.is_null() {
+            params["protocolVersion"] = asked;
+        }
+        client.request(1, "initialize", params)["result"]["protocolVersion"].clone()
+    };
+    for version in SUPPORTED_PROTOCOLS {
+        assert_eq!(answered(json!(version)), *version);
+    }
+    // One it doesn't know, newer or older, gets its newest, for the client to take or leave.
+    for unknown in [
+        json!("2099-01-01"),
+        json!("2024-10-07"),
+        json!(7),
+        Value::Null,
+    ] {
+        assert_eq!(answered(unknown.clone()), "2025-06-18", "{unknown}");
+    }
+}
+
+impl Client {
+    /// Sends a ping, and says whether it was answered: not when the server closed the connection,
+    /// perhaps before the ping could be sent.
+    fn pings(&mut self) -> bool {
+        let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+        self.stream
+            .write_all(format!("{ping}\n").as_bytes())
+            .is_ok()
+            && self.next().is_some()
+    }
+}
+
+/// Whether `client`'s connection was closed without an answer, as a refused one is.
+fn refused(client: &mut Client) -> bool {
+    !client.pings()
+}
+
+/// A connection with `token` that answers a ping, once the server has let go of the last one.
+fn connect_once_free(socket: &Path, token: &str) -> Client {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut client = Client::connect(socket, token);
+        if client.pings() {
+            return client;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the socket never let a connection in"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn only_one_connection_with_the_token_is_served_at_a_time() {
+    let (host, tools, _) = host();
+    let endpoint = host.open(tools, "test").unwrap();
+    let mut relay = Client::connect(endpoint.socket(), endpoint.token());
+    assert_eq!(relay.request(1, "ping", json!({}))["id"], 1);
+
+    // Another process that read the token gets nowhere while the relay's connection is open...
+    let mut other = Client::connect(endpoint.socket(), endpoint.token());
+    assert!(refused(&mut other));
+    // ...and the relay's connection carries on.
+    assert_eq!(relay.request(2, "ping", json!({}))["id"], 2);
+
+    // Once it has closed, the relay can connect again.
+    drop(relay);
+    let mut again = connect_once_free(endpoint.socket(), endpoint.token());
+    assert_eq!(again.request(2, "ping", json!({}))["id"], 2);
+    assert!(refused(&mut Client::connect(
+        endpoint.socket(),
+        endpoint.token()
+    )));
+}
+
+#[test]
+fn connections_waiting_for_the_token_are_capped() {
+    let (host, tools, _) = host();
+    let endpoint = host.open(tools, "test").unwrap();
+    // Connections that never send the token, each kept waiting.
+    let waiting: Vec<UnixStream> = (0..MAX_UNAUTHENTICATED)
+        .map(|_| UnixStream::connect(endpoint.socket()).unwrap())
+        .collect();
+    // One more is closed as it comes, not left waiting for the token.
+    let mut extra = UnixStream::connect(endpoint.socket()).unwrap();
+    extra
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let started = Instant::now();
+    match extra.read(&mut [0_u8; 8]) {
+        Ok(read) => assert_eq!(read, 0),
+        Err(err) => assert!(
+            !matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "{err}"
+        ),
+    }
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // Once they've gone, the relay gets in.
+    drop(waiting);
+    let mut relay = connect_once_free(endpoint.socket(), endpoint.token());
+    assert_eq!(relay.request(2, "ping", json!({}))["id"], 2);
 }
 
 #[test]

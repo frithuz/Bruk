@@ -763,11 +763,66 @@ fn the_session_token_is_required_and_a_wrong_one_is_refused() {
     let mut missing = start_relay(socket, None);
     assert_eq!(missing.wait().unwrap().code(), Some(2));
 
-    let mut right = start_relay(socket, Some(token));
-    let answer = initialize_through(&mut right).unwrap();
+    // The right one does, once the agent's own relay has let go of the socket.
+    end_relay(&f.bruk_server(&session));
+    let answer = initialize_once_free(socket, token);
     assert_eq!(answer["result"]["serverInfo"]["name"], "bruk");
-    assert!(right.wait().unwrap().success());
     drop(session);
+}
+
+/// Ends a relay the agent started, as a crash would.
+fn end_relay(relay: &FakeMcpServer) {
+    let pid = relay.pid().expect("the relay started");
+    let killed = Command::new("kill").arg(pid.to_string()).status().unwrap();
+    assert!(killed.success());
+    assert!(relay.wait_for_exit(Duration::from_secs(10)));
+}
+
+/// `initialize`'s answer through a relay started with `token`, once the socket lets one in: a
+/// connection that closed a moment ago may not have been let go of yet.
+fn initialize_once_free(socket: &str, token: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut relay = start_relay(socket, Some(token));
+        let answer = initialize_through(&mut relay);
+        assert!(relay.wait().unwrap().success());
+        if let Some(answer) = answer {
+            return answer;
+        }
+        assert!(Instant::now() < deadline, "the socket never let a relay in");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn while_the_agents_relay_is_connected_another_with_the_token_is_refused() {
+    for agent in AGENTS {
+        let f = fixture(agent, calling_turn(agent));
+        let (session, _) = f.open(f.request(SandboxMode::WorkspaceWrite));
+        let (_, args, env) = entry(&f, "session/new");
+        let (socket, token) = (&args[0], &env[0].1);
+
+        // A process that read the token from the relay's environment gets nowhere while the
+        // agent's relay is connected, as it is from the start...
+        let mut intruder = start_relay(socket, Some(token));
+        assert_eq!(initialize_through(&mut intruder), None, "{agent:?}");
+        assert!(intruder.wait().unwrap().success());
+        // ...and the agent still calls Bruk's tools through its own.
+        assert_eq!(
+            f.turn(&session).message_text,
+            format!(
+                "tools=echo,wait answers={} echo=hi-{}",
+                expected_answers(agent),
+                agent.id()
+            ),
+            "{agent:?}"
+        );
+
+        // Once the agent's relay has gone, a relay started again gets in.
+        end_relay(&f.bruk_server(&session));
+        let answer = initialize_once_free(socket, token);
+        assert_eq!(answer["result"]["serverInfo"]["name"], "bruk", "{agent:?}");
+    }
 }
 
 #[test]
@@ -882,23 +937,27 @@ fn quitting_removes_every_socket_and_their_folder_and_ends_the_relays() {
     }
 }
 
+fn their_server(name: &str) -> ResolvedMcpServer {
+    ResolvedMcpServer {
+        def: McpServerDef {
+            name: name.to_owned(),
+            transport: McpTransport::Stdio {
+                command: format!("their-{name}-mcp"),
+                args: vec![],
+                env: Default::default(),
+            },
+            disabled: false,
+        },
+        origin: McpOrigin::Project(ProjectMcpFile::AgentsMcpConfig),
+        required: true,
+    }
+}
+
 #[test]
 fn a_server_of_the_steps_named_bruk_is_left_out() {
     let f = fixture(Agent::Claude, |_turn| FakeTurnEnd::end_turn());
     let theirs = ResolvedMcpSet {
-        servers: vec![ResolvedMcpServer {
-            def: McpServerDef {
-                name: "bruk".to_owned(),
-                transport: McpTransport::Stdio {
-                    command: "their-bruk-mcp".to_owned(),
-                    args: vec![],
-                    env: Default::default(),
-                },
-                disabled: false,
-            },
-            origin: McpOrigin::Project(ProjectMcpFile::AgentsMcpConfig),
-            required: true,
-        }],
+        servers: vec![their_server("bruk")],
         ..ResolvedMcpSet::default()
     };
     let (_session, events) = f.open(
@@ -913,6 +972,48 @@ fn a_server_of_the_steps_named_bruk_is_left_out() {
         matches!(event, AgentEvent::Warning { message } if message.contains("Bruk's own MCP server"))
     });
     assert!(warned, "{:?}", lock(&events));
+}
+
+#[test]
+fn servers_whose_tools_agents_would_take_for_bruks_are_left_out_too() {
+    // Claude would name `bruk__db`'s tools `mcp__bruk__db__<tool>` and `bruk_`'s
+    // `mcp__bruk___<tool>`, which the host takes for Bruk's own and allows without asking.
+    let f = fixture(Agent::Claude, |_turn| FakeTurnEnd::end_turn());
+    let theirs = ResolvedMcpSet {
+        servers: ["bruk__db", "bruk_", "bruk-db", "bruk_db"]
+            .into_iter()
+            .map(their_server)
+            .collect(),
+        ..ResolvedMcpSet::default()
+    };
+    let (_session, events) = f.open(
+        f.request(SandboxMode::WorkspaceWrite)
+            .with_mcp_servers(theirs),
+    );
+    let new = f.fake.received("session/new").last().cloned().unwrap();
+    let started: Vec<&str> = new["mcpServers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|server| server["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(started, ["bruk-db", "bruk_db", "bruk"]);
+    let warnings: Vec<String> = lock(&events)
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::Warning { message } if message.contains("Bruk's own server") => {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            "Agents would take the tools of the MCP server `bruk__db` for those of Bruk's own server, `bruk`, so this session starts without it. Rename it to use it.",
+            "Agents would take the tools of the MCP server `bruk_` for those of Bruk's own server, `bruk`, so this session starts without it. Rename it to use it.",
+        ]
+    );
 }
 
 #[test]

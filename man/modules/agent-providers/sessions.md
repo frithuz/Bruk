@@ -67,10 +67,12 @@ agent can't switch itself into another one. Claude's "Approve Plan" is one, sinc
 
 A Bruk agent's definition can restrict its tools (`tools.allow` and `tools.deny`), written with
 Claude's tool names and rule syntax (`Bash`, `Bash(git log:*)`, `mcp__linear`). They reach the
-module as `SessionStartRequest::tool_policy` (a `ToolPolicy`). Bruk refuses every permission
-request they rule out, in every mode: by `tool_name` when the request has one, and by its
-`ToolKind` otherwise (`ToolPolicy::check_kind`: an edit is refused when a deny rule names `Edit`,
-`Write` or `NotebookEdit`, or when the allow list names none of them). The step's context already
+module as `SessionStartRequest::tool_policy` (a `ToolPolicy`), whose rules (`ToolRule`) spell an
+MCP server's name as Claude does in tool names (`mcp__my.db__query` reads as
+`mcp__my_db__query`). Bruk refuses every permission request they rule out, in every mode: by
+`tool_name` when the request has one, and by its `ToolKind` otherwise (`ToolPolicy::check_kind`:
+an edit is refused when a deny rule names `Edit`, `Write` or `NotebookEdit`, or when the allow
+list names none of them). The step's context already
 leaves out the MCP servers the lists rule out entirely. A server the agent's or step's `mcp:` list
 names counts as allowed whatever the allow list says, so only a deny rule keeps it out: the lists
 a module gets already allow its tools (`mcp__<server>__*`, from `ToolPolicy::allowing_mcp_servers`).
@@ -91,8 +93,11 @@ When Bruk gives a session tools of its own (subagents' start and wait tools, say
 carries `bruk_mcp_server`: an MCP server always named `bruk` (`BRUK_MCP_SERVER`), served by a
 small relay the agent starts over stdio. Its socket is in its arguments and the session's token in
 its environment (`BRUK_MCP_TOKEN`), which is a secret: Bruk redacts it, so don't log the entry
-yourself, and never put it on a command line or in a file. It isn't in `mcp_servers`, and a
-server of the project's with that name is left out of the session, with a warning.
+yourself, and never put it on a command line or in a file. The socket serves one connection with
+the token at a time, so have the agent start the relay once per session; one started again after
+the first has ended connects as usual. It isn't in `mcp_servers`, and a server of the project's
+with that name, or one whose tools Claude would name `mcp__bruk__…` too (`bruk__db`, `bruk_`;
+`mcp_server_name_reads_as`), is left out of the session, with a warning.
 
 Give it to the agent on every open (`session/new`, `session/load` and `session/resume`) the way the
 agent takes it, and keep the agent from asking about its calls where it can be told, since nobody
@@ -101,7 +106,7 @@ should be asked about them:
 | | Claude | Codex | Antigravity |
 |---|---|---|---|
 | Where it goes | ACP `mcpServers` | `mcp_servers.bruk` in `CODEX_CONFIG` (`factory_acp::bruk_mcp::codex_mcp_servers`, part of `factory_acp::sandbox::codex::session_config`), with its calls approved, run side by side and allowed 600 s | ACP `mcpServers`, with `bruk` in `_meta.antigravity.eagerMcpServers` (`factory_acp::bruk_mcp::antigravity_meta`, part of `factory_acp::sandbox::antigravity::session_meta`) |
-| Not asking | `permissions.allow: ["mcp__bruk"]` in its settings (`ClaudeSandbox::session_meta` adds it) | `default_tools_approval_mode = "approve"` in the entry | Can't be told: Bruk allows each request |
+| Not asking | `permissions.allow: ["mcp__bruk"]` in its settings, without the tool lists' deny rules that could be about it, which would win (`ClaudeSandbox::session_meta` does both) | `default_tools_approval_mode = "approve"` in the entry | Can't be told: Bruk allows each request |
 | How a request names it | `tool_name` from `toolCall._meta.claudeCode.toolName` | `mcp_server`, from `sandbox::codex::refine_permission` | `mcp_server`, from `sandbox::antigravity::refine_permission` |
 
 The ACP client puts the server in `mcpServers` with the others unless the adapter's

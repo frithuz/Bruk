@@ -69,10 +69,12 @@ modules from outside Bruk:
   them there has closed: sessions of steps, chats and subagents can share a folder.
 - **Sessions.** The host fills in the MCP servers' `${VAR}`s from the session's environment and
   leaves out, each with a warning, servers the agent can't start, a server named `bruk` (the name of
-  Bruk's own), and in a read-only session the servers neither the agent nor the step names. A
-  session Bruk gives tools of its own (subagents' start and wait tools) gets Bruk's own MCP server
-  (see [Bruk's own MCP server](agent-providers/sessions.md#bruks-own-mcp-server)), or starts without
-  those tools, with a warning, when the agent can't start stdio servers. Model, effort and other
+  Bruk's own) or one whose tools agents would take for its tools (`bruk__db`, `bruk_`), and in a
+  read-only session the servers neither the agent nor the step names. It also warns about each
+  server the agent or step names that a deny rule in the agent's tool lists kept out, naming the
+  rule. A session Bruk gives tools of its own (subagents' start and wait tools) gets Bruk's own MCP
+  server (see [Bruk's own MCP server](agent-providers/sessions.md#bruks-own-mcp-server)), or starts
+  without those tools, with a warning, when the agent can't start stdio servers. Model, effort and other
   options a step or chat doesn't set come from the agent's settings page, project values over global
   ones. An effort the page's `reasoning_effort` choice doesn't offer moves to the nearest level it
   does, with a warning. Stop calls `AgentSession::cancel`, and if the turn hasn't ended after a

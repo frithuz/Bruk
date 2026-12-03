@@ -27,8 +27,10 @@ branch. Edits in your checkout reach a worktree run only once they're committed,
 agent's edit to the file in its worktree applies from the next step or turn.
 
 **`bruk` is reserved.** It's the name of Bruk's own MCP server, which serves the start and wait
-tools of [subagents](subagents.md). A server of that name in the file is left out of every step
-and chat, even one that names it, and the step's transcript or the chat says to rename it.
+tools of [subagents](subagents.md). So are names whose tools agents would take for its tools:
+names that start with `bruk__` (`bruk__db`), and `bruk_`. A server with one of these names in
+the file is left out of every step and chat, even one that names it, and the step's transcript or
+the chat says to rename it.
 
 **Secrets.** Bruk fills `${VAR}` (or `${VAR:-default}`) from the agent's environment and
 nothing else: the project's variables and its "Agent and steps" secrets (Project Settings ›
@@ -60,9 +62,13 @@ servers, so a step with one of them and no `mcp:` list gets no servers. A server
 step's `mcp:` list names counts as allowed whatever the allow list says: it starts, and the agent
 may use its tools. So `agent: implementer` with `mcp: [linear]` gets Linear. Two rules still
 apply to a named server: a deny rule about the whole server (`mcp__linear`, `mcp__linear__*` or
-`mcp__*` under `tools.deny`) keeps it out, and an allow list that mentions some of its tools
+`mcp__*` under `tools.deny`) keeps it out, and the step's transcript or the chat says so, naming
+the server and the rule; and an allow list that mentions some of its tools
 (`mcp__linear__get_issue`) allows only those. When an allow list leaves a server out, the step's
-transcript or the chat says which servers the session started without.
+transcript or the chat says which servers the session started without. A rule names a server as
+the MCP file does; Bruk reads anything in the name but letters, digits, `-` and `_` as `_`, as
+Claude does in its tool names, so `mcp__my.db__query` is the rule `mcp__my_db__query`. Rules
+about Bruk's own server don't apply to its tools (see [Subagents](subagents.md)).
 
 **Read-only steps and chats** only get the servers their agent or step names, and none without
 an `mcp:` list: MCP tools can change things, and not every agent asks before calling one. The

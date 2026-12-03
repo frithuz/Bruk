@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
@@ -38,8 +38,14 @@ const TOKEN_WAIT: Duration = Duration::from_secs(10);
 /// The longest token line read: anything longer is wrong anyway.
 const MAX_TOKEN_LINE: u64 = 256;
 
-/// The MCP version answered to a client that names none.
-const LATEST_PROTOCOL: &str = "2025-06-18";
+/// The most connections a socket keeps waiting for the token at once, each on a thread of its own
+/// for up to [`TOKEN_WAIT`]. More are closed as they come: the relay sends the token at once, so
+/// only something else keeps that many waiting.
+pub(super) const MAX_UNAUTHENTICATED: usize = 8;
+
+/// The MCP versions the server speaks, newest first. `initialize` answers with the client's when
+/// it's one of them, and with the first otherwise, for the client to accept or disconnect.
+pub(super) const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// Where a host's sessions' sockets go, and how their agents start the relay.
 pub(crate) struct BrukMcpHost {
@@ -81,6 +87,7 @@ impl BrukMcpHost {
             calls: CancelToken::new(),
             connections: Mutex::new(HashMap::new()),
             next_connection: AtomicU64::new(1),
+            unauthenticated: AtomicUsize::new(0),
         });
         let accepting = Arc::clone(&shared);
         thread::Builder::new()
@@ -265,9 +272,34 @@ struct Endpoint {
     closed: AtomicBool,
     /// Fires when the socket closes, cancelling every call still running.
     calls: CancelToken,
-    /// The connections that sent the token, to end when the socket closes.
+    /// The connection that sent the token, to end when the socket closes: one at a time.
     connections: Mutex<HashMap<u64, UnixStream>>,
     next_connection: AtomicU64,
+    /// How many connections are waiting for the token ([`MAX_UNAUTHENTICATED`] at most).
+    unauthenticated: AtomicUsize,
+}
+
+/// A connection waiting for the token, counted in [`Endpoint::unauthenticated`] until it's
+/// dropped.
+struct Unauthenticated(Arc<Endpoint>);
+
+impl Unauthenticated {
+    /// Counts a new connection, or `None` when [`MAX_UNAUTHENTICATED`] are waiting already.
+    fn admit(endpoint: &Arc<Endpoint>) -> Option<Self> {
+        endpoint
+            .unauthenticated
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |waiting| {
+                (waiting < MAX_UNAUTHENTICATED).then_some(waiting + 1)
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(endpoint)))
+    }
+}
+
+impl Drop for Unauthenticated {
+    fn drop(&mut self) {
+        self.0.unauthenticated.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn accept(listener: &UnixListener, endpoint: &Arc<Endpoint>) {
@@ -277,10 +309,19 @@ fn accept(listener: &UnixListener, endpoint: &Arc<Endpoint>) {
         }
         match stream {
             Ok(stream) => {
+                let Some(waiting) = Unauthenticated::admit(endpoint) else {
+                    log::warn!(
+                        target: "bruk::modules",
+                        "{} bruk_mcp.refused reason=too_many_waiting",
+                        endpoint.label
+                    );
+                    let _ = stream.shutdown(Shutdown::Both);
+                    continue;
+                };
                 let endpoint = Arc::clone(endpoint);
                 let spawned = thread::Builder::new()
                     .name("bruk-mcp-connection".to_owned())
-                    .spawn(move || serve(stream, &endpoint));
+                    .spawn(move || serve(stream, &endpoint, waiting));
                 if let Err(err) = spawned {
                     log::warn!(target: "bruk::modules", "bruk_mcp.connection_failed error={err}");
                 }
@@ -293,8 +334,11 @@ fn accept(listener: &UnixListener, endpoint: &Arc<Endpoint>) {
     }
 }
 
-/// Serves one connection: the token first, then MCP messages, one JSON object a line.
-fn serve(stream: UnixStream, endpoint: &Arc<Endpoint>) {
+/// Serves one connection: the token first, then MCP messages, one JSON object a line. A connection
+/// with the token while another with it is open is refused: the relay connects as soon as the agent
+/// starts it, so a process that read the token from the relay's environment later can't get in
+/// while it runs.
+fn serve(stream: UnixStream, endpoint: &Arc<Endpoint>, waiting: Unauthenticated) {
     let Ok(read_half) = stream.try_clone() else {
         return;
     };
@@ -304,6 +348,7 @@ fn serve(stream: UnixStream, endpoint: &Arc<Endpoint>) {
     let read = (&mut reader)
         .take(MAX_TOKEN_LINE)
         .read_until(b'\n', &mut line);
+    drop(waiting);
     let presented = line.strip_suffix(b"\n").unwrap_or(&line);
     let presented = presented.strip_suffix(b"\r").unwrap_or(presented);
     if read.is_err() || !same_secret(presented, endpoint.token.as_bytes()) {
@@ -324,6 +369,15 @@ fn serve(stream: UnixStream, endpoint: &Arc<Endpoint>) {
             return;
         };
         if endpoint.closed.load(Ordering::SeqCst) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        if !connections.is_empty() {
+            log::warn!(
+                target: "bruk::modules",
+                "{} bruk_mcp.refused reason=already_connected",
+                endpoint.label
+            );
             let _ = stream.shutdown(Shutdown::Both);
             return;
         }
@@ -409,7 +463,8 @@ impl Connection {
                 let version = params
                     .get("protocolVersion")
                     .and_then(Value::as_str)
-                    .unwrap_or(LATEST_PROTOCOL);
+                    .and_then(|asked| SUPPORTED_PROTOCOLS.iter().find(|known| **known == asked))
+                    .unwrap_or(&SUPPORTED_PROTOCOLS[0]);
                 let mut result = json!({
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },

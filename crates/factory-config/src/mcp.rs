@@ -462,6 +462,15 @@ pub struct ResolvedMcpServer {
     pub required: bool,
 }
 
+/// A server the agent or step names that a deny rule in the agent's tool lists keeps out
+/// ([`ResolvedMcpSet::leave_out_denied`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeniedMcpServer {
+    pub server: String,
+    /// The deny rule about every one of its tools (`mcp__linear`, `mcp__*`).
+    pub rule: String,
+}
+
 /// The servers one step or chat turn gets, and why any others don't reach it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResolvedMcpSet {
@@ -476,6 +485,10 @@ pub struct ResolvedMcpSet {
     /// agent nor the step names them ([`ResolvedMcpSet::leave_out_not_allowed`]), for the session
     /// to say so.
     pub not_allowed_left_out: Vec<String>,
+    /// Servers the agent or step names that were left out because a deny rule in the agent's tool
+    /// lists rules out their every tool ([`ResolvedMcpSet::leave_out_denied`]), for the session to
+    /// say so.
+    pub denied_left_out: Vec<DeniedMcpServer>,
 }
 
 impl ResolvedMcpSet {
@@ -542,6 +555,28 @@ impl ResolvedMcpSet {
                 self.not_allowed_left_out.push(name.clone());
             }
         }
+    }
+
+    /// Leaves out the servers in `denied`, each with the deny rule in the agent's tool lists that
+    /// rules out its every tool (`(server, rule)`), and the problems about them. The ones the agent
+    /// or step names, which it would otherwise have to have, are noted in
+    /// [`Self::denied_left_out`]; leaving out the others is what the rule asks for.
+    pub fn leave_out_denied(&mut self, denied: &[(String, String)]) {
+        for (server, rule) in denied {
+            if self.is_required(server)
+                && !self
+                    .denied_left_out
+                    .iter()
+                    .any(|left_out| &left_out.server == server)
+            {
+                self.denied_left_out.push(DeniedMcpServer {
+                    server: server.clone(),
+                    rule: rule.clone(),
+                });
+            }
+        }
+        let names: Vec<String> = denied.iter().map(|(server, _)| server.clone()).collect();
+        self.leave_out(&names);
     }
 
     /// Short description for a step's inspector (`MCP: linear, playwright`).
@@ -1271,6 +1306,41 @@ mod tests {
         assert!(set.problems.is_empty(), "{:?}", set.problems);
         assert_eq!(set.not_allowed_left_out, ["a"]);
         assert!(set.unnamed_left_out.is_empty());
+    }
+
+    #[test]
+    fn denied_servers_are_left_out_and_the_named_ones_noted_with_their_rule() {
+        let project = loaded(
+            ProjectMcpFile::AgentsMcpConfig,
+            vec![stdio("a", "x"), stdio("b", "x"), stdio("c", "x")],
+        );
+        let mut set = resolve_mcp_servers(&project, &["a".into(), "b".into()]);
+        set.problems.push(McpProblem {
+            server: Some("a".to_owned()),
+            origin: None,
+            reason: "needs a variable".to_owned(),
+            fix: McpFix::None,
+            blocking: true,
+        });
+        let denied = [("a".to_owned(), "mcp__a".to_owned())];
+        set.leave_out_denied(&denied);
+        set.leave_out_denied(&denied);
+        assert_eq!(names(&set), ["b"]);
+        assert!(set.problems.is_empty(), "{:?}", set.problems);
+        assert_eq!(
+            set.denied_left_out,
+            [DeniedMcpServer {
+                server: "a".to_owned(),
+                rule: "mcp__a".to_owned(),
+            }],
+            "noted once"
+        );
+
+        // A server nothing names is left out as the rule asks, without a note.
+        let mut set = resolve_mcp_servers(&project, &[]);
+        set.leave_out_denied(&[("c".to_owned(), "mcp__*".to_owned())]);
+        assert_eq!(names(&set), ["a", "b"]);
+        assert!(set.denied_left_out.is_empty());
     }
 
     #[test]

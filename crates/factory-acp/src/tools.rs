@@ -346,6 +346,11 @@ mod tests {
                 "mcp__linear__delete"
             ]
         );
+        // A server's name goes to Claude as it spells it in tool names.
+        assert_eq!(
+            claude::denied_tools(&policy(&[], &["mcp__my.db__drop"])),
+            ["mcp__my_db__drop"]
+        );
         let commands = policy(&["Bash(git:*)", "mcp__linear"], &["Bash"]);
         let denied = claude::denied_tools(&commands);
         assert!(denied.starts_with(&["Bash".into(), "Monitor".into(), "PowerShell".into()]));

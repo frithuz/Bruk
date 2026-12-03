@@ -38,13 +38,20 @@ Bruk can give a session tools of its own (BRUK-110; subagents' start and wait to
 the agent calls as an MCP server named `bruk`. The agent starts a relay over stdio, which connects
 to a Unix socket the host opens for that session, in a `0700` folder per host under `$TMPDIR`, and
 sends the session's token first. A socket can't be reached from another machine, another user or
-a web page, which a loopback HTTP port could be; the token keeps out the user's own other
-processes, a command the model runs outside a sandbox among them. The relay is the app's own
-binary in helper mode (`factory-desktop`'s `main` checks for it before starting the app), so
-nothing more ships; tests use the same relay built as `factory-modules`' `bruk-mcp-relay`. The
-host answers every permission request for the server itself, and each agent's module gives it the
-server the way the agent takes it (`factory_acp::bruk_mcp`). The measurements behind these choices
-are in BRUK-109's spike document.
+a web page, which a loopback HTTP port could be, and its `0600` mode in a `0700` folder keeps it
+to the user's own processes. The token alone doesn't keep those out, a command the model runs
+outside a sandbox among them: it's in the relay's environment, which they can read (`ps -E`).
+What does is that a socket serves one connection with its token at a time, and the relay connects
+as soon as the agent starts it, so a process that reads the token after that is refused while the
+relay runs. Before the relay connects, or after its connection drops and before the agent starts
+it again, a process with the token could get in, and start subagents in that session, in its mode
+and on its budget. A socket keeps a few connections at most waiting for the token, 10 s each, and
+closes the rest as they come. The relay is the app's own binary in helper mode
+(`factory-desktop`'s `main` checks for it before starting the app), so nothing more ships; tests
+use the same relay built as `factory-modules`' `bruk-mcp-relay`. The host answers every permission
+request for the server itself, and each agent's module gives it the server the way the agent takes
+it (`factory_acp::bruk_mcp`). The measurements behind these choices are in BRUK-109's spike
+document.
 
 ## Subagents
 

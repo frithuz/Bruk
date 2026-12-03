@@ -15,7 +15,7 @@
 //!   [`PermissionRequest::network_host`].
 
 use factory_module_api::agent::{
-    BRUK_MCP_SERVER, PermissionRequest, SandboxMode, SessionStartRequest, ToolKind,
+    BRUK_MCP_SERVER, PermissionRequest, SandboxMode, SessionStartRequest, ToolKind, ToolRule,
 };
 use serde_json::{Map, Value, json};
 
@@ -97,7 +97,10 @@ impl ClaudeSandbox {
     ///
     /// A session with Bruk's own MCP server
     /// ([`SessionStartRequest::bruk_mcp_server`]) also allows its tools (`permissions.allow:
-    /// ["mcp__bruk"]`), so Claude never asks about them (see [`crate::bruk_mcp`]).
+    /// ["mcp__bruk"]`), so Claude never asks about them (see [`crate::bruk_mcp`]), and leaves out
+    /// the tool lists' deny rules that could be about them (`mcp__bruk`, `mcp__*`): Claude's deny
+    /// rules win over its allow rules, so it would refuse them. The host still refuses the other
+    /// servers' tools by name, and doesn't start a server a deny rule rules out.
     ///
     /// Merge it into the module's own options with [`merge_json`](crate::client::merge_json), or
     /// use [`ClaudeSandbox::session_meta`].
@@ -108,11 +111,15 @@ impl ClaudeSandbox {
             denied.extend(READ_ONLY_DENIED_TOOLS.iter().map(|tool| (*tool).to_owned()));
         }
         let own_subagents = OWN_SUBAGENT_TOOLS.iter().map(|tool| (*tool).to_owned());
+        let bruk = request.bruk_mcp_server.is_some();
         for rule in tools::claude::denied_tools(&request.tool_policy)
             .into_iter()
             .chain(own_subagents)
         {
-            if !denied.contains(&rule) {
+            let about_bruk = || {
+                ToolRule::parse(&rule).is_some_and(|rule| rule.touches_mcp_server(BRUK_MCP_SERVER))
+            };
+            if !denied.contains(&rule) && !(bruk && about_bruk()) {
                 denied.push(rule);
             }
         }
@@ -390,6 +397,58 @@ mod tests {
                 "SendMessage"
             ])
         );
+    }
+
+    #[test]
+    fn deny_rules_about_bruks_own_server_stay_out_of_sessions_that_have_it() {
+        use factory_module_api::agent::{McpServerConfig, McpServerTransport, ToolPolicy};
+
+        let server = McpServerConfig::new(
+            "bruk",
+            McpServerTransport::Stdio {
+                command: "/bin/bruk".into(),
+                args: vec!["/tmp/b/1.sock".into()],
+                env: Default::default(),
+            },
+        );
+        let lists = ToolPolicy::new(
+            Vec::<String>::new(),
+            [
+                "mcp__bruk",
+                "mcp__bruk__wait_for_subagents",
+                "mcp__*",
+                "mcp__linear",
+                "Bash(rm:*)",
+            ],
+        );
+        let deny = |request: SessionStartRequest| {
+            ClaudeSandbox::new(true).session_options(&request)["settings"]["permissions"]["deny"]
+                .clone()
+        };
+        let with_bruk = request(SandboxMode::WorkspaceWrite)
+            .with_tool_policy(lists.clone())
+            .with_bruk_mcp_server(server);
+        assert_eq!(
+            deny(with_bruk.clone()),
+            json!([
+                "mcp__linear",
+                "Bash(rm:*)",
+                "Monitor(rm:*)",
+                "Agent",
+                "Workflow",
+                "ListAgents",
+                "SendMessage"
+            ])
+        );
+        assert_eq!(
+            ClaudeSandbox::new(true).session_options(&with_bruk)["settings"]["permissions"]["allow"],
+            json!(["mcp__bruk"])
+        );
+        // Without Bruk's server, Claude gets every rule.
+        let without = deny(request(SandboxMode::WorkspaceWrite).with_tool_policy(lists));
+        for rule in ["mcp__bruk", "mcp__bruk__wait_for_subagents", "mcp__*"] {
+            assert!(without.as_array().unwrap().contains(&json!(rule)), "{rule}");
+        }
     }
 
     #[test]
