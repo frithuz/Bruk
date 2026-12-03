@@ -959,7 +959,7 @@ fn general_tab() -> impl IntoElement {
                             .child(card_divider())
                             .child(setting_row(
                                 "Subagents at once",
-                                "How many subagents one agent step runs at the same time. More wait their turn. A project or workflow can set its own.",
+                                "How many subagents one agent step or chat reply runs at the same time. More wait their turn. A project or workflow can set its own.",
                                 stepper_control(
                                     prefs.max_concurrent_subagents.to_string(),
                                     "Decrease subagents at once",

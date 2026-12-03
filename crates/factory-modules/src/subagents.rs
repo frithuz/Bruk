@@ -14,10 +14,10 @@
 //! runs MCP calls one at a time (BRUK-109).
 //!
 //! - **Children** open through the host with the session the caller's [`SubagentLauncher`] builds
-//!   (the runner's steps; chats later), and never get Bruk's tools themselves: there's one level
-//!   only.
-//! - **At once.** Up to the limit run side by side. Starts beyond it are queued, not refused, and
-//!   the wait tool lists them as still running.
+//!   (the runner's for steps, the chat's for chat turns), and never get Bruk's tools themselves:
+//!   there's one level only. [`ChildModels`] picks each child's model the same way for both.
+//! - **At once.** Up to the limit run side by side ([`SubagentSettings`]). Starts beyond it are
+//!   queued, not refused, and the wait tool lists them as still running.
 //! - **Reports.** A child's final reply is its report. A failure, a refusal or Stop is reported the
 //!   same way, saying why.
 //! - **Cancelled waits** end the wait, not the children, and keep their reports for the next one.
@@ -35,7 +35,8 @@ use std::{
 
 use factory_module_api::{
     CancelToken,
-    agent::{AgentEvent, PromptRequest, StopReason, UsageReport},
+    agent::{AgentEvent, PromptRequest, SessionConfigOption, StopReason, UsageReport},
+    settings::SelectChoice,
 };
 use serde_json::{Value, json};
 
@@ -58,6 +59,124 @@ const MAX_TOOL_NAME: usize = 64 - "mcp__bruk__".len();
 
 /// How often a wait looks at whether its call was cancelled.
 const POLL: Duration = Duration::from_millis(50);
+
+/// The most of a child's task or report a notice quotes, in characters.
+const MAX_EXCERPT: usize = 160;
+
+/// How a parent's subagents run: how many at once, from the settings at each level, and how long
+/// one wait for them lasts. A workflow step's come from its run, a chat turn's from its chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubagentSettings {
+    /// The project's setting for how many run at once, which a workflow's own
+    /// (`max_concurrent_subagents` in its file) overrides; `None` follows Preferences.
+    pub project_limit: Option<u32>,
+    /// Preferences' default, for when neither the workflow nor the project sets one.
+    pub app_limit: u32,
+    /// The longest one call of the wait tool takes: [`MAX_SUBAGENT_WAIT`], which stays the most.
+    /// Tests shorten it.
+    pub wait_limit: Duration,
+}
+
+impl Default for SubagentSettings {
+    fn default() -> Self {
+        Self {
+            project_limit: None,
+            app_limit: factory_config::DEFAULT_SUBAGENTS_AT_ONCE,
+            wait_limit: MAX_SUBAGENT_WAIT,
+        }
+    }
+}
+
+impl SubagentSettings {
+    /// How many run at once for a parent whose workflow sets `workflow` (`None` for a chat, which
+    /// has no workflow): the most specific one that is set wins.
+    pub fn limit_for(&self, workflow: Option<u32>) -> u32 {
+        factory_config::subagents_at_once(workflow, self.project_limit, self.app_limit)
+    }
+}
+
+/// The model each child runs on: the one its subagent asks for when the parent's agent offers it,
+/// and otherwise the parent's.
+#[derive(Debug, Default)]
+pub struct ChildModels {
+    /// The parent's model; `None` leaves it to the agent.
+    parent: Option<String>,
+    /// The models the parent's session offers, once it's open.
+    offered: Mutex<Option<Vec<SelectChoice>>>,
+}
+
+/// A child's model, as [`ChildModels::pick`] chose it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPick {
+    /// What the child's session asks for; `None` leaves it to the agent.
+    pub model: Option<String>,
+    /// The model the subagent asked for when the parent's agent doesn't offer it, so the child
+    /// runs on the parent's: for a notice that says so.
+    pub not_offered: Option<String>,
+}
+
+impl ChildModels {
+    /// Children of a parent on `parent`'s model.
+    pub fn new(parent: Option<String>) -> Self {
+        Self {
+            parent,
+            offered: Mutex::new(None),
+        }
+    }
+
+    /// The models the parent's open session offers: its model option's choices.
+    pub fn set_offered(&self, options: &[SessionConfigOption]) {
+        let models = options
+            .iter()
+            .find(|option| option.category.as_deref() == Some("model") || option.id == "model")
+            .map(|option| option.choices.clone());
+        *lock(&self.offered) = models;
+    }
+
+    /// The model of a child whose subagent asks for `wanted`: that one, by its value or its
+    /// label, when the parent's agent offers it, and otherwise the parent's. Asking for none (or
+    /// `inherit`) gives the parent's.
+    pub fn pick(&self, wanted: Option<&str>) -> ModelPick {
+        let wanted = wanted
+            .map(str::trim)
+            .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("inherit"));
+        let Some(wanted) = wanted else {
+            return ModelPick {
+                model: self.parent.clone(),
+                not_offered: None,
+            };
+        };
+        let offered = lock(&self.offered);
+        let found = offered.as_ref().and_then(|choices| {
+            choices.iter().find(|choice| {
+                choice.value.eq_ignore_ascii_case(wanted)
+                    || choice.label.eq_ignore_ascii_case(wanted)
+            })
+        });
+        match found {
+            Some(choice) => ModelPick {
+                model: Some(choice.value.clone()),
+                not_offered: None,
+            },
+            None => ModelPick {
+                model: self.parent.clone(),
+                not_offered: Some(wanted.to_owned()),
+            },
+        }
+    }
+}
+
+/// The first line of `text`, cut to 160 characters: what a notice quotes of a child's task or
+/// report.
+pub fn excerpt(text: &str) -> String {
+    let line = text.trim().lines().next().unwrap_or_default().trim();
+    if line.chars().count() > MAX_EXCERPT {
+        let cut: String = line.chars().take(MAX_EXCERPT).collect();
+        format!("{cut}\u{2026}")
+    } else {
+        line.to_owned()
+    }
+}
 
 /// A subagent a session's agent may hand work to: one its Bruk agent declares.
 #[derive(Debug, Clone, PartialEq, Eq)]

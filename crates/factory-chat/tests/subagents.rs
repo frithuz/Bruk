@@ -1,0 +1,1023 @@
+//! Subagents in chats end to end (BRUK-112): a chat turn whose agent declares subagents runs
+//! through the module host, with the fake ACP agent made to take Bruk's own MCP server and to turn
+//! its own subagents off as Claude, Codex and Antigravity do (through the same `factory_acp` parts
+//! their modules use). The chat's agent starts children with the start tools and collects their
+//! reports with the wait tool, through the real relay.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use factory_acp::{
+    client::{AcpAdapter, AcpConnection, ClientOptions, SessionOpen, SessionOptions},
+    sandbox::{antigravity, claude::ClaudeSandbox, codex},
+    testing::{FakeAcpAgent, FakeMcpServer, FakeTurn, FakeTurnEnd},
+    tools,
+};
+use factory_chat::{
+    ChatEvent, ChatSession, ChatSessionStatus, ChatTurnControl, ChatTurnRequest, UsageCount,
+    spawn_chat_turn,
+};
+use factory_config::{SandboxNetworkPolicy, SandboxRequestAnswer};
+use factory_module_api::{
+    AgentProviderId, CancelToken, Capability, Module, ModuleContext, ModuleError, ModuleId,
+    ModuleManifest,
+    agent::{
+        AgentCapabilities, AgentDescriptor, AgentError, AgentProvider, AgentSession,
+        AgentSessionCallbacks, AgentStatus, AuthStatus, InstallStatus, PermissionRequest,
+        SandboxMode, SessionStartRequest, ToolPolicy,
+    },
+    services::ProcessSpec,
+};
+use factory_modules::{
+    AgentModules, McpRelay, ModuleHost, ModuleHostConfig, ModuleHostSlot, PermissionAnswer,
+    SubagentSettings,
+};
+use factory_types::ProjectSandboxMode;
+use factory_workflows::definitions::{BRUK_CONFIG_DIR, BrukCatalog};
+use serde_json::{Map, Value, json};
+
+const RELAY: &str = env!("CARGO_BIN_EXE_chat-mcp-relay");
+
+const AGENTS: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Antigravity];
+
+/// Claude on a machine where its command sandbox works.
+const CLAUDE: ClaudeSandbox = ClaudeSandbox::new(true);
+
+/// The chat's message, which tells its turns from its children's.
+const CHAT_PROMPT: &str = "Lead the work.";
+
+/// What the chat's own turn uses, and what each child's does.
+const CHAT_TOKENS: u64 = 1050;
+const CHILD_TOKENS: u64 = 110;
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Agent {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl Agent {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+
+    /// The mode a session starts in, and the modes the agent offers.
+    fn modes(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::Claude => ("default", &["default", "acceptEdits", "plan"]),
+            Self::Codex => (
+                "read-only",
+                &["read-only", "workspace-write", "agent-full-access"],
+            ),
+            Self::Antigravity => ("default", &["default", "auto_edit", "yolo"]),
+        }
+    }
+
+    fn mode_for(self, mode: SandboxMode) -> &'static str {
+        match self {
+            Self::Claude => CLAUDE.session_mode(mode),
+            Self::Codex => codex::session_mode(mode),
+            Self::Antigravity => antigravity::session_mode(mode),
+        }
+    }
+
+    fn capabilities(self) -> AgentCapabilities {
+        let capabilities = AgentCapabilities::new()
+            .with_cancel(true)
+            .with_mcp_stdio(true);
+        match self {
+            Self::Claude => capabilities
+                .with_command_sandbox(true)
+                .with_enforced_read_only(true),
+            Self::Codex => capabilities
+                .with_command_sandbox(true)
+                .with_enforced_read_only(true)
+                .with_refusal_cancels_turn(true),
+            Self::Antigravity => capabilities,
+        }
+    }
+}
+
+/// The parts of each agent module's adapter that give the agent Bruk's own server, turn its own
+/// subagents off and fit its permission requests to the host's policy.
+struct Adapter(Agent);
+
+impl AcpAdapter for Adapter {
+    fn label(&self) -> &str {
+        self.0.name()
+    }
+
+    fn session_meta(&self, open: &SessionOpen<'_>) -> Map<String, Value> {
+        match self.0 {
+            Agent::Claude => CLAUDE.session_meta(open.request),
+            Agent::Codex => Map::new(),
+            Agent::Antigravity => antigravity::session_meta(open.request),
+        }
+    }
+
+    fn session_mode(&self, request: &SessionStartRequest) -> Option<String> {
+        Some(self.0.mode_for(request.sandbox_mode).to_owned())
+    }
+
+    fn refine_permission(&self, raw: &Value, request: PermissionRequest) -> PermissionRequest {
+        match self.0 {
+            Agent::Claude => tools::claude::name_tool(raw, CLAUDE.refine_permission(request)),
+            Agent::Codex => codex::refine_permission(raw, request),
+            Agent::Antigravity => antigravity::refine_permission(raw, request),
+        }
+    }
+
+    fn bruk_mcp_server_over_acp(&self) -> bool {
+        self.0 != Agent::Codex
+    }
+}
+
+struct Provider {
+    agent: Agent,
+    fake: FakeAcpAgent,
+    /// Every session asked for, the chat's and its children's.
+    starts: Mutex<Vec<SessionStartRequest>>,
+}
+
+impl AgentProvider for Provider {
+    fn descriptor(&self) -> AgentDescriptor {
+        AgentDescriptor::new(
+            AgentProviderId::from_static(self.agent.id()),
+            self.agent.name(),
+            "Fk",
+        )
+        .with_capabilities(self.agent.capabilities())
+    }
+
+    fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
+        Ok(AgentStatus::new(
+            InstallStatus::installed("1.0.0"),
+            AuthStatus::signed_in(),
+        ))
+    }
+
+    fn open_session(
+        &self,
+        _ctx: &ModuleContext,
+        request: SessionStartRequest,
+        callbacks: Arc<dyn AgentSessionCallbacks>,
+        cancel: &CancelToken,
+    ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        lock(&self.starts).push(request.clone());
+        let mut spec = ProcessSpec::new("fake-agent");
+        // As the Codex module starts its adapter: the session's part of `CODEX_CONFIG`.
+        if self.agent == Agent::Codex {
+            spec = spec.with_env(
+                "CODEX_CONFIG",
+                Value::Object(codex::session_config(&request)).to_string(),
+            );
+        }
+        let options = ClientOptions::new("0.0.0-test")
+            .with_cancel_grace(Duration::from_secs(2))
+            .with_shutdown_grace(Duration::from_millis(200));
+        let connection = AcpConnection::spawn(
+            &self.fake.context(),
+            spec,
+            options,
+            Arc::new(Adapter(self.agent)),
+            cancel,
+        )?;
+        let session =
+            connection.open_session(&request, callbacks, SessionOptions::new(), cancel)?;
+        Ok(session)
+    }
+}
+
+struct AgentModule(Arc<Provider>);
+
+impl Module for AgentModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static("bruk.fake-acp"), "Fake ACP", "1.0.0")
+            .with_capability(Capability::process())
+            .with_agent_provider(AgentProviderId::from_static(self.0.agent.id()))
+    }
+
+    fn agent_providers(&self) -> Vec<Arc<dyn AgentProvider>> {
+        vec![Arc::clone(&self.0) as Arc<dyn AgentProvider>]
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+/// The chat's agent, Lead, declares two subagents: Helper, read-only with tool lists of its own
+/// and a model, and Scout, which asks for full access. Solo declares none.
+const AGENT_FILES: [(&str, &str); 4] = [
+    (
+        "lead",
+        "---\nname: Lead\ndescription: Leads the work.\nsandbox: workspace_write\nsubagents: [helper, scout]\n---\nYou lead the work.\n",
+    ),
+    (
+        "helper",
+        "---\nname: Helper\ndescription: Answers one question at a time.\nmodel: fast-model\nsandbox: read_only\ntools:\n  allow: [Read, Grep]\n  deny: [Bash]\n---\nYou help.\n",
+    ),
+    (
+        "scout",
+        "---\nname: Scout\ndescription: Looks around.\nsandbox: full_access\n---\nYou scout.\n",
+    ),
+    (
+        "solo",
+        "---\nname: Solo\ndescription: Works alone.\n---\nYou work alone.\n",
+    ),
+];
+
+struct Fixture {
+    _home: tempfile::TempDir,
+    repo: PathBuf,
+    host: Arc<ModuleHost>,
+    fake: FakeAcpAgent,
+    provider: Arc<Provider>,
+    agent: Agent,
+}
+
+fn fixture<F>(agent: Agent, turn: F) -> Fixture
+where
+    F: Fn(&mut FakeTurn) -> FakeTurnEnd + Send + Sync + 'static,
+{
+    let (current, modes) = agent.modes();
+    let choices: Vec<Value> = modes
+        .iter()
+        .map(|mode| json!({ "value": mode, "name": mode }))
+        .collect();
+    let fake = FakeAcpAgent::new()
+        .starting_mcp_servers()
+        .with_config_options(json!([
+            {
+                "id": "mode", "name": "Mode", "category": "mode", "type": "select",
+                "currentValue": current, "options": choices,
+            },
+            {
+                "id": "model", "name": "Model", "category": "model", "type": "select",
+                "currentValue": "big-model",
+                "options": [
+                    { "value": "big-model", "name": "Big" },
+                    { "value": "fast-model", "name": "Fast" },
+                ],
+            },
+        ]))
+        .on_prompt(turn);
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("repo");
+    let agents = repo.join(BRUK_CONFIG_DIR).join("agents");
+    fs::create_dir_all(&agents).unwrap();
+    for (id, text) in AGENT_FILES {
+        fs::write(agents.join(format!("{id}.md")), text).unwrap();
+    }
+    git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "init"]);
+    let provider = Arc::new(Provider {
+        agent,
+        fake: fake.clone(),
+        starts: Mutex::default(),
+    });
+    let config = ModuleHostConfig::new(home.path().join("modules"))
+        .with_mcp_relay(McpRelay::new(RELAY, Vec::<String>::new()));
+    let host = ModuleHost::start(config, vec![Arc::new(AgentModule(Arc::clone(&provider)))]);
+    assert!(host.failures().is_empty(), "{:?}", host.failures());
+    Fixture {
+        _home: home,
+        repo,
+        host: Arc::new(host),
+        fake,
+        provider,
+        agent,
+    }
+}
+
+impl Fixture {
+    /// A chat turn with Lead in the project's checkout, with workspace-write access and waits that
+    /// last `wait` at most.
+    fn request(&self, wait: Duration) -> ChatTurnRequest {
+        let provider = AgentProviderId::from_static(self.agent.id());
+        ChatTurnRequest {
+            session_id: "chat-subagents".to_owned(),
+            project_id: 7,
+            provider: provider.clone(),
+            agent: Some("lead".to_owned()),
+            model: None,
+            reasoning_effort: None,
+            sandbox: ProjectSandboxMode::WorkspaceWrite,
+            resume_session_id: None,
+            resume_via_module: false,
+            prompt: CHAT_PROMPT.to_owned(),
+            attachments: Vec::new(),
+            working_dir: self.repo.clone(),
+            worktree: None,
+            runtime_dir: self
+                .repo
+                .parent()
+                .unwrap()
+                .join("chats")
+                .join("chat-subagents"),
+            catalog: BrukCatalog::load_for_project(&self.repo),
+            project_model_override: None,
+            project_env: BTreeMap::new(),
+            secret_resolver: None,
+            secrets_cache: None,
+            agent_modules: AgentModules::new(
+                ModuleHostSlot::running(Arc::clone(&self.host)),
+                [provider],
+            ),
+            mcp_left_out: Vec::new(),
+            sandbox_network: SandboxNetworkPolicy::default(),
+            subagents: SubagentSettings {
+                wait_limit: wait,
+                ..SubagentSettings::default()
+            },
+        }
+    }
+
+    fn starts(&self) -> Vec<SessionStartRequest> {
+        lock(&self.provider.starts).clone()
+    }
+
+    fn clear_starts(&self) {
+        lock(&self.provider.starts).clear();
+    }
+}
+
+/// Collects a chat turn's events until it finishes, calling `on_event` with each as it arrives.
+fn turn_with(
+    req: ChatTurnRequest,
+    mut on_event: impl FnMut(&ChatTurnControl, &ChatEvent),
+) -> Vec<ChatEvent> {
+    let (control, rx) = spawn_chat_turn(req);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut events = Vec::new();
+    loop {
+        let event = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(event) => event,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                control.stop();
+                panic!("the turn didn't finish within 60s: {events:#?}");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        on_event(&control, &event);
+        let done = matches!(event, ChatEvent::TurnFinished { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    events
+}
+
+fn turn(req: ChatTurnRequest) -> Vec<ChatEvent> {
+    turn_with(req, |_, _| {})
+}
+
+fn finished(events: &[ChatEvent]) -> (ChatSessionStatus, Option<String>) {
+    events
+        .iter()
+        .find_map(|event| match event {
+            ChatEvent::TurnFinished { status, error } => Some((*status, error.clone())),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn notices(events: &[ChatEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ChatEvent::Notice { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The chat agent's whole reply: its finished blocks.
+fn reply(events: &[ChatEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ChatEvent::AssistantMessage { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+/// The tokens the turn's usage adds up to.
+fn turn_tokens(events: &[ChatEvent]) -> u64 {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ChatEvent::Usage {
+                tokens: UsageCount::Turn(tokens),
+                ..
+            } => Some(*tokens),
+            _ => None,
+        })
+        .sum()
+}
+
+/// A chat with the turn's events applied, as Bruk keeps it.
+fn chat_after(events: &[ChatEvent]) -> ChatSession {
+    let mut chat = ChatSession::new(
+        "chat-subagents",
+        7,
+        "repo",
+        AgentProviderId::from_static("claude"),
+        Some("lead".to_owned()),
+        Some("Lead".to_owned()),
+        ProjectSandboxMode::WorkspaceWrite,
+        1,
+    );
+    for event in events {
+        chat.apply_event(event, 2);
+    }
+    chat
+}
+
+fn text_of(answer: &Value) -> String {
+    answer["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Starts a child with `tool`, and returns its id.
+fn delegate(server: &FakeMcpServer, tool: &str, task: &str) -> String {
+    let answer = text_of(&server.call(tool, json!({ "task": task })));
+    answer.split('`').nth(1).unwrap_or_default().to_owned()
+}
+
+/// The ids a wait's answer says are still running.
+fn still_running(answer: &str) -> Vec<String> {
+    let Some(line) = answer
+        .split("\n\n")
+        .find_map(|part| part.strip_prefix("Still running: "))
+    else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = line
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Waits for `ids` until every report is in, as the agents' models did in BRUK-109: every answer
+/// together, and how many waits it took.
+fn collect(server: &FakeMcpServer, ids: Vec<String>) -> (String, u32) {
+    let mut pending = ids;
+    let mut answers = String::new();
+    let mut waits = 0;
+    while !pending.is_empty() && waits < 100 {
+        let answer = text_of(&server.call("wait_for_subagents", json!({ "ids": pending })));
+        waits += 1;
+        answers.push_str(&answer);
+        answers.push('\n');
+        pending = still_running(&answer);
+    }
+    (answers, waits)
+}
+
+fn chat_usage() -> Value {
+    json!({ "inputTokens": 1000, "outputTokens": 50, "totalTokens": CHAT_TOKENS })
+}
+
+fn child_usage() -> Value {
+    json!({ "inputTokens": 100, "outputTokens": 10, "totalTokens": CHILD_TOKENS })
+}
+
+/// The chat's session, and the child whose instructions include `instructions`.
+fn child<'a>(
+    agent: Agent,
+    starts: &'a [SessionStartRequest],
+    instructions: &str,
+) -> &'a SessionStartRequest {
+    starts
+        .iter()
+        .find(|start| {
+            start
+                .system_instructions
+                .as_deref()
+                .is_some_and(|text| text.contains(instructions))
+        })
+        .unwrap_or_else(|| panic!("{agent:?}: no child with {instructions}"))
+}
+
+#[test]
+fn a_chat_hands_work_to_its_subagents_and_their_usage_counts_toward_the_turn_and_the_chat() {
+    for agent in AGENTS {
+        let f = fixture(agent, |turn| {
+            if turn.prompt_text() != CHAT_PROMPT {
+                let reply = format!("done: {}", turn.prompt_text());
+                turn.message(&reply);
+                return FakeTurnEnd::end_turn().with_usage(child_usage());
+            }
+            let server = turn.mcp_server("bruk").expect("the chat has Bruk's server");
+            let tools: Vec<String> = server
+                .tools()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap_or_default().to_owned())
+                .collect();
+            let ids = vec![
+                delegate(&server, "delegate_to_helper", "Count the files."),
+                delegate(&server, "delegate_to_scout", "Look around."),
+            ];
+            let (answers, _) = collect(&server, ids);
+            turn.message(&format!("tools={} {answers}", tools.join(",")));
+            FakeTurnEnd::end_turn().with_usage(chat_usage())
+        });
+        let events = turn(f.request(Duration::from_secs(10)));
+        let (status, error) = finished(&events);
+        assert_eq!(status, ChatSessionStatus::Idle, "{agent:?} {error:?}");
+        let reply = reply(&events);
+        assert!(
+            reply.contains("tools=delegate_to_helper,delegate_to_scout,wait_for_subagents"),
+            "{agent:?} {reply}"
+        );
+        assert!(
+            reply
+                .contains("## Report from `helper-1` (Helper, finished)\n\ndone: Count the files."),
+            "{agent:?} {reply}"
+        );
+        assert!(
+            reply.contains("## Report from `scout-1` (Scout, finished)\n\ndone: Look around."),
+            "{agent:?} {reply}"
+        );
+        let notices = notices(&events);
+        for expected in [
+            "Started subagent Helper (helper-1): \u{201c}Count the files.\u{201d}",
+            "Subagent Helper (helper-1) finished.",
+            "Subagent Scout (scout-1) finished.",
+        ] {
+            assert!(
+                notices.iter().any(|n| n == expected),
+                "{agent:?} {notices:#?}"
+            );
+        }
+        // What the children used counts toward the turn, and so toward the chat's totals.
+        let used = CHAT_TOKENS + 2 * CHILD_TOKENS;
+        assert_eq!(turn_tokens(&events), used, "{agent:?}");
+        let chat = chat_after(&events);
+        assert_eq!(chat.total_tokens, used, "{agent:?}");
+        assert_eq!(chat.token_breakdown.total(), used, "{agent:?}");
+
+        // Each child's session is built from its subagent's definition, on the chat's agent in
+        // its working directory, never with wider access than the chat's, and without Bruk's
+        // tools.
+        let starts = f.starts();
+        assert_eq!(starts.len(), 3, "{agent:?}");
+        let parent = &starts[0];
+        assert!(parent.bruk_mcp_server.is_some(), "{agent:?}");
+        assert_eq!(parent.sandbox_mode, SandboxMode::WorkspaceWrite);
+        let helper = child(agent, &starts, "You help.");
+        assert_eq!(helper.sandbox_mode, SandboxMode::ReadOnly, "{agent:?}");
+        assert_eq!(
+            helper.tool_policy,
+            ToolPolicy::new(["Read", "Grep"], ["Bash"]),
+            "{agent:?}"
+        );
+        assert_eq!(helper.model.as_deref(), Some("fast-model"), "{agent:?}");
+        assert_eq!(helper.bruk_mcp_server, None, "{agent:?}");
+        assert_eq!(helper.working_dir, parent.working_dir);
+        assert_eq!(helper.resume_session_id, None, "{agent:?}");
+        let scout = child(agent, &starts, "You scout.");
+        assert_eq!(scout.sandbox_mode, SandboxMode::WorkspaceWrite, "{agent:?}");
+        assert_eq!(scout.model, None, "{agent:?}");
+        assert_eq!(scout.bruk_mcp_server, None, "{agent:?}");
+
+        // In a read-only chat, every child is read-only too, whatever its own says.
+        f.clear_starts();
+        let mut req = f.request(Duration::from_secs(10));
+        req.sandbox = ProjectSandboxMode::ReadOnly;
+        let events = turn(req);
+        let (status, error) = finished(&events);
+        assert_eq!(status, ChatSessionStatus::Idle, "{agent:?} {error:?}");
+        let starts = f.starts();
+        assert_eq!(starts[0].sandbox_mode, SandboxMode::ReadOnly, "{agent:?}");
+        let scout = child(agent, &starts, "You scout.");
+        assert_eq!(scout.sandbox_mode, SandboxMode::ReadOnly, "{agent:?}");
+    }
+}
+
+#[test]
+fn a_chat_whose_agent_declares_no_subagents_gets_no_bruk_tools() {
+    for agent in AGENTS {
+        let f = fixture(agent, |turn| {
+            let has_bruk = turn.mcp_server("bruk").is_some();
+            turn.message(&format!("bruk={has_bruk}"));
+            FakeTurnEnd::end_turn()
+        });
+        let mut req = f.request(Duration::from_secs(10));
+        req.agent = Some("solo".to_owned());
+        let events = turn(req);
+        let (status, error) = finished(&events);
+        assert_eq!(status, ChatSessionStatus::Idle, "{agent:?} {error:?}");
+        assert_eq!(reply(&events), "bruk=false", "{agent:?}");
+        let starts = f.starts();
+        assert_eq!(starts.len(), 1, "{agent:?}");
+        assert_eq!(starts[0].bruk_mcp_server, None, "{agent:?}");
+    }
+}
+
+#[test]
+fn a_child_that_outlasts_the_wait_limit_comes_back_through_repeated_waits() {
+    for agent in AGENTS {
+        let f = fixture(agent, |turn| {
+            if turn.prompt_text() != CHAT_PROMPT {
+                thread::sleep(Duration::from_millis(1200));
+                turn.message("took my time");
+                return FakeTurnEnd::end_turn().with_usage(child_usage());
+            }
+            let server = turn.mcp_server("bruk").unwrap();
+            let id = delegate(&server, "delegate_to_helper", "Take your time.");
+            let (answers, waits) = collect(&server, vec![id]);
+            turn.message(&format!("waits={waits} {answers}"));
+            FakeTurnEnd::end_turn()
+        });
+        let events = turn(f.request(Duration::from_millis(300)));
+        let (status, error) = finished(&events);
+        assert_eq!(status, ChatSessionStatus::Idle, "{agent:?} {error:?}");
+        let reply = reply(&events);
+        let waits: u32 = reply
+            .strip_prefix("waits=")
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap();
+        assert!(waits >= 3, "{agent:?} {reply}");
+        assert!(
+            reply.contains("Still running: `helper-1`"),
+            "{agent:?} {reply}"
+        );
+        assert!(
+            reply.contains("## Report from `helper-1` (Helper, finished)\n\ntook my time"),
+            "{agent:?} {reply}"
+        );
+    }
+}
+
+#[test]
+fn children_beyond_the_limit_queue_under_the_projects_setting_or_else_the_apps() {
+    for agent in AGENTS {
+        let running = Arc::new(AtomicU32::new(0));
+        let most = Arc::new(AtomicU32::new(0));
+        let (in_child, top) = (Arc::clone(&running), Arc::clone(&most));
+        let f = fixture(agent, move |turn| {
+            if turn.prompt_text() != CHAT_PROMPT {
+                let now = in_child.fetch_add(1, Ordering::SeqCst) + 1;
+                top.fetch_max(now, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(500));
+                in_child.fetch_sub(1, Ordering::SeqCst);
+                turn.message("done");
+                return FakeTurnEnd::end_turn();
+            }
+            let server = turn.mcp_server("bruk").unwrap();
+            let ids: Vec<String> = (1..=3)
+                .map(|n| delegate(&server, "delegate_to_helper", &format!("Part {n}.")))
+                .collect();
+            let (answers, _) = collect(&server, ids);
+            turn.message(&answers);
+            FakeTurnEnd::end_turn()
+        });
+        // (project, app): the project's setting, and the app's when the project sets none.
+        for (project, app, expected) in [(Some(1), 3, 1), (None, 2, 2)] {
+            most.store(0, Ordering::SeqCst);
+            let mut req = f.request(Duration::from_secs(10));
+            req.subagents.project_limit = project;
+            req.subagents.app_limit = app;
+            let events = turn(req);
+            let (status, error) = finished(&events);
+            assert_eq!(status, ChatSessionStatus::Idle, "{agent:?} {error:?}");
+            assert_eq!(
+                most.load(Ordering::SeqCst),
+                expected,
+                "{agent:?} {project:?} {app}"
+            );
+            let reply = reply(&events);
+            for n in 1..=3 {
+                assert!(
+                    reply.contains(&format!("Report from `helper-{n}` (Helper, finished)")),
+                    "{agent:?} {reply}"
+                );
+            }
+            let queued: Vec<String> = notices(&events)
+                .into_iter()
+                .filter(|n| n.starts_with("Queued subagent Helper"))
+                .collect();
+            assert_eq!(queued.len(), 3 - expected as usize, "{agent:?} {queued:#?}");
+            assert!(
+                queued
+                    .iter()
+                    .all(|n| n.ends_with("the most this chat runs at once.")),
+                "{agent:?} {queued:#?}"
+            );
+        }
+    }
+}
+
+/// Asks for permission the way `agent` asks about `kind` (`edit` or `execute`), and returns the
+/// option the host chose (`-` for none).
+fn ask(agent: Agent, turn: &FakeTurn, id: &str, kind: &str) -> String {
+    let mut call = json!({ "toolCallId": id, "title": format!("{kind} it"), "kind": kind });
+    match (agent, kind) {
+        (Agent::Claude, "execute") => {
+            call["rawInput"] = json!({
+                "command": "curl https://example.com", "dangerouslyDisableSandbox": true,
+            });
+            call["_meta"] = json!({ "claudeCode": { "toolName": "Bash" } });
+        }
+        (Agent::Claude, _) => {
+            call["rawInput"] = json!({ "file_path": "src/main.rs" });
+            call["_meta"] = json!({ "claudeCode": { "toolName": "Edit" } });
+        }
+        (_, "execute") => call["rawInput"] = json!({ "command": "curl https://example.com" }),
+        _ => {}
+    }
+    turn.request_permission(
+        call,
+        json!([
+            { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+            { "optionId": "reject", "name": "Reject", "kind": "reject_once" },
+        ]),
+    )
+    .unwrap_or_else(|| "-".to_owned())
+}
+
+#[test]
+fn a_childs_questions_show_in_the_chat_naming_it_and_its_tool_lists_and_access_apply() {
+    for agent in AGENTS {
+        let f = fixture(agent, move |turn| {
+            match turn.prompt_text().as_str() {
+                // Helper is read-only, and its tool lists leave out commands.
+                "Change things." => {
+                    let edit = ask(agent, turn, "e1", "edit");
+                    let command = ask(agent, turn, "c1", "execute");
+                    turn.message(&format!("edit={edit} command={command}"));
+                    FakeTurnEnd::end_turn()
+                }
+                // Scout works with the chat's workspace-write access, so the project's policy
+                // asks the user about a command outside the sandbox.
+                "Fetch something." => {
+                    let command = ask(agent, turn, "c2", "execute");
+                    turn.message(&format!("command={command}"));
+                    FakeTurnEnd::end_turn()
+                }
+                _ => {
+                    let server = turn.mcp_server("bruk").unwrap();
+                    let ids = vec![
+                        delegate(&server, "delegate_to_helper", "Change things."),
+                        delegate(&server, "delegate_to_scout", "Fetch something."),
+                    ];
+                    let (answers, _) = collect(&server, ids);
+                    turn.message(&answers);
+                    FakeTurnEnd::end_turn()
+                }
+            }
+        });
+        let mut req = f.request(Duration::from_secs(10));
+        req.sandbox_network = SandboxNetworkPolicy {
+            sandbox_escapes: SandboxRequestAnswer::Ask,
+            ..SandboxNetworkPolicy::default()
+        };
+        let host = Arc::clone(&f.host);
+        let mut asked = Vec::new();
+        let events = turn_with(req, |_, event| {
+            if let ChatEvent::PermissionRequested(prompt) = event {
+                asked.push((prompt.agent.clone(), prompt.question()));
+                assert!(host.answer_permission(&prompt.id, PermissionAnswer::Deny));
+            }
+        });
+        let (status, error) = finished(&events);
+        assert_eq!(status, ChatSessionStatus::Idle, "{agent:?} {error:?}");
+        let reply = reply(&events);
+        assert!(
+            reply.contains("(Helper, finished)\n\nedit=reject command=reject"),
+            "{agent:?} {reply}"
+        );
+        assert!(
+            reply.contains("(Scout, finished)\n\ncommand=reject"),
+            "{agent:?} {reply}"
+        );
+        let parent = agent.name();
+        assert_eq!(
+            asked,
+            [(
+                format!("{parent}'s subagent Scout (scout-1)"),
+                format!(
+                    "Allow {parent}'s subagent Scout (scout-1) to run a command outside its sandbox?"
+                ),
+            )],
+            "{agent:?}"
+        );
+        // The question was taken down once answered, and the refusals show in the chat, naming
+        // the subagent.
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ChatEvent::PermissionSettled { .. })),
+            "{agent:?}"
+        );
+        assert!(chat_after(&events).permission_prompts.is_empty());
+        let notices = notices(&events);
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.starts_with("Subagent Helper (helper-1): Bruk refused")),
+            "{agent:?} {notices:#?}"
+        );
+    }
+}
+
+/// Waits until `flag` is set, then calls `then` on a thread of its own.
+fn when_set(flag: &Arc<AtomicBool>, then: impl FnOnce() + Send + 'static) {
+    let flag = Arc::clone(flag);
+    thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !flag.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(100));
+        then();
+    });
+}
+
+/// The sessions' ids, whether Helper had Bruk's server, and when its turn started.
+#[derive(Default)]
+struct Held {
+    chat_session: Mutex<String>,
+    child_session: Mutex<String>,
+    child_had_bruk: AtomicBool,
+    child_started: Arc<AtomicBool>,
+}
+
+/// A chat whose agent starts Helper, then waits for it when `waits` and otherwise ends its turn
+/// at once, and a Helper that works until it's cancelled.
+fn held_fixture(agent: Agent, waits: bool) -> (Fixture, Arc<Held>) {
+    let held = Arc::new(Held::default());
+    let seen = Arc::clone(&held);
+    let f = fixture(agent, move |turn| {
+        if turn.prompt_text() != CHAT_PROMPT {
+            *lock(&seen.child_session) = turn.session_id().to_owned();
+            seen.child_had_bruk
+                .store(turn.mcp_server("bruk").is_some(), Ordering::SeqCst);
+            seen.child_started.store(true, Ordering::SeqCst);
+            turn.wait_for_cancel(Duration::from_secs(20));
+            return FakeTurnEnd::cancelled().with_usage(child_usage());
+        }
+        *lock(&seen.chat_session) = turn.session_id().to_owned();
+        let server = turn.mcp_server("bruk").unwrap();
+        let id = delegate(&server, "delegate_to_helper", "Hold on.");
+        if !waits {
+            // Ends its turn once Helper is at work, without waiting for its report.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !seen.child_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            turn.message("Started Helper.");
+            return FakeTurnEnd::end_turn().with_usage(chat_usage());
+        }
+        let answer = text_of(&server.call("wait_for_subagents", json!({ "ids": [id] })));
+        turn.message(&answer);
+        turn.wait_for_cancel(Duration::from_secs(20));
+        FakeTurnEnd::cancelled()
+    });
+    (f, held)
+}
+
+/// Where the first `method` message about `session` comes among every message the agent got.
+fn first(f: &Fixture, method: &str, session: &str) -> Option<usize> {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    f.fake.received_methods().iter().position(|received| {
+        let nth = seen.entry(received.clone()).or_insert(0);
+        let params = f.fake.received(received).get(*nth).cloned();
+        *nth += 1;
+        received == method && params.is_some_and(|params| params["sessionId"] == session)
+    })
+}
+
+#[test]
+fn stop_ends_the_children_before_the_chats_turn_and_children_have_no_bruk_tools() {
+    for agent in AGENTS {
+        let (f, held) = held_fixture(agent, true);
+        let events = turn_with(f.request(Duration::from_secs(10)), |control, event| {
+            if matches!(event, ChatEvent::TurnStarted) {
+                let control = control.clone();
+                when_set(&held.child_started, move || control.stop());
+            }
+        });
+        let (status, _) = finished(&events);
+        assert_eq!(status, ChatSessionStatus::Stopped, "{agent:?}");
+        // The stopped child's usage still counts.
+        assert_eq!(turn_tokens(&events), CHILD_TOKENS, "{agent:?}");
+        assert!(
+            !held.child_had_bruk.load(Ordering::SeqCst),
+            "{agent:?}: one level only"
+        );
+        // The child has ended, its session closed, before the chat's own turn is stopped.
+        let child_session = lock(&held.child_session).clone();
+        let chat_session = lock(&held.chat_session).clone();
+        assert!(
+            first(&f, "session/cancel", &child_session).is_some(),
+            "{agent:?}"
+        );
+        let child_closed =
+            first(&f, "session/close", &child_session).expect("the child's session was closed");
+        let chat_cancelled =
+            first(&f, "session/cancel", &chat_session).expect("the chat's turn was stopped");
+        assert!(
+            child_closed < chat_cancelled,
+            "{agent:?}: child closed at {child_closed}, chat cancelled at {chat_cancelled}"
+        );
+        assert!(
+            notices(&events).contains(&"Subagent Helper (helper-1) was stopped.".to_owned()),
+            "{agent:?}"
+        );
+    }
+}
+
+#[test]
+fn children_the_agent_never_waited_for_end_with_its_turn() {
+    for agent in AGENTS {
+        let (f, held) = held_fixture(agent, false);
+        let started = Instant::now();
+        let events = turn(f.request(Duration::from_secs(10)));
+        let (status, error) = finished(&events);
+        assert_eq!(status, ChatSessionStatus::Idle, "{agent:?} {error:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{agent:?}: the turn waited for its child"
+        );
+        assert_eq!(reply(&events), "Started Helper.", "{agent:?}");
+        // The child was stopped and its session closed before the chat's.
+        let child_session = lock(&held.child_session).clone();
+        let chat_session = lock(&held.chat_session).clone();
+        assert!(
+            first(&f, "session/cancel", &child_session).is_some(),
+            "{agent:?}"
+        );
+        let child_closed =
+            first(&f, "session/close", &child_session).expect("the child's session was closed");
+        let chat_closed =
+            first(&f, "session/close", &chat_session).expect("the chat's session was closed");
+        assert!(
+            child_closed < chat_closed,
+            "{agent:?}: child closed at {child_closed}, chat closed at {chat_closed}"
+        );
+        assert!(
+            notices(&events).contains(&"Subagent Helper (helper-1) was stopped.".to_owned()),
+            "{agent:?}"
+        );
+        // What both used counts toward the turn.
+        assert_eq!(
+            turn_tokens(&events),
+            CHAT_TOKENS + CHILD_TOKENS,
+            "{agent:?}"
+        );
+    }
+}

@@ -1,8 +1,8 @@
 # Subagents
 
 A Bruk agent can declare subagents: other Bruk agents it may hand work to while it runs a workflow
-step. Bruk runs each subagent itself, on the step's agent, so subagents work the same way with
-Claude, Codex and Antigravity.
+step or replies in a chat. Bruk runs each subagent itself, on the same agent as the step or chat,
+so subagents work the same way with Claude, Codex and Antigravity.
 
 ```markdown
 ---
@@ -13,50 +13,52 @@ subagents: [reviewer, test-writer]
 ```
 
 `subagents:` names other agents by id, as a step's `agent:` does. Each subagent's `description`
-is what tells the step's agent what it's for, so give each one a description.
-
-Chats don't run subagents yet: a chat's agent works without them.
+is what tells the agent that starts it what it's for, so give each one a description.
 
 ## Handing out work
 
-The step's agent gets a tool for each subagent, `delegate_to_<id>` (any `-` in the id becomes
-`_`), which starts the subagent on a task and returns its id at once, and one shared
+The step's or chat's agent gets a tool for each subagent, `delegate_to_<id>` (any `-` in the id
+becomes `_`), which starts the subagent on a task and returns its id at once, and one shared
 `wait_for_subagents` tool. A wait returns as soon as another of the subagents it names finishes,
 or after about two minutes, with the reports that are in and the ids still running; the agent
-calls it again until every report is in. Waiting doesn't stop anything, so the step's agent can
-start several subagents and have them work side by side. The tools come from an MCP server of
+calls it again until every report is in. Waiting doesn't stop anything, so the agent can start
+several subagents and have them work side by side. The tools come from an MCP server of
 Bruk's own, named `bruk`, and nobody is asked about their calls.
 
 ## What a subagent works with
 
-- **The step's agent and working directory:** the run's worktree or the project's checkout, with
-  the project's variables and its "Agent and steps" secrets.
+- **The agent and working directory of its step or chat:** the run's worktree, the chat's
+  worktree or the project's checkout, with the project's variables and its "Agent and steps"
+  secrets.
 - **Its own definition:** its instructions and skills, its tool lists, its `mcp:` list (chosen as
   a step's are), whether it reads the repository's `CLAUDE.md` or `AGENTS.md`, and its effort.
-- **Its model** when the step's agent offers it. Otherwise it runs on the step's model, and the
-  step's transcript says so.
-- **The step's sandbox mode,** or its own when that's narrower, never a wider one: a
-  `full_access` subagent in a workspace-write step works in workspace write.
-- **Only its task.** It sees nothing of the step's conversation, so the step's agent has to tell
-  it everything it needs.
+- **Its model** when the agent offers it. Otherwise it runs on the step's or chat's model, and
+  the step's transcript or the chat says so.
+- **The step's sandbox mode or the chat's access,** or its own when that's narrower, never a wider
+  one: a `full_access` subagent works in workspace write in a workspace-write step or chat, and
+  every subagent of a read-only chat is read-only.
+- **Only its task.** It sees nothing of the step's or chat's conversation, so the agent that
+  starts it has to tell it everything it needs.
 - **No subagents of its own.** There's one level only.
 
 ## Reports
 
 A subagent's final reply is its report. One that fails, refuses or is stopped reports that, and
-why. The step's transcript notes each subagent as it starts, waits its turn and finishes.
+why. The step's transcript, or the chat, notes each subagent as it starts, waits its turn and
+finishes.
 
 ## How many at once
 
 Up to a limit of subagents run at the same time. Starts beyond it wait their turn, and the wait
 tool lists them as still running. The limit is the most specific of these that is set:
 
-1. the workflow's own, `max_concurrent_subagents` in its file;
+1. for a workflow step, the workflow's own, `max_concurrent_subagents` in its file;
 2. Project Settings › Concurrency › **Subagents at once** (stepping it below 1 goes back to
    **Default**, which follows Preferences);
 3. Preferences › General › **Subagents at once**, 4 unless you change it.
 
-It's kept between 1 and 16.
+It's kept between 1 and 16. A chat has no workflow, so it takes the project's setting, or
+Preferences' when the project sets none.
 
 ```yaml
 id: review
@@ -72,15 +74,16 @@ nodes:
 
 ## Questions, costs and Stop
 
-- **Questions.** A subagent's permission questions go to the Inbox like the step's, naming it and
-  the agent that started it: "Allow Claude's subagent Reviewer (reviewer-1) to reach
-  registry.npmjs.org?". The project's network policy decides first, as it does for steps (see
+- **Questions.** A subagent's permission questions go where its parent's do, naming it and the
+  agent that started it: a step's to the Inbox, a chat's into the reply with **Allow Once** and
+  **Deny**. "Allow Claude's subagent Reviewer (reviewer-1) to reach registry.npmjs.org?" The
+  project's network policy decides first, as it does for steps and chats (see
   [Network access and sandbox escapes](network-and-sandbox.md)).
-- **Costs.** What a subagent uses counts toward its step, the run's cost and the per-run budget
-  (see [Costs and budgets](../costs/README.md)).
-- **Stop** ends a step's subagents first, then the step's own turn. A subagent still running when
-  the step's agent finishes is stopped. Quitting Bruk ends subagents before the agents that started
-  them.
+- **Costs.** What a subagent uses counts toward its step, the run's cost and the per-run budget,
+  or toward its chat turn and the chat's totals (see [Costs and budgets](../costs/README.md)).
+- **Stop** ends the subagents first, then the step's or chat's own turn. A subagent still running
+  when the step's agent finishes, or when the chat's reply ends, is stopped. Quitting Bruk ends
+  subagents before the agents that started them.
 
 ## The agents' own subagents
 

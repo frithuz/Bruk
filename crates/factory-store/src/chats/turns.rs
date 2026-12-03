@@ -8,6 +8,7 @@ use factory_chat::{
     ChatTurnRequest, ChatUsageDelta, ChatWorkspace, ChatWorktree, ChatWorktreeSetup,
     chat_worktree_branch, plan_chat_attachments, spawn_chat_turn,
 };
+use factory_modules::SubagentSettings;
 use factory_secrets::ChatSecretsCache;
 use factory_types::current_unix_seconds;
 use nsh_core::prelude::*;
@@ -375,6 +376,14 @@ impl Chats {
                 .as_ref()
                 .map(|settings| settings.sandbox_network.clone())
                 .unwrap_or_default(),
+            // How many subagents run at once: the project's setting, else Preferences'.
+            subagents: SubagentSettings {
+                project_limit: settings
+                    .as_ref()
+                    .and_then(|settings| settings.max_concurrent_subagents),
+                app_limit: core.preferences.general.max_concurrent_subagents,
+                ..SubagentSettings::default()
+            },
         })
     }
 

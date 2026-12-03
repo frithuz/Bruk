@@ -205,8 +205,8 @@ pub struct ProjectSettings {
     #[serde(default = "trusted_authors_only_by_default")]
     pub trusted_authors_only: bool,
     pub max_concurrent_runs: u32,
-    /// How many subagents an agent step runs at once in this project, unless its workflow says
-    /// otherwise; `None` follows Preferences (see [`crate::subagents`]).
+    /// How many subagents an agent step or a chat turn runs at once in this project, unless a
+    /// step's workflow says otherwise; `None` follows Preferences (see [`crate::subagents`]).
     #[serde(default)]
     pub max_concurrent_subagents: Option<u32>,
     pub auto_start_matching_work: bool,

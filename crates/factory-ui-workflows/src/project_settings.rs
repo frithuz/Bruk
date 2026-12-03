@@ -2979,7 +2979,7 @@ fn agents_and_limits_tab() -> impl IntoElement {
                 .child(card_divider())
                 .child(setting_row(
                     "Subagents at once",
-                    "How many subagents one agent step runs at the same time in this project; more wait their turn. Default follows Preferences, and stepping below 1 goes back to it. A workflow can set its own.",
+                    "How many subagents one agent step or chat reply runs at the same time in this project; more wait their turn. Default follows Preferences, and stepping below 1 goes back to it. A workflow can set its own.",
                     stepper_control(
                         match settings.max_concurrent_subagents {
                             Some(limit) => limit.to_string(),

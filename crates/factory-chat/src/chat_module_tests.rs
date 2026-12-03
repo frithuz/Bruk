@@ -26,7 +26,7 @@ use factory_module_api::{
 };
 use factory_modules::{
     AgentModules, ModuleHost, ModuleHostConfig, ModuleHostSlot, PermissionAnswer, PermissionPrompt,
-    PromptSettled, STARTING_AGENTS,
+    PromptSettled, STARTING_AGENTS, SubagentSettings,
 };
 use factory_types::ProjectSandboxMode;
 use factory_workflows::definitions::{BRUK_CONFIG_DIR, BrukCatalog};
@@ -311,6 +311,7 @@ fn request(temp: &Path, agent_modules: AgentModules) -> ChatTurnRequest {
         agent_modules,
         mcp_left_out: Vec::new(),
         sandbox_network: SandboxNetworkPolicy::default(),
+        subagents: SubagentSettings::default(),
     }
 }
 

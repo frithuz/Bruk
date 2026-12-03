@@ -32,7 +32,7 @@ use factory_module_api::{
     settings::SettingsMap,
     steps::{StepLogEntry, StepLogLevel},
 };
-use factory_modules::{ChildOutcome, MAX_SUBAGENT_WAIT, SessionEnvironment, StepRunRequest};
+use factory_modules::{ChildOutcome, SessionEnvironment, StepRunRequest};
 use factory_secrets::{
     CancellationToken, ResolvedSecrets, RunSecretsCache, SecretId, SecretProblem, SecretRedactor,
     SecretResolver, SecretsCache,
@@ -278,36 +278,9 @@ pub struct WorkflowRunRequest {
     pub subagents: SubagentSettings,
 }
 
-/// How a run's agent steps run their subagents (BRUK-111).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SubagentSettings {
-    /// The project's setting for how many run at once, which the workflow's own
-    /// (`WorkflowDef::max_concurrent_subagents`) overrides; `None` follows Preferences.
-    pub project_limit: Option<u32>,
-    /// Preferences' default, for when neither the workflow nor the project sets one.
-    pub app_limit: u32,
-    /// The longest one call of the wait tool takes: [`MAX_SUBAGENT_WAIT`], which stays the most.
-    /// Tests shorten it.
-    pub wait_limit: Duration,
-}
-
-impl Default for SubagentSettings {
-    fn default() -> Self {
-        Self {
-            project_limit: None,
-            app_limit: factory_config::DEFAULT_SUBAGENTS_AT_ONCE,
-            wait_limit: MAX_SUBAGENT_WAIT,
-        }
-    }
-}
-
-impl SubagentSettings {
-    /// How many run at once for a step of a workflow whose own setting is `workflow`: the most
-    /// specific one that is set wins.
-    pub fn limit_for(&self, workflow: Option<u32>) -> u32 {
-        factory_config::subagents_at_once(workflow, self.project_limit, self.app_limit)
-    }
-}
+/// How a run's agent steps run their subagents (BRUK-111): how many at once (the workflow's own
+/// setting, else the project's, else Preferences') and how long one wait for them lasts.
+pub use factory_modules::SubagentSettings;
 
 /// The issue source a run's issue comes from, for the issue steps.
 #[derive(Debug, Clone)]

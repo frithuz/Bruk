@@ -15,7 +15,7 @@
 //! children before the step's own turn.
 
 use std::{
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -27,15 +27,14 @@ use factory_module_api::{
     AgentProviderId, CancelToken,
     agent::{
         AgentDescriptor, AgentError, AgentEvent, FileDiff, McpServerState, PromptRequest,
-        SessionConfigOption, StopReason, ToolCallStatus, ToolKind, ToolPolicy, UsageReport,
+        StopReason, ToolCallStatus, ToolKind, ToolPolicy, UsageReport,
     },
-    settings::SelectChoice,
 };
 use factory_modules::{
-    ChildChange, ChildOutcome, HostError, HostSession, ModuleHost, NoHost, PermissionPrompt,
-    PermissionPrompter, PromptSettled, STARTING_AGENTS, SessionEnvironment, SessionEventSink,
-    SessionRequest, SubagentChild, SubagentDef, SubagentLauncher, Subagents, TurnError,
-    TurnOutcome, sandbox_mode, unreachable_mcp_servers,
+    ChildChange, ChildModels, ChildOutcome, HostError, HostSession, ModuleHost, NoHost,
+    PermissionPrompt, PermissionPrompter, PromptSettled, STARTING_AGENTS, SessionEnvironment,
+    SessionEventSink, SessionRequest, SubagentChild, SubagentDef, SubagentLauncher, Subagents,
+    TurnError, TurnOutcome, sandbox_mode, subagents::excerpt, unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretsCache};
 use factory_types::ProviderLabel;
@@ -147,9 +146,6 @@ impl PermissionPrompter for ChildPrompter {
     }
 }
 
-/// The most of a child's task or report a notice quotes, in characters.
-const MAX_QUOTED: usize = 160;
-
 /// What a step's subagents need from it (BRUK-111): each child's session, built from its
 /// subagent's definition on top of the step's own, and where what the children do goes (notices
 /// in the step's transcript, their questions in the Inbox, what they used in the run's events).
@@ -164,12 +160,10 @@ struct ChildLauncher {
     base: SessionRequest,
     prompter: StepPrompter,
     /// The step's model, which a child runs on unless the agent offers the one it asks for.
-    step_model: Option<String>,
+    models: ChildModels,
     /// The step's agent, for the MCP servers it can't reach.
     agent: Option<AgentDescriptor>,
     specs: Vec<SubagentContextSpec>,
-    /// The models the step's session offers, once it's open.
-    offered: Mutex<Option<Vec<SelectChoice>>>,
     redactor: factory_secrets::SecretRedactor,
 }
 
@@ -181,60 +175,17 @@ impl ChildLauncher {
         });
     }
 
-    /// The models the step's session offers: its model option's choices.
-    fn set_offered(&self, options: &[SessionConfigOption]) {
-        let models = options
-            .iter()
-            .find(|option| option.category.as_deref() == Some("model") || option.id == "model")
-            .map(|option| option.choices.clone());
-        *self
-            .offered
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = models;
-    }
-
     /// The child's model: the one its subagent asks for when the step's agent offers it, and
     /// otherwise the step's, with the notice that says so.
     fn model_for(&self, spec: &SubagentContextSpec) -> (Option<String>, Option<String>) {
-        let wanted = spec
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("inherit"));
-        let Some(wanted) = wanted else {
-            return (self.step_model.clone(), None);
-        };
-        let offered = self
-            .offered
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let found = offered.as_ref().and_then(|choices| {
-            choices.iter().find(|choice| {
-                choice.value.eq_ignore_ascii_case(wanted)
-                    || choice.label.eq_ignore_ascii_case(wanted)
-            })
+        let pick = self.models.pick(spec.model.as_deref());
+        let notice = pick.not_offered.map(|wanted| {
+            format!(
+                "{} doesn't offer the model {wanted} that subagent {} asks for, so it runs on the step's model.",
+                self.agent_label, spec.name
+            )
         });
-        match found {
-            Some(choice) => (Some(choice.value.clone()), None),
-            None => (
-                self.step_model.clone(),
-                Some(format!(
-                    "{} doesn't offer the model {wanted} that subagent {} asks for, so it runs on the step's model.",
-                    self.agent_label, spec.name
-                )),
-            ),
-        }
-    }
-}
-
-/// The first line of `text`, cut to [`MAX_QUOTED`] characters.
-fn quoted(text: &str) -> String {
-    let line = text.trim().lines().next().unwrap_or_default().trim();
-    if line.chars().count() > MAX_QUOTED {
-        let cut: String = line.chars().take(MAX_QUOTED).collect();
-        format!("{cut}\u{2026}")
-    } else {
-        line.to_owned()
+        (pick.model, notice)
     }
 }
 
@@ -311,10 +262,10 @@ impl SubagentLauncher for ChildLauncher {
             )),
             ChildChange::Started => self.notice(format!(
                 "Started subagent {label}: \u{201c}{}\u{201d}",
-                quoted(&self.redactor.redact(&child.task))
+                excerpt(&self.redactor.redact(&child.task))
             )),
             ChildChange::Finished(report) => {
-                let said = quoted(&report.text);
+                let said = excerpt(&report.text);
                 self.notice(match report.outcome {
                     ChildOutcome::Finished => format!("Subagent {label} finished."),
                     ChildOutcome::Stopped => format!("Subagent {label} was stopped."),
@@ -368,12 +319,11 @@ fn step_children(
             step_title: transcript.step_name.to_owned(),
             provider: transcript.provider.clone(),
         },
-        step_model: bundle.model.clone(),
+        models: ChildModels::new(bundle.model.clone()),
         agent: host
             .agent(transcript.provider.as_str())
             .map(|info| info.descriptor),
         specs: bundle.subagents.clone(),
-        offered: Mutex::new(None),
         redactor: cursor.redactor.clone(),
     });
     let settings = cursor.request.subagents;
@@ -947,7 +897,10 @@ fn run_session(
     }
     // A child runs on the model its subagent asks for only when the step's agent offers it.
     if let Some(children) = children {
-        children.launcher.set_offered(&session.config_options());
+        children
+            .launcher
+            .models
+            .set_offered(&session.config_options());
     }
 
     // The turn's own token, cancelled by this thread on Stop right after the session is told to

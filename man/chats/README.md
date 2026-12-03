@@ -27,12 +27,15 @@ session through the module host, which closes it when the reply ends: a new one 
 first message, and the chat's own session reopened without replaying it after that
 (`session/resume`, with the chat's model, effort and access applied again), so the agent keeps
 the whole conversation. Turns get the same context as workflow steps: the chat's agent
-instructions and the skills it declares (its [subagents](../agents/subagents.md) don't run in
-chats yet), the repository's `CLAUDE.md` or
+instructions and the skills it declares, the repository's `CLAUDE.md` or
 `AGENTS.md` (unless the agent leaves them out), the project's MCP servers and the "Agent and
-steps" secrets. The host answers the agent's permission requests from the chat's access and the
-project's network policy; a question that policy leaves to you shows in the reply with
-**Allow Once** and **Deny** (see [Network access and sandbox escapes](../agents/network-and-sandbox.md)).
+steps" secrets. A chat whose agent declares [subagents](../agents/subagents.md) can hand them
+work: each runs in a session of its own with no more access than the chat's, the chat notes each
+one as it starts and finishes, and up to Project Settings' **Subagents at once** (or
+Preferences') run at the same time. The host answers the agent's permission requests from the
+chat's access and the project's network policy; a question that policy leaves to you shows in the
+reply with **Allow Once** and **Deny**, naming the subagent when one of them asks (see
+[Network access and sandbox escapes](../agents/network-and-sandbox.md)).
 Replies stream in as Markdown. Each tool call and each bit of the agent's thinking is a folded
 line in the transcript; opening it shows the whole command or input and everything the tool gave
 back, so every step can be audited (output past 256K characters keeps its start and end).
@@ -40,8 +43,9 @@ Transcripts are kept in `bruk.db`.
 
 While it replies, the composer takes more messages: an agent that can be steered (Claude) gets
 them in the running turn, and otherwise they're sent as the next message once the reply ends
-(after Stop, the chat lists the ones the agent never got). Stop cancels the turn, and the host
-stops the agent's processes if it hasn't ended a few seconds later. A chat whose agent's module
+(after Stop, the chat lists the ones the agent never got). Stop ends the turn's subagents, then
+cancels the turn, and the host stops the agent's processes if it hasn't ended a few seconds later;
+subagents still running when a reply ends are stopped with it. A chat whose agent's module
 isn't loaded fails, naming the agent. A chat from before agents ran through their modules starts
 a new conversation with its next message, and says so: a module can't reopen a session its
 agent's CLI started.
@@ -60,9 +64,10 @@ the file. An agent that takes extra folders also gets the attachments folder as 
 
 The agent's **context window**, and each turn's tokens, cost, and whether that cost is an
 estimate, come from the agent's own usage reports (or, for an agent that reports only tokens,
-Bruk's price list), live while a reply runs. The header shows how full the window is, and the
-Context panel shows it with what the chat has used so far by kind (input, output, cache reads and
-cache writes).
+Bruk's price list), live while a reply runs. A turn's tokens and cost include what its subagents
+used, a stopped subagent's too; the context window is the chat agent's own. The header shows how
+full the window is, and the Context panel shows it with what the chat has used so far by kind
+(input, output, cache reads and cache writes).
 
 Every token and cent a chat uses is recorded per turn and counted on the Dashboard (see
 [Costs and budgets](../costs/README.md)).

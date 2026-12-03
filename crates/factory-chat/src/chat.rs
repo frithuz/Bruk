@@ -38,7 +38,7 @@ use factory_config::{
     mcp::{McpOrigin, McpProblem, ProjectMcpState, ResolvedMcpSet},
 };
 use factory_module_api::CancelToken;
-use factory_modules::{AgentModules, PermissionPrompt, PromptSettled};
+use factory_modules::{AgentModules, PermissionPrompt, PromptSettled, SubagentSettings};
 use factory_secrets::{
     CancellationToken, ChatSecretsCache, ResolvedSecrets, SecretProblem, SecretRedactor,
     SecretResolver,
@@ -1295,6 +1295,9 @@ pub struct ChatTurnRequest {
     /// How a workspace-write chat answers network requests and sandbox escapes: the project's
     /// policy.
     pub sandbox_network: SandboxNetworkPolicy,
+    /// How many of the subagents the chat's agent declares run at once (the project's setting,
+    /// else Preferences'), and how long one wait for them lasts.
+    pub subagents: SubagentSettings,
 }
 
 impl ChatTurnRequest {

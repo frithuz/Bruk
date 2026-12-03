@@ -113,9 +113,10 @@ Claude to run them side by side (`readOnlyHint`) and to load them up front
 
 ## The agents' own subagents
 
-Bruk runs subagents itself, as child sessions on the step's agent, so an agent's own subagents
-must be off in every session, so that work is handed only to the subagents its Bruk agent declares
-and they're held to their definitions. Turn them off on every open, parents and children alike:
+Bruk runs subagents itself, as child sessions on their step's or chat's agent, so an agent's own
+subagents must be off in every session, so that work is handed only to the subagents its Bruk
+agent declares and they're held to their definitions. Turn them off on every open, parents and
+children alike:
 
 | | Claude | Codex | Antigravity |
 |---|---|---|---|

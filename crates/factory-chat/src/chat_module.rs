@@ -10,6 +10,15 @@
 //! full the context window is. A request the network policy leaves to the user goes to the chat
 //! as a question ([`ChatEvent::PermissionRequested`]) while the turn waits for the answer.
 //!
+//! A chat whose agent declares subagents (BRUK-112) gives its session their start and wait tools
+//! ([`Subagents`]), as a workflow step does: each child runs in a session of its own on the chat's
+//! agent, in the chat's working directory with its environment and secrets, built from the
+//! subagent's definition ([`ChildLauncher`]), never with wider access than the chat's. Its
+//! permission questions show in the chat naming it, what it used counts toward the turn, and its
+//! notices and questions go through the turn thread, so they never split a reply block. Stop ends
+//! the children before the chat's own turn, and children still running when the turn ends are
+//! stopped with it.
+//!
 //! [`ModuleHost::open_session`]: factory_modules::ModuleHost::open_session
 
 use std::{
@@ -24,17 +33,20 @@ use factory_config::mcp::{
 use factory_module_api::{
     CancelToken,
     agent::{
-        AgentError, AgentEvent, FileDiff, McpServerState, PromptCapabilities, PromptContent,
-        PromptRequest, StopReason, ToolCallStatus, ToolKind, ToolPolicy, UsageReport, UsageScope,
+        AgentDescriptor, AgentError, AgentEvent, FileDiff, McpServerState, PromptCapabilities,
+        PromptContent, PromptRequest, StopReason, ToolCallStatus, ToolKind, ToolPolicy,
+        UsageReport, UsageScope,
     },
 };
 use factory_modules::{
-    HostError, HostSession, NoHost, PermissionPrompt, PermissionPrompter, PromptSettled,
-    STARTING_AGENTS, SessionEnvironment, SessionEventSink, SessionRequest, TurnError, TurnOutcome,
-    sandbox_mode, unreachable_mcp_servers,
+    ChildChange, ChildModels, ChildOutcome, HostError, HostSession, ModuleHost, NoHost,
+    PermissionPrompt, PermissionPrompter, PromptSettled, STARTING_AGENTS, SessionEnvironment,
+    SessionEventSink, SessionRequest, SubagentChild, SubagentDef, SubagentLauncher, Subagents,
+    TurnError, TurnOutcome, sandbox_mode, subagents::excerpt, unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretRedactor};
 use factory_types::{ProviderLabel, SSH_AUTH_SOCK_ENV, current_unix_seconds};
+use factory_workflows::step_context::{StepContextBundle, SubagentContextSpec};
 use serde_json::Value;
 
 use crate::{
@@ -85,6 +97,227 @@ impl PermissionPrompter for ChatPrompter {
 enum Signal {
     Event(AgentEvent),
     Done(Result<TurnOutcome, TurnError>),
+    /// Something one of the chat's subagents did that the chat shows: a notice, a question, or
+    /// that a question doesn't wait any more. It goes through the turn thread, which ends the
+    /// reply block shown so far first, as it does for the agent's own notices.
+    Child(ChatEvent),
+    /// One of the chat's subagents ended, having used this.
+    ChildUsed(UsageReport),
+}
+
+/// Puts a subagent's permission questions in the chat, as the chat's own are, naming the
+/// subagent: "Allow Claude's subagent Reviewer (reviewer-1) to reach …?".
+struct ChildPrompter {
+    signals: mpsc::Sender<Signal>,
+    /// `Claude's subagent Reviewer (reviewer-1)`.
+    who: String,
+}
+
+impl PermissionPrompter for ChildPrompter {
+    fn show(&self, prompt: &PermissionPrompt) {
+        let mut prompt = prompt.clone();
+        prompt.agent = self.who.clone();
+        let _ = self
+            .signals
+            .send(Signal::Child(ChatEvent::PermissionRequested(prompt)));
+    }
+
+    fn settled(&self, prompt_id: &str, how: PromptSettled) {
+        let _ = self
+            .signals
+            .send(Signal::Child(ChatEvent::PermissionSettled {
+                prompt_id: prompt_id.to_owned(),
+                how,
+            }));
+    }
+}
+
+/// What a chat turn's subagents need from it (BRUK-112): each child's session, built from its
+/// subagent's definition on top of the chat's own, and where what the children do goes (notices
+/// and questions to the chat, through the turn thread, and what they used to the turn's usage).
+struct ChildLauncher {
+    signals: mpsc::Sender<Signal>,
+    /// The chat's agent's name (`Claude`), for the children's questions and notices.
+    agent_label: String,
+    /// The chat's own session: its agent, working directory, environment and secrets, redactor,
+    /// project, network policy and extra folders, which every child keeps.
+    base: SessionRequest,
+    /// The chat's model, which a child runs on unless the agent offers the one it asks for.
+    models: ChildModels,
+    /// The chat's agent, for the MCP servers it can't reach.
+    agent: AgentDescriptor,
+    specs: Vec<SubagentContextSpec>,
+    redactor: Arc<SecretRedactor>,
+}
+
+impl ChildLauncher {
+    fn notice(&self, text: String) {
+        let _ = self.signals.send(Signal::Child(ChatEvent::Notice { text }));
+    }
+
+    /// The child's model: the one its subagent asks for when the chat's agent offers it, and
+    /// otherwise the chat's, with the notice that says so.
+    fn model_for(&self, spec: &SubagentContextSpec) -> (Option<String>, Option<String>) {
+        let pick = self.models.pick(spec.model.as_deref());
+        let notice = pick.not_offered.map(|wanted| {
+            format!(
+                "{} doesn't offer the model {wanted} that subagent {} asks for, so it runs on the chat's model.",
+                self.agent_label, spec.name
+            )
+        });
+        (pick.model, notice)
+    }
+}
+
+impl SubagentLauncher for ChildLauncher {
+    fn session_request(&self, child: &SubagentChild) -> Result<SessionRequest, String> {
+        let spec = self
+            .specs
+            .iter()
+            .find(|spec| spec.id == child.subagent.id)
+            .ok_or_else(|| "it isn't one of this chat's subagents".to_owned())?;
+        if let Some(summary) = spec.mcp.blocking_summary() {
+            return Err(format!(
+                "MCP servers it needs aren't available: {}",
+                self.redactor.redact(&summary)
+            ));
+        }
+        let mut mcp = spec.mcp.clone();
+        for failure in unreachable_mcp_servers(&self.agent, &mcp) {
+            self.notice(format!(
+                "Subagent {} starts without MCP server '{}', which {}.",
+                child.label(),
+                failure.server,
+                failure.reason
+            ));
+            mcp.leave_out(&[failure.server]);
+        }
+        let (model, notice) = self.model_for(spec);
+        if let Some(notice) = notice {
+            self.notice(notice);
+        }
+        let mut request = self.base.clone();
+        request.sandbox_mode = sandbox_mode(spec.sandbox);
+        request.system_instructions = (!spec.prompt.trim().is_empty()).then(|| spec.prompt.clone());
+        request.include_repo_instructions = spec.include_repo_instructions;
+        request.tool_policy = ToolPolicy::from(&spec.tools);
+        request.mcp_servers = mcp;
+        request.model = model;
+        request.reasoning_effort = spec.reasoning_effort.clone();
+        request.resume_session_id = None;
+        request.bruk_tools = None;
+        let who = format!("{}'s subagent {}", self.agent_label, child.label());
+        Ok(request.with_permission_prompter(Arc::new(ChildPrompter {
+            signals: self.signals.clone(),
+            who,
+        })))
+    }
+
+    fn on_event(&self, child: &SubagentChild, event: AgentEvent) {
+        match event {
+            AgentEvent::Warning { message } => {
+                self.notice(format!("Subagent {}: {message}", child.label()));
+            }
+            AgentEvent::McpServerStatus {
+                server_name,
+                state: McpServerState::Failed,
+                message,
+            } => self.notice(format!(
+                "Subagent {} couldn't start MCP server '{server_name}': {}",
+                child.label(),
+                start_failure_reason(message.as_deref())
+            )),
+            // What else children do is theirs to show (BRUK-113).
+            _ => {}
+        }
+    }
+
+    fn on_change(&self, child: &SubagentChild, change: ChildChange<'_>) {
+        let label = child.label();
+        match change {
+            ChildChange::Queued { running } => self.notice(format!(
+                "Queued subagent {label}: {running} are already running, the most this chat runs at once."
+            )),
+            ChildChange::Started => self.notice(format!(
+                "Started subagent {label}: \u{201c}{}\u{201d}",
+                excerpt(&self.redactor.redact(&child.task))
+            )),
+            ChildChange::Finished(report) => {
+                let said = excerpt(&report.text);
+                self.notice(match report.outcome {
+                    ChildOutcome::Finished => format!("Subagent {label} finished."),
+                    ChildOutcome::Stopped => format!("Subagent {label} was stopped."),
+                    ChildOutcome::Failed | ChildOutcome::Refused => {
+                        format!("Subagent {label} {}: {said}", report.outcome.label())
+                    }
+                });
+                if let Some(usage) = &report.usage {
+                    let _ = self.signals.send(Signal::ChildUsed(usage.clone()));
+                }
+            }
+        }
+    }
+}
+
+/// A chat turn's subagents, and what their children need from the chat.
+struct ChatChildren {
+    subagents: Subagents,
+    launcher: Arc<ChildLauncher>,
+}
+
+/// The subagents of the chat session about to open with `base`, when the chat's agent declares
+/// any: up to the project's setting for how many run at once, or Preferences' when it sets none.
+fn chat_children(
+    host: &Arc<ModuleHost>,
+    request: &ChatTurnRequest,
+    bundle: &StepContextBundle,
+    agent: &AgentDescriptor,
+    base: &SessionRequest,
+    signals: &mpsc::Sender<Signal>,
+    redactor: &Arc<SecretRedactor>,
+) -> Option<ChatChildren> {
+    if bundle.subagents.is_empty() {
+        return None;
+    }
+    let launcher = Arc::new(ChildLauncher {
+        signals: signals.clone(),
+        agent_label: request.provider.label(),
+        base: base.clone(),
+        models: ChildModels::new(bundle.model.clone()),
+        agent: agent.clone(),
+        specs: bundle.subagents.clone(),
+        redactor: Arc::clone(redactor),
+    });
+    let settings = request.subagents;
+    // A chat has no workflow: the project's setting, else Preferences'.
+    let limit = settings.limit_for(None);
+    let subagents = Subagents::new(
+        Arc::clone(host),
+        bundle
+            .subagents
+            .iter()
+            .map(|spec| SubagentDef::new(&spec.id, &spec.name, &spec.description)),
+        limit,
+        Arc::clone(&launcher) as Arc<dyn SubagentLauncher>,
+    )
+    .with_wait_limit(settings.wait_limit);
+    log::info!(
+        "chat.turn.subagents chat_id={} subagents={} at_once={limit}",
+        request.session_id,
+        bundle.subagents.len()
+    );
+    Some(ChatChildren {
+        subagents,
+        launcher,
+    })
+}
+
+/// Hands `transcript` what has come in so far: the agent's events and its subagents' notices,
+/// questions and usage.
+fn drain(rx: &mpsc::Receiver<Signal>, transcript: &mut TurnTranscript<'_>) {
+    while let Ok(signal) = rx.try_recv() {
+        transcript.hear(signal);
+    }
 }
 
 /// The turn's environment for the host: the resolved project variables and "Agent and steps"
@@ -217,6 +450,10 @@ struct TurnTranscript<'a> {
     mcp_failures: McpFailureTracker,
     /// Servers the chat needs that the agent couldn't start.
     mcp_blocking: Vec<McpProblem>,
+    /// The agent's latest reading of the tokens its turn has used, by kind.
+    agent_tokens: ChatTokenBreakdown,
+    /// What each of the turn's subagents used, as it ended.
+    children_used: Vec<UsageReport>,
 }
 
 impl<'a> TurnTranscript<'a> {
@@ -236,6 +473,59 @@ impl<'a> TurnTranscript<'a> {
             tools: Vec::new(),
             mcp_failures: McpFailureTracker::default(),
             mcp_blocking: Vec::new(),
+            agent_tokens: ChatTokenBreakdown::default(),
+            children_used: Vec::new(),
+        }
+    }
+
+    /// Takes in one signal from the agent or its subagents (a turn's `Done` is the caller's).
+    fn hear(&mut self, signal: Signal) {
+        match signal {
+            Signal::Event(event) => self.on_event(event),
+            Signal::Child(event) => self.on_child(event),
+            Signal::ChildUsed(usage) => self.child_used(usage),
+            Signal::Done(_) => {}
+        }
+    }
+
+    /// Something a subagent did, for the chat: its notices and questions end the blocks shown so
+    /// far, as the agent's own notices do.
+    fn on_child(&mut self, event: ChatEvent) {
+        if matches!(
+            event,
+            ChatEvent::Notice { .. } | ChatEvent::PermissionRequested(_)
+        ) {
+            self.close_blocks();
+        }
+        self.send(event);
+    }
+
+    /// A subagent ended having used `usage`, which counts toward the turn from now on.
+    fn child_used(&mut self, usage: UsageReport) {
+        if usage.total_tokens() == 0 && usage.cost_micros.unwrap_or(0) == 0 {
+            return;
+        }
+        self.children_used.push(usage);
+        self.send_turn_tokens(self.agent_tokens);
+    }
+
+    /// What the turn's subagents used so far, by kind.
+    fn children_tokens(&self) -> ChatTokenBreakdown {
+        self.children_used
+            .iter()
+            .fold(ChatTokenBreakdown::default(), |sum, usage| {
+                sum.plus(breakdown(usage))
+            })
+    }
+
+    /// The turn's tokens so far, by kind: the agent's `agent_tokens` and its subagents'.
+    fn send_turn_tokens(&self, agent_tokens: ChatTokenBreakdown) {
+        let tokens = agent_tokens.plus(self.children_tokens());
+        if !tokens.is_zero() {
+            self.send(ChatEvent::TokenUse {
+                tokens,
+                scope: TokenScope::Turn,
+            });
         }
     }
 
@@ -345,10 +635,8 @@ impl<'a> TurnTranscript<'a> {
             AgentEvent::Usage(report) => {
                 self.context(&report);
                 if report.scope == UsageScope::Turn && report.total_tokens() > 0 {
-                    self.send(ChatEvent::TokenUse {
-                        tokens: breakdown(&report),
-                        scope: TokenScope::Turn,
-                    });
+                    self.agent_tokens = breakdown(&report);
+                    self.send_turn_tokens(self.agent_tokens);
                 }
             }
             // Plans, mode and option changes don't go into the transcript.
@@ -402,23 +690,28 @@ impl<'a> TurnTranscript<'a> {
         )));
     }
 
-    /// Records what the whole turn used: its tokens by kind, its tokens and cost, and the
-    /// context window as it left it.
-    fn turn_usage(&self, usage: &UsageReport) {
-        self.context(usage);
-        let tokens = usage.total_tokens();
-        let cost_micros = usage.cost_micros.unwrap_or(0);
-        if tokens > 0 {
-            self.send(ChatEvent::TokenUse {
-                tokens: breakdown(usage),
-                scope: TokenScope::Turn,
-            });
+    /// Records what the whole turn used, its subagents' included: its tokens by kind, its tokens
+    /// and cost, and the context window as the agent's `usage` left it. Without `usage` (a turn
+    /// stopped or failed before its agent said), only what its subagents used counts.
+    fn turn_usage(&self, usage: Option<&UsageReport>) {
+        if usage.is_none() && self.children_used.is_empty() {
+            return;
         }
+        if let Some(usage) = usage {
+            self.context(usage);
+        }
+        // Without the agent's final count, the last reading stands for its tokens by kind.
+        self.send_turn_tokens(usage.map_or(self.agent_tokens, breakdown));
+        let counted = || usage.into_iter().chain(&self.children_used);
+        let tokens = counted().fold(0u64, |sum, usage| sum.saturating_add(usage.total_tokens()));
+        let cost_of = |usage: &UsageReport| usage.cost_micros.unwrap_or(0);
+        let cost_micros = counted().fold(0u64, |sum, usage| sum.saturating_add(cost_of(usage)));
+        let cost_is_estimate = counted().any(|usage| usage.cost_is_estimate && cost_of(usage) > 0);
         if tokens > 0 || cost_micros > 0 {
             self.send(ChatEvent::Usage {
                 tokens: UsageCount::Turn(tokens),
                 cost_micros: UsageCount::Turn(cost_micros),
-                cost_is_estimate: usage.cost_is_estimate && cost_micros > 0,
+                cost_is_estimate,
             });
         }
     }
@@ -610,26 +903,46 @@ pub(crate) fn run_module_turn(
     }
 
     let (signals, rx) = mpsc::channel::<Signal>();
+    // The subagents the chat's agent declares, each child's session built on this one.
+    let children = chat_children(
+        &host,
+        request,
+        &bundle,
+        &agent.descriptor,
+        &session_request,
+        &signals,
+        &redactor,
+    );
+    let session_request = match &children {
+        Some(children) => session_request.with_bruk_tools(children.subagents.bruk_tools()),
+        None => session_request,
+    };
+    // Children end before their parent, however its turn ends.
+    let close_children = || {
+        if let Some(children) = &children {
+            children.subagents.close(STOP_GRACE);
+        }
+    };
     let events = signals.clone();
     let sink: Arc<dyn SessionEventSink> = Arc::new(move |event: AgentEvent| {
         let _ = events.send(Signal::Event(event));
     });
     log::info!(
-        "chat.turn.agent_module provider={} module={} sandbox={:?} resume={} mcp={} attachments={}",
+        "chat.turn.agent_module provider={} module={} sandbox={:?} resume={} mcp={} attachments={} subagents={}",
         provider.as_str(),
         agent.module_id,
         request.sandbox,
         resume.is_some(),
         bundle.mcp.servers.len(),
         request.attachments.len(),
+        bundle.subagents.len(),
     );
     let opened = host.open_session(session_request, sink, control.agent_cancel());
-    while let Ok(Signal::Event(event)) = rx.try_recv() {
-        transcript.on_event(event);
-    }
+    drain(&rx, &mut transcript);
     let session = match opened {
         Ok(session) => Arc::new(session),
         Err(err) => {
+            close_children();
             transcript.close_blocks();
             if control.is_stopped() {
                 return Ok((ChatSessionStatus::Stopped, None));
@@ -671,8 +984,16 @@ pub(crate) fn run_module_turn(
     if let Some(reason) = transcript.mcp_blocking_reason() {
         // A server the chat needs failed while the session opened: don't let the agent start.
         transcript.close_blocks();
+        close_children();
         session.close();
         return Ok(failed(&reason));
+    }
+    // A child runs on the model its subagent asks for only when the chat's agent offers it.
+    if let Some(children) = &children {
+        children
+            .launcher
+            .models
+            .set_offered(&session.config_options());
     }
     if let Some(text) = request.session_left_behind() {
         let _ = tx.send(ChatEvent::Notice { text });
@@ -704,6 +1025,7 @@ pub(crate) fn run_module_turn(
             let _ = signals.send(Signal::Done(result));
         });
     if let Err(err) = spawned {
+        close_children();
         session.close();
         return Ok(failed(&format!("Couldn't run the turn: {err}")));
     }
@@ -713,14 +1035,16 @@ pub(crate) fn run_module_turn(
     let mut cancelled_for_mcp = false;
     let result = loop {
         match rx.recv_timeout(POLL) {
-            Ok(Signal::Event(event)) => transcript.on_event(event),
             Ok(Signal::Done(result)) => break Some(result),
+            Ok(signal) => transcript.hear(signal),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break None,
         }
         if control.is_stopped() {
             match stop_sent {
                 None => {
+                    // The children first, and once they have ended, the chat's own turn.
+                    close_children();
                     session.stop(STOP_GRACE);
                     turn_cancel.cancel();
                     stop_sent = Some(Instant::now());
@@ -741,9 +1065,10 @@ pub(crate) fn run_module_turn(
             steering_open = steer_running_turn(control, &session, &mut transcript);
         }
     };
-    while let Ok(Signal::Event(event)) = rx.try_recv() {
-        transcript.on_event(event);
-    }
+    drain(&rx, &mut transcript);
+    // Children end with their turn, those the agent started and never waited for among them.
+    close_children();
+    drain(&rx, &mut transcript);
     let stopped = control.is_stopped();
     transcript.close_blocks();
     session.close();
@@ -801,14 +1126,13 @@ pub(crate) fn run_module_turn(
             )),
         ),
     };
-    if let Some(usage) = &usage {
-        transcript.turn_usage(usage);
-    }
+    transcript.turn_usage(usage.as_ref());
     log::info!(
-        "chat.turn.agent_module_finished provider={} stopped={stopped} failed={} tokens={} cost_micros={} estimate={}",
+        "chat.turn.agent_module_finished provider={} stopped={stopped} failed={} tokens={} subagent_tokens={} cost_micros={} estimate={}",
         provider.as_str(),
         failure.is_some() || !transcript.mcp_blocking.is_empty(),
         usage.as_ref().map_or(0, UsageReport::total_tokens),
+        transcript.children_tokens().total(),
         usage
             .as_ref()
             .and_then(|usage| usage.cost_micros)

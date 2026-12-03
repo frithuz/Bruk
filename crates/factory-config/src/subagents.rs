@@ -1,12 +1,13 @@
-//! How many subagents an agent step runs at once (BRUK-111): a setting at three levels, where the
-//! most specific one that is set wins. A workflow's own (`max_concurrent_subagents` in its file),
-//! then its project's (Project Settings), then the app-wide default (Preferences › General). A
-//! chat uses its project's setting, or the app's. Starts beyond it wait their turn.
+//! How many subagents an agent step or a chat turn runs at once (BRUK-111, BRUK-112): a setting at
+//! three levels, where the most specific one that is set wins. A workflow's own
+//! (`max_concurrent_subagents` in its file), then its project's (Project Settings), then the
+//! app-wide default (Preferences › General). A chat has no workflow, so it uses its project's
+//! setting, or the app's. Starts beyond it wait their turn.
 
 /// The app-wide default until Preferences says otherwise.
 pub const DEFAULT_SUBAGENTS_AT_ONCE: u32 = 4;
 
-/// The most subagents a step can run at once, whatever a setting says.
+/// The most subagents a step or a chat turn can run at once, whatever a setting says.
 pub const MAX_SUBAGENTS_AT_ONCE: u32 = 16;
 
 /// How many subagents run at once: the workflow's setting, else the project's, else the app's,

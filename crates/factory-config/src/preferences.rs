@@ -167,8 +167,8 @@ pub struct GeneralSettings {
     pub notify_on_human_gate: bool,
     pub notify_on_run_failure: bool,
     pub auto_check_updates: bool,
-    /// How many subagents an agent step runs at once, unless its workflow or project says
-    /// otherwise (see [`crate::subagents`]).
+    /// How many subagents an agent step or a chat turn runs at once, unless its workflow or
+    /// project says otherwise (see [`crate::subagents`]).
     #[serde(default = "default_subagents_at_once")]
     pub max_concurrent_subagents: u32,
 }

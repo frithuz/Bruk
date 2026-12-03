@@ -139,8 +139,8 @@ pub use slot::{
 };
 pub use steps::{StepRunRequest, StepTypeInfo};
 pub use subagents::{
-    ChildChange, ChildOutcome, ChildReport, MAX_SUBAGENT_WAIT, SubagentChild, SubagentDef,
-    SubagentLauncher, Subagents,
+    ChildChange, ChildModels, ChildOutcome, ChildReport, MAX_SUBAGENT_WAIT, ModelPick,
+    SubagentChild, SubagentDef, SubagentLauncher, SubagentSettings, Subagents,
 };
 pub use views::{ModuleViews, ViewRefreshSink};
 pub use workspace::ReadOnlyCheck;

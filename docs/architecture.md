@@ -48,22 +48,27 @@ are in BRUK-109's spike document.
 
 ## Subagents
 
-A step whose Bruk agent declares subagents hands them work through Bruk's own MCP server
-(BRUK-111): `factory_modules::subagents::Subagents` gives the parent session a start tool for each
-subagent and a shared wait tool, runs each child in a session of its own through the host on a
-thread of its own, queues starts past the limit, and turns how each child ended into its report.
-It's generic so chats can use it too: the caller's `SubagentLauncher` builds each child's
-session and hears what it does. For steps that's the runner's `ChildLauncher`, which starts from
-the step's own session request (agent, worktree, environment and secrets, redactor, network
-policy) and applies the subagent's `SubagentContextSpec`: the step context resolves each
-subagent's instructions, tool lists, mode (never wider than the step's) and MCP servers up front.
-A child never gets Bruk's tools, so there's one level only. How many run at once resolves in
-`factory_config::subagents` (workflow, then project, then Preferences).
+A step or chat whose Bruk agent declares subagents hands them work through Bruk's own MCP server
+(BRUK-111, BRUK-112): `factory_modules::subagents::Subagents` gives the parent session a start
+tool for each subagent and a shared wait tool, runs each child in a session of its own through the
+host on a thread of its own, queues starts past the limit, and turns how each child ended into its
+report. The caller's `SubagentLauncher` builds each child's session and hears what it does: the
+runner's `ChildLauncher` for steps, and `factory-chat`'s own for chat turns. Each starts from its
+parent's session request (agent, working directory, environment and secrets, redactor, network
+policy) and applies the subagent's `SubagentContextSpec`: the step context, which chats compile
+too, resolves each subagent's instructions, tool lists, mode (never wider than the step's or the
+chat's) and MCP servers up front, and `ChildModels` picks each child's model. A child never gets
+Bruk's tools, so there's one level only. How many run at once resolves in
+`factory_config::subagents` through `SubagentSettings` (workflow, then project, then Preferences;
+a chat has no workflow).
 
-Children end before their parent: on Stop the runner closes the children (stops them and waits)
-before it stops the step's turn, and the host cancels and closes sessions newest first when Bruk
-quits, since a child always opens after its parent. Each agent's own subagents are turned off in
-`factory_acp::sandbox`, in every session.
+A chat's children report through its turn thread rather than straight to the chat, since a notice
+or a question sent from a child's thread would land in the middle of a streaming reply block.
+
+Children end before their parent: on Stop the runner or the chat turn closes the children (stops
+them and waits) before it stops its own turn, and closes any still running once its turn is over;
+the host cancels and closes sessions newest first when Bruk quits, since a child always opens after
+its parent. Each agent's own subagents are turned off in `factory_acp::sandbox`, in every session.
 
 ## Boundaries
 

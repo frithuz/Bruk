@@ -7,6 +7,14 @@ publish.workspace = true
 [lib]
 doctest = false
 
+# The relay to Bruk's own MCP server as an executable of its own, for the tests that run subagents
+# in chats through it (`tests/subagents.rs`). The app starts its own binary in helper mode instead.
+[[bin]]
+name = "chat-mcp-relay"
+path = "src/bin/chat-mcp-relay.rs"
+test = false
+doc = false
+
 [dependencies]
 factory-config.workspace = true
 factory-github.workspace = true
@@ -21,4 +29,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# The fake ACP agent and each agent's adapter parts, for the subagent tests.
+factory-acp.workspace = true
 tempfile.workspace = true

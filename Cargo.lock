@@ -1008,6 +1008,7 @@ dependencies = [
 name = "factory-chat"
 version = "0.0.0"
 dependencies = [
+ "factory-acp",
  "factory-config",
  "factory-github",
  "factory-module-api",

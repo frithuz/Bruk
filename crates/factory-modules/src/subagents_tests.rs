@@ -1,6 +1,7 @@
 //! The subagent supervisor (BRUK-111) with a fake agent in a real module host: its start and wait
-//! tools, queueing past the limit, reports, cancelled waits and Stop. The runner's tests drive it
-//! end to end through each agent's ACP adapter.
+//! tools, queueing past the limit, reports, cancelled waits and Stop, and how children's models and
+//! limits are chosen. The runner's and the chat's tests drive it end to end through each agent's
+//! ACP adapter.
 
 use std::{
     sync::{
@@ -22,9 +23,10 @@ use factory_module_api::{
 use serde_json::{Value, json};
 
 use crate::{
-    BrukTool, BrukToolCall, BrukTools, ChildChange, ChildOutcome, ModuleHost, ModuleHostConfig,
-    SessionRequest, SubagentChild, SubagentDef, SubagentLauncher, Subagents, lock,
-    subagents::WAIT_TOOL,
+    BrukTool, BrukToolCall, BrukTools, ChildChange, ChildModels, ChildOutcome, ModelPick,
+    ModuleHost, ModuleHostConfig, SessionRequest, SubagentChild, SubagentDef, SubagentLauncher,
+    SubagentSettings, Subagents, lock,
+    subagents::{WAIT_TOOL, excerpt},
 };
 
 /// What the fake agent's sessions were asked, and what lets a waiting turn end.
@@ -527,4 +529,91 @@ fn closing_after_the_parents_turn_stops_the_children_nobody_waited_for() {
     assert_eq!(finished.len(), 1);
     assert_eq!(finished[0].1.outcome, ChildOutcome::Stopped);
     assert!(*lock(&f.seen.closes) >= 1, "its session was closed");
+}
+
+/// The parent's session options: a model option offering `big-model` (Big) and `fast-model`
+/// (Fast), beside a mode option.
+fn offering_models() -> Vec<factory_module_api::agent::SessionConfigOption> {
+    use factory_module_api::{agent::SessionConfigOption, settings::SelectChoice};
+    vec![
+        SessionConfigOption::new("mode", "Mode", "default")
+            .with_category("mode")
+            .with_choice(SelectChoice::new("default", "Default")),
+        SessionConfigOption::new("model", "Model", "big-model")
+            .with_category("model")
+            .with_choice(SelectChoice::new("big-model", "Big"))
+            .with_choice(SelectChoice::new("fast-model", "Fast")),
+    ]
+}
+
+#[test]
+fn a_child_runs_on_the_model_its_subagent_asks_for_only_when_the_parents_agent_offers_it() {
+    let pick = |model: Option<&str>, not_offered: Option<&str>| ModelPick {
+        model: model.map(str::to_owned),
+        not_offered: not_offered.map(str::to_owned),
+    };
+    let models = ChildModels::new(Some("big-model".to_owned()));
+    // Before the parent's session is open, nothing is known to be offered.
+    assert_eq!(
+        models.pick(Some("fast-model")),
+        pick(Some("big-model"), Some("fast-model"))
+    );
+    models.set_offered(&offering_models());
+    // By its value or its label, in any case.
+    assert_eq!(
+        models.pick(Some("fast-model")),
+        pick(Some("fast-model"), None)
+    );
+    assert_eq!(models.pick(Some(" fast ")), pick(Some("fast-model"), None));
+    // Asking for none, or to inherit, is the parent's.
+    assert_eq!(models.pick(None), pick(Some("big-model"), None));
+    assert_eq!(models.pick(Some("inherit")), pick(Some("big-model"), None));
+    assert_eq!(models.pick(Some("  ")), pick(Some("big-model"), None));
+    // One the agent doesn't offer: the parent's, saying which it asked for.
+    assert_eq!(
+        models.pick(Some("huge-model")),
+        pick(Some("big-model"), Some("huge-model"))
+    );
+    // A parent left on the agent's default leaves its children on it too.
+    let default = ChildModels::new(None);
+    default.set_offered(&offering_models());
+    assert_eq!(
+        default.pick(Some("huge-model")),
+        pick(None, Some("huge-model"))
+    );
+    assert_eq!(default.pick(Some("Big")), pick(Some("big-model"), None));
+}
+
+#[test]
+fn subagent_settings_take_the_workflows_then_the_projects_then_the_apps() {
+    let settings = SubagentSettings {
+        project_limit: Some(2),
+        app_limit: 3,
+        ..SubagentSettings::default()
+    };
+    assert_eq!(settings.limit_for(Some(1)), 1);
+    // A chat has no workflow.
+    assert_eq!(settings.limit_for(None), 2);
+    let unset = SubagentSettings {
+        project_limit: None,
+        ..settings
+    };
+    assert_eq!(unset.limit_for(None), 3);
+    assert_eq!(SubagentSettings::default().limit_for(None), 4);
+    assert_eq!(
+        SubagentSettings::default().wait_limit,
+        crate::MAX_SUBAGENT_WAIT
+    );
+}
+
+#[test]
+fn notices_quote_the_first_line_of_a_task_cut_short() {
+    assert_eq!(
+        excerpt("  Count the files.\nThen more.  "),
+        "Count the files."
+    );
+    let long = "x".repeat(200);
+    let quoted = excerpt(&long);
+    assert_eq!(quoted.chars().count(), 161);
+    assert!(quoted.ends_with('\u{2026}'));
 }
