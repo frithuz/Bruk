@@ -131,10 +131,13 @@ everything it started.
 Errors are `AgentError`s, and Bruk acts on the variant: `NotInstalled` and `AuthRequired` offer the
 fix, `QuotaExceeded` says when to try again, and `McpServerFailed` with `blocks_session` offers to
 start again without that server. A session that didn't open in time while MCP servers were still
-starting is `McpServersStalled`, naming the servers the agent hadn't reported started or failed;
-Bruk offers to start again without all of them. An MCP server that fails without stopping the session is an
-`McpServerStatus` event with `McpServerState::Failed` instead; report `McpServerState::Ready`
-once a server starts, which clears the last error Bruk shows for it straight away.
+starting is `McpServersStalled`, naming the servers the agent hadn't reported ready or failed: one
+alone is what holds the start up, and any of several may be, so Bruk offers to start again without
+each of them or without all of them. One that didn't open in time with every server reported is a
+plain `Timeout`, and Bruk offers to try again. An MCP server that fails without stopping the
+session is an `McpServerStatus` event with `McpServerState::Failed` instead; report
+`McpServerState::Ready` once a server starts, which clears the last error Bruk shows for it
+straight away and keeps it from being blamed for a session that doesn't open in time.
 
 ## Sessions over ACP
 
@@ -248,9 +251,14 @@ What the client does:
 - **Errors** become structured `AgentError`s: `-32000` and sign-in wording are `AuthRequired`, quota
   wording is `QuotaExceeded`, an error naming one of the session's MCP servers while opening is
   `McpServerFailed` with `blocks_session`, an open the agent doesn't answer within
-  `ClientOptions::request_timeout` (60 s) while it starts MCP servers is `McpServersStalled` with the
-  servers it hadn't reported started or failed (a plain `Timeout` when there are none), and an agent
-  that exits is `ProcessFailed` with its exit code.
+  `ClientOptions::open_timeout` is `McpServersStalled` with the session's servers it hadn't reported
+  ready or failed, Bruk's own aside (a plain `Timeout` when every server had reported), and an agent
+  that exits is `ProcessFailed` with its exit code. What the agent reported before a `session/new`
+  it never answered counts too, and a failure notice naming several servers fails each of them.
+  The open limit is `request_timeout` (60 s), or longer when the module sets
+  `ClientOptions::mcp_start_timeout` to the longest its agent waits for one server to start: that
+  plus `mcp_start_margin` (30 s). Claude's module sets it from `MCP_TIMEOUT`, and Codex's to Codex's
+  own 10 s, which leaves Codex at a minute.
   `classify_error` runs first for anything an agent words its own way.
 
 ## Sandbox modes

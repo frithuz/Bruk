@@ -15,7 +15,8 @@ use factory_ui_kit::{icons, palette};
 
 // --- Problem banner ---------------------------------------------------------------------
 
-/// A button an MCP problem banner shows before its fix's: Start without it, Leave it out.
+/// A button an MCP problem banner shows before its fix's: Start Without It, Start Without All of
+/// Them, Leave It Out.
 #[derive(Clone)]
 pub struct McpBannerAction {
     pub label: &'static str,
@@ -26,14 +27,14 @@ pub struct McpBannerAction {
 /// A banner for an MCP server that didn't reach the agent: what went wrong and a button that
 /// takes the user to the fix. Red when it stopped the step or turn, amber otherwise.
 pub fn mcp_problem_banner(problem: McpProblem, project_name: Option<String>) -> View {
-    mcp_problem_banner_with(problem, project_name, None)
+    mcp_problem_banner_with(problem, project_name, Vec::new())
 }
 
-/// [`mcp_problem_banner`] with `action` beside the fix.
+/// [`mcp_problem_banner`] with `actions` before the fix.
 pub fn mcp_problem_banner_with(
     problem: McpProblem,
     project_name: Option<String>,
-    action: Option<McpBannerAction>,
+    actions: Vec<McpBannerAction>,
 ) -> View {
     let blocking = problem.blocking;
     let (bg, border, fg) = if blocking {
@@ -83,7 +84,7 @@ pub fn mcp_problem_banner_with(
                         .text_color(palette::text_primary()),
                 ),
         );
-    if let Some(action) = action {
+    for action in actions {
         let on_press = action.on_press;
         row = row.child(banner_button(action.test_id, action.label, move || {
             on_press()

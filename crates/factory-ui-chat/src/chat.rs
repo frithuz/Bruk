@@ -2412,9 +2412,10 @@ fn chat_entry_view(row: ReadSignal<ChatEntryRow>) -> AnyElement {
             view()
                 .ml(px(34.0))
                 .child(dynamic(move || {
-                    let action = store::chat_mcp_offer(&chat_id, index)
-                        .map(|offer| mcp_offer_action(&offer, chat_id.clone(), index));
-                    factory_ui_common::mcp::mcp_problem_banner_with(problem.clone(), None, action)
+                    let actions = store::chat_mcp_offer(&chat_id, index)
+                        .map(|offer| mcp_offer_actions(&offer, &chat_id, index))
+                        .unwrap_or_default();
+                    factory_ui_common::mcp::mcp_problem_banner_with(problem.clone(), None, actions)
                 }))
                 .into_element()
         }
@@ -2626,7 +2627,9 @@ fn subagent_activity(index: usize, run: &ChatSubagentRun) -> impl IntoElement {
                 }
                 line.into_element()
             }
-            ChatEntry::Notice { text: said, tone } => text(said.clone())
+            ChatEntry::Notice {
+                text: said, tone, ..
+            } => text(said.clone())
                 .text_size(px(12.0))
                 .text_color(if *tone == ChatNoticeTone::Error {
                     palette::destructive_text()
@@ -2691,22 +2694,33 @@ fn subagent_wait_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
 }
 
 /// Start Without It for a server that stopped the chat's latest turn (it sends the message again),
-/// Leave It Out for one the reply went on without.
-fn mcp_offer_action(
+/// and Start Without All of Them when other servers stopped it too; Leave It Out for one the reply
+/// went on without.
+fn mcp_offer_actions(
     offer: &store::ChatMcpOffer,
-    chat_id: String,
+    chat_id: &str,
     index: usize,
-) -> factory_ui_common::mcp::McpBannerAction {
+) -> Vec<factory_ui_common::mcp::McpBannerAction> {
     let (label, test_id) = if offer.retry {
         ("Start Without It", "chat-mcp-start-without")
     } else {
         ("Leave It Out", "chat-mcp-leave-out")
     };
-    factory_ui_common::mcp::McpBannerAction {
+    let one = chat_id.to_owned();
+    let mut actions = vec![factory_ui_common::mcp::McpBannerAction {
         label,
         test_id,
-        on_press: std::rc::Rc::new(move || store::start_chat_without_mcp_server(&chat_id, index)),
+        on_press: std::rc::Rc::new(move || store::start_chat_without_mcp_server(&one, index)),
+    }];
+    if offer.retry && !offer.others.is_empty() {
+        let all = chat_id.to_owned();
+        actions.push(factory_ui_common::mcp::McpBannerAction {
+            label: "Start Without All of Them",
+            test_id: "chat-mcp-start-without-all",
+            on_press: std::rc::Rc::new(move || store::start_chat_without_mcp_servers(&all, index)),
+        });
     }
+    actions
 }
 
 fn user_message(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
@@ -3197,10 +3211,16 @@ fn step_section(
         )
 }
 
+/// A notice; the error of a turn whose agent didn't open the session in time has Try Again,
+/// which sends the message again.
 fn notice_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
     let notice = move || match row.get().entry {
-        ChatEntry::Notice { text, tone } => (text, tone),
+        ChatEntry::Notice { text, tone, .. } => (text, tone),
         _ => (String::new(), ChatNoticeTone::Info),
+    };
+    let try_again = move || {
+        let row = row.get();
+        store::chat_try_again_offer(&row.chat_id, row.index).then_some((row.chat_id, row.index))
     };
     let is_error = move || notice().1 == ChatNoticeTone::Error;
 
@@ -3248,6 +3268,31 @@ fn notice_row(row: ReadSignal<ChatEntryRow>) -> impl IntoElement {
                     }
                 }),
         )
+        .child(dynamic(move || {
+            let Some((chat_id, index)) = try_again() else {
+                return view().into_element();
+            };
+            button()
+                .test_id("chat-try-again")
+                .accessibility_label("Try Again")
+                .on_press(move || store::try_chat_turn_again(&chat_id, index))
+                .flex_shrink_0()
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::control_bg())
+                .hover(|s| s.bg(palette::subtle_surface_bg()))
+                .active(|s| s.opacity(0.8))
+                .child(
+                    text("Try Again")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_primary()),
+                )
+                .into_element()
+        }))
 }
 
 /// A question the running turn waits on (a host to reach, a command to run outside the sandbox),

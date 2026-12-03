@@ -20,7 +20,9 @@ says.
 ## Settings
 
 Its settings page has the default model, effort, `fast` and `ultracode`, and how long Claude waits
-for an MCP server to start (`MCP_TIMEOUT`, 5 seconds unless changed).
+for an MCP server to start (`MCP_TIMEOUT`, 5 seconds unless changed). Opening a session waits that
+long plus 30 seconds when that's more than a minute (330 seconds for the page's longest, 300), so a
+server Claude may still be waiting for isn't blamed for holding the session up.
 
 ## Sessions
 

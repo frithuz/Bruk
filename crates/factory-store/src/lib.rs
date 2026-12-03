@@ -80,9 +80,10 @@ pub use chats::{
     active_chat_id, active_chat_meta, active_chat_permission_prompts, active_chat_rows,
     allow_chat_permission_once, answer_chat_permission, archive_chat,
     archived_chat_summaries_for_project, chat_context_open, chat_counts_for_project,
-    chat_mcp_offer, chat_summaries_for_project, delete_chat, deny_chat_permission,
-    flush_chat_saves, open_chats_for_project, select_chat, start_chat_without_mcp_server,
-    start_new_chat, toggle_chat_context, unarchive_chat,
+    chat_mcp_offer, chat_summaries_for_project, chat_try_again_offer, delete_chat,
+    deny_chat_permission, flush_chat_saves, open_chats_for_project, select_chat,
+    start_chat_without_mcp_server, start_chat_without_mcp_servers, start_new_chat,
+    toggle_chat_context, try_chat_turn_again, unarchive_chat,
 };
 pub use commands::{
     BUILTIN_SHORTCUTS, ModuleCommand, ModuleMenuEntry, ModuleStatusItem, ModuleToolbarAction,
@@ -224,12 +225,13 @@ pub use runs::hold::{
     open_held_run, restart_held_run_fresh, resume_held_run, stop_held_run, watch_run_access,
 };
 pub use runs::view::{
-    RunMcpGate, active_run_mcp_gate, active_workflow_run, active_workflow_run_key,
-    active_workflow_run_state, approve_workflow_run_review_gate, edit_active_workflow,
-    select_workflow_run_step, set_workflow_run_tab, start_run_step_without_mcp_servers,
-    steer_workflow_run_step, stop_workflow_run, toggle_pause_workflow_run,
-    toggle_workflow_run_budget_pause, toggle_workflow_run_inspector,
-    workflow_run_inspector_visible, workflow_run_selected_step, workflow_run_tab,
+    RunStartGate, StartGateReason, active_run_start_gate, active_workflow_run,
+    active_workflow_run_key, active_workflow_run_state, approve_workflow_run_review_gate,
+    edit_active_workflow, select_workflow_run_step, set_workflow_run_tab,
+    start_run_step_without_mcp_server, start_run_step_without_mcp_servers, steer_workflow_run_step,
+    stop_workflow_run, toggle_pause_workflow_run, toggle_workflow_run_budget_pause,
+    toggle_workflow_run_inspector, try_run_step_again, workflow_run_inspector_visible,
+    workflow_run_selected_step, workflow_run_tab,
 };
 pub use secrets::edit::{
     create_app_keychain_secret, create_app_manager_secret, create_github_pat_secret,

@@ -89,6 +89,16 @@ pub enum HostError {
     ShutDown,
 }
 
+/// What a session that timed out while opening says, once every MCP server it was given had
+/// reported (one still starting is [`AgentError::McpServersStalled`] instead): "Claude didn't
+/// open the session within 60 s". Steps and chats offer to try again.
+pub fn open_timed_out_message(agent: &str, after_secs: Option<u64>) -> String {
+    match after_secs {
+        Some(secs) => format!("{agent} didn't open the session within {secs} s"),
+        None => format!("{agent} didn't open the session in time"),
+    }
+}
+
 impl HostError {
     /// Whether the call stopped because it was cancelled.
     pub fn is_cancelled(&self) -> bool {

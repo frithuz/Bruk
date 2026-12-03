@@ -159,6 +159,10 @@ pub enum ChatEntry {
         text: String,
         #[serde(default)]
         tone: ChatNoticeTone,
+        /// The turn failed because its agent didn't open the session in time, though every MCP
+        /// server had reported, so the chat can send the message again (Try Again).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        try_again: bool,
     },
     /// An MCP server that didn't reach the agent, shown as a banner with a way to fix it.
     McpProblem {
@@ -826,6 +830,15 @@ impl ChatSession {
                 self.entries.push(ChatEntry::Notice {
                     text: text.trim().to_owned(),
                     tone: ChatNoticeTone::Info,
+                    try_again: false,
+                });
+            }
+            ChatEvent::OpenTimedOut { text } => {
+                self.finish_streaming();
+                self.entries.push(ChatEntry::Notice {
+                    text: text.trim().to_owned(),
+                    tone: ChatNoticeTone::Error,
+                    try_again: true,
                 });
             }
             ChatEvent::PermissionRequested(prompt) => {
@@ -1062,11 +1075,13 @@ impl ChatSession {
                     self.entries.push(ChatEntry::Notice {
                         text: message.trim().to_owned(),
                         tone: ChatNoticeTone::Error,
+                        try_again: false,
                     });
                 } else if *status == ChatSessionStatus::Stopped {
                     self.entries.push(ChatEntry::Notice {
                         text: "Stopped.".to_owned(),
                         tone: ChatNoticeTone::Info,
+                        try_again: false,
                     });
                 }
                 self.status = if status.is_running() {
@@ -1273,6 +1288,11 @@ pub enum ChatEvent {
     McpServerFailed(McpProblem),
     /// MCP servers that started for this turn, so earlier notifications about them can clear.
     McpServersReady(Vec<(String, McpOrigin)>),
+    /// The agent didn't open the turn's session in time, though every MCP server it was given had
+    /// reported: an error after which the chat can send the message again (Try Again).
+    OpenTimedOut {
+        text: String,
+    },
     /// The agent started a subagent (BRUK-113): its run goes where the start call was, running or
     /// queued.
     SubagentStarted {
@@ -2320,6 +2340,7 @@ mod tests {
             Some(&ChatEntry::Notice {
                 text: "rate limited".to_owned(),
                 tone: ChatNoticeTone::Error,
+                try_again: false,
             })
         );
         assert_eq!(

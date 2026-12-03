@@ -919,11 +919,26 @@ pub fn start_failure_reason(message: Option<&str>) -> String {
 }
 
 /// What a server the agent was still starting when its session gave up waiting to open says
-/// (`AgentError::McpServersStalled`), as a fragment that reads after the server's name.
-pub fn stalled_start_reason(after_secs: Option<u64>) -> String {
-    match after_secs {
-        Some(secs) => format!("was still starting when the session gave up opening after {secs} s"),
-        None => "was still starting when the session gave up opening".to_owned(),
+/// (`AgentError::McpServersStalled`), as a fragment that reads after the server's name. `others`
+/// are the other servers still starting then: with none, every other server had reported, so this
+/// one held up the start; with some, any of them may be what holds it up.
+pub fn stalled_start_reason(others: &[String], after_secs: Option<u64>) -> String {
+    let when = match after_secs {
+        Some(secs) => format!("when the session gave up opening after {secs} s"),
+        None => "when the session gave up opening".to_owned(),
+    };
+    let quoted: Vec<String> = others.iter().map(|name| format!("'{name}'")).collect();
+    match quoted.split_last() {
+        None => format!("held up the session's start: it was still starting {when}"),
+        Some((last, rest)) => {
+            let with = rest
+                .iter()
+                .map(|name| format!(", {name}"))
+                .collect::<String>();
+            format!(
+                "may be holding up the session's start: it{with} and {last} were still starting {when}"
+            )
+        }
     }
 }
 
@@ -1501,12 +1516,16 @@ mod tests {
         );
         assert_eq!(start_failure_reason(None), "failed to start or connect");
         assert_eq!(
-            stalled_start_reason(Some(60)),
-            "was still starting when the session gave up opening after 60 s"
+            stalled_start_reason(&[], Some(60)),
+            "held up the session's start: it was still starting when the session gave up opening after 60 s"
         );
         assert_eq!(
-            stalled_start_reason(None),
-            "was still starting when the session gave up opening"
+            stalled_start_reason(&["b".to_owned()], None),
+            "may be holding up the session's start: it and 'b' were still starting when the session gave up opening"
+        );
+        assert_eq!(
+            stalled_start_reason(&["b".to_owned(), "c".to_owned()], Some(330)),
+            "may be holding up the session's start: it, 'b' and 'c' were still starting when the session gave up opening after 330 s"
         );
     }
 }

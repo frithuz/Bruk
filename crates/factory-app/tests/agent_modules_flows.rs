@@ -95,6 +95,8 @@ struct FakeState {
     release_status: bool,
     /// The MCP servers each session was opened with, by name.
     session_servers: Vec<Vec<String>>,
+    /// How many more opens time out with every MCP server reported.
+    open_timeouts: u32,
     /// Each chat session that opened, in order.
     sessions: Vec<OpenedSession>,
     /// What each prompt sent, in order.
@@ -540,7 +542,9 @@ impl AgentProvider for FakeAgent {
     }
 
     /// A session that answers each prompt as the test's script says, unless it's given the MCP
-    /// server `broken`, which keeps it from starting, as Antigravity does.
+    /// server `broken`, which keeps it from starting, as Antigravity does, or `stuck`, which
+    /// never finishes starting (nor does `slow`, given with it, report in), or the test has opens
+    /// time out with nothing to blame (`open_timeouts`).
     fn open_session(
         &self,
         _ctx: &ModuleContext,
@@ -554,6 +558,12 @@ impl AgentProvider for FakeAgent {
             .map(|server| server.name.clone())
             .collect();
         let broken = servers.iter().any(|name| name == "broken");
+        let stalled: Vec<String> = servers
+            .iter()
+            .filter(|name| *name == "slow" || *name == "stuck")
+            .cloned()
+            .collect();
+        let stuck = servers.iter().any(|name| name == "stuck");
         let mut state = self.0.state();
         state.session_servers.push(servers);
         if broken {
@@ -561,6 +571,18 @@ impl AgentProvider for FakeAgent {
                 server_name: "broken".to_owned(),
                 message: "MCP load failed for broken".to_owned(),
                 blocks_session: true,
+            });
+        }
+        if stuck {
+            return Err(AgentError::McpServersStalled {
+                server_names: stalled,
+                after_secs: Some(60),
+            });
+        }
+        if state.open_timeouts > 0 {
+            state.open_timeouts -= 1;
+            return Err(AgentError::Timeout {
+                after_secs: Some(60),
             });
         }
         let new_sessions = state
@@ -1514,6 +1536,175 @@ fn the_models_an_agents_module_lists_are_offered_for_a_new_chat() {
     app.wait_for_gone("role:option[Fake Model 9]", WAIT)
         .unwrap();
     assert!(app.shows("Fake Model 9"));
+}
+
+#[test]
+fn a_chat_held_up_by_servers_starting_starts_without_all_of_them() {
+    let fake = Fake::ready();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("mcp-stalled-chat");
+    std::fs::create_dir_all(repo_dir.join(".agents")).unwrap();
+    std::fs::write(
+        repo_dir.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"slow":{"command":"sleep"},"stuck":{"command":"cat"},"ok":{"command":"sh"}}}"#,
+    )
+    .unwrap();
+
+    let mut app = start_with_claude(db_path);
+    open_chats_for(&mut app, "mcp-stalled-chat", &repo_dir);
+    app.type_text("id:chat-composer-input", "Look something up")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+
+    // Neither server reported in: each banner says it may be the one, and offers to start
+    // without it or without both.
+    app.wait_for_within("id:chat-mcp-start-without-all", WAIT)
+        .unwrap();
+    assert!(
+        app.screen().shows(
+            "MCP server 'slow' (.agents/mcp_config.json) may be holding up the session's start: it and 'stuck' were still starting when the session gave up opening after 60 s"
+        ),
+        "{:?}",
+        app.screen().texts()
+    );
+    assert_eq!(app.screen().count("id:chat-mcp-start-without").unwrap(), 2);
+    assert_eq!(
+        app.screen().count("id:chat-mcp-start-without-all").unwrap(),
+        2
+    );
+
+    // Start Without All of Them leaves both out and sends the message again.
+    press_until(
+        &mut app,
+        "id:chat-mcp-start-without-all >> nth=0",
+        "Hello without broken.",
+    );
+    assert!(
+        app.screen()
+            .shows("This chat starts without MCP servers 'slow', 'stuck' from now on.")
+    );
+    assert_eq!(
+        fake.state().session_servers,
+        [
+            vec!["ok".to_owned(), "slow".to_owned(), "stuck".to_owned()],
+            vec!["ok".to_owned()]
+        ]
+    );
+}
+
+#[test]
+fn a_chat_whose_session_didnt_open_tries_again() {
+    let fake = Fake::ready();
+    fake.state().open_timeouts = 1;
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("open-timeout-chat");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let mut app = start_with_claude(db_path);
+    open_chats_for(&mut app, "open-timeout-chat", &repo_dir);
+    app.type_text("id:chat-composer-input", "Look something up")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+
+    // Nothing to blame: no MCP banner, and Try Again.
+    app.wait_for_within("id:chat-try-again", WAIT).unwrap();
+    assert!(
+        app.screen()
+            .shows("Claude didn't open the session within 60 s.")
+    );
+    assert!(!app.screen().shows("MCP server missing — stopped"));
+    let shown = app.screen().count("text:Look something up").unwrap();
+
+    press_until(&mut app, "id:chat-try-again", "Hello without broken.");
+    assert!(!app.screen().matches("id:chat-try-again").unwrap());
+    assert_eq!(
+        app.screen().count("text:Look something up").unwrap(),
+        shown,
+        "the message is sent again, not written again"
+    );
+    assert_eq!(fake.state().session_servers.len(), 2);
+}
+
+/// A step whose session didn't open while MCP servers were starting waits: it can start again
+/// without each of them, or without all of them.
+#[test]
+fn a_step_held_up_by_servers_starting_starts_without_each_one_chosen() {
+    let fake = Fake::ready();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("stalled-step");
+    write_mcp_workflow(&repo_dir, "look-it-up");
+    let mut app = start_with_claude(db_path);
+    link_project(&mut app, "stalled-step", &repo_dir);
+
+    start_ad_hoc(&mut app, "look-it-up");
+    // Neither server reported in, so either may be holding it up.
+    app.wait_for_within("id:wf-mcp-start-without-one", WAIT)
+        .unwrap();
+    assert!(
+        app.screen().shows(
+            "Claude didn't open the session within 60 s while MCP servers 'slow' and 'stuck' were starting. One of these may be holding it up. Start the step again without one of them, or without all of them, or stop the run."
+        ),
+        "{:?}",
+        app.screen().texts()
+    );
+    assert_eq!(
+        app.screen().count("id:wf-mcp-start-without-one").unwrap(),
+        2
+    );
+    assert!(app.screen().shows("Start Without All of Them"));
+
+    // Without `slow`, the step is held up again, by `stuck` alone.
+    press_until(
+        &mut app,
+        "id:wf-mcp-start-without-one >> nth=0",
+        "Claude didn't open the session within 60 s while MCP server 'stuck' was starting, so it is what holds it up. Start the step again without it, or stop the run.",
+    );
+    assert!(!app.screen().matches("id:wf-mcp-start-without-one").unwrap());
+    press_until(
+        &mut app,
+        "id:wf-mcp-start-without",
+        "Completed 'look-it-up' (1 step)",
+    );
+    assert_eq!(
+        fake.state().session_servers,
+        [
+            vec!["ok".to_owned(), "slow".to_owned(), "stuck".to_owned()],
+            vec!["ok".to_owned(), "stuck".to_owned()],
+            vec!["ok".to_owned()],
+        ]
+    );
+}
+
+/// A step whose session didn't open in time, with no MCP server to blame, waits to try again.
+#[test]
+fn a_step_whose_session_didnt_open_tries_again() {
+    let fake = Fake::ready();
+    fake.state().open_timeouts = 1;
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("open-timeout-step");
+    write_held_workflow(&repo_dir, "review-it", false, None);
+    let mut app = start_with_claude(db_path);
+    link_project(&mut app, "open-timeout-step", &repo_dir);
+
+    start_ad_hoc(&mut app, "review-it");
+    app.wait_for_within("id:wf-open-try-again", WAIT).unwrap();
+    assert!(app.screen().shows(
+        "Claude didn't open the session within 60 s, and no MCP server was still starting. Try again, or stop the run."
+    ));
+    press_until(
+        &mut app,
+        "id:wf-open-try-again",
+        "Completed 'review-it' (3 steps)",
+    );
+    assert_eq!(fake.prompt_texts(), ["Review built"]);
 }
 
 #[test]
@@ -3522,6 +3713,25 @@ fn write_held_workflow(repo_dir: &Path, id: &str, gate: bool, model: Option<&str
         dir.join(format!("{id}.yaml")),
         format!(
             "id: {id}\nname: {id}\ntriggers:\n  work_queue: true\n  ad_hoc: true\nnodes:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: echo built\n{gate}  - kind: agent_task\n    id: review\n    name: Review\n    provider: claude\n{model}    prompt: \"Review {{{{ steps.build.output }}}}\"\n  - kind: shell_command\n    id: after\n    name: After\n    command: echo after\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// Writes the workflow `id` to `repo_dir`, one Claude step that needs the MCP servers `slow`,
+/// `stuck` and `ok`, and the MCP file that defines them.
+fn write_mcp_workflow(repo_dir: &Path, id: &str) {
+    let dir = repo_dir.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        repo_dir.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"slow":{"command":"sleep"},"stuck":{"command":"cat"},"ok":{"command":"sh"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(format!("{id}.yaml")),
+        format!(
+            "id: {id}\nname: {id}\ntriggers:\n  ad_hoc: true\nnodes:\n  - kind: agent_task\n    id: look\n    name: Look\n    provider: claude\n    prompt: Look it up\n    mcp: [slow, stuck, ok]\n"
         ),
     )
     .unwrap();

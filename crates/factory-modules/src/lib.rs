@@ -123,7 +123,7 @@ pub use builtin::{builtin_agent_descriptors, builtin_modules, offline_builtin_mo
 pub use commands::ModuleChrome;
 pub use effort::{EFFORT_OPTION, EffortFit, effort_choices, fit_effort};
 pub use environment::SessionEnvironment;
-pub use error::HostError;
+pub use error::{HostError, open_timed_out_message};
 pub use host::{AgentInfo, ModuleFailure, ModuleHost, ModuleHostConfig, ModuleInfo};
 pub use issues::IssueSourceInfo;
 pub use notification::{NotificationSink, SetupItem};

@@ -35,7 +35,7 @@ use crate::runs::registry::{
     ActiveRun, ActiveRunRecord, GateKind, PendingGate, ReviewGate, reserve_run_number,
     runner_registry,
 };
-use crate::runs::view::{RunMcpGate, run_views};
+use crate::runs::view::{RunStartGate, StartGateReason, run_views};
 use crate::secrets::{Secrets, secrets};
 use crate::shell::shell;
 use crate::state::{Core, core, update_app_state};
@@ -707,34 +707,57 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                     }
                     _ => {}
                 }
-                match &event {
+                let start_gate = match &event {
                     RunnerEvent::McpServersBlocked {
                         gate_id,
                         step_index,
                         provider,
                         servers,
+                        stalled,
+                        open_timeout_secs,
                         ..
-                    } => {
-                        if let Ok(mut reg) = runner_registry().lock() {
-                            reg.gates_by_id.insert(
-                                gate_id.clone(),
-                                PendingGate {
-                                    control: control_for_gates.clone(),
-                                    run_id: run_id.clone(),
-                                    kind: GateKind::McpServers,
-                                },
-                            );
-                        }
-                        let gate = RunMcpGate {
-                            gate_id: gate_id.clone(),
-                            step_index: *step_index,
-                            provider: provider.clone(),
+                    } => Some(RunStartGate {
+                        gate_id: gate_id.clone(),
+                        step_index: *step_index,
+                        provider: provider.clone(),
+                        why: StartGateReason::McpServers {
                             servers: servers.clone(),
-                        };
-                        run_views().update(|s| {
-                            s.run_mcp_gates.insert(run_id.clone(), gate);
-                        });
+                            stalled: stalled.clone(),
+                            open_timeout_secs: *open_timeout_secs,
+                        },
+                    }),
+                    RunnerEvent::SessionOpenTimedOut {
+                        gate_id,
+                        step_index,
+                        provider,
+                        after_secs,
+                        ..
+                    } => Some(RunStartGate {
+                        gate_id: gate_id.clone(),
+                        step_index: *step_index,
+                        provider: provider.clone(),
+                        why: StartGateReason::OpenTimedOut {
+                            after_secs: *after_secs,
+                        },
+                    }),
+                    _ => None,
+                };
+                if let Some(gate) = start_gate {
+                    if let Ok(mut reg) = runner_registry().lock() {
+                        reg.gates_by_id.insert(
+                            gate.gate_id.clone(),
+                            PendingGate {
+                                control: control_for_gates.clone(),
+                                run_id: run_id.clone(),
+                                kind: GateKind::StepStart,
+                            },
+                        );
                     }
+                    run_views().update(|s| {
+                        s.run_start_gates.insert(run_id.clone(), gate);
+                    });
+                }
+                match &event {
                     RunnerEvent::PermissionRequested {
                         step_title,
                         provider,
@@ -774,10 +797,10 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         close_notifications(closed);
                     }
                     RunnerEvent::StepResumed { .. } | RunnerEvent::RunFinished { .. }
-                        if run_views().with(|s| s.run_mcp_gates.contains_key(&run_id)) =>
+                        if run_views().with(|s| s.run_start_gates.contains_key(&run_id)) =>
                     {
                         run_views().update(|s| {
-                            s.run_mcp_gates.remove(&run_id);
+                            s.run_start_gates.remove(&run_id);
                         });
                     }
                     _ => {}

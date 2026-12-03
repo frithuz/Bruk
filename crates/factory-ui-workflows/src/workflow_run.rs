@@ -862,9 +862,9 @@ fn output_tab_view(
 
     if !run.execution_state.is_terminal()
         && let Some(gate) =
-            store::active_run_mcp_gate().filter(|gate| gate.step_index == step_index)
+            store::active_run_start_gate().filter(|gate| gate.step_index == step_index)
     {
-        stream_col = stream_col.child(mcp_gate_card(&gate));
+        stream_col = stream_col.child(start_gate_card(&gate));
     }
 
     if step.status == RunStepStatus::NeedsApproval && !run.execution_state.is_terminal() {
@@ -924,31 +924,110 @@ fn output_tab_view(
     stack
 }
 
-/// Under a step that waits because its agent couldn't start MCP servers the step needs: what
-/// happened, and starting the step again without them or stopping the run.
-fn mcp_gate_card(gate: &store::RunMcpGate) -> impl IntoElement {
-    let names = gate
-        .servers
-        .iter()
-        .map(|server| format!("'{server}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
+/// Under a step that waits for the user before its session opens: what happened, and what the
+/// step can do. When its agent couldn't start MCP servers the step needs, it can start again
+/// without each of them, or without all of them; when the session didn't open in time with no
+/// server to blame, it can try again. Either way the run can be stopped.
+fn start_gate_card(gate: &store::RunStartGate) -> impl IntoElement {
     let agent = gate.provider.label();
-    let (message, start_label) = if gate.servers.len() == 1 {
-        (
-            format!(
-                "{agent} couldn't start MCP server {names}, which this step needs. Start the step again without it, or stop the run."
-            ),
-            "Start Without It",
-        )
-    } else {
-        (
-            format!(
-                "{agent} couldn't start MCP servers {names}, which this step needs. Start the step again without them, or stop the run."
-            ),
-            "Start Without Them",
-        )
+    let quoted = |servers: &[String]| -> String {
+        let names: Vec<String> = servers.iter().map(|server| format!("'{server}'")).collect();
+        match names.split_last() {
+            Some((last, [])) => last.clone(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+            None => String::new(),
+        }
     };
+    let within = |secs: Option<u64>| {
+        secs.map_or_else(|| " in time".to_owned(), |secs| format!(" within {secs} s"))
+    };
+    let mut actions = view().flex_row().flex_wrap().items_center().gap(px(8.0));
+    let message = match &gate.why {
+        store::StartGateReason::McpServers {
+            servers,
+            stalled,
+            open_timeout_secs,
+        } => {
+            let failed: Vec<String> = servers
+                .iter()
+                .filter(|server| !stalled.contains(server))
+                .cloned()
+                .collect();
+            let mut parts = Vec::new();
+            match failed.len() {
+                0 => {}
+                1 => parts.push(format!(
+                    "{agent} couldn't start MCP server {}, which this step needs.",
+                    quoted(&failed)
+                )),
+                _ => parts.push(format!(
+                    "{agent} couldn't start MCP servers {}, which this step needs.",
+                    quoted(&failed)
+                )),
+            }
+            match stalled.len() {
+                0 => {}
+                1 => parts.push(format!(
+                    "{agent} didn't open the session{} while MCP server {} was starting, so it is what holds it up.",
+                    within(*open_timeout_secs),
+                    quoted(stalled)
+                )),
+                _ => parts.push(format!(
+                    "{agent} didn't open the session{} while MCP servers {} were starting. One of these may be holding it up.",
+                    within(*open_timeout_secs),
+                    quoted(stalled)
+                )),
+            }
+            if servers.len() == 1 {
+                parts.push("Start the step again without it, or stop the run.".to_owned());
+                actions = actions.child(gate_button(
+                    "wf-mcp-start-without",
+                    "Start Without It".to_owned(),
+                    true,
+                    store::start_run_step_without_mcp_servers,
+                ));
+            } else {
+                parts.push(
+                    "Start the step again without one of them, or without all of them, or stop the run."
+                        .to_owned(),
+                );
+                for server in servers {
+                    let chosen = server.clone();
+                    actions = actions.child(gate_button(
+                        "wf-mcp-start-without-one",
+                        format!("Start Without '{server}'"),
+                        false,
+                        move || store::start_run_step_without_mcp_server(&chosen),
+                    ));
+                }
+                actions = actions.child(gate_button(
+                    "wf-mcp-start-without",
+                    "Start Without All of Them".to_owned(),
+                    true,
+                    store::start_run_step_without_mcp_servers,
+                ));
+            }
+            parts.join(" ")
+        }
+        store::StartGateReason::OpenTimedOut { after_secs } => {
+            actions = actions.child(gate_button(
+                "wf-open-try-again",
+                "Try Again".to_owned(),
+                true,
+                store::try_run_step_again,
+            ));
+            format!(
+                "{agent} didn't open the session{}, and no MCP server was still starting. Try again, or stop the run.",
+                within(*after_secs)
+            )
+        }
+    };
+    actions = actions.child(gate_button(
+        "wf-mcp-stop-run",
+        "Stop Run".to_owned(),
+        false,
+        store::stop_workflow_run,
+    ));
     view()
         .test_id("wf-mcp-gate")
         .gap(px(8.0))
@@ -977,49 +1056,45 @@ fn mcp_gate_card(gate: &store::RunMcpGate) -> impl IntoElement {
                 .text_size(px(12.5))
                 .text_color(palette::text_primary()),
         )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    button()
-                        .test_id("wf-mcp-start-without")
-                        .accessibility_label(start_label)
-                        .on_press(store::start_run_step_without_mcp_servers)
-                        .px(px(14.0))
-                        .py(px(7.0))
-                        .rounded(px(7.5))
-                        .bg(palette::nav_active_bg())
-                        .active(|s| s.opacity(0.85))
-                        .child(
-                            text(start_label)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::nav_active_fg()),
-                        ),
-                )
-                .child(
-                    button()
-                        .test_id("wf-mcp-stop-run")
-                        .accessibility_label("Stop Run")
-                        .on_press(store::stop_workflow_run)
-                        .px(px(14.0))
-                        .py(px(7.0))
-                        .rounded(px(7.5))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .active(|s| s.opacity(0.85))
-                        .child(
-                            text("Stop Run")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::text_primary()),
-                        ),
-                ),
+        .child(actions)
+}
+
+/// A button of a step's start gate: filled for the choice that gets the step going, outlined for
+/// the others.
+fn gate_button(
+    test_id: &'static str,
+    label: String,
+    primary: bool,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let button = button()
+        .test_id(test_id)
+        .accessibility_label(label.clone())
+        .on_press(on_press)
+        .px(px(14.0))
+        .py(px(7.0))
+        .rounded(px(7.5))
+        .active(|s| s.opacity(0.85));
+    if primary {
+        button.bg(palette::nav_active_bg()).child(
+            text(label)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::nav_active_fg()),
         )
+    } else {
+        button
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::control_bg())
+            .hover(|s| s.bg(palette::subtle_surface_bg()))
+            .child(
+                text(label)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette::text_primary()),
+            )
+    }
 }
 
 /// Opens the card `key` when it's closed, and closes it when it's open.

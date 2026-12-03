@@ -323,6 +323,24 @@ fn the_mcp_timeout_from_the_settings_page_reaches_the_adapter() {
 }
 
 #[test]
+fn opening_a_session_waits_out_the_mcp_start_timeout() {
+    let f = Fixture::new();
+    // Claude's 5 s default fits in the minute any open gets.
+    assert_eq!(
+        ClaudeAgent::client_options(&f.ctx()).open_timeout(),
+        Duration::from_secs(60)
+    );
+    // Allowed the page's longest, 300 s for each server, an open gets 330 s.
+    f.host
+        .settings()
+        .set_value(SettingsScope::Global, "mcp_timeout_ms", 300_000);
+    assert_eq!(
+        ClaudeAgent::client_options(&f.ctx()).open_timeout(),
+        Duration::from_secs(330)
+    );
+}
+
+#[test]
 fn nothing_starts_before_claude_is_installed() {
     let f = Fixture::new();
     let status = f.agent.status(&f.ctx()).unwrap();
@@ -1223,6 +1241,42 @@ fn notes_steer_the_running_turn() {
     turn.join().unwrap().unwrap();
     assert_eq!(callbacks.message_text(), "Noted: use the staging database");
     assert_eq!(f.fake.received("_session/steering").len(), 1);
+    session.close().unwrap();
+}
+
+#[test]
+fn mcp_servers_claude_reports_connected_are_ready() {
+    let f = Fixture::on("macos", FakeAcpAgent::new().with_ready_mcp_server("docs"));
+    f.install(VERSION);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let request = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_mcp_server(McpServerConfig::new(
+            "docs",
+            McpServerTransport::Http {
+                url: "https://docs.example.com/mcp".into(),
+                headers: Default::default(),
+            },
+        ));
+    let session = f.open(request, &callbacks);
+    let statuses: Vec<(String, McpServerState)> = callbacks
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::McpServerStatus {
+                server_name, state, ..
+            } => Some((server_name.clone(), *state)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(statuses, [("docs".to_owned(), McpServerState::Ready)]);
+    assert!(
+        !callbacks
+            .events()
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Warning { .. })),
+        "the report isn't a warning too"
+    );
     session.close().unwrap();
 }
 

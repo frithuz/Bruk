@@ -91,7 +91,7 @@ impl AcpAdapter for ClaudeAdapter {
             .iter()
             .map(|server| server.name.clone())
             .collect();
-        Some(Box::new(LegacyMcpStatus { servers }))
+        Some(Box::new(McpStatus { servers }))
     }
 
     fn cost_is_estimate(&self) -> bool {
@@ -114,15 +114,25 @@ impl AcpAdapter for ClaudeAdapter {
     }
 }
 
-/// Claude tells a client that doesn't take `session.notices` that an MCP server failed in the
-/// reply itself: a quoted `agent_message_chunk` with `_meta.claudeCode.kind: "mcpServerStatus"`.
-/// Bruk asks for notices, which the client turns into server statuses itself, but older adapters
-/// may still send the message. It becomes the server's status instead of part of the reply.
-struct LegacyMcpStatus {
+/// Claude's reports about the session's MCP servers. A client that takes `session.notices` (Bruk)
+/// gets a `notice` (`MCP server "x" failed to start`), which the client turns into the failed
+/// server's status itself. One that doesn't gets the report in the reply: a quoted
+/// `agent_message_chunk` with `_meta.claudeCode.kind: "mcpServerStatus"`, which older adapters may
+/// still send, and which becomes the server's status instead of part of the reply. Either may name
+/// the servers in `_meta.claudeCode` (`server`, or `servers` for several) with their `status`.
+///
+/// A server reported `connected` is ready, so a session that doesn't open in time names only the
+/// servers still starting. `claude-agent-acp` 0.114.0 reports only the servers that failed or need
+/// signing in; this takes the others as they come, should Claude report them, in `_meta` or as a
+/// notice titled `MCP server "x" connected`.
+struct McpStatus {
     servers: Vec<String>,
 }
 
-const LEGACY_STATUS_KIND: &str = "mcpServerStatus";
+const MCP_STATUS_KIND: &str = "mcpServerStatus";
+
+/// The status Claude gives a server that started.
+const CONNECTED: &str = "connected";
 
 fn claude_meta(value: &Value) -> Option<&Map<String, Value>> {
     value
@@ -137,14 +147,71 @@ fn text_field<'a>(fields: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a s
         .filter(|text| !text.trim().is_empty())
 }
 
-impl LegacyMcpStatus {
+fn ready(server: &str) -> AgentEvent {
+    AgentEvent::McpServerStatus {
+        server_name: server.to_owned(),
+        state: McpServerState::Ready,
+        message: None,
+    }
+}
+
+impl McpStatus {
+    /// A session server by the name Claude gave it.
+    fn server(&self, name: &str) -> Option<&String> {
+        self.servers.iter().find(|server| *server == name)
+    }
+
+    /// The session's servers `meta` names (`server`, `serverName`, `name` or `servers`).
+    fn named(&self, meta: &Map<String, Value>) -> Vec<String> {
+        let mut names: Vec<&str> = meta
+            .get("servers")
+            .and_then(Value::as_array)
+            .map(|servers| servers.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        names.extend(text_field(meta, &["serverName", "server", "name"]));
+        names
+            .into_iter()
+            .filter_map(|name| self.server(name))
+            .cloned()
+            .collect()
+    }
+
     fn status(&self, update: &Value) -> Option<Vec<AgentEvent>> {
-        if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
-            return None;
+        match update.get("sessionUpdate").and_then(Value::as_str)? {
+            "notice" => self.notice_status(update),
+            "agent_message_chunk" => self.chunk_status(update),
+            _ => None,
         }
+    }
+
+    /// The servers a notice reports `connected`, as ready. Failures are left to the client.
+    fn notice_status(&self, update: &Value) -> Option<Vec<AgentEvent>> {
+        let meta = claude_meta(update)
+            .filter(|meta| meta.get("kind").and_then(Value::as_str) == Some(MCP_STATUS_KIND));
+        let servers = match meta {
+            Some(meta) => {
+                let status = text_field(meta, &["status", "state"])?;
+                if !status.eq_ignore_ascii_case(CONNECTED) {
+                    return None;
+                }
+                self.named(meta)
+            }
+            None => {
+                let title = update.get("title").and_then(Value::as_str)?.trim();
+                let name = title
+                    .strip_prefix("MCP server \"")?
+                    .strip_suffix("\" connected")?;
+                vec![self.server(name)?.clone()]
+            }
+        };
+        (!servers.is_empty()).then(|| servers.iter().map(|server| ready(server)).collect())
+    }
+
+    /// A report in the reply: the servers' status instead of the message.
+    fn chunk_status(&self, update: &Value) -> Option<Vec<AgentEvent>> {
         let content = update.get("content");
         let meta = claude_meta(update).or_else(|| content.and_then(claude_meta))?;
-        if meta.get("kind").and_then(Value::as_str) != Some(LEGACY_STATUS_KIND) {
+        if meta.get("kind").and_then(Value::as_str) != Some(MCP_STATUS_KIND) {
             return None;
         }
         let text = content
@@ -156,41 +223,51 @@ impl LegacyMcpStatus {
             .trim()
             .to_owned();
         let lower = text.to_lowercase();
-        let named = text_field(meta, &["serverName", "server", "name"]);
-        let server = self
-            .servers
-            .iter()
-            .find(|server| Some(server.as_str()) == named)
-            .or_else(|| {
-                self.servers
-                    .iter()
-                    .find(|server| lower.contains(&server.to_lowercase()))
-            });
+        let mut servers = self.named(meta);
+        if servers.is_empty()
+            && let Some(server) = self
+                .servers
+                .iter()
+                .find(|server| lower.contains(&server.to_lowercase()))
+        {
+            servers.push(server.clone());
+        }
         let state = text_field(meta, &["status", "state"]).map(str::to_lowercase);
+        if state.as_deref() == Some(CONNECTED) {
+            return Some(servers.iter().map(|server| ready(server)).collect());
+        }
         let failed = match state.as_deref() {
             Some(state) => state.contains("fail") || state.contains("error"),
             None => lower.contains("fail") || lower.contains("error"),
         };
         let message = (!text.is_empty()).then(|| text.clone());
-        Some(match server {
-            Some(server) if failed => vec![AgentEvent::McpServerStatus {
-                server_name: server.clone(),
-                state: McpServerState::Failed,
-                message,
-            }],
-            // A server that started, or one the session didn't ask for: nothing to act on.
+        Some(match servers.as_slice() {
+            [_, ..] if failed => servers
+                .iter()
+                .map(|server| AgentEvent::McpServerStatus {
+                    server_name: server.clone(),
+                    state: McpServerState::Failed,
+                    message: message.clone(),
+                })
+                .collect(),
+            // A server that's fine, or one the session didn't ask for: nothing to act on.
             _ if !failed => Vec::new(),
             _ => message.map(AgentEvent::warning).into_iter().collect(),
         })
     }
 }
 
-impl EventFilter for LegacyMcpStatus {
+impl EventFilter for McpStatus {
     fn filter(&mut self, update: &Value, events: Vec<AgentEvent>) -> Vec<AgentEvent> {
         match self.status(update) {
             Some(status) => events
                 .into_iter()
-                .filter(|event| !matches!(event, AgentEvent::MessageChunk { .. }))
+                .filter(|event| {
+                    !matches!(
+                        event,
+                        AgentEvent::MessageChunk { .. } | AgentEvent::Warning { .. }
+                    )
+                })
                 .chain(status)
                 .collect(),
             None => events,
@@ -202,10 +279,18 @@ impl EventFilter for LegacyMcpStatus {
 mod tests {
     use super::*;
 
-    fn filter() -> LegacyMcpStatus {
-        LegacyMcpStatus {
+    fn filter() -> McpStatus {
+        McpStatus {
             servers: vec!["linear".into(), "playwright".into()],
         }
+    }
+
+    fn notice(title: &str, meta: Option<Value>) -> Value {
+        let mut update = json!({ "sessionUpdate": "notice", "severity": "info", "title": title });
+        if let Some(meta) = meta {
+            update["_meta"] = meta;
+        }
+        update
     }
 
     fn chunk(text: &str, meta: Value) -> Value {
@@ -237,7 +322,7 @@ mod tests {
             }]
         );
 
-        // The server named in the meta wins, and a server that's fine is dropped quietly.
+        // The server named in the meta wins.
         let named = chunk(
             "Status changed",
             json!({ "claudeCode": { "kind": "mcpServerStatus", "serverName": "playwright", "status": "failed" } }),
@@ -246,14 +331,75 @@ mod tests {
             &filter().filter(&named, vec![AgentEvent::message("Status changed")])[..],
             [AgentEvent::McpServerStatus { server_name, .. }] if server_name == "playwright"
         ));
-        let ready = chunk(
+        // Servers that failed together come in one report.
+        let both = chunk(
+            "2 MCP servers failed to start",
+            json!({ "claudeCode": { "kind": "mcpServerStatus", "servers": ["linear", "playwright"], "status": "failed" } }),
+        );
+        let failed: Vec<String> = filter()
+            .filter(&both, vec![AgentEvent::message("x")])
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::McpServerStatus {
+                    server_name,
+                    state: McpServerState::Failed,
+                    ..
+                } => Some(server_name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed, ["linear", "playwright"]);
+    }
+
+    #[test]
+    fn connected_servers_are_ready() {
+        // In the reply, from an older adapter.
+        let legacy = chunk(
             "MCP server \"linear\" connected",
             json!({ "claudeCode": { "kind": "mcpServerStatus", "status": "connected" } }),
         );
-        assert!(
-            filter()
-                .filter(&ready, vec![AgentEvent::message("x")])
-                .is_empty()
+        assert_eq!(
+            filter().filter(&legacy, vec![AgentEvent::message("x")]),
+            [ready("linear")]
+        );
+
+        // As a notice, with the status in its meta or in its title.
+        let with_meta = notice(
+            "MCP servers connected",
+            Some(
+                json!({ "claudeCode": { "kind": "mcpServerStatus", "servers": ["linear", "playwright", "other"], "status": "connected" } }),
+            ),
+        );
+        assert_eq!(
+            filter().filter(
+                &with_meta,
+                vec![AgentEvent::warning("MCP servers connected")]
+            ),
+            [ready("linear"), ready("playwright")]
+        );
+        let titled = notice("MCP server \"playwright\" connected", None);
+        assert_eq!(
+            filter().filter(&titled, vec![AgentEvent::warning("x")]),
+            [ready("playwright")]
+        );
+
+        // Other notices stay as the client made them: a failure is its status already.
+        let failed = notice("MCP server \"linear\" failed to start", None);
+        let status = vec![AgentEvent::McpServerStatus {
+            server_name: "linear".into(),
+            state: McpServerState::Failed,
+            message: None,
+        }];
+        assert_eq!(filter().filter(&failed, status.clone()), status);
+        let unknown = notice("MCP server \"other\" connected", None);
+        assert_eq!(
+            filter().filter(&unknown, vec![AgentEvent::warning("x")]),
+            [AgentEvent::warning("x")]
+        );
+        let disconnected = notice("MCP server \"linear\" disconnected", None);
+        assert_eq!(
+            filter().filter(&disconnected, vec![AgentEvent::warning("x")]),
+            [AgentEvent::warning("x")]
         );
     }
 

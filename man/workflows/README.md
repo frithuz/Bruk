@@ -27,5 +27,7 @@ An agent step's `stdout` is the agent's reply text, and its `exit_code` is 0, or
 failed.
 
 A step whose agent couldn't start an MCP server the step needs (or any server, when that keeps the
-session from starting) waits for you, with **Start Without It** and **Stop Run** (see
+session from starting, or holds it up) waits for you, with a way to start it again without each
+server or without all of them, and **Stop Run**. A step whose session didn't open in time, with no
+server to blame, waits with **Try Again** and **Stop Run** (see
 [MCP servers](../agents/mcp-servers.md)).

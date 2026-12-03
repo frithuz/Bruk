@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use factory_chat::{
-    CHAT_ATTACHMENT_MAX_BYTES, ChatEvent, ChatSession, ChatSessionStatus, ChatTurnControl,
-    ChatWorkspace, ChatWorktree,
+    CHAT_ATTACHMENT_MAX_BYTES, ChatEntry, ChatEvent, ChatNoticeTone, ChatSession,
+    ChatSessionStatus, ChatTurnControl, ChatWorkspace, ChatWorktree,
 };
 use factory_config::{
     AgentModuleCheck, AppPreferences, AttentionRequestBody, AttentionRequestKind, BrukHome,
@@ -362,12 +362,12 @@ fn the_run_header_approves_only_its_runs_review_gate() {
     let mut reg = RunnerRegistry::default();
     reg.gates_by_id.insert(
         "mcp-run-1-0-0".to_owned(),
-        gate("run-1", GateKind::McpServers),
+        gate("run-1", GateKind::StepStart),
     );
     assert_eq!(
         reg.review_gate_of("run-1"),
         None,
-        "an MCP gate isn't a review"
+        "a step's start gate isn't a review"
     );
     reg.gates_by_id
         .insert("gate-run-2-1".to_owned(), gate("run-2", GateKind::Review));
@@ -564,6 +564,7 @@ fn a_chats_mcp_banner_offers_to_start_without_a_server_its_agent_couldnt_start()
         Some(ChatMcpOffer {
             server: "docs".to_owned(),
             retry: true,
+            others: Vec::new(),
         })
     );
     // Bruk found that problem before the agent started, so there's nothing to offer.
@@ -586,6 +587,132 @@ fn a_chats_mcp_banner_offers_to_start_without_a_server_its_agent_couldnt_start()
     chat.status = ChatSessionStatus::Idle;
     chat.push_user_message("Next", 2);
     assert_eq!(offer(&s, 1), None);
+}
+
+#[test]
+fn a_chat_held_up_by_servers_starting_offers_to_start_without_each_or_all_of_them() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let mut s = AppState::from_database_result_with_path(
+        ProjectDatabase::open(&db_path),
+        Some(BrukHome::with_database_path(&db_path)),
+        PathLookup::ExplicitPath(OsString::new()),
+        Arc::new(MemoryStore::new()),
+        Vec::new(),
+    );
+    let stalled = |server: &str, other: &str| factory_config::mcp::McpProblem {
+        server: Some(server.to_owned()),
+        origin: None,
+        reason: factory_config::mcp::stalled_start_reason(&[other.to_owned()], Some(60)),
+        fix: factory_config::mcp::McpFix::None,
+        blocking: true,
+    };
+    let mut chat = ChatSession::new(
+        "chat-1",
+        1,
+        "web",
+        AgentProviderId::from_static("claude"),
+        None,
+        None,
+        ProjectSandboxMode::default(),
+        0,
+    );
+    chat.push_user_message("Look it up", 1);
+    chat.apply_event(&ChatEvent::TurnStarted, 1);
+    chat.apply_event(&ChatEvent::McpServerFailed(stalled("slow", "stuck")), 1);
+    chat.apply_event(&ChatEvent::McpServerFailed(stalled("stuck", "slow")), 1);
+    chat.apply_event(
+        &ChatEvent::TurnFinished {
+            status: ChatSessionStatus::Failed,
+            error: Some("held up".to_owned()),
+        },
+        1,
+    );
+    s.chats.chat_sessions.insert("chat-1".to_owned(), chat);
+    let offer = |s: &AppState, index| s.chats.chat_mcp_offer("chat-1", index);
+
+    // Each banner starts without its own server, or without both.
+    assert_eq!(
+        offer(&s, 1),
+        Some(ChatMcpOffer {
+            server: "slow".to_owned(),
+            retry: true,
+            others: vec!["stuck".to_owned()],
+        })
+    );
+    assert_eq!(
+        offer(&s, 2).map(|offer| offer.others),
+        Some(vec!["slow".to_owned()])
+    );
+
+    // Once one is left out, the other is all that's left.
+    let chat = s.chats.chat_sessions.get_mut("chat-1").unwrap();
+    chat.mcp_left_out.push("slow".to_owned());
+    assert_eq!(offer(&s, 1), None);
+    assert_eq!(offer(&s, 2).map(|offer| offer.others), Some(Vec::new()));
+}
+
+#[test]
+fn a_chat_whose_agent_didnt_open_the_session_offers_to_try_again() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let mut s = AppState::from_database_result_with_path(
+        ProjectDatabase::open(&db_path),
+        Some(BrukHome::with_database_path(&db_path)),
+        PathLookup::ExplicitPath(OsString::new()),
+        Arc::new(MemoryStore::new()),
+        Vec::new(),
+    );
+    let mut chat = ChatSession::new(
+        "chat-1",
+        1,
+        "web",
+        AgentProviderId::from_static("claude"),
+        None,
+        None,
+        ProjectSandboxMode::default(),
+        0,
+    );
+    chat.push_user_message("Look it up", 1);
+    chat.apply_event(&ChatEvent::TurnStarted, 1);
+    chat.apply_event(
+        &ChatEvent::OpenTimedOut {
+            text: "Claude didn't open the session within 60 s.".to_owned(),
+        },
+        1,
+    );
+    chat.apply_event(
+        &ChatEvent::TurnFinished {
+            status: ChatSessionStatus::Failed,
+            error: None,
+        },
+        1,
+    );
+    assert_eq!(
+        chat.entries.last(),
+        Some(&ChatEntry::Notice {
+            text: "Claude didn't open the session within 60 s.".to_owned(),
+            tone: ChatNoticeTone::Error,
+            try_again: true,
+        })
+    );
+    let notice = chat.entries.len() - 1;
+    s.chats.chat_sessions.insert("chat-1".to_owned(), chat);
+    let offers = |s: &AppState| s.chats.chat_try_again_offer("chat-1", notice);
+    assert!(offers(&s));
+    assert!(
+        !s.chats.chat_try_again_offer("chat-1", 0),
+        "only the notice offers it"
+    );
+
+    // Not while a reply runs, nor once the chat has moved on.
+    let chat = s.chats.chat_sessions.get_mut("chat-1").unwrap();
+    chat.status = ChatSessionStatus::Running;
+    assert!(!offers(&s));
+    let chat = s.chats.chat_sessions.get_mut("chat-1").unwrap();
+    chat.status = ChatSessionStatus::Failed;
+    chat.push_user_message("Next", 2);
+    assert!(!offers(&s));
 }
 
 #[test]

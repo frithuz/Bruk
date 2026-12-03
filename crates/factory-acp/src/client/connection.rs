@@ -335,6 +335,27 @@ impl Shared {
             .collect()
     }
 
+    /// Routes to `core` the traffic of the one session the agent sent something for that isn't
+    /// registered, and hands back its id and what came for it: a `session/new` the agent never
+    /// answered, whose id the client never learned. `None` when there's no such session, or more
+    /// than one.
+    pub(crate) fn claim_unnamed_session(
+        &self,
+        core: &Arc<SessionCore>,
+    ) -> Option<(String, Vec<EarlyMessage>)> {
+        let routes = lock(&self.routes);
+        let mut unnamed = routes
+            .early
+            .keys()
+            .filter(|id| !routes.live.contains_key(*id));
+        let session_id = unnamed.next()?.clone();
+        if unnamed.next().is_some() {
+            return None;
+        }
+        drop(routes);
+        Some((session_id.clone(), self.register(&session_id, core)))
+    }
+
     pub(crate) fn unregister(&self, session_id: &str) {
         let mut routes = lock(&self.routes);
         routes.live.remove(session_id);

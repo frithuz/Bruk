@@ -1219,17 +1219,199 @@ fn a_session_that_doesnt_open_while_servers_start_waits_then_starts_without_them
     );
     let problems = mcp_problems(&events);
     assert_eq!(problems.len(), 2, "{problems:?}");
-    for problem in &problems {
-        assert!(problem.blocking, "nothing ran without it: {problem:?}");
-        assert_eq!(
-            problem.reason,
-            "was still starting when the session gave up opening after 60 s"
-        );
-    }
+    assert!(
+        problems.iter().all(|problem| problem.blocking),
+        "{problems:?}"
+    );
+    assert_eq!(
+        problems[0].title(),
+        "MCP server 'slow' (.agents/mcp_config.json) may be holding up the session's start: it and 'stuck' were still starting when the session gave up opening after 60 s"
+    );
+    assert_eq!(
+        problems[1].reason,
+        "may be holding up the session's start: it and 'slow' were still starting when the session gave up opening after 60 s"
+    );
     let starts = lock(&rec.starts).clone();
     assert_eq!(starts.len(), 2);
     assert_eq!(server_names(&starts[1]), ["ok"]);
     assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+}
+
+/// The gates a run's steps waited at for MCP servers: the servers, those still starting, and how
+/// long the session was given to open.
+fn blocked_gates(events: &[RunnerEvent]) -> Vec<(Vec<String>, Vec<String>, Option<u64>)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::McpServersBlocked {
+                servers,
+                stalled,
+                open_timeout_secs,
+                ..
+            } => Some((servers.clone(), stalled.clone(), *open_timeout_secs)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_step_held_up_by_servers_starting_starts_again_without_each_one_chosen() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".agents")).unwrap();
+    fs::write(
+        repo.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"slow":{"command":"sleep"},"stuck":{"command":"cat"},"ok":{"command":"sh"}}}"#,
+    )
+    .unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Worked."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    // `ok` reports in, `slow` and `stuck` don't, and it's `stuck` that holds the open up.
+    let check: Arc<OpenCheck> = Arc::new(|request: &SessionStartRequest| {
+        let names = server_names(request);
+        let stalled: Vec<String> = ["slow", "stuck"]
+            .into_iter()
+            .filter(|name| names.iter().any(|named| named == name))
+            .map(str::to_owned)
+            .collect();
+        names
+            .iter()
+            .any(|name| name == "stuck")
+            .then_some(AgentError::McpServersStalled {
+                server_names: stalled,
+                after_secs: Some(330),
+            })
+    });
+    let (host, rec) = fake_host_opening(temp.path(), caps(), script, Some(check));
+    let req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let mut gates = 0;
+    let events = run_with(req, |control, event| {
+        if let RunnerEvent::McpServersBlocked { gate_id, .. } = event {
+            gates += 1;
+            // Without `slow` first, which wasn't it; then without `stuck`, which was.
+            let server = if gates == 1 { "slow" } else { "stuck" };
+            assert!(control.resolve_gate(
+                gate_id,
+                GateDecision::StartWithout {
+                    servers: vec![server.to_owned()]
+                }
+            ));
+        }
+    });
+
+    let both = vec!["slow".to_owned(), "stuck".to_owned()];
+    let stuck = vec!["stuck".to_owned()];
+    assert_eq!(
+        blocked_gates(&events),
+        [
+            (both.clone(), both, Some(330)),
+            (stuck.clone(), stuck, Some(330)),
+        ]
+    );
+    let starts = lock(&rec.starts).clone();
+    assert_eq!(starts.len(), 3);
+    assert_eq!(server_names(&starts[1]), ["ok", "stuck"]);
+    assert_eq!(server_names(&starts[2]), ["ok"]);
+    let notices: Vec<String> = transcript(&events, 0)
+        .into_iter()
+        .filter_map(|entry| match entry {
+            StepTranscriptEntry::Notice { message } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notices.contains(&"Starting the step again without MCP server 'slow'.".to_owned()),
+        "{notices:?}"
+    );
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+}
+
+#[test]
+fn a_session_that_doesnt_open_with_every_server_reported_offers_to_try_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Worked."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    // The first open times out with nothing to blame; the next one opens.
+    let opens = Arc::new(AtomicU32::new(0));
+    let check: Arc<OpenCheck> = Arc::new({
+        let opens = Arc::clone(&opens);
+        move |_request: &SessionStartRequest| {
+            (opens.fetch_add(1, Ordering::SeqCst) == 0).then_some(AgentError::Timeout {
+                after_secs: Some(60),
+            })
+        }
+    });
+    let (host, rec) = fake_host_opening(temp.path(), caps(), Arc::clone(&script), Some(check));
+    let req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |control, event| {
+        if let RunnerEvent::SessionOpenTimedOut { gate_id, .. } = event {
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+    });
+
+    let timed_out: Vec<Option<u64>> = events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::SessionOpenTimedOut { after_secs, .. } => Some(*after_secs),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(timed_out, [Some(60)]);
+    assert!(blocked(&events).is_empty(), "no MCP server is blamed");
+    assert!(mcp_problems(&events).is_empty());
+    assert!(
+        transcript(&events, 0).contains(&StepTranscriptEntry::Notice {
+            message: "Claude didn't open the session within 60 s.".to_owned()
+        })
+    );
+    assert_eq!(lock(&rec.starts).len(), 2);
+    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
+
+    // Not tried again, the step fails saying why.
+    let opens = Arc::new(AtomicU32::new(0));
+    let check: Arc<OpenCheck> = Arc::new(move |_request: &SessionStartRequest| {
+        (opens.fetch_add(1, Ordering::SeqCst) == 0).then_some(AgentError::Timeout {
+            after_secs: Some(60),
+        })
+    });
+    let (host, _rec) = fake_host_opening(temp.path(), caps(), script, Some(check));
+    let req = module_request(
+        &repo,
+        vec![agent_step("work", None, "Go", &[])],
+        temp.path().join("rt2"),
+        modules(&host),
+    );
+    let events = run_with(req, |control, event| {
+        if let RunnerEvent::SessionOpenTimedOut { gate_id, .. } = event {
+            assert!(control.resolve_gate(gate_id, GateDecision::RequestChanges { note: None }));
+        }
+    });
+    let (status, error, ..) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Failed);
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|error| error
+                .contains("couldn't start: Claude didn't open the session within 60 s")),
+        "{error:?}"
+    );
 }
 
 #[test]

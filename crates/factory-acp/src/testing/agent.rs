@@ -203,6 +203,8 @@ struct Config {
     failing_mcp_server: Option<String>,
     notice_mcp_server: Option<String>,
     hanging_mcp_server: Option<String>,
+    ready_mcp_servers: Vec<String>,
+    open_delay: Option<Duration>,
     terminal_login: Option<TerminalLogin>,
     stderr_on_start: Vec<String>,
     refused_options: Vec<String>,
@@ -320,6 +322,8 @@ impl FakeAcpAgent {
                     failing_mcp_server: None,
                     notice_mcp_server: None,
                     hanging_mcp_server: None,
+                    ready_mcp_servers: Vec::new(),
+                    open_delay: None,
                     terminal_login: None,
                     stderr_on_start: Vec::new(),
                     refused_options: Vec::new(),
@@ -429,6 +433,23 @@ impl FakeAcpAgent {
     #[must_use]
     pub fn with_hanging_mcp_server(self, name: impl Into<String>) -> Self {
         self.configure(|config| config.hanging_mcp_server = Some(name.into()))
+    }
+
+    /// `session/new`, `session/load` and `session/resume` report that this MCP server connected,
+    /// when the session asks for it: a notice shaped like Claude's MCP status notices
+    /// (`_meta.claudeCode` with `kind: "mcpServerStatus"` and `status: "connected"`). Call it once
+    /// for each server.
+    #[must_use]
+    pub fn with_ready_mcp_server(self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        self.configure(|config| config.ready_mcp_servers.push(name))
+    }
+
+    /// `session/new`, `session/load` and `session/resume` answer only after `delay`, as an agent
+    /// that waits for its MCP servers to start before it answers.
+    #[must_use]
+    pub fn with_slow_open(self, delay: Duration) -> Self {
+        self.configure(|config| config.open_delay = Some(delay))
     }
 
     #[must_use]
@@ -1323,7 +1344,24 @@ impl Proc {
             return;
         }
         self.start_mcp_servers(config, &session_id, params);
-        self.respond(id, Self::session_answer(config, Some(&session_id), &record));
+        self.answer_open(
+            config,
+            id,
+            Self::session_answer(config, Some(&session_id), &record),
+        );
+    }
+
+    /// Answers an open, after [`FakeAcpAgent::with_slow_open`]'s delay when there is one.
+    fn answer_open(&self, config: &Config, id: &Value, answer: Value) {
+        let Some(delay) = config.open_delay else {
+            return self.respond(id, answer);
+        };
+        let out = self.out.clone();
+        let id = id.clone();
+        thread::spawn(move || {
+            thread::sleep(delay);
+            out.json(&json!({ "jsonrpc": "2.0", "id": id, "result": answer }));
+        });
     }
 
     /// Starts the session's stdio MCP servers, when the agent is set to
@@ -1343,8 +1381,25 @@ impl Proc {
         world.session_mcp.insert(session_id.to_owned(), servers);
     }
 
-    /// The notice that the configured MCP server failed to start, when the session asks for it.
+    /// The notices that the configured MCP servers connected, and that the failing one failed to
+    /// start, for those the session asks for.
     fn notice_mcp_server(&self, config: &Config, session_id: &str, servers: &[String]) {
+        for name in config
+            .ready_mcp_servers
+            .iter()
+            .filter(|name| servers.contains(name))
+        {
+            self.update(
+                session_id,
+                json!({
+                    "sessionUpdate": "notice", "severity": "info",
+                    "title": format!("MCP server \"{name}\" connected"),
+                    "_meta": { "claudeCode": {
+                        "kind": "mcpServerStatus", "server": name, "status": "connected",
+                    } },
+                }),
+            );
+        }
         if let Some(name) = &config.notice_mcp_server
             && servers.contains(name)
         {
@@ -1415,7 +1470,7 @@ impl Proc {
                 );
             }
         }
-        self.respond(id, Self::session_answer(config, None, &record));
+        self.answer_open(config, id, Self::session_answer(config, None, &record));
     }
 
     fn set_option(&self, config: &Config, id: &Value, params: &Value) {

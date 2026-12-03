@@ -119,8 +119,8 @@ struct State {
     turn: Option<Turn>,
     /// The agent was seen in another mode than the session's since it was last put back.
     mode_drift_reported: bool,
-    /// The MCP servers the agent reported started or failed, so an open it doesn't answer in
-    /// time names only the others.
+    /// The MCP servers the agent reported ready or failed, so an open it doesn't answer in time
+    /// names only the others.
     mcp_reported: HashSet<String>,
 }
 
@@ -368,8 +368,9 @@ impl SessionCore {
         )))
     }
 
-    /// A notice: a failing MCP server it names (Claude's "MCP server "x" failed to start") becomes
-    /// that server's status, anything else a warning.
+    /// A notice: failing MCP servers it names (Claude's "MCP server "x" failed to start", or "2 MCP
+    /// servers failed to start" naming both) become those servers' statuses, anything else a
+    /// warning.
     fn notice(&self, notice: &acp::Notice) -> Vec<AgentEvent> {
         let text = match notice.description.as_deref().filter(|d| !d.is_empty()) {
             Some(description) => format!("{}: {description}", notice.title),
@@ -379,20 +380,25 @@ impl SessionCore {
         let failed = lower.contains("fail")
             || lower.contains("error")
             || matches!(notice.severity, acp::NoticeSeverity::Error);
-        if lower.contains("mcp")
-            && failed
-            && let Some(server) = self
-                .mcp_servers
+        let named: Vec<&String> = if lower.contains("mcp") && failed {
+            self.mcp_servers
                 .iter()
-                .find(|server| mentions(&lower, server))
-        {
-            return vec![AgentEvent::McpServerStatus {
+                .filter(|server| mentions(&lower, server))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if named.is_empty() {
+            return vec![AgentEvent::warning(text)];
+        }
+        named
+            .into_iter()
+            .map(|server| AgentEvent::McpServerStatus {
                 server_name: server.clone(),
                 state: McpServerState::Failed,
-                message: Some(text),
-            }];
-        }
-        vec![AgentEvent::warning(text)]
+                message: Some(text.clone()),
+            })
+            .collect()
     }
 
     pub(crate) fn on_permission(&self, params: Value, responder: v1::Responder<Value>) {
@@ -788,9 +794,11 @@ impl AcpConnection {
     ///
     /// `cancel` covers opening only. Errors while opening name a failing MCP server as
     /// [`AgentError::McpServerFailed`] with `blocks_session` set. An open the agent doesn't
-    /// answer within [`ClientOptions::request_timeout`](super::ClientOptions::request_timeout)
-    /// while it starts MCP servers names the ones it hadn't reported started or failed, as
-    /// [`AgentError::McpServersStalled`], since one of them may be what holds it up.
+    /// answer within [`ClientOptions::open_timeout`](super::ClientOptions::open_timeout) names
+    /// the session's MCP servers it hadn't reported ready or failed by then, as
+    /// [`AgentError::McpServersStalled`]: one left is what holds it up, several may each be.
+    /// Bruk's own server is never named, since the session can't start without it. With every
+    /// server reported, it's a plain [`AgentError::Timeout`].
     pub fn open_session(
         self: &Arc<Self>,
         request: &SessionStartRequest,
@@ -829,9 +837,17 @@ impl AcpConnection {
         }
         let (servers, server_warnings) = content::mcp_servers(&acp_servers, info, &label);
         warnings.extend(server_warnings);
+        // The servers the open may be waiting for. Bruk's own isn't one people could start
+        // without.
+        let bruk_server = request
+            .bruk_mcp_server
+            .as_ref()
+            .map(|server| server.name.as_str());
         let started_servers: Vec<String> = servers
             .iter()
-            .filter_map(|server| server["name"].as_str().map(str::to_owned))
+            .filter_map(|server| server["name"].as_str())
+            .filter(|name| Some(*name) != bruk_server)
+            .map(str::to_owned)
             .collect();
         let mut params = Map::new();
         params.insert("cwd".to_owned(), json!(request.working_dir));
@@ -930,7 +946,7 @@ impl AcpConnection {
             .send(method, Value::Object(params))
             .and_then(|pending| {
                 pending.wait_cancellable(
-                    Some(self.options.request_timeout),
+                    Some(self.options.open_timeout()),
                     Some(cancel),
                     self.options.cancel_grace,
                 )
@@ -997,24 +1013,46 @@ impl AcpConnection {
     }
 
     /// The error for an open the agent didn't answer within `after`: the MCP servers it was given
-    /// that it hadn't reported started or failed, one of which may be what held it up, or a plain
-    /// timeout when there are none.
+    /// that it hadn't reported ready or failed (the one holding it up, or several that each may
+    /// be), or a plain timeout when every server had reported.
     fn open_timed_out(
         &self,
         after: Duration,
         servers: &[String],
-        core: &SessionCore,
+        core: &Arc<SessionCore>,
     ) -> AgentError {
         let after_secs = Some(after.as_secs());
-        let stalled: Vec<String> = {
-            let state = lock(&core.state);
-            servers
-                .iter()
-                .filter(|name| !state.mcp_reported.contains(*name))
-                .cloned()
-                .collect()
-        };
+        // A `session/new` never answered: what the agent reported meanwhile came for a session id
+        // the client never learned. The state is held first, so nothing newer is handled before it.
+        let mut state = lock(&core.state);
+        if core.id.get().is_none()
+            && let Some((session_id, early)) = self.shared.claim_unnamed_session(core)
+        {
+            let _ = core.id.set(session_id);
+            for message in early {
+                match message {
+                    EarlyMessage::Update(params) => core.handle_update(&mut state, &params),
+                    // Nothing will run in a session that didn't open.
+                    EarlyMessage::Permission(_, responder) => {
+                        AcpConnection::respond_permission(*responder, &permission::cancelled());
+                    }
+                }
+            }
+        }
+        let stalled: Vec<String> = servers
+            .iter()
+            .filter(|name| !state.mcp_reported.contains(*name))
+            .cloned()
+            .collect();
+        drop(state);
         if stalled.is_empty() {
+            self.shared.log(
+                LogLevel::Warn,
+                &format!(
+                    "didn't open the session within {} s, with every MCP server reported",
+                    after.as_secs()
+                ),
+            );
             return AgentError::Timeout { after_secs };
         }
         self.shared.log(

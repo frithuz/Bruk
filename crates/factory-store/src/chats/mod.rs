@@ -396,29 +396,69 @@ impl Chats {
         if chat.is_running() || chat.is_archived() {
             return None;
         }
-        let ChatEntry::McpProblem {
-            problem,
-            start_failure: true,
-        } = chat.entries.get(index)?
-        else {
-            return None;
-        };
-        let server = problem.server.clone()?;
-        if chat.mcp_left_out.contains(&server) {
-            return None;
-        }
-        // An earlier turn's server may have started since.
-        if chat.entries[index + 1..]
-            .iter()
-            .any(|entry| matches!(entry, ChatEntry::User { .. }))
-        {
-            return None;
+        let (server, blocking) = offered_server(chat, index)?;
+        let retry = blocking && chat.status == ChatSessionStatus::Failed;
+        // The others that stopped the same turn, which Start Without All of Them leaves out too.
+        let mut others: Vec<String> = Vec::new();
+        if retry {
+            for other in (0..chat.entries.len()).filter(|other| *other != index) {
+                if let Some((name, true)) = offered_server(chat, other)
+                    && name != server
+                    && !others.contains(&name)
+                {
+                    others.push(name);
+                }
+            }
         }
         Some(ChatMcpOffer {
             server,
-            retry: problem.blocking && chat.status == ChatSessionStatus::Failed,
+            retry,
+            others,
         })
     }
+
+    /// Whether the chat's notice at `index` offers Try Again: the error of the chat's latest turn,
+    /// whose agent didn't open the session in time, with nothing after it and no reply running.
+    pub(crate) fn chat_try_again_offer(&self, chat_id: &str, index: usize) -> bool {
+        let Some(chat) = self.chat_sessions.get(chat_id) else {
+            return false;
+        };
+        !chat.is_running()
+            && !chat.is_archived()
+            && chat.status == ChatSessionStatus::Failed
+            && index + 1 == chat.entries.len()
+            && matches!(
+                chat.entries.get(index),
+                Some(ChatEntry::Notice {
+                    try_again: true,
+                    ..
+                })
+            )
+    }
+}
+
+/// The server of the chat's MCP banner at `index`, and whether it stopped its turn: one the agent
+/// couldn't start in the chat's latest turn, which the chat doesn't leave out yet.
+fn offered_server(chat: &ChatSession, index: usize) -> Option<(String, bool)> {
+    let ChatEntry::McpProblem {
+        problem,
+        start_failure: true,
+    } = chat.entries.get(index)?
+    else {
+        return None;
+    };
+    let server = problem.server.clone()?;
+    if chat.mcp_left_out.contains(&server) {
+        return None;
+    }
+    // An earlier turn's server may have started since.
+    if chat.entries[index + 1..]
+        .iter()
+        .any(|entry| matches!(entry, ChatEntry::User { .. }))
+    {
+        return None;
+    }
+    Some((server, problem.blocking))
 }
 
 /// What a chat's banner for an MCP server the agent couldn't start offers: leaving the server
@@ -430,6 +470,9 @@ pub struct ChatMcpOffer {
     /// Otherwise the reply went on without it, and Leave it out keeps later turns from waiting
     /// for it.
     pub retry: bool,
+    /// The other servers that stopped the same turn, which Start Without All of Them leaves out
+    /// with this one. Empty unless `retry`.
+    pub others: Vec<String>,
 }
 
 /// What the banner at `index` of the chat's transcript offers, if anything.
@@ -437,9 +480,24 @@ pub fn chat_mcp_offer(chat_id: &str, index: usize) -> Option<ChatMcpOffer> {
     chats().with(|s| s.chat_mcp_offer(chat_id, index))
 }
 
+/// Whether the notice at `index` of the chat's transcript offers Try Again.
+pub fn chat_try_again_offer(chat_id: &str, index: usize) -> bool {
+    chats().with(|s| s.chat_try_again_offer(chat_id, index))
+}
+
 /// Leaves the server of the chat's MCP banner at `index` out of the chat's turns from now on,
 /// and sends the failed message again when the server stopped it.
 pub fn start_chat_without_mcp_server(chat_id: &str, index: usize) {
+    leave_out_mcp_servers(chat_id, index, false);
+}
+
+/// Leaves the server of the chat's MCP banner at `index` out of the chat's turns from now on,
+/// with every other server that stopped the same turn, and sends the failed message again.
+pub fn start_chat_without_mcp_servers(chat_id: &str, index: usize) {
+    leave_out_mcp_servers(chat_id, index, true);
+}
+
+fn leave_out_mcp_servers(chat_id: &str, index: usize, with_others: bool) {
     let now = current_unix_seconds();
     let mut retry = None;
     update_app_state(|s| {
@@ -449,19 +507,33 @@ pub fn start_chat_without_mcp_server(chat_id: &str, index: usize) {
         let Some(chat) = s.chats.chat_sessions.get_mut(chat_id) else {
             return;
         };
-        chat.mcp_left_out.push(offer.server.clone());
+        let mut servers = vec![offer.server.clone()];
+        if with_others {
+            servers.extend(offer.others.iter().cloned());
+        }
+        for server in &servers {
+            if !chat.mcp_left_out.contains(server) {
+                chat.mcp_left_out.push(server.clone());
+            }
+        }
+        let names = servers
+            .iter()
+            .map(|server| format!("'{server}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
         chat.entries.push(ChatEntry::Notice {
-            text: format!(
-                "This chat starts without MCP server '{}' from now on.",
-                offer.server
-            ),
+            text: if servers.len() == 1 {
+                format!("This chat starts without MCP server {names} from now on.")
+            } else {
+                format!("This chat starts without MCP servers {names} from now on.")
+            },
             tone: ChatNoticeTone::Info,
+            try_again: false,
         });
         s.chats.persist_chat(s.core, chat_id);
         log::info!(
             target: "bruk::chat",
-            "chat.mcp_left_out chat_id={chat_id} server={:?} retry={}",
-            offer.server,
+            "chat.mcp_left_out chat_id={chat_id} servers={servers:?} retry={}",
             offer.retry
         );
         if offer.retry {
@@ -476,6 +548,29 @@ pub fn start_chat_without_mcp_server(chat_id: &str, index: usize) {
                 Ok(request) => retry = Some(request),
                 Err(message) => s.shell.status_message = Some(message),
             }
+        }
+    });
+    if let Some(request) = retry {
+        start_chat_turn(chat_id.to_owned(), request);
+    }
+}
+
+/// Sends the chat's last message again after its agent didn't open the session in time (the Try
+/// Again of the notice at `index`).
+pub fn try_chat_turn_again(chat_id: &str, index: usize) {
+    let now = current_unix_seconds();
+    let mut retry = None;
+    update_app_state(|s| {
+        if !s.chats.chat_try_again_offer(chat_id, index) {
+            return;
+        }
+        log::info!(target: "bruk::chat", "chat.try_again chat_id={chat_id}");
+        match s
+            .chats
+            .retry_last_chat_turn(s.core, s.settings, s.workflows, s.secrets, chat_id, now)
+        {
+            Ok(request) => retry = Some(request),
+            Err(message) => s.shell.status_message = Some(message),
         }
     });
     if let Some(request) = retry {

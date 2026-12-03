@@ -299,9 +299,19 @@ pub struct RunIssueSource {
 /// Decision supplied by the operator to unblock a suspended approval gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateDecision {
-    Approve { note: Option<String> },
-    RequestChanges { note: Option<String> },
+    Approve {
+        note: Option<String>,
+    },
+    RequestChanges {
+        note: Option<String>,
+    },
     Stop,
+    /// At a step waiting for MCP servers its agent couldn't start
+    /// ([`RunnerEvent::McpServersBlocked`]): start it again without these, rather than without
+    /// all of them as `Approve` does. Anywhere else it stops the run, as `Stop` does.
+    StartWithout {
+        servers: Vec<String>,
+    },
 }
 
 #[derive(Default)]
@@ -545,8 +555,9 @@ pub enum RunnerEvent {
     },
     /// The agent of a step running through its module couldn't start MCP servers the step
     /// needs, and the step waits for the user: [`RunControlHandle::resolve_gate`] with `gate_id`
-    /// and `GateDecision::Approve` ("Start without it") starts the step again without them,
-    /// anything else ends it, and Stop ends the run.
+    /// and `GateDecision::Approve` ("Start without all of them") starts the step again without
+    /// them, `GateDecision::StartWithout` without the ones it names, anything else ends it, and
+    /// Stop ends the run.
     McpServersBlocked {
         gate_id: String,
         step_index: usize,
@@ -554,6 +565,22 @@ pub enum RunnerEvent {
         provider: AgentProviderId,
         /// The servers, by name.
         servers: Vec<String>,
+        /// Those of `servers` the agent was still starting when the session gave up opening
+        /// after `open_timeout_secs`, rather than ones it reported failed: one alone is what held
+        /// the session up, and any of several may be.
+        stalled: Vec<String>,
+        open_timeout_secs: Option<u64>,
+    },
+    /// The session of a step running through its module didn't open within `after_secs`,
+    /// though every MCP server it was given had reported, and the step waits for the user:
+    /// [`RunControlHandle::resolve_gate`] with `gate_id` and `GateDecision::Approve` ("Try Again")
+    /// opens it again, anything else fails the step, and Stop ends the run.
+    SessionOpenTimedOut {
+        gate_id: String,
+        step_index: usize,
+        step_title: String,
+        provider: AgentProviderId,
+        after_secs: Option<u64>,
     },
     /// A step that waited for the user carries on.
     StepResumed {
@@ -2176,7 +2203,7 @@ fn execute_approval_gate(
     let decision_label = match &decision {
         GateDecision::Approve { .. } => "approve",
         GateDecision::RequestChanges { .. } => "request_changes",
-        GateDecision::Stop => "stop",
+        GateDecision::Stop | GateDecision::StartWithout { .. } => "stop",
     };
     log::info!(
         "workflow.gate.decided run_id={} gate_id={gate_id} decision={decision_label} wait_ms={duration_ms}",
@@ -2228,7 +2255,8 @@ fn execute_approval_gate(
             });
             Err(RunnerError::Process(reason.to_owned()))
         }
-        GateDecision::Stop => {
+        // Starting without MCP servers answers a step waiting for them, not an approval.
+        GateDecision::Stop | GateDecision::StartWithout { .. } => {
             let _ = cursor.tx.send(RunnerEvent::StepFinished {
                 step_index,
                 status: RunStepStatus::Stopped,
@@ -4041,7 +4069,8 @@ pub fn apply_runner_event_to_view_data(
         | RunnerEvent::SecretProblem { .. }
         | RunnerEvent::McpServerFailed { .. }
         | RunnerEvent::McpServersReady { .. } => {}
-        RunnerEvent::McpServersBlocked { step_index, .. } => {
+        RunnerEvent::McpServersBlocked { step_index, .. }
+        | RunnerEvent::SessionOpenTimedOut { step_index, .. } => {
             view.execution_state = RunExecutionState::Paused;
             if let Some(step) = view.steps.get_mut(*step_index) {
                 step.status = RunStepStatus::Paused;

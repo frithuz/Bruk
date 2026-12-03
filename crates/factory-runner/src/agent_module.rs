@@ -42,7 +42,7 @@ use factory_modules::{
     ChildChange, ChildModels, ChildOutcome, ChildSignal, HostError, HostSession, ModuleHost,
     NoHost, PermissionPrompt, PermissionPrompter, PromptSettled, PromptSubagent, STARTING_AGENTS,
     SessionEnvironment, SessionEventSink, SessionRequest, SubagentChild, SubagentDef,
-    SubagentLauncher, Subagents, TurnError, TurnOutcome, sandbox_mode,
+    SubagentLauncher, Subagents, TurnError, TurnOutcome, open_timed_out_message, sandbox_mode,
     subagents::is_subagent_tool_call, unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretsCache};
@@ -527,6 +527,10 @@ struct StepTranscript<'a> {
     mcp_failures: McpFailureTracker,
     /// Servers the step needs that the agent couldn't start.
     mcp_blocking: Vec<McpProblem>,
+    /// The servers the agent was still starting when the step's session last gave up opening,
+    /// and how long it was given, rather than ones it reported failed.
+    mcp_stalled: Vec<String>,
+    open_timeout_secs: Option<u64>,
     /// What each of the step's subagents' sessions has done so far that its run doesn't show
     /// yet, by child id.
     children: HashMap<String, ChildLog>,
@@ -1109,20 +1113,27 @@ fn run_session(
                     start_failure_reason(Some(message)),
                     *blocks_session,
                 ),
-                // The session didn't open while these were starting: any of them may be what
-                // held it up, so the step can start again without them.
+                // The session didn't open while these were starting: one alone is what held it
+                // up, and any of several may be, so the step can start again without each.
                 HostError::Agent(AgentError::McpServersStalled {
                     server_names,
                     after_secs,
                 }) => {
                     for server in server_names {
+                        let others: Vec<String> = server_names
+                            .iter()
+                            .filter(|other| *other != server)
+                            .cloned()
+                            .collect();
                         transcript.mcp_failure(
                             cursor,
                             server.clone(),
-                            stalled_start_reason(*after_secs),
+                            stalled_start_reason(&others, *after_secs),
                             true,
                         );
                     }
+                    transcript.mcp_stalled.clone_from(server_names);
+                    transcript.open_timeout_secs = *after_secs;
                 }
                 _ => {}
             }
@@ -1248,9 +1259,9 @@ fn drain(
     }
 }
 
-/// A server the step needs didn't start, so the step waits for the user: Start without it
-/// resolves the gate with `Approve` and the step starts again without those servers (`true`);
-/// Stop ends the run.
+/// A server the step needs didn't start, so the step waits for the user, who can start it again
+/// without each server or without all of them (`true`): Start Without All of Them resolves the
+/// gate with `Approve`, Start Without It with `StartWithout` naming the one. Stop ends the run.
 fn wait_to_start_without(
     cursor: &mut ExecutionCursor<'_>,
     transcript: &mut StepTranscript<'_>,
@@ -1261,6 +1272,12 @@ fn wait_to_start_without(
     if servers.is_empty() {
         return false;
     }
+    let stalled: Vec<String> = servers
+        .iter()
+        .filter(|server| transcript.mcp_stalled.contains(server))
+        .cloned()
+        .collect();
+    let open_timeout_secs = transcript.open_timeout_secs.filter(|_| !stalled.is_empty());
     let gate_id = format!("mcp-{}-{step_index}-{waits}", cursor.request.run_id);
     // Open the gate before announcing it: listeners may resolve it as soon as they hear of it.
     cursor.control.open_gate(&gate_id);
@@ -1270,6 +1287,8 @@ fn wait_to_start_without(
         step_title: transcript.step_name.to_owned(),
         provider: transcript.provider.clone(),
         servers: servers.clone(),
+        stalled,
+        open_timeout_secs,
     });
     // As at an approval gate, no decrypted secret waits in memory for the user; the step's
     // environment is resolved again if it starts again.
@@ -1279,31 +1298,85 @@ fn wait_to_start_without(
         cursor.request.run_id
     );
     let decision = cursor.control.wait_for_gate();
-    let start_without =
-        matches!(decision, GateDecision::Approve { .. }) && !cursor.control.is_stopped();
+    let left_out: Vec<String> = match decision {
+        _ if cursor.control.is_stopped() => Vec::new(),
+        GateDecision::Approve { .. } => servers.clone(),
+        GateDecision::StartWithout { servers: chosen } => servers
+            .iter()
+            .filter(|server| chosen.contains(server))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
     log::info!(
-        "workflow.step.mcp_blocked_decided run_id={} step_index={step_index} gate_id={gate_id} start_without={start_without}",
+        "workflow.step.mcp_blocked_decided run_id={} step_index={step_index} gate_id={gate_id} start_without={left_out:?}",
         cursor.request.run_id
     );
-    if !start_without {
+    if left_out.is_empty() {
         return false;
     }
-    transcript.mcp.leave_out(&servers);
+    transcript.mcp.leave_out(&left_out);
     transcript.mcp_blocking.clear();
+    transcript.mcp_stalled.clear();
+    transcript.open_timeout_secs = None;
     let _ = cursor.tx.send(RunnerEvent::StepResumed { step_index });
-    let names = servers
+    let names = left_out
         .iter()
         .map(|name| format!("'{name}'"))
         .collect::<Vec<_>>()
         .join(", ");
     transcript.notice(
         cursor,
-        if servers.len() == 1 {
+        if left_out.len() == 1 {
             format!("Starting the step again without MCP server {names}.")
         } else {
             format!("Starting the step again without MCP servers {names}.")
         },
     );
+    true
+}
+
+/// The step's session didn't open in time though every MCP server had reported, so the step
+/// waits for the user: Try Again resolves the gate with `Approve` and the step opens a new
+/// session (`true`). Anything else leaves the step to fail, and Stop ends the run.
+fn wait_to_try_again(
+    cursor: &mut ExecutionCursor<'_>,
+    transcript: &mut StepTranscript<'_>,
+    waits: u32,
+    after_secs: Option<u64>,
+) -> bool {
+    let step_index = transcript.step_index;
+    let label = transcript.provider.label();
+    transcript.notice(
+        cursor,
+        format!("{}.", open_timed_out_message(&label, after_secs)),
+    );
+    let gate_id = format!("open-{}-{step_index}-{waits}", cursor.request.run_id);
+    // Open the gate before announcing it: listeners may resolve it as soon as they hear of it.
+    cursor.control.open_gate(&gate_id);
+    let _ = cursor.tx.send(RunnerEvent::SessionOpenTimedOut {
+        gate_id: gate_id.clone(),
+        step_index,
+        step_title: transcript.step_name.to_owned(),
+        provider: transcript.provider.clone(),
+        after_secs,
+    });
+    cursor.secrets_cache.clear_and_zeroize();
+    log::info!(
+        "workflow.step.open_timed_out run_id={} step_index={step_index} gate_id={gate_id} after_secs={after_secs:?}",
+        cursor.request.run_id
+    );
+    let decision = cursor.control.wait_for_gate();
+    let again = matches!(decision, GateDecision::Approve { .. }) && !cursor.control.is_stopped();
+    log::info!(
+        "workflow.step.open_timed_out_decided run_id={} step_index={step_index} gate_id={gate_id} try_again={again}",
+        cursor.request.run_id
+    );
+    if !again {
+        return false;
+    }
+    let _ = cursor.tx.send(RunnerEvent::StepResumed { step_index });
+    transcript.notice(cursor, format!("Trying again to open a {label} session."));
     true
 }
 
@@ -1400,6 +1473,8 @@ pub(crate) fn execute_module_step(
         tools: Vec::new(),
         mcp_failures: McpFailureTracker::default(),
         mcp_blocking: Vec::new(),
+        mcp_stalled: Vec::new(),
+        open_timeout_secs: None,
         children: HashMap::new(),
     };
     // Servers the agent can't reach over their transport (Codex and SSE) are problems of the
@@ -1464,12 +1539,28 @@ pub(crate) fn execute_module_step(
             SessionEnd::Turn(Some(Err(err))) => used.add(cursor, &transcript, err.usage.as_deref()),
             _ => {}
         }
-        if transcript.mcp_blocking.is_empty() || cursor.control.is_stopped() {
+        if cursor.control.is_stopped() {
+            break end;
+        }
+        // A session that didn't open in time, with no MCP server to blame, can be tried again.
+        let open_timeout = match &end {
+            SessionEnd::NotOpened(HostError::Agent(AgentError::Timeout { after_secs }))
+                if transcript.mcp_blocking.is_empty() =>
+            {
+                Some(*after_secs)
+            }
+            _ => None,
+        };
+        if transcript.mcp_blocking.is_empty() && open_timeout.is_none() {
             break end;
         }
         // The step's secrets don't wait in memory for the user either.
         drop(resolved.take());
-        if !wait_to_start_without(cursor, &mut transcript, waits) {
+        let again = match open_timeout {
+            Some(after_secs) => wait_to_try_again(cursor, &mut transcript, waits, after_secs),
+            None => wait_to_start_without(cursor, &mut transcript, waits),
+        };
+        if !again {
             break end;
         }
         waits += 1;
@@ -1488,13 +1579,15 @@ pub(crate) fn execute_module_step(
     let label = provider.label();
     let (message_text, failure) = match end {
         SessionEnd::NotOpened(err) if !stopped && transcript.mcp_blocking.is_empty() => {
-            return Err(fail_before_turn(
-                cursor,
-                step_index,
-                started,
-                format!("step '{}' couldn't start {label}: {err}", step.name),
-                &used,
-            ));
+            let reason = match &err {
+                HostError::Agent(AgentError::Timeout { after_secs }) => format!(
+                    "step '{}' couldn't start: {}",
+                    step.name,
+                    open_timed_out_message(&label, *after_secs)
+                ),
+                err => format!("step '{}' couldn't start {label}: {err}", step.name),
+            };
+            return Err(fail_before_turn(cursor, step_index, started, reason, &used));
         }
         SessionEnd::NotOpened(_) | SessionEnd::Blocked | SessionEnd::Turn(None) if stopped => {
             (String::new(), None)

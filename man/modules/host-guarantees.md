@@ -82,9 +82,10 @@ estimated from its price list is one too). Report a server
 that fails to start with `McpServerStatus` (or `AgentError::McpServerFailed`): a server the
 step names, or one with `blocks_session`, stops the step's turn (or keeps it from being
 prompted), as do the servers of an `AgentError::McpServersStalled`, and the step waits for the
-user, who can start it again in a new session without those servers (Start Without It) or stop
-the run. The tokens of every session the step opened
-count toward it.
+user, who can start it again in a new session without each of those servers or without all of
+them (Start Without It) or stop the run. A session that timed out while opening
+(`AgentError::Timeout`) with no server to blame waits for the user to try again (Try Again).
+The tokens of every session the step opened count toward it.
 
 Chats work the same way, one session per message: a new session for a chat's first message, and
 after that the chat's own session reopened with `resume_session_id` and `replay_history: false`,
@@ -103,4 +104,6 @@ tokens, cost and `cost_is_estimate` from the turn's usage, so report them when
 decide where the chat's transcript starts a new reply or reasoning block. Tool call ids need only
 be unique within a turn: the chat matches a call's updates within the turn that started it.
 An MCP server that stops a chat's turn fails it with a banner offering Start Without It, which
-leaves the server out of that chat's later sessions and sends the message again.
+leaves the server out of that chat's later sessions and sends the message again, and Start
+Without All of Them when several stopped it. A turn whose session timed out while opening, with
+no server to blame, fails with Try Again, which sends the message again.

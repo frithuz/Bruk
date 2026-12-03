@@ -84,12 +84,14 @@ impl ClaudeAgent {
         ClaudeSandbox::new(ctx.host().os == SANDBOX_OS)
     }
 
-    fn client_options(ctx: &ModuleContext) -> ClientOptions {
-        // Claude lists no sign-in methods without terminal auth, and reports a failing MCP server
-        // as a notice only to clients that take them.
+    /// Claude lists no sign-in methods without terminal auth, and reports a failing MCP server as
+    /// a notice only to clients that take them. Opening a session waits out the MCP start timeout
+    /// on the settings page (`MCP_TIMEOUT`), which Claude allows each server.
+    pub(crate) fn client_options(ctx: &ModuleContext) -> ClientOptions {
         ClientOptions::for_host(ctx.host())
             .with_terminal_auth(true)
             .with_session_notices(true)
+            .with_mcp_start_timeout(Duration::from_millis(settings::mcp_timeout_ms(ctx)))
     }
 
     /// Starts the adapter outside any session, with `credentials`, to read or change its login.

@@ -96,8 +96,17 @@ pub struct ClientOptions {
     pub capabilities_meta: Map<String, Value>,
     /// `_meta` on `initialize` itself.
     pub initialize_meta: Map<String, Value>,
-    /// How long `initialize`, opening a session and other setup requests may take.
+    /// How long `initialize`, opening a session and other setup requests may take. Opening a
+    /// session may take longer: see [`open_timeout`](Self::open_timeout).
     pub request_timeout: Duration,
+    /// The longest the agent waits for any one MCP server to start before it carries on without
+    /// it (Claude's `MCP_TIMEOUT`), when the module says. Opening a session then waits at least
+    /// that long plus [`mcp_start_margin`](Self::mcp_start_margin), so a server the agent may
+    /// still be waiting for isn't blamed for holding the session up.
+    pub mcp_start_timeout: Option<Duration>,
+    /// What opening a session allows on top of [`mcp_start_timeout`](Self::mcp_start_timeout)
+    /// for the agent's own start-up and its answer (30 s).
+    pub mcp_start_margin: Duration,
     /// How long to wait for the agent's answer after asking it to cancel something.
     pub cancel_grace: Duration,
     /// How long a turn waits after its answer for a cost the agent hasn't reported yet, when the
@@ -122,6 +131,8 @@ impl ClientOptions {
             capabilities_meta: Map::new(),
             initialize_meta: Map::new(),
             request_timeout: Duration::from_secs(60),
+            mcp_start_timeout: None,
+            mcp_start_margin: Duration::from_secs(30),
             cancel_grace: Duration::from_secs(10),
             usage_grace: Duration::from_secs(1),
             shutdown_grace: Duration::from_secs(2),
@@ -169,6 +180,31 @@ impl ClientOptions {
         self
     }
 
+    /// The longest the agent waits for any one MCP server to start; see
+    /// [`mcp_start_timeout`](Self::mcp_start_timeout).
+    #[must_use]
+    pub fn with_mcp_start_timeout(mut self, timeout: Duration) -> Self {
+        self.mcp_start_timeout = Some(timeout);
+        self
+    }
+
+    #[must_use]
+    pub fn with_mcp_start_margin(mut self, margin: Duration) -> Self {
+        self.mcp_start_margin = margin;
+        self
+    }
+
+    /// How long opening a session may take: [`request_timeout`](Self::request_timeout), or the
+    /// MCP start timeout plus its margin when that is longer (Claude allowed 300 s per server gets
+    /// 330 s).
+    pub fn open_timeout(&self) -> Duration {
+        self.mcp_start_timeout
+            .map_or(self.request_timeout, |start| {
+                self.request_timeout
+                    .max(start.saturating_add(self.mcp_start_margin))
+            })
+    }
+
     #[must_use]
     pub fn with_cancel_grace(mut self, grace: Duration) -> Self {
         self.cancel_grace = grace;
@@ -185,5 +221,28 @@ impl ClientOptions {
     pub fn with_shutdown_grace(mut self, grace: Duration) -> Self {
         self.shutdown_grace = grace;
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_waits_out_the_agents_mcp_start_timeout() {
+        let options = ClientOptions::new("1.0.0");
+        assert_eq!(options.open_timeout(), Duration::from_secs(60));
+        // Claude's 5 s default fits in the minute.
+        let quick = options
+            .clone()
+            .with_mcp_start_timeout(Duration::from_secs(5));
+        assert_eq!(quick.open_timeout(), Duration::from_secs(60));
+        // Allowed 300 s per server, it gets 330 s.
+        let slow = options
+            .clone()
+            .with_mcp_start_timeout(Duration::from_secs(300));
+        assert_eq!(slow.open_timeout(), Duration::from_secs(330));
+        let tight = slow.with_mcp_start_margin(Duration::from_secs(5));
+        assert_eq!(tight.open_timeout(), Duration::from_secs(305));
     }
 }

@@ -839,6 +839,7 @@ fn stop_cancels_the_turn_and_closes_the_session() {
         Some(&ChatEntry::Notice {
             text: "Stopped.".to_owned(),
             tone: ChatNoticeTone::Info,
+            try_again: false,
         })
     );
 }
@@ -1412,11 +1413,11 @@ fn servers_still_starting_when_the_session_gave_up_opening_fail_the_turn_until_l
     let error = error.unwrap();
     assert!(
         error.contains(
-            "MCP server 'slow' (.agents/mcp_config.json) was still starting when the session gave up opening after 60 s"
+            "MCP server 'slow' (.agents/mcp_config.json) may be holding up the session's start: it and 'stuck' were still starting when the session gave up opening after 60 s"
         ),
         "{error}"
     );
-    assert!(error.contains("'stuck'"), "{error}");
+    assert!(error.contains("MCP server 'stuck'"), "{error}");
     assert!(lock(&rec.prompts).is_empty());
     let mut chat = session();
     apply(&mut chat, &events);
@@ -1447,6 +1448,51 @@ fn servers_still_starting_when_the_session_gave_up_opening_fail_the_turn_until_l
     let starts = lock(&rec.starts).clone();
     assert_eq!(starts.len(), 2);
     assert_eq!(server_names(&starts[1]), ["ok"]);
+}
+
+#[test]
+fn a_session_that_doesnt_open_with_no_server_to_blame_offers_to_try_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Here it is."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    // The first open times out with every server reported; the next one opens.
+    let opens = Arc::new(Mutex::new(0_u32));
+    let check: Arc<OpenCheck> = Arc::new(move |_request: &SessionStartRequest| {
+        let mut opens = lock(&opens);
+        *opens += 1;
+        (*opens == 1).then_some(AgentError::Timeout {
+            after_secs: Some(60),
+        })
+    });
+    let (host, rec) = fake_host_opening(temp.path(), caps(), script, Some(check));
+    let req = request(temp.path(), modules(&host));
+    write_mcp(&req, r#"{"mcpServers":{"ok":{"command":"sh"}}}"#);
+
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Failed);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::McpServerFailed(_))),
+        "no MCP server is blamed"
+    );
+    let mut chat = session();
+    apply(&mut chat, &events);
+    assert_eq!(
+        chat.entries.last(),
+        Some(&ChatEntry::Notice {
+            text: "Claude didn't open the session within 60 s.".to_owned(),
+            tone: ChatNoticeTone::Error,
+            try_again: true,
+        })
+    );
+
+    // Try Again sends the message again, and the session opens.
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    assert_eq!(lock(&rec.starts).len(), 2);
 }
 
 #[test]

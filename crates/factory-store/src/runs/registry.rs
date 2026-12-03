@@ -171,8 +171,9 @@ pub(crate) struct PendingGate {
 pub(crate) enum GateKind {
     /// An approval gate step, or the run's budget, which also has an item in the Inbox.
     Review,
-    /// A step whose agent couldn't start MCP servers the step needs.
-    McpServers,
+    /// A step waiting before its session opens: its agent couldn't start MCP servers the step
+    /// needs, or didn't open the session in time.
+    StepStart,
 }
 
 /// What the Inbox item of a gate a run waits at for approval says: an approval gate step's, or

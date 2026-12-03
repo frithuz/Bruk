@@ -35,9 +35,9 @@ pub(crate) struct RunViews {
     pub(crate) workflow_run_selected_step: usize,
     pub(crate) workflow_run_tab: RunDetailTab,
     pub(crate) workflow_run_inspector_visible: bool,
-    /// Steps waiting for the user because their agent couldn't start MCP servers they need,
-    /// by run id.
-    pub(crate) run_mcp_gates: BTreeMap<String, RunMcpGate>,
+    /// Steps waiting for the user before their session opens (their agent couldn't start MCP
+    /// servers they need, or didn't open the session in time), by run id.
+    pub(crate) run_start_gates: BTreeMap<String, RunStartGate>,
 }
 
 /// The signal that holds [`RunViews`]: what reads it draws again when it changes, and only then.
@@ -530,28 +530,46 @@ pub fn edit_active_workflow() {
     });
 }
 
-/// A step of a run waiting for the user because its agent couldn't start MCP servers the step
-/// needs.
+/// A step of a run waiting for the user before its session opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunMcpGate {
+pub struct RunStartGate {
     pub gate_id: String,
     pub step_index: usize,
     pub provider: AgentProviderId,
-    /// The servers, by name.
-    pub servers: Vec<String>,
+    pub why: StartGateReason,
 }
 
-/// The open run's step waiting for the user over its MCP servers, if one is.
-pub fn active_run_mcp_gate() -> Option<RunMcpGate> {
+/// Why a step waits for the user before its session opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartGateReason {
+    /// Its agent couldn't start MCP servers the step needs, by name: the step can start again
+    /// without each, or without all of them. `stalled` are those the agent was still starting
+    /// when the session gave up opening after `open_timeout_secs` (one alone is what held it up,
+    /// and any of several may be), rather than ones it reported failed.
+    McpServers {
+        servers: Vec<String>,
+        stalled: Vec<String>,
+        open_timeout_secs: Option<u64>,
+    },
+    /// Its session didn't open within `after_secs`, though every MCP server had reported: the
+    /// step can try again.
+    OpenTimedOut { after_secs: Option<u64> },
+}
+
+/// The open run's step waiting for the user before its session opens, if one is.
+pub fn active_run_start_gate() -> Option<RunStartGate> {
     run_views().with(|s| {
         let run_id = s.workflow_run_slots.get(&s.active_workflow_run_key)?;
-        s.run_mcp_gates.get(run_id).cloned()
+        s.run_start_gates.get(run_id).cloned()
     })
 }
 
-/// Starts the open run's waiting step again without the MCP servers its agent couldn't start.
-pub fn start_run_step_without_mcp_servers() {
-    let mut gate = None;
+/// Takes the open run's start gate, if it has one, and says in the status bar what answering it
+/// does (`status` gets the gate and gives the message).
+fn take_active_start_gate(
+    status: impl Fn(&RunStartGate) -> Option<String>,
+) -> Option<(String, RunStartGate)> {
+    let mut taken = None;
     batch(|| {
         shell().update(|shell| {
             run_views().update(|run_views| {
@@ -562,24 +580,84 @@ pub fn start_run_step_without_mcp_servers() {
                 else {
                     return;
                 };
-                gate = run_views.run_mcp_gates.remove(&run_id);
-                if let Some(gate) = &gate {
-                    log::info!(
-                        target: "bruk::workflow",
-                        "workflow.run.start_without_mcp run_id={run_id} step_index={} servers={:?}",
-                        gate.step_index,
-                        gate.servers
-                    );
-                    shell.status_message = Some(format!(
-                        "Starting step {} again without {}",
-                        gate.step_index + 1,
-                        gate.servers.join(", ")
-                    ));
-                }
+                let Some(gate) = run_views.run_start_gates.get(&run_id) else {
+                    return;
+                };
+                let Some(message) = status(gate) else {
+                    return;
+                };
+                shell.status_message = Some(message);
+                taken = run_views
+                    .run_start_gates
+                    .remove(&run_id)
+                    .map(|gate| (run_id, gate));
             })
         })
     });
-    if let Some(gate) = gate {
+    taken
+}
+
+/// Starts the open run's waiting step again without every MCP server its agent couldn't start.
+pub fn start_run_step_without_mcp_servers() {
+    let taken = take_active_start_gate(|gate| match &gate.why {
+        StartGateReason::McpServers { servers, .. } => Some(format!(
+            "Starting step {} again without {}",
+            gate.step_index + 1,
+            servers.join(", ")
+        )),
+        StartGateReason::OpenTimedOut { .. } => None,
+    });
+    if let Some((run_id, gate)) = taken {
+        log::info!(
+            target: "bruk::workflow",
+            "workflow.run.start_without_mcp run_id={run_id} step_index={} servers=all",
+            gate.step_index
+        );
+        resolve_runner_gate_by_id(&gate.gate_id, GateDecision::Approve { note: None });
+    }
+}
+
+/// Starts the open run's waiting step again without `server`, one of the MCP servers its agent
+/// couldn't start, and with the others.
+pub fn start_run_step_without_mcp_server(server: &str) {
+    let taken = take_active_start_gate(|gate| match &gate.why {
+        StartGateReason::McpServers { servers, .. } if servers.iter().any(|s| s == server) => {
+            Some(format!(
+                "Starting step {} again without {server}",
+                gate.step_index + 1
+            ))
+        }
+        _ => None,
+    });
+    if let Some((run_id, gate)) = taken {
+        log::info!(
+            target: "bruk::workflow",
+            "workflow.run.start_without_mcp run_id={run_id} step_index={} servers={server:?}",
+            gate.step_index
+        );
+        resolve_runner_gate_by_id(
+            &gate.gate_id,
+            GateDecision::StartWithout {
+                servers: vec![server.to_owned()],
+            },
+        );
+    }
+}
+
+/// Has the open run's step whose session didn't open in time try again.
+pub fn try_run_step_again() {
+    let taken = take_active_start_gate(|gate| match gate.why {
+        StartGateReason::OpenTimedOut { .. } => {
+            Some(format!("Trying step {} again", gate.step_index + 1))
+        }
+        StartGateReason::McpServers { .. } => None,
+    });
+    if let Some((run_id, gate)) = taken {
+        log::info!(
+            target: "bruk::workflow",
+            "workflow.run.try_step_again run_id={run_id} step_index={}",
+            gate.step_index
+        );
         resolve_runner_gate_by_id(&gate.gate_id, GateDecision::Approve { note: None });
     }
 }

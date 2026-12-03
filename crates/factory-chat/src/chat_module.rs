@@ -48,7 +48,7 @@ use factory_modules::{
     ChildChange, ChildModels, ChildOutcome, ChildSignal, HostError, HostSession, ModuleHost,
     NoHost, PermissionPrompt, PermissionPrompter, PromptSettled, PromptSubagent, STARTING_AGENTS,
     SessionEnvironment, SessionEventSink, SessionRequest, SubagentChild, SubagentDef,
-    SubagentLauncher, Subagents, TurnError, TurnOutcome, sandbox_mode,
+    SubagentLauncher, Subagents, TurnError, TurnOutcome, open_timed_out_message, sandbox_mode,
     subagents::is_subagent_tool_call, unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretRedactor};
@@ -577,6 +577,7 @@ impl ChildChatLog {
                 entries.push(ChatEntry::Notice {
                     text: message,
                     tone: ChatNoticeTone::Info,
+                    try_again: false,
                 });
             }
             AgentEvent::McpServerStatus {
@@ -591,6 +592,7 @@ impl ChildChatLog {
                         start_failure_reason(message.as_deref())
                     ),
                     tone: ChatNoticeTone::Error,
+                    try_again: false,
                 });
             }
             // Usage (counted from its report), plans, mode and option changes don't go into its
@@ -742,6 +744,7 @@ impl<'a> TurnTranscript<'a> {
                 entries.push(ChatEntry::Notice {
                     text: message,
                     tone: ChatNoticeTone::Info,
+                    try_again: false,
                 });
                 for entry in entries {
                     self.send(ChatEvent::SubagentEntry {
@@ -1232,16 +1235,22 @@ pub(crate) fn run_module_turn(
                     start_failure_reason(Some(message)),
                     *blocks_session,
                 ),
-                // The session didn't open while these were starting: any of them may be what
-                // held it up, so the chat can send the message again without them.
+                // The session didn't open while these were starting: one alone is what held it
+                // up, and any of several may be, so the chat can send the message again without
+                // each of them, or without all of them.
                 HostError::Agent(AgentError::McpServersStalled {
                     server_names,
                     after_secs,
                 }) => {
                     for server in server_names {
+                        let others: Vec<String> = server_names
+                            .iter()
+                            .filter(|other| *other != server)
+                            .cloned()
+                            .collect();
                         transcript.mcp_failure(
                             server.clone(),
-                            stalled_start_reason(*after_secs),
+                            stalled_start_reason(&others, *after_secs),
                             true,
                         );
                     }
@@ -1250,6 +1259,16 @@ pub(crate) fn run_module_turn(
             }
             if let Some(reason) = transcript.mcp_blocking_reason() {
                 return Ok(failed(&reason));
+            }
+            // Nothing to blame: the chat can try again.
+            if let HostError::Agent(AgentError::Timeout { after_secs }) = &err {
+                let text = format!("{}.", open_timed_out_message(&label, *after_secs));
+                log::warn!(
+                    "chat.turn.open_timed_out provider={} after_secs={after_secs:?}",
+                    provider.as_str()
+                );
+                let _ = tx.send(ChatEvent::OpenTimedOut { text });
+                return Ok((ChatSessionStatus::Failed, None));
             }
             return Ok(failed(
                 &redactor.redact(&format!("Couldn't start {label}: {err}")),

@@ -782,7 +782,7 @@ impl AppState {
                 workflow_run_selected_step,
                 workflow_run_tab: RunDetailTab::Output,
                 workflow_run_inspector_visible: true,
-                run_mcp_gates: BTreeMap::new(),
+                run_start_gates: BTreeMap::new(),
             },
             chats: Chats {
                 chat_sessions,
