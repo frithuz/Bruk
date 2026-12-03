@@ -4982,3 +4982,51 @@ fn a_chats_subagents_show_in_the_chat_and_stay_with_it() {
     app.wait_for("Looked at src/lib.rs.").unwrap();
     assert!(app.screen().shows("First part done."));
 }
+
+// ---- Checking subagent definitions (BRUK-114) --------------------------------------------------
+
+/// Validate in the workflow editor warns about a step's subagent that will run otherwise than its
+/// definition says, and still finds the workflow valid: its own subagents, which it never gets,
+/// and a model the step's agent doesn't offer, which leaves it on the step's.
+#[test]
+fn validating_a_workflow_warns_about_subagents_that_run_otherwise_than_written() {
+    let fake = Fake::ready();
+    fake.state().models = vec![SelectChoice::new("fake-model-9", "Fake Model 9")];
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("lead-repo");
+    init_repo(&repo_dir);
+    write_lead_agents(&repo_dir);
+    std::fs::write(
+        repo_dir.join(".agents/bruk/agents/helper.md"),
+        "---\nname: Helper\ndescription: Does one part of the work.\nmodel: fake-model-1\nsubagents: [lead]\n---\nYou help.\n",
+    )
+    .unwrap();
+    write_delegate_workflow(&repo_dir);
+
+    let mut app = start_with_claude(db_path.clone());
+    wait_until(&mut app, "checking Claude at launch", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+    link_project(&mut app, "lead-repo", &repo_dir);
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for_within("lead-repo · 3 workflows · 0 running", WAIT)
+        .unwrap();
+    app.press("id:wfo-row-delegate").unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+
+    // Claude's models fill in once its check at launch is through.
+    press_until(
+        &mut app,
+        "id:wfe-header-validate",
+        "Valid workflow — 1 steps, ready to run, with 2 warnings.",
+    );
+    let screen = app.screen();
+    assert!(screen.shows(
+        "• Warning: Step 'Lead the work': subagent 'helper' declares subagents of its own (lead), which are ignored: a subagent can't hand work to subagents."
+    ));
+    assert!(screen.shows(
+        "• Warning: Step 'Lead the work': Claude doesn't offer the model 'fake-model-1' that subagent 'helper' asks for, so it runs on its parent's model."
+    ));
+}

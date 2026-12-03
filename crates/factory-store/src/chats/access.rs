@@ -64,7 +64,7 @@ pub enum SignInNeeded {
 
 impl SignInNeeded {
     /// What a check found, when it keeps chats with the agent from being sent to.
-    fn from_check(check: &AgentModuleCheck) -> Option<Self> {
+    pub(crate) fn from_check(check: &AgentModuleCheck) -> Option<Self> {
         match check {
             AgentModuleCheck::SignedOut { .. } => Some(Self::SignedOut),
             AgentModuleCheck::NotInstalled => Some(Self::NotInstalled),

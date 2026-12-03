@@ -6,7 +6,7 @@ How to use Bruk, and how to build on its module API.
 
 | Area | What's in it |
 | --- | --- |
-| [Projects](projects/README.md) | The Bruk folder, cloned and linked projects, [issues and intake](projects/issues.md) |
+| [Projects](projects/README.md) | The Bruk folder, cloned and linked projects, [issues and intake](projects/issues.md), [definitions](projects/definitions.md) |
 | [Agents](agents/README.md) | Adding, installing and signing in to [Claude](agents/anthropic-claude.md), [Codex](agents/openai-codex.md) and [Antigravity](agents/google-antigravity.md); [MCP servers](agents/mcp-servers.md); [subagents](agents/subagents.md); [network access and sandbox escapes](agents/network-and-sandbox.md) |
 | [Chats](chats/README.md) | Conversations with an agent, attachments, frozen chats, [worktrees and changes](chats/worktrees.md) |
 | [Workflows](workflows/README.md) | Agent steps, [module steps](workflows/module-steps.md), [held runs](workflows/held-runs.md) |

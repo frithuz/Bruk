@@ -1,7 +1,8 @@
 # Definitions
 
 A module can add definitions (`definitions`) to every project's catalog: agents, composites,
-workflows and skills, written exactly as a repository writes them under `.agents/bruk/`. They're
+workflows and skills, written exactly as a repository writes them under `.agents/bruk/` (see
+[Definitions](../projects/definitions.md) for the keys each file takes). They're
 data, with no code in them: Bruk reads each one as it reads the same file in a repository, with
 the same checks (unknown keys, step ids, shell steps that take untrusted text), and a module needs
 no capability to add them. A module that only adds definitions needs no agent, and no `init`.

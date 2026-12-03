@@ -29,11 +29,12 @@ first message, and the chat's own session reopened without replaying it after th
 the whole conversation. Turns get the same context as workflow steps: the chat's agent
 instructions and the skills it declares, the repository's `CLAUDE.md` or
 `AGENTS.md` (unless the agent leaves them out), the project's MCP servers and the "Agent and
-steps" secrets. A chat whose agent declares [subagents](../agents/subagents.md) can hand them
-work: each runs in a session of its own with no more access than the chat's, shows in the reply
-as a folded line that opens to what it did and its report, and up to Project Settings'
-**Subagents at once** (or Preferences') run at the same time. The host answers the agent's permission requests from the
-chat's access and the project's network policy; a question that policy leaves to you shows in the
+steps" secrets. The [subagents](../agents/subagents.md) the chat's agent declares don't enter its
+context: it gets a tool to start each, described by the subagent's `description`, and hands them
+work. Each runs in a session of its own with no more access than the chat's, shows in the reply as
+a folded line that opens to what it did and its report, and up to Project Settings' **Subagents at
+once** (or Preferences') run at the same time. The host answers the agent's permission requests
+from the chat's access and the project's network policy; a question that policy leaves to you shows in the
 reply with **Allow Once** and **Deny**, naming the subagent when one of them asks (see
 [Network access and sandbox escapes](../agents/network-and-sandbox.md)).
 Replies stream in as Markdown. Each tool call and each bit of the agent's thinking is a folded

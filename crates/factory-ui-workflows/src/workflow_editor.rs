@@ -780,6 +780,7 @@ fn center_workflow_canvas(ad_hoc_prompt: Signal<String>) -> impl IntoElement {
                     report.is_valid,
                     &report.summary,
                     &report.issues,
+                    &report.warnings,
                 )));
             }
 
@@ -815,21 +816,34 @@ fn center_workflow_canvas(ad_hoc_prompt: Signal<String>) -> impl IntoElement {
         }))
 }
 
-fn validation_banner(is_valid: bool, summary: &str, issues: &[String]) -> impl IntoElement {
+/// The result of Validate: green for a valid workflow, amber for a valid one with warnings (what
+/// runs, but not quite as written), red for one with issues, listing its issues, then its warnings.
+fn validation_banner(
+    is_valid: bool,
+    summary: &str,
+    issues: &[String],
+    warnings: &[String],
+) -> impl IntoElement {
+    let warned = is_valid && !warnings.is_empty();
+    let tone = if !is_valid {
+        palette::destructive_text()
+    } else if warned {
+        palette::warning_text()
+    } else {
+        palette::success_text()
+    };
     let mut card = view()
         .px(px(12.0))
         .py(px(10.0))
         .rounded(px(9.0))
         .border_1()
-        .border_color(if is_valid {
-            palette::success_text()
-        } else {
-            palette::destructive_text()
-        })
-        .bg(if is_valid {
-            palette::status_success_bg()
-        } else {
+        .border_color(tone)
+        .bg(if !is_valid {
             palette::status_error_bg()
+        } else if warned {
+            palette::status_warning_bg()
+        } else {
+            palette::status_success_bg()
         })
         .gap(px(4.0))
         .child(
@@ -844,20 +858,18 @@ fn validation_banner(is_valid: bool, summary: &str, issues: &[String]) -> impl I
                         .flex_row()
                         .items_center()
                         .gap(px(7.0))
-                        .child(if is_valid {
-                            icons::check(palette::success_text()).into_element()
-                        } else {
+                        .child(if !is_valid {
                             icons::alert_circle(palette::destructive_text()).into_element()
+                        } else if warned {
+                            icons::alert_circle(palette::warning_icon()).into_element()
+                        } else {
+                            icons::check(palette::success_text()).into_element()
                         })
                         .child(
                             text(summary.to_owned())
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(if is_valid {
-                                    palette::success_text()
-                                } else {
-                                    palette::destructive_text()
-                                }),
+                                .text_color(tone),
                         ),
                 )
                 .child(
@@ -881,6 +893,14 @@ fn validation_banner(is_valid: bool, summary: &str, issues: &[String]) -> impl I
                 .pl(px(20.0))
                 .text_size(px(11.5))
                 .text_color(palette::text_secondary()),
+        );
+    }
+    for warning in warnings {
+        card = card.child(
+            text(format!("• Warning: {warning}"))
+                .pl(px(20.0))
+                .text_size(px(11.5))
+                .text_color(palette::warning_text()),
         );
     }
 

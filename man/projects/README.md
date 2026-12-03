@@ -30,3 +30,5 @@ offered for a one-time import during setup; the original file is left untouched.
 Set `BRUK_HOME` to use a specific folder and skip setup (handy for development).
 
 - [Issues and intake](issues.md): taking a project's work from an issue tracker.
+- [Definitions](definitions.md): the agents, skills, workflows and composites a project keeps in
+  `.agents/bruk/`, and every key their files take.

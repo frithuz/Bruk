@@ -6,11 +6,12 @@ use factory_types::{
     ExitField, ExitOperator, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween,
 };
 use factory_workflows::{
-    BRUK_WORKFLOWS_SUBDIR, BrukCatalog, DefinitionOrigin, EditorSelection, StepTypeKind,
-    ValidationReport, WorkflowEditorDocument,
+    AgentModels, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, DefinitionOrigin, EditorSelection,
+    StepTypeKind, ValidationReport, WorkflowEditorDocument,
 };
 use nsh_core::prelude::*;
 
+use crate::chats::access::SignInNeeded;
 use crate::project_settings::project_settings;
 use crate::runs::spawn::spawn_real_workflow_run;
 use crate::shell::{ActiveView, shell};
@@ -611,7 +612,8 @@ pub fn validate_workflow_editor() {
                             doc.validate()
                         } else {
                             let catalog = workflows.active_catalog_clone(core);
-                            doc.validate_with_catalog(&catalog)
+                            let models = agent_models(core, &editors.active_workflow_editor_key.0);
+                            doc.validate_with_catalog(&catalog, &models)
                         };
                         // Module steps are checked against the step types of the modules that
                         // are on, once the host has said which those are.
@@ -626,6 +628,32 @@ pub fn validate_workflow_editor() {
             })
         })
     });
+}
+
+/// What Validate checks the models of a step's subagents against (BRUK-114): `project`'s default
+/// agent, for steps that name none, and the models each added agent listed at its last check, but
+/// for an agent that needs signing in, which may list fewer than it offers once signed in.
+fn agent_models(core: &Core, project: &str) -> AgentModels {
+    let default_provider = project_settings().with_untracked(|settings| {
+        settings
+            .project_settings
+            .get(project)
+            .map(|settings| settings.default_provider.clone())
+    });
+    let preferences = &core.preferences;
+    preferences
+        .agent_accounts()
+        .into_iter()
+        .filter(|account| {
+            preferences
+                .agent_modules
+                .last_check(account.provider.as_str())
+                .and_then(SignInNeeded::from_check)
+                .is_none()
+        })
+        .fold(AgentModels::new(default_provider), |models, account| {
+            models.with_offered(account.provider.clone(), &account.available_models)
+        })
 }
 
 pub fn save_workflow_editor() {

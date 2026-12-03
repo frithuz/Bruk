@@ -79,6 +79,14 @@ chat), and each wait a `SubagentWait` entry; later events update the run in plac
 their step's, in the run's view, and with the chat's transcript. A step's progress counts each
 child's tokens and cost as it ends, until the step's own total replaces them.
 
+Subagent definitions are checked (BRUK-114) by `BrukCatalog::subagent_problems`, given the agent
+the parent runs on and the models each agent listed at its last check (`AgentModels`). The
+catalog's `validate_with_models` knows only an agent definition's own `provider:`, so the
+workflow editor's `validate_with_catalog`, which resolves each step's agent as a run does, is
+where a model the step's agent doesn't offer shows; such warnings
+(`ValidationReport::warnings`) leave the workflow valid. A workflow's `max_concurrent_subagents`
+is refused as its file is read, so no workflow in a catalog has one below 1.
+
 Children end before their parent: on Stop the runner or the chat turn closes the children (stops
 them and waits) before it stops its own turn, and closes any still running once its turn is over;
 the host cancels and closes sessions newest first when Bruk quits, since a child always opens after

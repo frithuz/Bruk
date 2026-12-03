@@ -20,7 +20,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fmt, fs,
     path::{Path, PathBuf},
 };
 
@@ -33,8 +33,8 @@ use factory_module_api::{
     definitions::{DefinitionBundle, DefinitionKind, DefinitionSource},
 };
 use factory_types::{
-    AgentProviderId, ExitField, ExitOperator, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween,
-    ProjectSandboxMode, is_retired_provider,
+    AgentProviderId, ClaudeModelOption, ExitField, ExitOperator, LoopExhaustedAction,
+    LoopRepeatMode, LoopWaitBetween, ProjectSandboxMode, ProviderLabel, is_retired_provider,
 };
 
 use crate::shell_safety::{
@@ -144,6 +144,8 @@ pub enum CatalogError {
         "module step '{step}' uses '{uses}', which isn't a module's step type: write it as '<module id>/<step type id>'"
     )]
     InvalidModuleStep { step: String, uses: String },
+    #[error("max_concurrent_subagents must be a whole number of at least 1, not {0}")]
+    SubagentsAtOnce(String),
 }
 
 /// Which layer supplied a definition.
@@ -1088,7 +1090,7 @@ struct WorkflowFile {
     inputs: BTreeMap<String, InputParamDef>,
     #[serde(default)]
     nodes: Vec<WorkflowNodeDef>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_subagents_at_once")]
     max_concurrent_subagents: Option<u32>,
     /// From before the project's MCP file became the only MCP source; still read, and ignored.
     #[serde(default, rename = "mcp_sources")]
@@ -1133,6 +1135,7 @@ impl WorkflowDef {
             parsed.id = parsed.id.trim().to_owned();
         }
         validate_identifier(&parsed.id)?;
+        check_subagents_at_once(parsed.max_concurrent_subagents)?;
         check_step_ids(&parsed.nodes)?;
         check_shell_steps(&parsed.nodes)?;
         check_module_steps(&parsed.nodes)?;
@@ -1173,6 +1176,101 @@ pub struct CatalogDiagnostic {
     pub severity: DiagnosticSeverity,
     pub subject: String,
     pub message: String,
+}
+
+/// The agents steps run on and the models each offers, to check the models subagents ask for
+/// against (BRUK-114): a subagent runs on its parent's agent, and on its parent's model when that
+/// agent doesn't offer the one it asks for.
+#[derive(Debug, Clone, Default)]
+pub struct AgentModels {
+    /// The agent a workflow step runs on when neither it nor its agent definition names one: its
+    /// project's default. `None` leaves such a step's subagents' models unchecked.
+    pub default_provider: Option<AgentProviderId>,
+    /// Each agent's models, as its last check listed them.
+    offered: BTreeMap<AgentProviderId, Vec<ClaudeModelOption>>,
+}
+
+impl AgentModels {
+    /// No models known, with `default_provider` for steps that name no agent.
+    pub fn new(default_provider: Option<AgentProviderId>) -> Self {
+        Self {
+            default_provider,
+            offered: BTreeMap::new(),
+        }
+    }
+
+    /// Adds the models `provider` offers.
+    pub fn with_offered(mut self, provider: AgentProviderId, models: &[ClaudeModelOption]) -> Self {
+        self.offered.insert(provider, models.to_vec());
+        self
+    }
+
+    /// Whether `provider` offers `model`, by its value or its name, as a subagent's session picks
+    /// it. `None` until the agent has listed models: until then a model is unknown, not missing.
+    pub fn offers(&self, provider: &AgentProviderId, model: &str) -> Option<bool> {
+        let models = self
+            .offered
+            .get(provider)
+            .filter(|models| !models.is_empty())?;
+        Some(models.iter().any(|offered| {
+            offered.value.eq_ignore_ascii_case(model)
+                || offered.display_name.eq_ignore_ascii_case(model)
+        }))
+    }
+}
+
+/// Something wrong with one of the subagents an agent declares (BRUK-114).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubagentProblem {
+    /// No agent has its id: a step or chat with the agent that declares it fails.
+    Unknown { subagent: String },
+    /// Its definition doesn't resolve (its `extends` is broken): the same.
+    Unresolved { subagent: String, error: String },
+    /// It declares subagents of its own, which it never gets: there's one level only.
+    DeclaresSubagents { subagent: String, own: Vec<String> },
+    /// It asks for a model the agent it runs on doesn't offer, so it runs on its parent's.
+    ModelNotOffered {
+        subagent: String,
+        model: String,
+        provider: AgentProviderId,
+    },
+}
+
+impl SubagentProblem {
+    /// An error for a subagent that can't run, a warning for one that runs other than it says.
+    pub fn severity(&self) -> DiagnosticSeverity {
+        match self {
+            Self::Unknown { .. } | Self::Unresolved { .. } => DiagnosticSeverity::Error,
+            Self::DeclaresSubagents { .. } | Self::ModelNotOffered { .. } => {
+                DiagnosticSeverity::Warning
+            }
+        }
+    }
+}
+
+impl fmt::Display for SubagentProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown { subagent } => write!(f, "references unknown subagent '{subagent}'"),
+            Self::Unresolved { subagent, error } => {
+                write!(f, "subagent '{subagent}' can't be used: {error}")
+            }
+            Self::DeclaresSubagents { subagent, own } => write!(
+                f,
+                "subagent '{subagent}' declares subagents of its own ({}), which are ignored: a subagent can't hand work to subagents",
+                own.join(", ")
+            ),
+            Self::ModelNotOffered {
+                subagent,
+                model,
+                provider,
+            } => write!(
+                f,
+                "{} doesn't offer the model '{model}' that subagent '{subagent}' asks for, so it runs on its parent's model",
+                provider.label()
+            ),
+        }
+    }
 }
 
 /// The definitions an installed Bruk module contributes (`definitions`), as the module host has
@@ -2091,18 +2189,79 @@ impl BrukCatalog {
         namespaces
     }
 
-    /// Validates all effective agents, composites, and workflows in this catalog.
+    /// What's wrong with the subagents `agent` declares, when it runs on `provider` (`None` when
+    /// that isn't known, which leaves their models unchecked) and that agent offers `models`: one
+    /// no agent has the id of, or whose definition doesn't resolve; one that declares subagents of
+    /// its own, which it never gets; and one that asks for a model the agent doesn't offer.
+    pub fn subagent_problems(
+        &self,
+        agent: &ResolvedAgent,
+        provider: Option<&AgentProviderId>,
+        models: &AgentModels,
+    ) -> Vec<SubagentProblem> {
+        let mut problems = Vec::new();
+        for reference in &agent.subagents {
+            let subagent = reference.clone();
+            let resolved = match self.resolve_agent(reference) {
+                Ok(resolved) => resolved,
+                Err(_) if self.raw_agent(reference).is_none() => {
+                    problems.push(SubagentProblem::Unknown { subagent });
+                    continue;
+                }
+                Err(err) => {
+                    problems.push(SubagentProblem::Unresolved {
+                        subagent,
+                        error: err.to_string(),
+                    });
+                    continue;
+                }
+            };
+            if !resolved.subagents.is_empty() {
+                problems.push(SubagentProblem::DeclaresSubagents {
+                    subagent: subagent.clone(),
+                    own: resolved.subagents.clone(),
+                });
+            }
+            // `inherit` asks for the parent's model, as no model does.
+            let model = resolved
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("inherit"));
+            if let (Some(model), Some(provider)) = (model, provider)
+                && models.offers(provider, model) == Some(false)
+            {
+                problems.push(SubagentProblem::ModelNotOffered {
+                    subagent,
+                    model: model.to_owned(),
+                    provider: provider.clone(),
+                });
+            }
+        }
+        problems
+    }
+
+    /// Validates all effective agents, composites, and workflows in this catalog. Subagents'
+    /// models aren't checked: [`Self::validate_with_models`] does that.
     pub fn validate(&self) -> Vec<CatalogDiagnostic> {
+        self.validate_with_models(&AgentModels::default())
+    }
+
+    /// [`Self::validate`], also warning about the subagents that ask for a model the agent they'd
+    /// run on doesn't offer, by `models`. An agent definition's subagents run on the agent its
+    /// `provider:` names; one that names none runs them on its step's or chat's, which only a
+    /// step knows ([`crate::WorkflowEditorDocument::validate_with_catalog`] checks those).
+    pub fn validate_with_models(&self, models: &AgentModels) -> Vec<CatalogDiagnostic> {
         let mut diagnostics = self.load_diagnostics.clone();
 
         for agent in self.effective_agents() {
             match self.resolve_agent(&agent.canonical_id()) {
                 Ok(resolved) => {
-                    for notice in resolved.notices {
+                    for notice in &resolved.notices {
                         diagnostics.push(CatalogDiagnostic {
                             severity: DiagnosticSeverity::Warning,
                             subject: agent.canonical_id(),
-                            message: notice,
+                            message: notice.clone(),
                         });
                     }
                     for skill_ref in &resolved.skills {
@@ -2114,14 +2273,14 @@ impl BrukCatalog {
                             });
                         }
                     }
-                    for subagent_ref in &resolved.subagents {
-                        if self.raw_agent(subagent_ref).is_none() {
-                            diagnostics.push(CatalogDiagnostic {
-                                severity: DiagnosticSeverity::Error,
-                                subject: agent.canonical_id(),
-                                message: format!("References unknown subagent '{subagent_ref}'"),
-                            });
-                        }
+                    for problem in
+                        self.subagent_problems(&resolved, resolved.provider.as_ref(), models)
+                    {
+                        diagnostics.push(CatalogDiagnostic {
+                            severity: problem.severity(),
+                            subject: agent.canonical_id(),
+                            message: capitalized(&problem.to_string()),
+                        });
                     }
                 }
                 Err(err) => diagnostics.push(CatalogDiagnostic {
@@ -2314,6 +2473,7 @@ impl BrukCatalog {
     ) -> Result<PathBuf, CatalogError> {
         validate_identifier(&workflow.id)?;
         // A file the catalog would refuse to load isn't written.
+        check_subagents_at_once(workflow.max_concurrent_subagents)?;
         check_step_ids(&workflow.nodes)?;
         check_shell_steps(&workflow.nodes)?;
         check_module_steps(&workflow.nodes)?;
@@ -2618,6 +2778,15 @@ fn file_stem_or_empty(path: &Path) -> String {
         .to_owned()
 }
 
+/// `message` with its first letter capitalised, as a diagnostic's message starts.
+fn capitalized(message: &str) -> String {
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 fn title_case_slug(slug: &str) -> String {
     slug.split(['-', '_'])
         .filter(|part| !part.is_empty())
@@ -2664,6 +2833,79 @@ where
         )),
         provider => Ok(provider),
     }
+}
+
+/// Refuses a workflow's `max_concurrent_subagents` of 0. A file's is checked as the file is read
+/// ([`WorkflowDef::parse_yaml`]) rather than wherever a [`WorkflowDef`] is deserialized, so a held
+/// run saved with one before 0 was refused still reads.
+fn check_subagents_at_once(limit: Option<u32>) -> Result<(), CatalogError> {
+    match limit {
+        Some(0) => Err(CatalogError::SubagentsAtOnce("0".to_owned())),
+        _ => Ok(()),
+    }
+}
+
+/// Reads a workflow's `max_concurrent_subagents`, refusing anything but a whole number (`-1`,
+/// `2.5`, `"two"`) with a message saying so, so the file is reported rather than loaded with a
+/// limit that would mean something else. A 0 is refused where a file is read
+/// ([`check_subagents_at_once`]).
+fn deserialize_subagents_at_once<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct SubagentsAtOnce;
+
+    fn refuse<E: serde::de::Error>(value: impl fmt::Display) -> E {
+        E::custom(CatalogError::SubagentsAtOnce(value.to_string()))
+    }
+
+    impl<'de> serde::de::Visitor<'de> for SubagentsAtOnce {
+        type Value = Option<u32>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a whole number of at least 1")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            u32::try_from(value).map(Some).map_err(|_| refuse(value))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            match u64::try_from(value) {
+                Ok(value) => self.visit_u64(value),
+                Err(_) => Err(refuse(value)),
+            }
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+            Err(refuse(value))
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+            Err(refuse(value))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Err(refuse(format_args!("'{value}'")))
+        }
+    }
+
+    deserializer.deserialize_option(SubagentsAtOnce)
 }
 
 fn merge_additive_scalar<T: PartialEq + std::fmt::Debug>(
@@ -4213,5 +4455,236 @@ mod tests {
         .unwrap();
         assert_eq!(unknown_keys, Vec::<String>::new(), "{markdown}");
         assert_eq!(saved.tools.deny, ["Write"]);
+    }
+
+    fn project_with_agents(temp: &TempDir, agents: &[(&str, &str)]) -> BrukCatalog {
+        let dir = temp.path().join(BRUK_CONFIG_DIR).join(BRUK_AGENTS_SUBDIR);
+        fs::create_dir_all(&dir).unwrap();
+        for (id, raw) in agents {
+            fs::write(dir.join(format!("{id}.md")), raw).unwrap();
+        }
+        BrukCatalog::load_for_project(temp.path())
+    }
+
+    fn offered(value: &str, name: &str) -> ClaudeModelOption {
+        ClaudeModelOption {
+            value: value.to_owned(),
+            resolved_model: value.to_owned(),
+            display_name: name.to_owned(),
+            description: String::new(),
+        }
+    }
+
+    /// The severity and message of each of `subject`'s diagnostics.
+    fn diagnostics_of(
+        diagnostics: &[CatalogDiagnostic],
+        subject: &str,
+    ) -> Vec<(DiagnosticSeverity, String)> {
+        diagnostics
+            .iter()
+            .filter(|d| d.subject == subject)
+            .map(|d| (d.severity, d.message.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn subagents_that_cant_run_are_refused_and_those_that_run_otherwise_are_warned_about() {
+        let temp = TempDir::new().unwrap();
+        let catalog = project_with_agents(
+            &temp,
+            &[
+                (
+                    "lead",
+                    "---\nname: Lead\nprovider: codex\nsubagents: [reviewer, scout, echo, ghost, broken]\n---\nLead.\n",
+                ),
+                (
+                    "reviewer",
+                    "---\nname: Reviewer\nmodel: opus\nsubagents: [scout]\n---\nReview.\n",
+                ),
+                ("scout", "---\nname: Scout\nmodel: GPT-5.5\n---\nScout.\n"),
+                ("echo", "---\nname: Echo\nmodel: inherit\n---\nEcho.\n"),
+                (
+                    "broken",
+                    "---\nname: Broken\nextends: missing\n---\nBroken.\n",
+                ),
+            ],
+        );
+        let nested = (
+            DiagnosticSeverity::Warning,
+            "Subagent 'reviewer' declares subagents of its own (scout), which are ignored: a subagent can't hand work to subagents".to_owned(),
+        );
+        let unknown = (
+            DiagnosticSeverity::Error,
+            "References unknown subagent 'ghost'".to_owned(),
+        );
+
+        // Without the agents' models, they aren't checked.
+        let lead = diagnostics_of(&catalog.validate(), "project/lead");
+        let [first, second, third] = lead.as_slice() else {
+            panic!("{lead:?}");
+        };
+        assert_eq!(first, &nested);
+        assert_eq!(second, &unknown);
+        assert_eq!(third.0, DiagnosticSeverity::Error);
+        assert!(
+            third.1.starts_with("Subagent 'broken' can't be used: "),
+            "{}",
+            third.1
+        );
+        // A subagent's own subagents are only a problem when it runs as one.
+        assert_eq!(diagnostics_of(&catalog.validate(), "project/reviewer"), []);
+
+        // Lead runs its subagents on Codex, which offers GPT-5.5 (by its name, in any case) but
+        // not opus; `inherit` asks for Lead's own model.
+        let codex = AgentProviderId::from_static("codex");
+        let models =
+            AgentModels::default().with_offered(codex.clone(), &[offered("codex-1", "gpt-5.5")]);
+        let lead = diagnostics_of(&catalog.validate_with_models(&models), "project/lead");
+        assert!(
+            lead.contains(&nested) && lead.contains(&unknown),
+            "{lead:?}"
+        );
+        assert_eq!(
+            lead[1],
+            (
+                DiagnosticSeverity::Warning,
+                "Codex doesn't offer the model 'opus' that subagent 'reviewer' asks for, so it runs on its parent's model".to_owned(),
+            ),
+            "{lead:?}"
+        );
+        assert_eq!(lead.len(), 4, "{lead:?}");
+
+        // Until an agent has listed its models, a model is unknown, not missing.
+        let unlisted = AgentModels::default().with_offered(codex, &[]);
+        assert_eq!(
+            diagnostics_of(&catalog.validate_with_models(&unlisted), "project/lead").len(),
+            3
+        );
+    }
+
+    #[test]
+    fn subagents_of_an_agent_that_names_no_agent_have_their_models_checked_against_the_one_given() {
+        let temp = TempDir::new().unwrap();
+        let catalog = project_with_agents(
+            &temp,
+            &[
+                (
+                    "lead",
+                    "---\nname: Lead\nsubagents: [reviewer]\n---\nLead.\n",
+                ),
+                (
+                    "reviewer",
+                    "---\nname: Reviewer\nmodel: opus\n---\nReview.\n",
+                ),
+            ],
+        );
+        let lead = catalog.resolve_agent("lead").unwrap();
+        let claude = AgentProviderId::from_static("claude");
+        let codex = AgentProviderId::from_static("codex");
+        let models = AgentModels::default()
+            .with_offered(claude.clone(), &[offered("opus", "Opus 5.5")])
+            .with_offered(codex.clone(), &[offered("gpt-5.5", "GPT-5.5")]);
+
+        // The catalog can't tell which agent a step or chat runs Lead on.
+        assert_eq!(catalog.validate_with_models(&models), []);
+        assert_eq!(catalog.subagent_problems(&lead, None, &models), []);
+        assert_eq!(catalog.subagent_problems(&lead, Some(&claude), &models), []);
+        assert_eq!(
+            catalog.subagent_problems(&lead, Some(&codex), &models),
+            [SubagentProblem::ModelNotOffered {
+                subagent: "reviewer".to_owned(),
+                model: "opus".to_owned(),
+                provider: codex,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_workflow_whose_subagents_at_once_is_not_a_whole_number_of_at_least_1_does_not_load() {
+        for (value, shown) in [
+            ("0", "0"),
+            ("-1", "-1"),
+            ("2.5", "2.5"),
+            ("two", "'two'"),
+            ("\"3\"", "'3'"),
+            ("true", "true"),
+            ("99999999999", "99999999999"),
+        ] {
+            let raw = format!("id: wf\nname: Wf\nmax_concurrent_subagents: {value}\nnodes: []\n");
+            let message = WorkflowDef::parse_yaml("wf", &raw, DefinitionOrigin::BuiltIn, "wf.yaml")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                message.contains(&format!(
+                    "max_concurrent_subagents must be a whole number of at least 1, not {shown}"
+                )),
+                "{value}: {message}"
+            );
+        }
+
+        // A held run saved with a 0 before it was refused still reads.
+        let held: WorkflowDef =
+            serde_json::from_str(r#"{"id":"wf","name":"Wf","max_concurrent_subagents":0}"#)
+                .unwrap();
+        assert_eq!(held.max_concurrent_subagents, Some(0));
+
+        // Left empty, it's left to the project and Preferences, as when it's left out.
+        let empty = WorkflowDef::parse_yaml(
+            "wf",
+            "id: wf\nname: Wf\nmax_concurrent_subagents:\nnodes: []\n",
+            DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        )
+        .unwrap();
+        assert_eq!(empty.max_concurrent_subagents, None);
+
+        // The catalog reports the file, and leaves the workflow out.
+        let temp = TempDir::new().unwrap();
+        let workflows = temp
+            .path()
+            .join(BRUK_CONFIG_DIR)
+            .join(BRUK_WORKFLOWS_SUBDIR);
+        fs::create_dir_all(&workflows).unwrap();
+        fs::write(
+            workflows.join("wf.yaml"),
+            "id: wf\nname: Wf\nmax_concurrent_subagents: 0\nnodes: []\n",
+        )
+        .unwrap();
+        let catalog = BrukCatalog::load_for_project(temp.path());
+        assert!(catalog.resolve_workflow("wf").is_none());
+        assert!(
+            catalog
+                .validate()
+                .iter()
+                .any(|d| d.severity == DiagnosticSeverity::Error
+                    && d.message
+                        .contains("max_concurrent_subagents must be a whole number")),
+            "{:?}",
+            catalog.validate()
+        );
+    }
+
+    #[test]
+    fn a_workflow_with_no_room_for_subagents_is_not_saved() {
+        let temp = TempDir::new().unwrap();
+        let workflow = WorkflowDef {
+            id: "none-at-once".to_owned(),
+            name: "None at once".to_owned(),
+            description: String::new(),
+            draft: false,
+            triggers: WorkflowTriggersDef::default(),
+            inputs: BTreeMap::new(),
+            nodes: Vec::new(),
+            max_concurrent_subagents: Some(0),
+            origin: DefinitionOrigin::BuiltIn,
+        };
+
+        let saved = BrukCatalog::save_project_workflow(temp.path(), &workflow);
+
+        assert!(
+            matches!(saved, Err(CatalogError::SubagentsAtOnce(_))),
+            "{saved:?}"
+        );
+        assert!(!temp.path().join(BRUK_CONFIG_DIR).exists());
     }
 }

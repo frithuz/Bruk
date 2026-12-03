@@ -12,16 +12,16 @@ pub mod workflow_run;
 pub mod workflows_overview;
 
 pub use definitions::{
-    AgentDef, AgentTaskStepDef, AgentToolsPolicy, ApprovalGateStepDef, BRUK_AGENTS_SUBDIR,
-    BRUK_COMPOSITES_SUBDIR, BRUK_CONFIG_DIR, BRUK_MANIFEST_FILE, BRUK_SKILLS_SUBDIR,
-    BRUK_WORKFLOWS_SUBDIR, BUILTIN_NAMESPACE, BrukCatalog, BrukManifest, CatalogDiagnostic,
-    CatalogError, CommentOnIssueStepDef, CompositeDef, CompositeStepDef, ConditionStepDef,
-    DefinitionOrigin, DefinitionRef, DiagnosticSeverity, InputParamDef, LoadedModuleInfo,
-    LoopExitConditionDef, LoopNodeDef, ModuleDecl, ModuleDefinitions, ModuleSource, ModuleStepDef,
-    OpenPullRequestStepDef, PROJECT_NAMESPACE, ResolvedAgent, SetIssueStatusStepDef,
-    ShellCommandStepDef, SkillDef, WorkflowDef, WorkflowNodeDef, WorkflowTriggersDef,
-    check_step_ids, invalid_module_steps, invalid_step_ids, sync_project_workflows_from_catalog,
-    validate_identifier,
+    AgentDef, AgentModels, AgentTaskStepDef, AgentToolsPolicy, ApprovalGateStepDef,
+    BRUK_AGENTS_SUBDIR, BRUK_COMPOSITES_SUBDIR, BRUK_CONFIG_DIR, BRUK_MANIFEST_FILE,
+    BRUK_SKILLS_SUBDIR, BRUK_WORKFLOWS_SUBDIR, BUILTIN_NAMESPACE, BrukCatalog, BrukManifest,
+    CatalogDiagnostic, CatalogError, CommentOnIssueStepDef, CompositeDef, CompositeStepDef,
+    ConditionStepDef, DefinitionOrigin, DefinitionRef, DiagnosticSeverity, InputParamDef,
+    LoadedModuleInfo, LoopExitConditionDef, LoopNodeDef, ModuleDecl, ModuleDefinitions,
+    ModuleSource, ModuleStepDef, OpenPullRequestStepDef, PROJECT_NAMESPACE, ResolvedAgent,
+    SetIssueStatusStepDef, ShellCommandStepDef, SkillDef, SubagentProblem, WorkflowDef,
+    WorkflowNodeDef, WorkflowTriggersDef, check_step_ids, invalid_module_steps, invalid_step_ids,
+    sync_project_workflows_from_catalog, validate_identifier,
 };
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
 pub use run_hold::{

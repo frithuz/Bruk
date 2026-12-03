@@ -11,11 +11,12 @@ use factory_types::{AgentProviderId, ProviderLabel};
 
 use crate::{
     definitions::{
-        AgentDef, AgentTaskStepDef, ApprovalGateStepDef, BrukCatalog, CommentOnIssueStepDef,
-        CompositeDef, CompositeStepDef, ConditionStepDef, DefinitionOrigin, LoopExitConditionDef,
-        LoopNodeDef, ModuleStepDef, OpenPullRequestStepDef, SetIssueStatusStepDef,
-        ShellCommandStepDef, WorkflowDef, WorkflowNodeDef, WorkflowTriggersDef,
-        invalid_module_steps, invalid_step_ids,
+        AgentDef, AgentModels, AgentTaskStepDef, ApprovalGateStepDef, BrukCatalog, CatalogError,
+        CommentOnIssueStepDef, CompositeDef, CompositeStepDef, ConditionStepDef, DefinitionOrigin,
+        DiagnosticSeverity, LoopExitConditionDef, LoopNodeDef, ModuleStepDef,
+        OpenPullRequestStepDef, ResolvedAgent, SetIssueStatusStepDef, ShellCommandStepDef,
+        SubagentProblem, WorkflowDef, WorkflowNodeDef, WorkflowTriggersDef, invalid_module_steps,
+        invalid_step_ids,
     },
     shell_safety::{ShellStepProblem, shell_step_problems, shell_step_problems_with_catalog},
     workflows_overview::{
@@ -454,7 +455,12 @@ pub struct EditorRevision {
 pub struct ValidationReport {
     pub is_valid: bool,
     pub summary: String,
+    /// What keeps the workflow from running as it is.
     pub issues: Vec<String>,
+    /// What lets it run, but not quite as written: a subagent's own subagents, which it never
+    /// gets, or a model its agent doesn't offer (BRUK-114).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl ValidationReport {
@@ -467,13 +473,30 @@ impl ValidationReport {
         }
         if !self.issues.is_empty() {
             self.is_valid = false;
-            self.summary = format!(
-                "Found {} validation issue{}.",
-                self.issues.len(),
-                if self.issues.len() == 1 { "" } else { "s" }
-            );
+            self.summary = invalid_summary(self.issues.len(), self.warnings.len());
         }
     }
+}
+
+/// The summary of a report that found `issues` issues, at least one, and `warnings` warnings.
+fn invalid_summary(issues: usize, warnings: usize) -> String {
+    let found = format!(
+        "Found {issues} validation issue{}",
+        if issues == 1 { "" } else { "s" }
+    );
+    match warnings {
+        0 => format!("{found}."),
+        n => format!("{found} and {n} warning{}.", if n == 1 { "" } else { "s" }),
+    }
+}
+
+/// `summary`, a valid workflow's, saying it has `warnings` warnings.
+fn valid_summary_with_warnings(summary: &str, warnings: usize) -> String {
+    format!(
+        "{}, with {warnings} warning{}.",
+        summary.trim_end_matches('.'),
+        if warnings == 1 { "" } else { "s" }
+    )
 }
 
 /// Complete editable workflow document backing the Visual Workflow Editor page.
@@ -1331,6 +1354,13 @@ impl WorkflowEditorDocument {
             }
         }
         let workflow = self.to_workflow_def();
+        // The editor keeps the limit it was opened with, which a file can't make 0.
+        if workflow.max_concurrent_subagents == Some(0) {
+            issues.push(format!(
+                "The workflow's {}.",
+                CatalogError::SubagentsAtOnce("0".to_owned())
+            ));
+        }
         issues.extend(invalid_step_ids(&workflow.nodes).into_iter().map(|id| {
             format!("Step id '{id}' can only use lowercase letters, digits, '-' and '_'.")
         }));
@@ -1359,17 +1389,14 @@ impl WorkflowEditorDocument {
                 format!("Valid workflow — {steps} steps, ready to run.")
             }
         } else {
-            format!(
-                "Found {} validation issue{}.",
-                issues.len(),
-                if issues.len() == 1 { "" } else { "s" }
-            )
+            invalid_summary(issues.len(), 0)
         };
 
         ValidationReport {
             is_valid,
             summary,
             issues,
+            warnings: Vec::new(),
         }
     }
 
@@ -1810,19 +1837,48 @@ impl WorkflowEditorDocument {
         }
     }
 
-    /// Runs structural editor validation plus catalog reference checks for agents, skills, and composites.
-    pub fn validate_with_catalog(&self, catalog: &BrukCatalog) -> ValidationReport {
+    /// Runs structural editor validation plus catalog reference checks for agents, skills, and
+    /// composites, and checks the subagents each step's agent declares (BRUK-114): one the catalog
+    /// doesn't have is an issue, and one that declares subagents of its own, or asks for a model
+    /// `models` says the step's agent doesn't offer, a warning.
+    pub fn validate_with_catalog(
+        &self,
+        catalog: &BrukCatalog,
+        models: &AgentModels,
+    ) -> ValidationReport {
         let mut report = self.validate();
+        let workflow = self.to_workflow_def();
+        let mut warnings = Vec::new();
         for node in &self.nodes {
             let steps: &[EditorStep] = match node {
                 EditorNode::Step(s) => std::slice::from_ref(s),
                 EditorNode::Loop(lp) => &lp.steps,
             };
             for step in steps {
-                if let Some(agent_ref) = step.agent_ref.as_deref()
-                    && let Err(err) = catalog.resolve_agent(agent_ref)
-                {
-                    report.issues.push(format!("Step '{}': {err}", step.name));
+                if let Some(agent_ref) = step.agent_ref.as_deref() {
+                    match catalog.resolve_agent(agent_ref) {
+                        Ok(agent) => {
+                            let provider = step_agent_provider(&workflow, &step.id, &agent, models);
+                            for problem in
+                                catalog.subagent_problems(&agent, provider.as_ref(), models)
+                            {
+                                let message = match &problem {
+                                    SubagentProblem::Unknown { .. } => {
+                                        format!("Step '{}' {problem}.", step.name)
+                                    }
+                                    _ => format!("Step '{}': {problem}.", step.name),
+                                };
+                                let list = match problem.severity() {
+                                    DiagnosticSeverity::Error => &mut report.issues,
+                                    DiagnosticSeverity::Warning => &mut warnings,
+                                };
+                                if !list.contains(&message) {
+                                    list.push(message);
+                                }
+                            }
+                        }
+                        Err(err) => report.issues.push(format!("Step '{}': {err}", step.name)),
+                    }
                 }
                 for skill_ref in &step.skills {
                     if catalog.resolve_skill(skill_ref).is_none() {
@@ -1851,15 +1907,30 @@ impl WorkflowEditorDocument {
             }
         }
         report.is_valid = report.issues.is_empty();
+        report.warnings = warnings;
         if !report.is_valid {
-            report.summary = format!(
-                "Found {} validation issue{}.",
-                report.issues.len(),
-                if report.issues.len() == 1 { "" } else { "s" }
-            );
+            report.summary = invalid_summary(report.issues.len(), report.warnings.len());
+        } else if !report.warnings.is_empty() {
+            report.summary = valid_summary_with_warnings(&report.summary, report.warnings.len());
         }
         report
     }
+}
+
+/// The agent the step `step_id` of `workflow` runs on, and so its subagents: the step's own, else
+/// its agent definition's (`agent`), else the project's default (`models`), when there is one.
+fn step_agent_provider(
+    workflow: &WorkflowDef,
+    step_id: &str,
+    agent: &ResolvedAgent,
+    models: &AgentModels,
+) -> Option<AgentProviderId> {
+    let own = match find_workflow_node(&workflow.nodes, step_id) {
+        Some(WorkflowNodeDef::AgentTask(step)) => step.provider.clone(),
+        _ => None,
+    };
+    own.or_else(|| agent.provider.clone())
+        .or_else(|| models.default_provider.clone())
 }
 
 /// A shell step problem as a sentence in the validation report.
@@ -2523,7 +2594,11 @@ mod tests {
               command instead."
             ]
         );
-        assert_eq!(doc.validate_with_catalog(&catalog).issues, report.issues);
+        assert_eq!(
+            doc.validate_with_catalog(&catalog, &AgentModels::default())
+                .issues,
+            report.issues
+        );
     }
 
     #[test]
@@ -2543,7 +2618,11 @@ mod tests {
             report.issues,
             ["Step id 'a/../../x' can only use lowercase letters, digits, '-' and '_'."]
         );
-        assert_eq!(doc.validate_with_catalog(&catalog).issues, report.issues);
+        assert_eq!(
+            doc.validate_with_catalog(&catalog, &AgentModels::default())
+                .issues,
+            report.issues
+        );
     }
 
     #[test]
@@ -2561,7 +2640,7 @@ mod tests {
         let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
 
         assert!(doc.validate().is_valid, "{:?}", doc.validate().issues);
-        let report = doc.validate_with_catalog(&catalog);
+        let report = doc.validate_with_catalog(&catalog, &AgentModels::default());
         assert!(!report.is_valid);
         assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
         assert!(
@@ -2726,7 +2805,7 @@ mod tests {
             Some("Module · Review Kit")
         );
 
-        let report = doc.validate_with_catalog(&catalog);
+        let report = doc.validate_with_catalog(&catalog, &AgentModels::default());
         assert!(report.is_valid, "{:?}", report.issues);
         let saved = doc.to_workflow_def();
         let WorkflowNodeDef::AgentTask(task) = &saved.nodes[0] else {
@@ -2740,7 +2819,8 @@ mod tests {
         assert_eq!(uses.uses, "two-model-review");
 
         // Without the module, the workflow names an agent and a composite that aren't there.
-        let report = doc.validate_with_catalog(&BrukCatalog::builtin_only());
+        let report =
+            doc.validate_with_catalog(&BrukCatalog::builtin_only(), &AgentModels::default());
         assert_eq!(report.issues.len(), 2, "{:?}", report.issues);
     }
 
@@ -2939,5 +3019,127 @@ mod tests {
         assert_eq!(doc.workflow_name, "Release prep");
         assert!(!doc.has_unsaved_changes);
         assert!(doc.total_step_count() >= 4);
+    }
+
+    fn agent_step(id: &str, name: &str, provider: Option<&'static str>) -> WorkflowNodeDef {
+        WorkflowNodeDef::AgentTask(AgentTaskStepDef {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            agent: Some(id.split('_').next().unwrap().to_owned()),
+            provider: provider.map(AgentProviderId::from_static),
+            model: None,
+            skills: Vec::new(),
+            prompt: "Do it.".to_owned(),
+            inputs: BTreeMap::new(),
+            outputs: Vec::new(),
+            mcp: Vec::new(),
+        })
+    }
+
+    fn offered(value: &str, name: &str) -> factory_types::ClaudeModelOption {
+        factory_types::ClaudeModelOption {
+            value: value.to_owned(),
+            resolved_model: value.to_owned(),
+            display_name: name.to_owned(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn validation_checks_the_subagents_of_each_steps_agent_on_the_agent_the_step_runs_on() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let agents = temp
+            .path()
+            .join(crate::BRUK_CONFIG_DIR)
+            .join(crate::BRUK_AGENTS_SUBDIR);
+        std::fs::create_dir_all(&agents).unwrap();
+        for (id, raw) in [
+            (
+                "lead",
+                "---\nname: Lead\nsubagents: [reviewer, scout]\n---\nLead.\n",
+            ),
+            (
+                "reviewer",
+                "---\nname: Reviewer\nmodel: opus\nsubagents: [scout]\n---\nReview.\n",
+            ),
+            ("scout", "---\nname: Scout\nmodel: inherit\n---\nScout.\n"),
+            ("solo", "---\nname: Solo\nsubagents: [ghost]\n---\nSolo.\n"),
+        ] {
+            std::fs::write(agents.join(format!("{id}.md")), raw).unwrap();
+        }
+        let catalog = BrukCatalog::load_for_project(temp.path());
+        let claude = AgentProviderId::from_static("claude");
+        let codex = AgentProviderId::from_static("codex");
+        // Claude, the project's default, offers opus; Codex doesn't.
+        let models = AgentModels::new(Some(claude.clone()))
+            .with_offered(claude, &[offered("opus", "Opus 5.5")])
+            .with_offered(codex, &[offered("gpt-5.5", "GPT-5.5")]);
+        let original = shell_workflow(vec![
+            agent_step("lead_on_codex", "Lead on Codex", Some("codex")),
+            agent_step("lead_by_default", "Lead by default", None),
+            agent_step("solo", "Solo", Some("claude")),
+        ]);
+        let mut doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+
+        let nested = |step: &str| {
+            format!(
+                "Step '{step}': subagent 'reviewer' declares subagents of its own (scout), which are ignored: a subagent can't hand work to subagents."
+            )
+        };
+        let report = doc.validate_with_catalog(&catalog, &models);
+        assert_eq!(
+            report.issues,
+            ["Step 'Solo' references unknown subagent 'ghost'."]
+        );
+        assert_eq!(
+            report.warnings,
+            [
+                nested("Lead on Codex"),
+                "Step 'Lead on Codex': Codex doesn't offer the model 'opus' that subagent 'reviewer' asks for, so it runs on its parent's model.".to_owned(),
+                nested("Lead by default"),
+            ]
+        );
+        assert!(!report.is_valid);
+        assert_eq!(report.summary, "Found 1 validation issue and 3 warnings.");
+
+        // Warnings alone leave the workflow valid.
+        assert!(doc.remove_step("solo"));
+        let report = doc.validate_with_catalog(&catalog, &models);
+        assert!(report.is_valid, "{:?}", report.issues);
+        assert_eq!(report.warnings.len(), 3);
+        assert_eq!(
+            report.summary,
+            "Valid workflow — 2 steps, ready to run, with 3 warnings."
+        );
+
+        // Without the agents' models, only the subagents' own subagents are warned about.
+        let report = doc.validate_with_catalog(&catalog, &AgentModels::default());
+        assert_eq!(
+            report.warnings,
+            [nested("Lead on Codex"), nested("Lead by default")]
+        );
+    }
+
+    #[test]
+    fn validation_reports_a_workflow_with_no_room_for_subagents() {
+        let catalog = BrukCatalog::builtin_only();
+        let mut original =
+            shell_workflow(vec![WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+                id: "run".to_owned(),
+                name: "Run".to_owned(),
+                command: "cargo test".to_owned(),
+                env: BTreeMap::new(),
+            })]);
+        original.max_concurrent_subagents = Some(0);
+        let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+
+        let report = doc.validate();
+
+        assert_eq!(
+            report.issues,
+            [
+                "The workflow's max_concurrent_subagents must be a whole number of at least 1, not 0."
+            ]
+        );
     }
 }

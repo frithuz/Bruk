@@ -12,8 +12,10 @@ subagents: [reviewer, test-writer]
 ---
 ```
 
-`subagents:` names other agents by id, as a step's `agent:` does. Each subagent's `description`
-is what tells the agent that starts it what it's for, so give each one a description.
+`subagents:` names other agents by id, as a step's `agent:` does (see
+[Definitions](../projects/definitions.md) for the rest of an agent's file). Each subagent's
+`description` is what tells the agent that starts it what it's for, so give each one a
+description. A subagent's own `provider:` doesn't apply: it runs on its parent's agent.
 
 ## Handing out work
 
@@ -30,8 +32,10 @@ Bruk's own, named `bruk`, and nobody is asked about their calls.
 - **The agent and working directory of its step or chat:** the run's worktree, the chat's
   worktree or the project's checkout, with the project's variables and its "Agent and steps"
   secrets.
-- **Its own definition:** its instructions and skills, its tool lists, its `mcp:` list (chosen as
-  a step's are), whether it reads the repository's `CLAUDE.md` or `AGENTS.md`, and its effort.
+- **Its own definition:** its instructions and skills, its `mcp:` list (chosen as a step's are),
+  whether it reads the repository's `CLAUDE.md` or `AGENTS.md`, and its effort.
+- **Its own tool lists,** `tools.allow` and `tools.deny`, not those of the agent that starts it.
+  Bruk holds it to them as it holds a step's agent, whichever agent it runs on.
 - **Its model** when the agent offers it. Otherwise it runs on the step's or chat's model, and
   the step's transcript or the chat says so.
 - **The step's sandbox mode or the chat's access,** or its own when that's narrower, never a wider
@@ -77,8 +81,9 @@ tool lists them as still running. The limit is the most specific of these that i
    **Default**, which follows Preferences);
 3. Preferences › General › **Subagents at once**, 4 unless you change it.
 
-It's kept between 1 and 16. A chat has no workflow, so it takes the project's setting, or
-Preferences' when the project sets none.
+It's kept between 1 and 16. A workflow's own has to be a whole number of at least 1 (see
+[Checks](#checks)). A chat has no workflow, so it takes the project's setting, or Preferences'
+when the project sets none.
 
 ```yaml
 id: review
@@ -108,9 +113,29 @@ nodes:
   when the step's agent finishes, or when the chat's reply ends, is stopped. Quitting Bruk ends
   subagents before the agents that started them.
 
+## Checks
+
+Validate in the workflow editor checks the subagents each agent step's agent declares, on the
+agent that step runs on:
+
+- **A subagent Bruk can't find** is an issue: a step or chat whose agent declares it fails before
+  the agent starts.
+- **A subagent that declares subagents of its own** gets a warning that they're ignored. There's
+  one level only, so it never gets their tools; an agent's `subagents:` count only when it runs a
+  step or chat itself.
+- **A subagent that asks for a model its agent doesn't offer** gets a warning, since it would run
+  on the step's model. Validate checks it against the models the step's agent listed at its last
+  check, so an agent that hasn't listed any yet, or needs signing in, isn't checked.
+
+Warnings show in amber after any issues, and a workflow with warnings only is valid and runs.
+
+A workflow file whose `max_concurrent_subagents` isn't a whole number of at least 1 (`0`, `-1`,
+`2.5`, `two`) is refused: like a file with a key Bruk doesn't know, it doesn't load.
+
 ## The agents' own subagents
 
 Claude, Codex and Antigravity each have subagents of their own. Bruk turns them off in every step
 and chat, so an agent hands work only to the subagents its Bruk agent declares, held to their
-definitions: Claude's `Agent` tool (and `Workflow`, `ListAgents` and `SendMessage`), Codex's
-agent roles and collaboration tools, and Antigravity's subagents and workflows.
+definitions: Claude's `Agent` tool (formerly `Task`, with `Workflow`, `ListAgents` and
+`SendMessage`), Codex's agent roles and collaboration tools, and Antigravity's subagents and
+workflows.

@@ -11,8 +11,9 @@
 //! the question ([`ChatSession::permission_prompts`]) with Allow Once and Deny.
 //!
 //! Turns get the same context as workflow steps (see [`crate::step_context`]): only the chosen
-//! agent and the skills and subagents it declares enter the agent's context, next to the
-//! repository's checked-in instructions.
+//! agent and the skills it declares enter the agent's context, next to the repository's
+//! checked-in instructions. The subagents it declares don't: the turn's session gets a tool to
+//! start each, from Bruk's own MCP server, and each runs in a session of its own (`chat_module`).
 //!
 //! A chat works either in the project checkout or in its own git worktree (a new branch from
 //! `HEAD`, created before the first turn and kept for the chat's life).

@@ -101,7 +101,7 @@ The [manual](man/README.md) covers each of these in depth.
 
 | Topic | Covers |
 | --- | --- |
-| [Projects](man/projects/README.md) | The Bruk folder, projects, issues and intake |
+| [Projects](man/projects/README.md) | The Bruk folder, projects, issues and intake, and the definitions a project keeps |
 | [Agents](man/agents/README.md) | Installing and signing in to agents, MCP servers, network access and sandbox escapes |
 | [Chats](man/chats/README.md) | Conversations, attachments, worktrees and changes |
 | [Workflows](man/workflows/README.md) | Agent and module steps, held runs |
