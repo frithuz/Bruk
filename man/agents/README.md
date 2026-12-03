@@ -9,6 +9,7 @@ doesn't need Claude Code).
 - [Codex](openai-codex.md)
 - [Antigravity](google-antigravity.md)
 - [MCP servers](mcp-servers.md): the tools agents get from the repository's MCP file.
+- [Subagents](subagents.md): the agents a step's agent can hand work to, and how many run at once.
 - [Network access and sandbox escapes](network-and-sandbox.md): what an agent may do beyond its
   sandbox, and who decides.
 

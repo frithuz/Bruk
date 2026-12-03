@@ -1586,8 +1586,8 @@ impl WorkflowEditorDocument {
     /// that file.
     ///
     /// A document opened from a workflow keeps what the editor doesn't edit (its inputs, intake
-    /// labels and id, and each step's settings the editor doesn't show), and writes back steps
-    /// that weren't touched exactly as they were.
+    /// labels, id and subagents at once, and each step's settings the editor doesn't show), and
+    /// writes back steps that weren't touched exactly as they were.
     pub fn to_workflow_def(&self) -> WorkflowDef {
         let loaded = self.loaded_from.as_deref();
         let id = match loaded {
@@ -1609,11 +1609,12 @@ impl WorkflowEditorDocument {
                 None => editor_node_to_workflow_node(node),
             })
             .collect();
-        let (issue_labels, inputs) = loaded
+        let (issue_labels, inputs, max_concurrent_subagents) = loaded
             .map(|loaded| {
                 (
                     loaded.workflow.triggers.issue_labels.clone(),
                     loaded.workflow.inputs.clone(),
+                    loaded.workflow.max_concurrent_subagents,
                 )
             })
             .unwrap_or_default();
@@ -1629,6 +1630,7 @@ impl WorkflowEditorDocument {
             },
             inputs,
             nodes,
+            max_concurrent_subagents,
             origin: self.origin.clone().unwrap_or_default(),
         }
     }
@@ -2471,6 +2473,7 @@ mod tests {
             triggers: WorkflowTriggersDef::default(),
             inputs: BTreeMap::new(),
             nodes,
+            max_concurrent_subagents: None,
             origin: DefinitionOrigin::BuiltIn,
         }
     }

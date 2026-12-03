@@ -31,6 +31,9 @@
 //!   ([`SessionRequest::with_bruk_tools`]), which its agent calls through Bruk's own MCP server: a
 //!   relay the agent starts ([`McpRelay`]) and a private socket for the session, with a token
 //!   of its own, answered by the tools' handler without asking anyone ([`bruk_mcp`]).
+//! - **Subagents.** [`Subagents`] gives a session the start and wait tools of the subagents its
+//!   Bruk agent declares, and runs each child in a session of its own on the same agent, so many
+//!   at once and the rest queued, ending them before their parent ([`subagents`]).
 //! - **Signing in.** [`ModuleHost::sign_in`] runs each sign-in on a thread of its own, with a
 //!   timeout and a Cancel ([`ModuleHost::cancel_sign_in`]), and gives up on a module that doesn't
 //!   stop, so an abandoned browser or device-code login never keeps an agent signing in until
@@ -97,6 +100,9 @@ mod steps;
 #[cfg(test)]
 mod steps_tests;
 mod storage;
+pub mod subagents;
+#[cfg(test)]
+mod subagents_tests;
 #[cfg(test)]
 mod tests;
 mod views;
@@ -132,6 +138,10 @@ pub use slot::{
     HOST_START_LIMIT, HostStart, HostState, HostWaitError, ModuleHostSlot, STARTING_AGENTS,
 };
 pub use steps::{StepRunRequest, StepTypeInfo};
+pub use subagents::{
+    ChildChange, ChildOutcome, ChildReport, MAX_SUBAGENT_WAIT, SubagentChild, SubagentDef,
+    SubagentLauncher, Subagents,
+};
 pub use views::{ModuleViews, ViewRefreshSink};
 pub use workspace::ReadOnlyCheck;
 

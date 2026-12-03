@@ -2975,6 +2975,24 @@ fn agents_and_limits_tab() -> impl IntoElement {
                         || store::step_project_max_concurrent_runs(-1),
                         || store::step_project_max_concurrent_runs(1),
                     ),
+                ))
+                .child(card_divider())
+                .child(setting_row(
+                    "Subagents at once",
+                    "How many subagents one agent step runs at the same time in this project; more wait their turn. Default follows Preferences, and stepping below 1 goes back to it. A workflow can set its own.",
+                    stepper_control(
+                        match settings.max_concurrent_subagents {
+                            Some(limit) => limit.to_string(),
+                            None => format!(
+                                "Default ({})",
+                                store::preferences().general.max_concurrent_subagents
+                            ),
+                        },
+                        "Decrease project subagents at once",
+                        "Increase project subagents at once",
+                        || store::step_project_max_concurrent_subagents(-1),
+                        || store::step_project_max_concurrent_subagents(1),
+                    ),
                 ));
                 if pending_settings {
                     concurrency_card = concurrency_card

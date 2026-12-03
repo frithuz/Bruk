@@ -32,7 +32,7 @@ use factory_module_api::{
     settings::SettingsMap,
     steps::{StepLogEntry, StepLogLevel},
 };
-use factory_modules::{SessionEnvironment, StepRunRequest};
+use factory_modules::{ChildOutcome, MAX_SUBAGENT_WAIT, SessionEnvironment, StepRunRequest};
 use factory_secrets::{
     CancellationToken, ResolvedSecrets, RunSecretsCache, SecretId, SecretProblem, SecretRedactor,
     SecretResolver, SecretsCache,
@@ -274,6 +274,39 @@ pub struct WorkflowRunRequest {
     /// Where a run that stopped before a step goes on from: its checkout, its place in
     /// `workflow` and what its steps gave. `None` starts the run.
     pub resume: Option<RunResume>,
+    /// How many subagents an agent step runs at once, and how long one wait for them lasts.
+    pub subagents: SubagentSettings,
+}
+
+/// How a run's agent steps run their subagents (BRUK-111).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubagentSettings {
+    /// The project's setting for how many run at once, which the workflow's own
+    /// (`WorkflowDef::max_concurrent_subagents`) overrides; `None` follows Preferences.
+    pub project_limit: Option<u32>,
+    /// Preferences' default, for when neither the workflow nor the project sets one.
+    pub app_limit: u32,
+    /// The longest one call of the wait tool takes: [`MAX_SUBAGENT_WAIT`], which stays the most.
+    /// Tests shorten it.
+    pub wait_limit: Duration,
+}
+
+impl Default for SubagentSettings {
+    fn default() -> Self {
+        Self {
+            project_limit: None,
+            app_limit: factory_config::DEFAULT_SUBAGENTS_AT_ONCE,
+            wait_limit: MAX_SUBAGENT_WAIT,
+        }
+    }
+}
+
+impl SubagentSettings {
+    /// How many run at once for a step of a workflow whose own setting is `workflow`: the most
+    /// specific one that is set wins.
+    pub fn limit_for(&self, workflow: Option<u32>) -> u32 {
+        factory_config::subagents_at_once(workflow, self.project_limit, self.app_limit)
+    }
 }
 
 /// The issue source a run's issue comes from, for the issue steps.
@@ -569,6 +602,22 @@ pub enum RunnerEvent {
         step_index: usize,
         prompt_id: String,
         how: PromptSettled,
+    },
+    /// A subagent the step's agent started has ended (also said in the step's transcript). What
+    /// it used is in the step's `StepFinished` too; this keeps it per subagent.
+    SubagentFinished {
+        step_index: usize,
+        /// Its Bruk agent's id (`reviewer`).
+        subagent_id: String,
+        /// Its name (`Reviewer`).
+        subagent_name: String,
+        /// The child's own id (`reviewer-1`).
+        child_id: String,
+        outcome: ChildOutcome,
+        tokens_used: u64,
+        /// In millionths of a dollar.
+        cost_micros: u64,
+        cost_is_estimate: bool,
     },
     StepFinished {
         step_index: usize,
@@ -3931,7 +3980,8 @@ pub fn apply_runner_event_to_view_data(
         RunnerEvent::McpProblem { .. }
         | RunnerEvent::SecretProblem { .. }
         | RunnerEvent::McpServerFailed { .. }
-        | RunnerEvent::McpServersReady { .. } => {}
+        | RunnerEvent::McpServersReady { .. }
+        | RunnerEvent::SubagentFinished { .. } => {}
         RunnerEvent::McpServersBlocked { step_index, .. } => {
             view.execution_state = RunExecutionState::Paused;
             if let Some(step) = view.steps.get_mut(*step_index) {
@@ -4348,6 +4398,7 @@ mod tests {
                 triggers: WorkflowTriggersDef::default(),
                 inputs: BTreeMap::new(),
                 nodes,
+                max_concurrent_subagents: None,
                 origin: factory_workflows::definitions::DefinitionOrigin::BuiltIn,
             },
             catalog: BrukCatalog::builtin_only(),
@@ -4376,6 +4427,7 @@ mod tests {
             sandbox_network: SandboxNetworkPolicy::default(),
             access: RunAccess::new(),
             resume: None,
+            subagents: SubagentSettings::default(),
         }
     }
 

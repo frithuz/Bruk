@@ -1025,9 +1025,13 @@ impl ModuleHost {
     /// stopping the processes of an agent that can't cancel), without waiting for any of them,
     /// and returns how many it asked. For when Bruk quits: it stops what is left of the agents
     /// next, and [`ModuleHost::shutdown`] then closes the sessions.
+    ///
+    /// Newest first, so a subagent's session, which opens after its parent's, ends before it
+    /// (BRUK-111).
     pub fn cancel_all_sessions(&self) -> usize {
         let sessions: Vec<_> = lock(&self.sessions)
             .iter()
+            .rev()
             .filter_map(Weak::upgrade)
             .collect();
         sessions
@@ -1036,8 +1040,9 @@ impl ModuleHost {
             .count()
     }
 
-    /// Closes every open session, then shuts the modules that are on down in reverse load order.
-    /// Called when Bruk quits, and when the host is dropped. Later calls do nothing.
+    /// Closes every open session, newest first so a subagent's closes before its parent's, then
+    /// shuts the modules that are on down in reverse load order. Called when Bruk quits, and when
+    /// the host is dropped. Later calls do nothing.
     pub fn shutdown(&self) {
         if self.shut_down.swap(true, Ordering::SeqCst) {
             return;
@@ -1046,6 +1051,7 @@ impl ModuleHost {
         self.sign_ins.cancel_all();
         let sessions: Vec<_> = lock(&self.sessions)
             .drain(..)
+            .rev()
             .filter_map(|session| session.upgrade())
             .collect();
         for session in sessions {

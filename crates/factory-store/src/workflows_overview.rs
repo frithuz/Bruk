@@ -561,6 +561,7 @@ pub fn create_overview_workflow(
                     outputs: Vec::new(),
                     mcp: Vec::new(),
                 })],
+                max_concurrent_subagents: None,
                 origin: DefinitionOrigin::BuiltIn,
             };
             match BrukCatalog::save_project_workflow(&project_root, &wf) {
@@ -643,6 +644,7 @@ pub fn create_workflow_from_template(template: WorkflowTemplateKind) {
                                         outputs: Vec::new(),
                                         mcp: Vec::new(),
                                     })],
+                                    max_concurrent_subagents: None,
                                     origin: DefinitionOrigin::BuiltIn,
                                 });
                             let mut candidate = wf.id.clone();

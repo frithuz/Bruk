@@ -3,7 +3,7 @@
 //! Ensures every agent step receives **only** the context required for the action at hand:
 //! - Only the step's resolved agent (with additive `extends` applied)
 //! - Only the skills explicitly referenced by that agent or step
-//! - Only the subagents explicitly declared by that agent
+//! - Only the subagents explicitly declared by that agent, each with what its own session needs
 //! - Only the project's MCP servers the agent and step allow, checked before the session opens,
 //!   less any the agent's tool lists keep it from entirely (a server the agent or step names counts
 //!   as allowed, so only a deny rule keeps one of those out)
@@ -172,15 +172,29 @@ impl<'a> Iterator for TemplatePieces<'a> {
     }
 }
 
-/// One resolved subagent exposed strictly to the step that declared it.
+/// One resolved subagent exposed strictly to the step that declared it, with what a session of
+/// its own needs (BRUK-111): it runs on the step's agent, in the step's working directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentContextSpec {
     pub id: String,
     pub canonical_id: String,
+    /// Its name, for people (`Reviewer`).
+    pub name: String,
+    /// What it's for: its description, or else its name.
     pub description: String,
+    /// Its instructions and its skills'.
     pub prompt: String,
+    /// The model it asks for, which it gets when the step's agent offers it.
     pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub tools: AgentToolsPolicy,
+    /// The step's mode, or the subagent's own when that's narrower: never a wider one.
+    pub sandbox: ProjectSandboxMode,
+    pub include_repo_instructions: bool,
+    /// The MCP servers its `mcp:` list gives it, chosen as a step's are with its own tool lists
+    /// and mode.
+    #[serde(skip)]
+    pub mcp: ResolvedMcpSet,
 }
 
 /// Minimal, self-contained context compiled for a single [`AgentTaskStepDef`].
@@ -371,6 +385,16 @@ pub fn compile_step_context(
             let resolved_sub = catalog
                 .resolve_agent(sub_ref)
                 .map_err(|_| StepContextError::SubagentNotFound(sub_ref.clone()))?;
+            let sub_sandbox = resolved_sub
+                .sandbox
+                .map_or(sandbox, |own| sandbox.narrowest(own));
+            // Its secret problems show up as the child's own failure, should it be started.
+            let (sub_mcp, _) = session_mcp(
+                &mcp_scope,
+                &resolved_sub.mcp,
+                &resolved_sub.tools,
+                sub_sandbox,
+            );
             let mut sub_sections = Vec::new();
             if !resolved_sub.instructions.trim().is_empty() {
                 sub_sections.push(resolved_sub.instructions.trim().to_owned());
@@ -389,6 +413,7 @@ pub fn compile_step_context(
             subagents.push(SubagentContextSpec {
                 id: resolved_sub.id.clone(),
                 canonical_id: resolved_sub.canonical_id,
+                name: resolved_sub.name.clone(),
                 description: if resolved_sub.description.is_empty() {
                     resolved_sub.name.clone()
                 } else {
@@ -396,7 +421,11 @@ pub fn compile_step_context(
                 },
                 prompt: sub_sections.join("\n\n"),
                 model: resolved_sub.model,
+                reasoning_effort: resolved_sub.reasoning_effort,
                 tools: resolved_sub.tools,
+                sandbox: sub_sandbox,
+                include_repo_instructions: resolved_sub.include_repo_instructions,
+                mcp: sub_mcp,
             });
         }
     }
@@ -420,7 +449,38 @@ pub fn compile_step_context(
             allowlist.push(name.to_owned());
         }
     }
-    let mut mcp = resolve_mcp_servers(mcp_scope.project, &allowlist);
+    let (mcp, secret_problems) = session_mcp(&mcp_scope, &allowlist, &tools, sandbox);
+
+    Ok(StepContextBundle {
+        step_id: step.id.clone(),
+        step_name: step.name.clone(),
+        agent: resolved_agent,
+        provider,
+        model,
+        reasoning_effort,
+        sandbox,
+        tools,
+        include_repo_instructions,
+        included_skill_ids,
+        subagents,
+        system_instructions: sections.join("\n\n"),
+        rendered_prompt,
+        mcp,
+        secret_problems,
+    })
+}
+
+/// The MCP servers a session gets from `mcp_scope`: the project's file, narrowed to the servers
+/// `allowlist` (the agent's and step's `mcp:` lists) names when it names any, only the named ones
+/// in read-only mode, and less those `tools` keeps the agent from, each checked against the
+/// session's environment. Also returns the secret problems found on the way.
+fn session_mcp(
+    mcp_scope: &StepMcpScope<'_>,
+    allowlist: &[String],
+    tools: &AgentToolsPolicy,
+    sandbox: ProjectSandboxMode,
+) -> (ResolvedMcpSet, Vec<SecretProblem>) {
+    let mut mcp = resolve_mcp_servers(mcp_scope.project, allowlist);
     mcp.leave_out(mcp_scope.left_out);
     // A read-only step or chat only gets the servers its agent or step names: MCP tools can
     // change things, and not every agent asks before calling one (BRUK-93).
@@ -431,7 +491,7 @@ pub fn compile_step_context(
     // that's how agents that don't name their MCP tools are kept from them (BRUK-92). A server the
     // agent or step names counts as allowed, so only a deny rule keeps it out (BRUK-108). The
     // servers the allow list leaves out are noted for the session to say so.
-    let policy = ToolPolicy::from(&tools).allowing_mcp_servers(&allowlist);
+    let policy = ToolPolicy::from(tools).allowing_mcp_servers(allowlist);
     let (denied, not_allowed): (Vec<String>, Vec<String>) = mcp
         .servers
         .iter()
@@ -460,24 +520,7 @@ pub fn compile_step_context(
     };
     let session_lookup = |key: &str| find(&agent_env, key).or_else(|| find(mcp_scope.env, key));
     preflight_mcp_servers(&mut mcp, &session_lookup);
-
-    Ok(StepContextBundle {
-        step_id: step.id.clone(),
-        step_name: step.name.clone(),
-        agent: resolved_agent,
-        provider,
-        model,
-        reasoning_effort,
-        sandbox,
-        tools,
-        include_repo_instructions,
-        included_skill_ids,
-        subagents,
-        system_instructions: sections.join("\n\n"),
-        rendered_prompt,
-        mcp,
-        secret_problems,
-    })
+    (mcp, secret_problems)
 }
 
 /// Default out-of-repo runtime directory for a workflow run step: `<Bruk folder>/runs/<run-id>/`,
@@ -592,6 +635,75 @@ mod tests {
         assert!(!bundle.system_instructions.contains("Test Verification"));
         assert!(!bundle.system_instructions.contains("thorough code review"));
         assert!(!bundle.system_instructions.contains("isolated git worktree"));
+    }
+
+    #[test]
+    fn each_declared_subagent_gets_what_its_own_session_needs_never_wider_than_the_step() {
+        let temp = TempDir::new().unwrap();
+        let repo = mcp_repo(&temp);
+        let agents = repo.join(BRUK_CONFIG_DIR).join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(
+            agents.join("lead.md"),
+            "---\nname: Lead\nsandbox: workspace_write\nsubagents: [helper, scout]\nmcp: [web]\n---\nLead.\n",
+        )
+        .unwrap();
+        fs::write(
+            agents.join("helper.md"),
+            "---\nname: Helper\ndescription: Helps.\nmodel: haiku\nreasoning_effort: low\nsandbox: read_only\ninclude_repo_instructions: false\ntools:\n  allow: [Read]\nmcp: [proj]\nskills: [minimal-diffs]\n---\nYou help.\n",
+        )
+        .unwrap();
+        fs::write(
+            agents.join("scout.md"),
+            "---\nname: Scout\nsandbox: full_access\n---\nYou scout.\n",
+        )
+        .unwrap();
+        let project = factory_config::mcp::load_project_mcp(&repo);
+        let env = mcp_env();
+        let catalog = BrukCatalog::load_for_project(&repo);
+        let mut step = agent_step(AgentProviderId::from_static("claude"));
+        step.agent = Some("lead".to_owned());
+        let bundle = compile_step_context(
+            &catalog,
+            &step,
+            &TemplateContext::default(),
+            AgentProviderId::from_static("claude"),
+            ProjectSandboxMode::WorkspaceWrite,
+            None,
+            scope(&project, &env),
+        )
+        .unwrap();
+        let [helper, scout] = &bundle.subagents[..] else {
+            panic!("{:?}", bundle.subagents);
+        };
+        assert_eq!(helper.name, "Helper");
+        assert_eq!(helper.description, "Helps.");
+        assert_eq!(helper.model.as_deref(), Some("haiku"));
+        assert_eq!(helper.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(helper.sandbox, ProjectSandboxMode::ReadOnly);
+        assert!(!helper.include_repo_instructions);
+        assert_eq!(helper.tools.allow, ["Read"]);
+        assert!(helper.prompt.starts_with("You help."));
+        assert!(helper.prompt.contains("## Skill: Minimal Diffs"));
+        // Its own `mcp:` list, not the step's.
+        let servers: Vec<&str> = helper
+            .mcp
+            .servers
+            .iter()
+            .map(|s| s.def.name.as_str())
+            .collect();
+        assert_eq!(servers, ["proj"]);
+        let step_servers: Vec<&str> = bundle
+            .mcp
+            .servers
+            .iter()
+            .map(|s| s.def.name.as_str())
+            .collect();
+        assert_eq!(step_servers, ["web"]);
+        // Asked for full access, it gets the step's mode; its description falls back to its name.
+        assert_eq!(scout.sandbox, ProjectSandboxMode::WorkspaceWrite);
+        assert_eq!(scout.description, "Scout");
+        assert!(scout.include_repo_instructions);
     }
 
     fn scope<'a>(

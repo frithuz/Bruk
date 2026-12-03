@@ -369,6 +369,7 @@ fn agent_check_stops_at_a_composite_that_uses_itself() {
                 with: BTreeMap::new(),
             },
         )],
+        max_concurrent_subagents: None,
         origin: Default::default(),
     };
     assert!(!workflow_requires_agent(&workflow, &catalog));
@@ -1120,6 +1121,7 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
                 triggers: WorkflowTriggersDef::default(),
                 inputs: BTreeMap::new(),
                 nodes: Vec::new(),
+                max_concurrent_subagents: None,
                 origin: DefinitionOrigin::BuiltIn,
             },
             before_step: HeldStep {

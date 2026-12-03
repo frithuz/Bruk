@@ -205,6 +205,10 @@ pub struct ProjectSettings {
     #[serde(default = "trusted_authors_only_by_default")]
     pub trusted_authors_only: bool,
     pub max_concurrent_runs: u32,
+    /// How many subagents an agent step runs at once in this project, unless its workflow says
+    /// otherwise; `None` follows Preferences (see [`crate::subagents`]).
+    #[serde(default)]
+    pub max_concurrent_subagents: Option<u32>,
     pub auto_start_matching_work: bool,
     pub add_working_label: bool,
     pub comment_with_run_summary: bool,
@@ -313,6 +317,7 @@ impl ProjectSettings {
             intake_rules: Vec::new(),
             trusted_authors_only: true,
             max_concurrent_runs: 2,
+            max_concurrent_subagents: None,
             auto_start_matching_work: false,
             add_working_label: true,
             comment_with_run_summary: true,
@@ -419,6 +424,7 @@ impl ProjectSettings {
             ],
             trusted_authors_only: true,
             max_concurrent_runs: 2,
+            max_concurrent_subagents: None,
             auto_start_matching_work: true,
             add_working_label: true,
             comment_with_run_summary: true,
@@ -1052,6 +1058,23 @@ mod tests {
         let saved = serde_json::to_value(&loaded).unwrap();
         assert!(saved.get("mcp_servers").is_none());
         assert!(saved.get("approved_mcp_fingerprint").is_none());
+    }
+
+    #[test]
+    fn settings_saved_before_subagents_ran_follow_preferences_for_how_many_run_at_once() {
+        let mut json =
+            serde_json::to_value(ProjectSettings::empty("api", "/tmp/api", "main")).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("max_concurrent_subagents");
+        let loaded: ProjectSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.max_concurrent_subagents, None);
+
+        let mut set = loaded;
+        set.max_concurrent_subagents = Some(2);
+        let again: ProjectSettings =
+            serde_json::from_value(serde_json::to_value(&set).unwrap()).unwrap();
+        assert_eq!(again.max_concurrent_subagents, Some(2));
     }
 
     #[test]

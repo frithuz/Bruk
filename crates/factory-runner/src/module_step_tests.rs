@@ -232,6 +232,7 @@ fn request(
             triggers: WorkflowTriggersDef::default(),
             inputs: BTreeMap::new(),
             nodes,
+            max_concurrent_subagents: None,
             origin: DefinitionOrigin::BuiltIn,
         },
         catalog: BrukCatalog::builtin_only(),
@@ -261,6 +262,7 @@ fn request(
         sandbox_network: SandboxNetworkPolicy::default(),
         access: RunAccess::new(),
         resume: None,
+        subagents: crate::SubagentSettings::default(),
     }
 }
 

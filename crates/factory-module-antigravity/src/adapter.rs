@@ -3,7 +3,6 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use factory_acp::{
-    bruk_mcp,
     client::{
         AcpAdapter, ConfigSetting, ConfigValue, ErrorContext, EventFilter, InputTokens, RpcError,
         SessionOpen, default_config_settings, merge_json,
@@ -118,10 +117,10 @@ impl AcpAdapter for AntigravityAdapter {
         (!source_line).then_some(LogLevel::Debug)
     }
 
-    // Bruk's own MCP server's tools load at once, rather than after the model reads its
-    // instructions from a file.
+    // Its own subagents are off, and Bruk's own MCP server's tools load at once, rather than after
+    // the model reads its instructions from a file.
     fn session_meta(&self, open: &SessionOpen<'_>) -> Map<String, Value> {
-        bruk_mcp::antigravity_meta(open.request)
+        sandbox::session_meta(open.request)
     }
 
     // The server ignores ACP's `systemPrompt`; it appends `_meta.antigravity.systemPrompt.append`

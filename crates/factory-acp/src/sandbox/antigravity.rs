@@ -19,9 +19,35 @@
 //! request carries the server in `_meta.mcp.server`, which [`refine_permission`] passes on
 //! ([`PermissionRequest::mcp_server`]), so the host can allow calls to Bruk's own server
 //! (BRUK-110).
+//!
+//! Its own subagents and workflows are off in every session ([`DISABLED_TOOLS`]), so its agent
+//! hands work only to the subagents Bruk runs (BRUK-111).
 
-use factory_module_api::agent::{PermissionRequest, SandboxMode, ToolKind};
-use serde_json::Value;
+use factory_module_api::agent::{PermissionRequest, SandboxMode, SessionStartRequest, ToolKind};
+use serde_json::{Map, Value, json};
+
+use crate::{bruk_mcp, client::merge_json};
+
+/// The tools every session turns off (`_meta.antigravity.disabledTools`): `invoke_subagent`,
+/// which takes `define_subagent`, `manage_subagents` and `send_message` with it (and its old
+/// alias `start_subagent`, with the built-in browser subagent), and `run_workflow` (BRUK-109).
+pub const DISABLED_TOOLS: &[&str] = &["invoke_subagent", "run_workflow"];
+
+/// `_meta` for a session's every open (`session/new`, `session/load` and `session/resume`): its
+/// own subagents off ([`DISABLED_TOOLS`]), and Bruk's own MCP server's tools loaded at once when
+/// it has the server ([`bruk_mcp::antigravity_meta`]). The server keeps the filter with the
+/// session, and leaving it out on a reopen keeps the stored one, but Bruk sends it every time.
+pub fn session_meta(request: &SessionStartRequest) -> Map<String, Value> {
+    let mut meta = Value::Object(bruk_mcp::antigravity_meta(request));
+    merge_json(
+        &mut meta,
+        json!({ "antigravity": { "disabledTools": DISABLED_TOOLS } }),
+    );
+    match meta {
+        Value::Object(meta) => meta,
+        _ => Map::new(),
+    }
+}
 
 /// `default`: edits and commands ask first.
 pub const MODE_DEFAULT: &str = "default";
@@ -69,6 +95,36 @@ pub fn refine_permission(raw: &Value, request: PermissionRequest) -> PermissionR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_open_turns_its_own_subagents_off_and_loads_bruks_tools_when_it_has_them() {
+        use factory_module_api::{
+            agent::{BRUK_MCP_SERVER, McpServerConfig, McpServerTransport},
+            services::SessionEnvToken,
+        };
+
+        let request =
+            SessionStartRequest::new("/w", SandboxMode::ReadOnly, SessionEnvToken::new("t"));
+        assert_eq!(
+            Value::Object(session_meta(&request)),
+            json!({ "antigravity": { "disabledTools": ["invoke_subagent", "run_workflow"] } })
+        );
+        let with_server = request.with_bruk_mcp_server(McpServerConfig::new(
+            BRUK_MCP_SERVER,
+            McpServerTransport::Stdio {
+                command: "/bin/bruk".into(),
+                args: vec![],
+                env: Default::default(),
+            },
+        ));
+        assert_eq!(
+            Value::Object(session_meta(&with_server)),
+            json!({ "antigravity": {
+                "eagerMcpServers": ["bruk"],
+                "disabledTools": ["invoke_subagent", "run_workflow"],
+            } })
+        );
+    }
 
     #[test]
     fn only_full_access_stops_asking() {

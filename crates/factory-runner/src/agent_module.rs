@@ -6,9 +6,16 @@
 //! the agent again after a refusal ends its turn; the runner turns what comes back into the
 //! step's transcript, usage and outcome. Requests the network policy leaves to people go to the
 //! Inbox ([`RunnerEvent::PermissionRequested`]) while the step's turn waits for the answer.
+//!
+//! A step whose agent declares subagents (BRUK-111) gives its session their start and wait tools
+//! ([`Subagents`]): each child runs in a session of its own on the step's agent, in the step's
+//! working directory with its environment and secrets, built from the subagent's definition
+//! ([`ChildLauncher`]), never in a wider mode than the step's. Its permission questions go to the
+//! Inbox naming it and its parent, what it used counts toward the step, and Stop ends the
+//! children before the step's own turn.
 
 use std::{
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
@@ -19,20 +26,22 @@ use factory_config::mcp::{
 use factory_module_api::{
     AgentProviderId, CancelToken,
     agent::{
-        AgentError, AgentEvent, FileDiff, McpServerState, PromptRequest, StopReason,
-        ToolCallStatus, ToolKind, ToolPolicy, UsageReport,
+        AgentDescriptor, AgentError, AgentEvent, FileDiff, McpServerState, PromptRequest,
+        SessionConfigOption, StopReason, ToolCallStatus, ToolKind, ToolPolicy, UsageReport,
     },
+    settings::SelectChoice,
 };
 use factory_modules::{
-    HostError, HostSession, ModuleHost, NoHost, PermissionPrompt, PermissionPrompter,
-    PromptSettled, STARTING_AGENTS, SessionEnvironment, SessionEventSink, SessionRequest,
-    TurnError, TurnOutcome, sandbox_mode, unreachable_mcp_servers,
+    ChildChange, ChildOutcome, HostError, HostSession, ModuleHost, NoHost, PermissionPrompt,
+    PermissionPrompter, PromptSettled, STARTING_AGENTS, SessionEnvironment, SessionEventSink,
+    SessionRequest, SubagentChild, SubagentDef, SubagentLauncher, Subagents, TurnError,
+    TurnOutcome, sandbox_mode, unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretsCache};
 use factory_types::ProviderLabel;
 use factory_workflows::{
     definitions::AgentTaskStepDef,
-    step_context::{StepContextBundle, TemplateContext},
+    step_context::{StepContextBundle, SubagentContextSpec, TemplateContext},
     workflow_run::{
         AttemptBanner, RunStepStatus, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
         ToolStatusTone,
@@ -79,6 +88,7 @@ fn session_environment(
 
 /// Sends a step's permission questions to the Inbox (through the run's events), and says in the
 /// transcript that the step waits for one.
+#[derive(Clone)]
 struct StepPrompter {
     tx: mpsc::Sender<RunnerEvent>,
     step_index: usize,
@@ -116,6 +126,278 @@ impl PermissionPrompter for StepPrompter {
             how,
         });
     }
+}
+
+/// Sends a subagent's permission questions to the Inbox as the step's are, naming the subagent and
+/// its parent: "Allow Claude's subagent Reviewer (reviewer-1) to reach …?", in step '…'.
+struct ChildPrompter {
+    step: StepPrompter,
+    who: String,
+}
+
+impl PermissionPrompter for ChildPrompter {
+    fn show(&self, prompt: &PermissionPrompt) {
+        let mut prompt = prompt.clone();
+        prompt.agent = self.who.clone();
+        self.step.show(&prompt);
+    }
+
+    fn settled(&self, prompt_id: &str, how: PromptSettled) {
+        self.step.settled(prompt_id, how);
+    }
+}
+
+/// The most of a child's task or report a notice quotes, in characters.
+const MAX_QUOTED: usize = 160;
+
+/// What a step's subagents need from it (BRUK-111): each child's session, built from its
+/// subagent's definition on top of the step's own, and where what the children do goes (notices
+/// in the step's transcript, their questions in the Inbox, what they used in the run's events).
+/// What they used is added to the step's once its turn is over ([`Subagents::finished`]).
+struct ChildLauncher {
+    tx: mpsc::Sender<RunnerEvent>,
+    step_index: usize,
+    /// The step's agent's name (`Claude`), for the children's questions and notices.
+    agent_label: String,
+    /// The step's own session: its agent, working directory, environment and secrets, redactor,
+    /// project and network policy, which every child keeps.
+    base: SessionRequest,
+    prompter: StepPrompter,
+    /// The step's model, which a child runs on unless the agent offers the one it asks for.
+    step_model: Option<String>,
+    /// The step's agent, for the MCP servers it can't reach.
+    agent: Option<AgentDescriptor>,
+    specs: Vec<SubagentContextSpec>,
+    /// The models the step's session offers, once it's open.
+    offered: Mutex<Option<Vec<SelectChoice>>>,
+    redactor: factory_secrets::SecretRedactor,
+}
+
+impl ChildLauncher {
+    fn notice(&self, message: String) {
+        let _ = self.tx.send(RunnerEvent::TranscriptAppended {
+            step_index: self.step_index,
+            entry: StepTranscriptEntry::Notice { message },
+        });
+    }
+
+    /// The models the step's session offers: its model option's choices.
+    fn set_offered(&self, options: &[SessionConfigOption]) {
+        let models = options
+            .iter()
+            .find(|option| option.category.as_deref() == Some("model") || option.id == "model")
+            .map(|option| option.choices.clone());
+        *self
+            .offered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = models;
+    }
+
+    /// The child's model: the one its subagent asks for when the step's agent offers it, and
+    /// otherwise the step's, with the notice that says so.
+    fn model_for(&self, spec: &SubagentContextSpec) -> (Option<String>, Option<String>) {
+        let wanted = spec
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("inherit"));
+        let Some(wanted) = wanted else {
+            return (self.step_model.clone(), None);
+        };
+        let offered = self
+            .offered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let found = offered.as_ref().and_then(|choices| {
+            choices.iter().find(|choice| {
+                choice.value.eq_ignore_ascii_case(wanted)
+                    || choice.label.eq_ignore_ascii_case(wanted)
+            })
+        });
+        match found {
+            Some(choice) => (Some(choice.value.clone()), None),
+            None => (
+                self.step_model.clone(),
+                Some(format!(
+                    "{} doesn't offer the model {wanted} that subagent {} asks for, so it runs on the step's model.",
+                    self.agent_label, spec.name
+                )),
+            ),
+        }
+    }
+}
+
+/// The first line of `text`, cut to [`MAX_QUOTED`] characters.
+fn quoted(text: &str) -> String {
+    let line = text.trim().lines().next().unwrap_or_default().trim();
+    if line.chars().count() > MAX_QUOTED {
+        let cut: String = line.chars().take(MAX_QUOTED).collect();
+        format!("{cut}\u{2026}")
+    } else {
+        line.to_owned()
+    }
+}
+
+impl SubagentLauncher for ChildLauncher {
+    fn session_request(&self, child: &SubagentChild) -> Result<SessionRequest, String> {
+        let spec = self
+            .specs
+            .iter()
+            .find(|spec| spec.id == child.subagent.id)
+            .ok_or_else(|| "it isn't one of this step's subagents".to_owned())?;
+        if let Some(summary) = spec.mcp.blocking_summary() {
+            return Err(format!(
+                "MCP servers it needs aren't available: {}",
+                self.redactor.redact(&summary)
+            ));
+        }
+        let mut mcp = spec.mcp.clone();
+        if let Some(agent) = &self.agent {
+            for failure in unreachable_mcp_servers(agent, &mcp) {
+                self.notice(format!(
+                    "Subagent {} starts without MCP server '{}', which {}.",
+                    child.label(),
+                    failure.server,
+                    failure.reason
+                ));
+                mcp.leave_out(&[failure.server]);
+            }
+        }
+        let (model, notice) = self.model_for(spec);
+        if let Some(notice) = notice {
+            self.notice(notice);
+        }
+        let mut request = self.base.clone();
+        request.sandbox_mode = sandbox_mode(spec.sandbox);
+        request.system_instructions = (!spec.prompt.trim().is_empty()).then(|| spec.prompt.clone());
+        request.include_repo_instructions = spec.include_repo_instructions;
+        request.tool_policy = ToolPolicy::from(&spec.tools);
+        request.mcp_servers = mcp;
+        request.model = model;
+        request.reasoning_effort = spec.reasoning_effort.clone();
+        request.resume_session_id = None;
+        request.bruk_tools = None;
+        let who = format!("{}'s subagent {}", self.agent_label, child.label());
+        Ok(request.with_permission_prompter(Arc::new(ChildPrompter {
+            step: self.prompter.clone(),
+            who,
+        })))
+    }
+
+    fn on_event(&self, child: &SubagentChild, event: AgentEvent) {
+        match event {
+            AgentEvent::Warning { message } => {
+                self.notice(format!("Subagent {}: {message}", child.label()));
+            }
+            AgentEvent::McpServerStatus {
+                server_name,
+                state: McpServerState::Failed,
+                message,
+            } => self.notice(format!(
+                "Subagent {} couldn't start MCP server '{server_name}': {}",
+                child.label(),
+                start_failure_reason(message.as_deref())
+            )),
+            // What else children do is theirs to show (BRUK-113).
+            _ => {}
+        }
+    }
+
+    fn on_change(&self, child: &SubagentChild, change: ChildChange<'_>) {
+        let label = child.label();
+        match change {
+            ChildChange::Queued { running } => self.notice(format!(
+                "Queued subagent {label}: {running} are already running, the most this step runs at once."
+            )),
+            ChildChange::Started => self.notice(format!(
+                "Started subagent {label}: \u{201c}{}\u{201d}",
+                quoted(&self.redactor.redact(&child.task))
+            )),
+            ChildChange::Finished(report) => {
+                let said = quoted(&report.text);
+                self.notice(match report.outcome {
+                    ChildOutcome::Finished => format!("Subagent {label} finished."),
+                    ChildOutcome::Stopped => format!("Subagent {label} was stopped."),
+                    ChildOutcome::Failed | ChildOutcome::Refused => {
+                        format!("Subagent {label} {}: {said}", report.outcome.label())
+                    }
+                });
+                let usage = report.usage.as_ref();
+                let cost_micros = usage.and_then(|usage| usage.cost_micros);
+                let _ = self.tx.send(RunnerEvent::SubagentFinished {
+                    step_index: self.step_index,
+                    subagent_id: child.subagent.id.clone(),
+                    subagent_name: child.subagent.name.clone(),
+                    child_id: child.id.clone(),
+                    outcome: report.outcome,
+                    tokens_used: usage.map_or(0, UsageReport::total_tokens),
+                    cost_micros: cost_micros.unwrap_or(0),
+                    cost_is_estimate: cost_micros.is_some()
+                        && usage.is_some_and(|usage| usage.cost_is_estimate),
+                });
+            }
+        }
+    }
+}
+
+/// A step session's subagents, and what their children need from the step.
+struct StepChildren {
+    subagents: Subagents,
+    launcher: Arc<ChildLauncher>,
+}
+
+/// The subagents of the step's session about to open with `request`, when its agent declares any.
+fn step_children(
+    cursor: &ExecutionCursor<'_>,
+    host: &Arc<ModuleHost>,
+    bundle: &StepContextBundle,
+    transcript: &StepTranscript<'_>,
+    request: &SessionRequest,
+) -> Option<StepChildren> {
+    if bundle.subagents.is_empty() {
+        return None;
+    }
+    let launcher = Arc::new(ChildLauncher {
+        tx: cursor.tx.clone(),
+        step_index: transcript.step_index,
+        agent_label: transcript.provider.label(),
+        base: request.clone(),
+        prompter: StepPrompter {
+            tx: cursor.tx.clone(),
+            step_index: transcript.step_index,
+            step_title: transcript.step_name.to_owned(),
+            provider: transcript.provider.clone(),
+        },
+        step_model: bundle.model.clone(),
+        agent: host
+            .agent(transcript.provider.as_str())
+            .map(|info| info.descriptor),
+        specs: bundle.subagents.clone(),
+        offered: Mutex::new(None),
+        redactor: cursor.redactor.clone(),
+    });
+    let settings = cursor.request.subagents;
+    let limit = settings.limit_for(cursor.request.workflow.max_concurrent_subagents);
+    let subagents = Subagents::new(
+        Arc::clone(host),
+        bundle
+            .subagents
+            .iter()
+            .map(|spec| SubagentDef::new(&spec.id, &spec.name, &spec.description)),
+        limit,
+        Arc::clone(&launcher) as Arc<dyn SubagentLauncher>,
+    )
+    .with_wait_limit(settings.wait_limit);
+    log::info!(
+        "workflow.step.subagents run_id={} step_index={} subagents={} at_once={limit}",
+        cursor.request.run_id,
+        transcript.step_index,
+        bundle.subagents.len()
+    );
+    Some(StepChildren {
+        subagents,
+        launcher,
+    })
 }
 
 /// What the step thread hears while the agent works.
@@ -593,14 +875,22 @@ fn session_request(
 }
 
 /// Opens one session for the step, runs its turn (cancelling it when a server the step needs
-/// fails, and on Stop), and closes it.
+/// fails, and on Stop), and closes it. Its subagents' children, if it has any, are stopped and
+/// closed before it is.
 fn run_session(
     cursor: &ExecutionCursor<'_>,
     host: &ModuleHost,
     request: SessionRequest,
     prompt: &str,
     transcript: &mut StepTranscript<'_>,
+    children: Option<&StepChildren>,
 ) -> SessionEnd {
+    // Children end before their parent, however its turn ends.
+    let close_children = || {
+        if let Some(children) = children {
+            children.subagents.close(STOP_GRACE);
+        }
+    };
     let step_index = transcript.step_index;
     let (tx, rx) = mpsc::channel::<Signal>();
     let events = tx.clone();
@@ -615,6 +905,7 @@ fn run_session(
     let session = match opened {
         Ok(session) => Arc::new(session),
         Err(err) => {
+            close_children();
             match &err {
                 HostError::Agent(AgentError::McpServerFailed {
                     server_name,
@@ -650,8 +941,13 @@ fn run_session(
     if !transcript.mcp_blocking.is_empty() {
         // A server the step needs failed while the session opened: don't let the agent start.
         transcript.finish(cursor, false);
+        close_children();
         session.close();
         return SessionEnd::Blocked;
+    }
+    // A child runs on the model its subagent asks for only when the step's agent offers it.
+    if let Some(children) = children {
+        children.launcher.set_offered(&session.config_options());
     }
 
     // The turn's own token, cancelled by this thread on Stop right after the session is told to
@@ -676,6 +972,7 @@ fn run_session(
             let _ = tx.send(Signal::Done(result));
         });
     if let Err(err) = spawned {
+        close_children();
         session.close();
         return SessionEnd::Turn(Some(Err(HostError::Agent(AgentError::other(format!(
             "couldn't run the step: {err}"
@@ -696,6 +993,8 @@ fn run_session(
         if cursor.control.is_stopped() {
             match stop_sent {
                 None => {
+                    // The children first, and once they have ended, the step's own turn.
+                    close_children();
                     session.stop(STOP_GRACE);
                     turn_cancel.cancel();
                     stop_sent = Some(Instant::now());
@@ -740,6 +1039,7 @@ fn run_session(
         );
     }
     transcript.finish(cursor, cursor.control.is_stopped());
+    close_children();
     session.close();
     SessionEnd::Turn(result)
 }
@@ -923,13 +1223,27 @@ pub(crate) fn execute_module_step(
             );
             let request =
                 session_request(cursor, &provider, &bundle, &transcript, resolved.as_ref());
-            run_session(
+            let children = step_children(cursor, &host, &bundle, &transcript, &request);
+            let request = match &children {
+                Some(children) => request.with_bruk_tools(children.subagents.bruk_tools()),
+                None => request,
+            };
+            let end = run_session(
                 cursor,
                 &host,
                 request,
                 &bundle.rendered_prompt,
                 &mut transcript,
-            )
+                children.as_ref(),
+            );
+            // What the step's subagents used counts toward the step and the run, whatever
+            // became of them.
+            if let Some(children) = &children {
+                for (_, report) in children.subagents.finished() {
+                    used.add(cursor, &transcript, report.usage.as_ref());
+                }
+            }
+            end
         } else {
             SessionEnd::Blocked
         };

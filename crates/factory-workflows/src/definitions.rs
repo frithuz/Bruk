@@ -1063,6 +1063,10 @@ pub struct WorkflowDef {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, InputParamDef>,
     pub nodes: Vec<WorkflowNodeDef>,
+    /// How many subagents each of its agent steps runs at once, over the project's setting and
+    /// Preferences' (`max_concurrent_subagents`); `None` leaves it to them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_subagents: Option<u32>,
     #[serde(skip)]
     pub origin: DefinitionOrigin,
 }
@@ -1084,6 +1088,8 @@ struct WorkflowFile {
     inputs: BTreeMap<String, InputParamDef>,
     #[serde(default)]
     nodes: Vec<WorkflowNodeDef>,
+    #[serde(default)]
+    max_concurrent_subagents: Option<u32>,
     /// From before the project's MCP file became the only MCP source; still read, and ignored.
     #[serde(default, rename = "mcp_sources")]
     _mcp_sources: IgnoredAny,
@@ -1099,6 +1105,7 @@ impl From<WorkflowFile> for WorkflowDef {
             triggers: file.triggers,
             inputs: file.inputs,
             nodes: file.nodes,
+            max_concurrent_subagents: file.max_concurrent_subagents,
             origin: DefinitionOrigin::default(),
         }
     }
@@ -3376,6 +3383,7 @@ mod tests {
                     mcp: Vec::new(),
                 }),
             ],
+            max_concurrent_subagents: None,
             origin: DefinitionOrigin::BuiltIn,
         };
 
@@ -3848,6 +3856,35 @@ mod tests {
     }
 
     #[test]
+    fn a_workflow_can_say_how_many_subagents_its_steps_run_at_once() {
+        let raw = "id: wf\nname: Wf\nmax_concurrent_subagents: 2\nnodes: []\n";
+        let workflow =
+            WorkflowDef::parse_yaml("wf", raw, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+        assert_eq!(workflow.max_concurrent_subagents, Some(2));
+        let yaml = workflow.to_yaml().unwrap();
+        assert!(yaml.contains("max_concurrent_subagents: 2"), "{yaml}");
+        let reparsed =
+            WorkflowDef::parse_yaml("wf", &yaml, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+        assert_eq!(reparsed, workflow);
+
+        // Left out, it's left to the project and Preferences, and not written back.
+        let unset = WorkflowDef::parse_yaml(
+            "wf",
+            "id: wf\nname: Wf\n",
+            DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        )
+        .unwrap();
+        assert_eq!(unset.max_concurrent_subagents, None);
+        assert!(
+            !unset
+                .to_yaml()
+                .unwrap()
+                .contains("max_concurrent_subagents")
+        );
+    }
+
+    #[test]
     fn a_workflow_whose_commands_take_untrusted_text_is_not_saved() {
         let temp = TempDir::new().unwrap();
         let workflow = WorkflowDef {
@@ -3863,6 +3900,7 @@ mod tests {
                 command: "echo {{ steps.plan.output }}".to_owned(),
                 env: BTreeMap::new(),
             })],
+            max_concurrent_subagents: None,
             origin: DefinitionOrigin::BuiltIn,
         };
 
@@ -3987,6 +4025,7 @@ mod tests {
                 command: "true".to_owned(),
                 env: BTreeMap::new(),
             })],
+            max_concurrent_subagents: None,
             origin: DefinitionOrigin::BuiltIn,
         };
 

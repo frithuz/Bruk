@@ -112,6 +112,20 @@ impl ProjectSandboxMode {
             Self::FullAccess => "Full access",
         }
     }
+
+    /// The narrower of the two modes: read-only, then workspace write, then full access.
+    pub fn narrowest(self, other: Self) -> Self {
+        let rank = |mode: Self| match mode {
+            Self::ReadOnly => 0,
+            Self::WorkspaceWrite => 1,
+            Self::FullAccess => 2,
+        };
+        if rank(other) < rank(self) {
+            other
+        } else {
+            self
+        }
+    }
 }
 
 /// How a loop container determines repetition.

@@ -1208,6 +1208,7 @@ dependencies = [
 name = "factory-runner"
 version = "0.0.0"
 dependencies = [
+ "factory-acp",
  "factory-config",
  "factory-github",
  "factory-module-api",

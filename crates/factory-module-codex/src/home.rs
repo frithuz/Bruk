@@ -8,13 +8,17 @@ use std::{
     time::Duration,
 };
 
-use factory_acp::{bruk_mcp, sandbox::codex::INITIAL_MODE_ENV, sign_in::codex as login};
+use factory_acp::{
+    client::merge_json,
+    sandbox::codex::{self as sandbox, INITIAL_MODE_ENV},
+    sign_in::codex as login,
+};
 use factory_module_api::{
     CancelToken, ModuleContext, ModuleError,
     agent::SessionStartRequest,
     services::{ProcessEnvMode, ProcessSpec, StorageError},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 pub(crate) struct LockedHome {
     pub path: PathBuf,
@@ -163,11 +167,12 @@ impl LockedHome {
             "skills": {"include_instructions": false, "bundled": {"enabled": false}},
             "shell_environment_policy": {"exclude": exclude}
         });
-        // Bruk's own MCP server, with its token, goes here rather than in ACP: only here can it
-        // be told not to ask, to run calls side by side and to wait long enough. The commands
-        // Codex runs never see this variable (`exclude` above).
-        if let Some(servers) = request.and_then(bruk_mcp::codex_mcp_servers) {
-            config["mcp_servers"] = servers;
+        // A session's own part: Codex's own subagents off, and Bruk's own MCP server, with its
+        // token, which goes here rather than in ACP: only here can it be told not to ask, to run
+        // calls side by side and to wait long enough. The commands Codex runs never see this
+        // variable (`exclude` above).
+        if let Some(request) = request {
+            merge_json(&mut config, Value::Object(sandbox::session_config(request)));
         }
         Ok(spec
             .with_current_dir(&self.path)

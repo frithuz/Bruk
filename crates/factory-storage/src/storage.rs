@@ -3760,6 +3760,7 @@ mod tests {
                 triggers: WorkflowTriggersDef::default(),
                 inputs: BTreeMap::new(),
                 nodes: Vec::new(),
+                max_concurrent_subagents: None,
                 origin: DefinitionOrigin::BuiltIn,
             },
             before_step: HeldStep {

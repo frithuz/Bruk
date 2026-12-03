@@ -171,8 +171,8 @@ pub use preferences::{
     preferences_feedback, preferences_focused, preferences_open, preferences_tab,
     remove_agent_account, reset_preferences_to_defaults, select_provider, selected_provider_id,
     set_default_landing_view, set_default_projects_dir, set_preferences_focused,
-    set_preferences_tab, set_ssh_auth_sock, step_log_retention_days, toggle_general_flag,
-    toggle_keep_worktrees_on_failure, toggle_verbose_step_logs,
+    set_preferences_tab, set_ssh_auth_sock, step_log_retention_days, step_max_concurrent_subagents,
+    toggle_general_flag, toggle_keep_worktrees_on_failure, toggle_verbose_step_logs,
 };
 pub use project_settings::{
     active_project_settings, add_project_env_var, add_project_intake_filter,
@@ -186,7 +186,8 @@ pub use project_settings::{
     set_project_itsaplan_agent_member, set_project_itsaplan_workspace,
     set_project_max_concurrent_runs_str, set_project_model_override, set_project_network_requests,
     set_project_preferred_runner, set_project_sandbox_escapes, set_project_sandbox_mode,
-    set_project_settings_tab, step_project_max_concurrent_runs, step_project_max_loop_attempts,
+    set_project_settings_tab, step_project_max_concurrent_runs,
+    step_project_max_concurrent_subagents, step_project_max_loop_attempts,
     step_project_monthly_budget, step_project_per_run_budget, step_project_permission_timeout,
     step_project_step_timeout, toggle_project_add_working_label, toggle_project_archived,
     toggle_project_auto_cleanup_worktrees, toggle_project_auto_reload_workflows,

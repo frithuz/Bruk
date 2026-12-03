@@ -167,6 +167,14 @@ pub struct GeneralSettings {
     pub notify_on_human_gate: bool,
     pub notify_on_run_failure: bool,
     pub auto_check_updates: bool,
+    /// How many subagents an agent step runs at once, unless its workflow or project says
+    /// otherwise (see [`crate::subagents`]).
+    #[serde(default = "default_subagents_at_once")]
+    pub max_concurrent_subagents: u32,
+}
+
+fn default_subagents_at_once() -> u32 {
+    crate::DEFAULT_SUBAGENTS_AT_ONCE
 }
 
 impl Default for GeneralSettings {
@@ -178,6 +186,7 @@ impl Default for GeneralSettings {
             notify_on_human_gate: true,
             notify_on_run_failure: true,
             auto_check_updates: true,
+            max_concurrent_subagents: crate::DEFAULT_SUBAGENTS_AT_ONCE,
         }
     }
 }
@@ -1075,6 +1084,21 @@ mod tests {
             serde_json::to_string(&PreferencesTab::Modules).unwrap(),
             r#""modules""#
         );
+    }
+
+    #[test]
+    fn preferences_saved_before_subagents_ran_get_the_default_for_how_many_run_at_once() {
+        let mut json = serde_json::to_value(AppPreferences::sample()).unwrap();
+        json["general"]
+            .as_object_mut()
+            .unwrap()
+            .remove("max_concurrent_subagents");
+        let loaded: AppPreferences = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            loaded.general.max_concurrent_subagents,
+            crate::DEFAULT_SUBAGENTS_AT_ONCE
+        );
+        assert_eq!(GeneralSettings::default().max_concurrent_subagents, 4);
     }
 
     #[test]

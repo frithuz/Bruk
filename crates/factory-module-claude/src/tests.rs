@@ -481,9 +481,18 @@ fn read_only_sessions_have_no_writing_tools() {
 
     let new = &f.fake.received("session/new")[0];
     let settings = &new["_meta"]["claudeCode"]["options"]["settings"];
+    // The writing tools, and Claude's own subagents, which no session has.
     assert_eq!(
         settings["permissions"]["deny"],
-        json!(["Edit", "Write", "NotebookEdit"])
+        json!([
+            "Edit",
+            "Write",
+            "NotebookEdit",
+            "Agent",
+            "Workflow",
+            "ListAgents",
+            "SendMessage"
+        ])
     );
     assert_eq!(
         settings["sandbox"]["filesystem"]["denyWrite"],
@@ -1144,7 +1153,11 @@ fn the_agents_tool_lists_reach_claudes_settings_and_its_requests_name_their_tool
             "NotebookEdit",
             "Glob",
             "WebFetch",
-            "WebSearch"
+            "WebSearch",
+            "Agent",
+            "Workflow",
+            "ListAgents",
+            "SendMessage"
         ])
     );
     assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], false);
@@ -1172,13 +1185,14 @@ fn the_agents_tool_lists_reach_claudes_settings_and_its_requests_name_their_tool
     assert_eq!(requests[0].command.as_deref(), Some("git push"));
     session.close().unwrap();
 
-    // A session without tool lists keeps the mode's settings and says nothing about them.
+    // A session without tool lists keeps the mode's settings (with Claude's own subagents off,
+    // as in every session) and says nothing about them.
     let callbacks = Arc::new(RecordingSessionCallbacks::new());
     let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
     let new = &f.fake.received("session/new")[1];
     assert_eq!(
-        new["_meta"]["claudeCode"]["options"]["settings"].get("permissions"),
-        None
+        new["_meta"]["claudeCode"]["options"]["settings"]["permissions"],
+        json!({ "deny": ["Agent", "Workflow", "ListAgents", "SendMessage"] })
     );
     assert!(
         callbacks

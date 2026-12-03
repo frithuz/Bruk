@@ -99,7 +99,7 @@ should be asked about them:
 
 | | Claude | Codex | Antigravity |
 |---|---|---|---|
-| Where it goes | ACP `mcpServers` | `mcp_servers.bruk` in `CODEX_CONFIG` (`factory_acp::bruk_mcp::codex_mcp_servers`), with its calls approved, run side by side and allowed 600 s | ACP `mcpServers`, with `bruk` in `_meta.antigravity.eagerMcpServers` (`factory_acp::bruk_mcp::antigravity_meta`) |
+| Where it goes | ACP `mcpServers` | `mcp_servers.bruk` in `CODEX_CONFIG` (`factory_acp::bruk_mcp::codex_mcp_servers`, part of `factory_acp::sandbox::codex::session_config`), with its calls approved, run side by side and allowed 600 s | ACP `mcpServers`, with `bruk` in `_meta.antigravity.eagerMcpServers` (`factory_acp::bruk_mcp::antigravity_meta`, part of `factory_acp::sandbox::antigravity::session_meta`) |
 | Not asking | `permissions.allow: ["mcp__bruk"]` in its settings (`ClaudeSandbox::session_meta` adds it) | `default_tools_approval_mode = "approve"` in the entry | Can't be told: Bruk allows each request |
 | How a request names it | `tool_name` from `toolCall._meta.claudeCode.toolName` | `mcp_server`, from `sandbox::codex::refine_permission` | `mcp_server`, from `sandbox::antigravity::refine_permission` |
 
@@ -110,6 +110,18 @@ names it never reaches a person; a Codex MCP approval for it isn't a sandbox esc
 Claude to run them side by side (`readOnlyHint`) and to load them up front
 (`anthropic/alwaysLoad`), and its `instructions` describe them. Antigravity ends every MCP call at
 3 minutes whatever it's told, so Bruk's tools answer well within that.
+
+## The agents' own subagents
+
+Bruk runs subagents itself, as child sessions on the step's agent, so an agent's own subagents
+must be off in every session, so that work is handed only to the subagents its Bruk agent declares
+and they're held to their definitions. Turn them off on every open, parents and children alike:
+
+| | Claude | Codex | Antigravity |
+|---|---|---|---|
+| Turned off by | `permissions.deny` for `Agent` (once `Task`), `Workflow`, `ListAgents` and `SendMessage` (`ClaudeSandbox::session_options` adds `sandbox::claude::OWN_SUBAGENT_TOOLS`) | `agents.enabled = false` in `CODEX_CONFIG` (`sandbox::codex::session_config`), with `features.multi_agent_v2` left off; `features.multi_agent = false` isn't enough | `_meta.antigravity.disabledTools: ["invoke_subagent", "run_workflow"]` on `session/new`, `session/load` and `session/resume` (`sandbox::antigravity::session_meta`) |
+
+A child session never gets Bruk's own tools, so there's one level of subagents only.
 
 `cancel` and `steer` are called from another thread while `prompt` runs; `cancel` asks the agent
 to stop the turn, and `prompt` then returns `StopReason::Cancelled`. `close` ends the session and

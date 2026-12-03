@@ -29,6 +29,13 @@ pub const MODE_ACCEPT_EDITS: &str = "acceptEdits";
 /// The tools a read-only session doesn't have at all.
 pub const READ_ONLY_DENIED_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
 
+/// The tools that lead to Claude's own subagents, which no session has, so its agent hands work
+/// only to the subagents Bruk runs (BRUK-111): `Agent` (its subagents, once called `Task`),
+/// `Workflow` (scripts that orchestrate subagents), `ListAgents` (subagents, teammates and other
+/// sessions to message) and the deferred `SendMessage`. Denied, a tool isn't offered at all,
+/// deferred or not.
+pub const OWN_SUBAGENT_TOOLS: &[&str] = &["Agent", "Workflow", "ListAgents", "SendMessage"];
+
 /// The file in Claude's config folder (`CLAUDE_CONFIG_DIR`) that [`config_settings`] goes in.
 pub const CONFIG_SETTINGS_FILE: &str = "settings.json";
 
@@ -78,8 +85,9 @@ impl ClaudeSandbox {
     /// The permission part of a session's `_meta.claudeCode.options`:
     /// `allowDangerouslySkipPermissions: false`, and in `settings` (passed as `--settings`, which
     /// is where Claude honours `allowUnsandboxedCommands`) the command sandbox and the denied
-    /// tools: the file-writing ones in read-only sessions, and what the session's tool lists rule
-    /// out ([`tools::claude::denied_tools`]):
+    /// tools: the file-writing ones in read-only sessions, what the session's tool lists rule out
+    /// ([`tools::claude::denied_tools`]), and in every session the tools of Claude's own subagents
+    /// ([`OWN_SUBAGENT_TOOLS`]):
     ///
     /// - read-only: the sandbox on with every folder of the session write-protected, and commands
     ///   still asking first;
@@ -99,7 +107,11 @@ impl ClaudeSandbox {
         if request.sandbox_mode == SandboxMode::ReadOnly {
             denied.extend(READ_ONLY_DENIED_TOOLS.iter().map(|tool| (*tool).to_owned()));
         }
-        for rule in tools::claude::denied_tools(&request.tool_policy) {
+        let own_subagents = OWN_SUBAGENT_TOOLS.iter().map(|tool| (*tool).to_owned());
+        for rule in tools::claude::denied_tools(&request.tool_policy)
+            .into_iter()
+            .chain(own_subagents)
+        {
             if !denied.contains(&rule) {
                 denied.push(rule);
             }
@@ -245,7 +257,10 @@ mod tests {
             json!({
                 "allowDangerouslySkipPermissions": false,
                 "settings": {
-                    "permissions": { "deny": ["Edit", "Write", "NotebookEdit"] },
+                    "permissions": { "deny": [
+                        "Edit", "Write", "NotebookEdit",
+                        "Agent", "Workflow", "ListAgents", "SendMessage",
+                    ] },
                     "sandbox": {
                         "enabled": true,
                         "allowUnsandboxedCommands": false,
@@ -267,6 +282,7 @@ mod tests {
             json!({
                 "allowDangerouslySkipPermissions": false,
                 "settings": {
+                    "permissions": { "deny": ["Agent", "Workflow", "ListAgents", "SendMessage"] },
                     "sandbox": {
                         "enabled": true,
                         "allowUnsandboxedCommands": false,
@@ -298,7 +314,11 @@ mod tests {
                 "Monitor",
                 "PowerShell",
                 "WebFetch",
-                "WebSearch"
+                "WebSearch",
+                "Agent",
+                "Workflow",
+                "ListAgents",
+                "SendMessage"
             ])
         );
 
@@ -360,27 +380,74 @@ mod tests {
             .session_options(&request(SandboxMode::ReadOnly).with_bruk_mcp_server(server));
         assert_eq!(
             read_only["settings"]["permissions"]["deny"],
-            json!(["Edit", "Write", "NotebookEdit"])
+            json!([
+                "Edit",
+                "Write",
+                "NotebookEdit",
+                "Agent",
+                "Workflow",
+                "ListAgents",
+                "SendMessage"
+            ])
         );
     }
 
     #[test]
+    fn no_session_has_claudes_own_subagents_whatever_its_tool_lists_say() {
+        use factory_module_api::agent::ToolPolicy;
+
+        let allowing = ToolPolicy::new(["Read", "Agent", "Task"], Vec::<String>::new());
+        for mode in [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::FullAccess,
+        ] {
+            for sandbox in [ClaudeSandbox::new(true), ClaudeSandbox::new(false)] {
+                for request in [
+                    request(mode),
+                    request(mode).with_tool_policy(allowing.clone()),
+                ] {
+                    let options = sandbox.session_options(&request);
+                    let denied = options["settings"]["permissions"]["deny"]
+                        .as_array()
+                        .unwrap();
+                    for tool in OWN_SUBAGENT_TOOLS {
+                        assert!(denied.contains(&json!(tool)), "{mode:?} {tool}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn full_access_and_machines_without_the_sandbox_turn_it_off() {
+        let own = json!({ "deny": ["Agent", "Workflow", "ListAgents", "SendMessage"] });
         let full = ClaudeSandbox::new(true).session_options(&request(SandboxMode::FullAccess));
-        assert_eq!(full["settings"], json!({ "sandbox": { "enabled": false } }));
+        assert_eq!(
+            full["settings"],
+            json!({ "permissions": own, "sandbox": { "enabled": false } })
+        );
         assert_eq!(full["allowDangerouslySkipPermissions"], false);
 
         let unsandboxed = ClaudeSandbox::new(false);
         let write = unsandboxed.session_options(&request(SandboxMode::WorkspaceWrite));
         assert_eq!(
             write["settings"],
-            json!({ "sandbox": { "enabled": false } })
+            json!({ "permissions": own, "sandbox": { "enabled": false } })
         );
         let read = unsandboxed.session_options(&request(SandboxMode::ReadOnly));
         assert_eq!(read["settings"]["sandbox"], json!({ "enabled": false }));
         assert_eq!(
             read["settings"]["permissions"]["deny"],
-            json!(["Edit", "Write", "NotebookEdit"])
+            json!([
+                "Edit",
+                "Write",
+                "NotebookEdit",
+                "Agent",
+                "Workflow",
+                "ListAgents",
+                "SendMessage"
+            ])
         );
     }
 

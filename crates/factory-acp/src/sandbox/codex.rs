@@ -17,9 +17,15 @@
 //!   the host allows it (BRUK-110).
 //! - Refusing (`cancel`, its only refuse option) ends the whole turn as cancelled. The module
 //!   declares `refusal_cancels_turn`, so the host prompts the agent to carry on without it.
+//! - Its own subagents (agent roles and the `collaboration` tools) are off in every session, so
+//!   its agent hands work only to the subagents Bruk runs (BRUK-111): see [`session_config`].
 
-use factory_module_api::agent::{BRUK_MCP_SERVER, PermissionRequest, SandboxMode, ToolKind};
-use serde_json::Value;
+use factory_module_api::agent::{
+    BRUK_MCP_SERVER, PermissionRequest, SandboxMode, SessionStartRequest, ToolKind,
+};
+use serde_json::{Map, Value, json};
+
+use crate::bruk_mcp;
 
 /// `read-only`: the sandbox blocks every write; edits and escalations ask first.
 pub const MODE_READ_ONLY: &str = "read-only";
@@ -42,6 +48,25 @@ pub fn session_mode(mode: SandboxMode) -> &'static str {
         SandboxMode::WorkspaceWrite => MODE_WORKSPACE_WRITE,
         SandboxMode::FullAccess => MODE_FULL_ACCESS,
     }
+}
+
+/// What a session's adapter process takes in its `CODEX_CONFIG` for the session itself, on top of
+/// the module's own configuration:
+///
+/// - `agents.enabled = false`, which turns Codex's own subagents off: its `collaboration` tools
+///   (`spawn_agent`, `wait_agent`, `send_message`, `followup_task`, `interrupt_agent`,
+///   `list_agents`) and the "team of agents" instructions go. `features.multi_agent = false`
+///   isn't enough, and the setting doesn't apply while `features.multi_agent_v2` is on, which Bruk
+///   leaves off (BRUK-109);
+/// - Bruk's own MCP server in `mcp_servers`, when the session has it
+///   ([`bruk_mcp::codex_mcp_servers`]).
+pub fn session_config(request: &SessionStartRequest) -> Map<String, Value> {
+    let mut config = Map::new();
+    config.insert("agents".to_owned(), json!({ "enabled": false }));
+    if let Some(servers) = bruk_mcp::codex_mcp_servers(request) {
+        config.insert("mcp_servers".to_owned(), servers);
+    }
+    config
 }
 
 /// The title of the MCP elicitation Codex asks with before calling an MCP tool, from a real model.
@@ -116,6 +141,33 @@ mod tests {
         assert_eq!(modes, ["read-only", "workspace-write", "agent-full-access"]);
         assert!(!modes.contains(&MODE_AUTO_REVIEW));
         assert_eq!(INITIAL_MODE_ENV, ("INITIAL_AGENT_MODE", "read-only"));
+    }
+
+    #[test]
+    fn every_session_turns_codexs_own_subagents_off_and_gets_bruks_server_when_it_has_it() {
+        use factory_module_api::{
+            agent::{McpServerConfig, McpServerTransport},
+            services::SessionEnvToken,
+        };
+
+        let request =
+            SessionStartRequest::new("/w", SandboxMode::WorkspaceWrite, SessionEnvToken::new("t"));
+        assert_eq!(
+            Value::Object(session_config(&request)),
+            json!({ "agents": { "enabled": false } })
+        );
+        let with_server = request.with_bruk_mcp_server(McpServerConfig::new(
+            BRUK_MCP_SERVER,
+            McpServerTransport::Stdio {
+                command: "/bin/bruk".into(),
+                args: vec!["/tmp/b/1.sock".into()],
+                env: Default::default(),
+            },
+        ));
+        let config = session_config(&with_server);
+        assert_eq!(config["agents"], json!({ "enabled": false }));
+        assert_eq!(config["mcp_servers"]["bruk"]["command"], "/bin/bruk");
+        assert!(!config.contains_key("features"));
     }
 
     #[test]

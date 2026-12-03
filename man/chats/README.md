@@ -27,7 +27,8 @@ session through the module host, which closes it when the reply ends: a new one 
 first message, and the chat's own session reopened without replaying it after that
 (`session/resume`, with the chat's model, effort and access applied again), so the agent keeps
 the whole conversation. Turns get the same context as workflow steps: the chat's agent
-instructions and the skills and subagents it declares, the repository's `CLAUDE.md` or
+instructions and the skills it declares (its [subagents](../agents/subagents.md) don't run in
+chats yet), the repository's `CLAUDE.md` or
 `AGENTS.md` (unless the agent leaves them out), the project's MCP servers and the "Agent and
 steps" secrets. The host answers the agent's permission requests from the chat's access and the
 project's network policy; a question that policy leaves to you shows in the reply with

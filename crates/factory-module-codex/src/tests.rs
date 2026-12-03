@@ -202,10 +202,12 @@ fn new_resume_and_load_apply_the_session_policy() {
     assert!(spec.removes_var("APP_SERVER_LOGS") && spec.removes_var("CODEX_PATH"));
     assert!(!spec.removes_var("HOME") && !spec.env.contains_key("HOME"));
     let config: Value = serde_json::from_str(&spec.env["CODEX_CONFIG"]).unwrap();
+    // Its own subagents are off in every session.
     assert_eq!(
         config,
         json!({"developer_instructions":"","skills":{"bundled":{"enabled":false},"include_instructions":false},
-        "shell_environment_policy":{"exclude":["HIDDEN_*","CODEX_CONFIG"]}})
+        "shell_environment_policy":{"exclude":["HIDDEN_*","CODEX_CONFIG"]},
+        "agents":{"enabled":false}})
     );
     let events = callbacks.events();
     assert!(events.iter().any(|e| matches!(e, AgentEvent::McpServerStatus{server_name,state:McpServerState::Failed,message} if server_name=="docs" && message.as_deref()==Some("The docs server timed out"))));
@@ -268,6 +270,7 @@ fn bruks_own_server_goes_in_codex_config_and_not_in_acp() {
         config["shell_environment_policy"]["exclude"],
         json!(["CODEX_CONFIG"])
     );
+    assert_eq!(config["agents"], json!({ "enabled": false }));
     let new = &f.fake.received("session/new")[0];
     assert!(
         !new["mcpServers"]

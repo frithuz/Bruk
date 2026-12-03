@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use factory_config::ProjectSettings;
 use factory_github::{QueueRunOutcome, issue_task_prompt};
 use factory_runner::{
-    GateDecision, RunAccess, RunHoldReport, RunnerEvent, WorkflowRunRequest, spawn_workflow_run,
+    GateDecision, RunAccess, RunHoldReport, RunnerEvent, SubagentSettings, WorkflowRunRequest,
+    spawn_workflow_run,
 };
 use factory_secrets::{SecretFix, SecretProblem};
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
@@ -385,6 +386,11 @@ fn run_request(
         sandbox_network: settings.sandbox_network.clone(),
         access: RunAccess::new(),
         resume: None,
+        subagents: SubagentSettings {
+            project_limit: settings.max_concurrent_subagents,
+            app_limit: core.preferences.general.max_concurrent_subagents,
+            ..SubagentSettings::default()
+        },
     };
     request
         .access

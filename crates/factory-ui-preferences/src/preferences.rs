@@ -954,6 +954,21 @@ fn general_tab() -> impl IntoElement {
                                 || store::toggle_general_flag(GeneralFlag::ConfirmBeforeCancel),
                             )),
                     )
+                    .child(
+                        grouped_card("Subagents")
+                            .child(card_divider())
+                            .child(setting_row(
+                                "Subagents at once",
+                                "How many subagents one agent step runs at the same time. More wait their turn. A project or workflow can set its own.",
+                                stepper_control(
+                                    prefs.max_concurrent_subagents.to_string(),
+                                    "Decrease subagents at once",
+                                    "Increase subagents at once",
+                                    || store::step_max_concurrent_subagents(-1),
+                                    || store::step_max_concurrent_subagents(1),
+                                ),
+                            )),
+                    )
                     .child(software_updates_card(prefs.auto_check_updates))
             })),
     )

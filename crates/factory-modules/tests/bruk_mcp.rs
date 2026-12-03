@@ -13,7 +13,6 @@ use std::{
 };
 
 use factory_acp::{
-    bruk_mcp,
     client::{AcpAdapter, AcpConnection, ClientOptions, SessionOpen, SessionOptions},
     sandbox::{antigravity, claude::ClaudeSandbox, codex},
     testing::{FakeAcpAgent, FakeMcpServer, FakeTurn, FakeTurnEnd},
@@ -135,7 +134,7 @@ impl AcpAdapter for Adapter {
         match self.0 {
             Agent::Claude => CLAUDE.session_meta(open.request),
             Agent::Codex => Map::new(),
-            Agent::Antigravity => bruk_mcp::antigravity_meta(open.request),
+            Agent::Antigravity => antigravity::session_meta(open.request),
         }
     }
 
@@ -186,13 +185,12 @@ impl AgentProvider for Provider {
         cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
         let mut spec = ProcessSpec::new("fake-agent");
-        // As the Codex module starts its adapter: the server in `CODEX_CONFIG`.
-        if self.agent == Agent::Codex
-            && let Some(servers) = bruk_mcp::codex_mcp_servers(&request)
-        {
+        // As the Codex module starts its adapter: the session's part of `CODEX_CONFIG`, Bruk's
+        // own server included.
+        if self.agent == Agent::Codex {
             spec = spec.with_env(
                 "CODEX_CONFIG",
-                json!({ "mcp_servers": servers }).to_string(),
+                Value::Object(codex::session_config(&request)).to_string(),
             );
         }
         let options = ClientOptions::new("0.0.0-test")
@@ -684,14 +682,23 @@ fn a_session_without_bruks_tools_gets_no_server() {
             new["_meta"]["claudeCode"]["options"]["settings"]["permissions"].get("allow"),
             None
         );
-        assert_eq!(new["_meta"].get("antigravity"), None, "{agent:?}");
-        assert!(
-            !f.fake
-                .spawned()
-                .last()
-                .unwrap()
-                .env
-                .contains_key("CODEX_CONFIG")
+        assert_eq!(
+            new["_meta"]["antigravity"].get("eagerMcpServers"),
+            None,
+            "{agent:?}"
+        );
+        let codex_config = f
+            .fake
+            .spawned()
+            .last()
+            .unwrap()
+            .env
+            .get("CODEX_CONFIG")
+            .map(|config| serde_json::from_str::<Value>(config).unwrap());
+        assert_eq!(
+            codex_config.and_then(|config| config.get("mcp_servers").cloned()),
+            None,
+            "{agent:?}"
         );
     }
 }

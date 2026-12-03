@@ -1,0 +1,530 @@
+//! The subagent supervisor (BRUK-111) with a fake agent in a real module host: its start and wait
+//! tools, queueing past the limit, reports, cancelled waits and Stop. The runner's tests drive it
+//! end to end through each agent's ACP adapter.
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use factory_module_api::{
+    AgentProviderId, CancelToken, Module, ModuleContext, ModuleError, ModuleId, ModuleManifest,
+    agent::{
+        AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
+        AgentSessionCallbacks, AgentStatus, AuthStatus, InstallStatus, PromptContent,
+        PromptOutcome, PromptRequest, SandboxMode, SessionStartRequest, StopReason, UsageReport,
+        UsageScope,
+    },
+};
+use serde_json::{Value, json};
+
+use crate::{
+    BrukTool, BrukToolCall, BrukTools, ChildChange, ChildOutcome, ModuleHost, ModuleHostConfig,
+    SessionRequest, SubagentChild, SubagentDef, SubagentLauncher, Subagents, lock,
+    subagents::WAIT_TOOL,
+};
+
+/// What the fake agent's sessions were asked, and what lets a waiting turn end.
+#[derive(Default)]
+struct Seen {
+    starts: Mutex<Vec<SessionStartRequest>>,
+    cancels: Mutex<u32>,
+    closes: Mutex<u32>,
+    release: AtomicBool,
+}
+
+struct Agent(Arc<Seen>);
+
+impl AgentProvider for Agent {
+    fn descriptor(&self) -> AgentDescriptor {
+        AgentDescriptor::new(AgentProviderId::from_static("fake"), "Fake", "Fk").with_capabilities(
+            AgentCapabilities::new()
+                .with_cancel(true)
+                .with_mcp_stdio(true),
+        )
+    }
+
+    fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
+        Ok(AgentStatus::new(
+            InstallStatus::installed("1.0"),
+            AuthStatus::signed_in(),
+        ))
+    }
+
+    fn open_session(
+        &self,
+        _ctx: &ModuleContext,
+        request: SessionStartRequest,
+        _callbacks: Arc<dyn AgentSessionCallbacks>,
+        _cancel: &CancelToken,
+    ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        lock(&self.0.starts).push(request);
+        Ok(Arc::new(Session {
+            seen: Arc::clone(&self.0),
+            cancelled: CancelToken::new(),
+        }))
+    }
+}
+
+/// A turn does what its task says: `hold` waits to be released or stopped, `fail` fails,
+/// `refuse` refuses, and anything else is answered `done: <task>` at a cost of 1¢.
+struct Session {
+    seen: Arc<Seen>,
+    cancelled: CancelToken,
+}
+
+impl AgentSession for Session {
+    fn session_id(&self) -> &str {
+        "fake"
+    }
+
+    fn prompt(
+        &self,
+        request: PromptRequest,
+        cancel: &CancelToken,
+    ) -> Result<PromptOutcome, AgentError> {
+        let task: String = request
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                PromptContent::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut usage = UsageReport::new(UsageScope::Turn);
+        usage.input_tokens = 100;
+        usage.output_tokens = 10;
+        usage.cost_micros = Some(10_000);
+        match task.as_str() {
+            "hold" => {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !self.seen.release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    if cancel.is_cancelled() || self.cancelled.is_cancelled() {
+                        return Ok(PromptOutcome::new(StopReason::Cancelled).with_usage(usage));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(usage))
+            }
+            "fail" => Err(AgentError::other("the model went away")),
+            "refuse" => Ok(PromptOutcome::new(StopReason::Refusal)),
+            _ => Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(usage)),
+        }
+    }
+
+    fn cancel(&self) -> Result<(), AgentError> {
+        *lock(&self.seen.cancels) += 1;
+        self.cancelled.cancel();
+        Ok(())
+    }
+
+    fn close(&self) -> Result<(), AgentError> {
+        *lock(&self.seen.closes) += 1;
+        Ok(())
+    }
+}
+
+struct FakeModule(Arc<Seen>);
+
+impl Module for FakeModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static("bruk.fake"), "Fake", "1.0.0")
+            .with_agent_provider(AgentProviderId::from_static("fake"))
+    }
+
+    fn agent_providers(&self) -> Vec<Arc<dyn AgentProvider>> {
+        vec![Arc::new(Agent(Arc::clone(&self.0)))]
+    }
+}
+
+/// Children's sessions in `dir`, each given Bruk's tools (which the supervisor takes out), and
+/// what happened to them.
+struct Launcher {
+    dir: std::path::PathBuf,
+    changes: Mutex<Vec<String>>,
+}
+
+impl SubagentLauncher for Launcher {
+    fn session_request(&self, child: &SubagentChild) -> Result<SessionRequest, String> {
+        if child.task == "unstartable" {
+            return Err("its MCP server isn't set up".to_owned());
+        }
+        let tools = BrukTools::new(Arc::new(|_: &BrukToolCall, _: &CancelToken| {
+            Ok(String::new())
+        }))
+        .with_tool(BrukTool::new("nested", "A tool a child mustn't have."));
+        Ok(SessionRequest::new(
+            AgentProviderId::from_static("fake"),
+            &self.dir,
+            SandboxMode::WorkspaceWrite,
+        )
+        .with_bruk_tools(tools))
+    }
+
+    fn on_event(&self, _child: &SubagentChild, _event: AgentEvent) {}
+
+    fn on_change(&self, child: &SubagentChild, change: ChildChange<'_>) {
+        let change = match change {
+            ChildChange::Queued { running } => format!("queued after {running}"),
+            ChildChange::Started => "started".to_owned(),
+            ChildChange::Finished(report) => report.outcome.label().to_owned(),
+        };
+        lock(&self.changes).push(format!("{} {change}", child.id));
+    }
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    seen: Arc<Seen>,
+    launcher: Arc<Launcher>,
+    subagents: Subagents,
+    tools: BrukTools,
+}
+
+fn fixture(limit: u32, wait: Duration) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Seen::default());
+    let host = ModuleHost::start(
+        ModuleHostConfig::new(dir.path().join("modules")),
+        vec![Arc::new(FakeModule(Arc::clone(&seen)))],
+    );
+    assert!(host.failures().is_empty(), "{:?}", host.failures());
+    let launcher = Arc::new(Launcher {
+        dir: dir.path().to_path_buf(),
+        changes: Mutex::default(),
+    });
+    let subagents = Subagents::new(
+        Arc::new(host),
+        [
+            SubagentDef::new("reviewer", "Reviewer", "Reviews changes for bugs."),
+            SubagentDef::new("test-writer", "Test writer", "Writes tests."),
+        ],
+        limit,
+        Arc::clone(&launcher) as Arc<dyn SubagentLauncher>,
+    )
+    .with_wait_limit(wait);
+    let tools = subagents.bruk_tools();
+    Fixture {
+        _dir: dir,
+        seen,
+        launcher,
+        subagents,
+        tools,
+    }
+}
+
+impl Fixture {
+    fn call(&self, tool: &str, arguments: Value) -> Result<String, String> {
+        self.call_with(tool, arguments, &CancelToken::new())
+    }
+
+    fn call_with(
+        &self,
+        tool: &str,
+        arguments: Value,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
+        let call = BrukToolCall {
+            tool: tool.to_owned(),
+            arguments,
+        };
+        self.tools.handler.call(&call, cancel)
+    }
+
+    fn start(&self, tool: &str, task: &str) -> String {
+        let answer = self.call(tool, json!({ "task": task })).unwrap();
+        // "Started Reviewer as `reviewer-1`." or "Queued …".
+        answer.split('`').nth(1).unwrap().to_owned()
+    }
+
+    fn wait(&self, ids: &[&str]) -> String {
+        self.call(WAIT_TOOL, json!({ "ids": ids })).unwrap()
+    }
+
+    fn changes(&self) -> Vec<String> {
+        lock(&self.launcher.changes).clone()
+    }
+}
+
+fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    done()
+}
+
+#[test]
+fn each_subagent_gets_a_start_tool_described_by_it_and_all_share_the_wait_tool() {
+    let f = fixture(4, Duration::from_secs(5));
+    let names: Vec<&str> = f
+        .tools
+        .tools()
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    // `-` isn't kept: Codex changes it in tool names.
+    assert_eq!(
+        names,
+        [
+            "delegate_to_reviewer",
+            "delegate_to_test_writer",
+            "wait_for_subagents"
+        ]
+    );
+    let reviewer = &f.tools.tools()[0];
+    assert!(
+        reviewer
+            .description
+            .starts_with("Reviews changes for bugs.")
+    );
+    assert_eq!(reviewer.input_schema["required"], json!(["task"]));
+    assert_eq!(f.tools.tools()[2].input_schema["required"], json!(["ids"]));
+    let instructions = f.tools.instructions.as_deref().unwrap();
+    assert!(instructions.contains("delegate_to_reviewer: Reviewer. Reviews changes for bugs."));
+    assert!(instructions.contains("up to 4 run at once"));
+
+    // Ids that come out the same, or too long for Claude, still make tools of their own.
+    let named = crate::subagents::start_tool_names(vec![
+        SubagentDef::new("a-b", "One", "1"),
+        SubagentDef::new("a_b", "Two", "2"),
+        SubagentDef::new("a-b", "Again", "listed twice"),
+        SubagentDef::new("x".repeat(80), "Long", "3"),
+    ]);
+    let names: Vec<&str> = named.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names[..2], ["delegate_to_a_b", "delegate_to_a_b_2"]);
+    assert_eq!(names.len(), 3);
+    assert_eq!(names[2].len(), 64 - "mcp__bruk__".len());
+}
+
+#[test]
+fn a_start_returns_the_childs_id_at_once_and_a_wait_returns_its_report() {
+    let f = fixture(4, Duration::from_secs(10));
+    let id = f.start("delegate_to_reviewer", "look at main.rs");
+    assert_eq!(id, "reviewer-1");
+    let answer = f.wait(&[&id]);
+    assert!(
+        answer.contains("## Report from `reviewer-1` (Reviewer, finished)"),
+        "{answer}"
+    );
+    assert!(
+        answer.contains("Every subagent you asked about has reported."),
+        "{answer}"
+    );
+    let finished = f.subagents.finished();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].1.outcome, ChildOutcome::Finished);
+    assert_eq!(
+        finished[0].1.usage.as_ref().unwrap().cost_micros,
+        Some(10_000)
+    );
+    assert_eq!(f.changes(), ["reviewer-1 started", "reviewer-1 finished"]);
+    // Asked again, it gives the report again rather than nothing.
+    assert!(f.wait(&[&id]).contains("Report from `reviewer-1`"));
+    // An empty task is turned away.
+    assert!(
+        f.call("delegate_to_reviewer", json!({ "task": " " }))
+            .is_err()
+    );
+}
+
+#[test]
+fn a_wait_returns_when_another_child_finishes_or_at_its_limit_with_the_ids_still_running() {
+    let f = fixture(4, Duration::from_millis(300));
+    let held = f.start("delegate_to_reviewer", "hold");
+    let quick = f.start("delegate_to_test_writer", "quick");
+    let answer = f.wait(&[&held, &quick]);
+    assert!(answer.contains("Report from `test-writer-1`"), "{answer}");
+    assert!(answer.contains("Still running: `reviewer-1`"), "{answer}");
+    assert!(answer.contains("Call wait_for_subagents again"), "{answer}");
+    // Nothing more comes within the wait's limit.
+    let started = Instant::now();
+    let answer = f.wait(&[&held]);
+    assert!(started.elapsed() >= Duration::from_millis(250));
+    assert!(!answer.contains("Report from"), "{answer}");
+    assert!(answer.contains("Still running: `reviewer-1`"), "{answer}");
+    f.seen.release.store(true, Ordering::SeqCst);
+    assert!(
+        f.wait(&[&held])
+            .contains("Report from `reviewer-1` (Reviewer, finished)")
+    );
+    // No ids at all: whatever is still to come, which is nothing now.
+    assert!(
+        f.call(WAIT_TOOL, json!({}))
+            .unwrap()
+            .contains("nothing to wait for")
+    );
+}
+
+#[test]
+fn starts_beyond_the_limit_are_queued_and_listed_as_still_running() {
+    let f = fixture(1, Duration::from_millis(200));
+    let first = f.start("delegate_to_reviewer", "hold");
+    let answer = f
+        .call("delegate_to_reviewer", json!({ "task": "hold" }))
+        .unwrap();
+    assert!(
+        answer.starts_with("Queued Reviewer as `reviewer-2`"),
+        "{answer}"
+    );
+    let answer = f.wait(&[&first, "reviewer-2"]);
+    assert!(
+        answer.contains("Still running: `reviewer-1`, `reviewer-2` (`reviewer-2` queued"),
+        "{answer}"
+    );
+    assert_eq!(lock(&f.seen.starts).len(), 1, "only one runs at once");
+    f.seen.release.store(true, Ordering::SeqCst);
+    assert!(wait_until(Duration::from_secs(10), || f
+        .subagents
+        .finished()
+        .len()
+        == 2));
+    // The first starts on a thread of its own, so it may say so after the second is queued.
+    let mut changes = f.changes();
+    changes[..2].sort();
+    assert_eq!(
+        changes,
+        [
+            "reviewer-1 started",
+            "reviewer-2 queued after 1",
+            "reviewer-1 finished",
+            "reviewer-2 started",
+            "reviewer-2 finished",
+        ]
+    );
+}
+
+#[test]
+fn a_cancelled_wait_doesnt_stop_the_children_and_their_reports_wait_for_the_next() {
+    let f = fixture(4, Duration::from_secs(10));
+    let id = f.start("delegate_to_reviewer", "hold");
+    let cancel = CancelToken::new();
+    let cancelling = {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            cancel.cancel();
+        })
+    };
+    let started = Instant::now();
+    assert_eq!(
+        f.call_with(WAIT_TOOL, json!({ "ids": [&id] }), &cancel)
+            .unwrap(),
+        ""
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    cancelling.join().unwrap();
+    assert_eq!(*lock(&f.seen.cancels), 0, "the child kept working");
+    f.seen.release.store(true, Ordering::SeqCst);
+    assert!(
+        f.wait(&[&id])
+            .contains("Report from `reviewer-1` (Reviewer, finished)")
+    );
+}
+
+#[test]
+fn failures_refusals_and_children_that_cant_start_report_why() {
+    let f = fixture(4, Duration::from_secs(10));
+    let failed = f.start("delegate_to_reviewer", "fail");
+    let refused = f.start("delegate_to_reviewer", "refuse");
+    let unstartable = f.start("delegate_to_reviewer", "unstartable");
+    let answer = f.wait(&[&failed, &refused, &unstartable]);
+    let answer = if answer.contains("Still running") {
+        format!("{answer}\n{}", f.wait(&[&failed, &refused, &unstartable]))
+    } else {
+        answer
+    };
+    let answer = if answer.contains("Still running") {
+        format!("{answer}\n{}", f.wait(&[&failed, &refused, &unstartable]))
+    } else {
+        answer
+    };
+    assert!(
+        answer.contains("(Reviewer, failed)\n\nReviewer failed: "),
+        "{answer}"
+    );
+    assert!(answer.contains("the model went away"), "{answer}");
+    assert!(
+        answer.contains("(Reviewer, refused)\n\nReviewer refused to carry on with the task."),
+        "{answer}"
+    );
+    assert!(
+        answer.contains("Reviewer couldn't start: its MCP server isn't set up"),
+        "{answer}"
+    );
+    assert!(
+        f.wait(&["nobody-1"])
+            .contains("No subagent has the id `nobody-1`.")
+    );
+}
+
+#[test]
+fn children_never_get_bruks_tools() {
+    // The host has no relay, so a child given Bruk's tools wouldn't even open.
+    let f = fixture(4, Duration::from_secs(10));
+    let id = f.start("delegate_to_reviewer", "quick");
+    assert!(f.wait(&[&id]).contains("(Reviewer, finished)"));
+    let starts = lock(&f.seen.starts);
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].bruk_mcp_server, None);
+}
+
+#[test]
+fn stop_ends_running_and_queued_children_and_nothing_more_starts() {
+    let f = fixture(1, Duration::from_secs(10));
+    let running = f.start("delegate_to_reviewer", "hold");
+    let queued = f.start("delegate_to_test_writer", "hold");
+    assert!(wait_until(Duration::from_secs(10), || lock(&f.seen.starts)
+        .len()
+        == 1));
+    f.subagents.stop(Duration::from_secs(5));
+    // The queued one reports at once, the running one once its turn has stopped.
+    let mut answer = f.wait(&[&running, &queued]);
+    if answer.contains("Still running") {
+        answer.push_str(&f.wait(&[&running]));
+    }
+    assert!(answer.contains("(Reviewer, stopped)"), "{answer}");
+    assert!(
+        answer.contains("(Test writer, stopped)\n\nTest writer was stopped before it started."),
+        "{answer}"
+    );
+    assert!(*lock(&f.seen.cancels) >= 1);
+    assert_eq!(
+        lock(&f.seen.starts).len(),
+        1,
+        "the queued one never started"
+    );
+    assert!(
+        f.call("delegate_to_reviewer", json!({ "task": "more" }))
+            .is_err()
+    );
+    // Its stopped turn's usage still counts.
+    let usage: u64 = f
+        .subagents
+        .finished()
+        .iter()
+        .filter_map(|(_, report)| report.usage.as_ref())
+        .map(UsageReport::total_tokens)
+        .sum();
+    assert_eq!(usage, 110);
+}
+
+#[test]
+fn closing_after_the_parents_turn_stops_the_children_nobody_waited_for() {
+    let f = fixture(4, Duration::from_secs(10));
+    f.start("delegate_to_reviewer", "hold");
+    assert!(wait_until(Duration::from_secs(10), || lock(&f.seen.starts)
+        .len()
+        == 1));
+    f.subagents.close(Duration::from_millis(500));
+    let finished = f.subagents.finished();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].1.outcome, ChildOutcome::Stopped);
+    assert!(*lock(&f.seen.closes) >= 1, "its session was closed");
+}

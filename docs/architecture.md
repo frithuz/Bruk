@@ -46,6 +46,25 @@ host answers every permission request for the server itself, and each agent's mo
 server the way the agent takes it (`factory_acp::bruk_mcp`). The measurements behind these choices
 are in BRUK-109's spike document.
 
+## Subagents
+
+A step whose Bruk agent declares subagents hands them work through Bruk's own MCP server
+(BRUK-111): `factory_modules::subagents::Subagents` gives the parent session a start tool for each
+subagent and a shared wait tool, runs each child in a session of its own through the host on a
+thread of its own, queues starts past the limit, and turns how each child ended into its report.
+It's generic so chats can use it too: the caller's `SubagentLauncher` builds each child's
+session and hears what it does. For steps that's the runner's `ChildLauncher`, which starts from
+the step's own session request (agent, worktree, environment and secrets, redactor, network
+policy) and applies the subagent's `SubagentContextSpec`: the step context resolves each
+subagent's instructions, tool lists, mode (never wider than the step's) and MCP servers up front.
+A child never gets Bruk's tools, so there's one level only. How many run at once resolves in
+`factory_config::subagents` (workflow, then project, then Preferences).
+
+Children end before their parent: on Stop the runner closes the children (stops them and waits)
+before it stops the step's turn, and the host cancels and closes sessions newest first when Bruk
+quits, since a child always opens after its parent. Each agent's own subagents are turned off in
+`factory_acp::sandbox`, in every session.
+
 ## Boundaries
 
 - `factory-module-api` depends on no other `factory-*` crate.

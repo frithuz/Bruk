@@ -894,6 +894,24 @@ pub fn toggle_project_inherit_host_path() {
     });
 }
 
+/// Moves how many subagents an agent step runs at once in the active project. Unset, it starts
+/// from Preferences' default, and going below 1 unsets it again, so it follows Preferences.
+pub fn step_project_max_concurrent_subagents(delta: i32) {
+    core().with_untracked(|core| {
+        let app = core.preferences.general.max_concurrent_subagents;
+        project_settings().update(|settings_state| {
+            let settings = settings_state.ensure_project_settings_mut(core);
+            settings.max_concurrent_subagents =
+                factory_config::subagents::step_project_subagents_at_once(
+                    settings.max_concurrent_subagents,
+                    delta,
+                    app,
+                );
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
 pub fn step_project_max_loop_attempts(delta: i32) {
     core().with_untracked(|core| {
         project_settings().update(|settings_state| {
