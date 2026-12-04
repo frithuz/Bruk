@@ -246,8 +246,8 @@ pub struct RunHoldReport {
     /// running, which had gone quiet too (BRUK-123), as people read them (`Reviewer
     /// (reviewer-1)`).
     pub quiet_subagents: Vec<String>,
-    /// Set when the step `before` found its agent signed out (BRUK-117), so whoever started the
-    /// run checks the agent again at once.
+    /// Set when the step `before` found its agent signed out (BRUK-117), itself or through one of
+    /// its subagents (BRUK-126), so whoever started the run checks the agent again at once.
     pub signed_out: bool,
     /// Set when the step `before`, read-only, moved its checkout in a way Bruk doesn't undo
     /// (BRUK-131): what its agent did, for people to read after its name.

@@ -61,6 +61,13 @@ held. The step shows as Needs sign-in with what it used and what the agent said,
 its finished steps, their outputs, its worktree and what it has spent. Its Inbox item ("Run #12
 needs sign-in") opens it.
 
+The same goes for one of the step's [subagents](../agents/subagents.md), which run on the step's
+agent: a subagent whose session won't open, or whose turn fails, because the agent isn't signed in
+holds the run at its step as Needs sign-in, even if the step's agent would have gone on without it.
+Bruk stops the step's other subagents and its turn rather than handing its agent the subagent's
+failure, the step's transcript names the subagent that found it ("Claude isn't signed in, as its
+subagent Reviewer (reviewer-1) found"), and what the step and its subagents used counts.
+
 Bruk counts the agent as signed out at once and checks it again, so its chats freeze, workflows
 with a step that uses it are held back, and intake passes over their issues, without waiting for
 the check. Other runs that could still reach a step that uses it keep going until the check
@@ -71,8 +78,8 @@ passed), its chats and workflows go on by themselves, and no other run has stopp
 
 While the agent is signed out, the run offers only its page in Settings › Providers and **Stop
 Run**. Once it's signed in again (or its check no longer finds it signed out), **Retry Step** runs
-the step again, as the same step of the run view and with what the steps before it gave. Restart
-Fresh isn't offered.
+the whole step again, its subagents included, as the same step of the run view and with what the
+steps before it gave. Restart Fresh isn't offered.
 
 Only the agent's own sign-in error counts (ACP's authentication error, or what its module knows to
 be one), never wording: an MCP server's error that says "please sign in", or that carries the

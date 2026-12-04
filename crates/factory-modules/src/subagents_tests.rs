@@ -25,10 +25,10 @@ use serde_json::{Value, json};
 use factory_types::{SubagentStatus, SubagentWait};
 
 use crate::{
-    BrukTool, BrukToolCall, BrukTools, ChildChange, ChildModels, ChildOutcome, ModelPick,
-    ModuleHost, ModuleHostConfig, SessionRequest, SubagentChild, SubagentDef, SubagentLauncher,
-    SubagentSettings, Subagents, lock,
-    subagents::{WAIT_TOOL, excerpt, quiet_cause},
+    BrukTool, BrukToolCall, BrukTools, ChildChange, ChildModels, ChildOutcome, ChildSignedOut,
+    ModelPick, ModuleHost, ModuleHostConfig, SessionRequest, SubagentChild, SubagentDef,
+    SubagentLauncher, SubagentSettings, Subagents, lock,
+    subagents::{WAIT_TOOL, excerpt, quiet_cause, signed_out_cause},
 };
 
 /// What the fake agent's sessions were asked, and what lets a waiting turn end.
@@ -38,6 +38,10 @@ struct Seen {
     cancels: Mutex<u32>,
     closes: Mutex<u32>,
     release: AtomicBool,
+    /// Sessions don't open: the agent is signed out.
+    signed_out_opens: AtomicBool,
+    /// Lets a `sign out later` turn find the agent signed out.
+    sign_out: AtomicBool,
 }
 
 struct Agent(Arc<Seen>);
@@ -66,6 +70,11 @@ impl AgentProvider for Agent {
         _cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
         lock(&self.0.starts).push(request);
+        if self.0.signed_out_opens.load(Ordering::SeqCst) {
+            return Err(AgentError::AuthRequired {
+                message: "Not logged in".into(),
+            });
+        }
         Ok(Arc::new(Session {
             seen: Arc::clone(&self.0),
             cancelled: CancelToken::new(),
@@ -74,7 +83,8 @@ impl AgentProvider for Agent {
 }
 
 /// A turn does what its task says: `hold` waits to be released or stopped, `fail` fails,
-/// `refuse` refuses, and anything else is answered `done: <task>` at a cost of 1¢.
+/// `refuse` refuses, `sign out later` finds the agent signed out once told to, and anything
+/// else is answered `done: <task>` at a cost of 1¢.
 struct Session {
     seen: Arc<Seen>,
     cancelled: CancelToken,
@@ -114,6 +124,15 @@ impl AgentSession for Session {
                 Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(usage))
             }
             "fail" => Err(AgentError::other("the model went away")),
+            "sign out later" => {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !self.seen.sign_out.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(AgentError::AuthRequired {
+                    message: "Authentication required".into(),
+                })
+            }
             "refuse" => Ok(PromptOutcome::new(StopReason::Refusal)),
             _ => Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(usage)),
         }
@@ -544,6 +563,129 @@ fn failures_refusals_and_children_that_cant_start_report_why() {
     assert!(
         f.wait(&["nobody-1"])
             .contains("No subagent has the id `nobody-1`.")
+    );
+    // None of them found the agent signed out.
+    assert_eq!(f.subagents.signed_out(), None);
+}
+
+/// A child whose turn finds the agent signed out (BRUK-126) hands its parent no report it might
+/// work around: a wait already under way returns at once saying that Bruk is ending the parent's
+/// turn, and so do the waits and starts after it. Nothing more starts, not even a queued child,
+/// and the parent's side learns what it found, to stop the rest and hold the work.
+#[test]
+fn a_child_that_finds_its_agent_signed_out_ends_its_parents_work_without_a_report() {
+    let f = fixture(2, Duration::from_secs(10));
+    let held = f.start("delegate_to_reviewer", "hold");
+    let signing_out = f.start("delegate_to_test_writer", "sign out later");
+    let queued = f.start("delegate_to_reviewer", "quick");
+    assert!(wait_until(Duration::from_secs(10), || lock(&f.seen.starts)
+        .len()
+        == 2));
+    assert_eq!(f.subagents.signed_out(), None);
+    let seen = Arc::clone(&f.seen);
+    let signing = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        seen.sign_out.store(true, Ordering::SeqCst);
+    });
+    let started = Instant::now();
+    let answer = f.wait(&[&held, &signing_out, &queued]);
+    signing.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "it didn't wait out its limit"
+    );
+    assert!(
+        answer.starts_with(
+            "Bruk is ending this turn: subagent Test writer (test-writer-1) found the agent signed out"
+        ),
+        "{answer}"
+    );
+    assert!(!answer.contains("Report from"), "{answer}");
+    assert_eq!(
+        f.subagents.signed_out(),
+        Some(ChildSignedOut {
+            child: "Test writer (test-writer-1)".to_owned(),
+            message: "Authentication required".to_owned(),
+        })
+    );
+    // Nothing was handed over, so the wait isn't said; the next one says the same.
+    assert!(f.waits().is_empty());
+    assert_eq!(f.wait(&[&held]), answer);
+    let refused = f
+        .call("delegate_to_reviewer", json!({ "task": "more" }))
+        .unwrap_err();
+    assert_eq!(refused, answer);
+    // The queued child never starts, even once the one that found it has ended.
+    assert!(wait_until(Duration::from_secs(10), || f
+        .subagents
+        .finished()
+        .len()
+        == 1));
+    assert_eq!(lock(&f.seen.starts).len(), 2);
+    let running: Vec<String> = f
+        .subagents
+        .running()
+        .iter()
+        .map(SubagentChild::label)
+        .collect();
+    assert_eq!(running, ["Reviewer (reviewer-1)"]);
+    // The parent's side stops the rest.
+    f.subagents.close(Duration::from_millis(500));
+    assert_eq!(lock(&f.seen.starts).len(), 2);
+    let changes = f.changes();
+    assert!(
+        changes.contains(&"test-writer-1 failed".to_owned()),
+        "{changes:?}"
+    );
+    assert!(
+        changes.contains(&"reviewer-1 stopped".to_owned()),
+        "{changes:?}"
+    );
+    assert!(
+        changes.contains(&"reviewer-2 stopped (never ran)".to_owned()),
+        "{changes:?}"
+    );
+}
+
+/// A child whose session won't open because the agent is signed out counts the same way
+/// (BRUK-126).
+#[test]
+fn a_child_whose_session_wont_open_for_a_sign_in_ends_its_parents_work_too() {
+    let f = fixture(4, Duration::from_secs(10));
+    f.seen.signed_out_opens.store(true, Ordering::SeqCst);
+    let id = f.start("delegate_to_reviewer", "quick");
+    let answer = f.wait(&[&id]);
+    assert!(
+        answer.starts_with(
+            "Bruk is ending this turn: subagent Reviewer (reviewer-1) found the agent signed out"
+        ),
+        "{answer}"
+    );
+    assert_eq!(
+        f.subagents.signed_out(),
+        Some(ChildSignedOut {
+            child: "Reviewer (reviewer-1)".to_owned(),
+            message: "Not logged in".to_owned(),
+        })
+    );
+    assert!(wait_until(Duration::from_secs(10), || f
+        .subagents
+        .finished()
+        .len()
+        == 1));
+    let finished = f.subagents.finished();
+    assert_eq!(finished[0].1.outcome, ChildOutcome::Failed);
+    assert_eq!(finished[0].1.text, "Reviewer couldn't start: Not logged in");
+}
+
+/// A step or reply that stops for a sign-in says whose agent it is, and which of its subagents
+/// found it, when one did (BRUK-126).
+#[test]
+fn a_sign_out_names_the_subagent_that_found_it() {
+    assert_eq!(signed_out_cause("Claude", None), "Claude isn't signed in");
+    assert_eq!(
+        signed_out_cause("Codex", Some("Reviewer (reviewer-1)")),
+        "Codex isn't signed in, as its subagent Reviewer (reviewer-1) found"
     );
 }
 

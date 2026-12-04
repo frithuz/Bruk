@@ -126,7 +126,9 @@ All of Them), or stop the run (Stop Run). A session that timed out while opening
 whose turn the host cancelled for going quiet shows as timed out and holds its run at that step, to
 run it again in a new session (Retry Step) or stop. A step whose session or turn fails with
 `AgentError::AuthRequired` shows as needing sign-in and holds its run at that step the same way, and
-Bruk checks the agent again at once. The tokens of every session the step opened count toward it.
+Bruk checks the agent again at once; so does a step one of whose subagents' sessions or turns fails
+with it, which also stops the step's other subagents and its own turn. The tokens of every session
+the step opened count toward it.
 
 Chats work the same way, one session per message: a new session for a chat's first message, and
 after that the chat's own session reopened with `resume_session_id` and `replay_history: false`, so
@@ -149,5 +151,6 @@ message again, and Start Without All of Them when several stopped it; one that f
 stopping the reply gets Leave It Out, which only leaves it out of later sessions. A turn whose
 session timed out while opening, with no server to blame, fails with Try Again, which sends the
 message again. A turn the host cancelled for going quiet fails saying how long the agent sent
-nothing, naming the subagents it was waiting for when they had gone quiet too. A turn whose session or turn fails with `AgentError::AuthRequired` fails and freezes the
+nothing, naming the subagents it was waiting for when they had gone quiet too. A turn whose session or turn fails with `AgentError::AuthRequired`, or one of whose subagents'
+sessions or turns does (which also stops its other subagents and the turn), fails and freezes the
 chat as needing sign-in, and Bruk checks the agent again at once.

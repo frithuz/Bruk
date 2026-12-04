@@ -42,6 +42,12 @@
 //!   ([`SubagentLauncher::on_wait`]): Bruk's own record, which the step's transcript and the chat
 //!   show nested under the start call, rather than what the parent's agent shows of its calls.
 //!   [`ChildSignal`] carries all of it to the thread that shows the parent's turn.
+//! - **Signed out** (BRUK-126). A child runs on its parent's agent, so a child whose session won't
+//!   open, or whose turn fails, because that agent is signed out ([`AgentError::AuthRequired`])
+//!   means the parent can't go on either. Bruk keeps the finding ([`Subagents::signed_out`]), starts
+//!   no other child, and hands the parent no report it could work around: its waits and starts say
+//!   that Bruk is ending its turn. The parent's side stops the other children and the parent's turn,
+//!   and holds the step, or freezes the chat, as needing sign-in, as the parent's own sign-out does.
 
 use std::{
     collections::BTreeMap,
@@ -54,8 +60,8 @@ use std::{
 use factory_module_api::{
     CancelToken,
     agent::{
-        AgentEvent, PromptRequest, SandboxMode, SessionConfigOption, StopReason, ToolCall,
-        UsageReport,
+        AgentError, AgentEvent, PromptRequest, SandboxMode, SessionConfigOption, StopReason,
+        ToolCall, UsageReport,
     },
     settings::SelectChoice,
 };
@@ -63,8 +69,9 @@ use factory_types::{SubagentRef, SubagentStatus, SubagentWait, format_span};
 use serde_json::{Value, json};
 
 use crate::{
-    BrukTool, BrukToolCall, BrukToolHandler, BrukTools, HostSession, MAX_BRUK_TOOL_CALL_SECS,
-    ModuleHost, SessionEventSink, SessionRequest, TurnError, TurnOutcome, lock,
+    BrukTool, BrukToolCall, BrukToolHandler, BrukTools, HostError, HostSession,
+    MAX_BRUK_TOOL_CALL_SECS, ModuleHost, SessionEventSink, SessionRequest, TurnError, TurnOutcome,
+    lock,
     workspace::{self, EventPaths, ThrowawayCopy},
 };
 
@@ -231,6 +238,16 @@ pub fn quiet_cause(agent: &str, quiet: Duration, subagents: &[String]) -> String
     }
 }
 
+/// Why a step or chat reply whose agent, `agent`, turned out to be signed out stopped: `"Claude
+/// isn't signed in"`, or, when its subagent `child` ([`SubagentChild::label`]) is the one that found
+/// it (BRUK-126), `"Claude isn't signed in, as its subagent Reviewer (reviewer-1) found"`.
+pub fn signed_out_cause(agent: &str, child: Option<&str>) -> String {
+    match child {
+        None => format!("{agent} isn't signed in"),
+        Some(child) => format!("{agent} isn't signed in, as its subagent {child} found"),
+    }
+}
+
 /// The first line of `text`, cut to 160 characters: what a notice quotes of a child's task or
 /// report.
 pub fn excerpt(text: &str) -> String {
@@ -284,6 +301,17 @@ impl SubagentChild {
     pub fn label(&self) -> String {
         format!("{} ({})", self.subagent.name, self.id)
     }
+}
+
+/// What a child found when its session wouldn't open, or its turn failed, because its agent is
+/// signed out (BRUK-126): its parent's agent, so the parent can't go on either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChildSignedOut {
+    /// The child that found it, as people read it: `Reviewer (reviewer-1)`.
+    pub child: String,
+    /// What the agent or its module said, redacted with the child's session.
+    pub message: String,
 }
 
 /// How a child ended.
@@ -431,6 +459,9 @@ struct State {
     children: Vec<Child>,
     /// Stop: nothing more starts.
     stopping: bool,
+    /// The first child that found the agent signed out (BRUK-126): nothing more starts, and no
+    /// wait hands over a report.
+    signed_out: Option<ChildSignedOut>,
     /// The last count given to each subagent's children.
     counts: BTreeMap<String, u32>,
 }
@@ -590,6 +621,14 @@ impl Subagents {
             .collect()
     }
 
+    /// What the first child that found the parent's agent signed out found, once one has
+    /// (BRUK-126): its session wouldn't open, or its turn failed, for a sign-in. From then on no
+    /// child starts and no wait hands over a report. The parent's side stops the other children
+    /// and the parent's turn, and holds the step, or freezes the chat, as needing sign-in.
+    pub fn signed_out(&self) -> Option<ChildSignedOut> {
+        lock(&self.inner.state).signed_out.clone()
+    }
+
     /// Every child that has ended, with its report, in the order they were started.
     pub fn finished(&self) -> Vec<(SubagentChild, ChildReport)> {
         lock(&self.inner.state)
@@ -636,6 +675,9 @@ impl Inner {
     fn start(this: &Arc<Self>, subagent: SubagentDef, task: String) -> Result<String, String> {
         let (child, running) = {
             let mut state = lock(&this.state);
+            if let Some(found) = &state.signed_out {
+                return Err(signed_out_answer(found));
+            }
             if state.stopping {
                 return Err(
                     "Bruk is stopping this agent's work, so no subagent can start.".to_owned(),
@@ -843,6 +885,7 @@ impl Inner {
             }
             Err(err) => {
                 flush();
+                self.found_signed_out(child, &err);
                 return ChildReport::new(
                     ChildOutcome::Failed,
                     format!("{name} couldn't start: {err}"),
@@ -878,7 +921,32 @@ impl Inner {
         let result = session.prompt(PromptRequest::text(task), cancel);
         session.close();
         flush();
+        if let Err(err) = &result
+            && !cancel.is_cancelled()
+        {
+            self.found_signed_out(child, &err.error);
+        }
         report(child, result, cancel.is_cancelled())
+    }
+
+    /// Keeps what `child` found when `error` says its agent is signed out (BRUK-126), unless
+    /// another child found it first: from now on nothing more starts, and no wait hands over a
+    /// report, but says that Bruk is ending the parent's turn. Waits wake to say so at once.
+    fn found_signed_out(&self, child: &SubagentChild, error: &HostError) {
+        let HostError::Agent(AgentError::AuthRequired { message }) = error else {
+            return;
+        };
+        let mut state = lock(&self.state);
+        state.stopping = true;
+        if state.signed_out.is_none() {
+            log::info!(target: "bruk::modules", "subagent.signed_out id={}", child.id);
+            state.signed_out = Some(ChildSignedOut {
+                child: child.label(),
+                message: message.clone(),
+            });
+        }
+        drop(state);
+        self.changed.notify_all();
     }
 
     /// Records how `child` ended, tells its launcher, wakes the waits, and starts the next queued
@@ -995,7 +1063,7 @@ impl Inner {
         };
         loop {
             let (fresh, all_done) = ready(&state);
-            if fresh || all_done || cancel.is_cancelled() {
+            if fresh || all_done || cancel.is_cancelled() || state.signed_out.is_some() {
                 break;
             }
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
@@ -1010,6 +1078,11 @@ impl Inner {
         if cancel.is_cancelled() {
             return String::new();
         }
+        // A child found the agent signed out: no report, which the agent might work around, but
+        // that its turn is ending (BRUK-126). Nothing was handed over, so nothing is said.
+        if let Some(found) = &state.signed_out {
+            return signed_out_answer(found);
+        }
         // Nothing new and nothing left to come: give the reports again rather than nothing.
         let (fresh, all_done) = ready(&state);
         let (text, waited) = answer(&mut state, &ids, !fresh && all_done);
@@ -1017,6 +1090,15 @@ impl Inner {
         self.launcher.on_wait(&waited);
         text
     }
+}
+
+/// What the parent's agent is told, by a wait or a start, once one of its children found the agent
+/// signed out (BRUK-126): that Bruk is ending its turn, rather than a report to work around.
+fn signed_out_answer(found: &ChildSignedOut) -> String {
+    format!(
+        "Bruk is ending this turn: subagent {} found the agent signed out, so neither you nor any subagent can carry on until someone signs it in again. Bruk holds this work until then and stops your subagents. Stop here: don't work around it or start anything else.",
+        found.child
+    )
 }
 
 /// The wait tool's answer, marking the reports it gives as delivered, and what it returned, for

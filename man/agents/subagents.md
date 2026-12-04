@@ -60,7 +60,9 @@ aren't available.
 
 ## Reports
 
-A subagent's reply is its report. One that fails, refuses or is stopped reports that, and why.
+A subagent's reply is its report. One that fails, refuses or is stopped reports that, and why. One
+that finds the agent signed out doesn't report: it stops its step or chat instead (see
+[Questions, costs and Stop](#questions-costs-and-stop)).
 
 ## Read-only subagents on Antigravity
 
@@ -151,6 +153,16 @@ nodes:
 - **Stop** ends the subagents first, then the step's or chat's own turn. A subagent still running
   when the step's agent finishes, or when the chat's reply ends, is stopped. Quitting Bruk ends
   subagents before the agents that started them.
+- **Signed out.** A subagent runs on its step's or chat's agent, so one whose session won't open,
+  or whose turn fails, because that agent isn't signed in stops its step or chat the way the
+  step's or chat's own turn would. The agent that started it gets no failure report it might work
+  around: Bruk stops the other subagents and the step's or chat's turn, holds the run at that step
+  as **Needs sign-in**, or freezes the chat, and checks the agent again (see
+  [Held runs](../workflows/held-runs.md#runs-whose-agent-turns-out-to-be-signed-out) and
+  [Frozen chats](../chats/README.md#frozen-chats)). The step's transcript or the chat names the
+  subagent that found it ("Claude isn't signed in, as its subagent Reviewer (reviewer-1) found"),
+  and its run shows as failed. Once the agent is signed in, **Retry Step** runs the whole step
+  again, its subagents included. What the step or reply and its subagents used still counts.
 - **Step timeout.** What a subagent does counts as its step's or chat's own, so a step waiting on a
   subagent that's working doesn't time out (see [Workflows](../workflows/README.md#agent-steps)).
   Waiting isn't working, though: the parent's calls of the start and wait tools don't count,

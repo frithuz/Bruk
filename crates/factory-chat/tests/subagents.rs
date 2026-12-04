@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
@@ -1333,6 +1333,153 @@ fn a_chat_turn_waiting_on_a_quiet_subagent_ends_however_often_it_waits() {
             SubagentStatus::Stopped,
             "{agent:?}"
         );
+    }
+}
+
+// ---- Subagents that find the agent signed out (BRUK-126) ---------------------------------------
+
+/// Where a subagent finds the chat's agent signed out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Finding {
+    /// Its session won't open.
+    Opening,
+    /// Its turn fails.
+    Turn,
+}
+
+/// What the chat's turn saw while a subagent found its agent signed out.
+#[derive(Default)]
+struct SignOut {
+    /// Scout's turn has started: it works until it's stopped.
+    scout_started: AtomicBool,
+    /// What the chat's agent's wait for its subagents returned.
+    answer: Mutex<String>,
+    /// The chat's session.
+    chat_session: Mutex<String>,
+}
+
+/// A chat whose agent starts Scout, which works until it's stopped, then Helper, which finds the
+/// agent signed out where `finding` says (`-32000` from `session/new` or `session/prompt`), and
+/// waits for them. With `waits_for_cancel`, the chat's turn then waits to be cancelled, and
+/// otherwise finishes on what its wait returned, as an agent that took it for a report would.
+fn signing_out_fixture(
+    agent: Agent,
+    finding: Finding,
+    waits_for_cancel: bool,
+) -> (Fixture, Arc<SignOut>) {
+    let seen = Arc::new(SignOut::default());
+    let turns = Arc::clone(&seen);
+    let fake: Arc<OnceLock<FakeAcpAgent>> = Arc::default();
+    let signs_out = Arc::clone(&fake);
+    let f = fixture(agent, move |turn| {
+        match turn.prompt_text().as_str() {
+            "Look around." => {
+                turns.scout_started.store(true, Ordering::SeqCst);
+                turn.wait_for_cancel(Duration::from_secs(20));
+                return FakeTurnEnd::cancelled().with_usage(child_usage());
+            }
+            "Count the files." => return FakeTurnEnd::failing(-32000, "Authentication required"),
+            _ => {}
+        }
+        *lock(&turns.chat_session) = turn.session_id().to_owned();
+        let server = turn.mcp_server("bruk").unwrap();
+        let scout = delegate(&server, "delegate_to_scout", "Look around.");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !turns.scout_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if finding == Finding::Opening {
+            signs_out.get().unwrap().set_signed_in(false);
+        }
+        let helper = delegate(&server, "delegate_to_helper", "Count the files.");
+        let answer = text_of(&server.call("wait_for_subagents", json!({ "ids": [helper, scout] })));
+        *lock(&turns.answer) = answer.clone();
+        if waits_for_cancel {
+            turn.wait_for_cancel(Duration::from_secs(20));
+            return FakeTurnEnd::cancelled().with_usage(chat_usage());
+        }
+        turn.message(&format!("Going on without it. {answer}"));
+        FakeTurnEnd::end_turn().with_usage(chat_usage())
+    });
+    let _ = fake.set(f.fake.clone().requiring_auth());
+    f.fake.set_signed_in(true);
+    (f, seen)
+}
+
+/// A subagent whose session won't open, or whose turn fails, because the chat's agent is signed
+/// out ends the reply as the chat's own turn would, the same way for every agent: the chat says
+/// its agent is signed out, so whoever runs it freezes it and checks the agent again, and the
+/// reply fails naming the subagent. The chat's agent gets no report to work around, but that its
+/// turn is ending, and its turn and its other subagents are stopped; one that finishes its turn
+/// anyway ends the same way.
+#[test]
+fn a_subagent_that_finds_its_agent_signed_out_freezes_the_chat_for_every_agent() {
+    for agent in AGENTS {
+        for finding in [Finding::Opening, Finding::Turn] {
+            let waits_for_cancel = finding == Finding::Opening;
+            let (f, seen) = signing_out_fixture(agent, finding, waits_for_cancel);
+            let started = Instant::now();
+            let events = turn(f.request(Duration::from_secs(10)));
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{agent:?} {finding:?}"
+            );
+            let name = agent.name();
+            assert_eq!(
+                finished(&events),
+                (
+                    ChatSessionStatus::Failed,
+                    Some(format!(
+                        "{name} isn't signed in, as its subagent Helper (helper-1) found, so Bruk stopped this reply: Authentication required."
+                    ))
+                ),
+                "{agent:?} {finding:?}"
+            );
+            let signed_out: Vec<usize> = events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| matches!(event, ChatEvent::AgentSignedOut))
+                .map(|(at, _)| at)
+                .collect();
+            assert_eq!(signed_out.len(), 1, "{agent:?} {finding:?}");
+            let ended = events
+                .iter()
+                .position(|event| matches!(event, ChatEvent::TurnFinished { .. }))
+                .unwrap();
+            assert!(signed_out[0] < ended, "{agent:?} {finding:?}");
+            let answer = lock(&seen.answer).clone();
+            assert!(
+                answer.starts_with(
+                    "Bruk is ending this turn: subagent Helper (helper-1) found the agent signed out"
+                ),
+                "{agent:?} {finding:?} {answer}"
+            );
+            assert!(!answer.contains("Report from"), "{agent:?} {finding:?}");
+            if waits_for_cancel {
+                let chat_session = lock(&seen.chat_session).clone();
+                assert!(
+                    first(&f, "session/cancel", &chat_session).is_some(),
+                    "{agent:?} {finding:?}: the chat's turn was cancelled"
+                );
+            }
+            // What the turn and Scout used still counts.
+            assert_eq!(
+                turn_tokens(&events),
+                CHAT_TOKENS + CHILD_TOKENS,
+                "{agent:?} {finding:?}"
+            );
+            let chat = chat_after(&events);
+            assert_eq!(
+                chat_run(&chat, "helper-1").status,
+                SubagentStatus::Failed,
+                "{agent:?} {finding:?}"
+            );
+            assert_eq!(
+                chat_run(&chat, "scout-1").status,
+                SubagentStatus::Stopped,
+                "{agent:?} {finding:?}"
+            );
+        }
     }
 }
 

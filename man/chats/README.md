@@ -101,8 +101,10 @@ any more, its agent's module is turned off in Preferences › Modules or didn't 
 agent's module no longer lists the chat's model (before the module has listed any models, the
 model counts as unknown, not gone). A chat whose agent's last check found it signed out, not
 installed, still installing or failed to install **Needs sign-in**, and so does one whose message
-just found its agent signed out: its reply fails, and Bruk counts the agent as signed out at once
-and checks it again, so every chat with that agent freezes and workflows that use it start no new
+just found its agent signed out, itself or through one of its subagents: its reply fails (one of
+its subagents finding it stops the others and the reply, and the reply's notice names that
+subagent), and Bruk counts the agent as signed out at once and checks it again, so every chat with
+that agent freezes and workflows that use it start no new
 runs, without waiting for the check. Runs already going stop only once the check finds it signed
 out too (see [Held runs](../workflows/held-runs.md#runs-whose-agent-turns-out-to-be-signed-out)).
 Only the agent's own sign-in error counts, not an error that only reads like one (an MCP

@@ -31,7 +31,10 @@
 //! A step whose session won't open, or whose turn fails, because its agent is signed out
 //! ([`AgentError::AuthRequired`]: ACP's auth error, or the module's own judgment) holds the run
 //! at it as needing sign-in (BRUK-117), rather than failing it: whoever started the run checks the
-//! agent again at once, and Retry Step runs the step again once it is signed in.
+//! agent again at once, and Retry Step runs the step again once it is signed in. A subagent's
+//! session or turn that finds the agent signed out holds the step the same way (BRUK-126): the
+//! other children are stopped, and so is the step's own turn, rather than carrying on with a
+//! failure report it might work around.
 //!
 //! For an agent that doesn't keep a read-only step read-only itself (Antigravity), the host checks
 //! the workspace after the step's turn, however it ended, and puts back what changed. What it
@@ -58,12 +61,12 @@ use factory_module_api::{
     },
 };
 use factory_modules::{
-    ChildChange, ChildModels, ChildOutcome, ChildSignal, HostError, HostSession, ModuleHost,
-    NoHost, PermissionPrompt, PermissionPrompter, PromptSettled, PromptSubagent, ReadOnlyCheck,
-    STARTING_AGENTS, SessionEnvironment, SessionEventSink, SessionRequest, SubagentChild,
-    SubagentDef, SubagentLauncher, Subagents, TurnError, TurnOutcome, open_timed_out_message,
-    sandbox_mode,
-    subagents::{is_subagent_tool_call, quiet_cause},
+    ChildChange, ChildModels, ChildOutcome, ChildSignal, ChildSignedOut, HostError, HostSession,
+    ModuleHost, NoHost, PermissionPrompt, PermissionPrompter, PromptSettled, PromptSubagent,
+    ReadOnlyCheck, STARTING_AGENTS, SessionEnvironment, SessionEventSink, SessionRequest,
+    SubagentChild, SubagentDef, SubagentLauncher, Subagents, TurnError, TurnOutcome,
+    open_timed_out_message, sandbox_mode,
+    subagents::{is_subagent_tool_call, quiet_cause, signed_out_cause},
     unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretsCache};
@@ -559,6 +562,9 @@ struct StepTranscript<'a> {
     /// The subagents still running when the step's last turn went quiet, which went quiet with
     /// it, as people read them (BRUK-123).
     quiet_subagents: Vec<String>,
+    /// What the first of the step's last session's subagents that found the agent signed out
+    /// found (BRUK-126).
+    child_signed_out: Option<ChildSignedOut>,
     /// What each of the step's subagents' sessions has done so far that its run doesn't show
     /// yet, by child id.
     children: HashMap<String, ChildLog>,
@@ -1101,8 +1107,9 @@ fn session_request(
 }
 
 /// Opens one session for the step, runs its turn (cancelling it when a server the step needs
-/// fails, and on Stop; the host cancels it when it goes quiet), and closes it. Its subagents'
-/// children, if it has any, are stopped and closed before it is.
+/// fails, when one of its subagents finds the agent signed out, and on Stop; the host cancels it
+/// when it goes quiet), and closes it. Its subagents' children, if it has any, are stopped and
+/// closed before it is.
 #[allow(clippy::too_many_arguments)]
 fn run_session(
     cursor: &ExecutionCursor<'_>,
@@ -1123,6 +1130,7 @@ fn run_session(
         }
     };
     let step_index = transcript.step_index;
+    transcript.child_signed_out = None;
     let events = tx.clone();
     let sink: Arc<dyn SessionEventSink> = Arc::new(move |event: AgentEvent| {
         let _ = events.send(Signal::Event(event));
@@ -1223,6 +1231,7 @@ fn run_session(
     let mut quiet_since: Option<Instant> = None;
     // The subagents still running when the turn went quiet, named before they're stopped.
     let mut quiet_subagents: Option<Vec<String>> = None;
+    let mut signed_out_since: Option<Instant> = None;
     let mut cancelled_for_mcp = false;
     let result = loop {
         match rx.recv_timeout(POLL) {
@@ -1243,6 +1252,26 @@ fn run_session(
                     children.subagents.close(STOP_GRACE);
                 }
                 quiet_since = Some(Instant::now());
+            }
+            None => {}
+        }
+        // A child found the agent signed out (BRUK-126): the other children end, and so does the
+        // step's own turn, which can't go on either, as Stop would end them.
+        match signed_out_since {
+            Some(at) if at.elapsed() > STOP_GRACE + STOP_GIVE_UP => break None,
+            Some(_) => {}
+            None if signed_out_child(children).is_some() => {
+                log::info!(
+                    "workflow.step.subagent_signed_out run_id={} step_index={step_index}",
+                    cursor.request.run_id
+                );
+                // Not drained here: the turn's end may be waiting on `rx` already.
+                if let Some(children) = children {
+                    children.subagents.close(STOP_GRACE);
+                }
+                session.stop(STOP_GRACE);
+                turn_cancel.cancel();
+                signed_out_since = Some(Instant::now());
             }
             None => {}
         }
@@ -1300,11 +1329,21 @@ fn run_session(
     };
     transcript.finish(
         cursor,
-        cursor.control.is_stopped() || transcript.went_quiet.is_some(),
+        cursor.control.is_stopped()
+            || transcript.went_quiet.is_some()
+            || signed_out_child(children).is_some(),
     );
     close_children(transcript);
+    // Read once the children have ended: one may have found the agent signed out after the
+    // step's turn ended, or before this thread saw it.
+    transcript.child_signed_out = signed_out_child(children);
     session.close();
     SessionEnd::Turn(result)
+}
+
+/// What the first of the step's subagents that found the agent signed out found (BRUK-126).
+fn signed_out_child(children: Option<&StepChildren>) -> Option<ChildSignedOut> {
+    children.and_then(|children| children.subagents.signed_out())
 }
 
 /// The step's subagents still running, as people read them: when its turn went quiet, the ones
@@ -1549,6 +1588,7 @@ pub(crate) fn execute_module_step(
         open_timeout_secs: None,
         went_quiet: None,
         quiet_subagents: Vec::new(),
+        child_signed_out: None,
         children: HashMap::new(),
     };
     // Servers the agent can't reach over their transport (Codex and SSE) are problems of the
@@ -1653,9 +1693,17 @@ pub(crate) fn execute_module_step(
     // the turn ended (BRUK-131): in a turn that finishes, as the step's failure.
     let checked = read_only_check(&end).filter(|check| !check.is_clean());
     let moved = checked.and_then(|check| check.head_moved.clone());
+    // The step's own session or turn, or else one of its subagents', found the agent signed out
+    // (BRUK-117, BRUK-126): what the agent said, and the subagent that found it.
+    let found_signed_out = signed_out(&end).map(|message| (message, None)).or_else(|| {
+        transcript
+            .child_signed_out
+            .as_ref()
+            .map(|found| (found.message.clone(), Some(found.child.clone())))
+    });
     let holds = !stopped
         && transcript.mcp_blocking.is_empty()
-        && (signed_out(&end).is_some() || transcript.went_quiet.is_some() || moved.is_some());
+        && (found_signed_out.is_some() || transcript.went_quiet.is_some() || moved.is_some());
     let in_failure = matches!(end, SessionEnd::Turn(Some(Ok(_))))
         && transcript.mcp_blocking.is_empty()
         && !holds;
@@ -1664,10 +1712,11 @@ pub(crate) fn execute_module_step(
     {
         transcript.notice(cursor, cursor.redactor.redact(&report));
     }
-    // A step whose agent turned out to be signed out holds the run at it (BRUK-117).
+    // A step whose agent turned out to be signed out holds the run at it (BRUK-117), whether its
+    // own session or turn found it or one of its subagents' did (BRUK-126).
     if !stopped
         && transcript.mcp_blocking.is_empty()
-        && let Some(message) = signed_out(&end)
+        && let Some((message, found_by)) = &found_signed_out
     {
         return Err(sign_in_step(
             cursor,
@@ -1677,7 +1726,8 @@ pub(crate) fn execute_module_step(
             step_index,
             started,
             &used,
-            &message,
+            message,
+            found_by.as_deref(),
         ));
     }
     // A step whose agent went quiet holds the run at it rather than failing (BRUK-116).
@@ -2037,10 +2087,10 @@ fn signed_out(end: &SessionEnd) -> Option<String> {
     }
 }
 
-/// Ends an agent step whose session or turn found its agent signed out (BRUK-117): it shows as
-/// needing sign-in, with what it used, and the run is held at it as needing sign-in, to run it
-/// again under the same number once the agent is signed in (Retry Step) or stop. Nothing it said
-/// becomes its output.
+/// Ends an agent step whose session or turn found its agent signed out (BRUK-117), or one of whose
+/// subagents' sessions or turns did (`found_by`, BRUK-126): it shows as needing sign-in, with what
+/// it used, and the run is held at it as needing sign-in, to run it again under the same number
+/// once the agent is signed in (Retry Step) or stop. Nothing it said becomes its output.
 #[allow(clippy::too_many_arguments)]
 fn sign_in_step(
     cursor: &mut ExecutionCursor<'_>,
@@ -2051,15 +2101,19 @@ fn sign_in_step(
     started: Instant,
     used: &StepUsage,
     message: &str,
+    found_by: Option<&str>,
 ) -> RunnerError {
-    let cause = format!("{} isn't signed in", transcript.provider.label());
+    let label = transcript.provider.label();
+    let cause = signed_out_cause(&label, None);
+    // The step's transcript names the subagent that found it; the run's banner says only that.
+    let found = signed_out_cause(&label, found_by);
     // What the agent or its module said, which may say what the login lacks.
     let said = cursor.redactor.redact(message.trim());
     let said = said.trim_end_matches('.');
     let stopped = if said.is_empty() {
-        format!("{cause}, so this step stopped.")
+        format!("{found}, so this step stopped.")
     } else {
-        format!("{cause}, so this step stopped: {said}.")
+        format!("{found}, so this step stopped: {said}.")
     };
     transcript.notice(
         cursor,
@@ -2079,10 +2133,11 @@ fn sign_in_step(
     });
     emit_live_diffs(cursor);
     log::info!(
-        "workflow.step.signed_out run_id={} step_index={step_index} step={:?} provider={} duration_ms={duration_ms} tokens={} cost_micros={}",
+        "workflow.step.signed_out run_id={} step_index={step_index} step={:?} provider={} by_subagent={} duration_ms={duration_ms} tokens={} cost_micros={}",
         cursor.request.run_id,
         step.name,
         transcript.provider.as_str(),
+        found_by.is_some(),
         used.tokens,
         used.cost_micros,
     );

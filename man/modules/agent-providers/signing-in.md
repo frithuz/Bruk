@@ -59,9 +59,9 @@ What Bruk does with the status:
 
 ## Sign-in errors
 
-A session that won't open, or a turn that fails, with `AgentError::AuthRequired` holds its workflow
-run at that step as needing sign-in (Retry Step runs the step again once the agent is signed in), or
-locks its chat as needing sign-in, and Bruk checks the agent again at once, counting it as signed
+A session that won't open, or a turn that fails, with `AgentError::AuthRequired`, a subagent's as
+well as a step's or chat's own, holds its workflow run at that step as needing sign-in (Retry Step
+runs the step again once the agent is signed in), or locks its chat as needing sign-in, and Bruk checks the agent again at once, counting it as signed
 out until the check answers, so its other chats, runs and held-back workflows follow straight away.
 So return `AuthRequired` only when signing in would help: ACP's authentication error (`-32000`),
 which `factory_acp`'s client turns into it, or what the module itself knows means it (a cloud

@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
@@ -1413,6 +1413,187 @@ fn a_step_waiting_on_a_quiet_subagent_times_out_however_often_it_waits() {
             SubagentStatus::Stopped,
             "{agent:?}"
         );
+    }
+}
+
+/// Where a subagent finds the step's agent signed out (BRUK-126).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Finding {
+    /// Its session won't open.
+    Opening,
+    /// Its turn fails.
+    Turn,
+}
+
+/// What the step's turns saw while a subagent found their agent signed out.
+#[derive(Default)]
+struct SignOut {
+    /// Scout's turn has started: it works until it's stopped.
+    scout_started: AtomicBool,
+    /// What the step's agent's wait for its subagents returned.
+    answer: Mutex<String>,
+    /// The step's turns so far.
+    step_turns: AtomicU32,
+    /// The session of the step's first turn.
+    step_session: Mutex<String>,
+}
+
+/// A step whose agent starts Scout, which works until it's stopped, then Helper, which finds the
+/// agent signed out where `finding` says (`-32000` from `session/new` or `session/prompt`), and
+/// waits for them. With `waits_for_cancel`, the step's first turn then waits to be cancelled, and
+/// otherwise finishes on what its wait returned, as an agent that took it for a report would. Its
+/// next turn (Retry Step) finishes at once.
+fn signing_out_fixture(
+    agent: Agent,
+    finding: Finding,
+    waits_for_cancel: bool,
+) -> (Fixture, Arc<SignOut>) {
+    let seen = Arc::new(SignOut::default());
+    let turns = Arc::clone(&seen);
+    let fake: Arc<OnceLock<FakeAcpAgent>> = Arc::default();
+    let signs_out = Arc::clone(&fake);
+    let f = fixture(agent, move |turn| {
+        match turn.prompt_text().as_str() {
+            "Look around." => {
+                turns.scout_started.store(true, Ordering::SeqCst);
+                turn.wait_for_cancel(Duration::from_secs(20));
+                return FakeTurnEnd::cancelled().with_usage(child_usage());
+            }
+            "Count the files." => return FakeTurnEnd::failing(-32000, "Authentication required"),
+            _ => {}
+        }
+        if turns.step_turns.fetch_add(1, Ordering::SeqCst) > 0 {
+            turn.message("Done this time.");
+            return FakeTurnEnd::end_turn().with_usage(step_usage());
+        }
+        *lock(&turns.step_session) = turn.session_id().to_owned();
+        let server = turn.mcp_server("bruk").unwrap();
+        let scout = delegate(&server, "delegate_to_scout", "Look around.");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !turns.scout_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if finding == Finding::Opening {
+            signs_out.get().unwrap().set_signed_in(false);
+        }
+        let helper = delegate(&server, "delegate_to_helper", "Count the files.");
+        let answer = text_of(&server.call("wait_for_subagents", json!({ "ids": [helper, scout] })));
+        *lock(&turns.answer) = answer.clone();
+        if waits_for_cancel {
+            turn.wait_for_cancel(Duration::from_secs(20));
+            return FakeTurnEnd::cancelled().with_usage(step_usage());
+        }
+        turn.message(&format!("Going on without it. {answer}"));
+        FakeTurnEnd::end_turn().with_usage(step_usage())
+    });
+    let _ = fake.set(f.fake.clone().requiring_auth());
+    f.fake.set_signed_in(true);
+    (f, seen)
+}
+
+/// A subagent whose session won't open, or whose turn fails, because the step's agent is signed
+/// out holds the step as needing sign-in, the way the step's own turn would, the same way for every
+/// agent (BRUK-126). The step's agent gets no report to work around, but that its turn is ending,
+/// and its turn and its other subagents are stopped; one that finishes its turn anyway is held all
+/// the same. The run is held at the step, saying so, and Retry Step runs the whole step again once
+/// the agent is signed in.
+#[test]
+fn a_subagent_that_finds_its_agent_signed_out_holds_the_step_for_every_agent() {
+    for agent in AGENTS {
+        for finding in [Finding::Opening, Finding::Turn] {
+            let waits_for_cancel = finding == Finding::Opening;
+            let (f, seen) = signing_out_fixture(agent, finding, waits_for_cancel);
+            let started = Instant::now();
+            let events = run(f.request(Duration::from_secs(10)));
+            let (status, error) = run_status(&events);
+            assert_eq!(
+                status,
+                RunExecutionState::NeedsSignIn,
+                "{agent:?} {finding:?} {error:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{agent:?} {finding:?}"
+            );
+            let name = agent.name();
+            let answer = lock(&seen.answer).clone();
+            assert!(
+                answer.starts_with(
+                    "Bruk is ending this turn: subagent Helper (helper-1) found the agent signed out"
+                ),
+                "{agent:?} {finding:?} {answer}"
+            );
+            assert!(!answer.contains("Report from"), "{agent:?} {finding:?}");
+            if waits_for_cancel {
+                let step_session = lock(&seen.step_session).clone();
+                assert!(
+                    position(&f, "session/cancel", &step_session).is_some(),
+                    "{agent:?} {finding:?}: the step's turn was cancelled"
+                );
+            }
+            // The step needs sign-in, with what it and Scout used, and says which subagent found
+            // it and what the agent said.
+            let (step_status, preview, tokens) = step_finished(&events);
+            assert_eq!(
+                step_status,
+                RunStepStatus::NeedsSignIn,
+                "{agent:?} {finding:?}"
+            );
+            assert_eq!(preview, format!("{name} isn't signed in"), "{agent:?}");
+            assert_eq!(tokens, STEP_TOKENS + CHILD_TOKENS, "{agent:?} {finding:?}");
+            let step = shown_step(&events);
+            let notice = format!(
+                "{name} isn't signed in, as its subagent Helper (helper-1) found, so this step stopped: Authentication required. Retry Step runs it again once it's signed in, and the steps before it keep their work."
+            );
+            assert!(
+                step.transcript.iter().any(|entry| matches!(
+                    entry,
+                    StepTranscriptEntry::Notice { message } if *message == notice
+                )),
+                "{agent:?} {finding:?} {:#?}",
+                step.transcript
+            );
+            assert_eq!(
+                subagent_run(&step, "helper-1").status,
+                SubagentStatus::Failed,
+                "{agent:?} {finding:?}"
+            );
+            assert_eq!(
+                subagent_run(&step, "scout-1").status,
+                SubagentStatus::Stopped,
+                "{agent:?} {finding:?}"
+            );
+            // The run is held at the step as needing sign-in, so the agent is checked again.
+            let held = events
+                .iter()
+                .find_map(|event| match event {
+                    RunnerEvent::RunHeld { report } => Some(report.clone()),
+                    _ => None,
+                })
+                .expect("the run is held");
+            assert!(held.signed_out, "{agent:?} {finding:?}");
+            assert!(held.hold.needs_sign_in, "{agent:?} {finding:?}");
+            assert_eq!(held.hold.cause, format!("{name} isn't signed in"));
+            assert_eq!(held.before.index, 0);
+            let resume = held.resume.clone().expect("it can go on");
+            assert_eq!(resume.next_step_index, 0);
+
+            // Signed in again, Retry Step runs the step again.
+            f.fake.set_signed_in(true);
+            let mut req = f.request(Duration::from_secs(10));
+            req.resume = Some(resume);
+            let events = run(req);
+            let (status, error) = run_status(&events);
+            assert_eq!(
+                status,
+                RunExecutionState::Succeeded,
+                "{agent:?} {finding:?} {error:?}"
+            );
+            assert!(
+                reply(&events).contains("Done this time."),
+                "{agent:?} {finding:?}"
+            );
+        }
     }
 }
 

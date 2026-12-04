@@ -32,7 +32,10 @@
 //!
 //! A turn whose session won't open, or whose turn fails, because the chat's agent is signed out
 //! (BRUK-117: [`AgentError::AuthRequired`]) says so ([`ChatEvent::AgentSignedOut`]) before it
-//! fails, so whoever runs the chat freezes it and checks the agent again.
+//! fails, so whoever runs the chat freezes it and checks the agent again. So does a turn one of
+//! whose subagents' sessions or turns finds the agent signed out (BRUK-126): its other children
+//! are stopped, and so is the chat's own turn, rather than carrying on with a failure report it
+//! might work around.
 //!
 //! [`ModuleHost::open_session`]: factory_modules::ModuleHost::open_session
 
@@ -60,7 +63,7 @@ use factory_modules::{
     STARTING_AGENTS, SessionEnvironment, SessionEventSink, SessionRequest, SubagentChild,
     SubagentDef, SubagentLauncher, Subagents, TurnError, TurnOutcome, open_timed_out_message,
     sandbox_mode,
-    subagents::{is_subagent_tool_call, quiet_cause},
+    subagents::{is_subagent_tool_call, quiet_cause, signed_out_cause},
     unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretRedactor};
@@ -1366,6 +1369,12 @@ pub(crate) fn run_module_turn(
     let mut quiet_since: Option<Instant> = None;
     // The subagents still running when the turn went quiet, named before they're stopped.
     let mut quiet_subagents: Option<Vec<String>> = None;
+    let signed_out_child = || {
+        children
+            .as_ref()
+            .and_then(|children| children.subagents.signed_out())
+    };
+    let mut signed_out_since: Option<Instant> = None;
     let mut cancelled_for_mcp = false;
     let result = loop {
         match rx.recv_timeout(POLL) {
@@ -1383,6 +1392,23 @@ pub(crate) fn run_module_turn(
                 quiet_subagents = Some(running_subagents(children.as_ref()));
                 close_children();
                 quiet_since = Some(Instant::now());
+            }
+            None => {}
+        }
+        // A child found the agent signed out (BRUK-126): the other children end, and so does the
+        // chat's own turn, which can't go on either, as Stop would end them.
+        match signed_out_since {
+            Some(at) if at.elapsed() > STOP_GRACE + STOP_GIVE_UP => break None,
+            Some(_) => {}
+            None if signed_out_child().is_some() => {
+                log::info!(
+                    "chat.turn.subagent_signed_out provider={}",
+                    provider.as_str()
+                );
+                close_children();
+                session.stop(STOP_GRACE);
+                turn_cancel.cancel();
+                signed_out_since = Some(Instant::now());
             }
             None => {}
         }
@@ -1423,6 +1449,9 @@ pub(crate) fn run_module_turn(
     drain(&rx, &mut transcript);
     let stopped = control.is_stopped();
     let went_quiet = session.went_quiet().filter(|_| !stopped);
+    // Read once the children have ended: one may have found the agent signed out after the chat's
+    // turn ended, or before this thread saw it.
+    let child_signed_out = signed_out_child().filter(|_| !stopped);
     transcript.close_blocks();
     session.close();
 
@@ -1436,6 +1465,8 @@ pub(crate) fn run_module_turn(
     .and_then(ReadOnlyCheck::report);
     let finished = matches!(result, Some(Ok(_)));
 
+    // Whether the chat's own turn found the agent signed out.
+    let mut own_signed_out = false;
     let (usage, failure) = match result {
         Some(Ok(outcome)) => {
             match outcome.stop_reason {
@@ -1477,6 +1508,7 @@ pub(crate) fn run_module_turn(
                     "chat.turn.signed_out provider={} opening=false",
                     provider.as_str()
                 );
+                own_signed_out = true;
                 transcript.send(ChatEvent::AgentSignedOut);
             }
             let failure = match err.error {
@@ -1497,28 +1529,54 @@ pub(crate) fn run_module_turn(
             )),
         ),
     };
+    // One of the turn's subagents found the agent signed out (BRUK-126): the chat freezes as it
+    // would for the turn's own, and the reply ends saying so, naming the subagent.
+    let child_signed_out = child_signed_out.filter(|_| !own_signed_out);
+    if child_signed_out.is_some() {
+        log::info!(
+            "chat.turn.signed_out provider={} opening=false by_subagent=true",
+            provider.as_str()
+        );
+        transcript.send(ChatEvent::AgentSignedOut);
+    }
     if let Some(report) = &read_only
-        && !(finished && !stopped && went_quiet.is_none() && transcript.mcp_blocking.is_empty())
+        && !(finished
+            && !stopped
+            && went_quiet.is_none()
+            && child_signed_out.is_none()
+            && transcript.mcp_blocking.is_empty())
     {
         transcript.send(ChatEvent::Notice {
             text: redactor.redact(report),
         });
     }
     // A turn the host cancelled for going quiet ends saying so, naming the subagents that went
-    // quiet with it; what it used still counts.
-    let failure = match went_quiet {
-        Some(quiet) => Some(format!(
+    // quiet with it; what it used still counts. A subagent that found the agent signed out comes
+    // first: the reply ends with what the agent said.
+    let failure = match (&child_signed_out, went_quiet) {
+        (Some(found), _) => {
+            let said = redactor.redact(found.message.trim());
+            let said = said.trim_end_matches('.');
+            let cause = signed_out_cause(&label, Some(&found.child));
+            Some(if said.is_empty() {
+                format!("{cause}, so Bruk stopped this reply.")
+            } else {
+                format!("{cause}, so Bruk stopped this reply: {said}.")
+            })
+        }
+        (None, Some(quiet)) => Some(format!(
             "{}, so Bruk stopped this reply.",
             quiet_cause(&label, quiet, &quiet_subagents)
         )),
-        None => failure,
+        (None, None) => failure,
     };
     transcript.turn_usage(usage.as_ref());
     log::info!(
-        "chat.turn.agent_module_finished provider={} stopped={stopped} went_quiet_ms={:?} quiet_subagents={} failed={} tokens={} subagent_tokens={} cost_micros={} estimate={}",
+        "chat.turn.agent_module_finished provider={} stopped={stopped} went_quiet_ms={:?} quiet_subagents={} subagent_signed_out={} failed={} tokens={} subagent_tokens={} cost_micros={} estimate={}",
         provider.as_str(),
         went_quiet.map(|quiet| quiet.as_millis()),
         quiet_subagents.len(),
+        child_signed_out.is_some(),
         failure.is_some() || !transcript.mcp_blocking.is_empty(),
         usage.as_ref().map_or(0, UsageReport::total_tokens),
         transcript.children_tokens().total(),
