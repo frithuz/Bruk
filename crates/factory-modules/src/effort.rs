@@ -8,8 +8,16 @@
 //! is: it moves to the nearest level the agent offers, or, when Bruk can't tell where it falls, is
 //! left to the agent's default. The session then sends the level as its own option writes it
 //! (`xhigh` or `extra_high`).
+//!
+//! A level saved on the page stays saved when the agent stops offering it, and the page says which
+//! level sessions use instead ([`unoffered_value_hints`], BRUK-158).
 
-use factory_module_api::settings::{FieldKind, SelectChoice, SettingsSchema};
+use std::collections::BTreeMap;
+
+use factory_module_api::settings::{
+    FieldKind, SelectChoice, SettingsItem, SettingsMap, SettingsSchema,
+};
+use serde_json::Value;
 
 /// The session option a settings field sets the reasoning effort through.
 pub const EFFORT_OPTION: &str = "reasoning_effort";
@@ -89,6 +97,56 @@ fn rank(level: &str) -> Option<u8> {
     }
 }
 
+/// What sessions use in place of each value saved on an agent's settings page that its field no
+/// longer offers, by field id, for the page to show under the field (BRUK-158). Saving the page
+/// keeps such a value until people pick another, since the lists can change under it (the effort
+/// levels a sign-in brings, say) and change back. Only choices that take no typed-in values and set
+/// a session option have one: for the `reasoning_effort` one, sessions use the level
+/// [`fit_effort`] picks, or the agent's default when Bruk can't place it; for the others, the
+/// agent's default, since it won't take a value it doesn't offer. Hidden fields have none.
+pub fn unoffered_value_hints(
+    schema: &SettingsSchema,
+    values: &SettingsMap,
+    agent_name: &str,
+) -> BTreeMap<String, String> {
+    let resolved = schema.resolve(values);
+    let agent_default = format!("{agent_name}\u{2019}s default");
+    schema
+        .items()
+        .filter(|item| SettingsSchema::is_visible(item, &resolved))
+        .filter_map(|item| {
+            let SettingsItem::Field(field) = item else {
+                return None;
+            };
+            let FieldKind::Choice {
+                options,
+                allow_custom: false,
+            } = &field.kind
+            else {
+                return None;
+            };
+            let key = field.session_option_key.as_deref()?;
+            let saved = values.get(&field.id).and_then(Value::as_str)?;
+            if options.iter().any(|option| option.value == saved) {
+                return None;
+            }
+            let fitted = if key == EFFORT_OPTION {
+                fit_effort(options, saved)
+            } else {
+                EffortFit::Unknown
+            };
+            let instead = match fitted {
+                EffortFit::Offered(level) | EffortFit::Nearest(level) => format!("`{level}`"),
+                EffortFit::Unknown => agent_default.clone(),
+            };
+            Some((
+                field.id.clone(),
+                format!("`{saved}` isn\u{2019}t offered now; sessions use {instead}"),
+            ))
+        })
+        .collect()
+}
+
 /// Fits the effort a session is to open with to what the agent offers. Returns the effort to
 /// use and, when it isn't the one asked for, the warning that says so.
 pub(crate) fn fit_session_effort(
@@ -115,7 +173,8 @@ pub(crate) fn fit_session_effort(
 
 #[cfg(test)]
 mod tests {
-    use factory_module_api::settings::{Field, SettingsSection};
+    use factory_module_api::settings::{Field, FieldCondition, SettingsSection};
+    use serde_json::json;
 
     use super::*;
 
@@ -231,5 +290,103 @@ mod tests {
             fit_session_effort("Codex", &codex, "medium".to_owned()),
             (Some("medium".to_owned()), None)
         );
+    }
+
+    #[test]
+    fn a_saved_value_the_page_no_longer_offers_says_what_sessions_use_instead() {
+        let pick = |id: &str, label: &str, values: &[&str]| {
+            Field::new(
+                id,
+                label,
+                FieldKind::choice(values.iter().map(|value| SelectChoice::new(*value, *value))),
+            )
+        };
+        let schema = SettingsSchema::new().with_section(
+            SettingsSection::new("defaults", "Defaults")
+                .with_item(
+                    Field::new(
+                        "model",
+                        "Model",
+                        FieldKind::Choice {
+                            options: choices(&["gemini-4-neon"]),
+                            allow_custom: true,
+                        },
+                    )
+                    .with_session_option_key("model"),
+                )
+                // Antigravity's thinking levels with a Google login.
+                .with_item(
+                    pick(
+                        "thinking_level",
+                        "Thinking level",
+                        &["low", "medium", "high", "xhigh", "max"],
+                    )
+                    .with_session_option_key(EFFORT_OPTION),
+                )
+                .with_item(
+                    pick("fast", "Fast mode", &["on", "off"]).with_session_option_key("fast"),
+                )
+                .with_item(pick("region", "Region", &["us", "eu"]))
+                .with_item(Field::new("advanced", "Advanced", FieldKind::Bool))
+                .with_item(
+                    pick("tier", "Tier", &["standard", "priority"])
+                        .with_session_option_key("tier")
+                        .with_visible_when(FieldCondition::equals("advanced", true)),
+                ),
+        );
+        let hints = |values: serde_json::Value| -> Vec<(String, String)> {
+            let values: SettingsMap = serde_json::from_value(values).unwrap();
+            unoffered_value_hints(&schema, &values, "Antigravity")
+                .into_iter()
+                .collect()
+        };
+
+        // Antigravity's old `extra_high` is a Google login's `xhigh`; a level Bruk can't place, and
+        // any other choice the agent won't take, go to the agent's default.
+        assert_eq!(
+            hints(json!({
+                "model": "gemini-9-custom",
+                "thinking_level": "extra_high",
+                "fast": "auto",
+                "region": "ap",
+                "tier": "flex",
+            })),
+            [
+                (
+                    "fast".to_owned(),
+                    "`auto` isn\u{2019}t offered now; sessions use Antigravity\u{2019}s default"
+                        .to_owned()
+                ),
+                (
+                    "thinking_level".to_owned(),
+                    "`extra_high` isn\u{2019}t offered now; sessions use `xhigh`".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            hints(json!({"thinking_level": "ultra", "advanced": true, "tier": "flex"})),
+            [
+                (
+                    "thinking_level".to_owned(),
+                    "`ultra` isn\u{2019}t offered now; sessions use `max`".to_owned()
+                ),
+                (
+                    "tier".to_owned(),
+                    "`flex` isn\u{2019}t offered now; sessions use Antigravity\u{2019}s default"
+                        .to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            hints(json!({"thinking_level": "turbo"})),
+            [(
+                "thinking_level".to_owned(),
+                "`turbo` isn\u{2019}t offered now; sessions use Antigravity\u{2019}s default"
+                    .to_owned()
+            )]
+        );
+        // Offered values, and nothing saved, have none.
+        assert!(hints(json!({"thinking_level": "xhigh", "fast": "on"})).is_empty());
+        assert!(hints(json!({})).is_empty());
     }
 }

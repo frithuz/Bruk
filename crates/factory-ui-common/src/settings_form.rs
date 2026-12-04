@@ -68,6 +68,7 @@ pub struct SettingsForm {
     schema: SettingsSchema,
     values: SettingsMap,
     problems: Vec<FieldProblem>,
+    hints: BTreeMap<String, String>,
     action_running: Option<String>,
     disabled: bool,
     state: SettingsFormState,
@@ -90,6 +91,7 @@ impl SettingsForm {
             schema,
             values,
             problems: Vec::new(),
+            hints: BTreeMap::new(),
             action_running: None,
             disabled: false,
             state,
@@ -117,6 +119,13 @@ impl SettingsForm {
     /// Values that weren't saved, shown under their fields.
     pub fn problems(mut self, problems: Vec<FieldProblem>) -> Self {
         self.problems = problems;
+        self
+    }
+
+    /// Hints shown under their fields, by field id, unless the field has a problem: what sessions
+    /// use in place of a saved value the field no longer offers, say.
+    pub fn hints(mut self, hints: BTreeMap<String, String>) -> Self {
+        self.hints = hints;
         self
     }
 
@@ -318,33 +327,35 @@ impl SettingsForm {
             .map(|problem| format!("{} {}", field.label, problem.message))
     }
 
+    /// What shows under the field: its problem, or else its hint.
+    fn note_for(&self, field: &Field) -> Option<Note> {
+        self.problem_for(field)
+            .map(Note::Problem)
+            .or_else(|| self.hints.get(&field.id).cloned().map(Note::Hint))
+    }
+
     fn field(self: &Rc<Self>, field: &Field, value: Option<&Value>) -> AnyElement {
-        let problem = self.problem_for(field);
+        let note = self.note_for(field);
         let control = match &field.kind {
-            FieldKind::Bool => return self.bool_field(field, value, problem),
+            FieldKind::Bool => return self.bool_field(field, value, note),
             FieldKind::Choice {
                 options,
                 allow_custom,
-            } => return self.choice_field(field, options, *allow_custom, value, problem),
+            } => return self.choice_field(field, options, *allow_custom, value, note),
             FieldKind::Text {
                 multiline: true, ..
             }
             | FieldKind::StringList
-            | FieldKind::Json { .. } => return self.multiline_field(field, value, problem),
+            | FieldKind::Json { .. } => return self.multiline_field(field, value, note),
             FieldKind::SecretPicker { placeholder } => {
-                return self.secret_field(field, placeholder.as_deref(), value, problem);
+                return self.secret_field(field, placeholder.as_deref(), value, note);
             }
             _ => self.inline_text_control(field, value),
         };
-        field_row(field, control, problem)
+        field_row(field, control, note)
     }
 
-    fn bool_field(
-        &self,
-        field: &Field,
-        value: Option<&Value>,
-        problem: Option<String>,
-    ) -> AnyElement {
+    fn bool_field(&self, field: &Field, value: Option<&Value>, note: Option<Note>) -> AnyElement {
         let on = value.and_then(Value::as_bool).unwrap_or(false);
         let on_change = self.on_change.clone();
         let id = field.id.clone();
@@ -353,7 +364,7 @@ impl SettingsForm {
         })
         .test_id(&self.id(&field.id))
         .disabled(self.disabled);
-        field_row(field, control, problem)
+        field_row(field, control, note)
     }
 
     fn choice_field(
@@ -362,7 +373,7 @@ impl SettingsForm {
         options: &[SelectChoice],
         allow_custom: bool,
         value: Option<&Value>,
-        problem: Option<String>,
+        note: Option<Note>,
     ) -> AnyElement {
         let current = value.and_then(Value::as_str).unwrap_or_default().to_owned();
         let shown = options
@@ -417,7 +428,7 @@ impl SettingsForm {
         let options = options.to_vec();
         let list_key = key.clone();
         view()
-            .child(field_row(field, pop_up, problem))
+            .child(field_row(field, pop_up, note))
             .child(when(
                 move || open.get().as_deref() == Some(list_key.as_str()),
                 move || form.choice_list(&field_for_list, &options, allow_custom, &current),
@@ -588,7 +599,7 @@ impl SettingsForm {
         field: &Field,
         placeholder: Option<&str>,
         value: Option<&Value>,
-        problem: Option<String>,
+        note: Option<Note>,
     ) -> AnyElement {
         let current = value.and_then(Value::as_str).unwrap_or_default().to_owned();
         let picked = self
@@ -605,14 +616,16 @@ impl SettingsForm {
             ),
             None => ("Secret not found".to_owned(), true),
         };
-        let problem = problem.or_else(|| {
-            missing.then(|| {
-                format!(
-                    "The secret picked for {} isn\u{2019}t in Bruk any more. Pick another.",
-                    field.label
-                )
-            })
+        let gone = missing.then(|| {
+            Note::Problem(format!(
+                "The secret picked for {} isn\u{2019}t in Bruk any more. Pick another.",
+                field.label
+            ))
         });
+        let note = match note {
+            Some(Note::Problem(problem)) => Some(Note::Problem(problem)),
+            hint => gone.or(hint),
+        };
         let open = self.state.open_choice;
         let key = self.key(&field.id);
         let toggle_key = key.clone();
@@ -656,7 +669,7 @@ impl SettingsForm {
         let field_for_list = field.clone();
         let list_key = key.clone();
         view()
-            .child(field_row(field, pop_up, problem))
+            .child(field_row(field, pop_up, note))
             .child(when(
                 move || open.get().as_deref() == Some(list_key.as_str()),
                 move || form.secret_list(&field_for_list, &current),
@@ -839,7 +852,7 @@ impl SettingsForm {
         self: &Rc<Self>,
         field: &Field,
         value: Option<&Value>,
-        problem: Option<String>,
+        note: Option<Note>,
     ) -> AnyElement {
         let saved = text_of(&field.kind, value);
         let key = self.key(&field.id);
@@ -914,7 +927,7 @@ impl SettingsForm {
                         },
                     )),
             )
-            .child(problem_text(problem))
+            .child(note_text(note))
             .into_element()
     }
 
@@ -1092,9 +1105,15 @@ pub fn value_row(label: &str, value: String, monospace: bool) -> View {
         .child(view().flex_1().min_w(px(0.0)).child(shown))
 }
 
+/// What shows under a field: what's wrong with its value, or a hint about it.
+enum Note {
+    Problem(String),
+    Hint(String),
+}
+
 /// A field's label and description on the left, its control on the right, and what's wrong
-/// with it underneath.
-fn field_row(field: &Field, control: impl IntoElement, problem: Option<String>) -> AnyElement {
+/// with it, or a hint, underneath.
+fn field_row(field: &Field, control: impl IntoElement, note: Option<Note>) -> AnyElement {
     let mut left = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
         text(field.label.clone())
             .text_size(px(13.0))
@@ -1121,16 +1140,20 @@ fn field_row(field: &Field, control: impl IntoElement, problem: Option<String>) 
                 .child(left)
                 .child(control),
         )
-        .child(problem_text(problem))
+        .child(note_text(note))
         .into_element()
 }
 
-fn problem_text(problem: Option<String>) -> AnyElement {
-    match problem {
-        Some(problem) => text(problem)
+fn note_text(note: Option<Note>) -> AnyElement {
+    match note {
+        Some(Note::Problem(problem)) => text(problem)
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette::destructive_text())
+            .into_element(),
+        Some(Note::Hint(hint)) => text(hint)
+            .text_size(px(12.0))
+            .text_color(palette::warning_text())
             .into_element(),
         None => view().into_element(),
     }

@@ -18,7 +18,8 @@
 //! Again), sign in again, or a check finds the login changed (BRUK-157).
 //! What each check finds is kept in Preferences for the agent's row, and the models and effort
 //! levels it lists, as the agent's sessions offer them (BRUK-138), fill the agent's pickers and are
-//! kept with it.
+//! kept with it. A value saved on the page that its field no longer offers stays saved, and the
+//! page says what sessions use instead (BRUK-158).
 //! Installs and sign-ins are followed while they run:
 //! their progress, the page to sign in at and the device code are read every quarter second.
 //! Pages are kept in a signal of their own, so following an install doesn't draw the rest of the
@@ -43,7 +44,7 @@ use factory_module_api::{
 };
 use factory_modules::{
     BrowserOpener, HOST_START_LIMIT, HostError, HostState, HostWaitError, ModuleHost,
-    STARTING_AGENTS, SignInProgress, effort_choices,
+    STARTING_AGENTS, SignInProgress, effort_choices, unoffered_value_hints,
 };
 use factory_types::{AgentProviderId, ClaudeModelOption, ProviderLabel};
 use nsh_core::prelude::*;
@@ -97,6 +98,16 @@ impl AgentModulePage {
         self.descriptor
             .as_ref()
             .map_or_else(|| provider.label(), |d| d.name.clone())
+    }
+
+    /// What sessions use in place of each value saved on the page that its field no longer
+    /// offers, by field (BRUK-158): an effort level the agent's sessions stopped listing, say.
+    /// Saving the page keeps such a value until people pick another.
+    pub fn hints(&self, provider: &AgentProviderId) -> BTreeMap<String, String> {
+        self.schema
+            .as_ref()
+            .map(|schema| unoffered_value_hints(schema, &self.values, &self.name(provider)))
+            .unwrap_or_default()
     }
 }
 
@@ -856,6 +867,8 @@ fn page_saves() -> Arc<SettingsSaves<String>> {
 
 /// Sets one field on `provider`'s page, or clears it back to its default with `None`, and saves
 /// the page. A value that doesn't fit its field isn't saved; the page lists the problem instead.
+/// Only what changed is checked, here and by the host, so a value saved earlier that its field no
+/// longer offers stays as it is, with a hint ([`AgentModulePage::hints`], BRUK-158).
 pub fn set_agent_module_setting(provider: &AgentProviderId, field_id: &str, value: Option<Value>) {
     let Ok(host) = host_for(provider) else {
         return;

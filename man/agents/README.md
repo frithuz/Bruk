@@ -102,6 +102,12 @@ and says so in a warning. A level goes to the agent written as its session write
 level: an agent that won't set a level for the session's model says so in a warning, and the
 session keeps the agent's own.
 
+An effort level saved on an agent's settings page stays saved when the agent's sessions stop
+offering it, since signing in another way can bring it back (Antigravity's API key list has
+`extra_high`, a Google login's doesn't). The field says which level sessions use instead, the one
+a session moves it to ("`extra_high` isn't offered now; sessions use `xhigh`"), and the rest of
+the page saves as you change it. Pick a level the list offers to replace it.
+
 ## What an agent sees
 
 - **A private config folder.** Each agent runs with a config folder of its own in its module's

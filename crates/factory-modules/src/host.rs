@@ -1374,8 +1374,10 @@ impl ModuleHost {
     }
 
     /// Saves what people entered on the agent's settings page. Only the page's own fields are
-    /// kept, and every value has to fit its field. Values the module stored for itself, or for its
-    /// other agents, stay as they are.
+    /// kept, and every value people changed has to fit its field. The others are saved as they
+    /// are, so a value the field no longer offers, such as an effort level the agent's sessions
+    /// stopped listing, doesn't stop the page saving the fields people change (BRUK-158). Values
+    /// the module stored for itself, or for its other agents, stay as they are.
     pub fn save_settings(
         &self,
         provider: &str,
@@ -1389,11 +1391,15 @@ impl ModuleHost {
             .filter(|(id, _)| schema.field(id).is_some())
             .map(|(id, value)| (id.clone(), value.clone()))
             .collect();
-        let problems = schema.check_values(&own);
+        let mut stored = self.shared.settings.load(&agent.module_id, scope)?;
+        let problems: Vec<_> = schema
+            .check_values(&own)
+            .into_iter()
+            .filter(|problem| own.get(&problem.field) != stored.get(&problem.field))
+            .collect();
         if !problems.is_empty() {
             return Err(HostError::InvalidSettings(problems));
         }
-        let mut stored = self.shared.settings.load(&agent.module_id, scope)?;
         stored.retain(|id, _| schema.field(id).is_none());
         stored.extend(own);
         Ok(self

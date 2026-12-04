@@ -214,6 +214,19 @@ impl Fake {
         ctx.settings().load(SettingsScope::Global).unwrap()
     }
 
+    /// Saves `values` for the module's page past the host, as a page the module offered other
+    /// choices on saved them.
+    fn save(&self, values: &[(&str, Value)]) {
+        let ctx = self.state().ctx.clone().expect("the module has started");
+        let mut saved = ctx.settings().load(SettingsScope::Global).unwrap();
+        saved.extend(
+            values
+                .iter()
+                .map(|(field, value)| ((*field).to_owned(), value.clone())),
+        );
+        ctx.settings().save(SettingsScope::Global, &saved).unwrap();
+    }
+
     fn install_status(&self) -> InstallStatus {
         let state = self.state();
         match &state.installed {
@@ -1248,6 +1261,50 @@ fn a_module_backed_agent_gets_its_page_from_its_module() {
     app.press("id:prefs-claude-setting-action-redetect")
         .unwrap();
     app.wait_for_within("v22.1.0", WAIT).unwrap();
+}
+
+/// A value saved on the page that the agent stopped offering (BRUK-158) stays saved, its field
+/// says what sessions use instead, and the page still saves every field people change.
+#[test]
+fn a_saved_value_the_agent_no_longer_offers_doesnt_stop_the_page_saving() {
+    const HINT: &str = "`extra_high` isn\u{2019}t offered now; sessions use `xhigh`";
+    let fake = Fake::installed("1.2.0");
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let mut app = open_module_page(temp.path().join("factory.db"));
+    app.wait_for_within("A fake Claude for UI tests.", WAIT)
+        .unwrap();
+
+    // Antigravity's fixed list's `extra_high`, saved before a sign-in brought levels without it.
+    fake.save(&[("effort", json!("extra_high"))]);
+    // Re-detect has the page read again.
+    app.press("id:prefs-claude-setting-action-redetect")
+        .unwrap();
+    app.wait_for_within(HINT, WAIT).unwrap();
+    app.idle(Duration::from_millis(250)).unwrap();
+
+    // Another field saves, and the level stays.
+    app.press("role:button[Fast mode]").unwrap();
+    wait_for_saved(&mut app, &fake, "fast", json!(true));
+    assert_eq!(fake.saved().get("effort"), Some(&json!("extra_high")));
+    assert!(app.shows(HINT));
+    let texts = app.screen().texts();
+    assert!(
+        !texts.iter().any(|t| t.contains("one of the choices")),
+        "the page shows a problem: {texts:?}"
+    );
+
+    // A level the agent offers replaces it.
+    press_until(
+        &mut app,
+        "id:prefs-claude-setting-effort",
+        "id:prefs-claude-setting-effort-option-high",
+    );
+    app.press("id:prefs-claude-setting-effort-option-high")
+        .unwrap();
+    wait_for_saved(&mut app, &fake, "effort", json!("high"));
+    app.wait_for_gone(HINT, WAIT).unwrap();
+    assert_eq!(fake.saved().get("fast"), Some(&json!(true)));
 }
 
 #[test]

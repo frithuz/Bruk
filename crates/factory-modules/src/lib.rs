@@ -124,7 +124,7 @@ pub use bruk_mcp::{
 };
 pub use builtin::{builtin_agent_descriptors, builtin_modules, offline_builtin_modules};
 pub use commands::ModuleChrome;
-pub use effort::{EFFORT_OPTION, EffortFit, effort_choices, fit_effort};
+pub use effort::{EFFORT_OPTION, EffortFit, effort_choices, fit_effort, unoffered_value_hints};
 pub use environment::SessionEnvironment;
 pub use error::{HostError, open_timed_out_message};
 pub use host::{AgentInfo, ModuleFailure, ModuleHost, ModuleHostConfig, ModuleInfo};

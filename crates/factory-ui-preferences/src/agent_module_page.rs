@@ -168,6 +168,7 @@ fn page_body(
                 ui.form,
             )
             .problems(page.problems.clone())
+            .hints(page.hints(provider))
             .action_running(page.action_running.clone())
             .secret_choices(store::pickable_secrets())
             .on_manage_secrets(|| {

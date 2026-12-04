@@ -63,7 +63,9 @@ decides which models you get, and the thinking levels are `low`, `medium`, `high
 sign-in by itself), so the settings page, the pickers and Validate offer what your sign-in does
 (see [Models and effort](README.md#models-and-effort)). Until then they're the API key's list. A
 step's or chat's thinking level goes to the server as the session writes it: `xhigh` or
-`extra_high`, whichever it lists.
+`extra_high`, whichever it lists. A thinking level saved on the settings page that your sign-in's
+list doesn't have stays saved, and the page says which level sessions use instead; signing in the
+other way again makes it one of the choices again.
 
 The server reads the repository's `AGENTS.md` and `GEMINI.md` itself, whatever the step's or chat's
 Bruk agent says: Bruk can't keep them out, and a session whose Bruk agent leaves the repository's

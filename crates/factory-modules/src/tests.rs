@@ -1494,6 +1494,93 @@ fn saving_settings_checks_values_and_keeps_other_keys() {
 }
 
 #[test]
+fn saving_settings_checks_only_the_fields_that_changed() {
+    let mut agent = FakeAgent::new("fake", AgentCapabilities::new(), Arc::new(end_turn));
+    // Antigravity's thinking levels with a Google login, which have no `extra_high`.
+    agent.schema = SettingsSchema::new().with_section(
+        SettingsSection::new("defaults", "Defaults")
+            .with_item(
+                Field::new(
+                    "thinking_level",
+                    "Thinking level",
+                    FieldKind::choice(
+                        ["low", "medium", "high", "xhigh", "max"]
+                            .map(|level| SelectChoice::new(level, level)),
+                    ),
+                )
+                .with_session_option_key("reasoning_effort"),
+            )
+            .with_item(
+                Field::new("speed", "Speed", FieldKind::text()).with_session_option_key("speed"),
+            ),
+    );
+    let f = host_with(agent);
+    let values = |pairs: &[(&str, serde_json::Value)]| -> SettingsMap {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect()
+    };
+    // Saved while the agent offered it, with an API key's fixed list.
+    f.host
+        .shared
+        .settings
+        .save(
+            &ModuleId::from_static("bruk.fake"),
+            SettingsScope::Global,
+            &values(&[("thinking_level", json!("extra_high"))]),
+        )
+        .unwrap();
+    let saved = || f.host.settings("fake", SettingsScope::Global).unwrap();
+
+    // Another field changes: it saves, and the level the agent no longer offers stays.
+    f.host
+        .save_settings(
+            "fake",
+            SettingsScope::Global,
+            &values(&[
+                ("thinking_level", json!("extra_high")),
+                ("speed", json!("fast")),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(
+        saved(),
+        values(&[
+            ("thinking_level", json!("extra_high")),
+            ("speed", json!("fast"))
+        ])
+    );
+
+    // The level itself changes: to one the agent doesn't offer, it's refused, and nothing changes.
+    let Err(HostError::InvalidSettings(problems)) = f.host.save_settings(
+        "fake",
+        SettingsScope::Global,
+        &values(&[("thinking_level", json!("ultra")), ("speed", json!("slow"))]),
+    ) else {
+        panic!("a level the agent doesn't offer was saved");
+    };
+    assert_eq!(
+        problems,
+        [FieldProblem::new(
+            "thinking_level",
+            "`ultra` isn't one of the choices"
+        )]
+    );
+    assert_eq!(saved()["speed"], "fast");
+
+    // To one it offers, it's saved.
+    f.host
+        .save_settings(
+            "fake",
+            SettingsScope::Global,
+            &values(&[("thinking_level", json!("xhigh")), ("speed", json!("fast"))]),
+        )
+        .unwrap();
+    assert_eq!(saved()["thinking_level"], "xhigh");
+}
+
+#[test]
 fn permission_requests_follow_the_sessions_mode() {
     let decisions = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&decisions);

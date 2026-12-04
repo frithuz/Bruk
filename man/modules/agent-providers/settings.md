@@ -52,8 +52,14 @@ device code to copy, a masked box for an API key), the time left and Cancel; Sig
 `supports_sign_out` is set, saying what it does to a `linked_login` or a `shared_machine_wide`
 one (and, while the status is `Unknown`, to an agent whose capabilities say `machine_wide_login`); the status's `warnings` at the top and the descriptor's `caveats` at the bottom, under
 *Good to know*. Switches and choices save when changed, typed values when people press Return or
-Save, each checked against its field first; a `destructive` action asks before it runs. None of
-it needs UI code in the module: a new agent module gets its page from its schema alone.
+Save, each checked against its field first; a `destructive` action asks before it runs. Saving
+checks only the fields people changed and saves the others as they are, so a value saved earlier
+that its field no longer offers, such as an effort level the agent's sessions stopped listing,
+never stops the page saving. Under a choice that takes no typed-in values and sets a session
+option, such a value gets a hint naming what sessions use instead: for the `reasoning_effort`
+field the level a session moves it to ("`extra_high` isn't offered now; sessions use `xhigh`"),
+for the others the agent's default. It stays saved until people pick another. None of it needs UI
+code in the module: a new agent module gets its page from its schema alone.
 
 Bruk stores the values through the module's `SettingsStore` (ask for `Capability::Settings`), so
 the module reads them with `ctx.settings().load(..)`. A field with a `session_option_key`
