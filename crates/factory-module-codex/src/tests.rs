@@ -24,7 +24,11 @@ use factory_module_api::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::{CodexAgent, CodexModule, home::LockedHome, settings};
+use crate::{
+    CodexAgent, CodexModule,
+    home::{LockedHome, credentials_store},
+    settings,
+};
 
 const ENTRY: &str = "node_modules/@agentclientprotocol/codex-acp/dist/index.js";
 
@@ -87,7 +91,7 @@ impl Fixture {
         let user_file = dir.path().join("user/auth.json");
         fs::create_dir(user_file.parent().unwrap()).unwrap();
         let agent = CodexAgent {
-            user_auth_file: Some(user_file.clone()),
+            user_auth_files: vec![user_file.clone()],
             ..CodexAgent::new()
         };
         install(agent.installer.store(), &ctx, "2.12.1", ENTRY);
@@ -755,6 +759,150 @@ fn linked_sign_out_and_private_sign_in_leave_the_users_login_intact() {
     );
 }
 
+/// Codex's keyring store would delete the link when it saves refreshed tokens, so a linked login,
+/// or a file that replaced the link, stays in the file store; Bruk's own keeps the store it uses.
+#[cfg(unix)]
+#[test]
+fn a_linked_login_stays_in_the_file_store() {
+    let f = Fixture::new();
+    fs::write(&f.user_file, "CLI login fixture").unwrap();
+    let cancel = CancelToken::new();
+    let private = f.home.join("auth.json");
+    let store = || {
+        f.config()["cli_auth_credentials_store"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let connect = || {
+        f.agent
+            .open_session(
+                &f.ctx,
+                f.request(),
+                Arc::new(RecordingSessionCallbacks::new()),
+                &cancel,
+            )
+            .unwrap()
+            .close()
+            .unwrap()
+    };
+    connect();
+    assert_eq!(fs::read_link(&private).unwrap(), f.user_file);
+    assert_eq!(store().as_deref(), Some("file"));
+    // So does the status check, which links it too.
+    f.agent.status(&f.ctx).unwrap();
+    assert!(private.is_symlink());
+    assert_eq!(store().as_deref(), Some("file"));
+
+    // An older Codex may rename its refreshed copy over the link: still the user's, still a file.
+    let staged = f.home.join("auth.json.tmp");
+    fs::write(&staged, "CLI login fixture, refreshed").unwrap();
+    fs::rename(&staged, &private).unwrap();
+    connect();
+    assert!(!private.is_symlink());
+    assert_eq!(store().as_deref(), Some("file"));
+
+    let linked = login::PrivateLogin::Linked {
+        target: f.user_file.clone(),
+    };
+    for os in ["macos", "linux"] {
+        assert_eq!(credentials_store(&linked, os), "file");
+        assert_eq!(
+            credentials_store(&login::PrivateLogin::ReplacedLink, os),
+            "file"
+        );
+        assert_eq!(credentials_store(&login::PrivateLogin::Own, os), "file");
+    }
+    // With no login yet, a new one of Bruk's own goes in the Keychain on macOS.
+    assert_eq!(
+        credentials_store(&login::PrivateLogin::None, "macos"),
+        "keyring"
+    );
+    assert_eq!(
+        credentials_store(&login::PrivateLogin::None, "linux"),
+        "file"
+    );
+}
+
+/// A Codex with `CODEX_HOME` set keeps its login there, so Bruk looks there before `~/.codex`.
+#[cfg(unix)]
+#[test]
+fn a_login_under_codex_home_is_found_and_linked() {
+    let mut f = Fixture::new();
+    let codex_home = f
+        .user_file
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("codex home");
+    fs::create_dir(&codex_home).unwrap();
+    let theirs = codex_home.join("auth.json");
+    f.agent.user_auth_files = vec![theirs.clone(), f.user_file.clone()];
+    let private = f.home.join("auth.json");
+    let cancel = CancelToken::new();
+    let connect = || {
+        f.agent
+            .open_session(
+                &f.ctx,
+                f.request(),
+                Arc::new(RecordingSessionCallbacks::new()),
+                &cancel,
+            )
+            .unwrap()
+            .close()
+            .unwrap()
+    };
+
+    // Only CODEX_HOME has one.
+    fs::write(&theirs, "CODEX_HOME login fixture").unwrap();
+    connect();
+    assert_eq!(fs::read_link(&private).unwrap(), theirs);
+    assert_eq!(
+        f.config()["cli_auth_credentials_store"].as_str(),
+        Some("file")
+    );
+
+    // Both have one: CODEX_HOME's, which the user's Codex uses, stays linked.
+    fs::write(&f.user_file, "~/.codex login fixture").unwrap();
+    connect();
+    assert_eq!(fs::read_link(&private).unwrap(), theirs);
+
+    // Signing out only unlinks it, and offers to link it again by name.
+    let signed_out = f.agent.sign_out(&f.ctx).unwrap();
+    assert!(f.fake.received("logout").is_empty());
+    assert!(fs::symlink_metadata(&private).is_err());
+    assert_eq!(
+        fs::read_to_string(&theirs).unwrap(),
+        "CODEX_HOME login fixture"
+    );
+    let factory_module_api::agent::AuthStatus::SignedOut { methods, .. } = signed_out else {
+        panic!("{signed_out:?}");
+    };
+    assert_eq!(methods[0].id, login::USER_LOGIN);
+    assert!(
+        methods[0]
+            .description
+            .as_deref()
+            .is_some_and(|text| text.contains(&theirs.display().to_string())),
+        "{:?}",
+        methods[0]
+    );
+    f.agent
+        .sign_in(
+            &f.ctx,
+            SignInRequest::new(login::USER_LOGIN),
+            &|_| {},
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(fs::read_link(&private).unwrap(), theirs);
+
+    // Once CODEX_HOME's has gone, the one in ~/.codex is linked instead.
+    fs::remove_file(&theirs).unwrap();
+    connect();
+    assert_eq!(fs::read_link(&private).unwrap(), f.user_file);
+}
+
 #[cfg(unix)]
 #[test]
 fn signing_out_after_codex_replaces_the_link_never_revokes_the_users_tokens() {
@@ -861,6 +1009,20 @@ fn a_session_whose_tokens_codex_acp_logged_out_needs_signing_in() {
         Err(other) => panic!("expected a sign-in error, got {other:?}"),
         Ok(_) => panic!("the session opened"),
     }
+}
+
+#[test]
+fn the_settings_page_says_a_login_in_the_keychain_isnt_used() {
+    let descriptor = Fixture::new().agent.descriptor();
+    let keychain = descriptor
+        .caveats
+        .iter()
+        .find(|caveat| caveat.id == "keychain-login")
+        .expect("a caveat about Codex logins in the Keychain");
+    assert_eq!(
+        keychain.body,
+        "Bruk links your Codex login only when Codex keeps it in a file, auth.json in $CODEX_HOME or ~/.codex. A login your Codex keeps in the Keychain (cli_auth_credentials_store set to keyring or auto) isn't used: sign in here instead."
+    );
 }
 
 #[test]

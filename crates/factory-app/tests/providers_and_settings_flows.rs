@@ -256,7 +256,7 @@ fn upgrading_from_the_agent_clis_files_a_setup_item_until_it_is_dismissed() {
             "Claude: install it in Settings \u{203a} Providers (200 MB or more) and sign in again. Its login is its own now, apart from Claude Code's."
         ));
         assert!(app.screen().shows(
-            "Codex: install it in Settings \u{203a} Providers (about 160 MB, and Node.js and pnpm if you don\u{2019}t have them). It uses your existing Codex login."
+            "Codex: install it in Settings \u{203a} Providers (about 160 MB, and Node.js and pnpm if you don\u{2019}t have them). It uses your existing Codex login, unless Codex keeps it in the Keychain: then sign in again."
         ));
         // It's about every agent the user has, so it shows no one agent's badge.
         assert!(!app.screen().matches("id:inbox-why-agent-badge").unwrap());

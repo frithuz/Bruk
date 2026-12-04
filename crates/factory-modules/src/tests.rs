@@ -1780,7 +1780,7 @@ fn a_codex_turn_is_priced_with_each_token_counted_once_through_the_codex_adapter
     let home = tempfile::tempdir().unwrap();
     let codex = Arc::new(RealCodex {
         // Never the user's own login.
-        agent: factory_module_codex::CodexAgent::new().with_user_auth_file(None),
+        agent: factory_module_codex::CodexAgent::new().with_user_auth_files([]),
         fake,
     });
     let host = ModuleHost::start(

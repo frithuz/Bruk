@@ -70,7 +70,7 @@ pub enum AuthStatus {
         #[serde(default)]
         shared_machine_wide: bool,
         /// The login is the user's own, linked into the agent's private folder rather than
-        /// copied (Codex's `~/.codex/auth.json`). Signing out here only removes the link: the
+        /// copied (Codex's `auth.json`). Signing out here only removes the link: the
         /// user stays signed in to their own copy of the agent.
         #[serde(default)]
         linked_login: bool,

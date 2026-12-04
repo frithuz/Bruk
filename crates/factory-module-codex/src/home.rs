@@ -8,6 +8,8 @@
 //! `CODEX_CONFIG` ([`sandbox::session_config`]), which also holds the session to Bruk's rules.
 //! The MCP servers in the repository's own `.codex/config.toml` are turned off there too
 //! ([`repository_mcp_servers_off`]): a session's servers come from Bruk.
+//!
+//! The config keeps a linked login, the user's own, in the file store ([`credentials_store`]).
 
 use std::{
     fs::{self, File},
@@ -146,6 +148,23 @@ pub(crate) fn repository_mcp_servers_off(request: &SessionStartRequest) -> Map<S
     off
 }
 
+/// Where Codex keeps the private home's login (`cli_auth_credentials_store`), given what the
+/// private home's `auth.json` is (`current`) on `os`:
+///
+/// - the user's own login, linked or in a file that replaced the link, stays in the file. Codex
+///   saves refreshed tokens by renaming a new file over the one the link points to, so the link
+///   survives, while the keyring store (`keyring`, or `auto` where there's a keyring) would read
+///   the keyring instead and delete `auth.json` when it saves;
+/// - a login of Bruk's own keeps the store it uses: one in a file stays readable, and with none
+///   yet, a new one on macOS goes in the Keychain item scoped to the canonical `CODEX_HOME`.
+pub(crate) fn credentials_store(current: &login::PrivateLogin, os: &str) -> &'static str {
+    match current {
+        user if user.is_user_login() => "file",
+        login::PrivateLogin::None if os == "macos" => "keyring",
+        _ => "file",
+    }
+}
+
 pub(crate) struct LockedHome {
     pub path: PathBuf,
     _lock: File,
@@ -250,14 +269,10 @@ impl LockedHome {
             plugin_sharing = false
             hooks = false
         };
-        // Existing file credentials (including links) must stay readable. A new private
-        // login on macOS lives in the Keychain item scoped to the canonical CODEX_HOME.
-        let keyring = os == "macos"
-            && login::PrivateLogin::read(&self.path).map_err(storage_error)?
-                == login::PrivateLogin::None;
+        let login = login::PrivateLogin::read(&self.path).map_err(storage_error)?;
         config.insert(
             "cli_auth_credentials_store".into(),
-            toml::Value::String(if keyring { "keyring" } else { "file" }.into()),
+            toml::Value::String(credentials_store(&login, os).into()),
         );
         config.insert("projects".into(), toml::Value::Table(projects));
         let text = toml::to_string(&config).map_err(|err| ModuleError::other(err.to_string()))?;

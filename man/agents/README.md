@@ -45,7 +45,8 @@ download shows its progress on the agent's page, with a Cancel.
 
 Signing in happens inside Bruk, on the agent's page: the agent's sign-in page opens in your
 browser, Bruk shows a device code to copy, or it takes an API key, with a Cancel. Codex can link
-your existing Codex login instead, and its Sign Out never revokes your own tokens.
+your existing Codex login instead, when your Codex keeps it in a file rather than the Keychain, and
+its Sign Out never revokes your own tokens.
 
 Each sign-in gives up after 15 minutes, so an abandoned browser or device-code login doesn't leave
 an agent signing in until Bruk restarts. Bruk opens a sign-in page in your browser once, and only

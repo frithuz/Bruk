@@ -32,7 +32,7 @@ signing out does:
   other apps that run the same agent (Antigravity's, with every app that runs its ACP server, but
   not the `agy` CLI), so signing out here signs them out too.
 - `linked_login`: the login is the user's own, linked into the agent's private folder (Codex's
-  `~/.codex/auth.json`). Signing out here only removes the link and leaves them signed in.
+  `auth.json`). Signing out here only removes the link and leaves them signed in.
 
 An agent whose login is always kept machine-wide also sets `AgentCapabilities::machine_wide_login`
 (since API 0.3), so Sign Out warns that it signs the other apps out too while the status is
@@ -115,11 +115,17 @@ no methods without it) and `with_elicitation_url` (Codex's device code).
 | `auth_status` | Bruk's own login | `linked_login` for a linked login | `shared_machine_wide`; the server has no `auth/status`, so its module says signed out when its `settings.json` names no method (`auth.type`, which both the server and the module write after signing in), signed in when it names one and a turn has worked since launch or the last sign-in, and unknown before that, and forgets the method when a session finds the login gone (`-32000`) |
 | Signing out | `logout` | `sign_out`: the user's own login is only removed from the private home, never `logout` (it revokes the user's tokens with OpenAI), even after a token refresh replaced the link with a file; Bruk's own gets `logout` | `logout` |
 
-Codex links the user's `~/.codex/auth.json` into its private `CODEX_HOME` with `link_user_login`
-before it starts, never copying it, and records that the login came from there. A file that takes
-the link's place, as when Codex saves refreshed tokens by renaming a new file over it, is still the
-user's (`PrivateLogin::ReplacedLink`). Give `sign_out` the user's file too, so a file holding
-their tokens that Bruk has no record of linking counts as theirs (`holds_user_login`). After
-signing out of the link, it isn't linked again until people choose **Use your Codex login**
-(`use_user_login`). Start a new connection after linking or unlinking: Codex reads the login when
-it starts.
+Codex links the user's `auth.json` into its private `CODEX_HOME` with `link_user_login` before it
+starts, never copying it, and records that the login came from there. `user_auth_files` says where
+to look, `auth.json` in the `CODEX_HOME` of Bruk's environment and then in `~/.codex`, and
+`find_user_auth_file` picks the first that's there, never one in the private home itself. The
+private config keeps a linked login in the file store (`cli_auth_credentials_store = "file"`):
+Codex 0.172 saves refreshed tokens by renaming a new file over the one the link points to, so the
+link survives, while the keyring store would delete it. A login the user's Codex keeps in the
+keyring isn't used: it's stored under the name of their own `CODEX_HOME`, which the private home
+can't see. A file that takes the link's place, as when an older Codex saves refreshed tokens by
+renaming a new file over the link itself, is still the user's (`PrivateLogin::ReplacedLink`).
+Give `sign_out` the user's file too, so a file holding their tokens that Bruk has no record of
+linking counts as theirs (`holds_user_login`). After signing out of the link, it isn't linked again
+until people choose **Use your Codex login** (`use_user_login`). Start a new connection after
+linking or unlinking: Codex reads the login when it starts.

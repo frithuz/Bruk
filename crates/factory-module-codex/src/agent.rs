@@ -1,4 +1,8 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use factory_acp::{
     choices::SessionChoices,
@@ -28,7 +32,8 @@ use crate::{
 /// Codex provider backed by the ACP Registry’s npm distribution.
 pub struct CodexAgent {
     pub(crate) installer: NpmAgentInstaller,
-    pub(crate) user_auth_file: Option<PathBuf>,
+    /// Where the user's own Codex may keep its login, in the order Bruk looks.
+    pub(crate) user_auth_files: Vec<PathBuf>,
 }
 
 impl CodexAgent {
@@ -41,16 +46,22 @@ impl CodexAgent {
                 Arc::new(RegistryClient::new()),
                 Arc::new(Toolchain::new()),
             ),
-            user_auth_file: login::user_auth_file(),
+            user_auth_files: login::user_auth_files(),
         }
     }
 
-    /// Where the user's own Codex keeps its login, linked into Bruk's private Codex home when it's
-    /// there: `~/.codex/auth.json` unless set here. `None` never links one.
+    /// Where the user's own Codex may keep its login, in the order Bruk looks: the first of these
+    /// files that's there is linked into Bruk's private Codex home. `auth.json` in `CODEX_HOME`
+    /// and then in `~/.codex` unless set here ([`login::user_auth_files`]). None never links one.
     #[must_use]
-    pub fn with_user_auth_file(mut self, file: Option<PathBuf>) -> Self {
-        self.user_auth_file = file;
+    pub fn with_user_auth_files(mut self, files: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.user_auth_files = files.into_iter().collect();
         self
+    }
+
+    /// The user's login to link into `home` now ([`login::find_user_auth_file`]).
+    fn user_auth_file(&self, home: &LockedHome) -> Option<PathBuf> {
+        login::find_user_auth_file(&self.user_auth_files, &home.path)
     }
 
     fn connect(
@@ -78,17 +89,18 @@ impl CodexAgent {
         )
     }
 
-    fn methods(&self, conn: &AcpConnection) -> Vec<AuthMethod> {
-        login::methods(conn.agent_info(), self.user_auth_file.as_deref())
+    fn methods(&self, conn: &AcpConnection, user_file: Option<&Path>) -> Vec<AuthMethod> {
+        login::methods(conn.agent_info(), user_file)
     }
 
     fn read_status(
         &self,
         conn: &AcpConnection,
         login: &login::PrivateLogin,
+        user_file: Option<&Path>,
         cancel: &CancelToken,
     ) -> Result<AuthStatus, AgentError> {
-        let methods = self.methods(conn);
+        let methods = self.methods(conn, user_file);
         Ok(match conn.auth_status(Duration::from_secs(5), cancel)? {
             Some(status) => login::auth_status(&status, login, methods),
             None => AuthStatus::Unknown {
@@ -103,9 +115,10 @@ impl CodexAgent {
     fn auth_status(&self, ctx: &ModuleContext) -> Result<AuthStatus, AgentError> {
         let cancel = CancelToken::new();
         let home = LockedHome::open(ctx, &cancel)?;
-        let login = home.current_login(self.user_auth_file.as_deref())?;
+        let user_file = self.user_auth_file(&home);
+        let login = home.current_login(user_file.as_deref())?;
         let conn = self.connect(ctx, &home, None, &cancel)?;
-        let status = self.read_status(&conn, &login, &cancel)?;
+        let status = self.read_status(&conn, &login, user_file.as_deref(), &cancel)?;
         if status.is_signed_in() {
             SessionChoices::read(ctx, &conn, &cancel);
         }
@@ -145,6 +158,8 @@ impl AgentProvider for CodexAgent {
             .with_capabilities(capabilities)
             .with_caveat(Notice::new("temporary-files", NoticeTone::Info, "Writable temporary folders",
                 "Workspace-write sessions can write to /tmp and $TMPDIR."))
+            .with_caveat(Notice::new("keychain-login", NoticeTone::Info, "Codex logins in the Keychain",
+                "Bruk links your Codex login only when Codex keeps it in a file, auth.json in $CODEX_HOME or ~/.codex. A login your Codex keeps in the Keychain (cli_auth_credentials_store set to keyring or auto) isn't used: sign in here instead."))
             .with_caveat(Notice::new("login-file", NoticeTone::Warning, "Shell access to credentials",
                 "Sandboxed commands can read $CODEX_HOME/auth.json, including your Codex credentials when you use a linked login."))
             .with_caveat(Notice::new("escalation", NoticeTone::Warning, "Approving an escalation",
@@ -222,9 +237,9 @@ impl AgentProvider for CodexAgent {
     ) -> Result<AuthStatus, ModuleError> {
         let options = login::sign_in_options(&request)?;
         let home = LockedHome::open(ctx, cancel)?;
+        let user_file = self.user_auth_file(&home);
         if request.method_id == login::USER_LOGIN {
-            let file = self
-                .user_auth_file
+            let file = user_file
                 .as_deref()
                 .ok_or_else(|| ModuleError::not_found("Your Codex login"))?;
             if ctx.host().os == "macos"
@@ -233,7 +248,7 @@ impl AgentProvider for CodexAgent {
             {
                 let conn = self.connect(ctx, &home, None, cancel)?;
                 if self
-                    .read_status(&conn, &login::PrivateLogin::None, cancel)?
+                    .read_status(&conn, &login::PrivateLogin::None, Some(file), cancel)?
                     .is_signed_in()
                 {
                     return Err(ModuleError::invalid_input(
@@ -243,10 +258,10 @@ impl AgentProvider for CodexAgent {
             }
             let login = login::use_user_login(&home.path, file).map_err(storage_error)?;
             let conn = self.connect(ctx, &home, None, cancel)?;
-            return Ok(self.read_status(&conn, &login, cancel)?);
+            return Ok(self.read_status(&conn, &login, Some(file), cancel)?);
         }
         let mut conn = self.connect(ctx, &home, None, cancel)?;
-        let methods = self.methods(&conn);
+        let methods = self.methods(&conn, user_file.as_deref());
         if !methods.iter().any(|m| m.id == request.method_id) {
             return Err(ModuleError::unsupported(format!(
                 "Codex sign-in method {}",
@@ -279,21 +294,29 @@ impl AgentProvider for CodexAgent {
     fn sign_out(&self, ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
         let cancel = CancelToken::new();
         let home = LockedHome::open(ctx, &cancel)?;
+        let user_file = self.user_auth_file(&home);
         // The user's own login, linked or in a file that replaced the link, is only removed, which
         // works even if the adapter cannot currently start. Codex's logout would revoke it.
         let mut logged_out = None;
-        login::sign_out(&home.path, self.user_auth_file.as_deref(), || {
+        login::sign_out(&home.path, user_file.as_deref(), || {
             let conn = self.connect(ctx, &home, None, &cancel)?;
             conn.logout(&cancel)?;
             logged_out = Some(conn);
             Ok(())
         })?;
+        let user_file = user_file.as_deref();
         let methods = match logged_out {
-            Some(conn) => self.methods(&conn),
+            Some(conn) => self.methods(&conn, user_file),
             None => self
                 .connect(ctx, &home, None, &cancel)
-                .map(|conn| self.methods(&conn))
-                .unwrap_or_else(|_| vec![login::user_login_method()]),
+                .map(|conn| self.methods(&conn, user_file))
+                .unwrap_or_else(|_| {
+                    user_file
+                        .filter(|file| file.is_file())
+                        .map(login::user_login_method)
+                        .into_iter()
+                        .collect()
+                }),
         };
         Ok(AuthStatus::signed_out(methods))
     }
@@ -306,7 +329,7 @@ impl AgentProvider for CodexAgent {
         cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
         let home = LockedHome::open(ctx, cancel)?;
-        home.current_login(self.user_auth_file.as_deref())?;
+        home.current_login(self.user_auth_file(&home).as_deref())?;
         let conn = self.connect(ctx, &home, Some(&request), cancel)?;
         drop(home);
         Ok(conn.open_session(&request, callbacks, SessionOptions::new(), cancel)?)

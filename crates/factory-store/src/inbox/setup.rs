@@ -37,7 +37,7 @@ impl Inbox {
         }
         if prefs.agent_account("codex").is_some() {
             notes.push(
-                "Codex: install it in Settings \u{203a} Providers (about 160 MB, and Node.js and pnpm if you don\u{2019}t have them). It uses your existing Codex login.".to_owned(),
+                "Codex: install it in Settings \u{203a} Providers (about 160 MB, and Node.js and pnpm if you don\u{2019}t have them). It uses your existing Codex login, unless Codex keeps it in the Keychain: then sign in again.".to_owned(),
             );
         }
         if prefs.agent_account("antigravity").is_some() {

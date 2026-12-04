@@ -7,16 +7,26 @@ sessions in a private Codex home in the module's data folder.
 
 ## Signing in
 
-When `~/.codex/auth.json` exists, Bruk links your existing Codex login into its private home
-(**Use your Codex login**). Codex can also sign in separately: with a ChatGPT code entered on
-OpenAI's device page, with ChatGPT in the browser, which waits on port 1455 (the page says so when
-another Codex sign-in holds it), or with an OpenAI API key. A login of Bruk's own has to be signed
-out of before yours can be linked.
+When your Codex keeps its login in a file, Bruk links your existing Codex login into its private
+home (**Use your Codex login**). It looks for `auth.json` in `$CODEX_HOME`, when Bruk's own
+environment sets it, and then in `~/.codex`, and links the first it finds. Bruk opened from the
+Finder doesn't see the `CODEX_HOME` your shell's startup files set, only one set for apps with
+`launchctl setenv`. A login your Codex keeps in the Keychain (`cli_auth_credentials_store` set to
+`keyring`, or to `auto`) isn't used, because Bruk's private home can't see it: sign in to Bruk's
+Codex instead. The agent's page says so under **Good to know**.
 
-A linked login is never copied, and Bruk's **Sign Out** only removes the link, even after a token
-refresh has replaced it with a file: Codex's own logout would revoke your tokens, so you stay signed
-in to Codex everywhere else. Once you've signed out of it, Bruk links your login again only when you
-choose **Use your Codex login**.
+Codex can also sign in separately: with a ChatGPT code entered on OpenAI's device page, with
+ChatGPT in the browser, which waits on port 1455 (the page says so when another Codex sign-in holds
+it), or with an OpenAI API key. A login of Bruk's own has to be signed out of before yours can be
+linked.
+
+A linked login is never copied. Bruk's private Codex config keeps it in a file rather than the
+Keychain, so when Codex refreshes your tokens it saves them through the link, and Bruk and your own
+Codex keep sharing one file. An older Codex can replace the link with a file of its own when it
+refreshes; Bruk still counts that file as your login. Bruk's **Sign Out** only removes the link, or
+that file: Codex's own logout would revoke your tokens, so you stay signed in to Codex everywhere
+else. Once you've signed out of it, Bruk links your login again only when you choose **Use your
+Codex login**.
 
 A sign-in that doesn't finish (a device code left unentered, say) says that Codex didn't finish
 signing in, and nothing waits for it. When a step or chat reply finds Codex's tokens revoked or

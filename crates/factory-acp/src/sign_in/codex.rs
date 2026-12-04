@@ -14,9 +14,15 @@
 //!   [`sign_in_status`] while it waits; Cancel and the timeout send `$/cancel_request`, which
 //!   stops the login and frees the port.
 //! - **An API key** goes in `authenticate`'s `_meta["api-key"].apiKey` ([`sign_in_options`]).
-//! - **The user's own login**: when `~/.codex/auth.json` exists, Bruk links it into its private
-//!   `CODEX_HOME`, never copying it ([`link_user_login`]), and records that the private home's
-//!   login came from there. Codex's `logout` also revokes the tokens with OpenAI, which would sign
+//! - **The user's own login**: when the user's Codex keeps its login in a file, `auth.json` in
+//!   their `CODEX_HOME` or `~/.codex` ([`user_auth_files`], [`find_user_auth_file`]), Bruk links
+//!   it into its private `CODEX_HOME`, never copying it ([`link_user_login`]), and records that
+//!   the private home's login came from there. The private config keeps a linked login in the file
+//!   store (`cli_auth_credentials_store = "file"`): Codex 0.172 saves refreshed tokens by renaming
+//!   a new file over the one the link points to, so the link survives and both sides keep sharing
+//!   one file, while the keyring store would delete the link. A login the user's Codex keeps in the
+//!   keyring is stored under the name of their own `CODEX_HOME`, which the private home can't see,
+//!   so it isn't used. Codex's `logout` also revokes the tokens with OpenAI, which would sign
 //!   the user out of their own Codex, so signing out of the user's login only removes it from the
 //!   private home ([`sign_out`]) and Bruk doesn't link it again until it's chosen with
 //!   [`USER_LOGIN`]. That holds after Codex has saved refreshed tokens by renaming a new file over
@@ -32,6 +38,7 @@
 //!   sign-out.
 
 use std::{
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -85,8 +92,8 @@ pub fn method_kind(method_id: &str) -> Option<AuthMethodKind> {
 /// link, then the device code (nothing has to listen on a fixed port), the browser and an API key.
 pub fn methods(info: &AgentInfo, user_auth_file: Option<&Path>) -> Vec<AuthMethod> {
     let mut methods = Vec::new();
-    if user_auth_file.is_some_and(Path::is_file) {
-        methods.push(user_login_method());
+    if let Some(file) = user_auth_file.filter(|file| file.is_file()) {
+        methods.push(user_login_method(file));
     }
     methods.extend(super::offered_methods(
         info,
@@ -96,10 +103,13 @@ pub fn methods(info: &AgentInfo, user_auth_file: Option<&Path>) -> Vec<AuthMetho
     methods
 }
 
-/// [`USER_LOGIN`], for the settings page.
-pub fn user_login_method() -> AuthMethod {
+/// [`USER_LOGIN`], linking `user_auth_file`, for the settings page.
+pub fn user_login_method(user_auth_file: &Path) -> AuthMethod {
     AuthMethod::new(USER_LOGIN, "Use your Codex login", AuthMethodKind::Other).with_description(
-        "Links ~/.codex/auth.json into Bruk's Codex folder instead of copying it. Signing out here only removes the link, and leaves you signed in to Codex.",
+        format!(
+            "Links {} into Bruk's Codex folder instead of copying it. Signing out here only removes the link, and leaves you signed in to Codex.",
+            user_auth_file.display()
+        ),
     )
 }
 
@@ -200,12 +210,52 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Where the user's own Codex keeps its login when it uses a file: `~/.codex/auth.json`.
-/// `None` without a `HOME`.
-pub fn user_auth_file() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(".codex").join(AUTH_FILE))
+/// Where the user's own Codex may keep its login when it uses a file, in the order Bruk looks:
+/// `auth.json` in `CODEX_HOME` when Bruk's environment sets it (to an absolute path), the folder
+/// their Codex then uses, and in `~/.codex`, its default. Empty with neither.
+///
+/// A login their Codex keeps in the keyring (`cli_auth_credentials_store` set to `keyring`, or
+/// `auto` where there's a keyring) has no file here and isn't used: it's stored under the name of
+/// their own `CODEX_HOME`, which Bruk's private home can't see.
+pub fn user_auth_files() -> Vec<PathBuf> {
+    user_auth_files_from(std::env::var_os("CODEX_HOME"), std::env::var_os("HOME"))
+}
+
+fn user_auth_files_from(codex_home: Option<OsString>, home: Option<OsString>) -> Vec<PathBuf> {
+    let dirs = [
+        codex_home
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute()),
+        home.filter(|home| !home.is_empty())
+            .map(|home| PathBuf::from(home).join(".codex")),
+    ];
+    let mut files = Vec::new();
+    for file in dirs.into_iter().flatten().map(|dir| dir.join(AUTH_FILE)) {
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    files
+}
+
+/// The user's login to link into `codex_home`, from `candidates` ([`user_auth_files`]): the
+/// first that's there, or else the first, so a link to a login that has gone is still removed.
+/// Never one in `codex_home` itself, as when Bruk was started by a command Codex ran there, with
+/// `CODEX_HOME` set to the private home. `None` without candidates.
+pub fn find_user_auth_file(candidates: &[PathBuf], codex_home: &Path) -> Option<PathBuf> {
+    let private = codex_home.canonicalize().ok();
+    let theirs = candidates
+        .iter()
+        .filter(|file| {
+            let dir = file.parent().and_then(|dir| dir.canonicalize().ok());
+            dir.is_none() || dir != private
+        })
+        .collect::<Vec<_>>();
+    theirs
+        .iter()
+        .find(|file| file.is_file())
+        .or(theirs.first())
+        .map(|file| file.to_path_buf())
 }
 
 /// What the private home's `auth.json` is.
@@ -706,6 +756,85 @@ mod tests {
     }
 
     #[test]
+    fn the_users_login_is_looked_for_in_codex_home_then_in_dot_codex() {
+        let os = |s: &str| Some(OsString::from(s));
+        assert_eq!(
+            user_auth_files_from(os("/Users/me/codex"), os("/Users/me")),
+            [
+                PathBuf::from("/Users/me/codex/auth.json"),
+                PathBuf::from("/Users/me/.codex/auth.json")
+            ]
+        );
+        // Codex's default home, named twice, is looked in once.
+        assert_eq!(
+            user_auth_files_from(os("/Users/me/.codex/"), os("/Users/me")),
+            [PathBuf::from("/Users/me/.codex/auth.json")]
+        );
+        // An empty or relative CODEX_HOME names no folder of the user's.
+        for codex_home in [os(""), os("codex"), None] {
+            assert_eq!(
+                user_auth_files_from(codex_home, os("/Users/me")),
+                [PathBuf::from("/Users/me/.codex/auth.json")]
+            );
+        }
+        assert_eq!(
+            user_auth_files_from(os("/Users/me/codex"), os("")),
+            [PathBuf::from("/Users/me/codex/auth.json")]
+        );
+        assert!(user_auth_files_from(None, None).is_empty());
+    }
+
+    #[test]
+    fn the_first_login_there_is_the_one_to_link_and_never_one_in_the_private_home() {
+        let (dir, default, private) = homes();
+        let codex_home = dir.path().join("elsewhere/codex");
+        fs::create_dir_all(&codex_home).unwrap();
+        let theirs = codex_home.join(AUTH_FILE);
+        let candidates = [theirs.clone(), default.clone()];
+
+        // CODEX_HOME's login comes first once it's there.
+        assert_eq!(
+            find_user_auth_file(&candidates, &private),
+            Some(default.clone())
+        );
+        fs::write(&theirs, r#"{"tokens":"user, in CODEX_HOME"}"#).unwrap();
+        assert_eq!(
+            find_user_auth_file(&candidates, &private),
+            Some(theirs.clone())
+        );
+        assert_eq!(
+            link_user_login(&private, &theirs).unwrap(),
+            PrivateLogin::Linked {
+                target: theirs.clone()
+            }
+        );
+
+        // With neither there, the first still comes back, so the link to it is removed.
+        fs::remove_file(&theirs).unwrap();
+        fs::remove_file(&default).unwrap();
+        assert_eq!(
+            find_user_auth_file(&candidates, &private),
+            Some(theirs.clone())
+        );
+        assert_eq!(
+            link_user_login(&private, &theirs).unwrap(),
+            PrivateLogin::None
+        );
+        assert_eq!(find_user_auth_file(&[], &private), None);
+
+        // CODEX_HOME set to the private home itself (Bruk started from a command Codex ran)
+        // would link the private login to itself.
+        fs::write(private.join(AUTH_FILE), r#"{"tokens":"bruk"}"#).unwrap();
+        fs::write(&default, r#"{"tokens":"user"}"#).unwrap();
+        let ours = private.join("..").join("codex-home").join(AUTH_FILE);
+        assert_eq!(
+            find_user_auth_file(&[ours.clone(), default.clone()], &private),
+            Some(default.clone())
+        );
+        assert_eq!(find_user_auth_file(&[ours], &private), None);
+    }
+
+    #[test]
     fn methods_put_the_users_login_and_the_device_code_first() {
         let (_dir, user, _private) = homes();
         let info = AgentInfo::from_initialize(json!({
@@ -723,6 +852,12 @@ mod tests {
         assert_eq!(
             ids(methods(&info, Some(&user))),
             [USER_LOGIN, DEVICE_CODE, BROWSER_LOGIN, API_KEY]
+        );
+        // It names the file it links.
+        let description = methods(&info, Some(&user))[0].description.clone().unwrap();
+        assert!(
+            description.starts_with(&format!("Links {} into", user.display())),
+            "{description}"
         );
         assert_eq!(
             ids(methods(&info, Some(Path::new("/nowhere/auth.json")))),
