@@ -8,6 +8,10 @@ use super::ToolKind;
 /// The tools that run commands. A `Bash` rule covers all of them.
 pub const COMMAND_TOOLS: &[&str] = &["Bash", "Monitor", "PowerShell"];
 
+/// The tools that change files. An `Edit` rule covers all of them, as Claude's `Edit` rules do,
+/// so an allow list with `Edit` lets the agent create files too (BRUK-132).
+pub const EDIT_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
+
 const MCP_PREFIX: &str = "mcp__";
 
 /// The Claude tools a call of `kind` could be, for agents that don't say which tool they use.
@@ -16,7 +20,7 @@ const MCP_PREFIX: &str = "mcp__";
 pub fn claude_tools_for(kind: ToolKind) -> &'static [&'static str] {
     match kind {
         ToolKind::Execute => &["Bash"],
-        ToolKind::Edit | ToolKind::Delete | ToolKind::Move => &["Edit", "Write", "NotebookEdit"],
+        ToolKind::Edit | ToolKind::Delete | ToolKind::Move => EDIT_TOOLS,
         ToolKind::Read => &["Read"],
         ToolKind::Search => &["Glob", "Grep"],
         ToolKind::Fetch => &["WebFetch", "WebSearch"],
@@ -141,6 +145,7 @@ impl ToolRule {
         }
         rule == tool
             || (rule == "Bash" && COMMAND_TOOLS.contains(&tool))
+            || (rule == "Edit" && EDIT_TOOLS.contains(&tool))
             || (rule == "Read" && tool == "LSP")
             || (rule.starts_with(MCP_PREFIX)
                 && !rule[MCP_PREFIX.len()..].contains("__")
@@ -272,7 +277,8 @@ pub enum ToolCheck {
 /// A rule names a tool, optionally followed by what it applies to in brackets:
 ///
 /// - `Bash`, `Edit`, `WebFetch`: the whole tool. `Bash` also covers `Monitor` and
-///   `PowerShell`, which run commands too, and `Read` covers `LSP`, which reads code.
+///   `PowerShell`, which run commands too, `Edit` covers `Write` and `NotebookEdit`, which
+///   change files too, as Claude's `Edit` rules do, and `Read` covers `LSP`, which reads code.
 /// - `mcp__linear__create_issue`: one MCP tool. `mcp__linear` and `mcp__linear__*`: every tool
 ///   of the server `linear`. A trailing `*` matches the rest of any name. A server's name reads as
 ///   Claude spells it in tool names, with anything but letters, digits, `_` and `-` as `_`:
@@ -666,7 +672,11 @@ mod tests {
         assert!(bash.covers("Bash") && bash.covers("Monitor") && bash.covers("PowerShell"));
         assert!(!bash.covers("BashOutput"));
         assert!(ToolRule::parse("Read").unwrap().covers("LSP"));
-        assert!(!ToolRule::parse("Edit").unwrap().covers("Write"));
+        // As Claude's `Edit` rules do, an `Edit` rule covers every tool that changes files.
+        let edit = ToolRule::parse("Edit").unwrap();
+        assert!(edit.covers("Edit") && edit.covers("Write") && edit.covers("NotebookEdit"));
+        assert!(!ToolRule::parse("Write").unwrap().covers("Edit"));
+        assert!(!edit.covers("Read"));
 
         let server = ToolRule::parse("mcp__linear").unwrap();
         assert!(server.covers("mcp__linear__create_issue"));
@@ -678,6 +688,29 @@ mod tests {
             ToolRule::parse("mcp__linear__*")
                 .unwrap()
                 .covers("mcp__linear__x")
+        );
+    }
+
+    #[test]
+    fn an_edit_rule_covers_creating_files_as_claudes_does() {
+        let lists = policy(&["Read", "Edit"], &[]);
+        assert_eq!(lists.check("Write", None), ToolCheck::Allowed);
+        assert_eq!(lists.check("NotebookEdit", None), ToolCheck::Allowed);
+        assert!(lists.allow_mentions("Write") && lists.allows_all_of("Write"));
+        assert_eq!(lists.check_kind(ToolKind::Edit, None), ToolCheck::Allowed);
+        let denied = policy(&[], &["Edit"]);
+        assert_eq!(
+            denied.check("Write", None),
+            ToolCheck::Denied("Edit".into())
+        );
+        assert_eq!(
+            denied.check_kind(ToolKind::Delete, None),
+            ToolCheck::Denied("Edit".into())
+        );
+        // `Write` alone covers only itself.
+        assert_eq!(
+            policy(&["Write"], &[]).check("Edit", None),
+            ToolCheck::NotAllowed
         );
     }
 
@@ -739,7 +772,8 @@ mod tests {
         let lists = policy(&["Edit(src/**)", "Read"], &["Read(.env)"]);
         assert_eq!(lists.check("Read", None), ToolCheck::Allowed);
         assert_eq!(lists.check("Edit", None), ToolCheck::Allowed);
-        assert_eq!(lists.check("Write", None), ToolCheck::NotAllowed);
+        assert_eq!(lists.check("Write", None), ToolCheck::Allowed);
+        assert_eq!(lists.check("Bash", Some("ls")), ToolCheck::NotAllowed);
         assert!(lists.allows_all_of("Edit"));
     }
 
@@ -772,9 +806,13 @@ mod tests {
     fn held_back_names_the_rules_and_tools_behind_a_restriction() {
         let lists = policy(&["Read", "Edit", "Bash(git:*)"], &["Bash(rm:*)"]);
         assert_eq!(lists.held_back(&["Bash"]), ["Bash(rm:*)", "Bash"]);
+        assert!(
+            lists.held_back(EDIT_TOOLS).is_empty(),
+            "Edit covers them all"
+        );
         assert_eq!(
-            lists.held_back(&["Edit", "Write", "NotebookEdit"]),
-            ["Write", "NotebookEdit"]
+            policy(&["Read", "Write"], &[]).held_back(EDIT_TOOLS),
+            ["Edit", "NotebookEdit"]
         );
         assert!(lists.held_back(&["Read"]).is_empty());
         assert!(policy(&[], &[]).held_back(&["Bash"]).is_empty());

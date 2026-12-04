@@ -15,7 +15,7 @@
 //! | Bruk mode | Claude | Codex | Antigravity |
 //! |---|---|---|---|
 //! | Read-only | `default`, with `Edit`, `Write` and `NotebookEdit` denied and the command sandbox keeping the workspace read-only | `read-only` | `default`; the host reverts whatever changes anyway |
-//! | Workspace write | `acceptEdits` with the command sandbox on, `default` without it | `workspace-write` | `default`, every command a sandbox escape |
+//! | Workspace write | `acceptEdits` with the command sandbox on, `default` without it or when the tool lists keep it from some commands | `workspace-write` | `default`, every command a sandbox escape |
 //! | Full access | `default` with the command sandbox off; the host allows each request once | `agent-full-access` | `yolo` |
 //!
 //! A command that would run outside any sandbox is a sandbox escape

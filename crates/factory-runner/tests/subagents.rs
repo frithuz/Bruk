@@ -110,9 +110,9 @@ impl Agent {
         }
     }
 
-    fn mode_for(self, mode: SandboxMode) -> &'static str {
+    fn mode_for(self, mode: SandboxMode, lists: &ToolPolicy) -> &'static str {
         match self {
-            Self::Claude => CLAUDE.session_mode(mode),
+            Self::Claude => CLAUDE.session_mode(mode, lists),
             Self::Codex => codex::session_mode(mode),
             Self::Antigravity => antigravity::session_mode(mode),
         }
@@ -153,7 +153,11 @@ impl AcpAdapter for Adapter {
     }
 
     fn session_mode(&self, request: &SessionStartRequest) -> Option<String> {
-        Some(self.0.mode_for(request.sandbox_mode).to_owned())
+        Some(
+            self.0
+                .mode_for(request.sandbox_mode, &request.tool_policy)
+                .to_owned(),
+        )
     }
 
     fn refine_permission(&self, raw: &Value, request: PermissionRequest) -> PermissionRequest {

@@ -70,9 +70,14 @@ impl AcpAdapter for ClaudeAdapter {
     }
 
     // Sessions start in `auto` unless the config folder's settings say otherwise, so the mode is
-    // always set: `default` or `acceptEdits`, never `plan`, `auto` or `bypassPermissions`.
+    // always set: `default` or `acceptEdits`, never `plan`, `auto` or `bypassPermissions`, and
+    // `default` when the tool lists keep Claude from some commands.
     fn session_mode(&self, request: &SessionStartRequest) -> Option<String> {
-        Some(self.sandbox.session_mode(request.sandbox_mode).to_owned())
+        Some(
+            self.sandbox
+                .session_mode(request.sandbox_mode, &request.tool_policy)
+                .to_owned(),
+        )
     }
 
     // The host checks the session's tool lists against the tool's name.

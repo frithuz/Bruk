@@ -4,8 +4,10 @@
 //!   is offered. Only a settings file in Claude's config folder turns them off
 //!   ([`config_settings`]); per-session settings don't. Every session also passes
 //!   `allowDangerouslySkipPermissions: false`.
-//! - `acceptEdits` also runs simple shell commands that write files without asking, so it is only
-//!   used with the command sandbox on, which keeps those writes in the workspace.
+//! - `acceptEdits` also runs simple shell commands that write files (`mkdir`, `touch`, `rm`,
+//!   `rmdir`, `mv`, `cp` and `sed`) in the working directory without asking, whatever an allow
+//!   rule like `Bash(git:*)` says. So it is only used with the command sandbox on, which keeps
+//!   those writes in the workspace, and when the session's tool lists allow every command.
 //! - `plan` isn't a read-only mode: it writes plans into the config folder, ends with an "Approve
 //!   Plan" request that offers `bypassPermissions` (a [`ToolKind::SwitchMode`], which the host
 //!   refuses), and runs part of the turn on another model. Read-only sessions use `default` with the
@@ -15,7 +17,8 @@
 //!   [`PermissionRequest::network_host`].
 
 use factory_module_api::agent::{
-    BRUK_MCP_SERVER, PermissionRequest, SandboxMode, SessionStartRequest, ToolKind, ToolRule,
+    BRUK_MCP_SERVER, PermissionRequest, SandboxMode, SessionStartRequest, ToolKind, ToolPolicy,
+    ToolRule,
 };
 use serde_json::{Map, Value, json};
 
@@ -72,10 +75,18 @@ impl ClaudeSandbox {
         self.command_sandbox
     }
 
-    /// The Claude mode for `mode`.
-    pub fn session_mode(&self, mode: SandboxMode) -> &'static str {
+    /// The Claude mode for `mode`, in a session with the tool lists `lists`: `acceptEdits` for
+    /// workspace write with the command sandbox on, unless the lists keep Claude from some commands
+    /// ([`tools::claude::commands_restricted`]), since `acceptEdits` runs commands that write files
+    /// without asking whatever they say (BRUK-132); otherwise `default`. In `default` edits ask
+    /// first too, and the host answers them, so nobody is asked about them.
+    pub fn session_mode(&self, mode: SandboxMode, lists: &ToolPolicy) -> &'static str {
         match mode {
-            SandboxMode::WorkspaceWrite if self.command_sandbox => MODE_ACCEPT_EDITS,
+            SandboxMode::WorkspaceWrite
+                if self.command_sandbox && !tools::claude::commands_restricted(lists) =>
+            {
+                MODE_ACCEPT_EDITS
+            }
             SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite | SandboxMode::FullAccess => {
                 MODE_DEFAULT
             }
@@ -224,13 +235,20 @@ mod tests {
 
     #[test]
     fn modes_never_approve_by_themselves() {
+        let none = ToolPolicy::default();
         let sandboxed = ClaudeSandbox::new(true);
-        assert_eq!(sandboxed.session_mode(SandboxMode::ReadOnly), "default");
         assert_eq!(
-            sandboxed.session_mode(SandboxMode::WorkspaceWrite),
+            sandboxed.session_mode(SandboxMode::ReadOnly, &none),
+            "default"
+        );
+        assert_eq!(
+            sandboxed.session_mode(SandboxMode::WorkspaceWrite, &none),
             "acceptEdits"
         );
-        assert_eq!(sandboxed.session_mode(SandboxMode::FullAccess), "default");
+        assert_eq!(
+            sandboxed.session_mode(SandboxMode::FullAccess, &none),
+            "default"
+        );
         // `acceptEdits` runs shell writes without asking, so not without the sandbox.
         let unsandboxed = ClaudeSandbox::new(false);
         for mode in [
@@ -238,8 +256,27 @@ mod tests {
             SandboxMode::WorkspaceWrite,
             SandboxMode::FullAccess,
         ] {
-            assert_eq!(unsandboxed.session_mode(mode), "default");
+            assert_eq!(unsandboxed.session_mode(mode, &none), "default");
         }
+    }
+
+    #[test]
+    fn tool_lists_that_restrict_commands_keep_workspace_write_in_default() {
+        // `acceptEdits` would run `mkdir`, `rm` and the like without asking, whatever
+        // `Bash(git:*)` says, so only lists that allow every command keep it.
+        let sandboxed = ClaudeSandbox::new(true);
+        let write = |allow: &[&str], deny: &[&str]| {
+            sandboxed.session_mode(
+                SandboxMode::WorkspaceWrite,
+                &ToolPolicy::new(allow.iter().copied(), deny.iter().copied()),
+            )
+        };
+        assert_eq!(write(&["Read", "Edit", "Bash"], &[]), "acceptEdits");
+        assert_eq!(write(&[], &["WebFetch"]), "acceptEdits");
+        assert_eq!(write(&["Read", "Edit", "Bash(git:*)"], &[]), "default");
+        assert_eq!(write(&["Read", "Edit"], &[]), "default", "no Bash at all");
+        assert_eq!(write(&[], &["Bash(rm:*)"]), "default");
+        assert_eq!(write(&["Read", "Bash"], &["Bash"]), "default");
     }
 
     #[test]
@@ -305,8 +342,6 @@ mod tests {
 
     #[test]
     fn the_tool_lists_add_to_the_denied_tools_and_can_make_commands_ask() {
-        use factory_module_api::agent::ToolPolicy;
-
         let read_only = request(SandboxMode::ReadOnly)
             .with_tool_policy(ToolPolicy::new(["Read", "Glob", "Grep"], ["Edit(.env)"]));
         let options = ClaudeSandbox::new(true).session_options(&read_only);
@@ -342,7 +377,9 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(denied.contains(&json!("Bash(git push:*)")));
-        assert!(denied.contains(&json!("Write")));
+        // `Edit` lets Claude create files too, as Claude's own `Edit` rules do.
+        assert!(!denied.contains(&json!("Write")), "{denied:?}");
+        assert!(!denied.contains(&json!("NotebookEdit")), "{denied:?}");
         assert!(!denied.contains(&json!("Bash")));
 
         let all_commands = request(SandboxMode::WorkspaceWrite)
@@ -401,7 +438,7 @@ mod tests {
 
     #[test]
     fn deny_rules_about_bruks_own_server_stay_out_of_sessions_that_have_it() {
-        use factory_module_api::agent::{McpServerConfig, McpServerTransport, ToolPolicy};
+        use factory_module_api::agent::{McpServerConfig, McpServerTransport};
 
         let server = McpServerConfig::new(
             "bruk",
@@ -453,8 +490,6 @@ mod tests {
 
     #[test]
     fn no_session_has_claudes_own_subagents_whatever_its_tool_lists_say() {
-        use factory_module_api::agent::ToolPolicy;
-
         let allowing = ToolPolicy::new(["Read", "Agent", "Task"], Vec::<String>::new());
         for mode in [
             SandboxMode::ReadOnly,

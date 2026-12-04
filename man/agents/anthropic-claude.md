@@ -44,9 +44,15 @@ and `.mcp.json`, and turns auto memory off. Bruk adds the repository's `CLAUDE.m
 out, and gives the session the project's [MCP servers](mcp-servers.md).
 
 Claude's `auto` and `bypassPermissions` modes are turned off. Each session runs in `default` mode,
-or in `acceptEdits` with the command sandbox on for workspace write. Read-only sessions have no
-`Edit`, `Write` or `NotebookEdit`, and the command sandbox keeps their folders read-only; full
-access turns the command sandbox off. The command sandbox asks before a command first reaches a host
+or in `acceptEdits` with the command sandbox on for workspace write. `acceptEdits` runs `mkdir`,
+`touch`, `rm`, `rmdir`, `mv`, `cp` and `sed` in the working directory without asking, whatever an
+allow rule like `Bash(git:*)` says, so a workspace-write session whose Bruk agent's tool lists keep
+it from any command (a `Bash(...)` rule, or an allow list without `Bash`) runs in `default`
+instead: its edits ask first, and Bruk answers them itself, so nobody is asked. Claude takes the
+tool lists in its settings, where an `Edit` rule covers `Write` and `NotebookEdit` too (see
+[Tool lists](README.md#tool-lists)). Read-only sessions have no `Edit`, `Write` or
+`NotebookEdit`, and the command sandbox keeps their folders read-only; full access turns the
+command sandbox off. The command sandbox asks before a command first reaches a host
 (see [Network access and sandbox escapes](network-and-sandbox.md)). The first command Claude runs in
 it creates `~/.config/anthropic`, `/tmp/claude-host-<uid>` and `/tmp/cc-daemon-<uid>`, which stay
 empty.

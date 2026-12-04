@@ -74,10 +74,11 @@ agent can't switch itself into another one. Claude's "Approve Plan" is one, sinc
 
 A Bruk agent's definition can restrict its tools (`tools.allow` and `tools.deny`), written with
 Claude's tool names and rule syntax (`Bash`, `Bash(git log:*)`, `mcp__linear`). They reach the
-module as `SessionStartRequest::tool_policy` (a `ToolPolicy`), whose rules (`ToolRule`) spell an
-MCP server's name as Claude does in tool names (`mcp__my.db__query` reads as
-`mcp__my_db__query`). Bruk refuses every permission request they rule out, in every mode: by
-`tool_name` when the request has one, by `mcp_server` when it names only that, and by its
+module as `SessionStartRequest::tool_policy` (a `ToolPolicy`), whose rules (`ToolRule`) mean what
+Claude's do: `Bash` covers `Monitor` and `PowerShell` (`COMMAND_TOOLS`), `Edit` covers `Write` and
+`NotebookEdit` (`EDIT_TOOLS`), `Read` covers `LSP`, and an MCP server's name is spelled as Claude
+does in tool names (`mcp__my.db__query` reads as `mcp__my_db__query`). Bruk refuses every
+permission request they rule out, in every mode: by `tool_name` when the request has one, by `mcp_server` when it names only that, and by its
 `ToolKind` otherwise (`ToolPolicy::check_kind`:
 an edit is refused when a deny rule names `Edit`, `Write` or `NotebookEdit`, or when the allow
 list names none of them). The step's context already
@@ -95,7 +96,10 @@ That only covers what the agent asks about first. So a module also:
   `Warning` on `session/new`; `factory_acp::tools::gaps_by_kind` works it out for an agent that
   doesn't name its tools, from the kinds it asks about first in the session's mode and the MCP
   servers whose tools it uses without asking (`factory_acp::tools::mcp_servers_used_unasked`:
-  Codex's and Antigravity's, in full access).
+  Codex's and Antigravity's, in full access). Codex's warning comes from
+  `factory_acp::tools::codex_gaps`, which names only the rules the lists write
+  (`ToolGaps::named_by`), not the tools an allow list leaves out, most of which Codex has no tool
+  for.
 
 ## Bruk's own MCP server
 
@@ -296,7 +300,7 @@ policy sees what it has to decide, and the agent's own sandbox stops the rest:
 | Bruk mode | Claude (`sandbox::claude`) | Codex (`sandbox::codex`) | Antigravity (`sandbox::antigravity`) |
 |---|---|---|---|
 | Read-only | `default`, with `Edit`, `Write` and `NotebookEdit` denied and the command sandbox keeping the workspace read-only | `read-only` | `default`; Bruk reverts whatever changes anyway |
-| Workspace write | `acceptEdits` with the command sandbox on, `default` without it | `workspace-write` | `default`, so every edit asks and Bruk keeps them inside the working directory, and every command is a sandbox escape |
+| Workspace write | `acceptEdits` with the command sandbox on, `default` without it or when the tool lists keep it from any command | `workspace-write` | `default`, so every edit asks and Bruk keeps them inside the working directory, and every command is a sandbox escape |
 | Full access | `default` with the command sandbox off; Bruk allows each request once | `agent-full-access` | `yolo` |
 
 - **Claude.** Write `sandbox::claude::config_settings()` to `<CLAUDE_CONFIG_DIR>/settings.json`:
@@ -304,7 +308,10 @@ policy sees what it has to decide, and the agent's own sandbox stops the rest:
   makes sessions start in `default`. `ClaudeSandbox::session_meta` adds the session's command
   sandbox, the tools its mode and tool lists deny, and `allowDangerouslySkipPermissions: false` to
   `_meta.claudeCode.options`. When the tool lists allow only some commands, sandboxed commands ask
-  first too, so Bruk can check each one.
+  first too, so Bruk can check each one. `ClaudeSandbox::session_mode` takes the session's tool
+  lists, and picks `default` over `acceptEdits` when they keep Claude from any command
+  (`factory_acp::tools::claude::commands_restricted`): `acceptEdits` runs `mkdir`, `rm` and the
+  like in the working directory without asking, whatever an allow rule like `Bash(git:*)` says.
   Pass `ClaudeSandbox::new(false)` when the command sandbox doesn't work on the machine: commands
   then count as escaping it, and Bruk refuses them outside full access. `plan` is never used.
 - **Codex.** Start the adapter with `sandbox::codex::INITIAL_MODE_ENV` (`INITIAL_AGENT_MODE=read-only`)

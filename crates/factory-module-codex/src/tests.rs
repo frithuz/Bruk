@@ -314,10 +314,30 @@ fn a_new_session_says_which_of_the_agents_tool_lists_codex_cant_be_held_to() {
     let [warning] = &warnings(&callbacks)[..] else {
         panic!("{:?}", callbacks.events());
     };
+    // Only the rules the lists write: not the tools the allow list leaves out, such as Claude's
+    // `WebFetch`, which Codex has no tool for (BRUK-132).
     assert_eq!(
         warning,
-        "Bruk can't hold Codex to all of the agent definition's tool list. Codex doesn't ask before using `Bash(rm:*)`, `Bash`, `Write`, `NotebookEdit`, `WebFetch` and `WebSearch`, so the list can't stop it."
+        "Bruk can't hold Codex to all of the agent definition's tool list. Codex doesn't ask before using `Bash(rm:*)`, so the list can't stop it."
     );
+
+    // The built-in implementer's lists write no rule Codex breaks, so it says nothing.
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let implementer = ToolPolicy::new(
+        ["Read", "Edit", "Write", "Glob", "Grep", "Bash"],
+        Vec::<String>::new(),
+    );
+    let session = f
+        .agent
+        .open_session(
+            &f.ctx,
+            f.request().with_tool_policy(implementer),
+            callbacks.clone(),
+            &cancel,
+        )
+        .unwrap();
+    session.close().unwrap();
+    assert!(warnings(&callbacks).is_empty(), "{:?}", callbacks.events());
 
     // A reopened conversation was told already.
     let callbacks = Arc::new(RecordingSessionCallbacks::new());

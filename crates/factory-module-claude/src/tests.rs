@@ -1226,16 +1226,20 @@ fn the_agents_tool_lists_reach_claudes_settings_and_its_requests_name_their_tool
     let session = f.open(request, &callbacks);
 
     // Claude takes the deny rules, and the built-in tools the allow list says nothing about, so
-    // tools that don't ask first are covered too. Only some commands are allowed, so each asks.
+    // tools that don't ask first are covered too; `Edit` covers `Write` and `NotebookEdit`, as
+    // Claude's own rules do. Only some commands are allowed, so each asks, and the session runs in
+    // `default`, where `mkdir` and the like ask too.
     let new = &f.fake.received("session/new")[0];
     let settings = &new["_meta"]["claudeCode"]["options"]["settings"];
+    assert_eq!(
+        f.fake.session_option(session.session_id(), "mode"),
+        Some(json!("default"))
+    );
     assert_eq!(
         settings["permissions"]["deny"],
         json!([
             "Bash(git push:*)",
             "Monitor(git push:*)",
-            "Write",
-            "NotebookEdit",
             "Glob",
             "WebFetch",
             "WebSearch",

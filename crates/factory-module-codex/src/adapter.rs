@@ -58,13 +58,9 @@ impl AcpAdapter for CodexAdapter {
 
     // Codex names only its MCP tools, and runs commands in its sandbox (and in workspace-write
     // steps edits files in the workspace) without asking. In full access it asks about nothing.
+    // The warning names only the rules the lists write, not the tools an allow list leaves out.
     fn tool_policy_warning(&self, request: &SessionStartRequest) -> Option<String> {
-        tools::gaps_by_kind(
-            &request.tool_policy,
-            tools::codex_asks_first(request.sandbox_mode),
-            &tools::mcp_servers_used_unasked(request),
-        )
-        .warning(self.label())
+        tools::codex_gaps(request).warning(self.label())
     }
 
     fn steering_meta(&self) -> Option<Map<String, Value>> {

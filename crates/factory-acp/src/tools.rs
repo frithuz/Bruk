@@ -13,6 +13,11 @@
 //! | Takes the lists itself | `permissions.deny`: the deny rules, and the built-in tools the allow list leaves out | no | no |
 //! | Can't be held to | allow rules whose brackets Bruk can't check | whatever it does without asking, rules about some of an MCP server's tools included in full access ([`mcp_servers_used_unasked`]) | the same |
 //!
+//! The lists are written with Claude's tool names, so an allow list that says nothing about a tool
+//! (`WebFetch`, `NotebookEdit`, or `Bash` in the built-in planner's) isn't a rule Codex breaks by
+//! using it unasked: Codex's warning names only the rules the lists write that it can't be held to
+//! ([`codex_gaps`], BRUK-132), so the built-in agents run on it without one.
+//!
 //! Every agent is kept from the MCP servers the lists rule out entirely
 //! ([`ToolPolicy::excludes_mcp_server`]): the step's context leaves them out, so they never start.
 //! A server the agent's or step's `mcp:` list names counts as allowed, so only a deny rule keeps it
@@ -137,6 +142,23 @@ impl ToolGaps {
         Some(parts.join(" "))
     }
 
+    /// Only what the lists name: leaves out the tools an allow list holds back by saying nothing
+    /// about them (`WebFetch` when it allows only `Read`). The deny rules, the tools an allow rule
+    /// takes in only in part (`Bash` for `Bash(git:*)`), and the rules with brackets or about an
+    /// MCP server's tools all stay.
+    #[must_use]
+    pub fn named_by(mut self, policy: &ToolPolicy) -> Self {
+        let deny: Vec<String> = policy
+            .deny_rules()
+            .iter()
+            .map(|rule| rule.as_str().to_owned())
+            .collect();
+        let named = |item: &String| deny.contains(item) || policy.allow_mentions(item);
+        self.unasked.retain(named);
+        self.same_kind.retain(named);
+        self
+    }
+
     fn push(list: &mut Vec<String>, items: impl IntoIterator<Item = String>) {
         for item in items {
             if !list.contains(&item) {
@@ -214,9 +236,26 @@ pub fn gaps_by_kind(
     gaps
 }
 
+/// What Codex can't be held to in a session, for its warning: [`gaps_by_kind`] for what it asks
+/// about first in the session's mode ([`codex_asks_first`]) and the MCP servers whose tools it uses
+/// without asking ([`mcp_servers_used_unasked`]), less the tools an allow list holds back only by
+/// saying nothing about them ([`ToolGaps::named_by`], BRUK-132). Those are Claude's tool names, most
+/// of which Codex has no tool for (`WebFetch`, `NotebookEdit`), and the built-in agents' allow
+/// lists leave them out on purpose, so warning about them on every built-in step said nothing
+/// useful. A rule the lists write that Codex can't be held to (a deny rule, or `Bash(git:*)`) is
+/// still named.
+pub fn codex_gaps(request: &SessionStartRequest) -> ToolGaps {
+    gaps_by_kind(
+        &request.tool_policy,
+        codex_asks_first(request.sandbox_mode),
+        &mcp_servers_used_unasked(request),
+    )
+    .named_by(&request.tool_policy)
+}
+
 /// Claude.
 pub mod claude {
-    use factory_module_api::agent::{COMMAND_TOOLS, PermissionRequest, ToolPolicy};
+    use factory_module_api::agent::{COMMAND_TOOLS, EDIT_TOOLS, PermissionRequest, ToolPolicy};
     use serde_json::Value;
 
     use super::ToolGaps;
@@ -244,9 +283,10 @@ pub mod claude {
 
     /// The `permissions.deny` rules for a session's tool lists: each deny rule as written (a
     /// `Bash` rule repeated for `Monitor`, which takes the same command patterns, plain `Bash`
-    /// also for `PowerShell` and plain `Read` for `LSP`), then each of [`BUILT_IN_TOOLS`] the
-    /// allow list has no rule about. Claude checks its own rules, brackets included, even for
-    /// tools that don't ask first.
+    /// also for `PowerShell`, plain `Edit` for `Write` and `NotebookEdit`, and plain `Read` for
+    /// `LSP`), then each of [`BUILT_IN_TOOLS`] the allow list has no rule about, where an `Edit`
+    /// rule is about `Write` and `NotebookEdit` too, as Claude's own `Edit` rules are. Claude
+    /// checks its own rules, brackets included, even for tools that don't ask first.
     pub fn denied_tools(policy: &ToolPolicy) -> Vec<String> {
         let mut denied: Vec<String> = Vec::new();
         let mut add = |rule: String| {
@@ -260,6 +300,11 @@ pub mod claude {
                 ("Bash", Some(pattern)) => add(format!("Monitor({pattern})")),
                 ("Bash", None) => {
                     for tool in &COMMAND_TOOLS[1..] {
+                        add((*tool).to_owned());
+                    }
+                }
+                ("Edit", None) => {
+                    for tool in &EDIT_TOOLS[1..] {
                         add((*tool).to_owned());
                     }
                 }
@@ -281,6 +326,20 @@ pub mod claude {
     /// command has to ask first (`autoAllowBashIfSandboxed: false`) for the host to check it.
     pub fn commands_must_ask(policy: &ToolPolicy) -> bool {
         policy.allow_mentions("Bash") && !policy.allows_all_of("Bash")
+    }
+
+    /// Whether the lists keep Claude from any command: an allow list that doesn't take in every
+    /// command (a `Bash(...)` pattern, or no `Bash` at all), or a deny rule about commands. Its
+    /// workspace-write sessions then run in `default`
+    /// ([`ClaudeSandbox::session_mode`](crate::sandbox::claude::ClaudeSandbox::session_mode)):
+    /// `acceptEdits` runs `mkdir`, `touch`, `rm`, `rmdir`, `mv`, `cp` and `sed` in the working
+    /// directory without asking, whatever an allow rule like `Bash(git:*)` says (BRUK-132).
+    pub fn commands_restricted(policy: &ToolPolicy) -> bool {
+        !policy.allows_all_of("Bash")
+            || policy
+                .deny_rules()
+                .iter()
+                .any(|rule| rule.covers(COMMAND_TOOLS[0]))
     }
 
     /// Fills in [`PermissionRequest::tool_name`] from the request's
@@ -369,6 +428,16 @@ mod tests {
             claude::denied_tools(&policy(&[], &["mcp__my.db__drop"])),
             ["mcp__my_db__drop"]
         );
+        // An `Edit` rule is about every tool that changes files, as Claude's are.
+        let edits = policy(&["Read", "Edit", "Bash"], &[]);
+        assert_eq!(
+            claude::denied_tools(&edits),
+            ["Glob", "Grep", "WebFetch", "WebSearch"]
+        );
+        assert_eq!(
+            claude::denied_tools(&policy(&[], &["Edit"])),
+            ["Edit", "Write", "NotebookEdit"]
+        );
         let commands = policy(&["Bash(git:*)", "mcp__linear"], &["Bash"]);
         let denied = claude::denied_tools(&commands);
         assert!(denied.starts_with(&["Bash".into(), "Monitor".into(), "PowerShell".into()]));
@@ -385,6 +454,26 @@ mod tests {
         )));
         assert!(!claude::commands_must_ask(&policy(&["Read"], &[])));
         assert!(!claude::commands_must_ask(&policy(&[], &["Bash(rm:*)"])));
+    }
+
+    #[test]
+    fn claude_commands_are_restricted_unless_the_lists_allow_every_one() {
+        assert!(!claude::commands_restricted(&ToolPolicy::default()));
+        assert!(!claude::commands_restricted(&policy(
+            &["Read", "Bash"],
+            &[]
+        )));
+        assert!(!claude::commands_restricted(&policy(&[], &["WebFetch"])));
+        assert!(claude::commands_restricted(&policy(
+            &["Read", "Bash(git:*)"],
+            &[]
+        )));
+        assert!(
+            claude::commands_restricted(&policy(&["Read", "Edit"], &[])),
+            "no Bash at all"
+        );
+        assert!(claude::commands_restricted(&policy(&[], &["Bash(rm:*)"])));
+        assert!(claude::commands_restricted(&policy(&["Bash"], &["Bash"])));
     }
 
     #[test]
@@ -447,6 +536,69 @@ mod tests {
     }
 
     #[test]
+    fn codex_names_only_the_rules_the_lists_write() {
+        use factory_module_api::{
+            agent::{McpServerConfig, McpServerTransport},
+            services::SessionEnvToken,
+        };
+
+        let request = |mode, lists: &ToolPolicy| {
+            SessionStartRequest::new("/w", mode, SessionEnvToken::new("t"))
+                .with_tool_policy(lists.clone())
+        };
+        // The built-in agents' lists leave out Claude's other tools, and the planner's and
+        // reviewer's leave out commands, on purpose: nothing to warn about, in any mode.
+        let built_in = [
+            policy(&["Read", "Glob", "Grep"], &[]),
+            policy(&["Read", "Edit", "Write", "Glob", "Grep", "Bash"], &[]),
+            policy(&["Read", "Glob", "Grep", "Bash"], &[]),
+        ];
+        for mode in [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::FullAccess,
+        ] {
+            for lists in &built_in {
+                let gaps = codex_gaps(&request(mode, lists));
+                assert_eq!(gaps.warning("Codex"), None, "{mode:?} {lists:?}");
+            }
+        }
+
+        // The rules the lists write that Codex can't be held to are still named.
+        let lists = policy(
+            &["Read", "Edit", "Bash(git:*)"],
+            &["Bash(git push:*)", "WebFetch"],
+        );
+        let gaps = codex_gaps(&request(SandboxMode::WorkspaceWrite, &lists));
+        assert_eq!(gaps.unasked, ["Bash(git push:*)", "Bash", "WebFetch"]);
+        assert_eq!(
+            gaps.warning("Codex").unwrap(),
+            "Bruk can't hold Codex to all of the agent definition's tool list. Codex doesn't ask before using `Bash(git push:*)`, `Bash` and `WebFetch`, so the list can't stop it."
+        );
+        // A tool of a kind it asks about, which the allow list leaves out, isn't one.
+        let write_only = policy(&["Read", "Write"], &[]);
+        assert!(
+            codex_gaps(&request(SandboxMode::ReadOnly, &write_only)).is_empty(),
+            "{:?}",
+            codex_gaps(&request(SandboxMode::ReadOnly, &write_only))
+        );
+        // Rules about some of a server's tools stay named in full access, where it doesn't ask.
+        let partial = request(
+            SandboxMode::FullAccess,
+            &policy(&["Read", "mcp__linear__get_issue"], &[]),
+        )
+        .with_mcp_server(McpServerConfig::new(
+            "linear",
+            McpServerTransport::Stdio {
+                command: "linear-mcp".into(),
+                args: vec![],
+                env: Default::default(),
+            },
+        ));
+        assert_eq!(codex_gaps(&partial).mcp, ["mcp__linear__get_issue"]);
+    }
+
+    #[test]
     fn antigravity_is_held_to_its_commands_and_edits_except_in_full_access() {
         let lists = policy(&["Read", "Glob", "Grep", "Edit", "Bash(git:*)"], &[]);
         let gaps = gaps_by_kind(
@@ -459,7 +611,14 @@ mod tests {
             !gaps.unasked.contains(&"Bash".to_owned()),
             "commands ask first"
         );
-        assert_eq!(gaps.same_kind, ["Write", "NotebookEdit"]);
+        // `Edit` covers every tool that changes files, so an edit is one it allows.
+        assert!(gaps.same_kind.is_empty(), "{:?}", gaps.same_kind);
+        let write_only = gaps_by_kind(
+            &policy(&["Read", "Write"], &[]),
+            antigravity_asks_first(SandboxMode::WorkspaceWrite),
+            &[],
+        );
+        assert_eq!(write_only.same_kind, ["Edit", "NotebookEdit"]);
         let full = gaps_by_kind(&lists, antigravity_asks_first(SandboxMode::FullAccess), &[]);
         assert!(full.unasked.contains(&"Bash".to_owned()));
         // A denied tool of the kind refuses every edit, so nothing gets through.

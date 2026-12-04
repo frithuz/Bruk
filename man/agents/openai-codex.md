@@ -50,6 +50,18 @@ to leave the sandbox like any other. See [Network access and sandbox escapes](ne
 Workspace-write sessions can also write to `/tmp` and `$TMPDIR`, and sandboxed commands can read
 `$CODEX_HOME/auth.json`, your own Codex credentials included when the login is linked.
 
+## Tool lists
+
+Codex says which tool it uses only for MCP tools (below). It runs commands in its sandbox without
+asking in every mode, and edits files without asking outside read-only, so a Bruk agent's tool
+lists can't stop those: an allow list without `Bash` or `Edit` still lets Codex run commands, or
+edit in workspace write and full access.
+
+The lists use Claude's tool names, and Codex has no tool for many of them (`WebFetch`,
+`NotebookEdit`), so the warning a session starts with names only the rules the lists write that
+Codex can't be held to, such as a deny rule or `Bash(git:*)`, not the tools an allow list leaves
+out. The built-in agents run without one. See [Tool lists](README.md#tool-lists).
+
 ## MCP servers
 
 In read-only and workspace-write sessions Codex asks before each call to an MCP server's tool, and

@@ -89,9 +89,9 @@ impl Agent {
         }
     }
 
-    fn mode_for(self, mode: SandboxMode) -> &'static str {
+    fn mode_for(self, mode: SandboxMode, lists: &ToolPolicy) -> &'static str {
         match self {
-            Self::Claude => CLAUDE.session_mode(mode),
+            Self::Claude => CLAUDE.session_mode(mode, lists),
             Self::Codex => codex::session_mode(mode),
             Self::Antigravity => antigravity::session_mode(mode),
         }
@@ -131,7 +131,11 @@ impl AcpAdapter for Adapter {
     }
 
     fn session_mode(&self, request: &SessionStartRequest) -> Option<String> {
-        Some(self.0.mode_for(request.sandbox_mode).to_owned())
+        Some(
+            self.0
+                .mode_for(request.sandbox_mode, &request.tool_policy)
+                .to_owned(),
+        )
     }
 
     fn refine_permission(&self, raw: &Value, request: PermissionRequest) -> PermissionRequest {
@@ -146,11 +150,7 @@ impl AcpAdapter for Adapter {
         let unasked = tools::mcp_servers_used_unasked(request);
         let gaps = match self.0 {
             Agent::Claude => tools::claude::gaps(&request.tool_policy),
-            Agent::Codex => tools::gaps_by_kind(
-                &request.tool_policy,
-                tools::codex_asks_first(request.sandbox_mode),
-                &unasked,
-            ),
+            Agent::Codex => tools::codex_gaps(request),
             Agent::Antigravity => tools::gaps_by_kind(
                 &request.tool_policy,
                 tools::antigravity_asks_first(request.sandbox_mode),
@@ -303,7 +303,7 @@ impl Fixture {
         let (session, _) = self.open(self.request(mode));
         assert_eq!(
             self.mode_of(&session).as_deref(),
-            Some(self.agent.mode_for(mode))
+            Some(self.agent.mode_for(mode, &ToolPolicy::default()))
         );
         session
             .prompt(PromptRequest::text(prompt), &CancelToken::new())
@@ -372,7 +372,11 @@ fn every_agent_runs_in_the_mode_its_mapping_picks_and_never_one_that_approves_by
         for mode in MODES {
             let (session, _) = f.open(f.request(mode));
             let current = f.mode_of(&session).unwrap();
-            assert_eq!(current, agent.mode_for(mode), "{agent:?} {mode:?}");
+            assert_eq!(
+                current,
+                agent.mode_for(mode, &ToolPolicy::default()),
+                "{agent:?} {mode:?}"
+            );
             assert!(
                 !["auto", "bypassPermissions", "plan", "agent", "auto_edit"]
                     .contains(&current.as_str()),
@@ -1444,6 +1448,83 @@ fn claude_requests_the_agents_tool_lists_rule_out_are_refused_by_name_in_every_m
 }
 
 #[test]
+fn claude_creates_files_with_edit_allowed_and_asks_about_edits_when_commands_are_restricted() {
+    // An `Edit` rule covers `Write` and `NotebookEdit`, as Claude's own `Edit` rules do
+    // (BRUK-132).
+    let workspace = Arc::new(Mutex::new(PathBuf::new()));
+    let dir = Arc::clone(&workspace);
+    let f = fixture(Agent::Claude, move |turn| {
+        let workspace = lock(&dir).clone();
+        let claude = [("allow-once", "allow_once"), ("reject", "reject_once")];
+        let file = workspace.join("src/new.rs");
+        let mut write = claude_tool(
+            "w1",
+            "Write",
+            "edit",
+            json!({ "file_path": file, "content": "fn main() {}\n" }),
+        );
+        write["locations"] = json!([{ "path": file }]);
+        let notebook_file = workspace.join("notes.ipynb");
+        let mut notebook = claude_tool(
+            "n1",
+            "NotebookEdit",
+            "edit",
+            json!({ "notebook_path": notebook_file }),
+        );
+        notebook["locations"] = json!([{ "path": notebook_file }]);
+        let mkdir = claude_tool("c1", "Bash", "execute", json!({ "command": "mkdir build" }));
+        let text = format!(
+            "write={} notebook={} mkdir={}",
+            ask(turn, write, &claude),
+            ask(turn, notebook, &claude),
+            ask(turn, mkdir, &claude)
+        );
+        turn.message(&text);
+        FakeTurnEnd::end_turn()
+    });
+    *lock(&workspace) = f.workspace.clone();
+
+    let lists = ToolPolicy::new(["Read", "Glob", "Grep", "Edit"], Vec::<String>::new());
+    let (session, _) = f.open(
+        f.request(SandboxMode::WorkspaceWrite)
+            .with_tool_policy(lists),
+    );
+    // No `Bash` at all, so not `acceptEdits`, which would run `mkdir` and the like without
+    // asking: in `default` the edits ask too, and Bruk answers them.
+    assert_eq!(f.mode_of(&session).as_deref(), Some("default"));
+    let new = &f.fake.received("session/new")[0];
+    let deny = new["_meta"]["claudeCode"]["options"]["settings"]["permissions"]["deny"]
+        .as_array()
+        .unwrap()
+        .clone();
+    for tool in ["Edit", "Write", "NotebookEdit"] {
+        assert!(!deny.contains(&json!(tool)), "{tool}: {deny:?}");
+    }
+    assert!(deny.contains(&json!("Bash")), "{deny:?}");
+    let outcome = session
+        .prompt(PromptRequest::text("go"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(
+        answers(&outcome),
+        ["write=allow-once", "notebook=allow-once", "mkdir=reject"]
+    );
+    let reasons: Vec<&str> = outcome.refusals.iter().map(|r| r.reason.as_str()).collect();
+    assert_eq!(reasons, ["the agent's tool list doesn't allow `Bash`"]);
+
+    // Only lists that allow every command keep `acceptEdits`.
+    for (allow, mode) in [
+        (["Read", "Edit", "Bash"], "acceptEdits"),
+        (["Read", "Edit", "Bash(git:*)"], "default"),
+    ] {
+        let (session, _) = f.open(
+            f.request(SandboxMode::WorkspaceWrite)
+                .with_tool_policy(ToolPolicy::new(allow, Vec::<String>::new())),
+        );
+        assert_eq!(f.mode_of(&session).as_deref(), Some(mode), "{allow:?}");
+    }
+}
+
+#[test]
 fn agents_that_dont_name_their_tools_are_held_to_the_lists_by_kind_and_say_what_they_cant_be() {
     let f = fixture(Agent::Antigravity, |turn| {
         let options = [("allow", "allow_once"), ("reject", "reject_once")];
@@ -1486,17 +1567,25 @@ fn agents_that_dont_name_their_tools_are_held_to_the_lists_by_kind_and_say_what_
         "the agent's tool list doesn't allow running commands"
     );
 
-    // Codex runs commands in its sandbox without asking, so the lists can't stop them.
+    // Codex runs commands in its sandbox without asking, so a rule about commands can't stop them.
     let f = fixture(Agent::Codex, |_turn| FakeTurnEnd::end_turn());
+    let some_commands = ToolPolicy::new(["Read", "Glob", "Grep", "Bash(git:*)"], ["Bash(rm:*)"]);
+    let (_session, events) = f.open(
+        f.request(SandboxMode::WorkspaceWrite)
+            .with_tool_policy(some_commands),
+    );
+    let warned = warnings(&lock(&events));
+    assert!(
+        matches!(&warned[..], [w] if w.starts_with("Bruk can't hold Codex") && w.contains("`Bash(rm:*)` and `Bash`,")),
+        "{warned:?}"
+    );
+    // An allow list that only leaves tools out, as the built-in planner's does, writes no rule
+    // Codex breaks, so there's nothing to say (BRUK-132).
     let (_session, events) = f.open(
         f.request(SandboxMode::WorkspaceWrite)
             .with_tool_policy(planner),
     );
-    let warned = warnings(&lock(&events));
-    assert!(
-        matches!(&warned[..], [w] if w.starts_with("Bruk can't hold Codex") && w.contains("`Bash`")),
-        "{warned:?}"
-    );
+    assert!(warnings(&lock(&events)).is_empty());
     // Without tool lists there's nothing to say.
     let (_session, events) = f.open(f.request(SandboxMode::WorkspaceWrite));
     assert!(warnings(&lock(&events)).is_empty());

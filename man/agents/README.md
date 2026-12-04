@@ -92,6 +92,30 @@ and says so in a warning.
   environment, and so is an SSH agent socket: the project's own `SSH_AUTH_SOCK`, else the one set
   in Preferences › Advanced, else the one Bruk found.
 
+## Tool lists
+
+A Bruk agent's tool lists, `tools.allow` and `tools.deny` (see
+[Definitions](../projects/definitions.md#agents)), are written with Claude's tool names and rule
+syntax whichever agent runs it, and mean what they mean to Claude: `Bash` covers `Monitor` and
+`PowerShell`, `Edit` covers `Write` and `NotebookEdit`, so an allow list with `Edit` can create
+files, and `Read` covers `LSP`. Bruk refuses whatever the lists rule out whenever the agent asks
+first, in every mode. What an agent does without asking depends on the agent:
+
+- **Claude** takes the lists in its own settings, so it's held to all of them, except brackets on
+  tools other than commands (`Edit(src/**)`), which Bruk can't check and which allow the whole
+  tool; the session says so. In workspace write, an agent whose lists keep it from any command (a
+  `Bash(...)` rule, or an allow list without `Bash`) runs in `default` rather than `acceptEdits`,
+  which would run `mkdir`, `rm` and the like without asking (see [Claude](anthropic-claude.md)).
+- **Codex** says which tool it uses only for MCP tools. It runs commands in its sandbox without
+  asking, and edits without asking outside read-only, so an allow list without `Bash` or `Edit`
+  doesn't stop those (see [Codex](openai-codex.md)).
+- **Antigravity** asks before edits and commands, except in full access, but not before reaching
+  the web.
+
+A session starts with a warning naming the rules its agent can't be held to. On Codex it names
+only the rules the lists write, such as `Bash(git:*)` or a deny rule, not the tools an allow list
+leaves out, so the built-in agents run without one.
+
 ## While Bruk starts
 
 Steps, chat turns, status checks and settings pages wait for the agents while Bruk starts its
