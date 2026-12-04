@@ -13,8 +13,11 @@
 //!   "unknown", and a session there stops to ask whether to trust it. Bruk lists every folder a
 //!   session works in (its working directory, the project's own checkout and its extra folders)
 //!   as trusted, so the repository's hooks run, or as untrusted when the session leaves the
-//!   repository's settings out ([`SessionStartRequest::include_repo_instructions`]). The last
-//!   session to open in a folder decides its entry; other folders keep theirs. A session's
+//!   repository's settings out ([`SessionStartRequest::include_repo_instructions`]). A read-only
+//!   session runs none of the repository's hooks (BRUK-155): it lists only its working directory,
+//!   where the server reads hooks from, as untrusted, and leaves the other folders' entries as
+//!   they are, so a session that can write in the project's checkout meanwhile keeps its hooks.
+//!   The last session to open in a folder decides its entry; other folders keep theirs. A session's
 //!   throwaway copy ([`SessionStartRequest::is_throwaway_copy`]) loses its entry once the session
 //!   closes, and entries for folders that no longer exist go when the module starts
 //!   ([`sweep_trust`]), so the list doesn't grow with folders that are gone (BRUK-150).

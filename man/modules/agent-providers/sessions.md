@@ -195,7 +195,8 @@ impl AcpAdapter for Claude {
 
     // On every session/new, session/load and session/resume: the repo's own settings, hooks and
     // CLAUDE.md when the session includes them, never the user's or the repo's MCP servers, and
-    // no auto memory. Bruk's own settings (ClaudeSandbox::session_meta) win over the repo's.
+    // no auto memory. Bruk's own settings (ClaudeSandbox::session_meta) win over the repo's, and
+    // turn its hooks off in a read-only session.
     fn session_meta(&self, open: &SessionOpen<'_>) -> Map<String, Value> {
         let sources: &[&str] = if open.request.include_repo_instructions {
             sandbox::claude::PROJECT_SETTING_SOURCES
@@ -229,8 +230,9 @@ impl AcpAdapter for Claude {
         RepoInstructions::loaded_when_included(instructions::CLAUDE_FILES)
     }
 
-    // What of the repo's settings Bruk can't hold the session to: skills and commands that allow
-    // tools while they run.
+    // What of the repo's settings Bruk can't hold the session to: hooks that can approve tool
+    // calls or run commands, unless it's read-only, and skills and commands that allow tools
+    // while they run.
     fn repository_settings_warning(&self, request: &SessionStartRequest) -> Option<String> {
         sandbox::claude::repository_settings_warning(request)
     }
@@ -361,12 +363,15 @@ session, and what a module can't hold its agent to, a new session says in a warn
 
 | Agent | Trusted | Left out | Bruk's rules over the repository's |
 |---|---|---|---|
-| Claude | `settingSources: ["project", "local"]` (`sandbox::claude::PROJECT_SETTING_SOURCES`) | `settingSources: []` | `ClaudeSandbox::session_options` turns the repository's allow rules into ask rules (`ProjectSettings::ask_rules`), and `ClaudeSandbox::mode_for` keeps a session whose repository adds working folders out of `acceptEdits`; `--settings` wins over the repository's sandbox settings, and `strictMcpConfig` keeps its `.mcp.json` out. Skills and commands with `allowed-tools` are warned about (`sandbox::claude::repository_settings_warning`) |
+| Claude | `settingSources: ["project", "local"]` (`sandbox::claude::PROJECT_SETTING_SOURCES`) | `settingSources: []` | `ClaudeSandbox::session_options` turns the repository's allow rules into ask rules (`ProjectSettings::ask_rules`), and `ClaudeSandbox::mode_for` keeps a session whose repository adds working folders out of `acceptEdits`; `--settings` wins over the repository's sandbox settings, and `strictMcpConfig` keeps its `.mcp.json` out. A read-only session gets `disableAllHooks: true` in `--settings`, which turns off the hooks of every settings file but leaves `claude-agent-acp`'s own SDK hooks running. Hooks that can approve tool calls or run commands (`ProjectHooks`), in a session that isn't read-only, and skills and commands with `allowed-tools`, are warned about (`sandbox::claude::repository_settings_warning`) |
 | Codex | each folder `trusted` in the private `config.toml`, `features.hooks = true` in `CODEX_CONFIG` | `untrusted`, `features.hooks = false`, `project_doc_max_bytes = 0` | `sandbox::codex::session_config` pins `approvals_reviewer = "user"` and `sandbox_workspace_write` (no network, no extra writable roots) in `CODEX_CONFIG`, which wins over the repository's `.codex/config.toml`; the mode set after every open replaces its `sandbox_mode` and `approval_policy`; its MCP servers are turned off (`enabled = false`). Its rules are warned about. `codex-acp` trusts a session's folders itself, so a session left out may still load the repository's config |
-| Antigravity | each folder in `trusted` of `trusted_workspaces.json` | in `untrusted` | Trust only decides whether the repository's hooks run; the mode, MCP servers and tool lists come from Bruk as before |
+| Antigravity | each folder in `trusted` of `trusted_workspaces.json`; in a read-only session, only its working directory, in `untrusted` | in `untrusted` | Trust only decides whether the repository's hooks run; the mode, MCP servers and tool lists come from Bruk as before |
 
-Hooks run in every mode, read-only included, outside the agent's sandbox and the host's permission
-questions.
+Hooks run outside the agent's sandbox and the host's permission questions, so a read-only session
+runs none of them, a subagent's following its own mode: Claude's module turns them off in its
+settings, and Antigravity's lists the working directory, where its server reads hooks from, as
+untrusted, leaving the other folders' entries to the sessions that can write there. Codex doesn't
+run the repository's hooks.
 
 None of the built-in agents needs Bruk to add the repository's instruction file to the system
 prompt. An agent that can't load it itself can have the client read it: when a session includes

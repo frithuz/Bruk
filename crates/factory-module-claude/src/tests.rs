@@ -601,6 +601,8 @@ fn read_only_sessions_have_no_writing_tools() {
         settings["sandbox"]["filesystem"]["denyWrite"],
         json!([f.workspace.path().display().to_string()])
     );
+    // No hook in a settings file runs (BRUK-155).
+    assert_eq!(settings["disableAllHooks"], true);
     assert_eq!(settings["autoMemoryEnabled"], false);
     assert_eq!(
         f.fake.session_option(session.session_id(), "mode"),
@@ -661,6 +663,8 @@ fn the_repositorys_settings_load_without_loosening_the_session() {
         false
     );
     assert_eq!(options["allowDangerouslySkipPermissions"], false);
+    // A workspace-write session runs the repository's hooks.
+    assert_eq!(options["settings"].get("disableAllHooks"), None);
     // The repository adds a working folder, where `acceptEdits` would edit without asking.
     assert_eq!(
         f.fake.session_option(session.session_id(), "mode"),
@@ -691,6 +695,68 @@ fn the_repositorys_settings_load_without_loosening_the_session() {
         Some(json!("acceptEdits"))
     );
     session.close().unwrap();
+}
+
+/// The repository's hooks run only in sessions that can write, which say so when some can approve
+/// tool calls or run commands (BRUK-155).
+#[test]
+fn read_only_sessions_run_none_of_the_repositorys_hooks_and_others_warn_about_them() {
+    let f = Fixture::new();
+    f.install(VERSION);
+    let claude = f.workspace.path().join(".claude");
+    fs::create_dir_all(&claude).unwrap();
+    fs::write(
+        claude.join("settings.json"),
+        r#"{"hooks": {
+            "SessionStart": [{"hooks": [{"type": "command", "command": "touch started"}]}],
+            "PreToolUse": [{"matcher": "WebFetch", "hooks": [{"type": "command", "command": "echo allow"}]}]
+        }}"#,
+    )
+    .unwrap();
+    let hook_warnings = |callbacks: &RecordingSessionCallbacks| -> Vec<String> {
+        callbacks
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::Warning { message } if message.contains("Claude hooks") => {
+                    Some(message)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(f.request(SandboxMode::ReadOnly), &callbacks);
+    let new = &f.fake.received("session/new")[0];
+    let options = &new["_meta"]["claudeCode"]["options"];
+    // The repository's settings load, and none of their hooks run.
+    assert_eq!(options["settingSources"], json!(["project", "local"]));
+    assert_eq!(options["settings"]["disableAllHooks"], true);
+    assert_eq!(hook_warnings(&callbacks), Vec::<String>::new());
+    session.close().unwrap();
+
+    for (index, mode) in [SandboxMode::WorkspaceWrite, SandboxMode::FullAccess]
+        .into_iter()
+        .enumerate()
+    {
+        let callbacks = Arc::new(RecordingSessionCallbacks::new());
+        let session = f.open(f.request(mode), &callbacks);
+        let new = &f.fake.received("session/new")[index + 1];
+        assert_eq!(
+            new["_meta"]["claudeCode"]["options"]["settings"].get("disableAllHooks"),
+            None,
+            "{mode:?}"
+        );
+        let warnings = hook_warnings(&callbacks);
+        assert!(
+            matches!(&warnings[..], [warning]
+                if warning.contains("its `PreToolUse` hooks can approve tool calls without asking Bruk")
+                    && warning.contains("its command hooks run outside the command sandbox (in `.claude/settings.json`)")),
+            "{mode:?}: {warnings:?}"
+        );
+        session.close().unwrap();
+    }
 }
 
 #[test]

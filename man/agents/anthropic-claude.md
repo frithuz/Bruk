@@ -71,11 +71,19 @@ Bruk's settings win where the repository's would loosen a session:
 - The session's mode, model and effort are set once it opens, whatever the repository's
   `defaultMode` or `model` says, and the tool lists' deny rules hold over any of its allow rules.
 
-Two things can't be held. The repository's hooks run in every mode, read-only included, outside
-the command sandbox and without asking Bruk, and a hook can approve a tool call. A repository skill
-or command with `allowed-tools` lets Claude use those tools without asking while it runs; a
-session whose repository has one says so. The tool lists' deny rules and the command sandbox still
-apply to both.
+A read-only session runs none of the repository's hooks: Bruk turns off every hook in its settings
+files (`disableAllHooks`), while the parts of Claude that Bruk relies on keep working.
+
+Two things can't be held. In workspace write and full access, the repository's hooks run outside
+the command sandbox and without asking Bruk, and a `PreToolUse` or `PermissionRequest` hook can
+approve a tool call before Bruk is asked: one that allows a call skips Bruk's check for any tool
+the tool lists don't rule out, such as a web fetch or another server's MCP tool. A session whose
+repository has hooks that can approve tool calls or run commands says so as it starts, and
+Validate in the workflow editor warns about the steps that would run them. A repository skill or
+command with `allowed-tools` lets Claude use those tools without asking while it runs; a session
+whose repository has one says so. The tool lists' deny rules and the command sandbox still apply
+to both: a hook can't approve what a deny rule rules out, and the commands Claude runs stay in the
+sandbox.
 
 Claude's `auto` and `bypassPermissions` modes are turned off. Each session runs in `default` mode,
 or in `acceptEdits` with the command sandbox on for workspace write. `acceptEdits` runs `mkdir`,

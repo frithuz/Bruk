@@ -17,7 +17,9 @@
 //!   "local"]`, so the repository's settings, hooks, skills, commands and `CLAUDE.md` load, and
 //!   `strictMcpConfig: true`, so its `.mcp.json` doesn't; and turns auto memory off. Bruk's own
 //!   settings win where the repository's would loosen the session: its allow rules become ask
-//!   rules, and a repository that adds working folders keeps the session out of `acceptEdits`
+//!   rules, a repository that adds working folders keeps the session out of `acceptEdits`, and a
+//!   read-only session runs none of its hooks (`disableAllHooks`), while a session that can write
+//!   warns about those that can approve tool calls or run commands
 //!   ([`factory_acp::sandbox::claude`]). A Bruk agent with `include_repo_instructions: false`
 //!   passes `settingSources: []` instead, so none of the repository's settings load.
 //! - **Permissions.** `<config>/settings.json` turns off `auto` and `bypassPermissions`, and each

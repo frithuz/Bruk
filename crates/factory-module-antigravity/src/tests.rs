@@ -744,7 +744,7 @@ fn every_session_trusts_its_folders_unless_it_leaves_the_repository_out() {
 
     // A worktree session: its folder, the project's checkout and its extra folders.
     let first = f.open(
-        f.request(SandboxMode::ReadOnly)
+        f.request(SandboxMode::WorkspaceWrite)
             .with_project_root(checkout.path())
             .with_additional_dir(attachments.path()),
         &Arc::new(RecordingSessionCallbacks::new()),
@@ -788,6 +788,86 @@ fn every_session_trusts_its_folders_unless_it_leaves_the_repository_out() {
     third.close().unwrap();
 }
 
+/// A read-only session runs none of the repository's hooks (BRUK-155): its working directory, where
+/// the server reads hooks from, is listed as untrusted, whatever it was, and the project's checkout
+/// and extra folders keep their entries, so a session that can write there keeps its hooks. A
+/// session that can write in the folder afterwards trusts it again.
+#[test]
+fn a_read_only_sessions_folder_isnt_trusted() {
+    let f = Fixture::new();
+    f.install(VERSION);
+    let real = |dir: &Path| dir.canonicalize().unwrap().display().to_string();
+    let checkout = tempfile::tempdir().unwrap();
+    let attachments = tempfile::tempdir().unwrap();
+    let in_worktree = |mode| {
+        f.request(mode)
+            .with_project_root(checkout.path())
+            .with_additional_dir(attachments.path())
+    };
+    let sorted = |mut dirs: Vec<String>| {
+        dirs.sort();
+        dirs
+    };
+
+    // Trusted by a session that could write there first.
+    let writing = f.open(
+        in_worktree(SandboxMode::WorkspaceWrite),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    writing.close().unwrap();
+    let all = sorted(vec![
+        real(f.workspace.path()),
+        real(checkout.path()),
+        real(attachments.path()),
+    ]);
+    assert_eq!(
+        read_json(f.trust_file()),
+        json!({ "trusted": all, "untrusted": [] })
+    );
+
+    let read_only = f.open(
+        in_worktree(SandboxMode::ReadOnly),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    assert_eq!(
+        read_json(f.trust_file()),
+        json!({
+            "trusted": sorted(vec![real(checkout.path()), real(attachments.path())]),
+            "untrusted": [real(f.workspace.path())],
+        })
+    );
+    read_only.close().unwrap();
+
+    // A folder no session listed before is listed as untrusted too, so the server doesn't ask.
+    let fresh = tempfile::tempdir().unwrap();
+    let elsewhere = f.open(
+        SessionStartRequest::new(
+            fresh.path(),
+            SandboxMode::ReadOnly,
+            SessionEnvToken::new("t"),
+        ),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    let listed = read_json(f.trust_file());
+    assert!(
+        listed["untrusted"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(real(fresh.path()))),
+        "{listed}"
+    );
+    elsewhere.close().unwrap();
+
+    // The next session that can write there trusts it again.
+    let again = f.open(
+        in_worktree(SandboxMode::FullAccess),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    let listed = read_json(f.trust_file());
+    assert_eq!(listed["trusted"], json!(all));
+    again.close().unwrap();
+}
+
 /// A session in a throwaway copy of its working directory (BRUK-150) leaves no trust entry for
 /// the copy behind once it closes, or is dropped without closing, and every other folder keeps
 /// its entry. Entries for folders that are gone, such as the copies of sessions Bruk didn't get to
@@ -819,8 +899,11 @@ fn a_throwaway_copys_trust_entry_goes_with_it_and_missing_folders_go_at_launch()
         .with_throwaway_copy(true)
     };
 
+    // A session that can write in a worktree lists the checkout too; one in a copy lists only the
+    // copy, as untrusted.
     let worktree = f.open(
-        f.request(SandboxMode::ReadOnly),
+        f.request(SandboxMode::WorkspaceWrite)
+            .with_project_root(checkout.path()),
         &Arc::new(RecordingSessionCallbacks::new()),
     );
     let closed = f.open(

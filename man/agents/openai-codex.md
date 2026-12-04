@@ -53,7 +53,7 @@ working.
 ## Sessions
 
 Bruk's private Codex config marks every folder a session works in as trusted and turns Codex's
-apps and plugins off, so Codex loads the repository's own `.codex` config, hooks, rules and
+apps and plugins off, so Codex loads the repository's own `.codex` config, rules and
 `AGENTS.override.md` (or `AGENTS.md`), as it would in your checkout. Each session runs in Codex's
 `read-only`, `workspace-write` or `agent-full-access` mode, as the step's or chat's sandbox mode
 says, never `agent` (Auto review).
@@ -65,9 +65,9 @@ Bruk's settings win where the repository's config would loosen a session: its `s
 [Sandbox](#sandbox)). The MCP servers in the repository's `.codex/config.toml` are turned off: the
 session gets the project's [MCP servers](mcp-servers.md) from Bruk.
 
-What can't be held: the repository's hooks run in every mode, read-only included, outside Codex's
-sandbox and without asking Bruk; and its rules (`.codex/rules`) can let Codex run commands
-outside its sandbox without asking Bruk, which a session whose repository has them says.
+What can't be held: the repository's rules (`.codex/rules`) can let Codex run commands outside
+its sandbox without asking Bruk, which a session whose repository has them says. Codex doesn't run
+the repository's hooks.
 
 A step or chat whose Bruk agent sets `include_repo_instructions: false` lists its folders as
 untrusted, turns hooks off and reads no `AGENTS.md`. Codex's ACP adapter trusts a session's

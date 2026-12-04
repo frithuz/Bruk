@@ -14,7 +14,7 @@ use factory_module_api::{
     agent::{
         AgentCapabilities, AgentDescriptor, AgentError, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthEventSink, AuthStatus, InstallRequest,
-        InstallStatus, PromptCapabilities, SessionStartRequest, SignInRequest,
+        InstallStatus, PromptCapabilities, SandboxMode, SessionStartRequest, SignInRequest,
         WorkspaceSideEffects,
     },
     services::ProcessEnvMode,
@@ -388,12 +388,22 @@ impl AgentProvider for AntigravityAgent {
         let launch = self.installer.launch(ctx)?;
         let home = GeminiHome::prepare(ctx, cancel)?;
         // Every folder the session works in is trusted, so the repository's hooks run, unless the
-        // session leaves the repository's settings out.
+        // session leaves the repository's settings out. A read-only session runs none of them
+        // (BRUK-155): the server reads hooks from the working directory only, so that is listed
+        // as untrusted, and the other folders keep their entries, so a session that can write in
+        // the project's checkout meanwhile keeps its hooks.
         let folders = std::iter::once(request.working_dir.as_path())
             .chain(request.project_root.as_deref())
             .chain(request.additional_dirs.iter().map(PathBuf::as_path));
-        home.lock(cancel)?
-            .set_trust(folders, request.include_repo_instructions)?;
+        let home_lock = home.lock(cancel)?;
+        if !request.include_repo_instructions {
+            home_lock.set_trust(folders, false)?;
+        } else if request.sandbox_mode == SandboxMode::ReadOnly {
+            home_lock.set_trust([request.working_dir.as_path()], false)?;
+        } else {
+            home_lock.set_trust(folders, true)?;
+        }
+        drop(home_lock);
         // A throwaway copy goes once the session closes, and its entry with it (BRUK-150).
         let copy_trust = request
             .is_throwaway_copy

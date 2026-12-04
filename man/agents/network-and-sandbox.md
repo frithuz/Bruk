@@ -34,6 +34,20 @@ other; Codex, whose turn ends when it's refused, is told to carry on without it,
 turn, and a fourth refusal fails the step or reply. Read-only steps and chats never ask: they deny
 both. Full access allows everything.
 
+## The repository's hooks
+
+Every session loads the repository's own settings unless its Bruk agent leaves them out (see
+[What an agent sees](README.md#what-an-agent-sees)), and Claude's and Antigravity's hooks among them
+are the repository's own code. They never run in a read-only step, chat or subagent, so a read-only
+session can't change anything through them. In workspace write and full access they run outside the
+sandbox and without asking you or Bruk, and a Claude hook for `PreToolUse` or `PermissionRequest`
+can approve a tool call before Bruk is asked: one that allows a web fetch or another server's MCP
+tool skips the questions this page describes, though the agent's tool lists still rule out what
+they deny. Validate in the workflow editor warns about the Claude steps that would run hooks that
+can approve tool calls or run commands, naming the settings files they're in, and each such session
+says so as it starts (see [Claude](anthropic-claude.md#sessions)). Antigravity's hooks can block a
+tool call but never approve one, and Codex doesn't run the repository's hooks.
+
 ## Read-only on Antigravity
 
 Claude and Codex keep a read-only step or chat from changing anything themselves. Antigravity

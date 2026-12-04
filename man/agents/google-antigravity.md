@@ -40,10 +40,13 @@ Antigravity's page in Settings › Providers.
 
 Antigravity runs with a private `GEMINI_HOME` in its module's data folder, so your `~/.gemini`
 settings, global MCP servers, hooks and trust list stay out. Bruk lists every folder a session works
-in as trusted, so the repository's own hooks run, and the server never stops to ask whether to
-trust them. They run in every mode, read-only included, outside Bruk's permission questions. A
-step or chat whose Bruk agent sets `include_repo_instructions: false` lists its folders as
-untrusted instead, so the hooks don't run. A throwaway copy's entry (see [Sandbox](#sandbox)) goes
+in as trusted, so the repository's own hooks (`.agents/hooks.json`) run, and the server never stops
+to ask whether to trust them. They run in workspace write and full access, outside Bruk's permission
+questions; they can block a tool call, never approve one. A read-only step, chat or subagent runs
+none of them: Bruk lists the folder it works in as untrusted, and leaves the other folders' entries
+as they are, so a session that can write in your checkout meanwhile keeps its hooks. A step or chat
+whose Bruk agent sets `include_repo_instructions: false` lists all its folders as untrusted, so the
+hooks don't run in any mode. A throwaway copy's entry (see [Sandbox](#sandbox)) goes
 with the copy, and entries for folders that no longer exist go when Bruk launches. Each session
 gets the project's
 [MCP servers](mcp-servers.md) and Bruk's instructions from Bruk (the server never reads

@@ -6,8 +6,8 @@ use factory_types::{
     ExitField, ExitOperator, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween,
 };
 use factory_workflows::{
-    AgentModels, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, DefinitionOrigin, EditorSelection,
-    StepTypeKind, ValidationReport, WorkflowEditorDocument,
+    AgentModels, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, ClaudeRepositoryHooks, DefinitionOrigin,
+    EditorSelection, StepTypeKind, ValidationReport, WorkflowEditorDocument,
 };
 use nsh_core::prelude::*;
 
@@ -616,9 +616,21 @@ pub fn validate_workflow_editor() {
                         let mut report = if core.demo_mode {
                             doc.validate()
                         } else {
+                            let project = &editors.active_workflow_editor_key.0;
                             let catalog = workflows.active_catalog_clone(core);
-                            let models = agent_models(core, &editors.active_workflow_editor_key.0);
-                            doc.validate_with_catalog(&catalog, &models)
+                            let models = agent_models(core, project);
+                            let mut report = doc.validate_with_catalog(&catalog, &models);
+                            // The repository's Claude hooks run in the steps that aren't
+                            // read-only, and can approve tool calls (BRUK-155).
+                            if let Some(root) = core.project_root_by_name(project) {
+                                report.add_warnings(doc.repository_hook_warning(
+                                    &catalog,
+                                    &models,
+                                    project_sandbox_mode(project),
+                                    &ClaudeRepositoryHooks::read(&root),
+                                ));
+                            }
+                            report
                         };
                         // Module steps are checked against the step types of the modules that
                         // are on, once the host has said which those are.
@@ -681,6 +693,18 @@ fn intake_rule_warnings(
             )
         })
         .collect()
+}
+
+/// The sandbox mode `project`'s steps run in when their agent definition names none.
+fn project_sandbox_mode(project: &str) -> factory_types::ProjectSandboxMode {
+    project_settings()
+        .with_untracked(|settings| {
+            settings
+                .project_settings
+                .get(project)
+                .map(|settings| settings.sandbox_mode)
+        })
+        .unwrap_or_default()
 }
 
 /// What Validate checks the models of a step's subagents against (BRUK-114): `project`'s default

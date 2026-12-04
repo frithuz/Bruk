@@ -56,7 +56,9 @@ aren't available.
   and the step's transcript or the chat says so.
 - **The step's sandbox mode or the chat's access,** or its own when that's narrower, never a wider
   one: a `full_access` subagent works in workspace write in a workspace-write step or chat, and
-  every subagent of a read-only chat is read-only.
+  every subagent of a read-only chat is read-only. A read-only subagent runs none of the
+  repository's hooks, even under a step or chat that runs them (see
+  [What an agent sees](README.md#what-an-agent-sees)).
 - **Only its task.** It sees nothing of the step's or chat's conversation, so the agent that
   starts it has to tell it everything it needs.
 - **No subagents of its own.** There's one level only.

@@ -88,45 +88,57 @@ impl StepAgentDefaults<'_> {
     }
 }
 
-/// The agent steps `nodes` could run, in the order they come: the steps of the composites they
-/// use, and of their loops, with the fallback step of a loop that goes to it once it runs out of
-/// attempts. A composite that uses itself isn't looked into again.
+/// The agent steps `nodes` could run, in the order they come ([`visit_agent_steps`]).
 pub fn agent_steps(
     nodes: &[WorkflowNodeDef],
     defaults: StepAgentDefaults<'_>,
 ) -> Vec<AgentStepRef> {
     let mut out = Vec::new();
-    collect_agent_steps(nodes, defaults, &mut Vec::new(), &mut out);
+    visit_agent_steps(nodes, defaults.catalog, &mut |step| {
+        out.extend(defaults.agent_step(step));
+    });
     out
 }
 
-fn collect_agent_steps(
+/// Calls `visit` with each agent step `nodes` could run, in the order they come: the steps of the
+/// composites they use, as `catalog` has them, and of their loops, with the fallback step of a
+/// loop that goes to it once it runs out of attempts. A composite that uses itself isn't looked
+/// into again.
+pub fn visit_agent_steps(
     nodes: &[WorkflowNodeDef],
-    defaults: StepAgentDefaults<'_>,
+    catalog: &BrukCatalog,
+    visit: &mut dyn FnMut(&AgentTaskStepDef),
+) {
+    visit_nodes(nodes, catalog, &mut Vec::new(), visit);
+}
+
+fn visit_nodes(
+    nodes: &[WorkflowNodeDef],
+    catalog: &BrukCatalog,
     composite_stack: &mut Vec<String>,
-    out: &mut Vec<AgentStepRef>,
+    visit: &mut dyn FnMut(&AgentTaskStepDef),
 ) {
     for node in nodes {
-        collect_node_agent_steps(node, defaults, composite_stack, out);
+        visit_node(node, catalog, composite_stack, visit);
     }
 }
 
-fn collect_node_agent_steps(
+fn visit_node(
     node: &WorkflowNodeDef,
-    defaults: StepAgentDefaults<'_>,
+    catalog: &BrukCatalog,
     composite_stack: &mut Vec<String>,
-    out: &mut Vec<AgentStepRef>,
+    visit: &mut dyn FnMut(&AgentTaskStepDef),
 ) {
     match node {
-        WorkflowNodeDef::AgentTask(step) => out.extend(defaults.agent_step(step)),
+        WorkflowNodeDef::AgentTask(step) => visit(step),
         WorkflowNodeDef::Loop(lp) => {
-            collect_agent_steps(&lp.steps, defaults, composite_stack, out);
+            visit_nodes(&lp.steps, catalog, composite_stack, visit);
             if let Some(fallback) = loop_fallback(lp) {
-                collect_node_agent_steps(fallback, defaults, composite_stack, out);
+                visit_node(fallback, catalog, composite_stack, visit);
             }
         }
         WorkflowNodeDef::Composite(step) => {
-            let Some(comp) = defaults.catalog.resolve_composite(&step.uses) else {
+            let Some(comp) = catalog.resolve_composite(&step.uses) else {
                 return;
             };
             let id = comp.canonical_id();
@@ -134,7 +146,7 @@ fn collect_node_agent_steps(
                 return;
             }
             composite_stack.push(id);
-            collect_agent_steps(&comp.nodes, defaults, composite_stack, out);
+            visit_nodes(&comp.nodes, catalog, composite_stack, visit);
             composite_stack.pop();
         }
         WorkflowNodeDef::ShellCommand(_)

@@ -40,7 +40,8 @@ impl ClaudeAdapter {
 ///   `.mcp.json`;
 /// - `settings.autoMemoryEnabled: false`: no memory notes shared by every session in a repository;
 /// - and the sandbox mode's command sandbox, the tools the mode and the session's tool lists deny,
-///   the repository's allow rules as ask rules, and `allowDangerouslySkipPermissions: false`
+///   the repository's allow rules as ask rules, none of the repository's hooks in a read-only
+///   session (`disableAllHooks`), and `allowDangerouslySkipPermissions: false`
 ///   ([`ClaudeSandbox::session_meta`]).
 pub(crate) fn session_options(sandbox: &ClaudeSandbox, request: &SessionStartRequest) -> Value {
     let sources: &[&str] = if request.include_repo_instructions {
@@ -97,7 +98,9 @@ impl AcpAdapter for ClaudeAdapter {
         tools::claude::gaps(&request.tool_policy).warning(self.label())
     }
 
-    // The repository's skills and commands may allow tools while they run, which nothing undoes.
+    // The repository's hooks may approve tool calls or run commands outside the sandbox in a
+    // session that isn't read-only, and its skills and commands may allow tools while they run,
+    // which nothing undoes.
     fn repository_settings_warning(&self, request: &SessionStartRequest) -> Option<String> {
         sandbox::repository_settings_warning(request)
     }

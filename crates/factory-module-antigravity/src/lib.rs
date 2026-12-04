@@ -13,9 +13,11 @@
 //!   signing in, and the Google Cloud project for Gemini Enterprise and Agent Platform).
 //! - **The repository's own settings.** Every session's project counts as trusted: Bruk records
 //!   every folder a session works in as trusted in `antigravity-acp/trusted_workspaces.json`, so
-//!   the repository's own hooks run (in every mode, outside the host's permission questions) and
-//!   the server never stops a turn to ask whether to trust them. A Bruk agent with
-//!   `include_repo_instructions: false` records them as untrusted instead, so the hooks don't run.
+//!   the repository's own hooks run (outside the host's permission questions) and the server never
+//!   stops a turn to ask whether to trust them. A Bruk agent with `include_repo_instructions:
+//!   false` records them as untrusted instead, so the hooks don't run, and a read-only session
+//!   records its working directory, where the server reads hooks from, as untrusted, so it runs
+//!   none of them either (BRUK-155).
 //!   A session's throwaway copy loses its entry once the session closes, and entries for folders
 //!   that are gone go when the module starts ([`home::sweep_trust`]).
 //! - **MCP servers.** The server never reads the repository's `.agents/mcp_config.json`, so the

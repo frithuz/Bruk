@@ -311,7 +311,8 @@ pub trait AcpAdapter: Send + Sync {
 
     /// A warning for a new session about what of the repository's own settings, which a trusted
     /// session loads ([`SessionStartRequest::include_repo_instructions`]), can loosen it past
-    /// Bruk's rules without the module being able to stop it: Claude's skills and commands that
+    /// Bruk's rules without the module being able to stop it: Claude's hooks that can approve tool
+    /// calls or run commands, in a session that isn't read-only, and its skills and commands that
     /// allow tools while they run, Codex's rules. [`crate::sandbox`] works it out for Claude and
     /// Codex. The default says nothing.
     fn repository_settings_warning(&self, _request: &SessionStartRequest) -> Option<String> {

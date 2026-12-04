@@ -103,7 +103,7 @@ session keeps the agent's own.
 - **The repository's own settings.** Every session treats its project as trusted, so the agent
   loads the repository's own settings, hooks and instructions as it would in your own checkout:
   Claude its `.claude` settings, hooks, skills, commands and `CLAUDE.md`; Codex its `.codex`
-  config, hooks, rules and `AGENTS.md`; Antigravity its hooks, `AGENTS.md` and `GEMINI.md`. Bruk
+  config, rules and `AGENTS.md`; Antigravity its hooks, `AGENTS.md` and `GEMINI.md`. Bruk
   adds no instructions of its own from the repository, so none appear twice. A Bruk agent with
   `include_repo_instructions: false` (see [Definitions](../projects/definitions.md#agents)) keeps
   all of that out on Claude and Codex. Antigravity reads `AGENTS.md` and `GEMINI.md` whatever
@@ -114,10 +114,15 @@ session keeps the agent's own.
   say: a Claude allow rule in the repository still asks Bruk first, and a Codex `sandbox_mode`,
   `approval_policy` or `network_access` in it doesn't replace the session's. Each agent's page
   says how, and what can't be held.
-- **Hooks run in every mode,** read-only included. They are the repository's own code: they run
+- **Hooks run only where a step or chat can write.** A read-only step, chat or subagent runs none
+  of the repository's hooks, whatever the step or chat that started it may do. In workspace write
+  and full access, Claude and Antigravity run them: they are the repository's own code, run
   outside the agent's sandbox and Bruk's permission questions, and can do whatever your account
-  can. Leave the repository out (`include_repo_instructions: false`) for an agent that mustn't run
-  them.
+  can. A Claude hook for `PreToolUse` or `PermissionRequest` can even approve a tool call before
+  Bruk is asked, though the tool lists' deny rules still hold. Validate in the workflow editor
+  warns about the Claude steps that run hooks that can approve tool calls or run commands, and so
+  does each such session as it starts. Codex doesn't run the repository's hooks. Leave the
+  repository out (`include_repo_instructions: false`) for an agent that mustn't run them at all.
 - **Changes to them wait for you.** After every step or chat reply that can write (Workspace write
   or Full access), however it ended, Bruk checks whether anything changed in the agents' settings
   at the top of its working directory (`.claude/`, `.codex/`, `.agents/`, `.agent/`, `_agents/`,

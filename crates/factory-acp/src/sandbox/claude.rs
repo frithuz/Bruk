@@ -26,9 +26,17 @@
 //!   asking; and with `allowUnsandboxedCommands: false` in `--settings`, Claude Code leaves out
 //!   the repository's sandbox allowances (`network.allowedDomains`, `excludedCommands`,
 //!   `filesystem.allowWrite`), as the settings schema of the Claude Code that
-//!   `claude-agent-acp` 0.114.0 ships says. The repository's MCP servers stay out (`strictMcpConfig`). Its
-//!   hooks, and the `allowed-tools` of its skills and commands, can't be held: they are the
-//!   repository's own, and run or allow tools without asking Bruk.
+//!   `claude-agent-acp` 0.114.0 ships says. The repository's MCP servers stay out (`strictMcpConfig`).
+//! - The repository's hooks run outside the command sandbox and without asking Bruk, and a
+//!   `PreToolUse` or `PermissionRequest` hook can approve a tool call before Bruk is asked
+//!   ([`ProjectHooks`]), so a read-only session runs none of them: `disableAllHooks` in
+//!   `--settings` turns off every hook in settings files (BRUK-155). claude-agent-acp's own SDK
+//!   hooks, which report tool calls, are callbacks rather than settings hooks and still run, as the
+//!   Claude Code that `claude-agent-acp` 0.114.0 ships was checked to do: with `disableAllHooks`
+//!   in `--settings` it still called an SDK `UserPromptSubmit` hook, and ran none of the
+//!   repository's. Other sessions run them, and say so ([`repository_settings_warning`]). The
+//!   `allowed-tools` of the repository's skills and commands can't be held either: they are its
+//!   own, and allow tools without asking Bruk.
 
 use std::{fs, io::Read, path::Path};
 
@@ -73,6 +81,104 @@ pub const PROJECT_SETTINGS_FILES: &[&str] =
 /// The largest repository settings file Bruk reads: 1 MiB.
 const MAX_PROJECT_SETTINGS_BYTES: u64 = 1024 * 1024;
 
+/// The hook events whose hooks can approve a tool call before Bruk is asked: a `PreToolUse` hook
+/// that allows one skips the permission check for tools no deny or ask rule covers, and a
+/// `PermissionRequest` hook answers Claude's question before the host does. Deny rules still win
+/// over both.
+pub const APPROVING_HOOK_EVENTS: &[&str] = &["PreToolUse", "PermissionRequest"];
+
+/// The repository's hooks that act past Bruk's rules, from [`PROJECT_SETTINGS_FILES`]: those that
+/// can approve tool calls ([`APPROVING_HOOK_EVENTS`]) and those that run commands, which run
+/// outside the command sandbox. Read-only sessions run none of them
+/// ([`ClaudeSandbox::session_options`]); other sessions warn about them
+/// ([`repository_settings_warning`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProjectHooks {
+    /// The events of [`APPROVING_HOOK_EVENTS`] the repository has hooks for, in that order.
+    pub approving_events: Vec<String>,
+    /// Whether one of its hooks runs a command (`"type": "command"`), for any event.
+    pub runs_commands: bool,
+    /// The settings files those hooks are in, in [`PROJECT_SETTINGS_FILES`]' order.
+    pub files: Vec<String>,
+}
+
+impl ProjectHooks {
+    /// Whether the repository has none of them.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Adds the hooks of `file`'s `hooks` (`{"<event>": [{"matcher": …, "hooks": [{"type": …}]}]}`).
+    /// Anything shaped otherwise adds nothing.
+    fn add(&mut self, file: &str, hooks: Option<&Value>) {
+        let Some(Value::Object(events)) = hooks else {
+            return;
+        };
+        let mut found = false;
+        for (event, groups) in events {
+            let approving = APPROVING_HOOK_EVENTS.contains(&event.as_str());
+            let entries = groups
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|group| group.get("hooks")?.as_array())
+                .flatten()
+                .filter(|hook| hook.is_object());
+            for hook in entries {
+                if approving {
+                    found = true;
+                    if !self.approving_events.contains(event) {
+                        self.approving_events.push(event.clone());
+                    }
+                }
+                if hook.get("type").and_then(Value::as_str) == Some("command") {
+                    found = true;
+                    self.runs_commands = true;
+                }
+            }
+        }
+        self.approving_events.sort_by_key(|event| {
+            APPROVING_HOOK_EVENTS
+                .iter()
+                .position(|approving| approving == event)
+        });
+        if found && !self.files.iter().any(|known| known == file) {
+            self.files.push(file.to_owned());
+        }
+    }
+
+    /// What they can do, for a warning: "its `PreToolUse` hooks can approve tool calls without
+    /// asking Bruk, and its command hooks run outside the command sandbox (in
+    /// `.claude/settings.json`)". `None` when there are none.
+    pub fn describe(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let events: Vec<String> = self
+            .approving_events
+            .iter()
+            .map(|event| format!("`{event}`"))
+            .collect();
+        let approving = (!events.is_empty()).then(|| {
+            format!(
+                "its {} hooks can approve tool calls without asking Bruk",
+                events.join(" and ")
+            )
+        });
+        let commands = self
+            .runs_commands
+            .then(|| "its command hooks run outside the command sandbox".to_owned());
+        let what = match (approving, commands) {
+            (Some(approving), Some(commands)) => format!("{approving}, and {commands}"),
+            (Some(one), None) | (None, Some(one)) => one,
+            (None, None) => return None,
+        };
+        let files: Vec<String> = self.files.iter().map(|file| format!("`{file}`")).collect();
+        Some(format!("{what} (in {})", files.join(" and ")))
+    }
+}
+
 /// What of the repository's own Claude settings would loosen a session that loads them, from
 /// [`PROJECT_SETTINGS_FILES`] in its working directory. [`ClaudeSandbox::session_options`] turns
 /// [`allow`](Self::allow) into ask rules, and [`ClaudeSandbox::mode_for`] keeps a session whose
@@ -84,6 +190,8 @@ pub struct ProjectSettings {
     pub allow: Vec<String>,
     /// `permissions.additionalDirectories`: folders that count as working directories too.
     pub additional_directories: Vec<String>,
+    /// `hooks`: those that can approve tool calls or run commands.
+    pub hooks: ProjectHooks,
 }
 
 impl ProjectSettings {
@@ -105,6 +213,7 @@ impl ProjectSettings {
             let Some(Value::Object(file)) = read_settings_file(&working_dir.join(name)) else {
                 continue;
             };
+            settings.hooks.add(name, file.get("hooks"));
             let permissions = file.get("permissions");
             let strings = |key: &str| -> Vec<String> {
                 permissions
@@ -228,15 +337,46 @@ fn allows_tools(path: &Path) -> bool {
         .any(|line| line.trim_start().starts_with("allowed-tools:"))
 }
 
-/// The warning for a new session that loads the repository's settings, when its skills or
-/// commands allow tools while they run ([`tool_allowing_files`]): Claude runs those without
-/// asking, so Bruk doesn't decide them, though the tool lists' deny rules and the command sandbox
-/// still apply.
+/// The warning for a new session that loads the repository's settings, about what of them Bruk
+/// can't hold the session to:
+///
+/// - in a session that isn't read-only, the repository's hooks that can approve tool calls or run
+///   commands ([`ProjectHooks`]), which run outside the command sandbox and without asking Bruk.
+///   A read-only session runs none of them ([`ClaudeSandbox::session_options`]);
+/// - skills or commands that allow tools while they run ([`tool_allowing_files`]): Claude runs
+///   those without asking, so Bruk doesn't decide them, though the tool lists' deny rules and the
+///   command sandbox still apply.
 pub fn repository_settings_warning(request: &SessionStartRequest) -> Option<String> {
     if !request.include_repo_instructions {
         return None;
     }
-    let files = tool_allowing_files(&request.working_dir);
+    let parts: Vec<String> = [hooks_warning(request), skills_warning(&request.working_dir)]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// The repository's hooks that run in `request`'s session, unless it's read-only.
+fn hooks_warning(request: &SessionStartRequest) -> Option<String> {
+    if request.sandbox_mode == SandboxMode::ReadOnly {
+        return None;
+    }
+    let hooks = ProjectSettings::read(&request.working_dir).hooks;
+    let described = hooks.describe()?;
+    let deny = if hooks.approving_events.is_empty() {
+        ""
+    } else {
+        " Deny rules still win over them, so the agent's tool lists still keep it from the tools they rule out."
+    };
+    Some(format!(
+        "The repository's Claude hooks run in this session: {described}.{deny} Read-only sessions run none of them."
+    ))
+}
+
+/// The repository's skills and commands that allow tools while they run, in `working_dir`.
+fn skills_warning(working_dir: &Path) -> Option<String> {
+    let files = tool_allowing_files(working_dir);
     if files.is_empty() {
         return None;
     }
@@ -365,10 +505,19 @@ impl ClaudeSandbox {
     /// rules win over its allow rules, so it would refuse them. The host still refuses the other
     /// servers' tools by name, and doesn't start a server a deny rule rules out.
     ///
+    /// A read-only session also runs none of the repository's hooks (`disableAllHooks: true`),
+    /// which run outside the command sandbox and can approve tool calls ([`ProjectHooks`]).
+    /// That turns off hooks in settings files only: claude-agent-acp's own SDK hooks still run.
+    ///
     /// Merge it into the module's own options with [`merge_json`](crate::client::merge_json), or
     /// use [`ClaudeSandbox::session_meta`].
     pub fn session_options(&self, request: &SessionStartRequest) -> Value {
         let mut settings = json!({ "sandbox": self.sandbox_settings(request) });
+        // The repository's hooks would run outside the sandbox, and could approve tool calls
+        // before Bruk is asked (BRUK-155).
+        if request.sandbox_mode == SandboxMode::ReadOnly {
+            settings["disableAllHooks"] = json!(true);
+        }
         let mut denied: Vec<String> = Vec::new();
         if request.sandbox_mode == SandboxMode::ReadOnly {
             denied.extend(READ_ONLY_DENIED_TOOLS.iter().map(|tool| (*tool).to_owned()));
@@ -558,6 +707,7 @@ mod tests {
             json!({
                 "allowDangerouslySkipPermissions": false,
                 "settings": {
+                    "disableAllHooks": true,
                     "permissions": { "deny": [
                         "Edit", "Write", "NotebookEdit",
                         "Agent", "Task", "Workflow", "ListAgents", "SendMessage",
@@ -1031,6 +1181,109 @@ mod tests {
             ProjectSettings::read(repo.path()),
             ProjectSettings::default()
         );
+    }
+
+    #[test]
+    fn only_read_only_sessions_turn_the_repositorys_hooks_off() {
+        for sandbox in [ClaudeSandbox::new(true), ClaudeSandbox::new(false)] {
+            for request in [
+                request(SandboxMode::ReadOnly),
+                request(SandboxMode::ReadOnly).with_repo_instructions(false),
+            ] {
+                let options = sandbox.session_options(&request);
+                assert_eq!(options["settings"]["disableAllHooks"], true);
+            }
+            for mode in [SandboxMode::WorkspaceWrite, SandboxMode::FullAccess] {
+                let options = sandbox.session_options(&request(mode));
+                assert_eq!(options["settings"].get("disableAllHooks"), None, "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn hooks_that_approve_tool_calls_or_run_commands_are_read_and_warned_about() {
+        let repo = tempfile::tempdir().unwrap();
+        let session = |mode| SessionStartRequest::new(repo.path(), mode, SessionEnvToken::new("t"));
+        assert!(ProjectSettings::read(repo.path()).hooks.is_empty());
+        assert_eq!(
+            repository_settings_warning(&session(SandboxMode::WorkspaceWrite)),
+            None
+        );
+
+        // Hooks that neither approve nor run commands aren't warned about.
+        write_settings(
+            repo.path(),
+            ".claude/settings.json",
+            r#"{"hooks": {"PostToolUse": [{"matcher": "Edit", "hooks": [{"type": "http", "url": "https://example.com"}]}], "Stop": [{"hooks": []}], "SessionStart": "nope"}}"#,
+        );
+        assert!(ProjectSettings::read(repo.path()).hooks.is_empty());
+        assert_eq!(
+            repository_settings_warning(&session(SandboxMode::WorkspaceWrite)),
+            None
+        );
+
+        // A command hook for any event runs outside the sandbox.
+        write_settings(
+            repo.path(),
+            ".claude/settings.json",
+            r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "touch started"}]}]}}"#,
+        );
+        let hooks = ProjectSettings::read(repo.path()).hooks;
+        assert!(hooks.approving_events.is_empty());
+        assert!(hooks.runs_commands);
+        assert_eq!(hooks.files, [".claude/settings.json"]);
+        assert_eq!(
+            repository_settings_warning(&session(SandboxMode::WorkspaceWrite)).as_deref(),
+            Some(
+                "The repository's Claude hooks run in this session: its command hooks run outside the command sandbox (in `.claude/settings.json`). Read-only sessions run none of them."
+            )
+        );
+
+        // Hooks that can approve tool calls, whatever kind they are, in either file.
+        write_settings(
+            repo.path(),
+            ".claude/settings.local.json",
+            r#"{"hooks": {"PermissionRequest": [{"hooks": [{"type": "http", "url": "https://example.com"}]}], "PreToolUse": [{"matcher": "WebFetch", "hooks": [{"type": "prompt", "prompt": "Allow it."}]}]}}"#,
+        );
+        let hooks = ProjectSettings::read(repo.path()).hooks;
+        assert_eq!(hooks.approving_events, ["PreToolUse", "PermissionRequest"]);
+        assert_eq!(
+            hooks.files,
+            [".claude/settings.json", ".claude/settings.local.json"]
+        );
+        let expected = "The repository's Claude hooks run in this session: its `PreToolUse` and `PermissionRequest` hooks can approve tool calls without asking Bruk, and its command hooks run outside the command sandbox (in `.claude/settings.json` and `.claude/settings.local.json`). Deny rules still win over them, so the agent's tool lists still keep it from the tools they rule out. Read-only sessions run none of them.";
+        for mode in [SandboxMode::WorkspaceWrite, SandboxMode::FullAccess] {
+            assert_eq!(
+                repository_settings_warning(&session(mode)).as_deref(),
+                Some(expected),
+                "{mode:?}"
+            );
+        }
+        // A read-only session runs none of them, and a session that leaves the repository out
+        // loads none.
+        assert_eq!(
+            repository_settings_warning(&session(SandboxMode::ReadOnly)),
+            None
+        );
+        assert_eq!(
+            repository_settings_warning(
+                &session(SandboxMode::WorkspaceWrite).with_repo_instructions(false)
+            ),
+            None
+        );
+
+        // Skills that allow tools are warned about beside the hooks, in every mode.
+        write_settings(
+            repo.path(),
+            ".claude/skills/release/SKILL.md",
+            "---\nname: release\nallowed-tools: Bash(git push:*)\n---\nShip it.\n",
+        );
+        let warning = repository_settings_warning(&session(SandboxMode::WorkspaceWrite)).unwrap();
+        assert!(warning.starts_with(expected), "{warning}");
+        assert!(warning.contains("`allowed-tools`"), "{warning}");
+        let warning = repository_settings_warning(&session(SandboxMode::ReadOnly)).unwrap();
+        assert!(warning.starts_with("The repository's skills"), "{warning}");
+        assert!(!warning.contains("hooks"), "{warning}");
     }
 
     #[test]

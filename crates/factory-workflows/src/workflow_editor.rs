@@ -1897,6 +1897,27 @@ impl WorkflowEditorDocument {
         }
         report
     }
+
+    /// Validate's warning about the repository's own Claude hooks (BRUK-155), which the Claude
+    /// steps that aren't read-only run outside the command sandbox, and which can approve tool
+    /// calls without asking Bruk ([`claude_hook_warning`](crate::claude_hook_warning)): `hooks`
+    /// are those of the project's checkout, `models` names its default agent, and
+    /// `default_sandbox` is its sandbox mode.
+    pub fn repository_hook_warning(
+        &self,
+        catalog: &BrukCatalog,
+        models: &AgentModels,
+        default_sandbox: factory_types::ProjectSandboxMode,
+        hooks: &crate::ClaudeRepositoryHooks,
+    ) -> Option<String> {
+        crate::claude_hook_warning(
+            &self.to_workflow_def(),
+            catalog,
+            models,
+            default_sandbox,
+            hooks,
+        )
+    }
 }
 
 /// The agent the step `step_id` of `workflow` runs on, and so its subagents: the step's own, else
