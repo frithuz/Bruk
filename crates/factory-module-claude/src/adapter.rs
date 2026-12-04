@@ -115,13 +115,6 @@ impl AcpAdapter for ClaudeAdapter {
         self.cost_is_estimate
     }
 
-    // Its `usage_update` carries the session's running cost. Claude sends it before the answer at
-    // the end of a turn, but a turn it answers at once when cancelled (one waiting for background
-    // subagents) gets its cost after the answer.
-    fn reports_cost(&self) -> bool {
-        true
-    }
-
     fn usage_model(&self, response_meta: Option<&Map<String, Value>>) -> Option<String> {
         response_meta?
             .get(MODEL_META)

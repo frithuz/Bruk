@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::Path,
     sync::{
-        Arc, Condvar, Mutex, OnceLock, PoisonError, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -260,9 +260,6 @@ pub(crate) struct SessionCore {
     /// ([`session_mode`](super::AcpAdapter::session_mode)).
     mode: Option<String>,
     state: Mutex<State>,
-    /// Signalled when a `usage_update` arrives or the session closes, for a turn waiting for its
-    /// cost ([`SessionCore::wait_for_turn_cost`]).
-    usage_changed: Condvar,
     permissions: Arc<Mutex<Permissions>>,
 }
 
@@ -308,9 +305,10 @@ impl SessionCore {
                     .cost
                     .as_ref()
                     .map(|cost| (cost.amount, cost.currency.as_str()));
-                let report = state.usage.on_update(usage.used, usage.size, cost);
-                self.usage_changed.notify_all();
-                vec![AgentEvent::Usage(report)]
+                let (total, after_turn) = state.usage.on_update(usage.used, usage.size, cost);
+                let mut events = vec![AgentEvent::Usage(total)];
+                events.extend(after_turn.map(AgentEvent::Usage));
+                events
             }
             acp::SessionUpdate::CurrentModeUpdate(mode) => {
                 let mode_id = mode.current_mode_id.0.to_string();
@@ -527,22 +525,6 @@ impl SessionCore {
         if let Some(wake) = wake {
             wake();
         }
-    }
-
-    /// Waits up to `grace` for the running turn's cost, when the agent reports costs and none has
-    /// come since the turn started: Claude can send the `usage_update` that carries it after its
-    /// answer, as when a cancelled turn is answered at once.
-    fn wait_for_turn_cost(&self, grace: Duration) {
-        if grace.is_zero() || !self.shared.adapter.reports_cost() {
-            return;
-        }
-        let state = lock(&self.state);
-        let _ = self
-            .usage_changed
-            .wait_timeout_while(state, grace, |state| {
-                !state.usage.turn_cost_reported() && state.phase != Phase::Closed
-            })
-            .unwrap_or_else(PoisonError::into_inner);
     }
 
     /// Ends the running turn: closes its streams and reports its usage as an
@@ -981,7 +963,6 @@ impl AcpConnection {
             callbacks,
             mcp_servers,
             mode: adapter.session_mode(request),
-            usage_changed: Condvar::new(),
             state: Mutex::new(State {
                 phase: Phase::Opening {
                     drop_history: kind == OpenKind::Load && !request.replay_history,
@@ -1263,7 +1244,6 @@ impl AgentSession for AcpSession {
         let timed_out = || AgentError::Timeout {
             after_secs: self.turn_timeout.map(|timeout| timeout.as_secs()),
         };
-        let usage_grace = connection.options.usage_grace;
         // A turn that ends without an answer still reports what it used so far, when `_turn`
         // ends it.
         let answer = match (answer, stopping) {
@@ -1271,7 +1251,6 @@ impl AgentSession for AcpSession {
                 if stop_reason(&answer) == Some(StopReason::Cancelled) =>
             {
                 // It stopped when asked, and its answer says what it used until then.
-                core.wait_for_turn_cost(usage_grace);
                 let _ = core.end_turn(Some(&answer));
                 return Err(timed_out());
             }
@@ -1293,7 +1272,6 @@ impl AgentSession for AcpSession {
             );
             StopReason::EndTurn
         });
-        core.wait_for_turn_cost(usage_grace);
         let usage = core.end_turn(Some(&answer));
         let outcome = PromptOutcome::new(stop);
         Ok(match usage {
@@ -1352,7 +1330,6 @@ impl AgentSession for AcpSession {
         let core = &self.core;
         core.request_cancel(&self.connection);
         lock(&core.state).phase = Phase::Closed;
-        core.usage_changed.notify_all();
         core.cancel_permissions();
         if let Some(id) = core.id.get() {
             if self.connection.info.close_session && !self.connection.has_ended() {

@@ -91,11 +91,15 @@ the file. An agent that takes extra folders also gets the attachments folder as 
 
 The agent's **context window**, and each turn's tokens, cost, and whether that cost is an
 estimate, come from the agent's own usage reports (or, for an agent that reports only tokens,
-Bruk's price list, where a turn on a model the list doesn't have counts as $0), live while a reply
-runs. A turn's tokens and cost include what its subagents used, a stopped subagent's too; the
-context window is the chat agent's own. The header shows how full the window is and the chat's
-tokens and cost so far, and the Context panel shows the window with what fills it when the agent
-says, and what the chat has used so far by kind (input, output, cache reads and cache writes).
+Bruk's price list), live while a reply runs. A turn on a model the price list doesn't have says
+so at the end of the reply ("Codex reported no cost for this reply and Bruk has no price for …,
+so the chat's cost leaves it out"): its tokens count, and its cost stays out of the chat's. A
+turn's tokens and cost include what its subagents used, a stopped subagent's too, and what Claude
+reported spending after the reply, before its session closed (its own work once the reply was
+over, such as a background command finishing); the context window is the chat agent's own. The
+header shows how full the window is and the chat's tokens and cost so far, and the Context panel
+shows the window with what fills it when the agent says, and what the chat has used so far by kind
+(input, output, cache reads and cache writes).
 
 Every token and cent a chat uses is recorded per turn and counted on the Dashboard (see
 [Costs and budgets](../costs/README.md)).

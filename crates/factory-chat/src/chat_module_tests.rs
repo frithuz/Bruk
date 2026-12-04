@@ -57,6 +57,9 @@ struct Recorded {
     closes: AtomicU32,
     /// Lets a waiting turn finish.
     release: AtomicBool,
+    /// What the agent reports once its turn has answered, before its session closes, as Claude
+    /// does when its own work after the turn costs something.
+    after_answer: Mutex<Vec<AgentEvent>>,
 }
 
 impl Recorded {
@@ -217,6 +220,9 @@ impl AgentSession for FakeSession {
     }
 
     fn close(&self) -> Result<(), AgentError> {
+        for event in std::mem::take(&mut *lock(&self.rec.after_answer)) {
+            self.callbacks.on_event(event);
+        }
         self.rec.closes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -948,6 +954,130 @@ fn a_turn_that_fails_still_counts_what_it_used() {
     apply(&mut chat, &events);
     assert_eq!(chat.total_tokens, 125);
     assert_eq!(chat.total_cost_micros, 12_345);
+}
+
+/// The turns' usage events, as tokens, cost and whether it's an estimate.
+fn usage(events: &[ChatEvent]) -> Vec<(u64, u64, bool)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ChatEvent::Usage {
+                tokens,
+                cost_micros,
+                cost_is_estimate,
+            } => Some((tokens.value(), cost_micros.value(), *cost_is_estimate)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A turn its agent reported tokens but no cost for, on a model Bruk has no price for, says so
+/// as a step does, and the chat's cost leaves it out; its tokens still count.
+#[test]
+fn an_unpriced_turn_says_so_and_stays_out_of_the_chats_cost() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Done."));
+        Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(
+            UsageReport::new(UsageScope::Turn)
+                .with_input_tokens(1_000)
+                .with_output_tokens(100)
+                .with_model("acme/unknown-model"),
+        ))
+    });
+    // An agent that reports tokens but no cost, as Codex does.
+    let (host, _rec) = fake_host(temp.path(), caps().with_cost_reporting(false), script);
+    let (status, events) = run(&request(temp.path(), modules(&host)));
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    let unpriced = "Claude reported no cost for this reply and Bruk has no price for acme/unknown-model, so the chat's cost leaves it out.";
+    assert_eq!(
+        notices(&events)
+            .iter()
+            .filter(|note| note.as_str() == unpriced)
+            .count(),
+        1,
+        "{events:#?}"
+    );
+    assert_eq!(usage(&events), [(1_100, 0, false)]);
+
+    // A chat that had cost something keeps that cost, and counts the turn's tokens.
+    let mut chat = session();
+    chat.apply_event(
+        &ChatEvent::Usage {
+            tokens: crate::UsageCount::Turn(500),
+            cost_micros: crate::UsageCount::Turn(5_000),
+            cost_is_estimate: false,
+        },
+        150,
+    );
+    chat.push_user_message("Explain the README", 160);
+    let mut recorded = Vec::new();
+    for event in &events {
+        let delta = chat.apply_event(event, 200);
+        if !delta.is_zero() {
+            recorded.push(delta);
+        }
+    }
+    assert_eq!(recorded.len(), 1);
+    assert_eq!((recorded[0].tokens, recorded[0].cost_micros), (1_100, 0));
+    assert!(!recorded[0].cost_is_estimate);
+    assert_eq!((chat.total_tokens, chat.total_cost_micros), (1_600, 5_000));
+    assert!(!chat.cost_is_estimate);
+    assert!(chat.entries.iter().any(|entry| matches!(
+        entry,
+        ChatEntry::Notice { text, tone: ChatNoticeTone::Info, .. } if text == unpriced
+    )));
+
+    // An agent that names no model says that instead.
+    let script: Arc<Script> = Arc::new(|_turn: &Turn<'_>| {
+        Ok(PromptOutcome::new(StopReason::EndTurn)
+            .with_usage(UsageReport::new(UsageScope::Turn).with_input_tokens(10)))
+    });
+    let (host, _rec) = fake_host(temp.path(), caps().with_cost_reporting(false), script);
+    let (_, events) = run(&request(temp.path(), modules(&host)));
+    assert!(
+        notices(&events).contains(
+            &"Claude reported no cost for this reply or which model it used, so the chat's cost leaves it out."
+                .to_owned()
+        ),
+        "{events:#?}"
+    );
+}
+
+/// What the agent reports using after its answer, before its session closes (Claude's own work
+/// once the turn is over, such as a background command finishing), counts toward the turn and
+/// so the chat.
+#[test]
+fn a_cost_reported_after_the_reply_counts_toward_the_chat() {
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("The tests run in the background."));
+        lock(&turn.rec.after_answer).push(AgentEvent::Usage(
+            UsageReport::new(UsageScope::AfterTurn)
+                .with_cost_micros(2_500)
+                .with_cost_is_estimate(true),
+        ));
+        Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(
+            UsageReport::new(UsageScope::Turn)
+                .with_input_tokens(100)
+                .with_output_tokens(20)
+                .with_cost_micros(10_000),
+        ))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let (status, events) = run(&request(temp.path(), modules(&host)));
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    assert_eq!(rec.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(usage(&events), [(120, 12_500, true)]);
+    assert!(
+        !notices(&events).iter().any(|note| note.contains("no cost")),
+        "{events:#?}"
+    );
+    let mut chat = session();
+    chat.push_user_message("Explain the README", 150);
+    apply(&mut chat, &events);
+    assert_eq!((chat.total_tokens, chat.total_cost_micros), (120, 12_500));
+    assert!(chat.cost_is_estimate);
 }
 
 #[test]

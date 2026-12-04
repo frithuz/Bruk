@@ -283,11 +283,13 @@ What the client does:
   in the running cost, which carries on across reopens; `cost_is_estimate` marks list-price costs.
   A turn that fails, times out or isn't answered after Stop still reports what the session saw
   (the answer's tokens when it answered, the context window and the change in the running cost).
-  An adapter whose agent reports costs (`reports_cost`, Claude) has a turn with no cost by its
-  answer wait up to `ClientOptions::usage_grace` for the `usage_update` that brings it.
-  An agent that reports no cost (Codex, Antigravity) gets none, and the host prices its tokens. Pass the total the module kept
-  (`AcpSession::cost_total_micros`) as `SessionOptions::cost_baseline_micros` when reopening a
-  session whose agent doesn't report it while reopening.
+  Nothing waits for a cost after the answer: what the running cost goes up by between turns (the
+  agent's own work after a turn, such as Claude's when a background command finishes) is sent as
+  it comes, as a `UsageScope::AfterTurn` report of its own, and the next turn doesn't count it
+  again. An agent that reports no cost (Codex, Antigravity) gets none, and the host prices its
+  tokens. Pass the total the module kept (`AcpSession::cost_total_micros`, read once the session
+  is closed so it has what came after the last answer) as `SessionOptions::cost_baseline_micros`
+  when reopening a session whose agent doesn't report it while reopening.
 - **Steering** sends `_session/steering` with the adapter's `steering_meta`; **cancel** sends
   `session/cancel`; **close** sends `session/close` and, by default, stops the agent.
 - **Errors** become structured `AgentError`s: `-32000` is `AuthRequired` unless it names one of the

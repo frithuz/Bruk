@@ -129,9 +129,6 @@ pub struct FakeTurnEnd {
     pub error: Option<(i32, String)>,
     /// The error's `data`, when there is one.
     pub error_data: Option<Value>,
-    /// Dollars added to the session's running cost after the answer, with the context window's
-    /// use and size, reported in a `usage_update` that follows the answer.
-    pub cost_after_answer: Option<(f64, u64, u64)>,
 }
 
 impl FakeTurnEnd {
@@ -142,7 +139,6 @@ impl FakeTurnEnd {
             meta: None,
             error: None,
             error_data: None,
-            cost_after_answer: None,
         }
     }
 
@@ -182,14 +178,6 @@ impl FakeTurnEnd {
     #[must_use]
     pub fn with_error_data(mut self, data: Value) -> Self {
         self.error_data = Some(data);
-        self
-    }
-
-    /// Adds `amount` dollars to the session's running cost only after answering, and reports the
-    /// new total in a `usage_update` that follows the answer.
-    #[must_use]
-    pub fn with_cost_after_answer(mut self, amount: f64, used: u64, size: u64) -> Self {
-        self.cost_after_answer = Some((amount, used, size));
         self
     }
 }
@@ -565,6 +553,25 @@ impl FakeAcpAgent {
             "jsonrpc": "2.0", "method": "session/update",
             "params": { "sessionId": session_id, "update": update },
         }));
+    }
+
+    /// Adds `amount` dollars to `session_id`'s running cost now, between turns, and reports the
+    /// new total in a `usage_update` from the process that last opened the session, as Claude
+    /// does when its own work after a turn (a background command finishing) costs something.
+    pub fn add_cost(&self, session_id: &str, amount: f64, used: u64, size: u64) {
+        let total = {
+            let mut world = lock(&self.inner.world);
+            let session = world.sessions.entry(session_id.to_owned()).or_default();
+            session.cost += amount;
+            session.cost
+        };
+        self.send_update(
+            session_id,
+            json!({
+                "sessionUpdate": "usage_update", "used": used, "size": size,
+                "cost": { "amount": total, "currency": "USD" }
+            }),
+        );
     }
 
     /// A context whose process service is this agent, and whose log is [`FakeAcpAgent::log`].
@@ -1598,16 +1605,6 @@ impl Proc {
                     }
                     process.respond(&id, answer);
                 }
-            }
-            if let Some((amount, used, size)) = end.cost_after_answer {
-                let total = process.add_cost(&session_id, amount);
-                process.update(
-                    &session_id,
-                    json!({
-                        "sessionUpdate": "usage_update", "used": used, "size": size,
-                        "cost": { "amount": total, "currency": "USD" }
-                    }),
-                );
             }
         });
     }

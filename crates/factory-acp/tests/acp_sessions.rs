@@ -544,24 +544,29 @@ fn a_turn_that_fails_still_reports_what_it_used() {
     assert_eq!(next.usage.unwrap().cost_micros, Some(250_000));
 }
 
+/// The usage reports of what a session's agent used after its turns, in order.
+fn after_turn_usage(
+    callbacks: &RecordingSessionCallbacks,
+) -> Vec<factory_module_api::agent::UsageReport> {
+    callbacks
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentEvent::Usage(report) if report.scope == UsageScope::AfterTurn => Some(report),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
-fn a_cost_reported_after_the_answer_counts_for_its_turn() {
-    /// Reports its cost in `usage_update`, as Claude does.
-    struct CostReporting;
-    impl AcpAdapter for CostReporting {
-        fn reports_cost(&self) -> bool {
-            true
-        }
-    }
+fn a_cost_reported_after_the_answer_is_reported_on_its_own() {
     let agent = FakeAcpAgent::new().on_prompt(|turn| {
-        if turn.prompt_text() == "late" {
-            FakeTurnEnd::cancelled().with_cost_after_answer(0.25, 10, 100)
-        } else {
+        if turn.prompt_text() == "costly" {
             turn.add_cost(0.5, 10, 100);
-            FakeTurnEnd::end_turn()
         }
+        FakeTurnEnd::end_turn()
     });
-    let connection = connect_with(&agent, Arc::new(CostReporting));
+    let connection = connect(&agent);
     let callbacks = Arc::new(RecordingSessionCallbacks::new());
     let session = open(&connection, &request(SandboxMode::ReadOnly), &callbacks);
     let cost = |prompt: &str| {
@@ -571,10 +576,24 @@ fn a_cost_reported_after_the_answer_counts_for_its_turn() {
             .usage
             .and_then(|usage| usage.cost_micros)
     };
-    assert_eq!(cost("early"), Some(500_000));
-    assert_eq!(cost("late"), Some(250_000));
-    // Not counted again.
-    assert_eq!(cost("early"), Some(500_000));
+    assert_eq!(cost("costly"), Some(500_000));
+
+    // The agent's own work after the turn, such as a background command finishing.
+    agent.add_cost(session.session_id(), 0.25, 20, 100);
+    eventually("the cost after the turn", || {
+        !after_turn_usage(&callbacks).is_empty()
+    });
+    let [after] = &after_turn_usage(&callbacks)[..] else {
+        panic!("{:?}", callbacks.events());
+    };
+    assert_eq!(after.cost_micros, Some(250_000));
+    assert_eq!(after.total_tokens(), 0);
+    assert_eq!(session.cost_total_micros(), Some(750_000));
+
+    // Not counted again by the next turn, nor by one that has no cost of its own.
+    assert_eq!(cost("free"), Some(0));
+    assert_eq!(cost("costly"), Some(500_000));
+    assert_eq!(after_turn_usage(&callbacks).len(), 1);
     assert_eq!(session.cost_total_micros(), Some(1_250_000));
 }
 

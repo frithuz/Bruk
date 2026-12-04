@@ -11,8 +11,9 @@ use factory_module_api::{
 use crate::{costs::CostLedger, home::Scratch};
 
 /// Keeps the installed version and the session's temporary folder while the adapter runs, and
-/// notes the session's running cost after every turn so a reopened session counts its first
-/// turn too.
+/// notes the session's running cost after every turn, and again once it's closed (with what
+/// Claude reported after its last answer), so a reopened session counts its first turn, and only
+/// that.
 pub(crate) struct ClaudeSession {
     // Dropped in this order: the session (which stops the adapter), then its temporary folder,
     // then the lease on the version it ran.
@@ -75,7 +76,9 @@ impl AgentSession for ClaudeSession {
     }
 
     fn close(&self) -> Result<(), AgentError> {
+        // Once closed, nothing changes the total any more.
+        let closed = self.inner.close();
         self.record_cost();
-        self.inner.close()
+        closed
     }
 }

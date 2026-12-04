@@ -316,14 +316,6 @@ pub trait AcpAdapter: Send + Sync {
         false
     }
 
-    /// Whether the agent reports what its turns cost, as a running total in `usage_update`
-    /// (Claude). A turn that has no cost by its answer then waits up to
-    /// [`ClientOptions::usage_grace`](super::ClientOptions::usage_grace) for one: the update can
-    /// come after the answer.
-    fn reports_cost(&self) -> bool {
-        false
-    }
-
     /// How the agent counts input tokens.
     fn input_tokens(&self) -> InputTokens {
         InputTokens::Detect

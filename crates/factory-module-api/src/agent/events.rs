@@ -245,6 +245,10 @@ pub enum UsageScope {
     Turn,
     /// The whole session so far.
     SessionTotal,
+    /// What the agent used after its last turn had ended, by its own work between turns (Claude's
+    /// when a background command finishes), sent as it comes. The next turn doesn't count it
+    /// again; a chat adds it to the turn that came before. Since API 0.3.
+    AfterTurn,
 }
 
 /// Tokens and money used, and how full the context window is.
@@ -480,6 +484,11 @@ mod tests {
             serde_json::from_value::<UsageReport>(json).unwrap(),
             estimate
         );
+
+        let after = UsageReport::new(UsageScope::AfterTurn).with_cost_micros(500);
+        let json = serde_json::to_value(&after).unwrap();
+        assert_eq!(json["scope"], "after_turn");
+        assert_eq!(serde_json::from_value::<UsageReport>(json).unwrap(), after);
     }
 
     #[test]

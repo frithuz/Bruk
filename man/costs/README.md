@@ -10,12 +10,19 @@ and each subagent's line in the transcript show what each one used and cost. A m
 reports what it used of a paid service, such as OpenRouter's *Model call*, counts toward its run
 the same way.
 
+Claude reports what a turn cost before its reply ends, and Bruk doesn't wait for more once the
+reply is in. What Claude reports spending after a chat's reply, from its own work once the reply
+is over (a background command finishing, say), still counts toward that reply when it comes
+before the reply's session closes. A step counts what its agent reported by its answer.
+
 When an agent reports tokens but no cost (Codex, Antigravity), Bruk works the cost out from its
 price list, the list prices per million tokens of the Codex and Gemini models, and marks it an
 estimate; so does a module step that reports tokens without a cost. A step on a model the list
 doesn't have says so in its transcript ("Codex reported no cost for this step and Bruk has no price
 for …, so the run's cost leaves it out"): its tokens count, and the run's total and budget leave
-its cost out. A chat turn on such a model counts as $0 without saying so.
+its cost out. A chat turn on such a model says so in the chat the same way ("Codex reported no cost
+for this reply and Bruk has no price for …, so the chat's cost leaves it out"): its tokens count,
+and the chat's cost, and the Dashboard's, leave its cost out.
 
 ## Per-run budget
 

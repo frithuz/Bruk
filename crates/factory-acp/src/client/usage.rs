@@ -1,8 +1,9 @@
 //! A turn's usage: the tokens from the `session/prompt` answer, each counted once, the context
 //! window from `usage_update`, and the turn's cost as the change in the running total
 //! `usage_update` reports (Claude's cost is the session's total so far, and carries on across
-//! `session/load` and `session/resume`). Agents that report no cost (Codex, Antigravity) get
-//! none here: the host estimates it from its price list.
+//! `session/load` and `session/resume`). What the total goes up by between turns, from the
+//! agent's own work after a turn, is reported on its own ([`UsageScope::AfterTurn`]). Agents that
+//! report no cost (Codex, Antigravity) get none here: the host estimates it from its price list.
 
 use factory_module_api::agent::{UsageReport, UsageScope};
 use serde_json::Value;
@@ -137,8 +138,9 @@ pub(crate) struct UsageTracker {
     /// reopened one knows it from a `usage_update` during the reopen, or after its first turn.
     turn_start: Option<u64>,
     in_turn: bool,
-    /// The agent reported a cost since the turn started.
-    turn_cost_reported: bool,
+    /// A turn has ended in this session: what the total goes up by between turns from then on is
+    /// the agent's own work after it.
+    turn_ended: bool,
 }
 
 impl UsageTracker {
@@ -160,7 +162,7 @@ impl UsageTracker {
             cost_total: None,
             turn_start,
             in_turn: false,
-            turn_cost_reported: false,
+            turn_ended: false,
         }
     }
 
@@ -169,28 +171,38 @@ impl UsageTracker {
         self.cost_total
     }
 
-    /// Whether the agent has reported a cost since the turn started.
-    pub(crate) fn turn_cost_reported(&self) -> bool {
-        self.turn_cost_reported
-    }
-
-    /// Takes in a `usage_update`, and returns the session's totals so far for the host.
+    /// Takes in a `usage_update`, and returns the session's totals so far for the host, with,
+    /// when the running cost went up between turns, what the agent used since the last turn
+    /// ended ([`UsageScope::AfterTurn`]). The next turn starts from there, so it isn't counted
+    /// twice.
     pub(crate) fn on_update(
         &mut self,
         used: u64,
         size: u64,
         cost: Option<(f64, &str)>,
-    ) -> UsageReport {
+    ) -> (UsageReport, Option<UsageReport>) {
         self.context = Some((used, size));
+        let mut after_turn = None;
         if let Some((amount, currency)) = cost
             && currency.eq_ignore_ascii_case("USD")
         {
             let total = micros(amount);
             self.cost_total = Some(total);
-            self.turn_cost_reported |= self.in_turn;
-            if !self.in_turn && self.turn_start.is_none() {
-                // A reopened session's total, before its first turn: where that turn starts.
-                self.turn_start = Some(total);
+            if !self.in_turn {
+                match self.turn_start {
+                    // A reopened session's total, before its first turn (or after one whose start
+                    // wasn't known either): where the next turn starts.
+                    None => self.turn_start = Some(total),
+                    Some(start) if self.turn_ended && total > start => {
+                        after_turn = Some(
+                            UsageReport::new(UsageScope::AfterTurn)
+                                .with_cost_micros(total - start)
+                                .with_cost_is_estimate(self.cost_is_estimate),
+                        );
+                        self.turn_start = Some(total);
+                    }
+                    Some(_) => {}
+                }
             }
         }
         let mut report = UsageReport::new(UsageScope::SessionTotal)
@@ -203,12 +215,11 @@ impl UsageTracker {
                 .with_cost_micros(total)
                 .with_cost_is_estimate(self.cost_is_estimate);
         }
-        report
+        (report, after_turn)
     }
 
     pub(crate) fn begin_turn(&mut self) {
         self.in_turn = true;
-        self.turn_cost_reported = false;
     }
 
     /// The turn's report from its prompt answer's `usage`, or `None` when the agent reported
@@ -219,6 +230,7 @@ impl UsageTracker {
         model: Option<String>,
     ) -> Option<UsageReport> {
         self.in_turn = false;
+        self.turn_ended = true;
         let tokens = usage.and_then(TurnTokens::from_json);
         let cost = match (self.cost_total, self.turn_start) {
             (Some(end), Some(start)) => Some(end.saturating_sub(start)),
@@ -352,7 +364,8 @@ mod tests {
     fn turn_costs_are_the_change_in_the_running_total() {
         let mut usage = UsageTracker::new(OpenKind::New, InputTokens::Detect, true, None);
         usage.begin_turn();
-        let total = usage.on_update(1_000, 200_000, Some((0.00116, "USD")));
+        let (total, after_turn) = usage.on_update(1_000, 200_000, Some((0.00116, "USD")));
+        assert_eq!(after_turn, None);
         assert_eq!(total.scope, UsageScope::SessionTotal);
         assert_eq!(total.cost_micros, Some(1_160));
         let turn = usage
@@ -424,30 +437,56 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_knows_whether_its_cost_came() {
-        let mut usage = UsageTracker::new(OpenKind::Load, InputTokens::Detect, false, None);
-        // The total a reopen reports is no turn's cost.
-        usage.on_update(10, 100, Some((0.5, "USD")));
+    fn costs_between_turns_are_reported_on_their_own() {
+        let mut usage = UsageTracker::new(OpenKind::Load, InputTokens::Detect, true, None);
+        // The total a reopen reports is no turn's cost, and nothing was used after a turn yet.
+        assert_eq!(usage.on_update(10, 100, Some((0.5, "USD"))).1, None);
         usage.begin_turn();
-        assert!(!usage.turn_cost_reported());
-        // Nor is the context window alone, or a cost in another currency.
-        usage.on_update(20, 100, None);
-        usage.on_update(20, 100, Some((0.7, "EUR")));
-        assert!(!usage.turn_cost_reported());
         usage.on_update(20, 100, Some((0.6, "USD")));
-        assert!(usage.turn_cost_reported());
         assert_eq!(
             usage.finish_turn(None, None).unwrap().cost_micros,
             Some(100_000)
         );
+
+        // The agent's own work after the turn: reported as it comes, estimate or not.
+        let (total, after_turn) = usage.on_update(30, 100, Some((0.65, "USD")));
+        assert_eq!(total.cost_micros, Some(650_000));
+        let after_turn = after_turn.unwrap();
+        assert_eq!(after_turn.scope, UsageScope::AfterTurn);
+        assert_eq!(after_turn.cost_micros, Some(50_000));
+        assert!(after_turn.cost_is_estimate);
+        assert_eq!(after_turn.total_tokens(), 0);
+        // The context window alone, a cost in another currency, or the same total again, is
+        // nothing more.
+        assert_eq!(usage.on_update(30, 100, None).1, None);
+        assert_eq!(usage.on_update(30, 100, Some((0.9, "EUR"))).1, None);
+        assert_eq!(usage.on_update(30, 100, Some((0.65, "USD"))).1, None);
+        let more = usage.on_update(30, 100, Some((0.7, "USD"))).1.unwrap();
+        assert_eq!(more.cost_micros, Some(50_000));
+
+        // The next turn counts only its own.
         usage.begin_turn();
-        assert!(!usage.turn_cost_reported());
+        usage.on_update(40, 100, Some((0.8, "USD")));
+        assert_eq!(
+            usage.finish_turn(None, None).unwrap().cost_micros,
+            Some(100_000)
+        );
+
+        // A new session's total before its first turn is that turn's.
+        let mut usage = UsageTracker::new(OpenKind::New, InputTokens::Detect, false, None);
+        assert_eq!(usage.on_update(10, 100, Some((0.25, "USD"))).1, None);
+        usage.begin_turn();
+        assert_eq!(
+            usage.finish_turn(None, None).unwrap().cost_micros,
+            Some(250_000)
+        );
     }
 
     #[test]
     fn other_currencies_are_left_out() {
         let mut usage = UsageTracker::new(OpenKind::New, InputTokens::Detect, false, None);
-        let total = usage.on_update(1, 2, Some((3.0, "EUR")));
+        let (total, after_turn) = usage.on_update(1, 2, Some((3.0, "EUR")));
         assert_eq!(total.cost_micros, None);
+        assert_eq!(after_turn, None);
     }
 }

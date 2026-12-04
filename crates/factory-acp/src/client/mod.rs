@@ -103,10 +103,6 @@ pub struct ClientOptions {
     pub request_timeout: Duration,
     /// How long to wait for the agent's answer after asking it to cancel something.
     pub cancel_grace: Duration,
-    /// How long a turn waits after its answer for a cost the agent hasn't reported yet, when the
-    /// adapter says the agent reports costs ([`AcpAdapter::reports_cost`]): Claude's
-    /// `usage_update` can come after the answer, as when a turn is cancelled.
-    pub usage_grace: Duration,
     /// How long the agent gets to exit by itself once its stdin is closed, before its process
     /// group is stopped.
     pub shutdown_grace: Duration,
@@ -126,7 +122,6 @@ impl ClientOptions {
             initialize_meta: Map::new(),
             request_timeout: Duration::from_secs(60),
             cancel_grace: Duration::from_secs(10),
-            usage_grace: Duration::from_secs(1),
             shutdown_grace: Duration::from_secs(2),
         }
     }
@@ -175,12 +170,6 @@ impl ClientOptions {
     #[must_use]
     pub fn with_cancel_grace(mut self, grace: Duration) -> Self {
         self.cancel_grace = grace;
-        self
-    }
-
-    #[must_use]
-    pub fn with_usage_grace(mut self, grace: Duration) -> Self {
-        self.usage_grace = grace;
         self
     }
 

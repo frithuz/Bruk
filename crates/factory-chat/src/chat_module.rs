@@ -37,10 +37,16 @@
 //! are stopped, and so is the chat's own turn, rather than carrying on with a failure report it
 //! might work around.
 //!
+//! A turn whose agent reported tokens but no cost, on a model Bruk has no price for, says so in
+//! the transcript, as a workflow step does, and the chat's cost leaves it out. What the agent
+//! reports using after its answer while its session is still open ([`UsageScope::AfterTurn`]:
+//! Claude's own work after the turn, such as a background command finishing) counts toward the
+//! turn.
+//!
 //! [`ModuleHost::open_session`]: factory_modules::ModuleHost::open_session
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
@@ -678,6 +684,8 @@ impl ChildChatLog {
 struct TurnTranscript<'a> {
     tx: &'a mpsc::Sender<ChatEvent>,
     redactor: &'a SecretRedactor,
+    /// The chat's agent, as its notices name it.
+    label: String,
     /// The servers the turn's session gets.
     mcp: ResolvedMcpSet,
     /// The chat's model, for context readings that don't name theirs.
@@ -694,6 +702,8 @@ struct TurnTranscript<'a> {
     agent_tokens: ChatTokenBreakdown,
     /// What each of the turn's subagents used, as it ended.
     children_used: Vec<UsageReport>,
+    /// What the agent reported using after its answer, by its own work.
+    after_turn: Vec<UsageReport>,
     /// What each of the turn's subagents' sessions has done that its run doesn't show yet, by
     /// child id.
     children: HashMap<String, ChildChatLog>,
@@ -703,12 +713,14 @@ impl<'a> TurnTranscript<'a> {
     fn new(
         tx: &'a mpsc::Sender<ChatEvent>,
         redactor: &'a SecretRedactor,
+        label: String,
         mcp: ResolvedMcpSet,
         model: Option<String>,
     ) -> Self {
         Self {
             tx,
             redactor,
+            label,
             mcp,
             model,
             message: String::new(),
@@ -718,6 +730,7 @@ impl<'a> TurnTranscript<'a> {
             mcp_blocking: Vec::new(),
             agent_tokens: ChatTokenBreakdown::default(),
             children_used: Vec::new(),
+            after_turn: Vec::new(),
             children: HashMap::new(),
         }
     }
@@ -958,9 +971,18 @@ impl<'a> TurnTranscript<'a> {
             }
             AgentEvent::Usage(report) => {
                 self.context(&report);
-                if report.scope == UsageScope::Turn && report.total_tokens() > 0 {
-                    self.agent_tokens = breakdown(&report);
-                    self.send_turn_tokens(self.agent_tokens);
+                match report.scope {
+                    UsageScope::Turn if report.total_tokens() > 0 => {
+                        self.agent_tokens = breakdown(&report);
+                        self.send_turn_tokens(self.agent_tokens);
+                    }
+                    // Used after the answer, by the agent's own work: it counts toward the turn.
+                    UsageScope::AfterTurn
+                        if report.total_tokens() > 0 || report.cost_micros.unwrap_or(0) > 0 =>
+                    {
+                        self.after_turn.push(report);
+                    }
+                    _ => {}
                 }
             }
             // Plans, mode and option changes don't go into the transcript.
@@ -999,19 +1021,41 @@ impl<'a> TurnTranscript<'a> {
         )));
     }
 
-    /// Records what the whole turn used, its subagents' included: its tokens by kind, its tokens
-    /// and cost, and the context window as the agent's `usage` left it. Without `usage` (a turn
-    /// stopped or failed before its agent said), only what its subagents used counts.
+    /// Records what the whole turn used, its subagents' and what the agent used after its answer
+    /// included: its tokens by kind, its tokens and cost, and the context window as the agent's
+    /// `usage` left it. Without `usage` (a turn stopped or failed before its agent said), only
+    /// what its subagents and the agent after it used counts. Tokens reported without a cost, on a
+    /// model Bruk has no price for, add nothing to the cost, and the transcript says so.
     fn turn_usage(&self, usage: Option<&UsageReport>) {
-        if usage.is_none() && self.children_used.is_empty() {
+        if usage.is_none() && self.children_used.is_empty() && self.after_turn.is_empty() {
             return;
         }
         if let Some(usage) = usage {
             self.context(usage);
         }
         // Without the agent's final count, the last reading stands for its tokens by kind.
-        self.send_turn_tokens(usage.map_or(self.agent_tokens, breakdown));
-        let counted = || usage.into_iter().chain(&self.children_used);
+        let after_turn = self
+            .after_turn
+            .iter()
+            .fold(ChatTokenBreakdown::default(), |sum, usage| {
+                sum.plus(breakdown(usage))
+            });
+        self.send_turn_tokens(usage.map_or(self.agent_tokens, breakdown).plus(after_turn));
+        let counted = || {
+            usage
+                .into_iter()
+                .chain(&self.children_used)
+                .chain(&self.after_turn)
+        };
+        let mut unpriced = BTreeSet::new();
+        for usage in
+            counted().filter(|usage| usage.total_tokens() > 0 && usage.cost_micros.is_none())
+        {
+            let notice = uncounted_cost_notice(&self.label, usage.model.as_deref());
+            if unpriced.insert(notice.clone()) {
+                self.send(ChatEvent::Notice { text: notice });
+            }
+        }
         let tokens = counted().fold(0u64, |sum, usage| sum.saturating_add(usage.total_tokens()));
         let cost_of = |usage: &UsageReport| usage.cost_micros.unwrap_or(0);
         let cost_micros = counted().fold(0u64, |sum, usage| sum.saturating_add(cost_of(usage)));
@@ -1062,6 +1106,19 @@ impl<'a> TurnTranscript<'a> {
             "This agent can't run without its MCP servers: {}",
             titles.join("; ")
         )))
+    }
+}
+
+/// Says why a turn that used tokens adds nothing to the chat's cost: the agent reported none,
+/// and Bruk has no price for the model to estimate it from, as a step says of the run's cost.
+fn uncounted_cost_notice(agent: &str, model: Option<&str>) -> String {
+    match model {
+        Some(model) => format!(
+            "{agent} reported no cost for this reply and Bruk has no price for {model}, so the chat's cost leaves it out."
+        ),
+        None => format!(
+            "{agent} reported no cost for this reply or which model it used, so the chat's cost leaves it out."
+        ),
     }
 }
 
@@ -1152,8 +1209,13 @@ pub(crate) fn run_module_turn(
         Some(resolved) => resolved.build_redactor_with_internals(std::iter::empty()),
         None => SecretRedactor::empty(),
     });
-    let mut transcript =
-        TurnTranscript::new(tx, &redactor, bundle.mcp.clone(), bundle.model.clone());
+    let mut transcript = TurnTranscript::new(
+        tx,
+        &redactor,
+        label.clone(),
+        bundle.mcp.clone(),
+        bundle.model.clone(),
+    );
     // Servers the agent can't reach over their transport (Codex and SSE) are the chat's
     // problems now, and stay out of its session so they don't hold up the others.
     for failure in unreachable_mcp_servers(&agent.descriptor, &transcript.mcp) {
@@ -1439,6 +1501,10 @@ pub(crate) fn run_module_turn(
     let child_signed_out = signed_out_child().filter(|_| !stopped);
     transcript.close_blocks();
     session.close();
+    // What the agent reported before its session closed still counts: what it used after its
+    // answer, such as Claude's own work once the turn was over.
+    drain(&rx, &mut transcript);
+    transcript.close_blocks();
 
     // What the read-only check after the turn found and put back, however the turn ended
     // (BRUK-131): a reply that finishes fails with it, and otherwise the chat shows it.
@@ -1556,8 +1622,11 @@ pub(crate) fn run_module_turn(
         (None, None) => failure,
     };
     transcript.turn_usage(usage.as_ref());
+    let after_turn_cost = transcript.after_turn.iter().fold(0u64, |sum, usage| {
+        sum.saturating_add(usage.cost_micros.unwrap_or(0))
+    });
     log::info!(
-        "chat.turn.agent_module_finished provider={} stopped={stopped} went_quiet_ms={:?} quiet_subagents={} subagent_signed_out={} failed={} tokens={} subagent_tokens={} cost_micros={} estimate={}",
+        "chat.turn.agent_module_finished provider={} stopped={stopped} went_quiet_ms={:?} quiet_subagents={} subagent_signed_out={} failed={} tokens={} subagent_tokens={} cost_micros={} estimate={} after_turn_cost_micros={}",
         provider.as_str(),
         went_quiet.map(|quiet| quiet.as_millis()),
         quiet_subagents.len(),
@@ -1570,6 +1639,7 @@ pub(crate) fn run_module_turn(
             .and_then(|usage| usage.cost_micros)
             .unwrap_or(0),
         usage.as_ref().is_some_and(|usage| usage.cost_is_estimate),
+        after_turn_cost,
     );
 
     if stopped {

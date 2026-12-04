@@ -771,24 +771,76 @@ fn reopened_sessions_resume_and_count_their_first_turn() {
     );
 }
 
+/// A Claude turn that brings no cost (cancelled before its first token, or signed out) gets none
+/// coming, so it ends with its answer. A cost Claude reports after the answer, from its own work
+/// after the turn, is reported on its own, and the session reopened later doesn't count it again.
 #[test]
-fn a_cost_claude_reports_after_its_answer_still_counts_for_the_turn() {
-    // A cancelled turn Claude answers at once, whose cost comes after the answer.
-    let fake = FakeAcpAgent::new().on_prompt(|_turn| {
-        FakeTurnEnd::cancelled().with_cost_after_answer(0.003, 1_000, 1_000_000)
+fn a_claude_turn_without_a_cost_doesnt_wait_and_a_later_cost_is_reported_on_its_own() {
+    let fake = FakeAcpAgent::new().on_prompt(|turn| {
+        if turn.prompt_text() == "costly" {
+            turn.add_cost(0.002, 1_000, 1_000_000);
+            FakeTurnEnd::end_turn()
+        } else {
+            FakeTurnEnd::cancelled()
+        }
     });
     let f = Fixture::on("macos", fake);
     f.install(VERSION);
     let callbacks = Arc::new(RecordingSessionCallbacks::new());
     let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
+    let session_id = session.session_id().to_owned();
+    let asked = std::time::Instant::now();
     let outcome = session
         .prompt(PromptRequest::text("hi"), &CancelToken::new())
         .unwrap();
-    session.close().unwrap();
-    assert_eq!(
-        outcome.usage.and_then(|usage| usage.cost_micros),
-        Some(3_000)
+    // Bruk used to wait a second here for a cost that never came.
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "took {:?}",
+        asked.elapsed()
     );
+    assert_eq!(outcome.usage.and_then(|usage| usage.cost_micros), None);
+
+    // Claude's own work after the turn (a background command finishing) costs something.
+    f.fake.add_cost(&session_id, 0.003, 2_000, 1_000_000);
+    let deadline = std::time::Instant::now() + WAIT;
+    let after_turn = loop {
+        let reported: Vec<UsageReport> = callbacks
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::Usage(report)
+                    if report.scope == factory_module_api::agent::UsageScope::AfterTurn =>
+                {
+                    Some(report)
+                }
+                _ => None,
+            })
+            .collect();
+        if !reported.is_empty() || std::time::Instant::now() > deadline {
+            break reported;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    let [after_turn] = &after_turn[..] else {
+        panic!("{:?}", callbacks.events());
+    };
+    assert_eq!(after_turn.cost_micros, Some(3_000));
+    assert!(after_turn.cost_is_estimate);
+    session.close().unwrap();
+
+    // Reopened in a new process, its next turn costs only itself.
+    let reopened_calls = Arc::new(RecordingSessionCallbacks::new());
+    let reopened = f.open(
+        f.request(SandboxMode::WorkspaceWrite)
+            .with_resume_session_id(&session_id),
+        &reopened_calls,
+    );
+    let next = reopened
+        .prompt(PromptRequest::text("costly"), &CancelToken::new())
+        .unwrap();
+    reopened.close().unwrap();
+    assert_eq!(next.usage.and_then(|usage| usage.cost_micros), Some(2_000));
 }
 
 #[test]

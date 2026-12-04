@@ -151,9 +151,11 @@ anything else; the attachments folder comes in `additional_dirs` when
 `AgentSession::steer` when `supports_steering` is set, and otherwise make the chat's next message.
 The chat's context window comes from your `UsageReport`s (`context_used_tokens` and
 `context_window_tokens`, during the turn or at its end), and its tokens, cost and `cost_is_estimate`
-from the turn's usage, so report them when `supports_context_window` and `supports_cost_reporting`
-say you do. Message and thought boundaries decide where the chat's transcript starts a new reply or
-reasoning block. Tool call ids need only be unique within a turn: the chat matches a call's updates
+from the turn's usage, with what a `UsageScope::AfterTurn` report sent before the session closes
+adds, so report them when `supports_context_window` and `supports_cost_reporting` say you do. A
+turn with tokens but no cost, on a model Bruk has no price for, says in the chat that the chat's
+cost leaves it out. Message and thought boundaries decide where the chat's transcript starts a new
+reply or reasoning block. Tool call ids need only be unique within a turn: the chat matches a call's updates
 within the turn that started it. An MCP server that stops a chat's turn fails it with a banner
 offering Start Without It, which leaves the server out of that chat's later sessions and sends the
 message again, and Start Without All of Them when several stopped it; one that failed without

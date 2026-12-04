@@ -58,10 +58,13 @@ A few capabilities change what Bruk does:
   (Claude's totals for subscription logins), so Bruk shows it as an estimate. When the agent
   reports no cost, leave `cost_micros` as `None` (never a zero) and name the `model`: the host
   works the cost out from Bruk's price list (`factory_modules::pricing`) and marks it an
-  estimate, or leaves it unknown for a model the list doesn't have. Count each token once, so
-  they can be priced: `input_tokens` without the cached tokens, and `output_tokens` without the
-  reasoning ones. A turn that fails still counts: send what it used as a `UsageScope::Turn`
-  report before `prompt` returns the error, and the step or chat adds it to its total.
+  estimate, or leaves it unknown for a model the list doesn't have, which the step or chat says
+  its cost leaves out. Count each token once, so they can be priced: `input_tokens` without the
+  cached tokens, and `output_tokens` without the reasoning ones. A turn that fails still counts:
+  send what it used as a `UsageScope::Turn` report before `prompt` returns the error, and the
+  step or chat adds it to its total. What the agent uses after a turn has ended, by its own work,
+  goes in a `UsageScope::AfterTurn` report as it comes (since API 0.3), and not in the next
+  turn's: a chat adds it to the turn before it until the session closes.
 - `supports_mcp_stdio`, `supports_mcp_http`, `supports_mcp_sse`: Bruk only passes the agent MCP
   servers it can start. Each one it can't (an SSE server for Codex) is a problem of the step or
   chat before the session opens (`uses SSE, which Codex doesn't support`), with the server's last
