@@ -10,10 +10,12 @@
 //! - **Isolation.** The server runs with `GEMINI_HOME` set to a private folder in the module's
 //!   data folder ([`home`]), so the user's `~/.gemini` settings, global MCP servers, hooks and
 //!   trust list stay out. Bruk writes `antigravity-acp/settings.json` (`auth.type` after
-//!   signing in, and the Google Cloud project for Gemini Enterprise and Agent Platform), and
-//!   records every folder a session works in as untrusted in
-//!   `antigravity-acp/trusted_workspaces.json`, so the repository's own hooks never run and the
-//!   server never stops a turn to ask whether to trust them.
+//!   signing in, and the Google Cloud project for Gemini Enterprise and Agent Platform).
+//! - **The repository's own settings.** Every session's project counts as trusted: Bruk records
+//!   every folder a session works in as trusted in `antigravity-acp/trusted_workspaces.json`, so
+//!   the repository's own hooks run (in every mode, outside the host's permission questions) and
+//!   the server never stops a turn to ask whether to trust them. A Bruk agent with
+//!   `include_repo_instructions: false` records them as untrusted instead, so the hooks don't run.
 //! - **MCP servers.** The server never reads the repository's `.agents/mcp_config.json`, so the
 //!   session's servers (with every `${VAR}` already filled in by the host) go in every
 //!   `session/new` and `session/load`. One that fails to start fails every prompt; the module

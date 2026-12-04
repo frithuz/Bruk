@@ -180,7 +180,7 @@ that doesn't open in time.
 use factory_acp::{
     client::{AcpAdapter, AcpConnection, ClientOptions, SessionOpen, SessionOptions, merge_json},
     instructions::{self, RepoInstructions},
-    sandbox::claude::ClaudeSandbox,
+    sandbox::{self, claude::ClaudeSandbox},
 };
 
 struct Claude {
@@ -192,12 +192,18 @@ impl AcpAdapter for Claude {
         "Claude"
     }
 
-    // On every session/new, session/load and session/resume: none of the user's or the repo's
-    // settings, hooks or MCP servers, and no auto memory.
+    // On every session/new, session/load and session/resume: the repo's own settings, hooks and
+    // CLAUDE.md when the session includes them, never the user's or the repo's MCP servers, and
+    // no auto memory. Bruk's own settings (ClaudeSandbox::session_meta) win over the repo's.
     fn session_meta(&self, open: &SessionOpen<'_>) -> Map<String, Value> {
+        let sources: &[&str] = if open.request.include_repo_instructions {
+            sandbox::claude::PROJECT_SETTING_SOURCES
+        } else {
+            &[]
+        };
         let mut meta = json!({
             "claudeCode": { "options": {
-                "settingSources": [],
+                "settingSources": sources,
                 "strictMcpConfig": true,
                 "settings": { "autoMemoryEnabled": false },
             } }
@@ -209,7 +215,7 @@ impl AcpAdapter for Claude {
     // Set after every open (the session fails if the agent refuses it), and again before any turn
     // that finds the agent in another mode.
     fn session_mode(&self, request: &SessionStartRequest) -> Option<String> {
-        Some(self.sandbox.session_mode(request.sandbox_mode).to_owned())
+        Some(self.sandbox.mode_for(request).to_owned())
     }
 
     // network_host for the sandbox's per-host requests, escapes_sandbox for unsandboxed commands.
@@ -217,9 +223,15 @@ impl AcpAdapter for Claude {
         self.sandbox.refine_permission(request)
     }
 
-    // settingSources: [] keeps Claude from loading the repo's CLAUDE.md, so Bruk reads it.
+    // Claude loads CLAUDE.md with the repo's settings, so Bruk adds nothing.
     fn repo_instructions(&self) -> RepoInstructions {
-        RepoInstructions::read(instructions::CLAUDE_FILES)
+        RepoInstructions::loaded_when_included(instructions::CLAUDE_FILES)
+    }
+
+    // What of the repo's settings Bruk can't hold the session to: skills and commands that allow
+    // tools while they run.
+    fn repository_settings_warning(&self, request: &SessionStartRequest) -> Option<String> {
+        sandbox::claude::repository_settings_warning(request)
     }
 }
 
@@ -330,21 +342,39 @@ policy sees what it has to decide, and the agent's own sandbox stops the rest:
   `escapes_sandbox`, so the project's sandbox-escape policy decides each command: denied unless
   the project asks.
 
-## Repository instructions
+## The repository's own settings and instructions
 
-The isolation that keeps a repository's settings, hooks and MCP servers away from Claude and Codex
-also keeps out its instructions: `settingSources: []` leaves out `CLAUDE.md`, and the `untrusted`
-workspace leaves out `AGENTS.md`. So when a session includes them
-(`SessionStartRequest::include_repo_instructions`, on by default), the client reads the file and
-adds it to the system prompt after Bruk's own instructions, each in its own tagged block
-(`<bruk_instructions>`, then `<repository_instructions file="CLAUDE.md">`). The adapter's
-`repo_instructions` says which files, from `factory_acp::instructions`:
+Every session treats its project as trusted: when it includes the repository's own settings, hooks
+and instructions (`SessionStartRequest::include_repo_instructions`, on by default), the agent loads
+them itself, `CLAUDE.md` and `AGENTS.md` included, and when it doesn't, the module keeps all of
+them out where it can. Bruk's own rules still win where the repository's settings would loosen a
+session, and what a module can't hold its agent to, a new session says in a warning
+(`AcpAdapter::repository_settings_warning`):
+
+| Agent | Trusted | Left out | Bruk's rules over the repository's |
+|---|---|---|---|
+| Claude | `settingSources: ["project", "local"]` (`sandbox::claude::PROJECT_SETTING_SOURCES`) | `settingSources: []` | `ClaudeSandbox::session_options` turns the repository's allow rules into ask rules (`ProjectSettings::ask_rules`), and `ClaudeSandbox::mode_for` keeps a session whose repository adds working folders out of `acceptEdits`; `--settings` wins over the repository's sandbox settings, and `strictMcpConfig` keeps its `.mcp.json` out. Skills and commands with `allowed-tools` are warned about (`sandbox::claude::repository_settings_warning`) |
+| Codex | each folder `trusted` in the private `config.toml`, `features.hooks = true` in `CODEX_CONFIG` | `untrusted`, `features.hooks = false`, `project_doc_max_bytes = 0` | `sandbox::codex::session_config` pins `approvals_reviewer = "user"` and `sandbox_workspace_write` (no network, no extra writable roots) in `CODEX_CONFIG`, which wins over the repository's `.codex/config.toml`; the mode set after every open replaces its `sandbox_mode` and `approval_policy`; its MCP servers are turned off (`enabled = false`). Its rules are warned about. `codex-acp` trusts a session's folders itself, so a session left out may still load the repository's config |
+| Antigravity | each folder in `trusted` of `trusted_workspaces.json` | in `untrusted` | Trust only decides whether the repository's hooks run; the mode, MCP servers and tool lists come from Bruk as before |
+
+Hooks run in every mode, read-only included, outside the agent's sandbox and the host's permission
+questions.
+
+None of the built-in agents needs Bruk to add the repository's instruction file to the system
+prompt. An agent that can't load it itself can have the client read it: when a session includes
+them, the client reads the file and adds it to the system prompt after Bruk's own instructions,
+each in its own tagged block (`<bruk_instructions>`, then
+`<repository_instructions file="CLAUDE.md">`). The adapter's `repo_instructions` says how its
+agent gets them, from `factory_acp::instructions`:
 
 | Agent | `repo_instructions` |
 |---|---|
-| Claude | `RepoInstructions::read(CLAUDE_FILES)`: `CLAUDE.md`, else `.claude/CLAUDE.md` |
-| Codex | `RepoInstructions::read(CODEX_FILES)`: `AGENTS.override.md`, else `AGENTS.md` |
+| Claude | `RepoInstructions::loaded_when_included(CLAUDE_FILES)`: Claude Code loads them with the repository's settings |
+| Codex | `RepoInstructions::loaded_when_included(CODEX_FILES)`: Codex loads them in a trusted folder |
 | Antigravity | `RepoInstructions::loaded_by_agent(ANTIGRAVITY_FILES)`: its server loads `GEMINI.md` and `AGENTS.md` from the workspace itself, and nothing turns that off |
+| Another agent | `RepoInstructions::read(files)`: the client reads the first of `files` that the working directory has |
+
+What `RepoInstructions::read` reads:
 
 - Only the first of the files that the working directory has is read, and only from the working
   directory: not its parent folders, the home folder or the agent's config folder. Settings files

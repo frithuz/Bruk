@@ -171,8 +171,9 @@ pub struct SessionStartRequest {
     /// The Bruk agent's instructions, sent ahead of the first prompt.
     #[serde(default)]
     pub system_instructions: Option<String>,
-    /// Let the agent load the repository's own instructions (`AGENTS.md`, `CLAUDE.md`). On by
-    /// default.
+    /// Let the agent load the repository's own settings, hooks and instructions (`AGENTS.md`,
+    /// `CLAUDE.md`), treating its project as trusted. On by default; `false` keeps them out where
+    /// the agent can be kept from them.
     #[serde(default = "default_true")]
     pub include_repo_instructions: bool,
     #[serde(default)]

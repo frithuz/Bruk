@@ -44,8 +44,8 @@ aren't available.
   secrets. A read-only subagent on Antigravity works in a throwaway copy of that working
   directory instead (see [Read-only subagents on Antigravity](#read-only-subagents-on-antigravity)).
 - **Its own definition:** its instructions and skills, its `mcp:` list (chosen as a step's are),
-  whether it reads the repository's `CLAUDE.md` or `AGENTS.md` (Antigravity reads `AGENTS.md`
-  and `GEMINI.md` itself either way), and its effort.
+  whether it loads the repository's own settings, hooks and `CLAUDE.md` or `AGENTS.md`
+  (Antigravity reads `AGENTS.md` and `GEMINI.md` itself either way), and its effort.
 - **Its own tool lists,** `tools.allow` and `tools.deny`, not those of the agent that starts it.
   Bruk holds it to them as it holds a step's agent, whichever agent it runs on.
 - **Its model** when the agent offers it, by value or name. One that asks for none, or for

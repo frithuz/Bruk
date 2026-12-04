@@ -37,12 +37,27 @@ working.
 
 ## Sessions
 
-Bruk's private Codex config marks every folder a session works in as untrusted and turns Codex's
-hooks, apps and plugins off, so the repository's hooks don't run. Bruk adds
-the repository's `AGENTS.override.md` (or `AGENTS.md`) to the system prompt itself, unless the
-step's or chat's Bruk agent leaves it out. Each session runs in Codex's `read-only`,
-`workspace-write` or `agent-full-access` mode, as the step's or chat's sandbox mode says, never
-`agent` (Auto review).
+Bruk's private Codex config marks every folder a session works in as trusted and turns Codex's
+apps and plugins off, so Codex loads the repository's own `.codex` config, hooks, rules and
+`AGENTS.override.md` (or `AGENTS.md`), as it would in your checkout. Each session runs in Codex's
+`read-only`, `workspace-write` or `agent-full-access` mode, as the step's or chat's sandbox mode
+says, never `agent` (Auto review).
+
+Bruk's settings win where the repository's config would loosen a session: its `sandbox_mode` and
+`approval_policy` don't replace the session's mode, which is set once the session opens; its
+`approvals_reviewer` can't hand Codex's requests to a reviewer model; and its
+`sandbox_workspace_write` can't open the network or other folders to the sandbox (see
+[Sandbox](#sandbox)). The MCP servers in the repository's `.codex/config.toml` are turned off: the
+session gets the project's [MCP servers](mcp-servers.md) from Bruk.
+
+What can't be held: the repository's hooks run in every mode, read-only included, outside Codex's
+sandbox and without asking Bruk; and its rules (`.codex/rules`) can let Codex run commands
+outside its sandbox without asking Bruk, which a session whose repository has them says.
+
+A step or chat whose Bruk agent sets `include_repo_instructions: false` lists its folders as
+untrusted, turns hooks off and reads no `AGENTS.md`. Codex's ACP adapter trusts a session's
+folders itself, though, so the repository's other `.codex` settings and rules may still load,
+held to Bruk's rules as above.
 
 Codex can be steered: a message sent while it replies reaches the running turn.
 

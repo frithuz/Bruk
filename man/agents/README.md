@@ -79,17 +79,29 @@ and says so in a warning.
   `~/.gemini`) never reach a run or a chat. Claude's login is its own, apart from Claude Code's;
   Antigravity's is apart from the `agy` CLI's, though shared with other apps that run the same
   ACP server.
-- **Repository instructions.** Bruk reads the repository's instructions itself and adds them to
-  the agent's system prompt, unless the step's or chat's Bruk agent leaves them out
-  (`include_repo_instructions`, see [Definitions](../projects/definitions.md#agents)): `CLAUDE.md`
-  (else `.claude/CLAUDE.md`) for Claude, `AGENTS.override.md` (else `AGENTS.md`) for Codex. It
-  reads them only from the working directory, follows no link leading out of it, takes at most
-  32 KiB, and says so in the transcript when it cuts a file. Antigravity reads the repository's
-  `AGENTS.md` and `GEMINI.md` itself, whatever the Bruk agent says; a session set to leave them out
-  says it has them anyway.
+- **The repository's own settings.** Every session treats its project as trusted, so the agent
+  loads the repository's own settings, hooks and instructions as it would in your own checkout:
+  Claude its `.claude` settings, hooks, skills, commands and `CLAUDE.md`; Codex its `.codex`
+  config, hooks, rules and `AGENTS.md`; Antigravity its hooks, `AGENTS.md` and `GEMINI.md`. Bruk
+  adds no instructions of its own from the repository, so none appear twice. A Bruk agent with
+  `include_repo_instructions: false` (see [Definitions](../projects/definitions.md#agents)) keeps
+  all of that out on Claude and Codex. Antigravity reads `AGENTS.md` and `GEMINI.md` whatever
+  the Bruk agent says, and a session set to leave them out says it has them anyway; its hooks stay
+  out.
+- **Bruk's rules still win.** The step's or chat's sandbox mode, tool lists, network policy, model
+  and effort, and the MCP servers Bruk gives the session, hold whatever the repository's settings
+  say: a Claude allow rule in the repository still asks Bruk first, and a Codex `sandbox_mode`,
+  `approval_policy` or `network_access` in it doesn't replace the session's. Each agent's page
+  says how, and what can't be held.
+- **Hooks run in every mode,** read-only included. They are the repository's own code: they run
+  outside the agent's sandbox and Bruk's permission questions, and can do whatever your account
+  can. Leave the repository out (`include_repo_instructions: false`) for an agent that mustn't run
+  them.
 - **MCP servers** come only from the repository's MCP file, as the agent's tool lists and `mcp:`
   lists allow, and every agent gets them in its session the same way (see
-  [MCP servers](mcp-servers.md)). A step or chat whose agent declares subagents also gets Bruk's own
+  [MCP servers](mcp-servers.md)): Bruk passes them itself, so no agent starts one from the
+  repository's own files (Claude's `.mcp.json`, Codex's `.codex/config.toml`), and none starts
+  twice. A step or chat whose agent declares subagents also gets Bruk's own
   server, `bruk` (see [Subagents](subagents.md)).
 - **Environment.** The project's variables and its "Agent and steps" secrets are in the agent's
   environment, and so is an SSH agent socket: the project's own `SSH_AUTH_SOCK`, else the one set

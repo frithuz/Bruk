@@ -1,4 +1,10 @@
 //! Codex over ACP, installed from the registry and run inside Bruk's private Codex home.
+//!
+//! Every folder a session works in is trusted, so Codex loads the repository's own `.codex`
+//! config, hooks, rules and `AGENTS.md`, with Bruk's rules over them and the repository's MCP
+//! servers turned off (`home`, [`factory_acp::sandbox::codex`]). A Bruk agent with
+//! `include_repo_instructions: false` leaves the folders untrusted and turns hooks and
+//! `AGENTS.md` off.
 mod adapter;
 mod agent;
 mod home;

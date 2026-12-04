@@ -32,7 +32,8 @@ session through the module host, which closes it when the reply ends: a new one 
 first message, and the chat's own session reopened without replaying it after that (with the chat's
 model, effort and access applied again), so the agent keeps the whole conversation. Turns get the
 same context as workflow steps: the chat's agent instructions and the skills it declares, the
-repository's `CLAUDE.md` or `AGENTS.md` (unless the agent leaves them out), the project's variables
+repository's own settings, hooks and `CLAUDE.md` or `AGENTS.md` (unless the agent leaves them out;
+see [What an agent sees](../agents/README.md#what-an-agent-sees)), the project's variables
 and "Agent and steps" secrets, and the servers in the repository's MCP file that the chat's agent
 allows: only those its `mcp:` list names when it names any, and not those its tool lists rule out
 (a server the list names counts as allowed, though a deny rule still keeps it out, and the chat

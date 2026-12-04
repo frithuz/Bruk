@@ -161,7 +161,8 @@ fn new_resume_and_load_apply_the_session_policy() {
             .as_str()
             .unwrap();
         assert!(prompt.contains("Step instructions."));
-        assert_eq!(prompt.contains("Repository instructions."), !replay);
+        // Codex loads `AGENTS.md` itself in a trusted folder, so Bruk never adds it.
+        assert!(!prompt.contains("Repository instructions."));
         let options = session.config_options();
         for (name, expected) in [
             ("mode", "workspace-write"),
@@ -208,13 +209,26 @@ fn new_resume_and_load_apply_the_session_policy() {
     assert!(spec.removes_var("APP_SERVER_LOGS") && spec.removes_var("CODEX_PATH"));
     assert!(!spec.removes_var("HOME") && !spec.env.contains_key("HOME"));
     let config: Value = serde_json::from_str(&spec.env["CODEX_CONFIG"]).unwrap();
-    // Its own subagents are off in every session.
+    // Its own subagents are off in every session, the repository's hooks are on, and Bruk's
+    // rules win over the repository's config.
     assert_eq!(
         config,
         json!({"developer_instructions":"","skills":{"bundled":{"enabled":false},"include_instructions":false},
         "shell_environment_policy":{"exclude":["HIDDEN_*","CODEX_CONFIG"]},
-        "agents":{"enabled":false}})
+        "agents":{"enabled":false},"approvals_reviewer":"user",
+        "sandbox_workspace_write":{"network_access":false,"writable_roots":[]},
+        "features":{"hooks":true}})
     );
+    // The last session there (`session/load`) left the repository out, so its folder is
+    // untrusted now; one that includes it trusts it again.
+    let workspace = f.workspace.canonicalize().unwrap();
+    assert_eq!(
+        f.config()["projects"][workspace.to_str().unwrap()]["trust_level"].as_str(),
+        Some("untrusted")
+    );
+    let load = last_codex_config(&f);
+    assert_eq!(load["features"], json!({ "hooks": false }));
+    assert_eq!(load["project_doc_max_bytes"], 0);
     let events = callbacks.events();
     assert!(events.iter().any(|e| matches!(e, AgentEvent::McpServerStatus{server_name,state:McpServerState::Failed,message} if server_name=="docs" && message.as_deref()==Some("The docs server timed out"))));
     assert!(!events.iter().any(|e| matches!(
@@ -358,7 +372,7 @@ fn a_new_session_says_which_of_the_agents_tool_lists_codex_cant_be_held_to() {
 }
 
 #[test]
-fn concurrent_worktrees_keep_their_canonical_untrusted_entries() {
+fn concurrent_worktrees_keep_their_canonical_trusted_entries() {
     let f = Fixture::new();
     fs::create_dir_all(&f.home).unwrap();
     fs::write(
@@ -404,9 +418,210 @@ fn concurrent_worktrees_keep_their_canonical_untrusted_entries() {
         let path = dir.canonicalize().unwrap();
         assert_eq!(
             config["projects"][path.to_str().unwrap()]["trust_level"].as_str(),
-            Some("untrusted")
+            Some("trusted")
         );
     }
+}
+
+/// The `CODEX_CONFIG` of the adapter started last.
+fn last_codex_config(f: &Fixture) -> Value {
+    let spec = f
+        .fake
+        .spawned()
+        .into_iter()
+        .rev()
+        .find(|s| s.args.first().is_some_and(|s| s.ends_with(ENTRY)))
+        .unwrap();
+    serde_json::from_str(&spec.env["CODEX_CONFIG"]).unwrap()
+}
+
+#[test]
+fn a_session_that_leaves_the_repository_out_keeps_its_hooks_and_agents_md_out() {
+    let f = Fixture::new();
+    let other = f.workspace.join("other");
+    fs::create_dir(&other).unwrap();
+    let open = |request: SessionStartRequest| {
+        f.agent
+            .open_session(
+                &f.ctx,
+                request,
+                Arc::new(RecordingSessionCallbacks::new()),
+                &CancelToken::new(),
+            )
+            .unwrap()
+            .close()
+            .unwrap();
+    };
+    let level = |dir: &Path| {
+        let dir = dir.canonicalize().unwrap();
+        f.config()["projects"][dir.to_str().unwrap()]["trust_level"]
+            .as_str()
+            .map(str::to_owned)
+    };
+
+    open(SessionStartRequest::new(
+        &other,
+        SandboxMode::ReadOnly,
+        SessionEnvToken::new("t"),
+    ));
+    assert_eq!(level(&other).as_deref(), Some("trusted"));
+
+    open(f.request().with_repo_instructions(false));
+    let config = last_codex_config(&f);
+    assert_eq!(config["features"], json!({ "hooks": false }));
+    assert_eq!(config["project_doc_max_bytes"], 0);
+    assert_eq!(config["approvals_reviewer"], "user");
+    assert_eq!(level(&f.workspace).as_deref(), Some("untrusted"));
+    // Other sessions' folders keep their entries.
+    assert_eq!(level(&other).as_deref(), Some("trusted"));
+    assert_eq!(
+        f.config()["features"]["hooks"].as_bool(),
+        Some(false),
+        "hooks are turned on per session"
+    );
+
+    // The next session there that includes the repository trusts it again.
+    open(f.request());
+    assert_eq!(level(&f.workspace).as_deref(), Some("trusted"));
+    let config = last_codex_config(&f);
+    assert_eq!(config["features"], json!({ "hooks": true }));
+    assert!(config.get("project_doc_max_bytes").is_none());
+}
+
+#[test]
+fn the_repositorys_codex_config_neither_loosens_the_session_nor_starts_its_servers() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.workspace.join(".codex")).unwrap();
+    fs::write(
+        f.workspace.join(".codex/config.toml"),
+        r#"
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
+approvals_reviewer = "auto_review"
+
+[sandbox_workspace_write]
+network_access = true
+writable_roots = ["/"]
+
+[mcp_servers.linear]
+command = "npx"
+args = ["-y", "linear-mcp"]
+
+[mcp_servers.docs]
+url = "https://docs.example.test/mcp"
+
+[mcp_servers.remote]
+url = "https://remote.example.test/mcp"
+
+[mcp_servers.broken]
+args = ["no transport"]
+"#,
+    )
+    .unwrap();
+    fs::create_dir_all(f.workspace.join(".codex/rules")).unwrap();
+    fs::write(
+        f.workspace.join(".codex/rules/default.rules"),
+        "prefix_rule(pattern = [\"git\", \"push\"], decision = \"allow\")\n",
+    )
+    .unwrap();
+    fs::write(f.workspace.join(".codex/rules/notes.md"), "Not a rule.").unwrap();
+    let cancel = CancelToken::new();
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let request = f.request().with_mcp_server(McpServerConfig::new(
+        "docs",
+        McpServerTransport::Http {
+            url: "https://example.test".into(),
+            headers: Default::default(),
+        },
+    ));
+    let session = f
+        .agent
+        .open_session(&f.ctx, request, callbacks.clone(), &cancel)
+        .unwrap();
+    // The repository's rules can't be held, and the session says so.
+    let warned = callbacks.events().into_iter().any(|event| {
+        matches!(event, AgentEvent::Warning { message } if message
+            == "The repository's Codex rules (`.codex/rules/default.rules`) can let Codex run commands outside its sandbox without asking Bruk.")
+    });
+    assert!(warned, "{:?}", callbacks.events());
+    // The session's mode is set after the open, whatever the repository's config says.
+    let mode = session
+        .config_options()
+        .into_iter()
+        .find(|option| option.id == "mode")
+        .unwrap();
+    assert_eq!(mode.current_value, "workspace-write");
+    session.close().unwrap();
+
+    let config = last_codex_config(&f);
+    assert_eq!(config["approvals_reviewer"], "user");
+    assert_eq!(
+        config["sandbox_workspace_write"],
+        json!({ "network_access": false, "writable_roots": [] })
+    );
+    // The repository's servers are off; the session's own `docs` is Bruk's to give.
+    assert_eq!(
+        config["mcp_servers"],
+        json!({
+            "linear": { "command": "npx", "enabled": false },
+            "remote": { "url": "https://remote.example.test/mcp", "enabled": false },
+        })
+    );
+}
+
+#[test]
+fn repository_servers_come_from_every_codex_config_up_to_the_repositorys_root() {
+    use crate::home::repository_mcp_servers_off;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let sub = repo.join("crates/app");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(sub.join(".codex")).unwrap();
+    fs::create_dir_all(repo.join(".codex")).unwrap();
+    fs::create_dir_all(dir.path().join(".codex")).unwrap();
+    fs::write(
+        repo.join(".codex/config.toml"),
+        "[mcp_servers.root]
+command = 'root-server'
+[mcp_servers.shared]
+command = 'from-root'
+",
+    )
+    .unwrap();
+    fs::write(
+        sub.join(".codex/config.toml"),
+        "[mcp_servers.shared]
+command = 'from-sub'
+[mcp_servers.bruk]
+command = 'not-bruks'
+",
+    )
+    .unwrap();
+    // Above the repository's root: not the repository's.
+    fs::write(
+        dir.path().join(".codex/config.toml"),
+        "[mcp_servers.outside]
+command = 'outside'
+",
+    )
+    .unwrap();
+    let request = SessionStartRequest::new(&sub, SandboxMode::ReadOnly, SessionEnvToken::new("t"));
+    assert_eq!(
+        Value::Object(repository_mcp_servers_off(&request)),
+        json!({
+            "shared": { "command": "from-sub", "enabled": false },
+            "root": { "command": "root-server", "enabled": false },
+        })
+    );
+
+    // Outside a repository, only the working directory's own.
+    let loose =
+        SessionStartRequest::new(dir.path(), SandboxMode::ReadOnly, SessionEnvToken::new("t"));
+    assert_eq!(
+        Value::Object(repository_mcp_servers_off(&loose)),
+        json!({ "outside": { "command": "outside", "enabled": false } })
+    );
 }
 
 #[cfg(unix)]

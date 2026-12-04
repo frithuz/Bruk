@@ -11,7 +11,10 @@
 //! - **`antigravity-acp/trusted_workspaces.json`** (`{"trusted": [...], "untrusted": [...]}`,
 //!   canonical paths) decides whether a workspace's own hooks run. One it doesn't list is
 //!   "unknown", and a session there stops to ask whether to trust it. Bruk lists every folder a
-//!   session works in as untrusted, and trusts none, so a repository's hooks never run.
+//!   session works in (its working directory, the project's own checkout and its extra folders)
+//!   as trusted, so the repository's hooks run, or as untrusted when the session leaves the
+//!   repository's settings out ([`SessionStartRequest::include_repo_instructions`]). The last
+//!   session to open in a folder decides its entry; other folders keep theirs.
 //! - **The environment** sets `GEMINI_HOME` (the process doesn't start if the host would
 //!   override it) and never has `AGY_ACP_DISABLE_WORKSPACE_TRUST` (which trusts every
 //!   workspace), `ANTIGRAVITY_HARNESS_PATH` (which swaps in another harness) or
@@ -21,6 +24,8 @@
 //! Every change to these files happens under a lock on `.bruk.lock` in the folder, read and
 //! written whole and replaced in one step, so sessions opening at the same time keep each
 //! other's entries.
+//!
+//! [`SessionStartRequest::include_repo_instructions`]: factory_module_api::agent::SessionStartRequest::include_repo_instructions
 
 use std::{
     fs::{self, File},
@@ -176,14 +181,22 @@ impl HomeLock<'_> {
         })
     }
 
-    /// Lists `dir` (canonical) as untrusted, along with every folder listed before, and trusts
-    /// none.
-    pub(crate) fn distrust(&self, dir: &Path) -> Result<(), ModuleError> {
-        let real = dir.canonicalize().map_err(io_error)?;
-        let real = real
-            .to_str()
-            .ok_or_else(|| ModuleError::other("Antigravity needs a UTF-8 workspace path"))?
-            .to_owned();
+    /// Lists `dirs` (canonical) as trusted, or as untrusted when `trusted` is false, and keeps
+    /// every other folder's entry. A folder listed both ways counts as untrusted.
+    pub(crate) fn set_trust<'p>(
+        &self,
+        dirs: impl IntoIterator<Item = &'p Path>,
+        trusted: bool,
+    ) -> Result<(), ModuleError> {
+        let mut real = Vec::new();
+        for dir in dirs {
+            let canonical = dir.canonicalize().map_err(io_error)?;
+            let canonical = canonical
+                .to_str()
+                .ok_or_else(|| ModuleError::other("Antigravity needs a UTF-8 workspace path"))?
+                .to_owned();
+            real.push(canonical);
+        }
         let path = self.home.trust_path();
         let current = read_object(&path);
         let listed = |key: &str| -> Vec<String> {
@@ -200,11 +213,19 @@ impl HomeLock<'_> {
                 .unwrap_or_default()
         };
         let mut untrusted = listed("untrusted");
-        untrusted.extend(listed("trusted"));
-        untrusted.push(real);
-        untrusted.sort();
-        untrusted.dedup();
-        let wanted = json!({ "trusted": [], "untrusted": untrusted });
+        untrusted.retain(|dir| !real.contains(dir));
+        let mut trusted_dirs = listed("trusted");
+        trusted_dirs.retain(|dir| !real.contains(dir) && !untrusted.contains(dir));
+        if trusted {
+            trusted_dirs.extend(real);
+        } else {
+            untrusted.extend(real);
+        }
+        for list in [&mut trusted_dirs, &mut untrusted] {
+            list.sort();
+            list.dedup();
+        }
+        let wanted = json!({ "trusted": trusted_dirs, "untrusted": untrusted });
         if Value::Object(current) == wanted {
             return Ok(());
         }

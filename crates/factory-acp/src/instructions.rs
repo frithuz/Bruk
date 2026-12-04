@@ -1,12 +1,16 @@
-//! The repository's own instructions (`CLAUDE.md`, `AGENTS.md`), for agents whose isolation
-//! keeps them from loading the files themselves.
+//! The repository's own instructions (`CLAUDE.md`, `AGENTS.md`), and who loads them.
 //!
-//! Bruk keeps a repository's settings, hooks and MCP servers away from Claude and Codex: Claude's
-//! sessions pass `settingSources: []`, and Codex's config marks the workspace `untrusted`. Both
-//! also stop the agent from loading the repository's instruction file. So when a session includes
-//! the repository's instructions ([`SessionStartRequest::include_repo_instructions`], on by
-//! default), the client reads the file itself and adds it to the session's system prompt after
-//! Bruk's own instructions, each in its own tagged block:
+//! Bruk treats every session's project as trusted: a session that includes the repository's own
+//! settings, hooks and instructions ([`SessionStartRequest::include_repo_instructions`], on by
+//! default) lets Claude and Codex load them themselves, `CLAUDE.md` and `AGENTS.md` included, and
+//! one that leaves them out keeps all of them out (Claude's `settingSources`, Codex's trust and
+//! hooks; see [`crate::sandbox`]). Antigravity loads its instruction files whatever the session
+//! says. So Bruk adds none of them to the system prompt, where they would appear twice.
+//!
+//! An agent that can't load its instruction file itself can have the client read it instead
+//! ([`RepoInstructions::Read`]): when a session includes the repository's instructions, the
+//! client reads the file and adds it to the session's system prompt after Bruk's own
+//! instructions, each in its own tagged block:
 //!
 //! ```text
 //! <bruk_instructions>
@@ -28,11 +32,12 @@
 //!
 //! | Agent | [`RepoInstructions`] | Files |
 //! |---|---|---|
-//! | Claude | [`RepoInstructions::read`] | [`CLAUDE_FILES`]: `CLAUDE.md`, else `.claude/CLAUDE.md` |
-//! | Codex | [`RepoInstructions::read`] | [`CODEX_FILES`]: `AGENTS.override.md`, else `AGENTS.md` |
+//! | Claude | [`RepoInstructions::loaded_when_included`] | [`CLAUDE_FILES`]: Claude Code loads them with the repository's `project` and `local` settings |
+//! | Codex | [`RepoInstructions::loaded_when_included`] | [`CODEX_FILES`]: Codex loads them in a trusted folder, and `project_doc_max_bytes = 0` keeps them out |
 //! | Antigravity | [`RepoInstructions::loaded_by_agent`] | [`ANTIGRAVITY_FILES`]: its server always loads `GEMINI.md` and `AGENTS.md` from the workspace itself |
 //!
-//! Reading ([`read_repo_instructions`]) only takes what the adapter names, from where it should:
+//! Reading ([`read_repo_instructions`], for [`RepoInstructions::Read`]) only takes what the
+//! adapter names, from where it should:
 //!
 //! - The first of the adapter's files that the working directory has, and only there: not its
 //!   parent folders, the home folder or the agent's config folder. Nothing else is read, so the
@@ -62,8 +67,8 @@ use factory_module_api::agent::SessionStartRequest;
 /// `project_doc_max_bytes` default.
 pub const DEFAULT_MAX_BYTES: usize = 32 * 1024;
 
-/// Where Claude Code looks for a repository's instructions: `CLAUDE.md`, else
-/// `.claude/CLAUDE.md`.
+/// Where Claude Code looks for a repository's instructions in the working directory:
+/// `CLAUDE.md`, else `.claude/CLAUDE.md`.
 pub const CLAUDE_FILES: &[&str] = &["CLAUDE.md", ".claude/CLAUDE.md"];
 
 /// Where Codex looks for a repository's instructions: `AGENTS.override.md`, else `AGENTS.md`.
@@ -91,6 +96,10 @@ pub enum RepoInstructions {
     /// The agent loads `files` itself and can't be stopped. Nothing is added, and a session that
     /// leaves the repository's instructions out gets a warning that it has them anyway.
     LoadedByAgent { files: Vec<String> },
+    /// The agent loads `files` itself, with the repository's settings and hooks, in a session
+    /// that includes the repository's instructions, and its module keeps all of them out of one
+    /// that doesn't (Claude's `settingSources`, Codex's trust). Nothing is added either way.
+    LoadedWhenIncluded { files: Vec<String> },
 }
 
 impl RepoInstructions {
@@ -116,6 +125,21 @@ impl RepoInstructions {
         S: AsRef<str>,
     {
         Self::LoadedByAgent {
+            files: files
+                .into_iter()
+                .map(|file| file.as_ref().to_owned())
+                .collect(),
+        }
+    }
+
+    /// The agent loads `files` by itself in a session that includes them, and its module keeps
+    /// them out of one that doesn't.
+    pub fn loaded_when_included<I, S>(files: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Self::LoadedWhenIncluded {
             files: files
                 .into_iter()
                 .map(|file| file.as_ref().to_owned())
@@ -373,6 +397,7 @@ pub(crate) fn session_system_prompt(
             );
             (system_prompt(bruk, None), vec![warning])
         }
+        // The agent loads them itself, or its module keeps them out, or Bruk doesn't manage them.
         _ => (system_prompt(bruk, None), Vec::new()),
     }
 }
@@ -675,6 +700,16 @@ mod tests {
             session_system_prompt(&RepoInstructions::Unmanaged, &with, "Agent"),
             (Some("Be brief.".to_owned()), Vec::new())
         );
+
+        // An agent that loads them itself in a trusted session, and is kept from them otherwise:
+        // nothing added, and nothing to warn about either way.
+        let trusted = RepoInstructions::loaded_when_included(CLAUDE_FILES);
+        for request in [&with, &without] {
+            assert_eq!(
+                session_system_prompt(&trusted, request, "Claude"),
+                (Some("Be brief.".to_owned()), Vec::new())
+            );
+        }
 
         // An agent that loads them itself: nothing added, and a warning when they're unwanted.
         let antigravity = RepoInstructions::loaded_by_agent(ANTIGRAVITY_FILES);

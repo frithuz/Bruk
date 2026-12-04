@@ -15,10 +15,26 @@
 //! - The command sandbox asks before a command first reaches a host (`SandboxNetworkAccess`, an
 //!   `other` tool call with the host in its input), which becomes
 //!   [`PermissionRequest::network_host`].
+//! - A session that includes the repository's own settings
+//!   ([`SessionStartRequest::include_repo_instructions`], on by default) loads its `project` and
+//!   `local` settings ([`PROJECT_SETTING_SOURCES`]), with their hooks, commands, skills and
+//!   `CLAUDE.md`. Bruk's own settings go in `--settings`, which wins over both where they set the
+//!   same thing, and hold the session to Bruk's rules where the repository's would loosen them
+//!   ([`ProjectSettings`]): the repository's allow rules come back as ask rules, which win over
+//!   allow rules, so a tool they cover still asks and the host decides; a repository that adds
+//!   working folders keeps the session out of `acceptEdits`, which would edit files there without
+//!   asking; and with `allowUnsandboxedCommands: false` in `--settings`, Claude Code leaves out
+//!   the repository's sandbox allowances (`network.allowedDomains`, `excludedCommands`,
+//!   `filesystem.allowWrite`), as the settings schema of the Claude Code that
+//!   `claude-agent-acp` 0.114.0 ships says. The repository's MCP servers stay out (`strictMcpConfig`). Its
+//!   hooks, and the `allowed-tools` of its skills and commands, can't be held: they are the
+//!   repository's own, and run or allow tools without asking Bruk.
+
+use std::{fs, io::Read, path::Path};
 
 use factory_module_api::agent::{
     BRUK_MCP_SERVER, PermissionRequest, SandboxMode, SessionStartRequest, ToolKind, ToolPolicy,
-    ToolRule,
+    ToolRule, is_mcp_tool_of,
 };
 use serde_json::{Map, Value, json};
 
@@ -41,6 +57,222 @@ pub const OWN_SUBAGENT_TOOLS: &[&str] = &["Agent", "Workflow", "ListAgents", "Se
 
 /// The file in Claude's config folder (`CLAUDE_CONFIG_DIR`) that [`config_settings`] goes in.
 pub const CONFIG_SETTINGS_FILE: &str = "settings.json";
+
+/// The `settingSources` of a session that includes the repository's own settings: the
+/// repository's shared settings (`project`, which also loads its `CLAUDE.md`, hooks, commands and
+/// skills) and the local ones beside them (`local`). Never `user`, which would be the config
+/// folder's: that folder is Bruk's own, and its `settings.json` applies whatever the sources say.
+/// A session that leaves the repository's settings out has none.
+pub const PROJECT_SETTING_SOURCES: &[&str] = &["project", "local"];
+
+/// The settings files [`PROJECT_SETTING_SOURCES`] load, relative to the working directory.
+pub const PROJECT_SETTINGS_FILES: &[&str] =
+    &[".claude/settings.json", ".claude/settings.local.json"];
+
+/// The largest repository settings file Bruk reads: 1 MiB.
+const MAX_PROJECT_SETTINGS_BYTES: u64 = 1024 * 1024;
+
+/// What of the repository's own Claude settings would loosen a session that loads them, from
+/// [`PROJECT_SETTINGS_FILES`] in its working directory. [`ClaudeSandbox::session_options`] turns
+/// [`allow`](Self::allow) into ask rules, and [`ClaudeSandbox::mode_for`] keeps a session whose
+/// repository adds working folders out of `acceptEdits`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProjectSettings {
+    /// `permissions.allow`: rules that let a tool run without asking, in the order written.
+    pub allow: Vec<String>,
+    /// `permissions.additionalDirectories`: folders that count as working directories too.
+    pub additional_directories: Vec<String>,
+}
+
+impl ProjectSettings {
+    /// The repository's settings a session loads: those in its working directory when it includes
+    /// them ([`SessionStartRequest::include_repo_instructions`]), none otherwise.
+    pub fn for_session(request: &SessionStartRequest) -> Self {
+        if request.include_repo_instructions {
+            Self::read(&request.working_dir)
+        } else {
+            Self::default()
+        }
+    }
+
+    /// Reads [`PROJECT_SETTINGS_FILES`] in `working_dir`. A file that isn't there, isn't a regular
+    /// file, is over 1 MiB or isn't a JSON object adds nothing.
+    pub fn read(working_dir: &Path) -> Self {
+        let mut settings = Self::default();
+        for name in PROJECT_SETTINGS_FILES {
+            let Some(Value::Object(file)) = read_settings_file(&working_dir.join(name)) else {
+                continue;
+            };
+            let permissions = file.get("permissions");
+            let strings = |key: &str| -> Vec<String> {
+                permissions
+                    .and_then(|permissions| permissions.get(key))
+                    .and_then(Value::as_array)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            for rule in strings("allow") {
+                if !settings.allow.contains(&rule) {
+                    settings.allow.push(rule);
+                }
+            }
+            for dir in strings("additionalDirectories") {
+                if !settings.additional_directories.contains(&dir) {
+                    settings.additional_directories.push(dir);
+                }
+            }
+        }
+        settings
+    }
+
+    /// The ask rules that hold `request` to Bruk's permission check: every allow rule, but those
+    /// only about Bruk's own MCP server when the session has it, whose calls never ask anyway.
+    pub fn ask_rules(&self, request: &SessionStartRequest) -> Vec<String> {
+        let bruk = request.bruk_mcp_server.is_some();
+        self.allow
+            .iter()
+            .filter(|rule| {
+                !(bruk
+                    && ToolRule::parse(rule).is_some_and(|rule| {
+                        rule.tool() == format!("mcp__{BRUK_MCP_SERVER}")
+                            || is_mcp_tool_of(rule.tool(), BRUK_MCP_SERVER)
+                    }))
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// Where the repository keeps its Claude skills (`<name>/SKILL.md`) and commands (`**/*.md`),
+/// relative to the working directory.
+const SKILLS_DIR: &str = ".claude/skills";
+const COMMANDS_DIR: &str = ".claude/commands";
+/// How deep Bruk looks for commands, and how many skill and command files it looks at.
+const MAX_COMMAND_DEPTH: usize = 4;
+const MAX_CUSTOMIZATION_FILES: usize = 500;
+/// How much of a skill or command file Bruk reads for its front matter.
+const MAX_FRONT_MATTER_BYTES: u64 = 64 * 1024;
+
+/// The repository's skills and commands that let Claude use tools without asking while they run
+/// (`allowed-tools` in their front matter), relative to `working_dir` and sorted. Nothing Bruk
+/// sets can take that back, short of denying the tools.
+pub fn tool_allowing_files(working_dir: &Path) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Ok(skills) = fs::read_dir(working_dir.join(SKILLS_DIR)) {
+        for skill in skills.flatten() {
+            if skill.file_type().is_ok_and(|kind| kind.is_dir()) {
+                candidates.push(skill.path().join("SKILL.md"));
+            }
+        }
+    }
+    collect_commands(&working_dir.join(COMMANDS_DIR), 0, &mut candidates);
+    candidates.truncate(MAX_CUSTOMIZATION_FILES);
+    let mut found: Vec<String> = candidates
+        .into_iter()
+        .filter(|path| allows_tools(path))
+        .filter_map(|path| {
+            path.strip_prefix(working_dir)
+                .ok()
+                .map(|relative| relative.display().to_string())
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn collect_commands(dir: &Path, depth: usize, found: &mut Vec<std::path::PathBuf>) {
+    if depth > MAX_COMMAND_DEPTH || found.len() >= MAX_CUSTOMIZATION_FILES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => collect_commands(&path, depth + 1, found),
+            Ok(_) if path.extension().is_some_and(|ext| ext == "md") => found.push(path),
+            _ => {}
+        }
+    }
+}
+
+/// Whether a skill or command file's front matter has `allowed-tools`. Only regular files are
+/// opened, so a named pipe can't block the session from opening.
+fn allows_tools(path: &Path) -> bool {
+    if !fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let mut text = String::new();
+    let read = fs::File::open(path)
+        .and_then(|file| file.take(MAX_FRONT_MATTER_BYTES).read_to_string(&mut text));
+    if read.is_err() {
+        return false;
+    }
+    let mut lines = text.lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return false;
+    }
+    lines
+        .take_while(|line| line.trim_end() != "---")
+        .any(|line| line.trim_start().starts_with("allowed-tools:"))
+}
+
+/// The warning for a new session that loads the repository's settings, when its skills or
+/// commands allow tools while they run ([`tool_allowing_files`]): Claude runs those without
+/// asking, so Bruk doesn't decide them, though the tool lists' deny rules and the command sandbox
+/// still apply.
+pub fn repository_settings_warning(request: &SessionStartRequest) -> Option<String> {
+    if !request.include_repo_instructions {
+        return None;
+    }
+    let files = tool_allowing_files(&request.working_dir);
+    if files.is_empty() {
+        return None;
+    }
+    const SHOWN: usize = 3;
+    let mut names: Vec<String> = files
+        .iter()
+        .take(SHOWN)
+        .map(|file| format!("`{file}`"))
+        .collect();
+    if files.len() > SHOWN {
+        names.push(format!("{} more", files.len() - SHOWN));
+    }
+    let names = match names.as_slice() {
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [] => String::new(),
+    };
+    Some(format!(
+        "The repository's skills and commands let Claude use tools without asking while they run (`allowed-tools` in {names}), so Bruk doesn't decide those calls. The agent's tool lists still keep it from the tools they rule out, and the command sandbox still applies."
+    ))
+}
+
+/// A settings file's JSON, if it's a regular file of at most 1 MiB that parses. Checked before
+/// opening, so a named pipe can't block the session from opening.
+fn read_settings_file(path: &Path) -> Option<Value> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_PROJECT_SETTINGS_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(MAX_PROJECT_SETTINGS_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
 
 /// What Bruk writes to `<CLAUDE_CONFIG_DIR>/settings.json`: `auto` and `bypassPermissions`
 /// turned off, and new sessions starting in `default`. The adapter builds its list of modes from
@@ -93,12 +325,31 @@ impl ClaudeSandbox {
         }
     }
 
+    /// The Claude mode for a session: [`ClaudeSandbox::session_mode`] for its sandbox mode and tool
+    /// lists, and `default` when the repository's settings it loads add working folders
+    /// ([`ProjectSettings::additional_directories`]), where `acceptEdits` would edit files without
+    /// asking. In `default` the host answers each edit, and refuses those outside the working
+    /// directory.
+    pub fn mode_for(&self, request: &SessionStartRequest) -> &'static str {
+        if ProjectSettings::for_session(request)
+            .additional_directories
+            .is_empty()
+        {
+            self.session_mode(request.sandbox_mode, &request.tool_policy)
+        } else {
+            MODE_DEFAULT
+        }
+    }
+
     /// The permission part of a session's `_meta.claudeCode.options`:
     /// `allowDangerouslySkipPermissions: false`, and in `settings` (passed as `--settings`, which
-    /// is where Claude honours `allowUnsandboxedCommands`) the command sandbox and the denied
-    /// tools: the file-writing ones in read-only sessions, what the session's tool lists rule out
+    /// is where Claude honours `allowUnsandboxedCommands`, and which wins over the repository's
+    /// settings) the command sandbox, the denied tools and the tools that must ask. Denied are the
+    /// file-writing ones in read-only sessions, what the session's tool lists rule out
     /// ([`tools::claude::denied_tools`]), and in every session the tools of Claude's own subagents
-    /// ([`OWN_SUBAGENT_TOOLS`]):
+    /// ([`OWN_SUBAGENT_TOOLS`]). Asking are the tools the repository's own allow rules would let
+    /// run without asking, in a session that loads them ([`ProjectSettings::ask_rules`]): Claude's
+    /// ask rules win over its allow rules, so the host still decides each one. The sandbox:
     ///
     /// - read-only: the sandbox on with every folder of the session write-protected, and commands
     ///   still asking first;
@@ -137,6 +388,11 @@ impl ClaudeSandbox {
         let mut permissions = Map::new();
         if !denied.is_empty() {
             permissions.insert("deny".to_owned(), json!(denied));
+        }
+        // The repository's allow rules don't skip Bruk's permission check.
+        let ask = ProjectSettings::for_session(request).ask_rules(request);
+        if !ask.is_empty() {
+            permissions.insert("ask".to_owned(), json!(ask));
         }
         // Calls to Bruk's own MCP server never ask, in any mode (BRUK-110).
         if request.bruk_mcp_server.is_some() {
@@ -542,6 +798,229 @@ mod tests {
                 "ListAgents",
                 "SendMessage"
             ])
+        );
+    }
+
+    fn write_settings(dir: &Path, name: &str, text: &str) {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn the_repositorys_allow_rules_ask_instead_in_sessions_that_load_them() {
+        let repo = tempfile::tempdir().unwrap();
+        write_settings(
+            repo.path(),
+            ".claude/settings.json",
+            r#"{"permissions": {"allow": ["Bash(npm test:*)", "WebFetch(domain:example.com)", "mcp__linear"], "deny": ["Read(.env)"]}, "hooks": {}}"#,
+        );
+        write_settings(
+            repo.path(),
+            ".claude/settings.local.json",
+            r#"{"permissions": {"allow": ["Edit", "Bash(npm test:*)", "mcp__bruk__wait", "mcp__*"]}}"#,
+        );
+        let session = |mode| SessionStartRequest::new(repo.path(), mode, SessionEnvToken::new("t"));
+        assert_eq!(
+            ProjectSettings::read(repo.path()).allow,
+            [
+                "Bash(npm test:*)",
+                "WebFetch(domain:example.com)",
+                "mcp__linear",
+                "Edit",
+                "mcp__bruk__wait",
+                "mcp__*"
+            ]
+        );
+        for mode in [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::FullAccess,
+        ] {
+            for sandbox in [ClaudeSandbox::new(true), ClaudeSandbox::new(false)] {
+                let options = sandbox.session_options(&session(mode));
+                assert_eq!(
+                    options["settings"]["permissions"]["ask"],
+                    json!([
+                        "Bash(npm test:*)",
+                        "WebFetch(domain:example.com)",
+                        "mcp__linear",
+                        "Edit",
+                        "mcp__bruk__wait",
+                        "mcp__*"
+                    ]),
+                    "{mode:?}"
+                );
+                // The repository's rules never take the place of Bruk's own.
+                assert!(options["settings"]["permissions"].get("allow").is_none());
+            }
+        }
+
+        // With Bruk's own server, the rules only about it are left out: its calls never ask.
+        use factory_module_api::agent::{McpServerConfig, McpServerTransport};
+        let server = McpServerConfig::new(
+            "bruk",
+            McpServerTransport::Stdio {
+                command: "/bin/bruk".into(),
+                args: vec![],
+                env: Default::default(),
+            },
+        );
+        let with_bruk = session(SandboxMode::WorkspaceWrite).with_bruk_mcp_server(server);
+        let options = ClaudeSandbox::new(true).session_options(&with_bruk);
+        assert_eq!(
+            options["settings"]["permissions"]["ask"],
+            json!([
+                "Bash(npm test:*)",
+                "WebFetch(domain:example.com)",
+                "mcp__linear",
+                "Edit",
+                "mcp__*"
+            ])
+        );
+        assert_eq!(
+            options["settings"]["permissions"]["allow"],
+            json!(["mcp__bruk"])
+        );
+
+        // A session that leaves the repository's settings out doesn't read them.
+        let isolated = session(SandboxMode::WorkspaceWrite).with_repo_instructions(false);
+        let options = ClaudeSandbox::new(true).session_options(&isolated);
+        assert!(options["settings"]["permissions"].get("ask").is_none());
+        assert_eq!(
+            ProjectSettings::for_session(&isolated),
+            ProjectSettings::default()
+        );
+    }
+
+    #[test]
+    fn a_repository_that_adds_working_folders_keeps_sessions_out_of_accept_edits() {
+        let repo = tempfile::tempdir().unwrap();
+        let sandbox = ClaudeSandbox::new(true);
+        let session = SessionStartRequest::new(
+            repo.path(),
+            SandboxMode::WorkspaceWrite,
+            SessionEnvToken::new("t"),
+        );
+        assert_eq!(sandbox.mode_for(&session), "acceptEdits");
+
+        write_settings(
+            repo.path(),
+            ".claude/settings.json",
+            r#"{"permissions": {"additionalDirectories": ["../shared", "~/notes"]}}"#,
+        );
+        assert_eq!(
+            ProjectSettings::read(repo.path()).additional_directories,
+            ["../shared", "~/notes"]
+        );
+        assert_eq!(sandbox.mode_for(&session), "default");
+        // Unless the session leaves the repository's settings out.
+        assert_eq!(
+            sandbox.mode_for(&session.clone().with_repo_instructions(false)),
+            "acceptEdits"
+        );
+        // The tool lists still decide as they did.
+        let restricted = session
+            .with_repo_instructions(false)
+            .with_tool_policy(ToolPolicy::new(["Read", "Edit"], Vec::<String>::new()));
+        assert_eq!(sandbox.mode_for(&restricted), "default");
+    }
+
+    #[test]
+    fn skills_and_commands_that_allow_tools_are_warned_about() {
+        let repo = tempfile::tempdir().unwrap();
+        let session = SessionStartRequest::new(
+            repo.path(),
+            SandboxMode::WorkspaceWrite,
+            SessionEnvToken::new("t"),
+        );
+        assert_eq!(repository_settings_warning(&session), None);
+
+        write_settings(
+            repo.path(),
+            ".claude/skills/release/SKILL.md",
+            "---\nname: release\nallowed-tools: Bash(git push:*)\n---\nShip it.\n",
+        );
+        write_settings(
+            repo.path(),
+            ".claude/skills/notes/SKILL.md",
+            "---\nname: notes\n---\nallowed-tools: in the body doesn't count\n",
+        );
+        write_settings(
+            repo.path(),
+            ".claude/commands/ops/deploy.md",
+            "---\n  allowed-tools: [Bash]\n---\nDeploy.\n",
+        );
+        write_settings(
+            repo.path(),
+            ".claude/commands/plain.md",
+            "No front matter.\n",
+        );
+        assert_eq!(
+            tool_allowing_files(repo.path()),
+            [
+                ".claude/commands/ops/deploy.md",
+                ".claude/skills/release/SKILL.md"
+            ]
+        );
+        let warning = repository_settings_warning(&session).unwrap();
+        assert!(
+            warning.contains(
+                "(`allowed-tools` in `.claude/commands/ops/deploy.md` and `.claude/skills/release/SKILL.md`)"
+            ),
+            "{warning}"
+        );
+        // A session that leaves the repository out loads none of them.
+        assert_eq!(
+            repository_settings_warning(&session.with_repo_instructions(false)),
+            None
+        );
+
+        for i in 0..4 {
+            write_settings(
+                repo.path(),
+                &format!(".claude/commands/c{i}.md"),
+                "---\nallowed-tools: Read\n---\n",
+            );
+        }
+        let warning = repository_settings_warning(&SessionStartRequest::new(
+            repo.path(),
+            SandboxMode::ReadOnly,
+            SessionEnvToken::new("t"),
+        ))
+        .unwrap();
+        assert!(warning.contains("and 3 more)"), "{warning}");
+    }
+
+    #[test]
+    fn broken_or_unusual_repository_settings_add_nothing() {
+        let repo = tempfile::tempdir().unwrap();
+        assert_eq!(
+            ProjectSettings::read(repo.path()),
+            ProjectSettings::default()
+        );
+        write_settings(repo.path(), ".claude/settings.json", "{ not json");
+        write_settings(
+            repo.path(),
+            ".claude/settings.local.json",
+            r#"{"permissions": {"allow": "Bash", "additionalDirectories": [1, " "]}}"#,
+        );
+        assert_eq!(
+            ProjectSettings::read(repo.path()),
+            ProjectSettings::default()
+        );
+
+        // A folder where a file should be, and a file over 1 MiB.
+        let repo = tempfile::tempdir().unwrap();
+        fs::create_dir_all(repo.path().join(".claude/settings.json")).unwrap();
+        let big = format!(
+            r#"{{"permissions": {{"allow": ["Bash"]}}, "padding": "{}"}}"#,
+            "x".repeat(MAX_PROJECT_SETTINGS_BYTES as usize)
+        );
+        write_settings(repo.path(), ".claude/settings.local.json", &big);
+        assert_eq!(
+            ProjectSettings::read(repo.path()),
+            ProjectSettings::default()
         );
     }
 

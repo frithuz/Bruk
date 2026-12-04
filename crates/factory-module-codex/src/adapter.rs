@@ -25,8 +25,10 @@ impl AcpAdapter for CodexAdapter {
         "Codex"
     }
 
+    // A trusted folder's `AGENTS.md` loads with the repository's config, and a session that leaves
+    // the repository out reads none (`home`, `sandbox::codex::session_config`).
     fn repo_instructions(&self) -> RepoInstructions {
-        RepoInstructions::read(CODEX_FILES)
+        RepoInstructions::loaded_when_included(CODEX_FILES)
     }
 
     fn session_mode(&self, request: &SessionStartRequest) -> Option<String> {
@@ -61,6 +63,11 @@ impl AcpAdapter for CodexAdapter {
     // The warning names only the rules the lists write, not the tools an allow list leaves out.
     fn tool_policy_warning(&self, request: &SessionStartRequest) -> Option<String> {
         tools::codex_gaps(request).warning(self.label())
+    }
+
+    // The repository's rules can approve commands outside the sandbox, which nothing undoes.
+    fn repository_settings_warning(&self, request: &SessionStartRequest) -> Option<String> {
+        crate::home::repository_rules_warning(request)
     }
 
     fn steering_meta(&self) -> Option<Map<String, Value>> {

@@ -1,6 +1,6 @@
 //! The `antigravity` agent provider.
 
-use std::{sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use factory_acp::{
     client::{AcpConnection, ClientOptions, SessionOptions, SignInOptions},
@@ -361,7 +361,13 @@ impl AgentProvider for AntigravityAgent {
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
         let launch = self.installer.launch(ctx)?;
         let home = GeminiHome::prepare(ctx, cancel)?;
-        home.lock(cancel)?.distrust(&request.working_dir)?;
+        // Every folder the session works in is trusted, so the repository's hooks run, unless the
+        // session leaves the repository's settings out.
+        let folders = std::iter::once(request.working_dir.as_path())
+            .chain(request.project_root.as_deref())
+            .chain(request.additional_dirs.iter().map(PathBuf::as_path));
+        home.lock(cancel)?
+            .set_trust(folders, request.include_repo_instructions)?;
         // A login it can't refresh makes it start a Google sign-in by itself: it gets no browser to
         // open, and is stopped once it says so.
         let (browser, no_browser) = sign_in::NO_BROWSER;

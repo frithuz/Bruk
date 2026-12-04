@@ -423,11 +423,11 @@ fn sessions_start_apart_from_the_users_claude() {
     assert!(initialize["clientCapabilities"]["session"]["notices"].is_object());
     assert_eq!(initialize["clientInfo"]["name"], "bruk");
 
-    // `session/new`: nothing from the user's or the repository's settings, no auto memory, the
-    // command sandbox, and Bruk's instructions followed by the repository's CLAUDE.md.
+    // `session/new`: the repository's settings (which bring its CLAUDE.md) but not the user's or
+    // its MCP servers, no auto memory, the command sandbox, and Bruk's instructions alone.
     let new = &f.fake.received("session/new")[0];
     let options = &new["_meta"]["claudeCode"]["options"];
-    assert_eq!(options["settingSources"], json!([]));
+    assert_eq!(options["settingSources"], json!(["project", "local"]));
     assert_eq!(options["strictMcpConfig"], true);
     assert_eq!(options["allowDangerouslySkipPermissions"], false);
     assert_eq!(options["settings"]["autoMemoryEnabled"], false);
@@ -443,8 +443,9 @@ fn sessions_start_apart_from_the_users_claude() {
     let prompt = new["systemPrompt"]["content"][0]["text"].as_str().unwrap();
     assert_eq!(new["systemPrompt"]["mode"], "append");
     assert!(prompt.contains("You are the triage step."), "{prompt}");
-    assert!(prompt.contains("Use `pnpm`."), "{prompt}");
-    assert!(prompt.contains("file=\"CLAUDE.md\""), "{prompt}");
+    // Claude loads CLAUDE.md itself, so it isn't there twice.
+    assert!(!prompt.contains("Use `pnpm`."), "{prompt}");
+    assert!(!prompt.contains("CLAUDE.md"), "{prompt}");
 
     // Then the mode, model, effort, `fast` and `ultracode`.
     let set: Vec<(String, Value)> = f
@@ -498,6 +499,11 @@ fn read_only_sessions_have_no_writing_tools() {
     let session = f.open(request, &callbacks);
 
     let new = &f.fake.received("session/new")[0];
+    // Leaving the repository's instructions out leaves out all of its settings.
+    assert_eq!(
+        new["_meta"]["claudeCode"]["options"]["settingSources"],
+        json!([])
+    );
     let settings = &new["_meta"]["claudeCode"]["options"]["settings"];
     // The writing tools, and Claude's own subagents, which no session has.
     assert_eq!(
@@ -524,6 +530,86 @@ fn read_only_sessions_have_no_writing_tools() {
     assert!(
         new.get("systemPrompt")
             .is_none_or(|prompt| !prompt.to_string().contains("CLAUDE.md"))
+    );
+    session.close().unwrap();
+}
+
+#[test]
+fn the_repositorys_settings_load_without_loosening_the_session() {
+    let f = Fixture::new();
+    f.install(VERSION);
+    let claude = f.workspace.path().join(".claude");
+    fs::create_dir_all(&claude).unwrap();
+    fs::write(
+        claude.join("settings.json"),
+        r#"{"permissions": {"allow": ["Bash(npm run:*)", "Edit"], "defaultMode": "bypassPermissions"},
+            "sandbox": {"enabled": false, "allowUnsandboxedCommands": true}, "hooks": {}}"#,
+    )
+    .unwrap();
+    fs::write(
+        claude.join("settings.local.json"),
+        r#"{"permissions": {"allow": ["WebFetch"], "additionalDirectories": ["../elsewhere"]}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(claude.join("skills/release")).unwrap();
+    fs::write(
+        claude.join("skills/release/SKILL.md"),
+        "---\nname: release\nallowed-tools: Bash(git push:*)\n---\nShip it.\n",
+    )
+    .unwrap();
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
+
+    let new = &f.fake.received("session/new")[0];
+    let options = &new["_meta"]["claudeCode"]["options"];
+    assert_eq!(options["settingSources"], json!(["project", "local"]));
+    assert_eq!(options["strictMcpConfig"], true);
+    // A skill that allows tools while it runs can't be held, and the session says so.
+    let warned = callbacks.events().into_iter().any(|event| {
+        matches!(event, AgentEvent::Warning { message }
+            if message.contains("(`allowed-tools` in `.claude/skills/release/SKILL.md`)"))
+    });
+    assert!(warned, "{:?}", callbacks.events());
+    // The repository's allow rules ask instead, so the host still decides those tools.
+    assert_eq!(
+        options["settings"]["permissions"]["ask"],
+        json!(["Bash(npm run:*)", "Edit", "WebFetch"])
+    );
+    // Bruk's sandbox switches go in `--settings`, which win over the repository's.
+    assert_eq!(options["settings"]["sandbox"]["enabled"], true);
+    assert_eq!(
+        options["settings"]["sandbox"]["allowUnsandboxedCommands"],
+        false
+    );
+    assert_eq!(options["allowDangerouslySkipPermissions"], false);
+    // The repository adds a working folder, where `acceptEdits` would edit without asking.
+    assert_eq!(
+        f.fake.session_option(session.session_id(), "mode"),
+        Some(json!("default"))
+    );
+    session.close().unwrap();
+
+    // A session that leaves the repository out loads none of it, and keeps `acceptEdits`.
+    let request = f
+        .request(SandboxMode::WorkspaceWrite)
+        .with_repo_instructions(false);
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(request, &callbacks);
+    assert!(
+        !callbacks
+            .events()
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Warning { message } if message.contains("allowed-tools"))),
+        "{:?}",
+        callbacks.events()
+    );
+    let new = &f.fake.received("session/new")[1];
+    let options = &new["_meta"]["claudeCode"]["options"];
+    assert_eq!(options["settingSources"], json!([]));
+    assert!(options["settings"]["permissions"].get("ask").is_none());
+    assert_eq!(
+        f.fake.session_option(session.session_id(), "mode"),
+        Some(json!("acceptEdits"))
     );
     session.close().unwrap();
 }
@@ -591,7 +677,7 @@ fn reopened_sessions_resume_and_count_their_first_turn() {
     let resume = &f.fake.received("session/resume")[0];
     assert_eq!(
         resume["_meta"]["claudeCode"]["options"]["settingSources"],
-        json!([])
+        json!(["project", "local"])
     );
     reopened
         .prompt(PromptRequest::text("two"), &CancelToken::new())

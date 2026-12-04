@@ -873,6 +873,11 @@ impl AcpConnection {
         {
             warnings.push(warning);
         }
+        if kind == OpenKind::New
+            && let Some(warning) = adapter.repository_settings_warning(request)
+        {
+            warnings.push(warning);
+        }
         let meta = adapter.session_meta(&SessionOpen {
             kind,
             request,

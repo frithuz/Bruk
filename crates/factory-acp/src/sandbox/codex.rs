@@ -24,6 +24,16 @@
 //!   declares `refusal_cancels_turn`, so the host prompts the agent to carry on without it.
 //! - Its own subagents (agent roles and the `collaboration` tools) are off in every session, so
 //!   its agent hands work only to the subagents Bruk runs (BRUK-111): see [`session_config`].
+//! - Every folder a session works in is trusted, so Codex loads the repository's `.codex` config
+//!   (a layer above the user's config and below the session's own settings), its hooks, rules
+//!   and `AGENTS.md`. The session's own settings ([`session_config`]) and its mode, set after
+//!   every open, win over the repository's: its `sandbox_mode`, `approval_policy` and
+//!   `approvals_reviewer` don't replace the session's, and its `sandbox_workspace_write`
+//!   doesn't open the network or other folders to the sandbox. Its MCP servers are turned off,
+//!   since a session's servers come from Bruk. A session that leaves the repository's
+//!   instructions out turns hooks off and reads no `AGENTS.md`
+//!   (`project_doc_max_bytes = 0`): `codex-acp` trusts a session's folders itself, so the
+//!   repository's config may load all the same.
 
 use factory_module_api::agent::{
     PermissionRequest, SandboxMode, SessionStartRequest, ToolKind, mcp_tool_name,
@@ -55,8 +65,13 @@ pub fn session_mode(mode: SandboxMode) -> &'static str {
     }
 }
 
+/// Who answers Codex's approval requests in every session: `user`, which for Codex is the client
+/// (Bruk), never `auto_review` or `guardian_subagent`, where a model approves escalations.
+pub const APPROVALS_REVIEWER: &str = "user";
+
 /// What a session's adapter process takes in its `CODEX_CONFIG` for the session itself, on top of
-/// the module's own configuration:
+/// the module's own configuration. It comes in as the session's own settings, which win over the
+/// repository's `.codex/config.toml`:
 ///
 /// - `agents.enabled = false`, which turns Codex's own subagents off: its `collaboration` tools
 ///   (`spawn_agent`, `wait_agent`, `send_message`, `followup_task`, `interrupt_agent`,
@@ -64,10 +79,29 @@ pub fn session_mode(mode: SandboxMode) -> &'static str {
 ///   isn't enough, and the setting doesn't apply while `features.multi_agent_v2` is on, which Bruk
 ///   leaves off (BRUK-109);
 /// - Bruk's own MCP server in `mcp_servers`, when the session has it
-///   ([`bruk_mcp::codex_mcp_servers`]).
+///   ([`bruk_mcp::codex_mcp_servers`]);
+/// - `approvals_reviewer = "user"` ([`APPROVALS_REVIEWER`]), so escalations still come to Bruk;
+/// - `sandbox_workspace_write` with the network off and no extra writable folders (`codex-acp`
+///   adds the session's extra folders to them), so a repository can't open either to the
+///   sandbox;
+/// - `features.hooks`: on when the session includes the repository's settings, hooks and
+///   instructions ([`SessionStartRequest::include_repo_instructions`]), off otherwise, when
+///   `project_doc_max_bytes = 0` keeps `AGENTS.md` out too.
 pub fn session_config(request: &SessionStartRequest) -> Map<String, Value> {
     let mut config = Map::new();
     config.insert("agents".to_owned(), json!({ "enabled": false }));
+    config.insert("approvals_reviewer".to_owned(), json!(APPROVALS_REVIEWER));
+    config.insert(
+        "sandbox_workspace_write".to_owned(),
+        json!({ "network_access": false, "writable_roots": [] }),
+    );
+    config.insert(
+        "features".to_owned(),
+        json!({ "hooks": request.include_repo_instructions }),
+    );
+    if !request.include_repo_instructions {
+        config.insert("project_doc_max_bytes".to_owned(), json!(0));
+    }
     if let Some(servers) = bruk_mcp::codex_mcp_servers(request) {
         config.insert("mcp_servers".to_owned(), servers);
     }
@@ -186,7 +220,12 @@ mod tests {
             SessionStartRequest::new("/w", SandboxMode::WorkspaceWrite, SessionEnvToken::new("t"));
         assert_eq!(
             Value::Object(session_config(&request)),
-            json!({ "agents": { "enabled": false } })
+            json!({
+                "agents": { "enabled": false },
+                "approvals_reviewer": "user",
+                "sandbox_workspace_write": { "network_access": false, "writable_roots": [] },
+                "features": { "hooks": true },
+            })
         );
         let with_server = request.with_bruk_mcp_server(McpServerConfig::new(
             BRUK_MCP_SERVER,
@@ -199,7 +238,27 @@ mod tests {
         let config = session_config(&with_server);
         assert_eq!(config["agents"], json!({ "enabled": false }));
         assert_eq!(config["mcp_servers"]["bruk"]["command"], "/bin/bruk");
-        assert!(!config.contains_key("features"));
+        // `multi_agent_v2` stays off: only hooks are set among the features.
+        assert_eq!(config["features"], json!({ "hooks": true }));
+    }
+
+    #[test]
+    fn a_session_that_leaves_the_repository_out_turns_its_hooks_and_instructions_off() {
+        use factory_module_api::services::SessionEnvToken;
+
+        let included =
+            SessionStartRequest::new("/w", SandboxMode::ReadOnly, SessionEnvToken::new("t"));
+        let config = session_config(&included);
+        assert_eq!(config["features"], json!({ "hooks": true }));
+        assert!(!config.contains_key("project_doc_max_bytes"));
+
+        let isolated = included.with_repo_instructions(false);
+        let config = session_config(&isolated);
+        assert_eq!(config["features"], json!({ "hooks": false }));
+        assert_eq!(config["project_doc_max_bytes"], 0);
+        // Bruk's rules hold either way.
+        assert_eq!(config["approvals_reviewer"], "user");
+        assert_eq!(config["sandbox_workspace_write"]["network_access"], false);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use factory_acp::{
     client::{AcpAdapter, ErrorContext, EventFilter, RpcError, SessionOpen, merge_json},
     instructions::{self, RepoInstructions},
-    sandbox::claude::ClaudeSandbox,
+    sandbox::claude::{self as sandbox, ClaudeSandbox},
     sign_in::claude as sign_in,
     tools,
 };
@@ -32,18 +32,26 @@ impl ClaudeAdapter {
 
 /// The Agent SDK options for every `session/new`, `session/load` and `session/resume`:
 ///
-/// - `settingSources: []`: no settings file, `CLAUDE.md`, hook, skill, command or MCP server
-///   from the user's config folder or the repository (whose hooks and `.mcp.json` servers would
-///   otherwise run without asking);
-/// - `strictMcpConfig: true`: only the session's own MCP servers;
+/// - `settingSources`: the repository's `project` and `local` settings, with their `CLAUDE.md`,
+///   hooks, skills and commands ([`sandbox::PROJECT_SETTING_SOURCES`]), in a session that
+///   includes them, and none in one that doesn't. Never `user`: the config folder is Bruk's, so
+///   the user's `~/.claude` stays out either way;
+/// - `strictMcpConfig: true`: only the session's own MCP servers, never the repository's
+///   `.mcp.json`;
 /// - `settings.autoMemoryEnabled: false`: no memory notes shared by every session in a repository;
 /// - and the sandbox mode's command sandbox, the tools the mode and the session's tool lists deny,
-///   and `allowDangerouslySkipPermissions: false` ([`ClaudeSandbox::session_meta`]).
+///   the repository's allow rules as ask rules, and `allowDangerouslySkipPermissions: false`
+///   ([`ClaudeSandbox::session_meta`]).
 pub(crate) fn session_options(sandbox: &ClaudeSandbox, request: &SessionStartRequest) -> Value {
+    let sources: &[&str] = if request.include_repo_instructions {
+        sandbox::PROJECT_SETTING_SOURCES
+    } else {
+        &[]
+    };
     let mut meta = json!({
         "claudeCode": {
             "options": {
-                "settingSources": [],
+                "settingSources": sources,
                 "strictMcpConfig": true,
                 "settings": { "autoMemoryEnabled": false },
             }
@@ -65,20 +73,18 @@ impl AcpAdapter for ClaudeAdapter {
         }
     }
 
-    // `settingSources: []` keeps Claude from loading the repository's `CLAUDE.md`, so Bruk reads it.
+    // The repository's `project` settings bring its `CLAUDE.md`, and a session that leaves them
+    // out has no `settingSources` (`session_options`).
     fn repo_instructions(&self) -> RepoInstructions {
-        RepoInstructions::read(instructions::CLAUDE_FILES)
+        RepoInstructions::loaded_when_included(instructions::CLAUDE_FILES)
     }
 
     // Sessions start in `auto` unless the config folder's settings say otherwise, so the mode is
     // always set: `default` or `acceptEdits`, never `plan`, `auto` or `bypassPermissions`, and
-    // `default` when the tool lists keep Claude from some commands.
+    // `default` when the tool lists keep Claude from some commands or the repository's settings
+    // add working folders.
     fn session_mode(&self, request: &SessionStartRequest) -> Option<String> {
-        Some(
-            self.sandbox
-                .session_mode(request.sandbox_mode, &request.tool_policy)
-                .to_owned(),
-        )
+        Some(self.sandbox.mode_for(request).to_owned())
     }
 
     // The host checks the session's tool lists against the tool's name.
@@ -89,6 +95,11 @@ impl AcpAdapter for ClaudeAdapter {
     // The tool lists are in Claude's settings (`session_options`), and the rest is refused by name.
     fn tool_policy_warning(&self, request: &SessionStartRequest) -> Option<String> {
         tools::claude::gaps(&request.tool_policy).warning(self.label())
+    }
+
+    // The repository's skills and commands may allow tools while they run, which nothing undoes.
+    fn repository_settings_warning(&self, request: &SessionStartRequest) -> Option<String> {
+        sandbox::repository_settings_warning(request)
     }
 
     fn event_filter(&self, request: &SessionStartRequest) -> Option<Box<dyn EventFilter>> {

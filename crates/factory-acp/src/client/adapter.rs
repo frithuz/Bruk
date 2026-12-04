@@ -233,11 +233,12 @@ pub trait AcpAdapter: Send + Sync {
 
     /// How the agent gets the repository's own instructions (`CLAUDE.md`, `AGENTS.md`) when a
     /// session includes them ([`SessionStartRequest::include_repo_instructions`]). By default Bruk
-    /// adds none. Claude's and Codex's isolation stops them loading their own, so their adapters
-    /// return [`RepoInstructions::read`] with [`CLAUDE_FILES`](crate::instructions::CLAUDE_FILES)
-    /// or [`CODEX_FILES`](crate::instructions::CODEX_FILES), and on every open the client adds the
-    /// file after Bruk's instructions in what [`apply_system_prompt`](Self::apply_system_prompt)
-    /// gets. Antigravity loads its own ([`RepoInstructions::loaded_by_agent`]). See
+    /// adds none. Claude and Codex load their own with the repository's settings, and their
+    /// modules keep them out of a session that leaves them out
+    /// ([`RepoInstructions::loaded_when_included`]); Antigravity loads its own whatever the session
+    /// says ([`RepoInstructions::loaded_by_agent`]). An agent that can't load them returns
+    /// [`RepoInstructions::read`], and on every open the client adds the file after Bruk's
+    /// instructions in what [`apply_system_prompt`](Self::apply_system_prompt) gets. See
     /// [`crate::instructions`].
     fn repo_instructions(&self) -> RepoInstructions {
         RepoInstructions::Unmanaged
@@ -297,6 +298,15 @@ pub trait AcpAdapter: Send + Sync {
     /// and Antigravity. The default says nothing; the host still refuses every permission request
     /// the lists rule out.
     fn tool_policy_warning(&self, _request: &SessionStartRequest) -> Option<String> {
+        None
+    }
+
+    /// A warning for a new session about what of the repository's own settings, which a trusted
+    /// session loads ([`SessionStartRequest::include_repo_instructions`]), can loosen it past
+    /// Bruk's rules without the module being able to stop it: Claude's skills and commands that
+    /// allow tools while they run, Codex's rules. [`crate::sandbox`] works it out for Claude and
+    /// Codex. The default says nothing.
+    fn repository_settings_warning(&self, _request: &SessionStartRequest) -> Option<String> {
         None
     }
 

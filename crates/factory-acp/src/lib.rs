@@ -24,9 +24,9 @@
 //!   what an agent can't be held to.
 //! - [`sign_in`]: how Claude, Codex and Antigravity sign in: the methods offered, who opens the
 //!   browser, Codex's linked login (signing out only unlinks it), and where each login lives.
-//! - [`instructions`]: the repository's own instructions (`CLAUDE.md`, `AGENTS.md`), read safely
-//!   from the working directory and added to the system prompt for agents whose isolation keeps
-//!   them from loading the files themselves.
+//! - [`instructions`]: the repository's own instructions (`CLAUDE.md`, `AGENTS.md`): which
+//!   agents load them themselves in a trusted session, and, for an agent that can't, reading the
+//!   file safely from the working directory and adding it to the system prompt.
 //! - [`testing`]: a fake ACP agent, for headless tests of the client and the agent modules.
 //! - [`archive`]: unpacking zip and gzip-compressed tar archives without letting anything land
 //!   outside the destination folder.

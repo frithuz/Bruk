@@ -11,11 +11,15 @@
 //!   the module's data folder (its keychain item is named from that path), `CLAUDE_CODE_TMPDIR` in
 //!   the module's scratch area, `CLAUDE_AGENT_ACP_PROTOCOL=v1` and a shorter `MCP_TIMEOUT` (5 s unless
 //!   its settings page says otherwise), with
-//!   `HOME` kept and `CLAUDE_CODE_EXECUTABLE` removed. Every `session/new`, `session/load` and
-//!   `session/resume` passes `settingSources: []` and `strictMcpConfig: true`, so neither the
-//!   user's `~/.claude` nor the repository's settings, hooks, `CLAUDE.md` or `.mcp.json` load, and
-//!   turns auto memory off. Bruk reads the repository's `CLAUDE.md` itself when a session
-//!   includes it ([`factory_acp::instructions`]).
+//!   `HOME` kept and `CLAUDE_CODE_EXECUTABLE` removed, so the user's `~/.claude` never loads.
+//! - **The repository's own settings.** Every session's project counts as trusted: each
+//!   `session/new`, `session/load` and `session/resume` passes `settingSources: ["project",
+//!   "local"]`, so the repository's settings, hooks, skills, commands and `CLAUDE.md` load, and
+//!   `strictMcpConfig: true`, so its `.mcp.json` doesn't; and turns auto memory off. Bruk's own
+//!   settings win where the repository's would loosen the session: its allow rules become ask
+//!   rules, and a repository that adds working folders keeps the session out of `acceptEdits`
+//!   ([`factory_acp::sandbox::claude`]). A Bruk agent with `include_repo_instructions: false`
+//!   passes `settingSources: []` instead, so none of the repository's settings load.
 //! - **Permissions.** `<config>/settings.json` turns off `auto` and `bypassPermissions`, and each
 //!   session runs in the mode [`factory_acp::sandbox::claude`] maps its sandbox mode to, with the
 //!   command sandbox on where it works.

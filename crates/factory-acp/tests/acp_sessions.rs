@@ -1562,7 +1562,7 @@ fn adapters_can_place_the_system_prompt_and_filter_stderr() {
 
 #[test]
 fn sessions_get_the_repository_instructions_after_bruks() {
-    /// Claude: `settingSources: []` keeps the repo's `CLAUDE.md` out, so Bruk reads it.
+    /// An agent that can't load the repository's `CLAUDE.md` itself, so Bruk reads it.
     struct ClaudeLike;
     impl AcpAdapter for ClaudeLike {
         fn repo_instructions(&self) -> RepoInstructions {

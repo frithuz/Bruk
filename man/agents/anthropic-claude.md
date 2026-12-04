@@ -46,10 +46,30 @@ waiting for isn't blamed for holding the session up.
 
 ## Sessions
 
-Every session leaves out your `~/.claude` and the repository's Claude settings, hooks, `CLAUDE.md`
-and `.mcp.json`, and turns auto memory off. Bruk adds the repository's `CLAUDE.md` (or
-`.claude/CLAUDE.md`) to the system prompt itself, unless the step's or chat's Bruk agent leaves it
-out, and gives the session the project's [MCP servers](mcp-servers.md).
+Every session leaves out your `~/.claude` and turns auto memory off. It treats the project as
+trusted, so Claude loads the repository's own settings (`.claude/settings.json` and
+`.claude/settings.local.json`) with their hooks, skills and commands, and its `CLAUDE.md`, as
+Claude Code would in your checkout. A step or chat whose Bruk agent sets
+`include_repo_instructions: false` loads none of them. The repository's `.mcp.json` never starts
+servers by itself: the session gets the project's [MCP servers](mcp-servers.md) from Bruk.
+
+Bruk's settings win where the repository's would loosen a session:
+
+- The repository's allow rules (`permissions.allow`) ask instead, so Bruk still decides each call
+  they cover, as it does every other.
+- Bruk's command sandbox settings win over the repository's, and with the command sandbox on the
+  repository's sandbox allowances (`network.allowedDomains`, `excludedCommands`,
+  `filesystem.allowWrite`) don't apply.
+- A repository that adds working folders (`permissions.additionalDirectories`) keeps a
+  workspace-write session in `default`, so its edits ask Bruk first.
+- The session's mode, model and effort are set once it opens, whatever the repository's
+  `defaultMode` or `model` says, and the tool lists' deny rules hold over any of its allow rules.
+
+Two things can't be held. The repository's hooks run in every mode, read-only included, outside
+the command sandbox and without asking Bruk, and a hook can approve a tool call. A repository skill
+or command with `allowed-tools` lets Claude use those tools without asking while it runs; a
+session whose repository has one says so. The tool lists' deny rules and the command sandbox still
+apply to both.
 
 Claude's `auto` and `bypassPermissions` modes are turned off. Each session runs in `default` mode,
 or in `acceptEdits` with the command sandbox on for workspace write. `acceptEdits` runs `mkdir`,

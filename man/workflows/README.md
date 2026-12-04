@@ -33,9 +33,10 @@ Workflows page marks it **Off**; runs already going finish. A draft starts switc
 ## Agent steps
 
 Each agent step opens one session with its agent, in the run's working directory, with the step's
-instructions and sandbox mode, and the repository's instructions as the step's Bruk agent says
-(Antigravity loads its own `AGENTS.md` and `GEMINI.md` whatever it says; see
-[Definitions](../projects/definitions.md#agents)). It gets the project's
+instructions and sandbox mode, and the repository's own settings, hooks and instructions as the
+step's Bruk agent says (Antigravity loads its own `AGENTS.md` and `GEMINI.md` whatever it says;
+see [Definitions](../projects/definitions.md#agents) and
+[What an agent sees](../agents/README.md#what-an-agent-sees)). It gets the project's
 [MCP servers](../agents/mcp-servers.md) that its agent's and its own `mcp:` lists allow (all of
 them when neither names any), less those the agent's tool lists rule out; a read-only step gets
 only the servers those lists name. Bruk answers the agent's permission requests from the step's

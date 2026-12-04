@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -451,11 +451,11 @@ fn sessions_run_in_a_private_home_with_bruks_instructions_in_the_meta() {
         .collect();
     assert_eq!(modes, ["default", "yolo"]);
 
-    // The workspace is listed as untrusted, so its hooks don't run and nothing asks.
+    // The workspace is listed as trusted, so its hooks run and nothing asks.
     let workspace = f.workspace.path().canonicalize().unwrap();
     assert_eq!(
         read_json(f.trust_file()),
-        json!({ "trusted": [], "untrusted": [workspace.display().to_string()] })
+        json!({ "trusted": [workspace.display().to_string()], "untrusted": [] })
     );
 
     session
@@ -640,7 +640,7 @@ fn reopened_sessions_get_their_mcp_servers_and_instructions_again() {
 }
 
 #[test]
-fn every_workspace_stays_untrusted_and_nothing_is_trusted() {
+fn every_session_trusts_its_folders_unless_it_leaves_the_repository_out() {
     let f = Fixture::new();
     f.install(VERSION);
     fs::create_dir_all(f.trust_file().parent().unwrap()).unwrap();
@@ -649,37 +649,55 @@ fn every_workspace_stays_untrusted_and_nothing_is_trusted() {
         r#"{"trusted": ["/Users/someone/trusted"], "untrusted": ["/Users/someone/other"]}"#,
     )
     .unwrap();
+    let real = |dir: &Path| dir.canonicalize().unwrap().display().to_string();
+    let checkout = tempfile::tempdir().unwrap();
+    let attachments = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
+
+    // A worktree session: its folder, the project's checkout and its extra folders.
     let first = f.open(
-        f.request(SandboxMode::ReadOnly),
+        f.request(SandboxMode::ReadOnly)
+            .with_project_root(checkout.path())
+            .with_additional_dir(attachments.path()),
         &Arc::new(RecordingSessionCallbacks::new()),
     );
+    // One that leaves the repository's settings out: its hooks don't run.
     let second = f.open(
         SessionStartRequest::new(
             other.path(),
             SandboxMode::ReadOnly,
             SessionEnvToken::new("t"),
-        ),
+        )
+        .with_repo_instructions(false),
         &Arc::new(RecordingSessionCallbacks::new()),
     );
-    let mut untrusted = vec![
-        "/Users/someone/other".to_owned(),
+    let mut trusted = vec![
         "/Users/someone/trusted".to_owned(),
-        f.workspace
-            .path()
-            .canonicalize()
-            .unwrap()
-            .display()
-            .to_string(),
-        other.path().canonicalize().unwrap().display().to_string(),
+        real(f.workspace.path()),
+        real(checkout.path()),
+        real(attachments.path()),
     ];
+    trusted.sort();
+    let mut untrusted = vec!["/Users/someone/other".to_owned(), real(other.path())];
     untrusted.sort();
     assert_eq!(
         read_json(f.trust_file()),
-        json!({ "trusted": [], "untrusted": untrusted })
+        json!({ "trusted": trusted, "untrusted": untrusted })
     );
     first.close().unwrap();
     second.close().unwrap();
+
+    // The next session in a folder decides its entry.
+    let third = f.open(
+        f.request(SandboxMode::ReadOnly)
+            .with_repo_instructions(false),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    let listed = read_json(f.trust_file());
+    let workspace = json!(real(f.workspace.path()));
+    assert!(listed["untrusted"].as_array().unwrap().contains(&workspace));
+    assert!(!listed["trusted"].as_array().unwrap().contains(&workspace));
+    third.close().unwrap();
 }
 
 #[test]

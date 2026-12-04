@@ -1,5 +1,13 @@
 //! Bruk owns this config. Keep the canonical directories from all sessions in one file.
 //! Lock a separate inode so replacing the config never invalidates another writer's lock.
+//!
+//! Every folder a session works in is listed `trusted` when the session includes the
+//! repository's settings, hooks and instructions, and `untrusted` when it leaves them out; the
+//! last session to open in a folder decides its entry. `codex-acp` also trusts a session's
+//! folders in the session's own settings. Hooks are off here and turned on per session in
+//! `CODEX_CONFIG` ([`sandbox::session_config`]), which also holds the session to Bruk's rules.
+//! The MCP servers in the repository's own `.codex/config.toml` are turned off there too
+//! ([`repository_mcp_servers_off`]): a session's servers come from Bruk.
 
 use std::{
     fs::{self, File},
@@ -15,10 +23,128 @@ use factory_acp::{
 };
 use factory_module_api::{
     CancelToken, ModuleContext, ModuleError,
-    agent::SessionStartRequest,
+    agent::{BRUK_MCP_SERVER, SessionStartRequest},
     services::{ProcessEnvMode, ProcessSpec, StorageError},
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+
+/// The trust level of a folder Bruk lists: `trusted` when a session there loads the
+/// repository's own settings, hooks and instructions.
+fn trust_level(trusted: bool) -> toml::Value {
+    let level = if trusted { "trusted" } else { "untrusted" };
+    let mut entry = toml::Table::new();
+    entry.insert("trust_level".into(), toml::Value::String(level.into()));
+    toml::Value::Table(entry)
+}
+
+/// The largest repository config file Bruk reads: 1 MiB.
+const MAX_REPOSITORY_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// The folders whose `.codex/config.toml` Codex loads for a session in `working_dir`, as it
+/// finds them: the working directory and each folder above it, up to the repository's root (the
+/// first with `.git`). Outside a repository, only the working directory.
+fn repository_config_dirs(working_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for dir in working_dir.ancestors() {
+        dirs.push(dir.to_path_buf());
+        if dir.join(".git").exists() {
+            return dirs;
+        }
+    }
+    dirs.truncate(1);
+    dirs
+}
+
+/// The repository's own Codex rules (`.codex/rules/*.rules` in each folder of
+/// [`repository_config_dirs`]), as `.codex/rules/<file>`, sorted. In a trusted folder they can
+/// let Codex run commands outside its sandbox without asking, and nothing in a session's own
+/// settings turns them off.
+pub(crate) fn repository_rules(request: &SessionStartRequest) -> Vec<String> {
+    let mut rules = Vec::new();
+    for dir in repository_config_dirs(&request.working_dir) {
+        let Ok(entries) = fs::read_dir(dir.join(".codex").join("rules")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "rules")
+                && fs::metadata(&path).is_ok_and(|meta| meta.is_file())
+                && let Some(name) = path.file_name().and_then(|name| name.to_str())
+            {
+                rules.push(format!(".codex/rules/{name}"));
+            }
+        }
+    }
+    rules.sort();
+    rules.dedup();
+    rules
+}
+
+/// The warning for a new session whose repository has Codex rules ([`repository_rules`]).
+/// `codex-acp` trusts a session's folders itself, so even a session that leaves the repository
+/// out may load them.
+pub(crate) fn repository_rules_warning(request: &SessionStartRequest) -> Option<String> {
+    let rules = repository_rules(request);
+    if rules.is_empty() {
+        return None;
+    }
+    let names = rules
+        .iter()
+        .map(|rule| format!("`{rule}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "The repository's Codex rules ({names}) can let Codex run commands outside its sandbox without asking Bruk."
+    ))
+}
+
+/// `[mcp_servers]` of a repository config file, if it's a regular file of at most 1 MiB that
+/// parses.
+fn repository_mcp_servers(path: &Path) -> Option<toml::Table> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_REPOSITORY_CONFIG_BYTES {
+        return None;
+    }
+    let mut config: toml::Table = toml::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    match config.remove("mcp_servers")? {
+        toml::Value::Table(servers) => Some(servers),
+        _ => None,
+    }
+}
+
+/// What turns off each MCP server the repository's own Codex config defines
+/// ([`repository_config_dirs`]), for `mcp_servers` in the session's `CODEX_CONFIG`: its `command`
+/// or `url` as written, so it reads as the same server whether Codex loads the repository's
+/// config or not, and `enabled = false`. The session's own servers and Bruk's are left alone:
+/// `codex-acp` puts the session's definition of one over the repository's.
+pub(crate) fn repository_mcp_servers_off(request: &SessionStartRequest) -> Map<String, Value> {
+    let mut off = Map::new();
+    for dir in repository_config_dirs(&request.working_dir) {
+        let Some(servers) = repository_mcp_servers(&dir.join(".codex").join("config.toml")) else {
+            continue;
+        };
+        for (name, server) in servers {
+            let ours = name == BRUK_MCP_SERVER
+                || request.mcp_servers.iter().any(|server| server.name == name);
+            if ours || off.contains_key(&name) {
+                continue;
+            }
+            let transport = ["command", "url"].into_iter().find_map(|key| {
+                server
+                    .get(key)
+                    .and_then(toml::Value::as_str)
+                    .map(|value| (key, value.to_owned()))
+            });
+            if let Some((key, value)) = transport {
+                let mut entry = Map::new();
+                entry.insert(key.to_owned(), Value::String(value));
+                entry.insert("enabled".to_owned(), Value::Bool(false));
+                off.insert(name, Value::Object(entry));
+            }
+        }
+    }
+    off
+}
 
 pub(crate) struct LockedHome {
     pub path: PathBuf,
@@ -90,15 +216,15 @@ impl LockedHome {
         let mut previous: toml::Table = toml::from_str(&existing).map_err(|err| {
             ModuleError::other(format!("Invalid private Codex config: {}", err.message()))
         })?;
-        // Only carry forward project names. In particular, never inherit MCP servers,
-        // features or trust levels from a config an older version may have left behind.
+        // Only carry forward project names and whether they were trusted. In particular, never
+        // inherit MCP servers, features or other settings from a config an older version may
+        // have left behind.
         let mut projects = toml::Table::new();
         if let Some(toml::Value::Table(prior)) = previous.remove("projects") {
-            for (name, _) in prior {
-                projects.insert(
-                    name,
-                    toml::Value::Table(toml::toml! { trust_level = "untrusted" }),
-                );
+            for (name, entry) in prior {
+                let trusted =
+                    entry.get("trust_level").and_then(toml::Value::as_str) == Some("trusted");
+                projects.insert(name, trust_level(trusted));
             }
         }
         if let Some(request) = request {
@@ -112,7 +238,7 @@ impl LockedHome {
                     .ok_or_else(|| ModuleError::other("Codex needs a UTF-8 workspace path"))?;
                 projects.insert(
                     name.to_owned(),
-                    toml::Value::Table(toml::toml! { trust_level = "untrusted" }),
+                    trust_level(request.include_repo_instructions),
                 );
             }
         }
@@ -167,12 +293,17 @@ impl LockedHome {
             "skills": {"include_instructions": false, "bundled": {"enabled": false}},
             "shell_environment_policy": {"exclude": exclude}
         });
-        // A session's own part: Codex's own subagents off, and Bruk's own MCP server, with its
-        // token, which goes here rather than in ACP: only here can it be told not to ask, to run
-        // calls side by side and to wait long enough. The commands Codex runs never see this
-        // variable (`exclude` above).
+        // A session's own part: Codex's own subagents off, Bruk's rules over the repository's
+        // config, its hooks on or off, and Bruk's own MCP server, with its token, which goes here
+        // rather than in ACP: only here can it be told not to ask, to run calls side by side and
+        // to wait long enough. The repository's own MCP servers are turned off. The commands Codex
+        // runs never see this variable (`exclude` above).
         if let Some(request) = request {
             merge_json(&mut config, Value::Object(sandbox::session_config(request)));
+            let off = repository_mcp_servers_off(request);
+            if !off.is_empty() {
+                merge_json(&mut config, json!({ "mcp_servers": off }));
+            }
         }
         Ok(spec
             .with_current_dir(&self.path)
