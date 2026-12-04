@@ -19,7 +19,8 @@
 //!
 //! A run whose agent step went quiet for the project's step timeout (BRUK-116) is held the same
 //! way, as timed out at that step: its banner and Inbox item say how long the step was quiet, and
-//! it offers Retry Step, which runs that step again, and Stop Run.
+//! which subagents had gone quiet too while its agent waited for them (BRUK-123), and it offers
+//! Retry Step, which runs that step again, and Stop Run.
 //!
 //! So is a run whose agent step found its agent signed out (BRUK-117), as needing sign-in at that
 //! step: the agent counts as signed out at once and is checked again
@@ -37,11 +38,10 @@ use std::sync::{Arc, Mutex};
 
 use factory_config::{AttentionRequest, AttentionRequestBody, AttentionRequestKind, RunHeldDetail};
 use factory_github::QueueRunOutcome;
+use factory_modules::subagents::quiet_cause;
 use factory_runner::AgentHold;
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
-use factory_types::{
-    ProjectId, ProviderLabel, current_unix_seconds, default_provider, format_span,
-};
+use factory_types::{ProjectId, ProviderLabel, current_unix_seconds, default_provider};
 use factory_workflows::{
     AgentStepRef, HeldRunRecord, RecentRunStatus, RunExecutionState, StepAgent, WorkflowRecentRun,
 };
@@ -120,9 +120,12 @@ impl HeldRun {
                 run_id: self.saved.id.clone(),
                 state: self.saved.status,
                 message: format!(
-                    "Step '{before}' timed out: {} sent nothing for {}, so Bruk stopped it. Retry Step runs it again, and the steps before it keep their work.",
-                    self.agent_label(),
-                    format_span(std::time::Duration::from_secs(quiet_secs))
+                    "Step '{before}' timed out: {}, so Bruk stopped the step. Retry Step runs it again, and the steps before it keep their work.",
+                    quiet_cause(
+                        &self.agent_label(),
+                        std::time::Duration::from_secs(quiet_secs),
+                        &self.record.quiet_subagents
+                    )
                 ),
                 action: None,
                 can_resume: true,

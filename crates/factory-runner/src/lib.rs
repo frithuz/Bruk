@@ -205,6 +205,10 @@ pub struct RunHeldAt {
     pub ahead: Vec<AgentStepRef>,
     /// Set when the step `before` timed out (BRUK-116): its agent sent nothing for this long.
     pub quiet: Option<Duration>,
+    /// For a step `before` that timed out while its agent waited for subagents: the ones still
+    /// running, which had gone quiet too (BRUK-123), as people read them (`Reviewer
+    /// (reviewer-1)`).
+    pub quiet_subagents: Vec<String>,
     /// Set when the step `before` found its agent signed out (BRUK-117): its session or turn
     /// failed with the agent's auth error. Going on runs it again, once the agent is signed in.
     pub signed_out: bool,
@@ -238,6 +242,10 @@ pub struct RunHoldReport {
     pub ahead: Vec<AgentStepRef>,
     /// Set when the step `before` timed out (BRUK-116): its agent sent nothing for this long.
     pub quiet: Option<Duration>,
+    /// For a step `before` that timed out while its agent waited for subagents: the ones still
+    /// running, which had gone quiet too (BRUK-123), as people read them (`Reviewer
+    /// (reviewer-1)`).
+    pub quiet_subagents: Vec<String>,
     /// Set when the step `before` found its agent signed out (BRUK-117), so whoever started the
     /// run checks the agent again at once.
     pub signed_out: bool,
@@ -1032,6 +1040,7 @@ pub fn execute_workflow_blocking(
             hold,
             ahead,
             quiet,
+            quiet_subagents,
             signed_out,
             moved,
             mut frames,
@@ -1068,6 +1077,7 @@ pub fn execute_workflow_blocking(
                 hold,
                 ahead,
                 quiet,
+                quiet_subagents,
                 signed_out,
                 moved,
                 resume: Some(resume),
@@ -1121,6 +1131,7 @@ fn hold_before_start(
         hold,
         ahead,
         quiet: None,
+        quiet_subagents: Vec::new(),
         signed_out: false,
         moved: None,
         frames: Vec::new(),
@@ -1161,6 +1172,7 @@ fn finish_held_before_start(
             hold: held.hold,
             ahead: held.ahead,
             quiet: None,
+            quiet_subagents: Vec::new(),
             signed_out: false,
             moved: None,
             resume: None,
@@ -1207,9 +1219,10 @@ fn resumed_checkout(resume: &RunResume) -> Result<(PathBuf, String, bool), Strin
 
 /// What a held run says it is: `"Frozen before step 'Review': Claude runs through the Claude
 /// module, which is turned off in Preferences › Modules"`, `"Timed out at step 'Implement':
-/// Claude sent nothing for 30 minutes"`, `"Needs sign-in at step 'Implement': Claude isn't
-/// signed in"`, or `"Frozen at step 'Review': Antigravity checked out commit 1a2b3c4 in place of
-/// main in a read-only step"` (where the branch's name is in backticks).
+/// Claude sent nothing for 30 minutes"` (naming the subagents it waited for, when they had gone
+/// quiet too), `"Needs sign-in at step 'Implement': Claude isn't signed in"`, or `"Frozen at
+/// step 'Review': Antigravity checked out commit 1a2b3c4 in place of main in a read-only step"`
+/// (where the branch's name is in backticks).
 fn held_summary(held: &RunHeldAt) -> String {
     let place = if held.quiet.is_some() || held.signed_out || held.moved.is_some() {
         "at"
@@ -1331,6 +1344,7 @@ impl ExecutionCursor<'_> {
             hold,
             ahead,
             quiet: None,
+            quiet_subagents: Vec::new(),
             signed_out: false,
             moved: None,
             frames: Vec::new(),

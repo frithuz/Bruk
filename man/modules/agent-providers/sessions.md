@@ -133,8 +133,9 @@ A child session never gets Bruk's own tools, so there's one level of subagents o
 `cancel` and `steer` are called from another thread while `prompt` runs; `cancel` asks the agent
 to stop the turn, and `prompt` then returns `StopReason::Cancelled`. `close` ends the session and
 everything it started. Besides Stop, the host cancels a turn that sends no event or permission
-request for the project's step timeout (time a request waits for a person doesn't count, and what
-its subagents send counts as its own), and stops the session's processes if the turn hasn't ended
+request for the project's step timeout (time a request waits for a person doesn't count, what
+its subagents send counts as its own, and what the agent sends about its calls of Bruk's own tools
+doesn't), and stops the session's processes if the turn hasn't ended
 5 s later, so pass on what the agent reports as it works rather than holding it back.
 
 Errors are `AgentError`s, and Bruk acts on the variant: `NotInstalled` offers the fix,

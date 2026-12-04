@@ -20,7 +20,8 @@ use factory_module_api::{
         AgentSessionCallbacks, AgentStatus, AuthStatus, FileLocation, InstallStatus,
         McpServerTransport, PermissionDecision, PermissionOption, PermissionOptionKind,
         PermissionRequest, PromptOutcome, PromptRequest, SandboxMode, SessionStartRequest,
-        StopReason, ToolCall, ToolKind, UsageReport, UsageScope, WorkspaceSideEffects,
+        StopReason, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind, UsageReport, UsageScope,
+        WorkspaceSideEffects,
     },
     definitions::DefinitionBundle,
     services::{PipedProcess, ProcessEnvMode, ProcessSpec, SettingsScope},
@@ -33,8 +34,9 @@ use factory_types::{McpOrigin, ProjectMcpFile};
 use serde_json::json;
 
 use crate::{
-    HostError, HostSession, MAX_REFUSAL_RECOVERIES, MemorySettings, ModuleHost, ModuleHostConfig,
-    ModuleHostSlot, SessionEnvironment, SessionRequest, SettingsBackend, TurnError, lock,
+    BrukTool, BrukToolCall, BrukTools, HostError, HostSession, MAX_REFUSAL_RECOVERIES, McpRelay,
+    MemorySettings, ModuleHost, ModuleHostConfig, ModuleHostSlot, SessionEnvironment,
+    SessionRequest, SettingsBackend, TurnError, lock,
 };
 
 const SECRET: &str = "lin_api_SECRET0123456789";
@@ -2356,4 +2358,124 @@ fn a_turn_that_goes_quiet_is_cancelled_unless_a_session_sharing_its_clock_is_bus
         "{:?}",
         started.elapsed()
     );
+}
+
+/// What an agent shows and asks of its calls of Bruk's own tools doesn't keep its turn from going
+/// quiet (BRUK-123): a turn whose agent does nothing but call them, waiting for subagents, is
+/// cancelled once the quiet timeout passes, however often it calls them and whichever way its
+/// agent names them. A turn calling other tools as often keeps going.
+#[test]
+fn calls_of_bruks_own_tools_dont_keep_a_quiet_turn_going() {
+    let cancels = Arc::new(AtomicU32::new(0));
+    let seen = Arc::clone(&cancels);
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        // The first turn only waits, for up to 10 s; the second reads for 800 ms.
+        let (titles, until): (&[&str], Duration) = if turn.number == 1 {
+            (
+                &[
+                    "bruk: wait_for_subagents",
+                    "mcp.bruk.wait_for_subagents",
+                    "bruk_wait_for_subagents",
+                    "mcp__bruk__delegate_to_helper",
+                ],
+                Duration::from_secs(10),
+            )
+        } else {
+            (&["Read README.md"], Duration::from_millis(800))
+        };
+        let deadline = Instant::now() + until;
+        let before = seen.load(Ordering::SeqCst);
+        let mut calls = 0;
+        while Instant::now() < deadline
+            && seen.load(Ordering::SeqCst) == before
+            && !turn.cancel.is_cancelled()
+        {
+            let id = format!("call-{}-{calls}", turn.number);
+            let title = titles[calls % titles.len()];
+            calls += 1;
+            turn.callbacks
+                .on_event(AgentEvent::ToolCallStarted(ToolCall::new(
+                    &id,
+                    title,
+                    ToolKind::Other,
+                )));
+            if turn.number == 1 {
+                // Claude asks about its MCP calls, naming the tool.
+                let decision = turn.callbacks.request_permission(
+                    PermissionRequest::new(&id, title, ToolKind::Other)
+                        .with_tool_name("mcp__bruk__wait_for_subagents")
+                        .with_option(PermissionOption::new(
+                            "once",
+                            "Allow",
+                            PermissionOptionKind::AllowOnce,
+                        )),
+                );
+                assert_eq!(decision, PermissionDecision::selected("once"));
+            }
+            turn.callbacks.on_event(AgentEvent::ToolCallUpdated(
+                ToolCallUpdate::new(&id).with_status(ToolCallStatus::InProgress),
+            ));
+            thread::sleep(Duration::from_millis(50));
+            turn.callbacks.on_event(AgentEvent::ToolCallUpdated(
+                ToolCallUpdate::new(&id)
+                    .with_status(ToolCallStatus::Completed)
+                    .with_output_text("Still running: `helper-1`."),
+            ));
+        }
+        if seen.load(Ordering::SeqCst) == before && !turn.cancel.is_cancelled() {
+            return Ok(PromptOutcome::new(StopReason::EndTurn));
+        }
+        Ok(PromptOutcome::new(StopReason::Cancelled))
+    });
+    let mut agent = FakeAgent::new(
+        "fake",
+        AgentCapabilities::new()
+            .with_cancel(true)
+            .with_mcp_stdio(true),
+        script,
+    );
+    agent.cancels = Arc::clone(&cancels);
+    let home = tempfile::tempdir().unwrap();
+    let module = FakeModule::new("bruk.fake", agent);
+    let host = ModuleHost::start(
+        ModuleHostConfig::new(home.path().join("modules"))
+            .with_mcp_relay(McpRelay::new("/bin/relay", ["--relay"])),
+        vec![Arc::new(module)],
+    );
+    assert!(host.failures().is_empty(), "{:?}", host.failures());
+    let handler = |_: &BrukToolCall, _: &CancelToken| Ok("Still running.".to_owned());
+    let tools = BrukTools::new(Arc::new(handler))
+        .with_tool(BrukTool::new("wait_for_subagents", "Waits."))
+        .with_tool(BrukTool::new("delegate_to_helper", "Starts Helper."));
+    let limit = Duration::from_millis(300);
+    let request = SessionRequest::new(
+        AgentProviderId::from_static("fake"),
+        home.path(),
+        SandboxMode::WorkspaceWrite,
+    )
+    .with_bruk_tools(tools)
+    .with_quiet_timeout(limit);
+    let (_events, sink) = collecting();
+    let session = host
+        .open_session(request, sink, &CancelToken::new())
+        .unwrap();
+    assert!(session.bruk_mcp_socket().is_some());
+
+    let started = Instant::now();
+    let outcome = session
+        .prompt(PromptRequest::text("wait"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::Cancelled);
+    assert_eq!(session.went_quiet(), Some(limit));
+    assert_eq!(cancels.load(Ordering::SeqCst), 1);
+    let took = started.elapsed();
+    assert!(took >= limit && took < Duration::from_secs(5), "{took:?}");
+
+    // Its other tool calls are work.
+    let outcome = session
+        .prompt(PromptRequest::text("read"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    assert_eq!(session.went_quiet(), None);
+    assert_eq!(cancels.load(Ordering::SeqCst), 1);
 }

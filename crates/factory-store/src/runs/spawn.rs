@@ -906,6 +906,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                     ahead: report.ahead,
                                     resume: report.resume,
                                     quiet_secs: report.quiet.map(|quiet| quiet.as_secs()),
+                                    quiet_subagents: report.quiet_subagents,
                                     signed_out: report.signed_out,
                                     moved: report.moved,
                                 },

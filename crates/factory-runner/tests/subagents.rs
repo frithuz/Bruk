@@ -569,6 +569,57 @@ fn collect(server: &FakeMcpServer, ids: Vec<String>) -> (String, u32) {
     (answers, waits)
 }
 
+/// Calls Bruk's tool `tool` as the step's agent does, showing the call (`id`) as its agent names
+/// it before making it, and its end after, and returns the answer.
+fn call_shown(
+    turn: &FakeTurn,
+    agent: Agent,
+    server: &FakeMcpServer,
+    id: &str,
+    tool: &str,
+    arguments: Value,
+) -> String {
+    let title = match agent {
+        Agent::Claude => format!("bruk: {tool}"),
+        Agent::Codex => format!("mcp.bruk.{tool}"),
+        Agent::Antigravity => format!("bruk_{tool}"),
+    };
+    turn.tool_call(json!({
+        "toolCallId": id, "title": title, "kind": "other", "status": "pending",
+    }));
+    let answer = text_of(&server.call(tool, arguments));
+    turn.tool_call_update(json!({ "toolCallId": id, "status": "completed" }));
+    answer
+}
+
+/// Waits for `ids` until every report is in, as [`collect`] does, showing each call of the wait
+/// tool as [`call_shown`] does: every answer together.
+fn collect_shown(
+    turn: &FakeTurn,
+    agent: Agent,
+    server: &FakeMcpServer,
+    ids: Vec<String>,
+) -> String {
+    let mut pending = ids;
+    let mut answers = String::new();
+    let mut waits = 0;
+    while !pending.is_empty() && waits < 100 {
+        waits += 1;
+        let answer = call_shown(
+            turn,
+            agent,
+            server,
+            &format!("wait-{waits}"),
+            "wait_for_subagents",
+            json!({ "ids": pending }),
+        );
+        answers.push_str(&answer);
+        answers.push('\n');
+        pending = still_running(&answer);
+    }
+    answers
+}
+
 fn step_usage() -> Value {
     json!({ "inputTokens": 1000, "outputTokens": 50, "totalTokens": STEP_TOKENS })
 }
@@ -1227,11 +1278,12 @@ fn a_quiet_step_times_out_the_same_way_for_every_agent() {
 }
 
 /// A step that waits on its subagent doesn't time out while the subagent works, however long that
-/// takes, the same way for every agent: what the subagent does counts as the step's.
+/// takes, the same way for every agent: what the subagent does counts as the step's, though the
+/// step's agent's calls of the wait tool don't (BRUK-123).
 #[test]
 fn a_step_waiting_on_a_working_subagent_doesnt_time_out() {
     for agent in AGENTS {
-        let f = fixture(agent, |turn| {
+        let f = fixture(agent, move |turn| {
             if turn.prompt_text() != STEP_PROMPT {
                 // Busy for well past the step timeout, saying so as it goes.
                 for _ in 0..15 {
@@ -1242,12 +1294,21 @@ fn a_step_waiting_on_a_working_subagent_doesnt_time_out() {
                 return FakeTurnEnd::end_turn().with_usage(child_usage());
             }
             let server = turn.mcp_server("bruk").unwrap();
-            let id = delegate(&server, "delegate_to_helper", "Dig.");
-            let (answers, _) = collect(&server, vec![id]);
+            let started = call_shown(
+                turn,
+                agent,
+                &server,
+                "start-1",
+                "delegate_to_helper",
+                json!({ "task": "Dig." }),
+            );
+            let id = started.split('`').nth(1).unwrap_or_default().to_owned();
+            let answers = collect_shown(turn, agent, &server, vec![id]);
             turn.message(&answers);
             FakeTurnEnd::end_turn().with_usage(step_usage())
         });
-        let mut req = f.request(Duration::from_secs(10));
+        // Waits end every 100 ms, so the step's agent calls the wait tool again and again.
+        let mut req = f.request(Duration::from_millis(100));
         req.step_timeout = Some(Duration::from_millis(500));
         let events = run(req);
         let (status, error) = run_status(&events);
@@ -1257,6 +1318,96 @@ fn a_step_waiting_on_a_working_subagent_doesnt_time_out() {
         assert!(
             reply.contains("(Helper, finished)\n\nFound it."),
             "{agent:?} {reply}"
+        );
+        assert!(waits(&shown_step(&events)).len() > 1, "{agent:?}");
+    }
+}
+
+/// A step whose agent does nothing but wait for a subagent that has gone quiet times out once the
+/// step timeout passes, however often it calls the wait tool, the same way for every agent: its
+/// calls of Bruk's tools aren't work (BRUK-123). The step, and the run's hold, name the subagent
+/// that went quiet, and it is stopped with the step.
+#[test]
+fn a_step_waiting_on_a_quiet_subagent_times_out_however_often_it_waits() {
+    for agent in AGENTS {
+        let f = fixture(agent, move |turn| {
+            if turn.prompt_text() != STEP_PROMPT {
+                // Hung, without a word.
+                turn.wait_for_cancel(Duration::from_secs(20));
+                return FakeTurnEnd::cancelled().with_usage(child_usage());
+            }
+            let server = turn.mcp_server("bruk").unwrap();
+            let started = call_shown(
+                turn,
+                agent,
+                &server,
+                "start-1",
+                "delegate_to_helper",
+                json!({ "task": "Dig." }),
+            );
+            let id = started.split('`').nth(1).unwrap_or_default().to_owned();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut waits = 0;
+            while !turn.is_cancelled() && Instant::now() < deadline {
+                waits += 1;
+                call_shown(
+                    turn,
+                    agent,
+                    &server,
+                    &format!("wait-{waits}"),
+                    "wait_for_subagents",
+                    json!({ "ids": [id] }),
+                );
+            }
+            if turn.is_cancelled() {
+                return FakeTurnEnd::cancelled().with_usage(step_usage());
+            }
+            turn.message("Waited it out.");
+            FakeTurnEnd::end_turn().with_usage(step_usage())
+        });
+        // Waits end every 100 ms, so the step's agent calls the wait tool again and again.
+        let mut req = f.request(Duration::from_millis(100));
+        req.step_timeout = Some(Duration::from_millis(600));
+        let started = Instant::now();
+        let events = run(req);
+        let (status, error) = run_status(&events);
+        assert_eq!(status, RunExecutionState::TimedOut, "{agent:?} {error:?}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{agent:?}");
+        let cause = format!(
+            "{} did nothing but wait for its subagent Helper (helper-1), which sent nothing for 600 ms",
+            agent.name()
+        );
+        let (step_status, preview, _) = step_finished(&events);
+        assert_eq!(step_status, RunStepStatus::TimedOut, "{agent:?}");
+        assert_eq!(preview, cause, "{agent:?}");
+        let held = events
+            .iter()
+            .find_map(|event| match event {
+                RunnerEvent::RunHeld { report } => Some(report.clone()),
+                _ => None,
+            })
+            .expect("the run is held");
+        assert_eq!(held.quiet, Some(Duration::from_millis(600)), "{agent:?}");
+        assert_eq!(held.quiet_subagents, ["Helper (helper-1)"], "{agent:?}");
+        assert_eq!(held.hold.cause, cause, "{agent:?}");
+        let summary = events
+            .iter()
+            .find_map(|event| match event {
+                RunnerEvent::RunFinished { summary, .. } => Some(summary.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            summary,
+            format!("Timed out at step 'Lead the work': {cause}"),
+            "{agent:?}"
+        );
+        let step = shown_step(&events);
+        assert!(waits(&step).len() > 1, "{agent:?}: it kept waiting");
+        assert_eq!(
+            subagent_run(&step, "helper-1").status,
+            SubagentStatus::Stopped,
+            "{agent:?}"
         );
     }
 }

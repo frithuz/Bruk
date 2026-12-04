@@ -31,6 +31,11 @@
 //! - **Stop and close.** [`Subagents::close`] stops every child and waits for them to end, so
 //!   their usage counts: call it before stopping or closing the parent, so children end first.
 //!   [`Subagents::stop`] only asks them to stop.
+//! - **Quiet children** (BRUK-123). What a child does counts toward its parent's quiet timeout,
+//!   through the clock their session requests share, and the parent's calls of these tools don't,
+//!   so a parent that only waits for children that have gone quiet times out with them. The
+//!   children still running then ([`Subagents::running`]) are the ones that went quiet, and
+//!   [`quiet_cause`] names them.
 //! - **What people see** (BRUK-113). The launcher hears each child as its start call starts it
 //!   ([`ChildChange::Delegated`], before any of the child's own events), what the child's session
 //!   does, how it ended (with how long it ran), and what each wait returned
@@ -54,7 +59,7 @@ use factory_module_api::{
     },
     settings::SelectChoice,
 };
-use factory_types::{SubagentRef, SubagentStatus, SubagentWait};
+use factory_types::{SubagentRef, SubagentStatus, SubagentWait, format_span};
 use serde_json::{Value, json};
 
 use crate::{
@@ -205,6 +210,25 @@ pub fn is_subagent_tool_call(call: &ToolCall) -> bool {
                 .is_some_and(is_ours)
     });
     named || from_input
+}
+
+/// Why Bruk stopped a step or chat reply whose agent, `agent`, went quiet for `quiet`, the step
+/// timeout: `"Claude sent nothing for 30 minutes"`, or, when `subagents` (their labels,
+/// [`SubagentChild::label`]) were still running then, `"Claude did nothing but wait for its
+/// subagent Reviewer (reviewer-1), which sent nothing for 30 minutes"` (BRUK-123): the agent's
+/// waits don't count, so they had gone quiet too.
+pub fn quiet_cause(agent: &str, quiet: Duration, subagents: &[String]) -> String {
+    let span = format_span(quiet);
+    match subagents.split_last() {
+        None => format!("{agent} sent nothing for {span}"),
+        Some((only, [])) => format!(
+            "{agent} did nothing but wait for its subagent {only}, which sent nothing for {span}"
+        ),
+        Some((last, rest)) => format!(
+            "{agent} did nothing but wait for its subagents {} and {last}, which sent nothing for {span}",
+            rest.join(", ")
+        ),
+    }
 }
 
 /// The first line of `text`, cut to 160 characters: what a notice quotes of a child's task or
@@ -553,6 +577,17 @@ impl Subagents {
             log::warn!(target: "bruk::modules", "subagents.force_close");
             session.close();
         }
+    }
+
+    /// The children still running, in the order they were started: not those queued, nor those
+    /// that have ended. When their parent's turn went quiet, these went quiet with it (BRUK-123).
+    pub fn running(&self) -> Vec<SubagentChild> {
+        lock(&self.inner.state)
+            .children
+            .iter()
+            .filter(|child| matches!(child.phase, Phase::Running { .. }))
+            .map(|child| child.info.clone())
+            .collect()
     }
 
     /// Every child that has ended, with its report, in the order they were started.

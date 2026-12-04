@@ -23,9 +23,10 @@
 //!
 //! A step whose agent sends nothing for the project's step timeout (BRUK-116), not counting time
 //! a question waits for a person and with what its subagents do counting as its own, has its turn
-//! cancelled by the host ([`SessionRequest::with_quiet_timeout`]). The step shows as timed out,
-//! with what it used, and the run is held at it ([`RunnerError::Held`]), to run it again (Retry
-//! Step) or stop.
+//! cancelled by the host ([`SessionRequest::with_quiet_timeout`]). Its agent's calls of Bruk's
+//! start and wait tools don't count (BRUK-123), so a step whose agent only waits for subagents that
+//! have gone quiet times out too, naming them. The step shows as timed out, with what it used, and
+//! the run is held at it ([`RunnerError::Held`]), to run it again (Retry Step) or stop.
 //!
 //! A step whose session won't open, or whose turn fails, because its agent is signed out
 //! ([`AgentError::AuthRequired`]: ACP's auth error, or the module's own judgment) holds the run
@@ -61,10 +62,12 @@ use factory_modules::{
     NoHost, PermissionPrompt, PermissionPrompter, PromptSettled, PromptSubagent, ReadOnlyCheck,
     STARTING_AGENTS, SessionEnvironment, SessionEventSink, SessionRequest, SubagentChild,
     SubagentDef, SubagentLauncher, Subagents, TurnError, TurnOutcome, open_timed_out_message,
-    sandbox_mode, subagents::is_subagent_tool_call, unreachable_mcp_servers,
+    sandbox_mode,
+    subagents::{is_subagent_tool_call, quiet_cause},
+    unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretsCache};
-use factory_types::{ProviderLabel, SubagentRun, SubagentWait, format_span};
+use factory_types::{ProviderLabel, SubagentRun, SubagentWait};
 use factory_workflows::{
     definitions::{AgentTaskStepDef, WorkflowNodeDef},
     run_hold::{AgentStepRef, HeldStep, StepAgent},
@@ -553,6 +556,9 @@ struct StepTranscript<'a> {
     /// The step timeout after which the host cancelled the step's last turn, because its agent
     /// and subagents sent nothing for that long (BRUK-116).
     went_quiet: Option<Duration>,
+    /// The subagents still running when the step's last turn went quiet, which went quiet with
+    /// it, as people read them (BRUK-123).
+    quiet_subagents: Vec<String>,
     /// What each of the step's subagents' sessions has done so far that its run doesn't show
     /// yet, by child id.
     children: HashMap<String, ChildLog>,
@@ -1215,6 +1221,8 @@ fn run_session(
     let mut steering_open = session.agent().capabilities.supports_steering;
     let mut stop_sent: Option<Instant> = None;
     let mut quiet_since: Option<Instant> = None;
+    // The subagents still running when the turn went quiet, named before they're stopped.
+    let mut quiet_subagents: Option<Vec<String>> = None;
     let mut cancelled_for_mcp = false;
     let result = loop {
         match rx.recv_timeout(POLL) {
@@ -1229,6 +1237,7 @@ fn run_session(
             Some(at) if at.elapsed() > STOP_GRACE + STOP_GIVE_UP => break None,
             Some(_) => {}
             None if session.went_quiet().is_some() => {
+                quiet_subagents = Some(running_subagents(children));
                 // Not drained here: the turn's end may be waiting on `rx` already.
                 if let Some(children) = children {
                     children.subagents.close(STOP_GRACE);
@@ -1284,6 +1293,11 @@ fn run_session(
         );
     }
     transcript.went_quiet = session.went_quiet();
+    // A turn that ended before this thread saw it go quiet still has its children running.
+    transcript.quiet_subagents = match transcript.went_quiet {
+        Some(_) => quiet_subagents.unwrap_or_else(|| running_subagents(children)),
+        None => Vec::new(),
+    };
     transcript.finish(
         cursor,
         cursor.control.is_stopped() || transcript.went_quiet.is_some(),
@@ -1291,6 +1305,19 @@ fn run_session(
     close_children(transcript);
     session.close();
     SessionEnd::Turn(result)
+}
+
+/// The step's subagents still running, as people read them: when its turn went quiet, the ones
+/// that went quiet with it (BRUK-123).
+fn running_subagents(children: Option<&StepChildren>) -> Vec<String> {
+    children.map_or_else(Vec::new, |children| {
+        children
+            .subagents
+            .running()
+            .iter()
+            .map(SubagentChild::label)
+            .collect()
+    })
 }
 
 /// Shows what has come in so far: the agent's events, and what its subagents did.
@@ -1521,6 +1548,7 @@ pub(crate) fn execute_module_step(
         mcp_stalled: Vec::new(),
         open_timeout_secs: None,
         went_quiet: None,
+        quiet_subagents: Vec::new(),
         children: HashMap::new(),
     };
     // Servers the agent can't reach over their transport (Codex and SSE) are problems of the
@@ -1835,9 +1863,10 @@ pub(crate) fn execute_module_step(
 }
 
 /// Ends an agent step whose agent, and subagents, sent nothing for the project's step timeout
-/// (BRUK-116): it shows as timed out, with what it used, and the run is held at it, to run it
-/// again under the same number (Retry Step) or stop. Nothing it said becomes its output, and the
-/// budget is checked once the step runs to its end.
+/// (BRUK-116), its agent's waits for them aside (BRUK-123): it shows as timed out, with what it
+/// used, and the run is held at it, to run it again under the same number (Retry Step) or stop.
+/// Its transcript, the run's banner and its Inbox item name the subagents that went quiet.
+/// Nothing it said becomes its output, and the budget is checked once the step runs to its end.
 #[allow(clippy::too_many_arguments)]
 fn time_out_step(
     cursor: &mut ExecutionCursor<'_>,
@@ -1849,10 +1878,10 @@ fn time_out_step(
     used: &StepUsage,
     quiet: Duration,
 ) -> RunnerError {
-    let cause = format!(
-        "{} sent nothing for {}",
-        transcript.provider.label(),
-        format_span(quiet)
+    let cause = quiet_cause(
+        &transcript.provider.label(),
+        quiet,
+        &transcript.quiet_subagents,
     );
     transcript.notice(
         cursor,
@@ -1872,10 +1901,11 @@ fn time_out_step(
     });
     emit_live_diffs(cursor);
     log::info!(
-        "workflow.step.timed_out run_id={} step_index={step_index} step={:?} quiet_ms={} duration_ms={duration_ms} tokens={} cost_micros={}",
+        "workflow.step.timed_out run_id={} step_index={step_index} step={:?} quiet_ms={} quiet_subagents={} duration_ms={duration_ms} tokens={} cost_micros={}",
         cursor.request.run_id,
         step.name,
         quiet.as_millis(),
+        transcript.quiet_subagents.len(),
         used.tokens,
         used.cost_micros,
     );
@@ -1901,6 +1931,7 @@ fn time_out_step(
         },
         ahead,
         quiet: Some(quiet),
+        quiet_subagents: transcript.quiet_subagents.clone(),
         signed_out: false,
         moved: None,
         frames: Vec::new(),
@@ -1985,6 +2016,7 @@ fn hold_moved_step(
         },
         ahead,
         quiet: None,
+        quiet_subagents: Vec::new(),
         signed_out: false,
         moved: Some(moved),
         frames: Vec::new(),
@@ -2076,6 +2108,7 @@ fn sign_in_step(
         },
         ahead,
         quiet: None,
+        quiet_subagents: Vec::new(),
         signed_out: true,
         moved: None,
         frames: Vec::new(),

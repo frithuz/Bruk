@@ -34,7 +34,8 @@ prices rather than billed."
 
 The budget is checked when a step ends, not while it runs, so one long step can go past it by
 whatever that step spends. The step timeout (Project Settings › Agents & limits) stops only a step
-that goes quiet, not one that keeps working. A step held as Timed out or Needs sign-in (see
+that goes quiet, not one that keeps working, though an agent that only waits for subagents that
+have gone quiet counts as quiet, however often it waits. A step held as Timed out or Needs sign-in (see
 [Held runs](../workflows/held-runs.md)) counts what it used, and the budget is checked once
 **Retry Step** has run it to its end.
 

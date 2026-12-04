@@ -1300,6 +1300,7 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
             }],
             resume: None,
             quiet_secs: None,
+            quiet_subagents: Vec::new(),
             signed_out: false,
             moved: None,
         }),
@@ -1359,7 +1360,8 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
 
 /// A run that timed out at a step (BRUK-116) is held as a frozen one is: its Inbox item says how
 /// long the step was quiet, and its banner offers Retry Step and Stop Run, never Restart Fresh.
-/// While the step's agent can't run, its banner says so and offers what gives it back first.
+/// While the step's agent can't run, its banner says so and offers what gives it back first. A
+/// step whose agent waited for subagents that had gone quiet too names them (BRUK-123).
 #[test]
 fn a_run_that_timed_out_offers_retry_step_once_its_agent_can_run() {
     use factory_workflows::{
@@ -1427,6 +1429,7 @@ fn a_run_that_timed_out_offers_retry_step_once_its_agent_can_run() {
             }],
             resume: None,
             quiet_secs: Some(1_800),
+            quiet_subagents: Vec::new(),
             signed_out: false,
             moved: None,
         }),
@@ -1475,7 +1478,18 @@ fn a_run_that_timed_out_offers_retry_step_once_its_agent_can_run() {
     assert_eq!(banner.action, None);
     assert_eq!(
         banner.message,
-        "Step 'Implement' timed out: Claude sent nothing for 30 minutes, so Bruk stopped it. Retry Step runs it again, and the steps before it keep their work."
+        "Step 'Implement' timed out: Claude sent nothing for 30 minutes, so Bruk stopped the step. Retry Step runs it again, and the steps before it keep their work."
+    );
+
+    // Its agent waited for subagents that had gone quiet too: the banner names them.
+    let mut waited = run.clone();
+    waited.record.quiet_subagents = vec![
+        "Reviewer (reviewer-1)".to_owned(),
+        "Scout (scout-1)".to_owned(),
+    ];
+    assert_eq!(
+        waited.banner(&s.core).message,
+        "Step 'Implement' timed out: Claude did nothing but wait for its subagents Reviewer (reviewer-1) and Scout (scout-1), which sent nothing for 30 minutes, so Bruk stopped the step. Retry Step runs it again, and the steps before it keep their work."
     );
 }
 
@@ -1549,6 +1563,7 @@ fn a_run_whose_read_only_step_moved_its_checkout_offers_retry_step() {
             }],
             resume: None,
             quiet_secs: None,
+            quiet_subagents: Vec::new(),
             signed_out: false,
             moved: Some("checked out `fix` in place of `main`".to_owned()),
         }),

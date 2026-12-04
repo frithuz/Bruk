@@ -112,6 +112,11 @@ impl PolicyContext {
         &self.mcp_servers
     }
 
+    /// Whether the host serves the session Bruk's own MCP server.
+    pub fn serves_bruk_server(&self) -> bool {
+        self.bruk_server
+    }
+
     /// The agent's tool lists.
     #[must_use]
     pub fn with_tool_policy(mut self, tools: ToolPolicy) -> Self {

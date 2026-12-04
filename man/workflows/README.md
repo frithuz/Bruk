@@ -35,7 +35,9 @@ A step whose agent sends nothing (no reply, thought, tool call, plan or usage re
 project's **Step timeout** (Project Settings › Agents & limits: 5 to 120 minutes, 30 unless
 changed) is stopped as Stop would stop it. Time a question waits for you in the Inbox doesn't
 count, and what the step's subagents do counts as the step's own, so a step waiting on a subagent
-that works isn't stopped. The step shows as **Timed out**, with what it used counted, and the run
+that works isn't stopped. Its agent's calls to start subagents and wait for them don't count,
+though: a step whose agent only waits for subagents that have all gone quiet is stopped too,
+however often it waits, and says which of them went quiet. The step shows as **Timed out**, with what it used counted, and the run
 waits at that step as **Timed out**, keeping the earlier steps' work: **Retry Step** runs the step
 again, and **Stop Run** ends the run (see [Held runs](held-runs.md#timed-out-runs)).
 

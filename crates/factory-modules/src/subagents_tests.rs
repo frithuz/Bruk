@@ -28,7 +28,7 @@ use crate::{
     BrukTool, BrukToolCall, BrukTools, ChildChange, ChildModels, ChildOutcome, ModelPick,
     ModuleHost, ModuleHostConfig, SessionRequest, SubagentChild, SubagentDef, SubagentLauncher,
     SubagentSettings, Subagents, lock,
-    subagents::{WAIT_TOOL, excerpt},
+    subagents::{WAIT_TOOL, excerpt, quiet_cause},
 };
 
 /// What the fake agent's sessions were asked, and what lets a waiting turn end.
@@ -438,12 +438,21 @@ fn starts_beyond_the_limit_are_queued_and_listed_as_still_running() {
         "{answer}"
     );
     assert_eq!(lock(&f.seen.starts).len(), 1, "only one runs at once");
+    // Only the one that runs counts as running, for naming those that went quiet (BRUK-123).
+    let running: Vec<String> = f
+        .subagents
+        .running()
+        .iter()
+        .map(SubagentChild::label)
+        .collect();
+    assert_eq!(running, ["Reviewer (reviewer-1)"]);
     f.seen.release.store(true, Ordering::SeqCst);
     assert!(wait_until(Duration::from_secs(10), || f
         .subagents
         .finished()
         .len()
         == 2));
+    assert!(f.subagents.running().is_empty());
     // The first starts on a thread of its own, so it may say so after the second is queued.
     let mut changes = f.changes();
     changes[1..3].sort();
@@ -724,4 +733,31 @@ fn notices_quote_the_first_line_of_a_task_cut_short() {
     let quoted = excerpt(&long);
     assert_eq!(quoted.chars().count(), 161);
     assert!(quoted.ends_with('\u{2026}'));
+}
+
+/// A step or reply that went quiet says why, naming the subagents its agent waited for when they
+/// had gone quiet too (BRUK-123).
+#[test]
+fn a_quiet_turn_names_the_subagents_that_went_quiet_with_it() {
+    let quiet = Duration::from_secs(1_800);
+    assert_eq!(
+        quiet_cause("Claude", quiet, &[]),
+        "Claude sent nothing for 30 minutes"
+    );
+    assert_eq!(
+        quiet_cause("Codex", quiet, &["Reviewer (reviewer-1)".to_owned()]),
+        "Codex did nothing but wait for its subagent Reviewer (reviewer-1), which sent nothing for 30 minutes"
+    );
+    assert_eq!(
+        quiet_cause(
+            "Antigravity",
+            Duration::from_millis(500),
+            &[
+                "Reviewer (reviewer-1)".to_owned(),
+                "Reviewer (reviewer-2)".to_owned(),
+                "Test writer (test-writer-1)".to_owned(),
+            ]
+        ),
+        "Antigravity did nothing but wait for its subagents Reviewer (reviewer-1), Reviewer (reviewer-2) and Test writer (test-writer-1), which sent nothing for 500 ms"
+    );
 }

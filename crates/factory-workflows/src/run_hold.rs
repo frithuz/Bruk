@@ -179,6 +179,11 @@ pub struct HeldRunRecord {
     /// agent had sent nothing when Bruk stopped it. Going on runs that step again (Retry Step).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_secs: Option<u64>,
+    /// For a run that timed out at `before_step` while its agent waited for subagents: the ones
+    /// still running, which had gone quiet too (BRUK-123), as people read them (`Reviewer
+    /// (reviewer-1)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quiet_subagents: Vec<String>,
     /// For a run whose step `before_step` found its agent signed out (BRUK-117): going on runs
     /// that step again (Retry Step), once the agent is signed in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -410,6 +415,7 @@ nodes:
                 elapsed_ms: 900,
             }),
             quiet_secs: Some(1_800),
+            quiet_subagents: vec!["Reviewer (reviewer-1)".to_owned()],
             signed_out: true,
             moved: Some("checked out `fix` in place of `main`".to_owned()),
         };

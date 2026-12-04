@@ -80,8 +80,10 @@ modules from outside Bruk:
   does, with a warning. Stop calls `AgentSession::cancel`, and if the turn hasn't ended after a
   grace period (5 s), the host stops every process the module started with the session's
   environment; closing a session stops them too. A turn that sends no event for the project's step
-  timeout, not counting the time a permission question waits for a person, and with the events of
-  its subagents' sessions counting as its own, is cancelled the same way, grace period and all. Send
+  timeout, not counting the time a permission question waits for a person, with the events of
+  its subagents' sessions counting as its own, and without those about its calls of Bruk's own
+  tools (an agent that only waits for its subagents isn't working), is cancelled the same way,
+  grace period and all. Send
   events as the turn goes, and end a cancelled turn promptly with `StopReason::Cancelled` and what
   it used.
 - **Process containment.** Every process a module starts runs in its own process group and
@@ -146,5 +148,5 @@ message again, and Start Without All of Them when several stopped it; one that f
 stopping the reply gets Leave It Out, which only leaves it out of later sessions. A turn whose
 session timed out while opening, with no server to blame, fails with Try Again, which sends the
 message again. A turn the host cancelled for going quiet fails saying how long the agent sent
-nothing. A turn whose session or turn fails with `AgentError::AuthRequired` fails and freezes the
+nothing, naming the subagents it was waiting for when they had gone quiet too. A turn whose session or turn fails with `AgentError::AuthRequired` fails and freezes the
 chat as needing sign-in, and Bruk checks the agent again at once.

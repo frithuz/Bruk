@@ -3778,6 +3778,7 @@ mod tests {
             }],
             resume: None,
             quiet_secs: None,
+            quiet_subagents: Vec::new(),
             signed_out: false,
             moved: None,
         };

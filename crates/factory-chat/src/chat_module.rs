@@ -26,7 +26,9 @@
 //!
 //! A turn whose agent sends nothing for the project's step timeout (BRUK-116), not counting time
 //! a question waits for the user and with what its subagents do counting as its own, is cancelled
-//! by the host, and the chat says so.
+//! by the host, and the chat says so. Its agent's calls of Bruk's start and wait tools don't count
+//! (BRUK-123), so a turn whose agent only waits for subagents that have gone quiet is cancelled
+//! too, and the chat names them.
 //!
 //! A turn whose session won't open, or whose turn fails, because the chat's agent is signed out
 //! (BRUK-117: [`AgentError::AuthRequired`]) says so ([`ChatEvent::AgentSignedOut`]) before it
@@ -57,12 +59,13 @@ use factory_modules::{
     NoHost, PermissionPrompt, PermissionPrompter, PromptSettled, PromptSubagent, ReadOnlyCheck,
     STARTING_AGENTS, SessionEnvironment, SessionEventSink, SessionRequest, SubagentChild,
     SubagentDef, SubagentLauncher, Subagents, TurnError, TurnOutcome, open_timed_out_message,
-    sandbox_mode, subagents::is_subagent_tool_call, unreachable_mcp_servers,
+    sandbox_mode,
+    subagents::{is_subagent_tool_call, quiet_cause},
+    unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretRedactor};
 use factory_types::{
     ProviderLabel, SSH_AUTH_SOCK_ENV, SubagentEnd, SubagentRun, SubagentWait, current_unix_seconds,
-    format_span,
 };
 use factory_workflows::step_context::{StepContextBundle, SubagentContextSpec};
 use serde_json::Value;
@@ -334,6 +337,19 @@ fn chat_children(
     Some(ChatChildren {
         subagents,
         launcher,
+    })
+}
+
+/// The chat's subagents still running, as people read them: when its turn went quiet, the ones
+/// that went quiet with it (BRUK-123).
+fn running_subagents(children: Option<&ChatChildren>) -> Vec<String> {
+    children.map_or_else(Vec::new, |children| {
+        children
+            .subagents
+            .running()
+            .iter()
+            .map(SubagentChild::label)
+            .collect()
     })
 }
 
@@ -1348,6 +1364,8 @@ pub(crate) fn run_module_turn(
     let mut steering_open = session.agent().capabilities.supports_steering;
     let mut stop_sent: Option<Instant> = None;
     let mut quiet_since: Option<Instant> = None;
+    // The subagents still running when the turn went quiet, named before they're stopped.
+    let mut quiet_subagents: Option<Vec<String>> = None;
     let mut cancelled_for_mcp = false;
     let result = loop {
         match rx.recv_timeout(POLL) {
@@ -1362,6 +1380,7 @@ pub(crate) fn run_module_turn(
             Some(at) if at.elapsed() > STOP_GRACE + STOP_GIVE_UP => break None,
             Some(_) => {}
             None if session.went_quiet().is_some() => {
+                quiet_subagents = Some(running_subagents(children.as_ref()));
                 close_children();
                 quiet_since = Some(Instant::now());
             }
@@ -1393,6 +1412,12 @@ pub(crate) fn run_module_turn(
         }
     };
     drain(&rx, &mut transcript);
+    // A turn that ended before this thread saw it go quiet still has its children running.
+    let quiet_subagents = match quiet_subagents {
+        Some(named) => named,
+        None if session.went_quiet().is_some() => running_subagents(children.as_ref()),
+        None => Vec::new(),
+    };
     // Children end with their turn, those the agent started and never waited for among them.
     close_children();
     drain(&rx, &mut transcript);
@@ -1479,19 +1504,21 @@ pub(crate) fn run_module_turn(
             text: redactor.redact(report),
         });
     }
-    // A turn the host cancelled for going quiet ends saying so; what it used still counts.
+    // A turn the host cancelled for going quiet ends saying so, naming the subagents that went
+    // quiet with it; what it used still counts.
     let failure = match went_quiet {
         Some(quiet) => Some(format!(
-            "{label} sent nothing for {}, so Bruk stopped this reply.",
-            format_span(quiet)
+            "{}, so Bruk stopped this reply.",
+            quiet_cause(&label, quiet, &quiet_subagents)
         )),
         None => failure,
     };
     transcript.turn_usage(usage.as_ref());
     log::info!(
-        "chat.turn.agent_module_finished provider={} stopped={stopped} went_quiet_ms={:?} failed={} tokens={} subagent_tokens={} cost_micros={} estimate={}",
+        "chat.turn.agent_module_finished provider={} stopped={stopped} went_quiet_ms={:?} quiet_subagents={} failed={} tokens={} subagent_tokens={} cost_micros={} estimate={}",
         provider.as_str(),
         went_quiet.map(|quiet| quiet.as_millis()),
+        quiet_subagents.len(),
         failure.is_some() || !transcript.mcp_blocking.is_empty(),
         usage.as_ref().map_or(0, UsageReport::total_tokens),
         transcript.children_tokens().total(),
