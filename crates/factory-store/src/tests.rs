@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::future::Future;
 use std::path::Path;
@@ -15,7 +15,9 @@ use factory_config::{
     AgentModuleCheck, AppPreferences, AttentionRequestBody, AttentionRequestKind, BrukHome,
     InboxState, ReviewFileStat,
 };
-use factory_github::{ProjectWorkQueue, WorkQueueStage};
+use factory_github::{
+    IntakeRule, NextIssueCheck, ProjectWorkQueue, QueueRunOutcome, WorkQueueStage,
+};
 use factory_module_api::settings::SelectChoice;
 use factory_runner::{PermissionPrompt, RunControlHandle, RunnerEvent};
 use factory_secrets::MemoryStore;
@@ -56,6 +58,8 @@ use crate::runs::spawn::{
 use crate::shell::ActiveView;
 use crate::state::{AppState, PathLookup, update_app_state};
 use crate::updater::Updater;
+use crate::work_queue::checks::{IssueChecks, projects_due};
+use crate::work_queue::take_matching_work;
 
 fn question(network_host: Option<&str>, command: Option<&str>, escapes: bool) -> PermissionPrompt {
     PermissionPrompt {
@@ -3119,4 +3123,142 @@ fn download_progress_only_counts_while_a_download_runs() {
         updater.state,
         UpdaterState::Error("Download interrupted".to_owned())
     );
+}
+
+/// Every project that checks for new issues by itself is due a check at launch, whichever is
+/// selected, then on an interval of its own after its last sync ended, however that sync went. A
+/// project one of whose syncs runs is never due, so its syncs never overlap (BRUK-141).
+#[test]
+fn each_project_checks_for_new_issues_at_launch_and_then_on_its_own_interval() {
+    let launch = std::time::Instant::now();
+    let minutes = |n: u64| std::time::Duration::from_secs(n * 60);
+    let secs = std::time::Duration::from_secs;
+    let mut checks = IssueChecks::default();
+    let projects = [("api", minutes(5)), ("web", minutes(15))];
+    let idle = BTreeSet::new();
+
+    assert_eq!(
+        projects_due(&checks, projects, &idle, launch),
+        ["api", "web"]
+    );
+    // While api's sync runs, only web is due.
+    let api_syncing = BTreeSet::from(["api".to_owned()]);
+    assert_eq!(
+        projects_due(&checks, projects, &api_syncing, launch),
+        ["web"]
+    );
+    assert_eq!(
+        checks.next_check("api", minutes(5), true, launch),
+        NextIssueCheck::Running
+    );
+
+    // api's sync worked and web's failed: each checks again an interval of its own later.
+    checks.note_sync_ended("api", launch + secs(2));
+    checks.note_sync_ended("web", launch + secs(3));
+    assert!(projects_due(&checks, projects, &idle, launch + minutes(4)).is_empty());
+    assert_eq!(
+        checks.next_check("api", minutes(5), false, launch + minutes(2)),
+        NextIssueCheck::In(minutes(3) + secs(2))
+    );
+    assert_eq!(
+        projects_due(&checks, projects, &idle, launch + minutes(5) + secs(2)),
+        ["api"]
+    );
+    assert_eq!(
+        projects_due(&checks, projects, &idle, launch + minutes(15) + secs(3)),
+        ["api", "web"]
+    );
+
+    // A sync started by hand puts the next check off too, and a shorter interval brings it nearer.
+    checks.note_sync_ended("api", launch + minutes(6));
+    assert!(!checks.is_due("api", minutes(5), launch + minutes(10)));
+    assert!(checks.is_due("api", minutes(5), launch + minutes(11)));
+    assert!(checks.is_due("api", minutes(1), launch + minutes(7)));
+    // A check that's due says so as the soonest one.
+    assert_eq!(
+        checks.next_check("api", minutes(1), false, launch + minutes(8)),
+        NextIssueCheck::In(std::time::Duration::ZERO)
+    );
+}
+
+/// A run that ends starts the next queued issues that can start, until as many as the project
+/// runs at once are in progress, but only when the project starts matching work automatically.
+/// It passes over issues whose workflow can't take them, and the issue whose run just ended, which
+/// a stop put back in Ready for agents (BRUK-141).
+#[test]
+fn a_finished_run_starts_the_next_queued_issue_only_with_automatic_starting_on() {
+    let mut queue = ProjectWorkQueue::empty("web");
+    queue.trusted_authors_only = false;
+    queue.update_intake_rules(
+        Vec::new(),
+        vec![IntakeRule::by_label("docs", "Docs")],
+        "Fix issue".to_owned(),
+    );
+    let issue = |number: u32, labels: &[&str]| {
+        factory_module_api::issues::Issue::new(
+            number,
+            format!("Issue {number}"),
+            format!("https://github.com/acme/web/issues/{number}"),
+        )
+        .with_labels(labels.iter().map(|label| (*label).to_owned()))
+    };
+    queue.apply_issues(
+        "acme/web",
+        &[
+            issue(1, &[]),
+            issue(2, &["docs"]),
+            issue(3, &[]),
+            issue(4, &[]),
+        ],
+    );
+    let first = queue.start_issue(1).unwrap();
+    queue.start_issue(3).unwrap();
+    // Docs is switched off, so #2 waits.
+    let waiting = BTreeMap::from([(
+        "Docs".to_owned(),
+        crate::runs::held_back::QueueWait::SwitchedOff {
+            workflow: "Docs".to_owned(),
+        },
+    )]);
+    let mut settings = factory_config::ProjectSettings::empty("web", "/tmp/web", "main");
+    settings.max_concurrent_runs = 2;
+
+    // #1's run is stopped: it goes back to Ready for agents, ahead of #2 and #4.
+    assert!(queue.finish_item_run(1, first, QueueRunOutcome::Stopped));
+    let ready = |queue: &ProjectWorkQueue| {
+        queue
+            .items_in_stage(WorkQueueStage::ReadyForAgents)
+            .iter()
+            .map(|item| item.issue_number)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ready(&queue), [1, 2, 4]);
+
+    // Without automatic starting, nothing starts.
+    assert!(take_matching_work(&mut queue, &settings, &waiting, Some(1)).is_empty());
+    assert_eq!(queue.busy_slots(), 1);
+
+    // With it, #4 starts: #1 just ended and #2's workflow is off. That fills both slots.
+    settings.auto_start_matching_work = true;
+    assert_eq!(
+        take_matching_work(&mut queue, &settings, &waiting, Some(1)),
+        [4]
+    );
+    assert_eq!(queue.busy_slots(), 2);
+    assert!(take_matching_work(&mut queue, &settings, &waiting, None).is_empty());
+
+    // #3's run finishes, freeing a slot for #1.
+    let third = queue.item(3).unwrap().run_number.unwrap();
+    assert!(queue.finish_item_run(3, third, QueueRunOutcome::Succeeded));
+    assert_eq!(
+        take_matching_work(&mut queue, &settings, &waiting, Some(3)),
+        [1]
+    );
+    assert_eq!(ready(&queue), [2]);
+
+    // An archived project starts nothing.
+    let fourth = queue.item(4).unwrap().run_number.unwrap();
+    assert!(queue.finish_item_run(4, fourth, QueueRunOutcome::Failed));
+    settings.archived = true;
+    assert!(take_matching_work(&mut queue, &settings, &BTreeMap::new(), Some(4)).is_empty());
 }

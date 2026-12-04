@@ -21,6 +21,13 @@ pub const DEFAULT_STEP_TIMEOUT_MINUTES: u32 = 30;
 pub const MIN_STEP_TIMEOUT_MINUTES: u32 = 5;
 /// The longest step timeout Project Settings offers, in minutes.
 pub const MAX_STEP_TIMEOUT_MINUTES: u32 = 120;
+/// How often Bruk checks a project's issue source for new issues by itself unless the project
+/// says otherwise, in minutes (BRUK-141).
+pub const DEFAULT_ISSUE_CHECK_MINUTES: u32 = 5;
+/// The most often Project Settings lets a project check for new issues, in minutes.
+pub const MIN_ISSUE_CHECK_MINUTES: u32 = 1;
+/// The least often Project Settings lets a project check for new issues, in minutes.
+pub const MAX_ISSUE_CHECK_MINUTES: u32 = 60;
 
 /// Left-rail navigation sections inside the Project Settings window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -218,6 +225,11 @@ pub struct ProjectSettings {
     #[serde(default)]
     pub max_concurrent_subagents: Option<u32>,
     pub auto_start_matching_work: bool,
+    /// How often Bruk checks the issue source for new issues by itself, in minutes: "Check for
+    /// new issues every N minutes". Settings saved before it existed check every
+    /// [`DEFAULT_ISSUE_CHECK_MINUTES`].
+    #[serde(default = "default_issue_check_minutes")]
+    pub issue_check_minutes: u32,
     pub add_working_label: bool,
     pub comment_with_run_summary: bool,
     pub link_pr_closes_issue: bool,
@@ -271,6 +283,10 @@ fn trusted_authors_only_by_default() -> bool {
     true
 }
 
+fn default_issue_check_minutes() -> u32 {
+    DEFAULT_ISSUE_CHECK_MINUTES
+}
+
 /// Reads a saved default provider, falling back to Claude for one Bruk no longer offers (such
 /// as `open_router`, from before OpenRouter was removed) or that isn't an agent id at all, so
 /// older settings keep loading.
@@ -303,6 +319,33 @@ impl ProjectSettings {
     /// [`ProjectSettings::step_timeout`] for a project without settings.
     pub fn default_step_timeout() -> Duration {
         Duration::from_secs(u64::from(DEFAULT_STEP_TIMEOUT_MINUTES) * 60)
+    }
+
+    /// How long after one check of the issue source Bruk checks it again by itself (BRUK-141):
+    /// the project's interval, within what Project Settings offers.
+    pub fn issue_check_interval(&self) -> Duration {
+        let minutes = self
+            .issue_check_minutes
+            .clamp(MIN_ISSUE_CHECK_MINUTES, MAX_ISSUE_CHECK_MINUTES);
+        Duration::from_secs(u64::from(minutes) * 60)
+    }
+
+    /// Steps how often the issue source is checked for new issues, within what Project Settings
+    /// offers.
+    pub fn step_issue_check_minutes(&mut self, delta: i32) {
+        self.issue_check_minutes = (self.issue_check_minutes as i32 + delta).clamp(
+            MIN_ISSUE_CHECK_MINUTES as i32,
+            MAX_ISSUE_CHECK_MINUTES as i32,
+        ) as u32;
+    }
+
+    /// Whether Bruk checks the issue source for new issues by itself (BRUK-141): a module's
+    /// source, once its issues have synced (with Sync or Test & Sync), in a project that isn't
+    /// archived. Whether the module is on is the module host's to say.
+    pub fn checks_issues_by_itself(&self) -> bool {
+        self.issue_source.module_source().is_some()
+            && self.last_synced_at.is_some()
+            && !self.archived
     }
 
     /// Clean initial settings for a real project with no mocked issue counts, rules, or secrets.
@@ -341,6 +384,7 @@ impl ProjectSettings {
             max_concurrent_runs: 2,
             max_concurrent_subagents: None,
             auto_start_matching_work: false,
+            issue_check_minutes: DEFAULT_ISSUE_CHECK_MINUTES,
             add_working_label: true,
             comment_with_run_summary: true,
             link_pr_closes_issue: true,
@@ -448,6 +492,7 @@ impl ProjectSettings {
             max_concurrent_runs: 2,
             max_concurrent_subagents: None,
             auto_start_matching_work: true,
+            issue_check_minutes: DEFAULT_ISSUE_CHECK_MINUTES,
             add_working_label: true,
             comment_with_run_summary: true,
             link_pr_closes_issue: true,
@@ -1116,6 +1161,54 @@ mod tests {
         let round_trip: ProjectSettings =
             serde_json::from_str(&serde_json::to_string(&anyone).unwrap()).unwrap();
         assert!(!round_trip.trusted_authors_only);
+    }
+
+    /// Every project checks for new issues every five minutes unless it says otherwise, settings
+    /// saved before the check existed included, and Project Settings keeps it between one minute
+    /// and an hour (BRUK-141).
+    #[test]
+    fn a_project_checks_for_new_issues_every_five_minutes_unless_it_says_otherwise() {
+        let mut json =
+            serde_json::to_value(ProjectSettings::empty("api", "/tmp/api", "main")).unwrap();
+        json.as_object_mut().unwrap().remove("issue_check_minutes");
+        let mut loaded: ProjectSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.issue_check_minutes, DEFAULT_ISSUE_CHECK_MINUTES);
+        assert_eq!(loaded.issue_check_interval(), Duration::from_secs(5 * 60));
+
+        loaded.step_issue_check_minutes(-10);
+        assert_eq!(loaded.issue_check_minutes, MIN_ISSUE_CHECK_MINUTES);
+        loaded.step_issue_check_minutes(100);
+        assert_eq!(loaded.issue_check_minutes, MAX_ISSUE_CHECK_MINUTES);
+        assert_eq!(loaded.issue_check_interval(), Duration::from_secs(60 * 60));
+        loaded.issue_check_minutes = 0;
+        assert_eq!(loaded.issue_check_interval(), Duration::from_secs(60));
+
+        let mut set = ProjectSettings::empty("api", "/tmp/api", "main");
+        set.issue_check_minutes = 15;
+        let round_trip: ProjectSettings =
+            serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+        assert_eq!(round_trip.issue_check_minutes, 15);
+    }
+
+    /// Only a module's source whose issues have synced checks for new ones by itself, and not
+    /// while its project is archived.
+    #[test]
+    fn a_project_checks_for_new_issues_by_itself_once_its_issues_have_synced() {
+        let mut settings = ProjectSettings::empty("api", "/tmp/api", "main");
+        assert!(!settings.checks_issues_by_itself());
+        settings.apply_sync_error("gh isn't on PATH");
+        assert!(!settings.checks_issues_by_itself());
+        settings.apply_sync_success(3, 1_700_000_000);
+        assert!(settings.checks_issues_by_itself());
+        // A sync that fails later tries again at the next check.
+        settings.apply_sync_error("HTTP 502");
+        assert!(settings.checks_issues_by_itself());
+
+        settings.archived = true;
+        assert!(!settings.checks_issues_by_itself());
+        settings.archived = false;
+        settings.set_issue_source(IssueSourceKind::ItsAPlan);
+        assert!(!settings.checks_issues_by_itself());
     }
 
     #[test]

@@ -815,7 +815,7 @@ impl AppState {
                 work_queue_selected_issue,
                 work_queue_inspector_visible: true,
                 work_queue_unmatched_expanded: false,
-                work_queue_syncing: false,
+                syncing: BTreeSet::new(),
             },
             dashboard: Dashboard {
                 dashboard_dataset,

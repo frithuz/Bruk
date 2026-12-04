@@ -88,7 +88,8 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     assert!(app.screen().shows("Open on GitHub"));
     assert!(app.screen().shows("label bug → Fix issue"));
     assert!(app.screen().shows("1 of 3"));
-    assert!(app.screen().shows("When an agent slot frees"));
+    // Both of api-gateway's slots are busy, and it starts matching work by itself.
+    assert!(app.screen().shows("When a run finishes"));
     assert!(app.screen().shows("Bruk will update the issue"));
     assert!(
         app.screen()
@@ -1189,6 +1190,28 @@ exit 0
         assert!(reopened.screen().shows("Retry webhook timeouts"));
         assert!(reopened.screen().shows("Audit billing metrics"));
 
+        // Its issues have synced, so Bruk checks for new ones by itself once it has started
+        // (BRUK-141), saying nothing on the status line.
+        wait_until("the check at launch", || {
+            std::fs::read_to_string(&gh_log)
+                .unwrap_or_default()
+                .matches("search/issues")
+                .count()
+                == 2
+        });
+        reopened
+            .wait_until(
+                "the check at launch to end",
+                std::time::Duration::from_secs(10),
+                |screen| screen.enabled("id:wq-header-sync") == Ok(true),
+            )
+            .unwrap();
+        assert!(
+            !reopened
+                .screen()
+                .shows("Syncing GitHub Issues for billing-api…")
+        );
+
         // GitHub turns gh's login down: the failure surfaces cleanly.
         std::fs::write(&unauthorized, "").unwrap();
         reopened.press_key("mod+shift+,").unwrap();
@@ -1610,6 +1633,250 @@ fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes(
     app.wait_for_gone("id:wq-card-202-waits", std::time::Duration::from_secs(10))
         .unwrap();
     assert!(app.screen().enabled("id:wq-inspector-start-now").unwrap());
+}
+
+/// A git repository named `name` in `dir` whose origin is `acme/<name>` on GitHub.
+#[cfg(unix)]
+fn github_repo_dir(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    use std::process::{Command, Stdio};
+
+    let repo_dir = dir.join(name);
+    for args in [
+        vec!["init".to_owned(), repo_dir.display().to_string()],
+        vec![
+            "-C".to_owned(),
+            repo_dir.display().to_string(),
+            "remote".to_owned(),
+            "add".to_owned(),
+            "origin".to_owned(),
+            format!("git@github.com:acme/{name}.git"),
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(&args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    repo_dir
+}
+
+/// Settings of project `name` in `repo_dir` whose issues come from `acme/<name>` on GitHub
+/// (the GitHub module takes the repository over as it starts), the ones labeled agent-ready
+/// going to Fix issue, and have synced before, so Bruk checks for new ones by itself.
+#[cfg(unix)]
+fn synced_intake_settings(
+    name: &str,
+    repo_dir: &std::path::Path,
+) -> factory_core::project_settings::ProjectSettings {
+    let mut settings = factory_core::project_settings::ProjectSettings::empty(
+        name,
+        &repo_dir.display().to_string(),
+        "main",
+    );
+    settings.github_repo = format!("acme/{name}");
+    settings.intake_filters = vec![factory_core::issues::IssueFilterClause::label(
+        "agent-ready",
+    )];
+    settings.set_fallback_workflow("Fix issue");
+    settings.apply_sync_success(0, factory_github::current_unix_seconds());
+    settings
+}
+
+/// GitHub's issue search answering with issues `numbers` of `acme/<repo>`, labeled agent-ready.
+#[cfg(unix)]
+fn issue_search_json(repo: &str, numbers: &[u32]) -> String {
+    let items: Vec<serde_json::Value> = numbers
+        .iter()
+        .map(|number| {
+            serde_json::json!({
+                "number": number, "title": format!("Issue {number}"), "body": "Do it.",
+                "labels": [{"name": "agent-ready"}], "user": {"login": "alice"},
+                "author_association": "MEMBER", "state": "open",
+                "html_url": format!("https://github.com/acme/{repo}/issues/{number}")
+            })
+        })
+        .collect();
+    serde_json::json!({"total_count": items.len(), "incomplete_results": false, "items": items})
+        .to_string()
+}
+
+/// Every project whose issues have synced checks its issue source for new ones once Bruk has
+/// started, whichever project is selected, and says nothing on the status line; a project whose
+/// issues never synced doesn't (BRUK-141). When the checks come after that is the store's tests'.
+/// Its projects have names of their own: runs going are known across the tests that run at once.
+#[cfg(unix)]
+#[test]
+fn projects_whose_issues_have_synced_check_for_new_ones_at_launch_without_being_selected() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let bin_dir = temp.path().join("bin");
+    let gh_log = temp.path().join("gh.log");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let search = temp.path().join("search.json");
+    std::fs::write(&search, issue_search_json("launch-beta", &[401])).unwrap();
+    write_fake_cli(
+        &bin_dir,
+        "gh",
+        &format!(
+            "#!/bin/sh\necho \"ARGS=$*\" >> \"{}\"\nif [ \"$1\" = \"api\" ]; then\n  cat \"{}\"\nfi\nexit 0\n",
+            gh_log.display(),
+            search.display()
+        ),
+    );
+    let names = ["launch-alpha", "launch-beta", "launch-gamma"];
+    let ids = {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        names.map(|name| {
+            let repo_dir = github_repo_dir(temp.path(), name);
+            let project = db.register_project(name, &repo_dir, "main", "").unwrap();
+            let mut settings = synced_intake_settings(name, &repo_dir);
+            if name == "launch-gamma" {
+                settings.last_synced_at = None;
+                settings.source_connected = false;
+            }
+            db.save_project_settings(project.id, &settings).unwrap();
+            project.id
+        })
+    };
+    let searched = |name: &str| {
+        std::fs::read_to_string(&gh_log)
+            .unwrap_or_default()
+            .contains(&format!("q=repo:acme/{name} is:issue"))
+    };
+
+    let app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
+    wait_until("alpha and beta to check for new issues", || {
+        searched("launch-alpha") && searched("launch-beta")
+    });
+    // Beta's queue has the issue its check found, though nobody opened it.
+    let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+    wait_until("beta's queue to keep #401", || {
+        db.load_project_work_queue(ids[1])
+            .ok()
+            .flatten()
+            .is_some_and(|queue| queue.item(401).is_some())
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!searched("launch-gamma"));
+    assert!(
+        !app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.starts_with("Synced ") || text.starts_with("Syncing ")),
+        "{:?}",
+        app.screen().texts()
+    );
+}
+
+/// In a project that starts matching work automatically, a run that ends starts the next queued
+/// issue, up to as many as the project runs at once, and with it off nothing does. A queued
+/// issue's inspector says when it starts: when a run finishes while every slot is busy, when Start
+/// Now is pressed while work doesn't start automatically, and at the next check of the issue
+/// source while a slot is free (BRUK-141). Its project and issues have names of their own: runs
+/// going are known across the tests that run at once.
+#[cfg(unix)]
+#[test]
+fn a_finished_run_starts_the_next_queued_issue_while_work_starts_automatically() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let bin_dir = temp.path().join("bin");
+    let gh_log = temp.path().join("gh.log");
+    let marks = temp.path().join("marks");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&marks).unwrap();
+    let repo_dir = github_repo_dir(temp.path(), "relay-api");
+
+    // Fix issue's one step says it has started its issue, then runs until it's let go.
+    let workflows = repo_dir.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("fix-issue.yaml"),
+        format!(
+            "id: fix-issue\nname: Fix issue\ninputs:\n  issue:\n    type: issue\n    required: true\nnodes:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch \"{dir}/$ISSUE_NUMBER.started\"\n      while [ ! -e \"{dir}/$ISSUE_NUMBER.release\" ]; do sleep 0.1; done\n    env:\n      ISSUE_NUMBER: \"{{{{ inputs.issue.number }}}}\"\n",
+            dir = marks.display()
+        ),
+    )
+    .unwrap();
+    let started = |issue: u32| marks.join(format!("{issue}.started")).exists();
+    let release = |issue: u32| std::fs::write(marks.join(format!("{issue}.release")), "").unwrap();
+
+    let search = temp.path().join("search.json");
+    std::fs::write(&search, issue_search_json("relay-api", &[301, 302, 303])).unwrap();
+    write_fake_cli(
+        &bin_dir,
+        "gh",
+        &format!(
+            "#!/bin/sh\necho \"ARGS=$*\" >> \"{}\"\nif [ \"$1\" = \"api\" ]; then\n  cat \"{}\"\nfi\nexit 0\n",
+            gh_log.display(),
+            search.display()
+        ),
+    );
+    {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("relay-api", &repo_dir, "main", "")
+            .unwrap();
+        let mut settings = synced_intake_settings("relay-api", &repo_dir);
+        settings.auto_start_matching_work = true;
+        settings.max_concurrent_runs = 1;
+        db.save_project_settings(project.id, &settings).unwrap();
+    }
+
+    // The check at launch queues the three issues and starts the first: one runs at once.
+    let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
+    wait_until("#301's run to start", || started(301));
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("relay-api · GitHub Issues · acme/relay-api")
+        .unwrap();
+    app.wait_for("id:wq-card-302").unwrap();
+    app.press("id:wq-card-302").unwrap();
+    app.wait_for("When a run finishes").unwrap();
+    assert!(!started(302));
+
+    // #301's run finishes, and #302 starts in its place.
+    release(301);
+    wait_until("#302's run to start", || started(302));
+    assert!(!started(303));
+
+    // With automatic starting off, #303 waits for Start Now, and #302's end starts nothing.
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("relay-api · Issues & intake").unwrap();
+    app.wait_for("id:ps-auto-start-checkbox").unwrap();
+    app.press("id:ps-auto-start-checkbox").unwrap();
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("id:wq-card-303").unwrap();
+    app.press("id:wq-card-303").unwrap();
+    app.wait_for("When you press Start Now").unwrap();
+    release(302);
+    app.wait_for_within("Run #2 succeeded", std::time::Duration::from_secs(30))
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!started(303));
+
+    // Back on, with the slot free, #303 starts at the project's next check.
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("id:ps-auto-start-checkbox").unwrap();
+    app.press("id:ps-auto-start-checkbox").unwrap();
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("id:wq-card-303").unwrap();
+    app.press("id:wq-card-303").unwrap();
+    app.wait_until(
+        "#303 to start at the next check",
+        std::time::Duration::from_secs(5),
+        |screen| {
+            screen
+                .texts()
+                .iter()
+                .any(|text| text.starts_with("At the next check (in ") && text.ends_with(" min)"))
+        },
+    )
+    .unwrap();
+    assert!(!started(303));
 }
 
 #[cfg(unix)]

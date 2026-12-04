@@ -188,7 +188,7 @@ pub use project_settings::{
     set_project_itsaplan_agent_member, set_project_itsaplan_workspace,
     set_project_max_concurrent_runs_str, set_project_model_override, set_project_network_requests,
     set_project_preferred_runner, set_project_sandbox_escapes, set_project_sandbox_mode,
-    set_project_settings_tab, step_project_max_concurrent_runs,
+    set_project_settings_tab, step_project_issue_check_minutes, step_project_max_concurrent_runs,
     step_project_max_concurrent_subagents, step_project_max_loop_attempts,
     step_project_monthly_budget, step_project_per_run_budget, step_project_permission_timeout,
     step_project_step_timeout, toggle_project_add_working_label, toggle_project_archived,
@@ -276,6 +276,7 @@ pub use updater::{
     download_available_update, install_and_restart_update, open_update_download_url,
     restart_for_staged_update, stage_update_for_quit, updater_banner_visible, updater_state,
 };
+pub use work_queue::checks::watch_issue_checks;
 pub use work_queue::source::{sync_work_queue, test_and_sync_project_issue_source};
 pub use work_queue::{
     active_work_queue, approve_work_queue_review, has_queued_work_issues, intake_workflow_problem,
@@ -285,7 +286,8 @@ pub use work_queue::{
     set_work_queue_view_mode, skip_work_queue_issue, start_next_queued_issue,
     start_work_queue_issue, stop_work_queue_issue, toggle_work_queue_inspector,
     toggle_work_queue_unmatched_expanded, work_queue_for_project, work_queue_inspector_visible,
-    work_queue_syncing, work_queue_unmatched_expanded, work_queue_view_mode,
+    work_queue_starts_label, work_queue_syncing, work_queue_unmatched_expanded,
+    work_queue_view_mode,
 };
 pub use workflow_editor::{
     active_workflow_editor, active_workflow_editor_workflow_id, add_workflow_editor_catalog_agent,

@@ -917,8 +917,12 @@ fn end_held_run(
         "workflow.run.held_ended run_id={run_id} run_number={} outcome={outcome:?} worktree_goes={worktree_goes}",
         saved.run_number
     );
-    if finishes_queue_item && let Some(issue) = issue {
-        spawn_working_label_update(&saved.project_name, issue, false);
+    if finishes_queue_item {
+        if let Some(issue) = issue {
+            spawn_working_label_update(&saved.project_name, issue, false);
+        }
+        // The stopped run starts the next queued issue that can start (BRUK-141).
+        crate::work_queue::start_matching_work(&saved.project_name, issue);
     }
     let checkout = run
         .record

@@ -162,6 +162,18 @@ pub enum QueueRunOutcome {
     Stopped,
 }
 
+/// When Bruk next checks a project's issue source for new issues by itself (BRUK-141).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextIssueCheck {
+    /// It doesn't: the project's issues haven't synced yet, its source's module is off, or it's
+    /// archived.
+    NotScheduled,
+    /// A check is running.
+    Running,
+    /// In this long.
+    In(std::time::Duration),
+}
+
 /// One issue card in a project's work queue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkQueueItem {
@@ -915,12 +927,23 @@ impl ProjectWorkQueue {
             .map(|idx| (idx + 1, total))
     }
 
-    /// Starts text shown in the inspector for a queued issue.
-    pub fn starts_label(&self) -> &'static str {
+    /// When a queued issue that can start does, as its inspector says it: `auto_start` is
+    /// whether the project starts matching work by itself, and `next_check` when Bruk next checks
+    /// its issue source for new issues, which starts what it can.
+    pub fn starts_label(&self, auto_start: bool, next_check: NextIssueCheck) -> String {
+        if !auto_start {
+            return "When you press Start Now".to_owned();
+        }
         if self.busy_slots() >= self.max_agent_slots as usize {
-            "When an agent slot frees"
-        } else {
-            "Immediately"
+            return "When a run finishes".to_owned();
+        }
+        match next_check {
+            NextIssueCheck::NotScheduled => "When you press Start Now".to_owned(),
+            NextIssueCheck::Running => "At the next check (checking now)".to_owned(),
+            NextIssueCheck::In(wait) => {
+                let minutes = wait.as_secs().div_ceil(60).max(1);
+                format!("At the next check (in {minutes} min)")
+            }
         }
     }
 
@@ -1983,6 +2006,50 @@ mod tests {
         assert_eq!(item(&queue, done).status_text, "Run #7 succeeded");
     }
 
+    /// The inspector says when a queued issue starts (BRUK-141): when Start Now is pressed while
+    /// the project doesn't start matching work by itself, else when a run finishes while every
+    /// slot is busy, else at the next check of its issue source, which starts what it can.
+    #[test]
+    fn a_queued_issue_says_when_it_starts() {
+        use std::time::Duration;
+
+        let mut queue = queue_with_started_issues(3);
+        queue.max_agent_slots = 3;
+        let in_three = NextIssueCheck::In(Duration::from_secs(150));
+        assert_eq!(
+            queue.starts_label(false, in_three),
+            "When you press Start Now"
+        );
+        assert_eq!(queue.starts_label(true, in_three), "When a run finishes");
+
+        assert!(queue.finish_item_run(1, 7, QueueRunOutcome::Succeeded));
+        assert_eq!(
+            queue.starts_label(true, in_three),
+            "At the next check (in 3 min)"
+        );
+        assert_eq!(
+            queue.starts_label(true, NextIssueCheck::In(Duration::from_secs(5 * 60))),
+            "At the next check (in 5 min)"
+        );
+        assert_eq!(
+            queue.starts_label(true, NextIssueCheck::In(Duration::ZERO)),
+            "At the next check (in 1 min)"
+        );
+        assert_eq!(
+            queue.starts_label(true, NextIssueCheck::Running),
+            "At the next check (checking now)"
+        );
+        // A project Bruk doesn't check by itself starts it when Start Now is pressed.
+        assert_eq!(
+            queue.starts_label(true, NextIssueCheck::NotScheduled),
+            "When you press Start Now"
+        );
+        assert_eq!(
+            queue.starts_label(false, NextIssueCheck::Running),
+            "When you press Start Now"
+        );
+    }
+
     #[test]
     fn items_whose_run_is_gone_are_requeued() {
         let mut queue = queue_with_started_issues(2);
@@ -2008,7 +2075,10 @@ mod tests {
         assert_eq!(queue.agent_slots_summary(), "2 of 2 busy · 3 waiting");
         assert_eq!(queue.default_selected_issue(), Some(331));
         assert_eq!(queue.queue_position(331), Some((1, 3)));
-        assert_eq!(queue.starts_label(), "When an agent slot frees");
+        assert_eq!(
+            queue.starts_label(true, NextIssueCheck::NotScheduled),
+            "When a run finishes"
+        );
         assert_eq!(
             queue.intake_summary_sentence(),
             "Open issues labeled agent-ready become work. Bugs go to Fix issue, docs to Docs refresh, everything else to Triage new issues."

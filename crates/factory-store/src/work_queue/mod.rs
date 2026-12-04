@@ -1,10 +1,12 @@
 //! The work queue: each project's issues, the workflows they go to, and starting, reviewing,
 //! stopping and requeueing them.
 
+pub(crate) mod checks;
 pub(crate) mod source;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use factory_config::ProjectSettings;
 use factory_github::{ProjectWorkQueue, WorkQueueError, WorkQueueStage, WorkQueueViewMode};
 use factory_secrets::SecretFix;
 use factory_types::ProjectId;
@@ -13,12 +15,12 @@ use nsh_core::prelude::*;
 use crate::inbox::inbox;
 use crate::inbox::setup::close_notifications;
 use crate::project_settings::project_settings;
-use crate::runs::held_back::{queue_wait_untracked, waiting_queue_workflows};
+use crate::runs::held_back::{QueueWait, queue_wait_untracked, waiting_queue_workflows};
 use crate::runs::registry::runner_registry;
 use crate::runs::spawn::{RunInputs, spawn_real_workflow_run};
 use crate::shell::{ActiveView, set_status_message, shell};
 use crate::state::{Core, PathLookup, core};
-use crate::work_queue::source::{spawn_working_label_update, sync_issues_for_active_project};
+use crate::work_queue::source::{SyncKind, spawn_working_label_update, sync_project_issues};
 use crate::workflows_overview::workflows;
 
 /// The work queue of each project, and the Work Queue page's controls.
@@ -29,7 +31,8 @@ pub(crate) struct Queues {
     pub(crate) work_queue_selected_issue: Option<u32>,
     pub(crate) work_queue_inspector_visible: bool,
     pub(crate) work_queue_unmatched_expanded: bool,
-    pub(crate) work_queue_syncing: bool,
+    /// The projects one of whose syncs runs, by name: a project's syncs never overlap.
+    pub(crate) syncing: BTreeSet<String>,
 }
 
 /// The signal that holds [`Queues`]: what reads it draws again when it changes, and only then.
@@ -160,8 +163,34 @@ pub fn work_queue_unmatched_expanded() -> bool {
     queues().with(|s| s.work_queue_unmatched_expanded)
 }
 
+/// Whether one of the selected project's syncs runs, Sync's, Test & Sync's or a check Bruk makes
+/// by itself.
 pub fn work_queue_syncing() -> bool {
-    queues().with(|s| s.work_queue_syncing)
+    core().with(|core| {
+        let project = core.selected_project_name();
+        queues().with(|s| s.syncing.contains(&project))
+    })
+}
+
+/// When the selected project's queued issue starts, as its inspector says it (BRUK-141): when you
+/// press Start Now while the project doesn't start matching work by itself, else when a run
+/// finishes while every slot is busy, else at the next check of its issue source.
+pub fn work_queue_starts_label() -> String {
+    let next_check = checks::selected_project_next_check();
+    core().with(|core| {
+        project_settings().with(|settings| {
+            queues().with(|queues| {
+                let project = core.selected_project_name();
+                let auto_start = settings
+                    .project_settings
+                    .get(&project)
+                    .is_some_and(|ps| ps.auto_start_matching_work && !ps.archived);
+                queues
+                    .queue_for_name(core, &project)
+                    .starts_label(auto_start, next_check)
+            })
+        })
+    })
 }
 
 pub fn toggle_work_queue_unmatched_expanded() {
@@ -297,6 +326,71 @@ pub(crate) fn start_queue_item_run(project_name: &str, issue_number: u32, announ
     });
     if result.is_ok() {
         spawn_working_label_update(project_name, issue_number, true);
+    }
+}
+
+/// Moves the issues of `queue` its project starts by itself to In progress and returns them, for
+/// the caller to start their runs ([`start_queue_item_run`]): when the project starts matching
+/// work automatically (`settings`), the first queued issues whose workflow can take them
+/// (`waiting` names those that can't, with why), until as many as it runs at once are in
+/// progress. `passing_over` stays queued: the issue whose run just ended, back in Ready for
+/// agents when it was stopped.
+pub(crate) fn take_matching_work(
+    queue: &mut ProjectWorkQueue,
+    settings: &ProjectSettings,
+    waiting: &BTreeMap<String, QueueWait>,
+    passing_over: Option<u32>,
+) -> Vec<u32> {
+    let mut started = Vec::new();
+    if !settings.auto_start_matching_work || settings.archived {
+        return started;
+    }
+    while queue.busy_slots() < settings.max_concurrent_runs as usize {
+        match queue.start_next_queued_where(|item| {
+            Some(item.issue_number) != passing_over && !waiting.contains_key(&item.workflow_name)
+        }) {
+            Ok((issue, _)) => started.push(issue),
+            Err(_) => break,
+        }
+    }
+    started
+}
+
+/// Starts project `project_name`'s queued issues that can start, as many as it runs at once, when
+/// it starts matching work by itself: after one of its runs ended (BRUK-141), finished, failed or
+/// stopped. `passing_over` is that run's issue, which a stop put back in Ready for agents.
+pub(crate) fn start_matching_work(project_name: &str, passing_over: Option<u32>) {
+    let taken = core().with_untracked(|core| {
+        project_settings().with_untracked(|settings| {
+            workflows().with_untracked(|workflows| {
+                queues().with_untracked(|queues| {
+                    if core.demo_mode {
+                        return None;
+                    }
+                    let project = settings.project_settings.get(project_name)?;
+                    let mut queue = queues.work_queues.get(project_name)?.clone();
+                    let waiting = waiting_queue_workflows(core, settings, workflows, &queue);
+                    let started = take_matching_work(&mut queue, project, &waiting, passing_over);
+                    (!started.is_empty()).then_some((queue, started))
+                })
+            })
+        })
+    });
+    let Some((queue, started)) = taken else {
+        return;
+    };
+    core().with_untracked(|core| {
+        queues().update(|queues| {
+            queues.work_queues.insert(project_name.to_owned(), queue);
+            queues.persist_work_queue_by_name(core, project_name);
+        })
+    });
+    log::info!(
+        target: "bruk::work_queue",
+        "work_queue.run_ended.started project={project_name:?} passed_over={passing_over:?} started={started:?}"
+    );
+    for issue in started {
+        start_queue_item_run(project_name, issue, false);
     }
 }
 
@@ -639,8 +733,11 @@ pub fn resume_queued_work_for_project(project_id: ProjectId) {
             })
         })
     });
-    if !resumed_issues.is_empty() {
-        sync_issues_for_active_project(false);
+    if !resumed_issues.is_empty()
+        && let Some(project_name) =
+            core().with_untracked(|core| core.factory.project(project_id).map(|p| p.name.clone()))
+    {
+        sync_project_issues(&project_name, SyncKind::Sync);
     }
 }
 

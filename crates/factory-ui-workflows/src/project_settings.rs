@@ -217,6 +217,7 @@ fn issues_and_intake_tab() -> impl IntoElement {
             ))
             .child(trusted_authors_card())
             .child(auto_start_card())
+            .child(issue_check_card())
             .child(update_issue_fieldset())
             .child(settings_messages_strip()),
     )
@@ -1735,6 +1736,53 @@ fn auto_start_card() -> impl IntoElement {
                 "Start matching work automatically",
                 checked,
                 store::toggle_project_auto_start,
+            ))
+    })
+}
+
+/// How often Bruk checks the project's issue source for new issues by itself (BRUK-141).
+fn issue_check_card() -> impl IntoElement {
+    dynamic(|| {
+        let minutes = store::active_project_settings().issue_check_minutes;
+        let every = if minutes == 1 {
+            "1 minute".to_owned()
+        } else {
+            format!("{minutes} minutes")
+        };
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(16.0))
+            .px(px(16.0))
+            .py(px(13.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::card_bg())
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap(px(2.0))
+                    .child(
+                        text(format!("Check for new issues every {every}"))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::text_primary()),
+                    )
+                    .child(
+                        text("Once its issues have synced, Bruk syncs this project at launch and this often, whichever project is open. Sync checks now.")
+                            .text_size(px(11.5))
+                            .text_color(palette::text_muted()),
+                    ),
+            )
+            .child(stepper_control(
+                format!("{minutes} min"),
+                "Check for new issues more often",
+                "Check for new issues less often",
+                || store::step_project_issue_check_minutes(-1),
+                || store::step_project_issue_check_minutes(1),
             ))
     })
 }

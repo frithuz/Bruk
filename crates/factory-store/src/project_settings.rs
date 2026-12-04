@@ -647,6 +647,19 @@ pub fn step_project_max_concurrent_runs(delta: i32) {
     });
 }
 
+/// Steps how often Bruk checks the active project's issue source for new issues by itself
+/// (BRUK-141), in minutes. The next check comes that long after the last one.
+pub fn step_project_issue_check_minutes(delta: i32) {
+    core().with_untracked(|core| {
+        project_settings().update(|settings_state| {
+            settings_state
+                .ensure_project_settings_mut(core)
+                .step_issue_check_minutes(delta);
+            settings_state.persist_active_project_settings(core);
+        })
+    });
+}
+
 pub fn toggle_project_auto_start() {
     core().with_untracked(|core| {
         project_settings().update(|settings_state| {

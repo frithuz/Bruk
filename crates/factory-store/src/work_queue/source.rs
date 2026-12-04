@@ -14,7 +14,8 @@ use crate::project_settings::{apply_project_settings_to_queue, project_settings}
 use crate::runs::held_back::waiting_queue_workflows;
 use crate::shell::shell;
 use crate::state::core;
-use crate::work_queue::{queues, start_queue_item_run};
+use crate::work_queue::checks::note_sync_ended;
+use crate::work_queue::{queues, start_queue_item_run, take_matching_work};
 use crate::workflows_overview::workflows;
 
 /// Waits for the module host in `slot`, then runs `work` with it: the answer, or why there is no
@@ -84,15 +85,38 @@ pub(crate) fn spawn_working_label_update(project_name: &str, issue_number: u32, 
 }
 
 pub fn sync_work_queue() {
-    sync_issues_for_active_project(false);
+    sync_selected_project_issues(SyncKind::Sync);
 }
 
 /// *Test & Sync* under Project Settings › Issues & intake.
 pub fn test_and_sync_project_issue_source() {
-    sync_issues_for_active_project(true);
+    sync_selected_project_issues(SyncKind::TestAndSync);
 }
 
-pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
+/// How a sync of a project's issues was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncKind {
+    /// Sync, on the Work Queue, in the menu or the command palette, or after held issues were
+    /// resumed: the status line says how it went.
+    Sync,
+    /// *Test & Sync* under Project Settings › Issues & intake: the source checks its settings
+    /// first, and the page says how it went too.
+    TestAndSync,
+    /// A check Bruk makes by itself (BRUK-141): only the project's settings and Work Queue show
+    /// what it found.
+    Check,
+}
+
+/// Syncs the selected project's issues.
+pub(crate) fn sync_selected_project_issues(kind: SyncKind) {
+    let project_name = core().with_untracked(|core| core.selected_project_name());
+    sync_project_issues(&project_name, kind);
+}
+
+/// Syncs project `project_name`'s issues from its issue source into its work queue, and starts
+/// matching work when the project does that by itself. Nothing happens while one of the
+/// project's syncs runs: they never overlap.
+pub(crate) fn sync_project_issues(project_name: &str, kind: SyncKind) {
     struct SyncJob {
         project_name: String,
         source: String,
@@ -101,6 +125,8 @@ pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
         filters: Vec<IssueFilterClause>,
     }
 
+    let from_settings = kind == SyncKind::TestAndSync;
+    let quiet = kind == SyncKind::Check;
     let mut background_job: Option<SyncJob> = None;
 
     batch(|| {
@@ -111,6 +137,15 @@ pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
                         let fail = |shell: &mut crate::shell::Shell,
                                     settings_state: &mut crate::project_settings::ProjectSettingsState,
                                     msg: String| {
+                            if quiet {
+                                log::info!(
+                                    target: "bruk::work_queue",
+                                    "work_queue.check.skipped project={project_name:?} why={msg:?}"
+                                );
+                                // It's tried again at the next check, not at once.
+                                note_sync_ended(project_name);
+                                return;
+                            }
                             shell.status_message = Some(msg.clone());
                             if from_settings {
                                 settings_state.project_settings_feedback = None;
@@ -118,8 +153,10 @@ pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
                             }
                         };
                         if core.demo_mode {
-                            let name = core.selected_project_name();
-                            let queue = queues.ensure_queue_mut(core, &name);
+                            if quiet {
+                                return;
+                            }
+                            let queue = queues.ensure_queue_mut(core, project_name);
                             let slug = queue.repo_slug.clone();
                             let msg = match queue.sync_issues() {
                                 Some(imported) => {
@@ -139,11 +176,17 @@ pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
                             return;
                         }
 
-                        if queues.work_queue_syncing {
+                        if queues.syncing.contains(project_name) {
                             return;
                         }
 
-                        let settings = settings_state.active_project_settings_clone(core);
+                        let settings = match settings_state.project_settings.get(project_name) {
+                            Some(settings) => settings.clone(),
+                            None if !quiet && core.selected_project_name() == project_name => {
+                                settings_state.active_project_settings_clone(core)
+                            }
+                            None => return,
+                        };
                         if settings.project_name.trim().is_empty() {
                             fail(
                                 shell,
@@ -181,13 +224,15 @@ pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
                             return;
                         };
 
-                        queues.work_queue_syncing = true;
-                        settings_state.project_settings_error = None;
-                        let syncing_msg =
-                            format!("Syncing {source_name} for {}…", settings.project_name);
-                        shell.status_message = Some(syncing_msg.clone());
-                        if from_settings {
-                            settings_state.project_settings_feedback = Some(syncing_msg);
+                        queues.syncing.insert(settings.project_name.clone());
+                        if !quiet {
+                            settings_state.project_settings_error = None;
+                            let syncing_msg =
+                                format!("Syncing {source_name} for {}…", settings.project_name);
+                            shell.status_message = Some(syncing_msg.clone());
+                            if from_settings {
+                                settings_state.project_settings_feedback = Some(syncing_msg);
+                            }
                         }
 
                         background_job = Some(SyncJob {
@@ -213,6 +258,10 @@ pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
     else {
         return;
     };
+    log::info!(
+        target: "bruk::work_queue",
+        "work_queue.sync.start project={project_name:?} source={source} kind={kind:?}"
+    );
     let saves_key = (project_name.clone(), source.clone());
     let saves = crate::issue_sources::source_saves();
     let slot = module_host_slot();
@@ -238,7 +287,7 @@ pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
                     shell().update(|shell| {
                         queues().update(|queues| {
                             project_settings().update(|settings_state| {
-                                queues.work_queue_syncing = false;
+                                queues.syncing.remove(&project_name);
                                 if core.demo_mode {
                                     return;
                                 }
@@ -283,18 +332,8 @@ pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
                                                         held.keys().collect::<Vec<_>>()
                                                     );
                                                 }
-                                                while queue.busy_slots()
-                                                    < settings.max_concurrent_runs as usize
-                                                {
-                                                    match queue.start_next_queued_where(|item| {
-                                                        !held.contains_key(&item.workflow_name)
-                                                    }) {
-                                                        Ok((issue_no, _)) => {
-                                                            auto_started_issues.push(issue_no)
-                                                        }
-                                                        Err(_) => break,
-                                                    }
-                                                }
+                                                auto_started_issues =
+                                                    take_matching_work(queue, settings, &held, None);
                                             }
                                             diff
                                         };
@@ -323,12 +362,14 @@ pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
                                             diff.ready_count,
                                             diff.unmatched_count
                                         );
-                                        shell.status_message = Some(summary.clone());
-                                        settings_state.project_settings_error = None;
-                                        settings_state.project_settings_feedback = Some(summary);
+                                        if !quiet {
+                                            shell.status_message = Some(summary.clone());
+                                            settings_state.project_settings_error = None;
+                                            settings_state.project_settings_feedback = Some(summary);
+                                        }
                                         log::info!(
                                             target: "bruk::work_queue",
-                                            "work_queue.sync.done project={project_name:?} source={source} label={} open={} complete={} ready={} newly_queued={} unmatched={} auto_started={}",
+                                            "work_queue.sync.done project={project_name:?} source={source} kind={kind:?} label={} open={} complete={} ready={} newly_queued={} unmatched={} auto_started={}",
                                             list.source_label,
                                             diff.total_open,
                                             list.complete,
@@ -341,7 +382,7 @@ pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
                                     Err(message) => {
                                         log::warn!(
                                             target: "bruk::work_queue",
-                                            "work_queue.sync.failed project={project_name:?} source={source} err={message}"
+                                            "work_queue.sync.failed project={project_name:?} source={source} kind={kind:?} err={message}"
                                         );
                                         if let Some(settings) =
                                             settings_state.project_settings.get_mut(&project_name)
@@ -350,10 +391,12 @@ pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
                                         }
                                         settings_state
                                             .persist_project_settings_by_name(core, &project_name);
-                                        shell.status_message =
-                                            Some(format!("{source_name} sync failed: {message}"));
-                                        settings_state.project_settings_feedback = None;
-                                        settings_state.project_settings_error = Some(message);
+                                        if !quiet {
+                                            shell.status_message =
+                                                Some(format!("{source_name} sync failed: {message}"));
+                                            settings_state.project_settings_feedback = None;
+                                            settings_state.project_settings_error = Some(message);
+                                        }
                                     }
                                 }
                             })
@@ -361,6 +404,8 @@ pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
                     })
                 })
             });
+            // The next check comes an interval after this sync, however it went.
+            note_sync_ended(&project_name);
 
             for issue_no in auto_started_issues {
                 start_queue_item_run(&project_name, issue_no, false);

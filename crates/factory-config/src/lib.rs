@@ -31,7 +31,8 @@ pub use preferences::{
     detected_ssh_auth_sock, format_dollars_cents, format_whole_or_cents,
 };
 pub use project_settings::{
-    DEFAULT_STEP_TIMEOUT_MINUTES, IssueSourceAuthMode, IssueSourceKind, MAX_STEP_TIMEOUT_MINUTES,
+    DEFAULT_ISSUE_CHECK_MINUTES, DEFAULT_STEP_TIMEOUT_MINUTES, IssueSourceAuthMode,
+    IssueSourceKind, MAX_ISSUE_CHECK_MINUTES, MAX_STEP_TIMEOUT_MINUTES, MIN_ISSUE_CHECK_MINUTES,
     MIN_STEP_TIMEOUT_MINUTES, ProjectEnvVar, ProjectIntakeRule, ProjectSandboxMode,
     ProjectSettings, ProjectSettingsError, ProjectSettingsTab, ProjectWorkflowSetting,
 };

@@ -28,17 +28,39 @@ which workflow each one runs:
   Workflows, as **Off**, and of a held-back one (see
   [Held-back workflows](../workflows/held-runs.md#held-back-workflows)); Start Now is unavailable
   for them, and the issue's inspector says why.
-- **Start matching work automatically** starts queued issues at each sync, until as many as **Runs
-  at once for this project** says (1 to 16, 2 unless changed; also under Agents & limits) are in
-  progress. Off, they wait in Ready for agents until you press **Start Now**, which starts one
-  whatever that limit says, its workflow getting the issue.
+- **Start matching work automatically** starts queued issues at each sync, and each time one of the
+  project's runs ends (finished, failed or stopped), until as many as **Runs at once for this
+  project** says (1 to 16, 2 unless changed; also under Agents & limits) are in progress. A run that
+  was stopped leaves its own issue, back in Ready for agents, to the next sync. Off, they wait in
+  Ready for agents until you press **Start Now**, which starts one whatever that limit says, its
+  workflow getting the issue.
+- **Check for new issues every N minutes** (1 to 60, 5 unless changed) is how often Bruk syncs the
+  project by itself (see [Syncing](#syncing)).
 - **Update the issue as work moves**: **Add the label agent-working while a run is active**, and
   **Link the pull request so merging closes the issue**, which adds "Closes #N" to the pull request
   a run opens (with a GitHub Issues source only).
 
+A queued issue's inspector says when it starts: **When a run finishes** while every one of the
+project's runs at once is taken, **At the next check (in 3 min)** while one is free, and **When you
+press Start Now** while the project doesn't start matching work automatically, or Bruk doesn't
+check it by itself. An issue that waits for its workflow says why instead.
+
 Filters and rules use the source's qualifiers. Bruk checks the standard ones (labels, assignees,
 author, milestone, mentions, missing fields, text, comments, dates and search expressions of those)
 on the issues the source lists, and leaves the source's own (GitHub's `involves:`) to it.
+
+## Syncing
+
+Bruk syncs a project's issues when you press **Sync** (on the Work Queue, Project › Sync Issues or
+the command palette) or **Test & Sync**, after held issues are resumed, and by itself: once a
+project's issues have synced one of those ways, Bruk checks it for new ones when it starts, once
+its modules have, and then every **Check for new issues every N minutes**, in the background,
+whichever project is open. A check starts matching work as a sync does, and what it finds shows in
+the Work Queue and in the source's status under Issues & intake, not on the status line. One
+project's syncs never overlap: Sync and Test & Sync are unavailable while a check runs, and the
+next check comes N minutes after the last sync, Sync's included, ended. A check that fails tries again at the next one, its
+error showing meanwhile. A project that's archived, or whose source's module is turned off, isn't
+checked.
 
 ## GitHub Issues
 

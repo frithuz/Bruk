@@ -41,8 +41,8 @@ use crate::runs::view::{RunStartGate, StartGateReason, run_views};
 use crate::secrets::{Secrets, secrets};
 use crate::shell::shell;
 use crate::state::{Core, core, update_app_state};
-use crate::work_queue::queues;
 use crate::work_queue::source::spawn_working_label_update;
+use crate::work_queue::{queues, start_matching_work};
 use crate::workflows_overview::workflows;
 
 pub(crate) fn workflow_requires_agent(workflow: &WorkflowDef, catalog: &BrukCatalog) -> bool {
@@ -1070,6 +1070,9 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                 }
 
                 let mut finished_issue_cleanup = None;
+                // A run that ended, rather than being held, starts the next queued issue that can
+                // start (BRUK-141), passing over its own.
+                let mut start_next_after: Option<Option<u32>> = None;
                 if matches!(event, RunnerEvent::RunFinished { .. }) {
                     // A run's end changes many domains at once: its record, the work queue, the
                     // Dashboard, the Inbox.
@@ -1250,8 +1253,11 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                 .is_none_or(|ps| ps.auto_cleanup_worktrees),
                             s.core.preferences.advanced.keep_worktrees_on_failure,
                         );
-                        if let Some(held) = held {
-                            hold_run(s, held);
+                        match held {
+                            Some(held) => hold_run(s, held),
+                            // A run Bruk stopped as it quits starts nothing.
+                            None if record_is_ours => start_next_after = Some(issue_number),
+                            None => {}
                         }
                     }
                 });
@@ -1264,6 +1270,15 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
 
                 if let Some(issue_no) = finished_issue_cleanup {
                     spawn_working_label_update(&proj_name, issue_no, false);
+                }
+                if let Some(passing_over) = start_next_after {
+                    // Started once the run's end has landed, outside the burst it came in.
+                    let project = proj_name.clone();
+                    Owner::detached().run(|| {
+                        spawn(async move {
+                            start_matching_work(&project, passing_over);
+                        });
+                    });
                 }
 
                 if is_finished {

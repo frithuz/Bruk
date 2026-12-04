@@ -119,11 +119,12 @@ page). **Run…** is unavailable on the
 Workflows page and in the editor until it can run, and a run started any other way (Restart Fresh,
 say) is refused, saying why. Work queue issues routed to it stay
 in Ready for agents, marked as held back: **Start Now** is unavailable and the issue's inspector
-says why, **Start Next Queued Issue** starts the next issue that can start instead, and a sync that
-starts matching work by itself passes them over. In a project that starts matching work by itself
-(**Start matching work automatically** in Project Settings › Issues & intake), they start on their
-own once everything the workflow needs is reachable again, as many as the project runs at once;
-otherwise they wait for Start Now as before. All of it follows access being lost and coming back
+says why, **Start Next Queued Issue** starts the next issue that can start instead, and a sync, a
+check for new issues Bruk makes by itself or a run that ends, when they start matching work, pass
+them over (see [Syncing](../projects/issues.md#syncing)). In a project that starts matching work
+by itself (**Start matching work automatically** in Project Settings › Issues & intake), they
+start on their own once everything the workflow needs is reachable again, as many as the project
+runs at once, without waiting for its next check; otherwise they wait for Start Now as before. All of it follows access being lost and coming back
 while Bruk is open.
 
 A workflow switched off in Project Settings › Workflows is passed over the same way, whatever its

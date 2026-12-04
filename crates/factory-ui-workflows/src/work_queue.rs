@@ -1078,7 +1078,8 @@ fn inspector_content(
 
     match item.stage {
         WorkQueueStage::ReadyForAgents => {
-            match store::work_queue_item_wait(issue_number) {
+            let wait = store::work_queue_item_wait(issue_number);
+            match &wait {
                 Some(store::QueueWait::HeldBack(hold)) => {
                     let note = if store::selected_project_id()
                         .is_some_and(store::project_auto_starts_work)
@@ -1088,7 +1089,7 @@ fn inspector_content(
                         "Start it once everything its workflow needs is reachable again."
                     };
                     held_banner = Some(
-                        held_back_banner("wq-inspector", &hold, Some(note.to_owned()))
+                        held_back_banner("wq-inspector", hold, Some(note.to_owned()))
                             .into_element(),
                     );
                 }
@@ -1107,11 +1108,11 @@ fn inspector_content(
                     palette::text_primary(),
                 ));
             }
-            meta = meta.child(metadata_row(
-                "Starts",
-                queue.starts_label().to_owned(),
-                palette::text_primary(),
-            ));
+            // An issue that waits for its workflow says why above instead (BRUK-141). The label
+            // reads the time on its own, so only it is drawn again as the next check nears.
+            if wait.is_none() {
+                meta = meta.child(starts_row());
+            }
         }
         WorkQueueStage::InProgress => {
             let wf = match item.run_number {
@@ -1224,6 +1225,29 @@ fn metadata_row(
                 .font_weight(FontWeight::MEDIUM)
                 .tabular_nums()
                 .text_color(value_color),
+        )
+}
+
+/// When the selected queued issue starts: when Start Now is pressed, when a run finishes, or at
+/// the next check of the project's issue source (`wq-inspector-starts`).
+fn starts_row() -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            text("Starts")
+                .text_size(px(12.0))
+                .text_color(palette::text_muted()),
+        )
+        .child(
+            text(store::work_queue_starts_label)
+                .test_id("wq-inspector-starts")
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .tabular_nums()
+                .text_color(palette::text_primary()),
         )
 }
 

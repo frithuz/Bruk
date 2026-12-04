@@ -4,9 +4,11 @@ A module can contribute an issue source (`issues.backend`): an issue tracker a p
 work from. Each source is a choice under Project Settings › Issues & intake, with the module named
 on its card. A project that picks it gets the source's settings page there, which Bruk draws from
 the `SettingsSchema` the source returns for that project and stores per project
-(`SettingsScope::Project`); the Work Queue then syncs the project's open issues from it, and the
-workflow steps *Comment on issue* and *Set issue status*, and the `agent-working` label (when the
-project adds it while a run is active), go through it to the run's issue. While the module is off,
+(`SettingsScope::Project`); the Work Queue then syncs the project's open issues from it, when
+people press Sync and, once they have synced, by itself at launch and every few minutes (see
+[Syncing](../projects/issues.md#syncing)), and the workflow steps *Comment on issue* and *Set
+issue status*, and the `agent-working` label (when the project adds it while a run is active), go
+through it to the run's issue. While the module is off,
 its sources leave Project Settings, a project that uses one says the module is turned off, and its
 syncs and issue steps fail saying so. GitHub Issues is Bruk's own module source
 (`crates/factory-module-github`).
@@ -87,7 +89,7 @@ one settings map per project between them, so their field ids must differ.
 |---|---|
 | `settings_schema`, `validate_settings` | The settings page, and checking values before Bruk saves them |
 | `test_and_sync` | *Test & Sync* on the settings page: say what's wrong with the settings, then list as `list_issues` does |
-| `list_issues` | The Work Queue's sync: the open issues that pass the project's intake filters |
+| `list_issues` | The Work Queue's Sync, and the checks Bruk makes by itself at launch and every few minutes, one at a time per project: the open issues that pass the project's intake filters |
 | `comment_on_issue` | *Comment on issue* steps |
 | `update_labels` | *Set issue status* steps' labels, and the `agent-working` label while a run works on an issue, when the project adds it |
 | `set_status` | *Set issue status* steps' `status:`, in the tracker's own words (GitHub: `open`, `closed`, `not_planned`) |
