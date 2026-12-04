@@ -956,6 +956,28 @@ fn a_turn_that_fails_still_counts_what_it_used() {
     assert_eq!(chat.total_cost_micros, 12_345);
 }
 
+#[test]
+fn a_turn_its_agent_ended_with_an_error_shows_the_error_not_a_reply() {
+    // As the Antigravity module reports a turn its server ended with its own error as the reply's
+    // last message (BRUK-151): what the model said before it, then the error.
+    let temp = tempfile::tempdir().unwrap();
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Working on it."));
+        turn.send(AgentEvent::MessageBoundary);
+        Err(AgentError::other("Agent execution error: model overloaded"))
+    });
+    let (host, _rec) = fake_host(temp.path(), caps(), script);
+    let (status, events) = run(&request(temp.path(), modules(&host)));
+    assert_eq!(status, ChatSessionStatus::Failed);
+    let (_, error) = finished(&events);
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|error| error.contains("Agent execution error: model overloaded")),
+        "{error:?}"
+    );
+}
+
 /// The turns' usage events, as tokens, cost and whether it's an estimate.
 fn usage(events: &[ChatEvent]) -> Vec<(u64, u64, bool)> {
     events

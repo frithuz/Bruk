@@ -1,8 +1,9 @@
 //! What Antigravity does differently from the protocol, for the shared ACP client.
 
 use std::{
-    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
     thread,
+    time::{Duration, Instant},
 };
 
 use factory_acp::{
@@ -28,6 +29,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What the server logs on stderr, followed by the session's id and the exception, when a turn
+/// fails (antigravity-acp 1.5.2). It logs it just before it sends its error as the turn's last
+/// message.
+pub(crate) const ERROR_LINE: &str = "Antigravity SDK error processing prompt for session ";
+
+/// How the server's error starts when the account's quota is used up (antigravity-acp 1.5.2).
+pub(crate) const USAGE_LIMIT: &str = "Usage Limit Reached";
+
+/// How long the end of a turn waits for the server's error line when the turn's last message reads
+/// like its error but the line hasn't come: the server logs it first, but on stderr, which is read
+/// apart from its messages.
+const ERROR_LINE_GRACE: Duration = Duration::from_millis(500);
+
 /// An MCP server the server couldn't start, as a turn reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct McpFailure {
@@ -48,14 +62,27 @@ impl McpFailure {
 }
 
 /// Where a session's event filter leaves what a turn's reply reported for the session to fail the
-/// turn with: an MCP server's failure, or the login it used no longer working. Only a report made
-/// during a turn counts: a reopened session's replayed history can hold an old one.
+/// turn with: an MCP server's failure, or the server's own error. Only a report made during a turn
+/// counts: a reopened session's replayed history can hold an old one. It also notes whether the
+/// server logged its error line during the turn ([`ERROR_LINE`]), the only sign that the turn's
+/// last message is the server's error rather than the model's reply.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct TurnFailures(Arc<Mutex<TurnState>>);
+pub(crate) struct TurnFailures(Arc<Turns>);
+
+#[derive(Debug, Default)]
+struct Turns {
+    state: Mutex<TurnState>,
+    /// Wakes the end of a turn waiting for the server's error line.
+    logged: Condvar,
+}
 
 #[derive(Debug, Default)]
 struct TurnState {
     in_turn: bool,
+    /// The session the turn runs in, which the server's error line names.
+    session_id: String,
+    /// The server logged its error line during the turn.
+    error_logged: bool,
     reported: TurnReport,
 }
 
@@ -64,32 +91,85 @@ struct TurnState {
 pub(crate) struct TurnReport {
     /// An MCP server that failed to start.
     pub mcp_failure: Option<McpFailure>,
-    /// The server's words for a login that no longer works.
-    pub lost_login: Option<String>,
+    /// The server's error, which it sent as the turn's last message.
+    pub error: Option<String>,
 }
 
 impl TurnFailures {
+    fn state(&self) -> MutexGuard<'_, TurnState> {
+        lock(&self.0.state)
+    }
+
     /// Keeps what `report` notes for the turn running now. False outside a turn.
     fn record(&self, report: impl FnOnce(&mut TurnReport)) -> bool {
-        let mut state = lock(&self.0);
+        let mut state = self.state();
         if state.in_turn {
             report(&mut state.reported);
         }
         state.in_turn
     }
 
-    pub(crate) fn start_turn(&self) {
-        let mut state = lock(&self.0);
-        state.in_turn = true;
-        state.reported = TurnReport::default();
+    fn in_turn(&self) -> bool {
+        self.state().in_turn
+    }
+
+    /// A turn starts in session `session_id`.
+    pub(crate) fn start_turn(&self, session_id: &str) {
+        *self.state() = TurnState {
+            in_turn: true,
+            session_id: session_id.to_owned(),
+            ..TurnState::default()
+        };
     }
 
     /// What the turn reported.
     pub(crate) fn end_turn(&self) -> TurnReport {
-        let mut state = lock(&self.0);
+        let mut state = self.state();
         state.in_turn = false;
+        state.error_logged = false;
         std::mem::take(&mut state.reported)
     }
+
+    /// Notes a line the server printed on stderr, should it be its error line for the turn running
+    /// now.
+    fn note_stderr(&self, line: &str) {
+        let mut state = self.state();
+        if state.in_turn && is_error_line(line, &state.session_id) {
+            state.error_logged = true;
+            self.0.logged.notify_all();
+        }
+    }
+
+    /// Whether the server logged its error line during the turn running now, waiting up to
+    /// `grace` for it.
+    fn error_logged(&self, grace: Duration) -> bool {
+        let deadline = Instant::now() + grace;
+        let mut state = self.state();
+        while state.in_turn && !state.error_logged {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self
+                .0
+                .logged
+                .wait_timeout(state, left)
+                .map_or_else(|poisoned| poisoned.into_inner().0, |(state, _)| state);
+        }
+        state.in_turn
+    }
+}
+
+/// Whether `line` is the server's error line for session `id` ([`ERROR_LINE`]), whatever its log
+/// format puts before it and the exception after it.
+fn is_error_line(line: &str, id: &str) -> bool {
+    let is_id = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    line.split_once(ERROR_LINE).is_some_and(|(_, rest)| {
+        !id.is_empty()
+            && rest
+                .strip_prefix(id)
+                .is_some_and(|after| !after.starts_with(is_id))
+    })
 }
 
 /// Watches a session's server for the Google sign-in it starts by itself when it can't refresh
@@ -156,10 +236,13 @@ impl AcpAdapter for AntigravityAdapter {
 
     // Python prints every `SyntaxWarning` at start-up as two lines: `<file>:<line>: SyntaxWarning:
     // <message>`, then the source line, indented. Neither is worth logging.
-    // It also prints the Google sign-in it starts by itself there.
+    // It also prints the Google sign-in it starts by itself there, and logs a turn's failure.
     fn stray_line_level(&self, line: &str, from_stderr: bool) -> Option<LogLevel> {
-        if from_stderr && sign_in::starts_sign_in(line) {
-            self.prompts.note();
+        if from_stderr {
+            if sign_in::starts_sign_in(line) {
+                self.prompts.note();
+            }
+            self.failures.note_stderr(line);
         }
         let mut after_warning = lock(&self.after_warning);
         if from_stderr && line.contains("SyntaxWarning") {
@@ -228,14 +311,14 @@ impl AcpAdapter for AntigravityAdapter {
     }
 
     fn event_filter(&self, request: &SessionStartRequest) -> Option<Box<dyn EventFilter>> {
-        Some(Box::new(ReplyReports {
-            servers: request
+        Some(Box::new(ReplyReports::new(
+            request
                 .mcp_servers
                 .iter()
                 .map(|server| server.name.clone())
                 .collect(),
-            failures: self.failures.clone(),
-        }))
+            self.failures.clone(),
+        )))
     }
 
     // `antigravity-acp` 1.5.2 counts a turn's input without the tokens read from the cache (the
@@ -308,54 +391,151 @@ fn session_server(name: &str, servers: &[String]) -> Option<String> {
 /// - One MCP server that fails to start fails every prompt of the session. The server says so as
 ///   a message of its own (`The MCP server '<name>' failed to initialize: ... Fix the MCP server,
 ///   or remove it ...`), which becomes the server's status instead.
-/// - A login revoked mid-session fails the turn's model calls, which the server reports as a
-///   message of its own ([`sign_in::reply_reports_lost_login`]). It stays in the reply.
+/// - Every other failure is a message of its own too, the turn's last, which the server sends just
+///   after it logs [`ERROR_LINE`] on stderr: Google's API error (its 401 for a login revoked
+///   mid-session, say), `Agent execution error: …`, or `Usage Limit Reached …`. Only that line
+///   tells it from the model's reply, which can say the same, and Google's API errors have no
+///   wording of their own. So once the line was logged, and whenever a message reads like the
+///   server's error, the message is held back until more of the turn follows it; when the turn
+///   ends with it and the line was logged during the turn, it's the turn's error, and left out of
+///   the reply. Stderr is read apart from the messages, so the line can be read a little before or
+///   after the messages around it.
 struct ReplyReports {
     servers: Vec<String>,
     failures: TurnFailures,
+    /// The turn's latest message, held back while it may be the server's error, with the events
+    /// made of it.
+    held: Option<(String, Vec<AgentEvent>)>,
+    /// The turn's latest message, when it went out as part of the reply (before the server's error
+    /// line was read) and nothing of the turn has followed it.
+    last_message: Option<String>,
+}
+
+/// Whether a message reads like the server's error in one of the forms it words itself:
+/// [`sign_in::EXECUTION_ERROR`], [`USAGE_LIMIT`], or a login that's gone
+/// ([`sign_in::reply_reports_lost_login`]). Google's other API errors have no wording of their
+/// own: only the server's error line, logged before them, says they're the server's.
+fn reads_like_server_error(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with(sign_in::EXECUTION_ERROR)
+        || text.starts_with(USAGE_LIMIT)
+        || sign_in::reply_reports_lost_login(text)
+}
+
+/// Whether an update carries more of the turn, so that a message before it wasn't the turn's last.
+fn continues_turn(kind: &str) -> bool {
+    matches!(
+        kind,
+        "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update" | "plan"
+    )
+}
+
+impl ReplyReports {
+    fn new(servers: Vec<String>, failures: TurnFailures) -> Self {
+        Self {
+            servers,
+            failures,
+            held: None,
+            last_message: None,
+        }
+    }
+
+    /// More of the turn came: the held message, as part of the reply.
+    fn release(&mut self) -> Vec<AgentEvent> {
+        self.last_message = None;
+        self.held
+            .take()
+            .map(|(_, events)| events)
+            .unwrap_or_default()
+    }
+
+    /// Notes `error` as the turn's.
+    fn fail(&self, error: &str) {
+        let error = error.trim().to_owned();
+        self.failures.record(|report| report.error = Some(error));
+    }
 }
 
 impl EventFilter for ReplyReports {
     fn filter(&mut self, update: &Value, events: Vec<AgentEvent>) -> Vec<AgentEvent> {
-        if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
-            return events;
-        }
-        let Some(text) = update
+        let kind = update
+            .get("sessionUpdate")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let text = update
             .get("content")
             .and_then(|content| content.get("text"))
             .and_then(Value::as_str)
-        else {
-            return events;
+            .filter(|_| kind == "agent_message_chunk");
+        let Some(text) = text else {
+            if !continues_turn(kind) {
+                return events;
+            }
+            let mut out = self.release();
+            out.extend(events);
+            return out;
         };
-        if sign_in::reply_reports_lost_login(text) {
-            let message = text.trim().to_owned();
-            self.failures
-                .record(|report| report.lost_login = Some(message));
-            return events;
-        }
-        let Some(server) = failed_server(text).and_then(|name| session_server(name, &self.servers))
-        else {
-            return events;
-        };
-        let message = text.trim().to_owned();
-        let failure = McpFailure {
-            server_name: server.clone(),
-            message: message.clone(),
-        };
-        if !self
-            .failures
-            .record(|report| report.mcp_failure = Some(failure))
+        if let Some(server) =
+            failed_server(text).and_then(|name| session_server(name, &self.servers))
         {
+            let message = text.trim().to_owned();
+            let failure = McpFailure {
+                server_name: server.clone(),
+                message: message.clone(),
+            };
+            if !self
+                .failures
+                .record(|report| report.mcp_failure = Some(failure))
+            {
+                return events;
+            }
+            let mut out = self.release();
+            out.extend(
+                events
+                    .into_iter()
+                    .filter(|event| !matches!(event, AgentEvent::MessageChunk { .. }))
+                    .chain([AgentEvent::McpServerStatus {
+                        server_name: server,
+                        state: McpServerState::Failed,
+                        message: Some(message),
+                    }]),
+            );
+            return out;
+        }
+        if !self.failures.in_turn() {
             return events;
         }
+        let mut out = self.release();
+        let may_be_error = !text.trim().is_empty()
+            && (self.failures.error_logged(Duration::ZERO) || reads_like_server_error(text));
+        if may_be_error {
+            self.held = Some((text.to_owned(), events));
+        } else {
+            self.last_message = Some(text.to_owned());
+            out.extend(events);
+        }
+        out
+    }
+
+    fn end_turn(&mut self) -> Vec<AgentEvent> {
+        let last_message = self.last_message.take();
+        let Some((text, events)) = self.held.take() else {
+            // The line was read only after the turn's last message went out, though the server
+            // logs it first: the message was its error all the same.
+            if let Some(text) = last_message.filter(|text| !text.trim().is_empty())
+                && self.failures.error_logged(Duration::ZERO)
+            {
+                self.fail(&text);
+            }
+            return Vec::new();
+        };
+        if !self.failures.error_logged(ERROR_LINE_GRACE) {
+            return events;
+        }
+        self.fail(&text);
         events
             .into_iter()
             .filter(|event| !matches!(event, AgentEvent::MessageChunk { .. }))
-            .chain([AgentEvent::McpServerStatus {
-                server_name: server,
-                state: McpServerState::Failed,
-                message: Some(message),
-            }])
             .collect()
     }
 }
@@ -363,6 +543,176 @@ impl EventFilter for ReplyReports {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SESSION: &str = "4f1c2a9e-0b7d-4c55-9a3e-6d2b8f0e1a77";
+
+    fn error_line(session_id: &str) -> String {
+        format!("ERROR:root:Antigravity SDK error processing prompt for session {session_id}")
+    }
+
+    /// A turn's reply filter, and the adapter that reads the server's stderr, in a turn of
+    /// `SESSION`.
+    fn turn() -> (ReplyReports, AntigravityAdapter, TurnFailures) {
+        let failures = TurnFailures::default();
+        failures.start_turn(SESSION);
+        let adapter = AntigravityAdapter::new(failures.clone(), SignInPrompts::default());
+        (
+            ReplyReports::new(Vec::new(), failures.clone()),
+            adapter,
+            failures,
+        )
+    }
+
+    /// The events the filter reports for a message chunk of `text`.
+    fn message(filter: &mut ReplyReports, text: &str) -> Vec<AgentEvent> {
+        let update = json!({
+            "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text }
+        });
+        filter.filter(&update, vec![AgentEvent::message(text)])
+    }
+
+    #[test]
+    fn the_servers_error_line_names_the_session() {
+        assert!(is_error_line(&error_line(SESSION), SESSION));
+        assert!(is_error_line(
+            &format!(
+                "2026-12-04 10:00:00 | ERROR | {}: boom",
+                error_line(SESSION)
+            ),
+            SESSION
+        ));
+        assert!(!is_error_line(&error_line("another"), SESSION));
+        assert!(!is_error_line(
+            &format!("{}0", error_line(SESSION)),
+            SESSION
+        ));
+        assert!(!is_error_line(
+            "Antigravity SDK prompt cancelled for session x",
+            "x"
+        ));
+
+        // Only during a turn.
+        let failures = TurnFailures::default();
+        let adapter = AntigravityAdapter::new(failures.clone(), SignInPrompts::default());
+        adapter.stray_line_level(&error_line(SESSION), true);
+        failures.start_turn(SESSION);
+        assert!(!failures.error_logged(Duration::ZERO));
+        adapter.stray_line_level(&error_line(SESSION), false);
+        assert!(!failures.error_logged(Duration::ZERO));
+        adapter.stray_line_level(&error_line(SESSION), true);
+        assert!(failures.error_logged(Duration::ZERO));
+        failures.end_turn();
+        failures.start_turn(SESSION);
+        assert!(!failures.error_logged(Duration::ZERO));
+    }
+
+    #[test]
+    fn the_message_after_the_error_line_is_held_and_ends_the_turn_as_its_error() {
+        // Google's API error has no wording of its own.
+        let (mut filter, adapter, failures) = turn();
+        assert_eq!(
+            message(&mut filter, "Let me check."),
+            [AgentEvent::message("Let me check.")]
+        );
+        adapter.stray_line_level(&error_line(SESSION), true);
+        assert_eq!(message(&mut filter, "The model is overloaded."), []);
+        // A usage update in between doesn't make it any less the last.
+        let usage = AgentEvent::Usage(
+            factory_module_api::agent::UsageReport::new(
+                factory_module_api::agent::UsageScope::Turn,
+            )
+            .with_input_tokens(10),
+        );
+        assert_eq!(
+            filter.filter(
+                &json!({ "sessionUpdate": "usage_update" }),
+                vec![usage.clone()]
+            ),
+            [usage]
+        );
+        assert_eq!(filter.end_turn(), []);
+        assert_eq!(
+            failures.end_turn().error.as_deref(),
+            Some("The model is overloaded.")
+        );
+    }
+
+    #[test]
+    fn a_last_message_read_before_the_error_line_is_the_error_all_the_same() {
+        let (mut filter, adapter, failures) = turn();
+        assert_eq!(
+            message(&mut filter, "The model is overloaded."),
+            [AgentEvent::message("The model is overloaded.")]
+        );
+        adapter.stray_line_level(&error_line(SESSION), true);
+        assert_eq!(filter.end_turn(), []);
+        assert_eq!(
+            failures.end_turn().error.as_deref(),
+            Some("The model is overloaded.")
+        );
+    }
+
+    #[test]
+    fn the_servers_words_mid_reply_or_without_its_line_are_only_a_reply() {
+        let (mut filter, _adapter, failures) = turn();
+        assert_eq!(message(&mut filter, "Agent execution error: boom"), []);
+        let thought = AgentEvent::ThoughtChunk {
+            text: "Hmm".to_owned(),
+        };
+        assert_eq!(
+            filter.filter(
+                &json!({ "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "Hmm" } }),
+                vec![thought.clone()]
+            ),
+            [AgentEvent::message("Agent execution error: boom"), thought]
+        );
+        assert_eq!(
+            message(&mut filter, "Done."),
+            [AgentEvent::message("Done.")]
+        );
+        assert_eq!(filter.end_turn(), []);
+        assert_eq!(failures.end_turn().error, None);
+
+        // As the turn's last message, with no line: held for a moment, then a reply.
+        let (mut filter, _adapter, failures) = turn();
+        assert_eq!(message(&mut filter, "Usage Limit Reached, it says."), []);
+        assert_eq!(
+            filter.end_turn(),
+            [AgentEvent::message("Usage Limit Reached, it says.")]
+        );
+        assert_eq!(failures.end_turn().error, None);
+    }
+
+    #[test]
+    fn a_message_sent_before_the_error_line_but_read_after_it_stays_in_the_reply() {
+        let (mut filter, adapter, failures) = turn();
+        adapter.stray_line_level(&error_line(SESSION), true);
+        assert_eq!(message(&mut filter, "Working on it."), []);
+        assert_eq!(
+            message(&mut filter, "The model is overloaded."),
+            [AgentEvent::message("Working on it.")]
+        );
+        assert_eq!(filter.end_turn(), []);
+        assert_eq!(
+            failures.end_turn().error.as_deref(),
+            Some("The model is overloaded.")
+        );
+    }
+
+    #[test]
+    fn only_the_servers_own_forms_read_like_its_error() {
+        assert!(reads_like_server_error("Agent execution error: boom"));
+        assert!(reads_like_server_error(
+            "Usage Limit Reached\n\nYou have reached your current quota for this period."
+        ));
+        assert!(reads_like_server_error(
+            "Request had invalid authentication credentials. Expected OAuth 2 access token."
+        ));
+        assert!(!reads_like_server_error("The model is overloaded."));
+        assert!(!reads_like_server_error(
+            "I hit an Agent execution error: boom"
+        ));
+    }
 
     #[test]
     fn failing_servers_are_found_in_both_wordings() {

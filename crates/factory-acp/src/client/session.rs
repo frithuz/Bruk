@@ -527,7 +527,8 @@ impl SessionCore {
         }
     }
 
-    /// Ends the running turn: closes its streams and reports its usage as an
+    /// Ends the running turn: reports what the adapter's filter held back
+    /// ([`EventFilter::end_turn`]), closes its streams and reports its usage as an
     /// [`AgentEvent::Usage`], from the answer's `usage` when the agent answered, and from what
     /// the session saw meanwhile (the context window, the change in the running cost) whether it
     /// answered or not, so a turn that fails still counts what it used. Returns the report, or
@@ -546,7 +547,12 @@ impl SessionCore {
         let report = state
             .usage
             .finish_turn(answer.and_then(|answer| answer.get("usage")), model);
-        let mut events = state.events.close_streams();
+        let mut events = state
+            .filter
+            .as_mut()
+            .map(|filter| filter.end_turn())
+            .unwrap_or_default();
+        events.extend(state.events.close_streams());
         if let Some(report) = &report {
             events.push(AgentEvent::Usage(report.clone()));
         }

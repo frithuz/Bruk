@@ -972,6 +972,83 @@ fn adapters_can_turn_events_into_others() {
 }
 
 #[test]
+fn adapters_can_hold_events_back_until_the_turn_ends() {
+    /// Holds the reply back until the turn ends, then reports it as one message, as Antigravity's
+    /// adapter holds a message that may be the server's error.
+    struct HoldReply(String);
+    impl EventFilter for HoldReply {
+        fn filter(&mut self, _raw: &Value, events: Vec<AgentEvent>) -> Vec<AgentEvent> {
+            events
+                .into_iter()
+                .filter(|event| match event {
+                    AgentEvent::MessageChunk { text } => {
+                        self.0.push_str(text);
+                        false
+                    }
+                    _ => true,
+                })
+                .collect()
+        }
+
+        fn end_turn(&mut self) -> Vec<AgentEvent> {
+            let text = std::mem::take(&mut self.0);
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![AgentEvent::message(text)]
+            }
+        }
+    }
+    struct Holding;
+    impl AcpAdapter for Holding {
+        fn event_filter(&self, _request: &SessionStartRequest) -> Option<Box<dyn EventFilter>> {
+            Some(Box::new(HoldReply(String::new())))
+        }
+    }
+    let agent = FakeAcpAgent::new().on_prompt(|turn| {
+        turn.message("Hel");
+        turn.message("lo");
+        if turn.prompt_text() == "fail" {
+            FakeTurnEnd::failing(-32603, "broke")
+        } else {
+            FakeTurnEnd::end_turn()
+        }
+    });
+    let connection = connect_with(&agent, Arc::new(Holding));
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = open(&connection, &request(SandboxMode::ReadOnly), &callbacks);
+    session
+        .prompt(PromptRequest::text("go"), &CancelToken::new())
+        .unwrap();
+    // At the end of the turn, before its streams close.
+    let held = |events: &[AgentEvent]| {
+        events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    AgentEvent::MessageChunk { .. } | AgentEvent::MessageBoundary
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        held(&callbacks.events()),
+        [AgentEvent::message("Hello"), AgentEvent::MessageBoundary]
+    );
+
+    // So does a turn that fails.
+    let before = callbacks.events().len();
+    let failed = session.prompt(PromptRequest::text("fail"), &CancelToken::new());
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(
+        held(&callbacks.events()[before..]),
+        [AgentEvent::message("Hello"), AgentEvent::MessageBoundary]
+    );
+}
+
+#[test]
 fn pages_a_session_asks_to_open_are_declined_with_a_warning() {
     let agent = FakeAcpAgent::new().on_prompt(|turn| {
         let answer = turn.elicit_url(

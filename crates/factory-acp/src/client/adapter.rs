@@ -174,6 +174,14 @@ pub trait EventFilter: Send {
     /// `update` is the raw `update` object of a `session/update` notification, `events` what the
     /// crate made of it. Return the events to report instead.
     fn filter(&mut self, update: &Value, events: Vec<AgentEvent>) -> Vec<AgentEvent>;
+
+    /// The turn is ending, however it ends, once every update before the agent's answer has been
+    /// through [`filter`](Self::filter): return the events to report before the turn's streams
+    /// close and its usage is reported, such as ones `filter` held back until it knew what came
+    /// after them. Nothing, by default.
+    fn end_turn(&mut self) -> Vec<AgentEvent> {
+        Vec::new()
+    }
 }
 
 impl<F> EventFilter for F

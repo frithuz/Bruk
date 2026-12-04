@@ -23,7 +23,8 @@
 //!   `webbrowser` and waiting up to 300 s, and prints [`SIGN_IN_PROMPT`] on stderr. A session's
 //!   server gets [`NO_BROWSER`], which `webbrowser` runs instead of a browser, so the module
 //!   only has to notice the prompt ([`starts_sign_in`]). A login revoked mid-session ends the
-//!   turn normally instead, saying so in the reply ([`reply_reports_lost_login`]).
+//!   turn normally instead, with the server's error as its last message, which says so
+//!   ([`reply_reports_lost_login`]).
 
 use factory_module_api::agent::{AgentError, AuthEvent, AuthMethod, AuthMethodKind, AuthStatus};
 use serde_json::Value;
@@ -93,13 +94,13 @@ pub const SIGN_IN_PROMPT: &str = "Open the following link to authenticate the AC
 /// `true` does nothing.
 pub const NO_BROWSER: (&str, &str) = ("BROWSER", "/usr/bin/true");
 
-/// How antigravity-acp 1.5.2 words a turn's failure in the reply when it isn't an API error it can
-/// read (`Agent execution error: …`).
-const EXECUTION_ERROR: &str = "Agent execution error:";
+/// How antigravity-acp 1.5.2 words a turn's failure, which it sends as the turn's last message,
+/// when it isn't an API error it can read (`Agent execution error: …`).
+pub const EXECUTION_ERROR: &str = "Agent execution error:";
 
-/// What a turn's reply says when the login it used was revoked mid-session (antigravity-acp
-/// 1.5.2): its model proxy's answer when it can't get a token, or Google's 401, as the server
-/// words them.
+/// What the server's error says when the login a turn used was revoked mid-session
+/// (antigravity-acp 1.5.2): its model proxy's answer when it can't get a token, or Google's 401, as
+/// the server words them.
 pub const LOST_LOGIN_REPLIES: &[&str] = &[
     "Failed to acquire OAuth token",
     "Request had invalid authentication credentials.",
@@ -111,9 +112,10 @@ pub fn starts_sign_in(line: &str) -> bool {
     line.contains(SIGN_IN_PROMPT)
 }
 
-/// Whether a message in a turn's reply is the server saying that the login the turn used no longer
-/// works ([`LOST_LOGIN_REPLIES`]): the whole message, as the server words a turn's failure, not
-/// the model quoting it.
+/// Whether the server's error, which it sends as a failed turn's last message, says that the login
+/// the turn used no longer works ([`LOST_LOGIN_REPLIES`]): the whole message, as the server words
+/// a turn's failure, not the model quoting it. Only for a message known to be the server's error
+/// (the module checks that the server logged one during the turn): a reply can start the same way.
 pub fn reply_reports_lost_login(text: &str) -> bool {
     let text = text.trim_start();
     match text.strip_prefix(EXECUTION_ERROR) {
@@ -258,7 +260,8 @@ mod tests {
         ));
         assert!(!starts_sign_in("listening on stdio"));
 
-        // The proxy's answer, as the server words a failure it can't read, or the API message.
+        // The server's error: the proxy's answer, as the server words a failure it can't read, or the
+        // API message.
         assert!(reply_reports_lost_login(
             "Agent execution error: rpc error: code = Unknown desc = 500 Internal Server Error: Failed to acquire OAuth token"
         ));
@@ -267,7 +270,7 @@ mod tests {
         assert!(reply_reports_lost_login(
             "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential."
         ));
-        // The model quoting it, or another failure, isn't.
+        // Text that only quotes it, or another failure, isn't.
         assert!(!reply_reports_lost_login(
             "The log says \"Failed to acquire OAuth token\" when the proxy can't refresh."
         ));

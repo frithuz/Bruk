@@ -272,6 +272,9 @@ What the client does:
   message starts, when a tool call starts, and when the turn ends. A notice naming one of the
   session's MCP servers becomes its `McpServerStatus`; anything an agent reports its own way goes
   through an `EventFilter` from `event_filter` (Codex's failed `mcp__<name>__startup` tool call).
+  Its `end_turn` runs as the turn ends, however it ends, before the turn's boundary and usage, to
+  report what `filter` held back until it knew what came after (Antigravity's last message, which
+  may be the server's error).
 - **Permission requests** are filled in from the tool call they're about (`refine_permission`
   adds what only the agent's input says), and run off the connection's thread while the host
   decides. Claude's `allow-with-updates` and Codex's

@@ -11,14 +11,14 @@ use std::{
 use factory_acp::{
     install::InstalledVersion,
     sign_in::antigravity::{AGENT_PLATFORM, API_KEY, ENTERPRISE_LOGIN, GOOGLE_LOGIN},
-    testing::{AuthBehavior, FakeAcpAgent, FakeTurnEnd},
+    testing::{AuthBehavior, FakeAcpAgent, FakeTurn, FakeTurnEnd},
 };
 use factory_module_api::{
     CancelToken, Capability, HostInfo, Module, ModuleContext,
     agent::{
         AgentError, AgentEvent, AgentProvider, AgentSession, AuthEvent, AuthStatus,
         McpServerConfig, McpServerState, McpServerTransport, PromptRequest, SandboxMode,
-        SessionStartRequest, SignInRequest, ToolPolicy,
+        SessionStartRequest, SignInRequest, StopReason, ToolPolicy,
     },
     services::{ProcessEnvMode, ProcessSpec, SessionEnvToken, SettingsScope},
     settings::{FieldKind, SelectChoice, SettingsSchema},
@@ -1333,14 +1333,126 @@ fn a_turn_whose_server_starts_a_google_sign_in_is_stopped_and_needs_signing_in()
     let _ = session.close();
 }
 
+/// Fails the turn as `antigravity-acp` 1.5.2 does: logs its error line on stderr (Python's root
+/// logger, then the exception), sends `error` as the turn's last message, and ends the turn as if
+/// it had worked.
+fn fail_like_the_server(turn: &mut FakeTurn, error: &str) -> FakeTurnEnd {
+    turn.stderr(&format!(
+        "ERROR:root:Antigravity SDK error processing prompt for session {}",
+        turn.session_id()
+    ));
+    turn.stderr("Traceback (most recent call last):");
+    // Bruk reads stderr apart from the messages: give it a moment, as the server's own work
+    // between the two would.
+    thread::sleep(Duration::from_millis(50));
+    turn.message(error);
+    FakeTurnEnd::end_turn()
+}
+
+const OAUTH_FAILURE: &str =
+    "Agent execution error: rpc error: 500 Internal Server Error: Failed to acquire OAuth token";
+const GOOGLE_401: &str = "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential.";
+
 #[test]
-fn a_turn_whose_reply_says_the_login_is_gone_needs_signing_in_and_proves_nothing() {
-    // A login revoked mid-session: the turn ends normally, with the server's words for it.
+fn a_turn_whose_error_says_the_login_is_gone_needs_signing_in_and_proves_nothing() {
+    // A login revoked mid-session: the turn ends as if it had worked, with the server's error as
+    // its last message, as the proxy words it or as Google's 401.
+    for error in [OAUTH_FAILURE, GOOGLE_401] {
+        let fake = FakeAcpAgent::new().on_prompt(move |turn| {
+            turn.message("Let me look. ");
+            fail_like_the_server(turn, error)
+        });
+        let f = Fixture::with(fake);
+        f.install(VERSION);
+        f.sign_in_with_google();
+        let callbacks = Arc::new(RecordingSessionCallbacks::new());
+        let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
+        match session.prompt(PromptRequest::text("go"), &CancelToken::new()) {
+            Err(AgentError::AuthRequired { message }) => {
+                assert!(
+                    message.starts_with("Antigravity is no longer signed in"),
+                    "{message}"
+                );
+                assert!(message.contains(error), "{message}");
+            }
+            other => panic!("expected a sign-in error, got {other:?}"),
+        }
+        // The error isn't part of the reply.
+        assert_eq!(callbacks.message_text(), "Let me look. ");
+        assert_eq!(read_json(f.settings_file()).get("auth"), None);
+        let status = f.agent.status(&f.ctx()).unwrap().auth;
+        assert!(matches!(status, AuthStatus::SignedOut { .. }), "{status:?}");
+        session.close().unwrap();
+    }
+}
+
+#[test]
+fn a_turn_the_server_fails_otherwise_fails_with_its_error_and_proves_nothing() {
     let fake = FakeAcpAgent::new().on_prompt(|turn| {
-        if turn.prompt_text().contains("revoked") {
-            turn.message("Agent execution error: rpc error: 500 Internal Server Error: Failed to acquire OAuth token");
-        } else {
-            turn.message("Hello");
+        let error = match turn.prompt_text().as_str() {
+            "overloaded" => "Agent execution error: model overloaded",
+            "quota" => {
+                "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 4 days, 23 hours."
+            }
+            // Google's API error, which has no wording of the server's own.
+            _ => "The model is overloaded. Please try again later.",
+        };
+        turn.message("Working on it. ");
+        fail_like_the_server(turn, error)
+    });
+    let f = Fixture::with(fake);
+    f.install(VERSION);
+    f.sign_in_with_google();
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
+
+    let failed = session.prompt(PromptRequest::text("overloaded"), &CancelToken::new());
+    assert_eq!(
+        failed.err(),
+        Some(AgentError::other("Agent execution error: model overloaded"))
+    );
+    // The step's output, or the chat's reply, is what the model said before it.
+    assert_eq!(callbacks.message_text(), "Working on it. ");
+
+    // A usage limit fails the turn like any other.
+    match session.prompt(PromptRequest::text("quota"), &CancelToken::new()) {
+        Err(AgentError::QuotaExceeded { message, resets_at }) => {
+            assert!(message.starts_with("Usage Limit Reached"), "{message}");
+            assert!(message.ends_with("4 days, 23 hours."), "{message}");
+            assert_eq!(resets_at, None);
+        }
+        other => panic!("expected a usage limit, got {other:?}"),
+    }
+    assert!(!callbacks.message_text().contains("Usage Limit"));
+
+    let failed = session.prompt(PromptRequest::text("api"), &CancelToken::new());
+    assert_eq!(
+        failed.err(),
+        Some(AgentError::other(
+            "The model is overloaded. Please try again later."
+        ))
+    );
+    session.close().unwrap();
+
+    // Bruk still has the method, and nothing has proved the login.
+    assert_eq!(read_json(f.settings_file())["auth"]["type"], GOOGLE_LOGIN);
+    let status = f.agent.status(&f.ctx()).unwrap().auth;
+    assert!(matches!(status, AuthStatus::Unknown { .. }), "{status:?}");
+}
+
+#[test]
+fn the_servers_words_in_a_reply_are_only_a_reply() {
+    let fake = FakeAcpAgent::new().on_prompt(|turn| {
+        match turn.prompt_text().as_str() {
+            // A model quoting Google's 401 at the start of its reply.
+            "quote" => turn.message(GOOGLE_401),
+            // The server's words mid-reply.
+            "mid" => {
+                turn.message("Agent execution error: model overloaded");
+                turn.message(" That's what the log says.");
+            }
+            // Its words as the last message, without the line.
+            _ => turn.message("Agent execution error: model overloaded"),
         }
         FakeTurnEnd::end_turn()
     });
@@ -1349,29 +1461,27 @@ fn a_turn_whose_reply_says_the_login_is_gone_needs_signing_in_and_proves_nothing
     f.sign_in_with_google();
     let callbacks = Arc::new(RecordingSessionCallbacks::new());
     let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
-    match session.prompt(PromptRequest::text("revoked"), &CancelToken::new()) {
-        Err(AgentError::AuthRequired { message }) => {
-            assert!(
-                message.starts_with("Antigravity is no longer signed in"),
-                "{message}"
-            );
-            assert!(
-                message.contains("Failed to acquire OAuth token"),
-                "{message}"
-            );
-        }
-        other => panic!("expected a sign-in error, got {other:?}"),
+    for (prompt, reply) in [
+        ("quote", GOOGLE_401.to_owned()),
+        (
+            "mid",
+            "Agent execution error: model overloaded That's what the log says.".to_owned(),
+        ),
+        ("last", "Agent execution error: model overloaded".to_owned()),
+    ] {
+        let before = callbacks.message_text().len();
+        let outcome = session.prompt(PromptRequest::text(prompt), &CancelToken::new());
+        assert_eq!(
+            outcome.map(|outcome| outcome.stop_reason),
+            Ok(StopReason::EndTurn),
+            "{prompt}"
+        );
+        assert_eq!(&callbacks.message_text()[before..], reply, "{prompt}");
     }
-    // What the server said stays in the reply.
-    assert!(
-        callbacks
-            .message_text()
-            .contains("Failed to acquire OAuth token")
-    );
-    assert_eq!(read_json(f.settings_file()).get("auth"), None);
-    let status = f.agent.status(&f.ctx()).unwrap().auth;
-    assert!(matches!(status, AuthStatus::SignedOut { .. }), "{status:?}");
     session.close().unwrap();
+    // The turns worked, so the login is proved, and Bruk keeps it.
+    assert_eq!(read_json(f.settings_file())["auth"]["type"], GOOGLE_LOGIN);
+    assert!(f.agent.status(&f.ctx()).unwrap().auth.is_signed_in());
 }
 
 #[test]

@@ -19,8 +19,9 @@ the other apps out too, whichever of the two it shows. A session or turn that fi
 (signed out in another app, revoked or deleted) forgets the method, so the status says it isn't
 signed in, and fails saying where to sign in again: its run waits at that step and its chats freeze
 until it's signed in (see [Held runs](../workflows/held-runs.md#runs-whose-agent-turns-out-to-be-signed-out)).
-A login revoked during a turn counts too: the server ends the turn as if it had worked, saying in
-the reply that it couldn't get a token, and that turn doesn't count as using the login. A sign-in
+A login revoked during a turn counts too: the server ends the turn as if it had worked, with its
+error saying it couldn't get a token, or Google's words for a login that isn't valid, as the
+reply's last message (see [Failed turns](#failed-turns)). A sign-in
 or sign-out made while a session was open is kept: only the login that session had is forgotten.
 
 Only what signing in fixes counts as signed out: the server's sign-in error for a login that's gone,
@@ -139,6 +140,22 @@ tools don't hold it there.
 
 Antigravity starts the session's MCP servers at its first turn, not when the session opens. One
 that fails to start fails the whole turn, naming the server, so Bruk offers to start without it.
+
+## Failed turns
+
+When a turn fails, the server doesn't report an error: it ends the turn as if it had worked, with
+its error as the reply's last message (`Agent execution error: …`, Google's own error message, or
+`Usage Limit Reached …`), and logs that the turn failed. Bruk takes that message for the turn's
+error, not part of its reply: the step fails with it as the reason, so the next step doesn't run
+on it, and a chat shows it as the reply's error. What the model said before it stays. A usage limit
+fails the step or reply like any other error, and a login gone mid-turn holds the run as Needs
+sign-in, or freezes the chat (see [Signing in](#signing-in)). None of these turns counts as using
+the login.
+
+The same words in the model's reply are only a reply: Bruk takes them for the server's error only
+when they end the turn and the server logged that the turn failed, so a reply that quotes Google's
+error, even as its first words, signs nothing out. A reply that ends with words like the server's
+reaches the step or chat a moment later, while Bruk checks.
 
 ## Cost
 

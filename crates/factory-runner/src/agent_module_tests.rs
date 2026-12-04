@@ -1728,6 +1728,52 @@ fn a_turn_the_host_fails_fails_the_step_and_says_why() {
 }
 
 #[test]
+fn a_turn_its_agent_ended_with_an_error_fails_the_step_and_the_next_never_runs() {
+    // As the Antigravity module reports a turn its server ended with its own error as the reply's
+    // last message (BRUK-151): what the model said before it, then the error.
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        turn.send(AgentEvent::message("Working on it."));
+        turn.send(AgentEvent::MessageBoundary);
+        Err(AgentError::other("Agent execution error: model overloaded"))
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let req = module_request(
+        &repo,
+        vec![
+            agent_step("one", None, "First", &[]),
+            agent_step("two", None, "Second", &[]),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Failed);
+    assert!(error.unwrap().contains("model overloaded"));
+    assert_eq!(step_finished(&events, 0).0, RunStepStatus::Failed);
+    let output = events.iter().find_map(|event| match event {
+        RunnerEvent::StepFinished {
+            step_index: 0,
+            output_preview,
+            ..
+        } => Some(output_preview.clone()),
+        _ => None,
+    });
+    // It shows the failure, not the reply so far.
+    assert!(
+        output.as_deref().is_some_and(
+            |output| output.contains("model overloaded") && !output.contains("Working on it.")
+        ),
+        "{output:?}"
+    );
+    // The next step never ran on it.
+    assert_eq!(rec.prompt_texts(), ["First"]);
+}
+
+#[test]
 fn a_step_whose_turn_fails_still_counts_what_it_used() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
