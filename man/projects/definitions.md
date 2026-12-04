@@ -177,11 +177,14 @@ run: the conditions judge it. The loop's steps can read the attempt's number, `{
 and the previous attempt's outputs, `{{ loop.previous.<id>.output }}`, which an agent step also gets
 in its prompt, unless `pass_previous_outputs` is `false`. `discard_file_changes: true` undoes an
 attempt's changes to tracked files before the next one starts, in a run's own worktree only; in the
-project's checkout, Bruk keeps them and says so in the transcript. `wait_between` (`none`,
-`five_seconds`, `fifteen_seconds`, `thirty_seconds` or `one_minute`) is kept, but runs don't wait
-between attempts. Out of attempts, it does what `on_exhausted` says: `fail_run` (unless set),
-`go_to_fallback_step` (runs its `fallback` step, and then the run fails), `ask_approval` (waits in
-the Inbox for you to let the run go on or stop it) or `continue_next`.
+project's checkout, Bruk keeps them and says so in the transcript. `wait_between` (`none` unless
+set, `five_seconds`, `fifteen_seconds`, `thirty_seconds` or `one_minute`) is how long the run waits
+before each attempt after the first, which its run view and the step's inspector say meanwhile
+("Waiting 30 s before attempt 2"). Stop ends the wait at once. A held run that goes on at the start
+of an attempt, even after Bruk restarted, starts it without waiting again. Out of attempts, it does
+what `on_exhausted` says: `fail_run` (unless set), `go_to_fallback_step` (runs its `fallback` step,
+and then the run fails), `ask_approval` (waits in the Inbox for you to let the run go on or stop it)
+or `continue_next`.
 
 ## Composites
 

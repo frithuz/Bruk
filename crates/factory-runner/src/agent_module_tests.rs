@@ -2976,6 +2976,71 @@ fn a_run_stopped_inside_a_loop_goes_on_in_the_same_attempt() {
     );
 }
 
+/// A run whose agent is lost while its loop waits before the next attempt is held before that
+/// attempt. Kept across a restart, it goes straight to the attempt once it goes on, without waiting
+/// again (BRUK-144).
+#[test]
+fn a_run_held_during_a_loops_wait_goes_straight_to_the_next_attempt_after_a_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, rec) = fake_host(temp.path(), caps(), ends_well());
+    let runtime_root = temp.path().join("rt");
+    let nodes = vec![WorkflowNodeDef::Loop(LoopNodeDef {
+        id: "again".to_owned(),
+        name: "Again".to_owned(),
+        repeat: LoopRepeatMode::FixedCount,
+        max_attempts: 2,
+        wait_between: LoopWaitBetween::FiveSeconds,
+        pass_previous_outputs: false,
+        discard_file_changes: false,
+        exit_conditions: Vec::new(),
+        on_exhausted: LoopExhaustedAction::FailRun,
+        fallback: None,
+        steps: vec![agent_step("work", None, "Attempt {{ loop.attempt }}", &[])],
+    })];
+    let req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
+    let access = req.access.clone();
+    let events = run_with(req, |_, event| {
+        if matches!(event, RunnerEvent::LoopWaiting { attempt: 2, .. }) {
+            access.set(claude_held(false));
+        }
+    });
+    assert_eq!(run_finished(&events).0, RunExecutionState::Frozen);
+    assert_eq!(started_steps(&events), [0]);
+    let report = held(&events);
+    assert_eq!(report.before.index, 1);
+    let resume = report.resume.expect("it can go on");
+    assert!(matches!(
+        resume.frames.as_slice(),
+        [
+            ResumeFrame::Steps { next: 0 },
+            ResumeFrame::Loop {
+                attempt: 2,
+                next: 0,
+                ..
+            }
+        ]
+    ));
+    // Saved with its record, as Bruk keeps it across a restart, and read back.
+    let resume = serde_json::from_str(&serde_json::to_string(&resume).unwrap()).unwrap();
+
+    let mut req = module_request(&repo, nodes, runtime_root, modules(&host));
+    req.resume = Some(resume);
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            RunnerEvent::LoopWaiting { .. } | RunnerEvent::LoopWaitOver
+        )),
+        "it waited again: {events:#?}"
+    );
+    assert_eq!(started_steps(&events), [1]);
+    assert_eq!(rec.prompt_texts(), ["Attempt 1", "Attempt 2"]);
+}
+
 /// A run can't go on from where it stopped once its workflow no longer has the steps it stopped
 /// among: it fails saying so, rather than running other steps.
 #[test]

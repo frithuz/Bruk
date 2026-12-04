@@ -454,6 +454,9 @@ pub struct WorkflowRunViewData {
     pub branch_name: String,
     pub active_provider_name: String,
     pub attempt_summary: Option<String>,
+    /// What the run waits for while a loop waits before its next attempt (BRUK-144), as its
+    /// state says it: `Waiting 30 s before attempt 2`. `None` while it doesn't.
+    pub loop_wait: Option<String>,
     pub total_elapsed: String,
     /// Saved as `active_extensions_count` before Extensions were renamed to Modules.
     #[serde(alias = "active_extensions_count")]
@@ -484,6 +487,7 @@ impl WorkflowRunViewData {
             branch_name: String::new(),
             active_provider_name: String::new(),
             attempt_summary: None,
+            loop_wait: None,
             total_elapsed: "0:00".to_owned(),
             active_modules_count: 0,
             steps: Vec::new(),
@@ -1001,6 +1005,7 @@ impl WorkflowRunViewData {
             branch_name: "release/2.8".to_owned(),
             active_provider_name: "Codex".to_owned(),
             attempt_summary: Some("attempt 2 of 5".to_owned()),
+            loop_wait: None,
             total_elapsed: "4:02".to_owned(),
             active_modules_count: 4,
             steps,
@@ -1117,7 +1122,11 @@ impl WorkflowRunViewData {
         let step_num = (self.active_step_index + 1).min(self.steps.len());
         let total = self.steps.len();
         match self.execution_state {
-            RunExecutionState::Running => format!("Running · step {step_num} of {total}"),
+            // Between a loop's attempts, while it waits before the next (BRUK-144).
+            RunExecutionState::Running => match &self.loop_wait {
+                Some(waiting) => waiting.clone(),
+                None => format!("Running · step {step_num} of {total}"),
+            },
             RunExecutionState::Paused => format!("Paused · step {step_num} of {total}"),
             RunExecutionState::NeedsApproval => {
                 format!("Needs approval · step {step_num} of {total}")
@@ -1154,8 +1163,9 @@ impl WorkflowRunViewData {
     /// Footer status summary shown on the bottom-left bar.
     pub fn footer_summary(&self) -> String {
         let suffix = self
-            .attempt_summary
+            .loop_wait
             .as_deref()
+            .or(self.attempt_summary.as_deref())
             .map(|s| format!(" · {s}"))
             .unwrap_or_default();
         match self.execution_state {
@@ -1231,6 +1241,8 @@ impl WorkflowRunViewData {
             return false;
         }
         self.execution_state = RunExecutionState::Stopped;
+        // Stop ends a loop's wait at once (BRUK-144).
+        self.loop_wait = None;
         if let Some(step) = self.steps.get_mut(self.active_step_index) {
             step.status = RunStepStatus::Stopped;
             step.settle_subagents();

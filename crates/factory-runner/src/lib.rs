@@ -542,6 +542,28 @@ impl RunControlHandle {
         guard.decision = None;
     }
 
+    /// Waits `wait`, unless the run is stopped first, and returns whether it was: Stop ends the
+    /// wait at once.
+    fn wait_unless_stopped(&self, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        // Stop sets `stopped` and then notifies the condvar under the gate's lock, so a Stop that
+        // comes after the check below is never missed.
+        let mut guard = self.shared.gate.lock().expect("gate mutex poisoned");
+        while !self.is_stopped() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            guard = self
+                .shared
+                .gate_cv
+                .wait_timeout(guard, left)
+                .expect("gate mutex poisoned")
+                .0;
+        }
+        true
+    }
+
     /// Blocks until the gate opened by [`Self::open_gate`] is resolved or the run is stopped.
     fn wait_for_gate(&self) -> GateDecision {
         let mut guard = self.shared.gate.lock().expect("gate mutex poisoned");
@@ -655,6 +677,16 @@ pub enum RunnerEvent {
     StepResumed {
         step_index: usize,
     },
+    /// A loop waits its `wait_between` before its attempt `attempt` (from 2) of `max_attempts`
+    /// (BRUK-144): the run view says so, in the inspector of the step it is at, until
+    /// [`RunnerEvent::LoopWaitOver`]. Stop ends the wait at once.
+    LoopWaiting {
+        attempt: u32,
+        max_attempts: u32,
+        wait_secs: u64,
+    },
+    /// The wait a [`RunnerEvent::LoopWaiting`] said is over, and the loop's next attempt starts.
+    LoopWaitOver,
     /// The agent of a step running through its module asks for something the project's network
     /// policy leaves to people (a host to reach, a command to run outside its sandbox), and the
     /// step's turn waits until they answer through
@@ -2511,8 +2543,14 @@ fn execute_loop(
                 (next, outputs)
             }
             None => {
-                if attempt > 1 && lp.discard_file_changes {
-                    discard_attempt_changes(cursor, lp, attempt);
+                // A run going on at the start of an attempt, held before its first step (and kept
+                // across a restart), comes through the arm above: it waited, if at all, before it
+                // was held, so it goes straight on.
+                if attempt > 1 {
+                    wait_before_attempt(cursor, lp, attempt, max_attempts)?;
+                    if lp.discard_file_changes {
+                        discard_attempt_changes(cursor, lp, attempt);
+                    }
                 }
                 (0, BTreeMap::new())
             }
@@ -3381,6 +3419,43 @@ fn git_output(result: Result<ChildOutput, ChildError>, args: &[&str]) -> Result<
     })
 }
 
+/// Waits the loop's `wait_between` before its attempt `attempt` (from 2), saying so in the run
+/// view while it does (BRUK-144). Stop ends the wait at once, and the run with it.
+fn wait_before_attempt(
+    cursor: &ExecutionCursor<'_>,
+    lp: &LoopNodeDef,
+    attempt: u32,
+    max_attempts: u32,
+) -> Result<(), RunnerError> {
+    let wait_secs = lp.wait_between.seconds();
+    if wait_secs == 0 {
+        return Ok(());
+    }
+    log::info!(
+        "workflow.loop.wait run_id={} loop={} attempt={attempt} wait_secs={wait_secs}",
+        cursor.request.run_id,
+        lp.id,
+    );
+    let _ = cursor.tx.send(RunnerEvent::LoopWaiting {
+        attempt,
+        max_attempts,
+        wait_secs,
+    });
+    if cursor
+        .control
+        .wait_unless_stopped(Duration::from_secs(wait_secs))
+    {
+        log::info!(
+            "workflow.loop.wait_stopped run_id={} loop={} attempt={attempt}",
+            cursor.request.run_id,
+            lp.id,
+        );
+        return Err(RunnerError::Stopped);
+    }
+    let _ = cursor.tx.send(RunnerEvent::LoopWaitOver);
+    Ok(())
+}
+
 /// Puts the run's worktree back to its last commit before a loop's next attempt, for a loop that
 /// discards file changes between attempts. A run without a worktree of its own works in the
 /// project's checkout, where the changes may be the user's own, so nothing is discarded there:
@@ -3950,6 +4025,34 @@ const PERMISSION_CALLOUT: &str = "Waiting for your answer";
 /// The callout of the step that brought the run to its budget, while the run waits there.
 const BUDGET_CALLOUT: &str = "Budget reached";
 
+/// The callout of the step a run is at while its loop waits before the next attempt (BRUK-144).
+const LOOP_WAIT_CALLOUT: &str = "Waiting between attempts";
+
+/// What a run says while its loop waits `wait_secs` before its attempt `attempt`: `Waiting 30 s
+/// before attempt 2`.
+fn loop_wait_label(wait_secs: u64, attempt: u32) -> String {
+    let wait = if wait_secs >= 60 && wait_secs.is_multiple_of(60) {
+        format!("{} min", wait_secs / 60)
+    } else {
+        format!("{wait_secs} s")
+    };
+    format!("Waiting {wait} before attempt {attempt}")
+}
+
+/// Ends what the run view says about a loop's wait, once it's over or the run has ended.
+fn end_loop_wait(view: &mut WorkflowRunViewData) {
+    view.loop_wait = None;
+    for step in &mut view.steps {
+        if step
+            .next_callout
+            .as_ref()
+            .is_some_and(|(title, _)| title == LOOP_WAIT_CALLOUT)
+        {
+            step.next_callout = None;
+        }
+    }
+}
+
 /// Applies a [`RunnerEvent`] directly onto a [`WorkflowRunViewData`] model for live UI rendering.
 pub fn apply_runner_event_to_view_data(
     view: &mut WorkflowRunViewData,
@@ -4201,6 +4304,24 @@ pub fn apply_runner_event_to_view_data(
                 step.status = RunStepStatus::Running;
             }
         }
+        RunnerEvent::LoopWaiting {
+            attempt,
+            max_attempts,
+            wait_secs,
+        } => {
+            let waiting = loop_wait_label(*wait_secs, *attempt);
+            // The step the run is at: the previous attempt's last, which the inspector shows.
+            if let Some(step) = view.steps.get_mut(view.active_step_index) {
+                step.next_callout = Some((
+                    LOOP_WAIT_CALLOUT.to_owned(),
+                    format!(
+                        "{waiting} of {max_attempts}. Stop Run ends the wait and stops the run."
+                    ),
+                ));
+            }
+            view.loop_wait = Some(waiting);
+        }
+        RunnerEvent::LoopWaitOver => end_loop_wait(view),
         RunnerEvent::PermissionRequested {
             step_index, prompt, ..
         } => {
@@ -4301,6 +4422,7 @@ pub fn apply_runner_event_to_view_data(
             summary,
             ..
         } => {
+            end_loop_wait(view);
             view.execution_state = *status;
             view.total_elapsed = format_duration_ms(*total_duration_ms);
             view.budget_guard.spent_micros = *total_cost_micros;
@@ -5423,6 +5545,281 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    /// A loop polling for something to come up, as a loop checking CI or a deploy does: its check
+    /// notes each attempt in `tries.txt` and passes on attempt `passes_on`, of 3 at most.
+    fn polling_loop(wait_between: LoopWaitBetween, passes_on: u32) -> Vec<WorkflowNodeDef> {
+        vec![WorkflowNodeDef::Loop(LoopNodeDef {
+            id: "poll".to_owned(),
+            name: "Poll".to_owned(),
+            repeat: LoopRepeatMode::UntilCheckPasses,
+            max_attempts: 3,
+            wait_between,
+            pass_previous_outputs: false,
+            discard_file_changes: false,
+            exit_conditions: Vec::new(),
+            on_exhausted: LoopExhaustedAction::FailRun,
+            fallback: None,
+            steps: vec![shell_step(
+                "check",
+                &format!("echo x >> tries.txt; [ $(grep -c x tries.txt) -ge {passes_on} ]"),
+            )],
+        })]
+    }
+
+    /// Where the first event `wanted` picks is among `events`.
+    fn position_of(events: &[RunnerEvent], wanted: impl Fn(&RunnerEvent) -> bool) -> usize {
+        events
+            .iter()
+            .position(wanted)
+            .unwrap_or_else(|| panic!("no such event: {events:#?}"))
+    }
+
+    fn loop_waits(events: &[RunnerEvent]) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, RunnerEvent::LoopWaiting { .. }))
+            .count()
+    }
+
+    fn steps_started(events: &[RunnerEvent]) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, RunnerEvent::StepStarted { .. }))
+            .count()
+    }
+
+    /// A loop waits its `wait_between` before each attempt after the first, saying so, and starts
+    /// its first attempt at once (BRUK-144).
+    #[test]
+    fn a_loop_waits_between_attempts_but_not_before_the_first() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let runtime_root = temp.path().join("rt");
+        let req = tool_only_request(
+            &repo,
+            polling_loop(LoopWaitBetween::FiveSeconds, 2),
+            runtime_root.clone(),
+        );
+
+        let mut arrived = Vec::new();
+        let events = run_with(req, |_, _| arrived.push(Instant::now()));
+
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&events)
+        );
+        assert_eq!(
+            fs::read_to_string(runtime_root.join("worktree/tries.txt")).unwrap(),
+            "x\nx\n"
+        );
+        assert_eq!(loop_waits(&events), 1, "{events:#?}");
+        let run_started = position_of(&events, |e| matches!(e, RunnerEvent::RunStarted { .. }));
+        let first = position_of(&events, |e| {
+            matches!(e, RunnerEvent::StepStarted { step_index: 0, .. })
+        });
+        let first_done = position_of(&events, |e| {
+            matches!(e, RunnerEvent::StepFinished { step_index: 0, .. })
+        });
+        let waiting = position_of(&events, |e| matches!(e, RunnerEvent::LoopWaiting { .. }));
+        let over = position_of(&events, |e| matches!(e, RunnerEvent::LoopWaitOver));
+        let second = position_of(&events, |e| {
+            matches!(e, RunnerEvent::StepStarted { step_index: 1, .. })
+        });
+        assert!(
+            first < first_done && first_done < waiting && waiting < over && over < second,
+            "{events:#?}"
+        );
+        assert!(matches!(
+            events[waiting],
+            RunnerEvent::LoopWaiting {
+                attempt: 2,
+                max_attempts: 3,
+                wait_secs: 5,
+            }
+        ));
+        let wait = Duration::from_secs(5);
+        assert!(
+            arrived[first].duration_since(arrived[run_started]) < wait,
+            "the first attempt waited"
+        );
+        assert!(
+            arrived[second].duration_since(arrived[first_done]) >= wait,
+            "the second attempt started {:?} after the first ended",
+            arrived[second].duration_since(arrived[first_done])
+        );
+    }
+
+    #[test]
+    fn a_loop_that_waits_none_starts_each_attempt_at_once() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let req = tool_only_request(
+            &repo,
+            polling_loop(LoopWaitBetween::None, 3),
+            temp.path().join("rt"),
+        );
+
+        let started = Instant::now();
+        let events = run_to_end(req);
+
+        assert!(started.elapsed() < PROMPTLY, "took {:?}", started.elapsed());
+        assert_eq!(
+            run_status(&events),
+            Some(RunExecutionState::Succeeded),
+            "{:?}",
+            run_error(&events)
+        );
+        assert_eq!(steps_started(&events), 3);
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                RunnerEvent::LoopWaiting { .. } | RunnerEvent::LoopWaitOver
+            )),
+            "{events:#?}"
+        );
+    }
+
+    /// Stop during a loop's wait ends the wait at once and stops the run, with no attempt after it
+    /// (BRUK-144).
+    #[test]
+    fn stop_ends_a_loops_wait_at_once() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo);
+        let runtime_root = temp.path().join("rt");
+        let req = tool_only_request(
+            &repo,
+            polling_loop(LoopWaitBetween::OneMinute, 3),
+            runtime_root.clone(),
+        );
+
+        let started = Instant::now();
+        let events = run_with(req, |control, event| {
+            if matches!(event, RunnerEvent::LoopWaiting { .. }) {
+                control.stop();
+            }
+        });
+
+        assert!(started.elapsed() < PROMPTLY, "took {:?}", started.elapsed());
+        assert_eq!(run_status(&events), Some(RunExecutionState::Stopped));
+        assert_eq!(steps_started(&events), 1, "an attempt started after Stop");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, RunnerEvent::LoopWaitOver))
+        );
+        assert_eq!(
+            fs::read_to_string(runtime_root.join("worktree/tries.txt")).unwrap(),
+            "x\n"
+        );
+        // Its view no longer says it waits.
+        let mut view = WorkflowRunViewData::empty("repo", "Fix");
+        for event in &events {
+            apply_runner_event_to_view_data(&mut view, event, 500);
+        }
+        assert_eq!(view.loop_wait, None);
+        assert!(view.steps.iter().all(|step| step.next_callout.is_none()));
+    }
+
+    /// While a loop waits before its next attempt, the run's state and the inspector of the step it
+    /// is at say so, until the wait is over or the run is stopped (BRUK-144).
+    #[test]
+    fn the_run_view_says_a_loop_waits_until_the_wait_is_over_or_the_run_stops() {
+        let mut view = WorkflowRunViewData::empty("repo", "Deploy");
+        let apply = |view: &mut WorkflowRunViewData, event: RunnerEvent| {
+            apply_runner_event_to_view_data(view, &event, 0);
+        };
+        apply(
+            &mut view,
+            RunnerEvent::StepStarted {
+                step_index: 0,
+                step_id: "check".to_owned(),
+                title: "Check".to_owned(),
+                actor_badge: "Shell".to_owned(),
+                attempt: Some(1),
+                max_attempts: Some(3),
+                agent_info: Box::default(),
+                git_info: Box::default(),
+            },
+        );
+        apply(
+            &mut view,
+            RunnerEvent::StepFinished {
+                step_index: 0,
+                status: RunStepStatus::Failed,
+                duration_ms: 1_000,
+                output_preview: String::new(),
+                tokens_used: 0,
+                cost_micros: 0,
+                cost_is_estimate: false,
+            },
+        );
+
+        apply(
+            &mut view,
+            RunnerEvent::LoopWaiting {
+                attempt: 2,
+                max_attempts: 3,
+                wait_secs: 30,
+            },
+        );
+        assert_eq!(view.status_pill_label(), "Waiting 30 s before attempt 2");
+        assert!(
+            view.footer_summary()
+                .ends_with(" \u{b7} Waiting 30 s before attempt 2"),
+            "{}",
+            view.footer_summary()
+        );
+        assert_eq!(
+            view.steps[0].next_callout,
+            Some((
+                "Waiting between attempts".to_owned(),
+                "Waiting 30 s before attempt 2 of 3. Stop Run ends the wait and stops the run."
+                    .to_owned()
+            ))
+        );
+
+        apply(&mut view, RunnerEvent::LoopWaitOver);
+        assert_eq!(view.status_pill_label(), "Running \u{b7} step 1 of 1");
+        assert!(
+            view.footer_summary().ends_with(" \u{b7} Attempt 1 of 3"),
+            "{}",
+            view.footer_summary()
+        );
+        assert_eq!(view.steps[0].next_callout, None);
+
+        apply(
+            &mut view,
+            RunnerEvent::LoopWaiting {
+                attempt: 3,
+                max_attempts: 3,
+                wait_secs: 60,
+            },
+        );
+        assert_eq!(view.status_pill_label(), "Waiting 1 min before attempt 3");
+        assert!(view.stop());
+        assert_eq!(view.status_pill_label(), "Stopped \u{b7} step 1 of 1");
+        apply(
+            &mut view,
+            RunnerEvent::RunFinished {
+                status: RunExecutionState::Stopped,
+                total_duration_ms: 2_000,
+                total_tokens: 0,
+                total_cost_micros: 0,
+                cost_is_estimate: false,
+                estimated_cost_micros: 0,
+                summary: "Stopped 'Deploy' by operator".to_owned(),
+                error: None,
+            },
+        );
+        assert_eq!(view.loop_wait, None);
+        assert_eq!(view.steps[0].next_callout, None);
     }
 
     /// The paths in `diffs`, sorted.

@@ -879,6 +879,7 @@ pub struct LoopNodeDef {
     pub repeat: LoopRepeatMode,
     #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
+    /// How long a run waits before each attempt after the first.
     #[serde(default = "default_wait_between")]
     pub wait_between: LoopWaitBetween,
     #[serde(default = "default_true")]

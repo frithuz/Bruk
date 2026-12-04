@@ -300,6 +300,17 @@ impl LoopWaitBetween {
         }
     }
 
+    /// How long a run waits before each attempt of the loop after the first, in seconds.
+    pub fn seconds(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::FiveSeconds => 5,
+            Self::FifteenSeconds => 15,
+            Self::ThirtySeconds => 30,
+            Self::OneMinute => 60,
+        }
+    }
+
     pub fn from_value(value: &str) -> Self {
         match value {
             "5s" => Self::FiveSeconds,
@@ -572,6 +583,24 @@ fn unquote_git_path(text: &str) -> Option<(String, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loops_wait_between_attempts_is_as_long_as_its_label_says() {
+        let waits: Vec<(&str, u64)> = LoopWaitBetween::ALL
+            .iter()
+            .map(|wait| (wait.label(), wait.seconds()))
+            .collect();
+        assert_eq!(
+            waits,
+            [
+                ("None", 0),
+                ("5 seconds", 5),
+                ("15 seconds", 15),
+                ("30 seconds", 30),
+                ("1 minute", 60),
+            ]
+        );
+    }
 
     fn paths(files: &[DiffFileChange]) -> Vec<&str> {
         files.iter().map(|file| file.path.as_str()).collect()
