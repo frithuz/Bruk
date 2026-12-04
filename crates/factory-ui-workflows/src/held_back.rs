@@ -58,6 +58,7 @@ pub(crate) fn held_back_banner(
             store::ChatLockAction::AddAgent(_) => "held-add-agent",
             store::ChatLockAction::OpenModules => "held-open-modules",
             store::ChatLockAction::OpenAgentPage(..) => "held-open-agent",
+            store::ChatLockAction::TryAgain(_) => "held-try-again",
         };
         let label = action.label();
         banner = banner.child(
@@ -72,6 +73,9 @@ pub(crate) fn held_back_banner(
                         store::ChatLockAction::OpenModules => store::open_modules_preferences(),
                         store::ChatLockAction::OpenAgentPage(provider, _) => {
                             store::open_agent_page(provider);
+                        }
+                        store::ChatLockAction::TryAgain(provider) => {
+                            store::try_agent_again(provider);
                         }
                     })
                     .px(px(12.0))

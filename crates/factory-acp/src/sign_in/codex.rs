@@ -34,8 +34,17 @@
 //! - **Sign-in errors** ([`classify_error`]): a sign-in that fails answers `authenticate` with
 //!   `-32000` ("Sign-in did not complete"), which is a failed sign-in, not a sign-out. With revoked
 //!   or expired tokens, opening a session answers `-32603`: codex-acp logs Codex out (which
-//!   removes a linked login from the private home) and says so ([`LOGGED_OUT`]), which is a
-//!   sign-out.
+//!   revokes the tokens and removes a linked login from the private home) and says so
+//!   ([`LOGGED_OUT`]), which is a sign-out.
+//! - **A linked login found dead** ([`classify_linked_error`]): the user's file still holds the
+//!   tokens codex-acp revoked, and linking it again would only fail the same way, while
+//!   codex-acp's status, which goes over the network, may still call it signed in. So Bruk records
+//!   which login it was, by a hash of its refresh token ([`record_dead_user_login`]), and doesn't
+//!   link that file again until its refresh token changes: once the user signs their own Codex in
+//!   again (`codex login`), the next start links the new login by itself
+//!   ([`dead_user_login_reason`] says so). Codex's "cloud requirements" error ends in the same
+//!   "Please log out and sign in again", on which codex-acp revokes a login that worked; it's
+//!   recorded the same way, since its tokens are revoked by then.
 
 use std::{
     ffi::OsString,
@@ -48,6 +57,7 @@ use factory_module_api::{
     secret::SecretString,
 };
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::client::{
     AcpAuthStatus, AgentInfo, ErrorContext, RpcError, SignInOptions, UrlOpening, url_events,
@@ -76,6 +86,11 @@ const UNLINKED_MARKER: &str = ".bruk-user-login-unlinked";
 /// Left in the private home once Bruk has linked the user's login there, so a file that later
 /// takes the link's place is still known to be theirs. Only a sign-in of Bruk's own removes it.
 const SOURCE_MARKER: &str = ".bruk-user-login-linked";
+
+/// Left in the private home when a session finds the user's linked login dead (codex-acp logged
+/// Codex out of it), holding that login's fingerprint ([`login_fingerprint`]), so the same login
+/// isn't linked again. A login with another refresh token takes its place.
+const DEAD_MARKER: &str = ".bruk-user-login-dead";
 
 /// How Bruk draws one of Codex's methods (or [`USER_LOGIN`]); `None` for one it doesn't offer.
 pub fn method_kind(method_id: &str) -> Option<AuthMethodKind> {
@@ -210,6 +225,33 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// [`classify_error`] for a session that started with the user's own login, linked from
+/// `user_auth_file` into `codex_home`. When codex-acp logged Codex out of it ([`LOGGED_OUT`]), it
+/// revoked those tokens, which the user's file still holds: the login is recorded as dead
+/// ([`record_dead_user_login`]), so Bruk doesn't link it again until it changes, and the sign-out
+/// says to run `codex login` ([`dead_user_login_reason`]), followed by what Codex said.
+pub fn classify_linked_error(
+    error: &RpcError,
+    context: &ErrorContext<'_>,
+    codex_home: &Path,
+    user_auth_file: &Path,
+) -> Option<AgentError> {
+    match classify_error(error, context) {
+        Some(AgentError::AuthRequired { message }) => {
+            // Without the record, the next start links the same file and fails again: say what
+            // to do all the same.
+            let _ = record_dead_user_login(codex_home, user_auth_file);
+            Some(AgentError::AuthRequired {
+                message: format!(
+                    "{} Codex said: {message}",
+                    dead_user_login_reason(user_auth_file)
+                ),
+            })
+        }
+        other => other,
+    }
+}
+
 /// Where the user's own Codex may keep its login when it uses a file, in the order Bruk looks:
 /// `auth.json` in `CODEX_HOME` when Bruk's environment sets it (to an absolute path), the folder
 /// their Codex then uses, and in `~/.codex`, its default. Empty with neither.
@@ -315,21 +357,84 @@ fn same_login(file: &Path, user_auth_file: &Path) -> bool {
     if ours == theirs {
         return true;
     }
-    let refresh_token = |bytes: &[u8]| {
-        serde_json::from_slice::<Value>(bytes)
-            .ok()?
-            .pointer("/tokens/refresh_token")?
-            .as_str()
-            .filter(|token| !token.is_empty())
-            .map(str::to_owned)
-    };
     refresh_token(&ours).is_some_and(|token| refresh_token(&theirs) == Some(token))
 }
 
+/// The refresh token in a Codex `auth.json`'s `bytes`, if it has one.
+fn refresh_token(bytes: &[u8]) -> Option<String> {
+    serde_json::from_slice::<Value>(bytes)
+        .ok()?
+        .pointer("/tokens/refresh_token")?
+        .as_str()
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+}
+
+/// What tells the login in `file` from another: the SHA-256 of its refresh token, in lowercase
+/// hex, which signing in again (`codex login`) replaces while a refresh may keep it; or of the
+/// whole file, for one without a refresh token. `None` when it can't be read.
+fn login_fingerprint(file: &Path) -> Option<String> {
+    let bytes = fs::read(file).ok()?;
+    let digest = match refresh_token(&bytes) {
+        Some(token) => Sha256::digest(token.as_bytes()),
+        None => Sha256::digest(&bytes),
+    };
+    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Records that the user's login in `user_auth_file`, linked into `codex_home`, is dead: a
+/// session found codex-acp had logged Codex out of it ([`LOGGED_OUT`]), revoking its tokens. Until
+/// its refresh token changes, [`link_user_login`] doesn't link it again, and [`use_user_login`]
+/// refuses to. Written whole, since the session that finds it holds no lock on the private home.
+/// Says whether it recorded one: not when the file can't be read.
+pub fn record_dead_user_login(codex_home: &Path, user_auth_file: &Path) -> io::Result<bool> {
+    let Some(fingerprint) = login_fingerprint(user_auth_file) else {
+        return Ok(false);
+    };
+    crate::fsutil::write_atomically(&codex_home.join(DEAD_MARKER), fingerprint.as_bytes())?;
+    Ok(true)
+}
+
+/// Whether `user_auth_file` holds the login recorded as dead in `codex_home`
+/// ([`record_dead_user_login`]). Without a record, or with one of another login, it doesn't.
+fn found_dead(codex_home: &Path, user_auth_file: &Path) -> io::Result<bool> {
+    let recorded = match fs::read_to_string(codex_home.join(DEAD_MARKER)) {
+        Ok(recorded) => recorded,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    Ok(login_fingerprint(user_auth_file).is_some_and(|ours| ours == recorded.trim()))
+}
+
+/// Whether Bruk would link the user's login in `user_auth_file` into `codex_home` but for its
+/// having been found dead ([`record_dead_user_login`]): the private home has no login (once
+/// [`link_user_login`] has removed a dead link), the user hasn't signed out of the link here, and
+/// the file still holds the same login. Then Codex needs signing in, and
+/// [`dead_user_login_reason`] says how.
+pub fn dead_user_login(codex_home: &Path, user_auth_file: &Path) -> io::Result<bool> {
+    if codex_home.join(UNLINKED_MARKER).exists()
+        || PrivateLogin::read(codex_home)? != PrivateLogin::None
+    {
+        return Ok(false);
+    }
+    found_dead(codex_home, user_auth_file)
+}
+
+/// Why Codex needs signing in while the user's login in `user_auth_file` is found dead
+/// ([`dead_user_login`]), for its page and the banners of the runs and chats it holds.
+pub fn dead_user_login_reason(user_auth_file: &Path) -> String {
+    format!(
+        "Your Codex login in {} no longer works, and Codex has signed it out. Run codex login in your own Codex to sign in again: Bruk picks up the new login by itself.",
+        user_auth_file.display()
+    )
+}
+
 /// Links the user's login (`user_auth_file`) into `codex_home`, as Bruk does before starting
-/// Codex: unless the private home has a login of its own, or the user signed out of the link
-/// here. A link whose target has gone is removed, and so is a file that replaced it. Never copies
-/// the file: with a link there's one set of tokens, which Codex refreshes in the user's own file.
+/// Codex: unless the private home has a login of its own, the user signed out of the link here,
+/// or the login was found dead ([`record_dead_user_login`]) and its refresh token hasn't changed
+/// since. A link whose target has gone is removed, and so is a file that replaced it, and a link
+/// to a dead login. Never copies the file: with a link there's one set of tokens, which Codex
+/// refreshes in the user's own file.
 pub fn link_user_login(codex_home: &Path, user_auth_file: &Path) -> io::Result<PrivateLogin> {
     let mut current = PrivateLogin::read(codex_home)?;
     if current == PrivateLogin::Own && same_login(&codex_home.join(AUTH_FILE), user_auth_file) {
@@ -346,20 +451,33 @@ pub fn link_user_login(codex_home: &Path, user_auth_file: &Path) -> io::Result<P
         }
         return Ok(PrivateLogin::None);
     }
+    // Linking again would drop the file, whose tokens may be newer than the user's.
+    if current == PrivateLogin::ReplacedLink {
+        return Ok(current);
+    }
+    if found_dead(codex_home, user_auth_file)? {
+        // codex-acp's logout removes the link; one it left behind goes too.
+        if matches!(current, PrivateLogin::Linked { .. }) {
+            fs::remove_file(codex_home.join(AUTH_FILE))?;
+        }
+        return Ok(PrivateLogin::None);
+    }
+    // Signed in again since a login was found dead: the new one is linked.
+    remove_if_present(&codex_home.join(DEAD_MARKER))?;
     match &current {
         // A link made before Bruk recorded where its login came from gets the record now.
         PrivateLogin::Linked { target } if target == user_auth_file => {
             record_source(codex_home)?;
             Ok(current)
         }
-        // Linking again would drop the file, whose tokens may be newer than the user's.
-        PrivateLogin::ReplacedLink => Ok(current),
         _ => replace_with_link(codex_home, user_auth_file),
     }
 }
 
 /// Links the user's login because they chose [`USER_LOGIN`], also after they signed out of the
-/// link here. Refuses while the private home has Bruk's own login: sign out of that first.
+/// link here. Refuses while the private home has Bruk's own login: sign out of that first. Refuses
+/// a login found dead ([`record_dead_user_login`]) too, until the user signs their own Codex in
+/// again.
 pub fn use_user_login(codex_home: &Path, user_auth_file: &Path) -> io::Result<PrivateLogin> {
     if PrivateLogin::read(codex_home)? == PrivateLogin::Own {
         return Err(io::Error::new(
@@ -371,6 +489,12 @@ pub fn use_user_login(codex_home: &Path, user_auth_file: &Path) -> io::Result<Pr
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("there's no Codex login in {}", user_auth_file.display()),
+        ));
+    }
+    if found_dead(codex_home, user_auth_file)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            dead_user_login_reason(user_auth_file),
         ));
     }
     remove_if_present(&codex_home.join(UNLINKED_MARKER))?;
@@ -715,6 +839,130 @@ mod tests {
             sign_out(&private, Some(&user), || Ok(())).unwrap(),
             SignedOut::LoggedOut
         );
+    }
+
+    fn tokens(access: &str, refresh: &str) -> String {
+        json!({"tokens": {"access_token": access, "refresh_token": refresh}}).to_string()
+    }
+
+    /// How codex-acp 2.13.0 answers `session/new` once it has logged Codex out of revoked tokens.
+    fn logged_out() -> RpcError {
+        RpcError::new(RpcError::INTERNAL_ERROR, "Internal error").with_data(json!(format!(
+            "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.\n\n{LOGGED_OUT}"
+        )))
+    }
+
+    fn opening() -> ErrorContext<'static> {
+        ErrorContext {
+            method: "session/new",
+            mcp_servers: &[],
+            opening: true,
+        }
+    }
+
+    #[test]
+    fn a_dead_linked_login_isnt_linked_again_until_its_refresh_token_changes() {
+        let (_dir, user, private) = homes();
+        fs::write(&user, tokens("a1", "r1")).unwrap();
+        link_user_login(&private, &user).unwrap();
+
+        // A session finds it dead: codex-acp logged Codex out, revoking the tokens and removing
+        // the link, and the sign-out says to run codex login.
+        fs::remove_file(private.join(AUTH_FILE)).unwrap();
+        match classify_linked_error(&logged_out(), &opening(), &private, &user) {
+            Some(AgentError::AuthRequired { message }) => {
+                assert!(
+                    message.starts_with(&dead_user_login_reason(&user)),
+                    "{message}"
+                );
+                assert!(message.contains("Run codex login"), "{message}");
+                assert!(message.contains("refresh token was revoked"), "{message}");
+            }
+            other => panic!("expected a sign-out, got {other:?}"),
+        }
+
+        // The file is still there, but it isn't linked again, nor can it be chosen.
+        assert_eq!(
+            link_user_login(&private, &user).unwrap(),
+            PrivateLogin::None
+        );
+        assert!(dead_user_login(&private, &user).unwrap());
+        assert_eq!(
+            use_user_login(&private, &user).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        // A refresh that kept the refresh token is the same login.
+        fs::write(&user, tokens("a2", "r1")).unwrap();
+        assert_eq!(
+            link_user_login(&private, &user).unwrap(),
+            PrivateLogin::None
+        );
+        // A link codex-acp left behind goes.
+        symlink(&user, &private.join(AUTH_FILE)).unwrap();
+        assert_eq!(
+            link_user_login(&private, &user).unwrap(),
+            PrivateLogin::None
+        );
+        assert!(fs::symlink_metadata(private.join(AUTH_FILE)).is_err());
+
+        // Signed in again with codex login: a new refresh token, linked by itself.
+        fs::write(&user, tokens("b1", "r2")).unwrap();
+        assert!(!dead_user_login(&private, &user).unwrap());
+        let linked = PrivateLogin::Linked {
+            target: user.clone(),
+        };
+        assert_eq!(link_user_login(&private, &user).unwrap(), linked);
+        fs::write(&user, tokens("a1", "r1")).unwrap();
+        assert_eq!(
+            link_user_login(&private, &user).unwrap(),
+            linked,
+            "the record went once a new login was linked"
+        );
+    }
+
+    #[test]
+    fn only_a_logged_out_session_records_its_login_dead() {
+        let (_dir, user, private) = homes();
+        fs::write(&user, tokens("a1", "r1")).unwrap();
+        link_user_login(&private, &user).unwrap();
+        let other = RpcError::new(RpcError::INTERNAL_ERROR, "Something else broke");
+        assert_eq!(
+            classify_linked_error(&other, &opening(), &private, &user),
+            None
+        );
+        let taken = RpcError::new(
+            RpcError::INTERNAL_ERROR,
+            "failed to start login server: Address already in use (os error 48)",
+        );
+        let signing_in = ErrorContext {
+            method: "authenticate",
+            ..opening()
+        };
+        assert_eq!(
+            classify_linked_error(&taken, &signing_in, &private, &user),
+            classify_error(&taken, &signing_in)
+        );
+        assert!(!private.join(DEAD_MARKER).exists());
+        assert!(!dead_user_login(&private, &user).unwrap());
+        assert!(link_user_login(&private, &user).unwrap().is_user_login());
+    }
+
+    #[test]
+    fn a_dead_login_doesnt_stand_in_for_a_sign_out_or_a_login_of_bruks_own() {
+        let (_dir, user, private) = homes();
+        fs::write(&user, tokens("a1", "r1")).unwrap();
+        assert!(record_dead_user_login(&private, &user).unwrap());
+        assert!(dead_user_login(&private, &user).unwrap());
+        // Signed out of the link here: it isn't linked anyway, and isn't dead for that.
+        unlink_user_login(&private, Some(&user)).unwrap();
+        fs::write(private.join(UNLINKED_MARKER), b"").unwrap();
+        assert!(!dead_user_login(&private, &user).unwrap());
+        // Bruk's own login.
+        prepare_private_sign_in(&private).unwrap();
+        fs::write(private.join(AUTH_FILE), tokens("b1", "rb")).unwrap();
+        assert!(!dead_user_login(&private, &user).unwrap());
+        // Nothing to read, nothing recorded.
+        assert!(!record_dead_user_login(&private, Path::new("/nowhere/auth.json")).unwrap());
     }
 
     #[test]

@@ -258,8 +258,9 @@ pub fn add_agent_account(provider: &AgentProviderId) {
 }
 
 /// Takes an agent off Settings › Providers, and has its module delete the secrets it keeps for
-/// it (Claude's API key), so it isn't signed in with them when it's added again. What its module
-/// installed stays, for when it's added again.
+/// it (Claude's API key), so it isn't signed in with them when it's added again: at once, or, while
+/// its module is turned off or hasn't loaded, once it loads (BRUK-157). What its module installed
+/// stays, for when it's added again.
 pub fn remove_agent_account(provider: &AgentProviderId) {
     let mut removed = false;
     batch(|| {
@@ -463,10 +464,12 @@ pub fn step_max_concurrent_subagents(delta: i32) {
 /// 1Password service account token, command managers' auth variables) are deleted with their
 /// Keychain items on a worker thread, and so are the secrets each agent's module keeps for it
 /// (Claude's API key), since no agent is on the list any more: the message says what goes, as the
-/// modules put it.
+/// modules put it. A module that is turned off, or hasn't loaded yet, deletes what it keeps once
+/// it loads, before its agents show (BRUK-157), and the message says so.
 pub fn reset_preferences_to_defaults() {
     let mut unreferenced: Vec<SecretId> = Vec::new();
     let agents = crate::agent_pages::agents_to_forget();
+    let later = crate::agent_pages::agents_to_forget_later();
     let feedback = std::iter::once("Restored default preferences.")
         .chain(
             agents
@@ -474,6 +477,9 @@ pub fn reset_preferences_to_defaults() {
                 .map(|(_, note)| note.trim())
                 .filter(|note| !note.is_empty()),
         )
+        .chain((!later.is_empty()).then_some(
+            "Modules that are turned off, or still loading, delete what they keep for their agents once they load.",
+        ))
         .collect::<Vec<_>>()
         .join(" ");
     batch(|| {
@@ -487,7 +493,11 @@ pub fn reset_preferences_to_defaults() {
                         core.saved_real_preferences = Some(AppPreferences::empty());
                     } else {
                         let referenced = core.preferences.secrets.referenced_secret_ids();
+                        // Forgets still waiting for their modules to load wait on.
+                        let pending =
+                            std::mem::take(&mut core.preferences.agent_modules.pending_forgets);
                         core.preferences = AppPreferences::empty();
+                        core.preferences.agent_modules.pending_forgets = pending;
                         let still_referenced = core.preferences.secrets.referenced_secret_ids();
                         unreferenced = referenced.difference(&still_referenced).cloned().collect();
                     }
@@ -502,7 +512,9 @@ pub fn reset_preferences_to_defaults() {
     });
     // Only once the preferences no longer refer to them.
     delete_secrets_in_background(unreferenced);
-    crate::agent_pages::forget_agent_secrets(agents.into_iter().map(|(id, _)| id).collect());
+    crate::agent_pages::forget_agent_secrets(
+        agents.into_iter().map(|(id, _)| id).chain(later).collect(),
+    );
     apply_appearance_settings(&AppearanceSettings::default());
     check_agents_async();
 }

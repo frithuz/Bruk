@@ -1403,6 +1403,8 @@ fn removing_claude_leaves_its_own_login_signed_in() {
     assert_eq!(login::method(&f.ctx()).as_deref(), Some(SUBSCRIPTION_LOGIN));
     let status = f.agent.status(&f.ctx()).unwrap();
     assert!(status.auth.is_signed_in(), "{:?}", status.auth);
+    // Claude checks its own login, so the status vouches for it.
+    assert_eq!(status.sign_in_unverified, None);
 }
 
 #[test]
@@ -1429,6 +1431,11 @@ fn bedrock_signs_in_with_the_region_and_profile_on_the_settings_page() {
         signed_in_as(&status.auth),
         (Some(BEDROCK_LOGIN), Some(label))
     );
+    // Claude says so without asking AWS, so the status says it can't vouch for the credentials,
+    // and what to do when AWS refuses them (BRUK-157).
+    let fix = status.sign_in_unverified.as_deref().unwrap_or_default();
+    assert!(fix.contains("aws sso login"), "{fix}");
+    assert!(fix.contains("in the region"), "{fix}");
     let (spec, usage) = f.run_turn();
     assert_eq!(spec.env["CLAUDE_CODE_USE_BEDROCK"], "1");
     assert_eq!(spec.env["AWS_REGION"], "us-east-1");
@@ -1447,6 +1454,7 @@ fn bedrock_signs_in_with_the_region_and_profile_on_the_settings_page() {
         "{:?}",
         status.auth
     );
+    assert_eq!(status.sign_in_unverified, None);
     let opened = f.agent.open_session(
         &f.ctx(),
         f.request(SandboxMode::WorkspaceWrite),
@@ -1483,6 +1491,12 @@ fn vertex_signs_in_with_the_project_and_region_on_the_settings_page() {
             Some(VERTEX_LOGIN),
             Some("Google Vertex AI \u{b7} acme-ai \u{b7} us-east5")
         )
+    );
+    let fix = f.agent.status(&f.ctx()).unwrap().sign_in_unverified;
+    assert!(
+        fix.as_deref()
+            .is_some_and(|fix| fix.contains("gcloud auth application-default login")),
+        "{fix:?}"
     );
     let (spec, _) = f.run_turn();
     assert_eq!(spec.env["CLAUDE_CODE_USE_VERTEX"], "1");

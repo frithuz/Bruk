@@ -29,7 +29,10 @@
 //! ([`agent_found_signed_out`](crate::agent_pages::agent_found_signed_out)), and once its check
 //! no longer says so, Retry Step runs the step again. Until then only signing in and Stop Run are
 //! offered. Other runs still going stop for it only once the check confirms it (BRUK-125), so a
-//! finding the check overturns holds no run but that one.
+//! finding the check overturns holds no run but that one. A check that can't tell whether the
+//! login works (Claude through Amazon Bedrock or Google Vertex AI) overturns nothing (BRUK-157):
+//! the banner says the sign-in was refused and what to do, as the agent's module puts it, and
+//! offers Retry Step (or Resume), which lets the agent be tried again.
 //!
 //! And a run whose read-only step moved its checkout in a way Bruk doesn't undo (BRUK-131):
 //! another branch checked out, or the branch's history rewritten. It's frozen at that step, its
@@ -51,14 +54,15 @@ use factory_modules::subagents::quiet_cause;
 use factory_runner::AgentHold;
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
 use factory_types::{
-    DiffFileChange, ProjectId, ProviderLabel, current_unix_seconds, default_provider,
+    AgentProviderId, DiffFileChange, ProjectId, ProviderLabel, current_unix_seconds,
+    default_provider,
 };
 use factory_workflows::{
     AgentStepRef, HeldRunRecord, RecentRunStatus, RunExecutionState, StepAgent, WorkflowRecentRun,
 };
 use nsh_core::prelude::*;
 
-use crate::agent_pages::refresh_agent_module_status;
+use crate::agent_pages::{refresh_agent_module_status, settle_kept_sign_out};
 use crate::chats::access::{ChatLock, ChatLockAction, FrozenChat, SignInNeeded};
 use crate::inbox::setup::{close_notifications, post_mcp_notifications};
 use crate::inbox::{Inbox, inbox};
@@ -87,6 +91,23 @@ impl HeldRun {
     /// The first step it could still reach that can't run now, with why, as Bruk's settings say.
     fn locked_step(&self, core: &Core) -> Option<(AgentStepRef, ChatLock)> {
         core.first_locked_step(&self.record.ahead)
+    }
+
+    /// Lets the agents of the steps ahead be tried again whose sign-out a step or chat found and
+    /// their check couldn't settle (BRUK-157), as the run goes on: Retry Step, Resume, Keep or
+    /// Undo.
+    fn try_kept_sign_outs_again(&self) {
+        let kept: BTreeSet<AgentProviderId> = core().with_untracked(|core| {
+            self.record
+                .ahead
+                .iter()
+                .map(|step| step.agent.provider.clone())
+                .filter(|provider| core.sign_out_kept(provider))
+                .collect()
+        });
+        for provider in &kept {
+            settle_kept_sign_out(provider);
+        }
     }
 
     /// What it is held as now: frozen, or needing sign-in, as what keeps it from going on says;
@@ -238,6 +259,21 @@ impl HeldRun {
                 settings_diffs: Vec::new(),
                 offers_keep_or_undo: false,
             },
+            // A sign-out a step or chat found that the agent's check can't verify stands until
+            // people try again, which Retry Step (or Resume) is (BRUK-157).
+            Some((step, lock)) if lock.is_refused() && held_at != HeldAt::SettingsChanged => {
+                HeldRunBanner {
+                    run_id: self.saved.id.clone(),
+                    state: lock_state(&lock),
+                    message: held_message(before, &step.title, &lock, held_at),
+                    action: None,
+                    can_resume: true,
+                    offers_restart_fresh: !retries_step,
+                    retries_step,
+                    settings_diffs: Vec::new(),
+                    offers_keep_or_undo: false,
+                }
+            }
             Some((step, lock)) => HeldRunBanner {
                 run_id: self.saved.id.clone(),
                 state: lock_state(&lock),
@@ -392,6 +428,7 @@ fn held_message(before: &str, step: &str, lock: &ChatLock, held_at: HeldAt) -> S
                     "Install it on its page in Settings \u{203a} Providers to retry the step."
                 }
                 SignInNeeded::Installing => "The step can be retried once it's installed.",
+                SignInNeeded::Refused => "Retry Step runs it again once that's fixed.",
             },
         };
         return match (held_at, step == before) {
@@ -434,6 +471,7 @@ fn held_message(before: &str, step: &str, lock: &ChatLock, held_at: HeldAt) -> S
                 "Install it on its page in Settings \u{203a} Providers to resume."
             }
             SignInNeeded::Installing => "This run can resume once it's installed.",
+            SignInNeeded::Refused => "Resume once that's fixed, or restart fresh.",
         },
     };
     if step == before {
@@ -833,6 +871,7 @@ pub fn resume_held_run(run_id: &str) {
     if held_at == HeldAt::SettingsChanged {
         return;
     }
+    run.try_kept_sign_outs_again();
     let locked = core().with_untracked(|core| run.locked_step(core));
     if let Some((step, lock)) = locked {
         let message = held_message(&run.record.before_step.title, &step.title, &lock, held_at);
@@ -892,6 +931,7 @@ fn settle_held_run_settings(run_id: &str, undo: bool) {
         return;
     }
     let held_at = run.held_at();
+    run.try_kept_sign_outs_again();
     let locked = core().with_untracked(|core| run.locked_step(core));
     if let Some((step, lock)) = locked {
         let message = held_message(&run.record.before_step.title, &step.title, &lock, held_at);
@@ -1198,6 +1238,30 @@ mod tests {
         assert_eq!(
             held_message("Review", "Review", &bare, HeldAt::Before),
             "Stopped before step 'Review': Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to resume."
+        );
+    }
+
+    /// A sign-out its step found that the agent's check can't verify (BRUK-157) says the sign-in
+    /// was refused and what to do, and that Retry Step runs the step again.
+    #[test]
+    fn a_run_held_for_a_refused_sign_in_says_what_to_do_and_to_retry() {
+        let why = "Claude reaches Google Vertex AI with your Google Cloud credentials, which it can't check before it uses them: when Google refuses them, refresh them (gcloud auth application-default login), or check that the model is enabled for Vertex AI in the region";
+        let lock = ChatLock::NeedsSignIn {
+            provider: AgentProviderId::from_static("claude"),
+            reason: SignInNeeded::Refused,
+            why: Some(why.to_owned()),
+        };
+        assert_eq!(
+            held_message("Review", "Review", &lock, HeldAt::SignedOut),
+            format!(
+                "Step 'Review' stopped: Claude's sign-in was refused. {why}. Retry Step runs it again once that's fixed."
+            )
+        );
+        assert_eq!(
+            held_message("Plan", "Review", &lock, HeldAt::Before),
+            format!(
+                "Stopped before step 'Plan', since step 'Review' can't run: Claude's sign-in was refused. {why}. Resume once that's fixed, or restart fresh."
+            )
         );
     }
 }

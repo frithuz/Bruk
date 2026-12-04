@@ -12,6 +12,10 @@
 //! page opens, on Check Again, and after installs, sign-ins and settings changes, and at once when
 //! a session or turn finds it signed out, which counts as signed out for chats and new runs until
 //! that check answers (BRUK-117), and for runs already going only once it confirms it (BRUK-125).
+//! A check whose module can't ask the agent's provider whether the login works (Claude through
+//! Amazon Bedrock or Google Vertex AI, [`AgentStatus::sign_in_unverified`]) doesn't settle such a
+//! sign-out: it stands, saying what to do, until people try the step or chat again (Retry Step, Try
+//! Again), sign in again, or a check finds the login changed (BRUK-157).
 //! What each check finds is kept in Preferences for the agent's row, and the models and effort
 //! levels it lists, as the agent's sessions offer them (BRUK-138), fill the agent's pickers and are
 //! kept with it.
@@ -378,7 +382,7 @@ impl Core {
         let slug = provider.as_str();
         let last = self.preferences.agent_modules.last_check(slug);
         let confirmed = matches!(last, Some(AgentModuleCheck::SignedOut { .. }))
-            && !self.unchecked_sign_outs.contains(provider);
+            && !self.sign_out_found(provider);
         let version = last
             .and_then(AgentModuleCheck::version)
             .map(str::to_owned)
@@ -398,16 +402,101 @@ impl Core {
     /// Keeps what a check of `provider`'s found as its last check, which settles a sign-out a
     /// session or turn found before it answered (BRUK-125). Says whether its last check changed,
     /// so it is saved.
+    ///
+    /// Unless its module said it couldn't ask the agent's provider whether the login works
+    /// (`sign_in_unverified`, what to do when the provider refuses it): then a sign-in it finds
+    /// doesn't settle a sign-out a session or turn found, which stands, with that as why, and what
+    /// the check found comes back once people try again ([`Core::settle_kept_sign_out`],
+    /// BRUK-157). Any other check settles it.
     pub(crate) fn note_agent_check(
         &mut self,
         provider: &AgentProviderId,
         check: AgentModuleCheck,
+        sign_in_unverified: Option<&str>,
     ) -> bool {
+        let slug = provider.as_str();
+        let found = self.sign_out_found(provider);
         self.unchecked_sign_outs.remove(provider);
+        let modules = &mut self.preferences.agent_modules;
+        if found
+            && check.is_ready()
+            && let Some(why) = sign_in_unverified
+                .map(str::trim)
+                .filter(|why| !why.is_empty())
+        {
+            let version = check.version().unwrap_or_default().to_owned();
+            let kept = modules.kept_sign_outs.get(slug) != Some(&check);
+            modules.kept_sign_outs.insert(slug.to_owned(), check);
+            let signed_out = AgentModuleCheck::SignedOut {
+                version,
+                reason: Some(why.to_owned()),
+            };
+            return modules.record_check(slug, signed_out) | kept;
+        }
+        let settled = modules.kept_sign_outs.remove(slug).is_some();
+        modules.record_check(slug, check) | settled
+    }
+
+    /// Whether a session or turn found `provider` signed out and no check has settled it: none
+    /// has answered since (BRUK-125), or the one that did couldn't tell (BRUK-157).
+    pub(crate) fn sign_out_found(&self, provider: &AgentProviderId) -> bool {
+        self.unchecked_sign_outs.contains(provider) || self.sign_out_kept(provider)
+    }
+
+    /// Whether a sign-out a session or turn found stands because `provider`'s check couldn't tell
+    /// whether its login works (BRUK-157), until people try again.
+    pub(crate) fn sign_out_kept(&self, provider: &AgentProviderId) -> bool {
         self.preferences
             .agent_modules
-            .record_check(provider.as_str(), check)
+            .kept_sign_outs
+            .contains_key(provider.as_str())
     }
+
+    /// Settles a sign-out a session or turn found that `provider`'s check couldn't (BRUK-157), as
+    /// people try again or sign in again: its last check is what that check found. Says whether
+    /// there was one, so it is saved.
+    pub(crate) fn settle_kept_sign_out(&mut self, provider: &AgentProviderId) -> bool {
+        let slug = provider.as_str();
+        let Some(check) = self.preferences.agent_modules.kept_sign_outs.remove(slug) else {
+            return false;
+        };
+        self.unchecked_sign_outs.remove(provider);
+        self.preferences.agent_modules.record_check(slug, check);
+        true
+    }
+}
+
+/// Lets `provider` be tried again after a sign-out a session or turn found that its check
+/// couldn't settle (BRUK-157): Retry Step, Try Again in a chat or on a held-back workflow, and a
+/// sign-in on its page. Says whether there was one.
+pub(crate) fn settle_kept_sign_out(provider: &AgentProviderId) -> bool {
+    if !core().with_untracked(|s| s.sign_out_kept(provider)) {
+        return false;
+    }
+    batch(|| {
+        core().update(|core| {
+            preferences_window().update(|prefs_window| {
+                secrets().update(|secrets| {
+                    if core.settle_kept_sign_out(provider) {
+                        core.persist_preferences(prefs_window, secrets);
+                    }
+                })
+            })
+        })
+    });
+    log::info!(
+        target: "bruk::modules",
+        "agent.kept_sign_out_settled agent={}",
+        provider.as_str()
+    );
+    true
+}
+
+/// Try Again on the banner of a workflow held back for a sign-out a session or turn found, which
+/// `provider`'s check couldn't settle (BRUK-157): the agent is tried again by the next run, chat
+/// or step that reaches it.
+pub fn try_agent_again(provider: &AgentProviderId) {
+    settle_kept_sign_out(provider);
 }
 
 /// Checks whether the agent is installed and signed in because the user asked (Check Again, or
@@ -476,11 +565,15 @@ fn check_status(provider: &AgentProviderId, explicit: bool) {
             page.feedback = None;
         }
     });
+    // A forget Reset Preferences left for when the agent's module loads goes first, so no check
+    // finds it signed in with what it was to forget.
+    let forget_first = forget_pending(provider);
     let id = provider.clone();
     let provider = provider.clone();
     run_in_background(
         move || {
             let slug = id.as_str();
+            let forgot = forget_first.then(|| host.forget_secrets(slug));
             let (answer, answered) = mpsc::channel();
             let status = match host.refresh_status(slug, move |status| drop(answer.send(status))) {
                 // No answer means a newer check overtook this one; the newer one's is shown.
@@ -499,11 +592,14 @@ fn check_status(provider: &AgentProviderId, explicit: bool) {
                     .map(|schema| effort_choices(&schema)),
                 _ => None,
             };
-            (status, efforts)
+            (status, efforts, forgot)
         },
         move |answer| {
-            let (status, efforts) =
-                answer.unwrap_or_else(|panicked| (Some(Err(panicked_call(panicked))), None));
+            let (status, efforts, forgot) =
+                answer.unwrap_or_else(|panicked| (Some(Err(panicked_call(panicked))), None, None));
+            if let Some(forgot) = forgot {
+                settle_pending_forget(&provider, forgot);
+            }
             if let Some(status) = status {
                 apply_status(&provider, status, efforts);
             }
@@ -518,6 +614,15 @@ fn apply_status(
     status: Result<AgentStatus, HostError>,
     efforts: Option<Vec<SelectChoice>>,
 ) {
+    let check = module_check(&status);
+    let unverified = status
+        .as_ref()
+        .ok()
+        .and_then(|status| status.sign_in_unverified.clone());
+    // A sign-in the module can't vouch for leaves a sign-out a session found standing (BRUK-157).
+    let keeps_sign_out = unverified.is_some()
+        && check.is_ready()
+        && core().with_untracked(|s| s.sign_out_found(provider));
     let mut explicit = false;
     update_page(provider, |page| {
         page.checking_status = false;
@@ -525,7 +630,9 @@ fn apply_status(
         let name = page.name(provider);
         match &status {
             Ok(status) => {
-                if explicit {
+                if explicit && keeps_sign_out {
+                    page.error = Some(kept_sign_out_feedback(&name, status));
+                } else if explicit {
                     match check_feedback(&name, status) {
                         Ok(feedback) => page.feedback = Some(feedback),
                         Err(error) => page.error = Some(error),
@@ -542,10 +649,27 @@ fn apply_status(
         .map(|status| model_options(&status.available_models));
     record_check(
         provider,
-        module_check(&status),
-        Offered { models, efforts },
+        check,
+        Offered {
+            models,
+            efforts,
+            unverified,
+        },
         explicit,
     );
+}
+
+/// What a check the user asked for says when the agent reports a sign-in its module can't vouch
+/// for, while a sign-out a step or chat found stands for it (BRUK-157).
+fn kept_sign_out_feedback(name: &str, status: &AgentStatus) -> String {
+    let why = status
+        .sign_in_unverified
+        .as_deref()
+        .map(|why| format!(" {}.", why.trim().trim_end_matches('.')))
+        .unwrap_or_default();
+    format!(
+        "{name} says it\u{2019}s signed in, but it can\u{2019}t tell whether its login works until it uses it, and a step or chat found it refused.{why} Once that\u{2019}s fixed, Retry Step, or Try Again in the chat."
+    )
 }
 
 /// The models and effort levels a check found the agent offers, for its pickers; `None` keeps
@@ -554,6 +678,9 @@ fn apply_status(
 struct Offered {
     models: Option<Vec<ClaudeModelOption>>,
     efforts: Option<Vec<SelectChoice>>,
+    /// The module couldn't ask the agent's provider whether the login works, and what to do when
+    /// it refuses it ([`AgentStatus::sign_in_unverified`]).
+    unverified: Option<String>,
 }
 
 /// What a check the user asked for says it found: feedback when the agent can run, an error when
@@ -645,12 +772,16 @@ fn record_check(
     explicit: bool,
 ) {
     let slug = provider.as_str();
-    let Offered { models, efforts } = offered;
+    let Offered {
+        models,
+        efforts,
+        unverified,
+    } = offered;
     let differs = core().with_untracked(|s| {
         let prefs = &s.preferences;
         let account = prefs.agent_account_for(provider);
-        // It settles a sign-out a session or turn found, whatever it found.
-        s.unchecked_sign_outs.contains(provider)
+        // It settles a sign-out a session or turn found, or keeps it, whatever it found.
+        s.sign_out_found(provider)
             || prefs.agent_modules.last_check(slug) != Some(&check)
             || models.as_ref().is_some_and(|models| {
                 account.is_some_and(|account| &account.available_models != models)
@@ -666,7 +797,7 @@ fn record_check(
         core().update(|core| {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
-                    let mut changed = core.note_agent_check(provider, check);
+                    let mut changed = core.note_agent_check(provider, check, unverified.as_deref());
                     if let Some(models) = models {
                         changed |= core.preferences.set_agent_module_models(provider, models);
                     }
@@ -1225,6 +1356,9 @@ pub fn sign_in_agent_module(provider: &AgentProviderId, method_id: &str, secret:
                 }
             });
             if signed_in {
+                // Signed in again: a sign-out a step or chat found that the check couldn't
+                // settle goes (BRUK-157).
+                settle_kept_sign_out(provider);
                 refresh_agent_module_status(provider);
             }
         },
@@ -1310,59 +1444,173 @@ pub(crate) fn agents_to_forget() -> Vec<(AgentProviderId, String)> {
         .collect()
 }
 
+/// The agents of the modules that are turned off, or of every module the host loads while it
+/// hasn't started: Reset Preferences leaves their modules to forget what they keep for them once
+/// they load ([`forget_agent_secrets`], BRUK-157). None in Demo Mode.
+pub(crate) fn agents_to_forget_later() -> Vec<AgentProviderId> {
+    if core().with_untracked(|s| s.demo_mode) {
+        return Vec::new();
+    }
+    match module_host_slot().state() {
+        HostState::Ready(host) => {
+            let mut agents: Vec<AgentProviderId> = Vec::new();
+            for module in host.module_infos().into_iter().filter(|info| !info.enabled) {
+                for agent in module.manifest.contributions.agent_providers {
+                    if !agents.contains(&agent) && !host.provides(agent.as_str()) {
+                        agents.push(agent);
+                    }
+                }
+            }
+            agents
+        }
+        _ => agents_provided_by(&modules_to_load()),
+    }
+}
+
 /// Has their modules delete the secrets they keep for `providers`, such as Claude's API key
 /// ([`ModuleHost::forget_secrets`]), each on a worker thread, so an agent added again isn't
 /// signed in with them: an agent's when it's removed, and every agent's when Preferences are
-/// reset. Nothing is deleted in Demo Mode, or while the module host isn't up. A secret a module
-/// couldn't delete (the Keychain was locked, say) is shown on Preferences.
+/// reset. An agent whose module is turned off, or hasn't loaded yet, gets a pending forget, kept
+/// with Preferences, which its module does as soon as it loads ([`forget_pending_agent_secrets`])
+/// and before any check of the agent (BRUK-157). Nothing is deleted in Demo Mode. A secret a
+/// module couldn't delete (the Keychain was locked, say) is shown on Preferences.
 pub(crate) fn forget_agent_secrets(providers: Vec<AgentProviderId>) {
     if providers.is_empty() || core().with_untracked(|s| s.demo_mode) {
         return;
     }
-    let HostState::Ready(host) = module_host_slot().state() else {
-        log::warn!(
+    let host = match module_host_slot().state() {
+        HostState::Ready(host) => Some(host),
+        _ => None,
+    };
+    let (now, later): (Vec<_>, Vec<_>) = providers.into_iter().partition(|provider| {
+        host.as_ref()
+            .is_some_and(|host| host.provides(provider.as_str()))
+    });
+    if !later.is_empty() {
+        log::info!(
             target: "bruk::modules",
-            "agent.secrets_kept reason=host_not_ready agents={providers:?}"
+            "agent.secrets_forget_pending agents={later:?}"
         );
+        set_forget_pending(&later, true);
+    }
+    if let Some(host) = host {
+        forget_in_background(&host, now);
+    }
+}
+
+/// Has the modules that are on delete the secrets they keep for the agents whose forget waits for
+/// them ([`forget_agent_secrets`]): once the module host has started, and when a module is turned
+/// on. A check of one of them forgets first too, so none is found signed in with them.
+pub(crate) fn forget_pending_agent_secrets() {
+    let HostState::Ready(host) = module_host_slot().state() else {
         return;
     };
+    let pending: Vec<AgentProviderId> = core().with_untracked(|s| {
+        if s.demo_mode {
+            return Vec::new();
+        }
+        s.preferences
+            .agent_modules
+            .pending_forgets
+            .iter()
+            .filter(|id| host.provides(id))
+            .filter_map(|id| AgentProviderId::new(id.clone()).ok())
+            .collect()
+    });
+    forget_in_background(&host, pending);
+}
+
+/// Asks `host` to have each of `providers`' modules delete what it keeps for it, each on a worker
+/// thread.
+fn forget_in_background(host: &Arc<ModuleHost>, providers: Vec<AgentProviderId>) {
     for provider in providers {
-        let host = Arc::clone(&host);
+        let host = Arc::clone(host);
         let id = provider.clone();
         run_in_background(
             move || host.forget_secrets(id.as_str()),
-            move |result| {
-                let agent = provider.as_str();
-                match host_answer(result) {
-                    Ok(()) => {
-                        log::info!(target: "bruk::modules", "agent.secrets_forgotten agent={agent}")
-                    }
-                    // No module that is on provides it now, or the host has shut down: there's
-                    // nothing to ask.
-                    Err(
-                        err @ (HostError::UnknownAgent(_)
-                        | HostError::ModuleOff { .. }
-                        | HostError::ShutDown),
-                    ) => log::info!(
-                        target: "bruk::modules",
-                        "agent.secrets_kept agent={agent} reason={err}"
-                    ),
-                    Err(err) => {
-                        log::warn!(
-                            target: "bruk::modules",
-                            "agent.forget_secrets_failed agent={agent} error={err}"
-                        );
-                        preferences_window().update(|prefs_window| {
-                            prefs_window.preferences_error = Some(format!(
-                                "Couldn't delete the secrets Bruk keeps for {}: {err}",
-                                provider.label()
-                            ));
-                        });
-                    }
-                }
-            },
+            move |result| settle_pending_forget(&provider, host_answer(result)),
         );
     }
+}
+
+/// Whether `provider`'s module is still to delete the secrets it keeps for it, as
+/// [`forget_agent_secrets`] left it to do once it loads. Never in Demo Mode.
+fn forget_pending(provider: &AgentProviderId) -> bool {
+    core().with_untracked(|s| {
+        !s.demo_mode
+            && s.preferences
+                .agent_modules
+                .pending_forgets
+                .contains(provider.as_str())
+    })
+}
+
+/// Keeps what came of asking `provider`'s module to delete the secrets it keeps for it: done, its
+/// forget no longer waits; no module that is on provides it now, or the host has shut down, so it
+/// waits for its module to load; any other error is shown on Preferences.
+fn settle_pending_forget(provider: &AgentProviderId, forgot: Result<(), HostError>) {
+    let agent = provider.as_str();
+    match forgot {
+        Ok(()) => {
+            log::info!(target: "bruk::modules", "agent.secrets_forgotten agent={agent}");
+            set_forget_pending(std::slice::from_ref(provider), false);
+        }
+        Err(
+            err @ (HostError::UnknownAgent(_) | HostError::ModuleOff { .. } | HostError::ShutDown),
+        ) => {
+            log::info!(
+                target: "bruk::modules",
+                "agent.secrets_forget_pending agent={agent} reason={err}"
+            );
+            set_forget_pending(std::slice::from_ref(provider), true);
+        }
+        Err(err) => {
+            log::warn!(
+                target: "bruk::modules",
+                "agent.forget_secrets_failed agent={agent} error={err}"
+            );
+            preferences_window().update(|prefs_window| {
+                prefs_window.preferences_error = Some(format!(
+                    "Couldn't delete the secrets Bruk keeps for {}: {err}",
+                    provider.label()
+                ));
+            });
+        }
+    }
+}
+
+/// Keeps whether each of `providers`' modules is still to delete what it keeps for it, and saves
+/// Preferences when that changed.
+fn set_forget_pending(providers: &[AgentProviderId], pending: bool) {
+    let changes = core().with_untracked(|s| {
+        providers.iter().any(|provider| {
+            s.preferences
+                .agent_modules
+                .pending_forgets
+                .contains(provider.as_str())
+                != pending
+        })
+    });
+    if !changes {
+        return;
+    }
+    batch(|| {
+        core().update(|core| {
+            preferences_window().update(|prefs_window| {
+                secrets().update(|secrets| {
+                    let waiting = &mut core.preferences.agent_modules.pending_forgets;
+                    for provider in providers {
+                        if pending {
+                            waiting.insert(provider.as_str().to_owned());
+                        } else {
+                            waiting.remove(provider.as_str());
+                        }
+                    }
+                    core.persist_preferences(prefs_window, secrets);
+                })
+            })
+        })
+    });
 }
 
 /// Forgets the pages read so far (only `provider`'s, when given), so they're read again from their
@@ -1563,6 +1811,8 @@ pub(crate) fn refresh_module_agents_once_modules_start() {
         move || slot.wait(HOST_START_LIMIT, &|| false).is_ok(),
         |started| {
             if started == Ok(true) {
+                // What Reset Preferences left for the modules to forget goes as they load.
+                forget_pending_agent_secrets();
                 refresh_module_agents();
             }
         },

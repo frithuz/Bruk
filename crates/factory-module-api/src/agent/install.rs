@@ -144,6 +144,15 @@ pub struct AgentStatus {
     pub available_efforts: Vec<SelectChoice>,
     #[serde(default)]
     pub warnings: Vec<Notice>,
+    /// Set when `auth` says signed in but the module couldn't ask the agent's provider whether
+    /// the login works (Claude through Amazon Bedrock or Google Vertex AI reports signed in once
+    /// the cloud is set up, without asking AWS or Google): what to do when the provider refuses it
+    /// anyway, for people (`"…refresh your AWS credentials (aws sso login, say), or check that
+    /// the model is enabled in the region"`). Such a status doesn't clear a sign-out a session
+    /// found: the host keeps it, with this as why, until people try the step or chat again
+    /// (Retry Step, Try Again) or sign in again. Since API 0.3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_unverified: Option<String>,
 }
 
 impl AgentStatus {
@@ -154,6 +163,7 @@ impl AgentStatus {
             available_models: Vec::new(),
             available_efforts: Vec::new(),
             warnings: Vec::new(),
+            sign_in_unverified: None,
         }
     }
 
@@ -169,4 +179,36 @@ setters!(AgentStatus {
     with_effort(available_efforts): push SelectChoice;
     with_efforts(available_efforts): extend SelectChoice;
     with_warning(warnings): push Notice;
+    with_sign_in_unverified(sign_in_unverified): some String;
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_status_may_say_its_sign_in_is_unverified() {
+        let status = AgentStatus::new(InstallStatus::installed("1.0.0"), AuthStatus::signed_in())
+            .with_sign_in_unverified("Refresh your AWS credentials.");
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(value["sign_in_unverified"], "Refresh your AWS credentials.");
+        assert_eq!(
+            serde_json::from_value::<AgentStatus>(value).unwrap(),
+            status
+        );
+        // A status from a module built before API 0.3 says nothing of it.
+        let mut older = serde_json::to_value(AgentStatus::new(
+            InstallStatus::installed("1.0.0"),
+            AuthStatus::signed_in(),
+        ))
+        .unwrap();
+        assert!(older.get("sign_in_unverified").is_none());
+        older.as_object_mut().unwrap().remove("warnings");
+        assert_eq!(
+            serde_json::from_value::<AgentStatus>(older)
+                .unwrap()
+                .sign_in_unverified,
+            None
+        );
+    }
+}

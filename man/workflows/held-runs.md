@@ -86,6 +86,17 @@ is, and one that reaches a step of the agent before that and finds it signed out
 that step the same way. If the check finds the agent signed in after all (its sign-in error
 passed), its chats and workflows go on by themselves, and no other run has stopped for it.
 
+A check that can't tell whether the login works overturns nothing: Claude through Amazon Bedrock or
+Google Vertex AI says it's signed in without asking AWS or Google, so its check can't show whether
+the credentials a step found refused are good again. The run stays held at its step as Needs
+sign-in, and its banner says Claude's sign-in was refused and what to do: refresh the credentials
+(`aws sso login`, or `gcloud auth application-default login`), or check that the model is enabled
+in the region. **Retry Step** is offered at once and tries the agent again once that's fixed; if
+it's still refused, the run is held at the step again. Until someone tries again (here, with Try
+Again in a chat, or on a held-back workflow, or by signing in again on the agent's page), the
+agent's chats stay frozen and its workflows held back, though no other run already going stops for
+it. Checking again from the agent's page says so, rather than that it's signed in.
+
 While the agent is signed out, the run offers only its page in Settings › Providers and **Stop
 Run**. Once it's signed in again (or its check no longer finds it signed out), **Retry Step** runs
 the whole step again, its subagents included, as the same step of the run view and with what the
@@ -173,8 +184,9 @@ A workflow with a step that a run of it would be held for, read the same way, st
 at all, however the run would start, and neither does one with a step whose agent a session or
 turn has just found signed out, before the check that starts has answered. The Workflows page
 marks it **Frozen** or **Needs sign-in**, and its inspector, like the workflow editor, names the
-step and what to fix, with what gives it back (adding the agent, Open Modules, or the agent's
-page). **Run…** is unavailable on the
+step and what to fix, with what gives it back (adding the agent, Open Modules, the agent's page,
+or **Try Again** when a step or chat found the agent's sign-in refused and its check can't tell,
+see [Runs whose agent turns out to be signed out](#runs-whose-agent-turns-out-to-be-signed-out)). **Run…** is unavailable on the
 Workflows page and in the editor until it can run, and a run started any other way (Restart Fresh,
 say) is refused, saying why. Work queue issues routed to it stay
 in Ready for agents, marked as held back: **Start Now** is unavailable and the issue's inspector

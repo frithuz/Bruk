@@ -343,6 +343,11 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
             });
             if switched.is_ok() {
                 load_modules_page();
+                // What its agents' removal or Reset Preferences left it to delete goes first
+                // (BRUK-157).
+                if enabled && !info.manifest.contributions.agent_providers.is_empty() {
+                    crate::agent_pages::forget_pending_agent_secrets();
+                }
                 // Its agents leave Settings › Providers while it's off, and come back when it's on;
                 // their chats freeze and unfreeze with it.
                 if !info.manifest.contributions.agent_providers.is_empty() {

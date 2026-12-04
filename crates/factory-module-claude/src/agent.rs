@@ -430,10 +430,23 @@ impl AgentProvider for ClaudeAgent {
                 methods: Vec::new(),
             }
         };
+        // Claude says a cloud sign-in is signed in without asking AWS or Google, so a sign-out a
+        // session found stands until the step or chat tries again (BRUK-157).
+        let unverified = match &auth {
+            AuthStatus::SignedIn {
+                method_id: Some(method),
+                ..
+            } => sign_in::unverified_sign_in(method),
+            _ => None,
+        };
         let offered = SessionChoices::kept(ctx);
-        Ok(AgentStatus::new(install, auth)
+        let status = AgentStatus::new(install, auth)
             .with_models(settings::models(&offered))
-            .with_efforts(settings::efforts(&offered)))
+            .with_efforts(settings::efforts(&offered));
+        Ok(match unverified {
+            Some(fix) => status.with_sign_in_unverified(fix),
+            None => status,
+        })
     }
 
     fn install_or_update(

@@ -579,6 +579,43 @@ pub fn try_chat_turn_again(chat_id: &str, index: usize) {
     }
 }
 
+/// Try Again on the banner of a chat whose agent a step or chat found signed out, which the
+/// agent's check couldn't settle (BRUK-157): lets the agent be tried again, and sends the chat's
+/// last message again when its last turn failed.
+pub fn try_chat_again(chat_id: &str) {
+    let Some((provider, failed)) = chats().with_untracked(|chats| {
+        chats.chat_sessions.get(chat_id).map(|chat| {
+            (
+                chat.provider.clone(),
+                chat.status == ChatSessionStatus::Failed
+                    && !chat.is_running()
+                    && !chat.is_archived(),
+            )
+        })
+    }) else {
+        return;
+    };
+    crate::agent_pages::settle_kept_sign_out(&provider);
+    if !failed {
+        return;
+    }
+    let now = current_unix_seconds();
+    let mut retry = None;
+    update_app_state(|s| {
+        log::info!(target: "bruk::chat", "chat.try_again chat_id={chat_id} after=sign_out");
+        match s
+            .chats
+            .retry_last_chat_turn(s.core, s.settings, s.workflows, s.secrets, chat_id, now)
+        {
+            Ok(request) => retry = Some(request),
+            Err(message) => s.shell.status_message = Some(message),
+        }
+    });
+    if let Some(request) = retry {
+        start_chat_turn(chat_id.to_owned(), request);
+    }
+}
+
 /// Opens a project's chats, showing the one last open there.
 pub fn open_chats_for_project(id: ProjectId) {
     let mut selected_chat = None;

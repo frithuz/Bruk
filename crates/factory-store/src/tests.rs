@@ -1527,7 +1527,7 @@ fn a_sign_out_a_session_found_holds_runs_going_only_once_its_check_confirms_it()
     };
     let out = Some(SignInNeeded::SignedOut);
 
-    assert!(s.core.note_agent_check(&claude, ready()));
+    assert!(s.core.note_agent_check(&claude, ready(), None));
     assert_eq!(needs(&s.core), (None, None));
 
     // Found signed out: saved as signed out with the version its last check found, and counted at
@@ -1539,14 +1539,14 @@ fn a_sign_out_a_session_found_holds_runs_going_only_once_its_check_confirms_it()
     );
     assert_eq!(needs(&s.core), (out, None));
     // Its check finds it signed in after all: nothing counts it any more.
-    assert!(s.core.note_agent_check(&claude, ready()));
+    assert!(s.core.note_agent_check(&claude, ready(), None));
     assert_eq!(needs(&s.core), (None, None));
 
     // Found again, and its check finds it signed out too: runs already going count it as well.
     s.core.note_found_signed_out(&claude);
     assert_eq!(needs(&s.core), (out, None));
     assert!(
-        !s.core.note_agent_check(&claude, signed_out()),
+        !s.core.note_agent_check(&claude, signed_out(), None),
         "nothing new to save"
     );
     assert_eq!(needs(&s.core), (out, out));
@@ -1555,8 +1555,108 @@ fn a_sign_out_a_session_found_holds_runs_going_only_once_its_check_confirms_it()
     assert_eq!(needs(&s.core), (out, out));
 
     // Signed in again, nothing counts it.
-    s.core.note_agent_check(&claude, ready());
+    s.core.note_agent_check(&claude, ready(), None);
     assert_eq!(needs(&s.core), (None, None));
+}
+
+/// A sign-out a session found stands when the agent's check says it's signed in but can't tell
+/// whether the login works (Claude through Amazon Bedrock or Google Vertex AI, BRUK-157): as
+/// refused, saying what to do as the module puts it, for chats and new runs (not runs already
+/// going), until people try again, sign in again, or a check finds the login changed.
+#[test]
+fn a_sign_out_the_check_cant_verify_stands_until_people_try_again() {
+    use crate::chats::access::SignInNeeded;
+    use crate::state::Core;
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let mut s = state_for(&db_path);
+    let claude = AgentProviderId::from_static("claude");
+    s.core.preferences.add_agent_account(&claude);
+    let bedrock = || AgentModuleCheck::Ready {
+        version: "1.2.0".to_owned(),
+        account: Some("Amazon Bedrock".to_owned()),
+        plan: None,
+    };
+    let why = "Claude reaches Amazon Bedrock with your AWS credentials, which it can't check before it uses them: when AWS refuses them, refresh them (aws sso login, say), or check that the model is enabled for Bedrock in the region";
+    let needs = |core: &Core| {
+        (
+            core.sign_in_needed(&claude, true),
+            core.sign_in_needed(&claude, false),
+        )
+    };
+    let refused = Some(SignInNeeded::Refused);
+
+    // With nothing found, such a check is a sign-in like any other.
+    assert!(s.core.note_agent_check(&claude, bedrock(), Some(why)));
+    assert_eq!(needs(&s.core), (None, None));
+    assert!(s.core.preferences.agent_modules.kept_sign_outs.is_empty());
+
+    // Found signed out, then checked: it stands, as refused, saying what to do, but runs already
+    // going don't count it.
+    s.core.note_found_signed_out(&claude);
+    assert!(s.core.note_agent_check(&claude, bedrock(), Some(why)));
+    assert_eq!(needs(&s.core), (refused, None));
+    assert_eq!(s.core.sign_in_reason(&claude).as_deref(), Some(why));
+    // What the banners of the chats it freezes say (the module host hasn't started in a unit
+    // test, so the locks themselves wait for it).
+    let lock = ChatLock::NeedsSignIn {
+        provider: claude.clone(),
+        reason: SignInNeeded::Refused,
+        why: s.core.sign_in_reason(&claude),
+    };
+    assert_eq!(
+        lock.message(),
+        format!("Claude's sign-in was refused. {why}. Try Again once that's fixed.")
+    );
+    assert!(lock.is_refused());
+    assert_eq!(
+        lock.action(),
+        Some(ChatLockAction::TryAgain(claude.clone()))
+    );
+    assert_eq!(lock.action().unwrap().label(), "Try Again");
+    // Another check that can't tell changes nothing; nor does another finding.
+    assert!(!s.core.note_agent_check(&claude, bedrock(), Some(why)));
+    s.core.note_found_signed_out(&claude);
+    s.core.note_agent_check(&claude, bedrock(), Some(why));
+    assert_eq!(needs(&s.core), (refused, None));
+
+    // Trying again brings back what the check found.
+    assert!(s.core.settle_kept_sign_out(&claude));
+    assert!(!s.core.settle_kept_sign_out(&claude));
+    assert_eq!(
+        s.core.preferences.agent_modules.last_check("claude"),
+        Some(&bedrock())
+    );
+    assert_eq!(needs(&s.core), (None, None));
+
+    // A check that can tell (the login changed to one it can check) settles it.
+    s.core.note_found_signed_out(&claude);
+    s.core.note_agent_check(&claude, bedrock(), Some(why));
+    assert_eq!(needs(&s.core), (refused, None));
+    let subscription = AgentModuleCheck::Ready {
+        version: "1.2.0".to_owned(),
+        account: Some("me@example.com".to_owned()),
+        plan: Some("Max".to_owned()),
+    };
+    assert!(s.core.note_agent_check(&claude, subscription.clone(), None));
+    assert_eq!(needs(&s.core), (None, None));
+    assert!(s.core.preferences.agent_modules.kept_sign_outs.is_empty());
+
+    // So does one that finds it signed out, which everything counts.
+    s.core.note_found_signed_out(&claude);
+    s.core.note_agent_check(&claude, bedrock(), Some(why));
+    s.core.note_agent_check(
+        &claude,
+        AgentModuleCheck::SignedOut {
+            version: "1.2.0".to_owned(),
+            reason: None,
+        },
+        None,
+    );
+    let out = Some(SignInNeeded::SignedOut);
+    assert_eq!(needs(&s.core), (out, out));
+    assert!(s.core.preferences.agent_modules.kept_sign_outs.is_empty());
 }
 
 /// A sign-in the agent's module says can't work (Claude through Amazon Bedrock with no region,
@@ -1578,6 +1678,7 @@ fn a_sign_in_that_cant_work_says_why_in_the_banners() {
             version: "1.2.0".to_owned(),
             reason: Some(why.to_owned()),
         },
+        None,
     );
     assert_eq!(s.core.sign_in_reason(&claude).as_deref(), Some(why));
     // What the banners of the chats and runs it holds say (the module host hasn't started in a
@@ -1605,6 +1706,7 @@ fn a_sign_in_that_cant_work_says_why_in_the_banners() {
             version: "1.2.0".to_owned(),
             reason: None,
         },
+        None,
     );
     assert_eq!(s.core.sign_in_reason(&claude), None);
     // Nor does one that found it signed in, should a session find it signed out after.
@@ -1615,6 +1717,7 @@ fn a_sign_in_that_cant_work_says_why_in_the_banners() {
             account: None,
             plan: None,
         },
+        None,
     );
     s.core.note_found_signed_out(&claude);
     assert_eq!(s.core.sign_in_reason(&claude), None);

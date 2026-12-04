@@ -90,6 +90,7 @@ impl WorkflowHold {
                     "Install it on its page in Settings \u{203a} Providers to run this workflow."
                 }
                 SignInNeeded::Installing => "This workflow can run once it's installed.",
+                SignInNeeded::Refused => "Try Again once that's fixed to run this workflow.",
             },
         };
         format!(

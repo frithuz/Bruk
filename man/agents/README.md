@@ -22,8 +22,12 @@ what its module installed stays, for when it's added again. Removing an agent de
 its module keeps for it, which the confirmation names, so it isn't signed in with them when it's
 added again: Claude's API key, and nothing of Codex's or Antigravity's, whose logins stay. **Reset
 Preferences to Defaults** in Preferences › Advanced takes every agent off the list the same way,
-and its message says what goes. An agent whose module is turned off in
-Preferences › Modules leaves the list and the Add Account menu until the module is on again.
+and its message says what goes. A module that is turned off, or hasn't loaded yet (Bruk is still
+starting), can't delete anything then: Bruk keeps a note with Preferences, the reset's message says
+those modules delete what they keep once they load, and each does as soon as it's turned on or
+loads, before anything checks its agents. Removing an agent then works the same way. An agent whose
+module is turned off in Preferences › Modules leaves the list and the Add Account menu until the
+module is on again.
 Only added agents run workflow steps and chats: a workflow with a step whose agent isn't added
 starts no new run (see [Held-back workflows](../workflows/held-runs.md#held-back-workflows)), a run
 already going stops before its next step (see [Held runs](../workflows/held-runs.md)), and a chat
@@ -68,7 +72,12 @@ found for the agent's row. A check of an agent that's signed in also reads the m
 levels it offers (see [Models and effort](#models-and-effort)). An agent a step or chat found signed out counts as signed out for its
 chats and new runs until that check answers, but stops runs already going only once the check
 finds it signed out too (see
-[Held runs](../workflows/held-runs.md#runs-whose-agent-turns-out-to-be-signed-out)).
+[Held runs](../workflows/held-runs.md#runs-whose-agent-turns-out-to-be-signed-out)). Some sign-ins
+can't be checked before they're used (Claude through Amazon Bedrock or Google Vertex AI says it's
+signed in without asking AWS or Google): such a check doesn't overturn what the step or chat found.
+The agent's sign-in counts as refused, saying what to do as its module puts it, until you try again
+with **Retry Step** or **Try Again** in the chat, sign in again on its page, or a check finds
+another sign-in in use. That holds across a restart.
 
 ## Models and effort
 

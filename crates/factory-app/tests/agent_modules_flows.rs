@@ -95,6 +95,9 @@ struct FakeState {
     /// How many more prompts fail with the agent's auth error though the login is still there:
     /// an auth error that passes, which the next check doesn't find.
     passing_auth_errors: u32,
+    /// Signed in through a cloud provider the module can't ask whether the login works (Claude
+    /// through Amazon Bedrock): the status says so ([`CLOUD_FIX`]).
+    cloud_sign_in: bool,
     finish_install: bool,
     finish_sign_in: bool,
     redetected: u32,
@@ -471,8 +474,11 @@ impl AgentProvider for FakeAgent {
     }
 
     fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
-        let models = self.0.state().models.clone();
-        let status = AgentStatus::new(self.0.install_status(), self.auth())
+        let (models, cloud) = {
+            let state = self.0.state();
+            (state.models.clone(), state.cloud_sign_in)
+        };
+        let mut status = AgentStatus::new(self.0.install_status(), self.auth())
             .with_models(models)
             .with_warning(Notice::new(
                 "quota",
@@ -480,6 +486,9 @@ impl AgentProvider for FakeAgent {
                 "A warning from the module",
                 "Shown at the top of the page.",
             ));
+        if cloud {
+            status = status.with_sign_in_unverified(CLOUD_FIX);
+        }
         let hold = {
             let mut state = self.0.state();
             state.status_calls += 1;
@@ -1698,6 +1707,55 @@ fn resetting_preferences_deletes_the_key_an_agents_module_keeps() {
         fake.kept_key().is_none()
     });
 
+    app.press("id:prefs-tab-providers").unwrap();
+    add_claude_again(&mut app);
+}
+
+/// Reset Preferences while Claude's module is off leaves the module to delete the key it keeps,
+/// kept with Preferences, which it does as soon as it's turned on again (BRUK-157): added again,
+/// Claude isn't signed in with it.
+#[test]
+fn resetting_preferences_while_an_agents_module_is_off_deletes_its_key_once_its_on() {
+    let fake = Fake::installed("1.2.0");
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let pending = || {
+        ProjectDatabase::open(&db_path)
+            .ok()
+            .and_then(|db| db.load_preferences().ok().flatten())
+            .map(|prefs| prefs.agent_modules.pending_forgets)
+            .unwrap_or_default()
+    };
+    let mut app = open_module_page(db_path.clone());
+    sign_in_with_key(&mut app, &fake);
+    app.press_window_close("preferences").unwrap();
+    switch_agent_module(&mut app, "claude", "Claude", false);
+
+    app.press_key("mod+,").unwrap();
+    app.wait_for_within("id:prefs-tab-advanced", WAIT).unwrap();
+    app.press("id:prefs-tab-advanced").unwrap();
+    app.wait_for_within("id:prefs-reset-defaults", WAIT)
+        .unwrap();
+    app.press("id:prefs-reset-defaults").unwrap();
+    app.wait_for_within(
+        "Restored default preferences. Modules that are turned off, or still loading, delete what they keep for their agents once they load.",
+        WAIT,
+    )
+    .unwrap();
+    wait_until(&mut app, "saving the forget for later", || {
+        pending().contains("claude")
+    });
+    assert_eq!(fake.kept_key().as_deref(), Some("sk-test-123"));
+    app.press_window_close("preferences").unwrap();
+
+    // Turned on again, the module deletes the key at once.
+    switch_agent_module(&mut app, "claude", "Claude", true);
+    wait_until(&mut app, "the module deleting the key", || {
+        fake.kept_key().is_none() && pending().is_empty()
+    });
+    app.press_key("mod+,").unwrap();
+    app.wait_for_within("id:prefs-tab-providers", WAIT).unwrap();
     app.press("id:prefs-tab-providers").unwrap();
     add_claude_again(&mut app);
 }
@@ -4584,6 +4642,116 @@ fn a_sign_out_the_check_confirms_holds_other_runs_before_their_next_step_until_s
     app.wait_for_within("Completed 'check-it' (3 steps)", WAIT)
         .unwrap();
     assert_eq!(fake.prompt_texts().len(), 3);
+}
+
+/// What the fake Claude signed in through a cloud provider says it can't check (BRUK-157).
+const CLOUD_FIX: &str = "Claude reaches Amazon Bedrock with your AWS credentials, which it can't check before it uses them: when AWS refuses them, refresh them (aws sso login, say), or check that the model is enabled for Bedrock in the region";
+
+/// A sign-out a step found that Claude's check can't verify, signed in through Amazon Bedrock, isn't
+/// overturned by that check, nor by checking again from its page (BRUK-157): the run stays held,
+/// saying the sign-in was refused and what to do, until Retry Step, which runs the step again.
+#[test]
+fn a_cloud_sign_out_the_check_cant_verify_holds_the_run_until_retry_step() {
+    let fake = Fake::ready();
+    fake.state().cloud_sign_in = true;
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("cloud-refused");
+    write_held_workflow(&repo_dir, "check-it", false, None);
+    let mut app = start_with_claude(db_path.clone());
+    // With nothing found, the check is a sign-in like any other.
+    wait_until(&mut app, "checking Claude at launch", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+    link_project(&mut app, "cloud-refused", &repo_dir);
+
+    // AWS refuses the step's turn once; the check after it says Claude is signed in.
+    fake.state().passing_auth_errors = 1;
+    let refused = format!(
+        "Step 'Review' stopped: Claude's sign-in was refused. {CLOUD_FIX}. Retry Step runs it again once that's fixed."
+    );
+    start_run(&mut app, "check-it");
+    wait_held(
+        &mut app,
+        "Needs sign-in",
+        &refused,
+        "Needs sign-in \u{b7} step 2 of 3",
+    );
+    assert!(app.screen().matches("id:wf-held-retry-step").unwrap());
+    assert!(!app.screen().matches("id:wf-held-open-agent").unwrap());
+    assert!(matches!(
+        saved_check(&db_path),
+        Some(AgentModuleCheck::SignedOut { reason: Some(reason), .. }) if reason == CLOUD_FIX
+    ));
+
+    // Checking again from Claude's page leaves it so, and says why.
+    check_claude_again(
+        &mut app,
+        &format!(
+            "Claude says it\u{2019}s signed in, but it can\u{2019}t tell whether its login works until it uses it, and a step or chat found it refused. {CLOUD_FIX}. Once that\u{2019}s fixed, Retry Step, or Try Again in the chat."
+        ),
+    );
+    assert!(matches!(
+        saved_check(&db_path),
+        Some(AgentModuleCheck::SignedOut { .. })
+    ));
+    open_held_run_from_inbox(&mut app, 1);
+    app.wait_for_within(&refused, WAIT).unwrap();
+
+    // Retry Step tries Claude again, and the run finishes.
+    app.press("id:wf-held-retry-step").unwrap();
+    app.wait_for_within("Completed 'check-it' (3 steps)", WAIT)
+        .unwrap();
+    app.wait_for_gone("id:wf-held-banner", WAIT).unwrap();
+    assert_eq!(fake.prompt_texts().len(), 2);
+    assert_eq!(saved_check(&db_path), Some(ready_as("me@example.com")));
+}
+
+/// In a chat, a sign-out its turn found that Claude's check can't verify freezes the chat saying
+/// the sign-in was refused and what to do (BRUK-157), and Try Again on its banner tries Claude
+/// again, sending the last message again.
+#[test]
+fn a_cloud_sign_out_the_check_cant_verify_freezes_the_chat_until_try_again() {
+    let fake = Fake::ready();
+    fake.state().cloud_sign_in = true;
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("cloud-chat");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let mut app = start_with_claude(db_path.clone());
+    wait_until(&mut app, "checking Claude at launch", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+    open_chats_for(&mut app, "cloud-chat", &repo_dir);
+    send_and_wait(&mut app, &fake, "Hello there", 1);
+    let chat_id = only_chat_id(&db_path);
+
+    fake.state().passing_auth_errors = 1;
+    app.type_text("id:chat-composer-input", "Look again")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    wait_locked(
+        &mut app,
+        &chat_id,
+        "Needs sign-in",
+        &format!("Claude's sign-in was refused. {CLOUD_FIX}. Try Again once that's fixed."),
+    );
+    assert!(
+        app.screen()
+            .matches("id:chat-locked-try-again >> text:Try Again")
+            .unwrap()
+    );
+    assert!(!app.screen().matches("id:chat-locked-open-agent").unwrap());
+
+    app.press("id:chat-locked-try-again").unwrap();
+    wait_until(&mut app, "the last message sent again", || {
+        let sent = fake.prompt_texts();
+        sent.len() == 3 && sent.last().is_some_and(|last| last.contains("Look again"))
+    });
+    wait_unlocked(&mut app, &chat_id);
+    assert_eq!(saved_check(&db_path), Some(ready_as("me@example.com")));
 }
 
 /// Stop Run on a held run ends it as stopped, and it leaves the sidebar and the Inbox.

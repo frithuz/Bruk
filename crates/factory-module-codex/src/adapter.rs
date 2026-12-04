@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, path::PathBuf};
 
 use factory_acp::{
     client::{AcpAdapter, ErrorContext, EventFilter, InputTokens, RpcError},
@@ -18,6 +18,9 @@ use serde_json::{Map, Value, json};
 /// until the process is finished.
 pub(crate) struct CodexAdapter {
     pub(crate) _launch: AgentLaunch,
+    /// The private home and the user's login file it linked when Codex started, when its login
+    /// was the user's own: a sign-out codex-acp reports then is that login found dead.
+    pub(crate) linked: Option<(PathBuf, PathBuf)>,
 }
 
 impl AcpAdapter for CodexAdapter {
@@ -83,8 +86,15 @@ impl AcpAdapter for CodexAdapter {
         InputTokens::ExcludesCached
     }
 
+    // A linked login codex-acp logged Codex out of is recorded as dead, so it isn't linked again
+    // until the user signs their own Codex in again, which the sign-out says to do (BRUK-157).
     fn classify_error(&self, err: &RpcError, context: &ErrorContext<'_>) -> Option<AgentError> {
-        login::classify_error(err, context)
+        match &self.linked {
+            Some((codex_home, user_file)) => {
+                login::classify_linked_error(err, context, codex_home, user_file)
+            }
+            None => login::classify_error(err, context),
+        }
     }
 
     fn sign_in_output_events(&self, method: &str, line: &str, _: bool) -> Vec<AuthEvent> {

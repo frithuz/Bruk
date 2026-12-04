@@ -18,7 +18,8 @@ Each sign-in replaces the one before it, a kept key included. **Sign Out** signs
 out and deletes a kept key; your Claude Code, AWS and Google logins aren't touched. Removing Claude
 from Settings › Providers, or **Reset Preferences to Defaults** in Preferences › Advanced, deletes
 the kept key too, as the confirmation and the reset's message say, so Claude added again isn't
-signed in with it. Only that key goes: Claude's own login stays in its config folder, as what's
+signed in with it. With Claude's module turned off, or not loaded yet, the key goes as soon as the
+module loads. Only that key goes: Claude's own login stays in its config folder, as what's
 installed does, until you sign out, and Claude Code's login isn't touched. With a key or a
 cloud sign-in, Claude starts with it in its environment (`ANTHROPIC_API_KEY`, `AWS_PROFILE` and
 the like), so commands it runs may be able to read it, as they can a project's secrets.
@@ -31,9 +32,14 @@ setting what's missing or signing in again, runs are held and chats freeze (see
 [Held runs](../workflows/held-runs.md)). An `apiKeyHelper` command, Microsoft Foundry, a custom
 gateway and the cloud credential refresh commands aren't offered, as its settings page says.
 
-A step or chat reply also waits for Claude to be signed in again when Amazon Bedrock or Google
-Vertex AI turns its credentials down mid-turn: sign in again with the AWS CLI or `gcloud`, then on
-Claude's page. A session Claude won't start for its organization (this Mac pinned to another
+A step or chat reply also waits when Amazon Bedrock or Google Vertex AI turns its credentials down
+mid-turn, or the model isn't enabled in the region. Claude's status can't tell whether those
+credentials work (it doesn't ask AWS or Google), so the check that follows doesn't clear what the
+step or reply found: the run's and chat's banners say Claude's sign-in was refused and what to do,
+refresh the credentials (`aws sso login`, or `gcloud auth application-default login`) or check
+that the model is enabled for Bedrock or Vertex AI in the region, and it stays so until you try
+again with **Retry Step**, or **Try Again** in the chat, or sign in again on Claude's page. Checking
+again from Claude's page says the same. A session Claude won't start for its organization (this Mac pinned to another
 organization, or the organization's settings refused) isn't something signing in fixes, so the step
 or reply fails with Claude's own message instead. An organization that isn't allowed to use Claude
 still reads as needing sign-in: the adapter (`claude-agent-acp` 0.114.0) reports it the same way as

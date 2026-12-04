@@ -343,11 +343,13 @@ fn held_run_banner(
             store::ChatLockAction::AddAgent(_) => ("wf-held-add-agent", action.label()),
             store::ChatLockAction::OpenModules => ("wf-held-open-modules", action.label()),
             store::ChatLockAction::OpenAgentPage(..) => ("wf-held-open-agent", action.label()),
+            store::ChatLockAction::TryAgain(_) => ("wf-held-try-again", action.label()),
         };
         actions = actions.child(held_banner_button(test_id, label, move || match &action {
             store::ChatLockAction::AddAgent(provider) => store::add_agent_in_providers(provider),
             store::ChatLockAction::OpenModules => store::open_modules_preferences(),
             store::ChatLockAction::OpenAgentPage(provider, _) => store::open_agent_page(provider),
+            store::ChatLockAction::TryAgain(provider) => store::try_agent_again(provider),
         }));
     }
     if banner.offers_restart_fresh {

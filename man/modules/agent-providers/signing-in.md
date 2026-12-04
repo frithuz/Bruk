@@ -58,6 +58,17 @@ What Bruk does with the status:
   another login than the one chosen) needs signing in, not `Unknown`: return
   `AuthStatus::needs_sign_in(reason, methods)`, a `SignedOut` whose `reason` (since API 0.3) the
   page shows under "Not signed in", saying what to fix.
+- A sign-in the agent reports but can't vouch for, because the provider is only asked when a
+  session uses it (Claude through Amazon Bedrock or Google Vertex AI, whose credentials expire or
+  lack the model in the region), stays `SignedIn`, with `AgentStatus::sign_in_unverified` (since
+  API 0.3) saying what to do when the provider refuses it, as a sentence that names the agent and
+  ends without a period (`with_sign_in_unverified`). Such a status doesn't clear a sign-out a
+  session or turn found: Bruk keeps it, with that as why, until people try the step or chat again
+  (Retry Step, Try Again) or sign in again, or a status without it says signed in. Leave it unset
+  when the status proves the login.
+- A login the agent signed out of itself that signing in again here can't bring back (Codex's
+  linked login, after codex-acp revoked its tokens) is a `needs_sign_in` saying what will, and
+  leaves the method that would only link it again out of the methods.
 
 ## Removing the agent
 
@@ -68,7 +79,8 @@ added again isn't signed in with them, and say what goes in `AgentDescriptor::re
 sentences that name the agent: Bruk shows them when it asks people to confirm removing the agent,
 and in its message once Preferences are reset. Leave what's installed, and a login the agent keeps
 itself, alone, and never touch another app's login. An error is shown on Preferences. By default
-nothing is deleted and there's no note.
+nothing is deleted and there's no note. While the module is turned off, or hasn't loaded yet, Bruk
+keeps a note and calls `forget_secrets` as soon as it loads, before it checks the agent.
 
 Claude's deletes only the key it keeps (`"The API key Bruk keeps for Claude is deleted from the
 Keychain. Claude's own login stays until you sign out, and Claude Code's isn't touched."`):

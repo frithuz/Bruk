@@ -12,6 +12,12 @@
 //!
 //! A chat saved with an agent id Bruk can't read is frozen for good (BRUK-136): it lists and opens
 //! like any other, its banner says what's wrong with the id, and it offers only Start Fresh.
+//!
+//! A sign-out a session or turn found that the agent's check can't verify (Claude through Amazon
+//! Bedrock or Google Vertex AI says it's signed in without asking AWS or Google) stands until people
+//! try again (BRUK-157): the banner says the sign-in was refused and what to do, as the agent's
+//! module puts it, and offers Try Again, which lets the agent be tried again and sends the chat's
+//! last message again when its last turn failed.
 
 use factory_chat::{ChatSession, ChatSessionSummary, UnreadableProvider};
 use factory_config::{AgentModuleCheck, ProjectSettings};
@@ -69,6 +75,10 @@ pub enum SignInNeeded {
     NotInstalled,
     Installing,
     InstallFailed,
+    /// A session or turn found it signed out, and its check can't tell whether its login works
+    /// (Claude through Amazon Bedrock or Google Vertex AI): only trying again (Retry Step, Try
+    /// Again) shows, or signing in again (BRUK-157).
+    Refused,
 }
 
 impl SignInNeeded {
@@ -97,6 +107,9 @@ pub enum ChatLockAction {
     OpenModules,
     /// Opens the agent's page in Settings › Providers, to sign in or install it there.
     OpenAgentPage(AgentProviderId, SignInNeeded),
+    /// Lets the agent be tried again after a sign-out its check couldn't settle (BRUK-157); in a
+    /// chat, sends its last message again when its last turn failed.
+    TryAgain(AgentProviderId),
 }
 
 impl ChatLockAction {
@@ -105,11 +118,14 @@ impl ChatLockAction {
         match self {
             Self::AddAgent(provider) => format!("Add {}", provider.label()),
             Self::OpenModules => "Open Modules".to_owned(),
-            Self::OpenAgentPage(_, SignInNeeded::SignedOut) => "Sign In".to_owned(),
+            Self::OpenAgentPage(_, SignInNeeded::SignedOut | SignInNeeded::Refused) => {
+                "Sign In".to_owned()
+            }
             Self::OpenAgentPage(_, SignInNeeded::Installing) => "Show Progress".to_owned(),
             Self::OpenAgentPage(_, SignInNeeded::NotInstalled | SignInNeeded::InstallFailed) => {
                 "Install".to_owned()
             }
+            Self::TryAgain(_) => "Try Again".to_owned(),
         }
     }
 }
@@ -156,6 +172,7 @@ impl ChatLock {
                     SignInNeeded::NotInstalled => format!("{name} isn't installed"),
                     SignInNeeded::Installing => format!("{name} is still installing"),
                     SignInNeeded::InstallFailed => format!("{name} didn't install"),
+                    SignInNeeded::Refused => format!("{name}'s sign-in was refused"),
                 }
             }
         }
@@ -165,12 +182,24 @@ impl ChatLock {
     fn why(&self) -> Option<&str> {
         match self {
             Self::NeedsSignIn {
-                reason: SignInNeeded::SignedOut,
+                reason: SignInNeeded::SignedOut | SignInNeeded::Refused,
                 why: Some(why),
                 ..
             } => Some(why.trim()).filter(|why| !why.is_empty()),
             _ => None,
         }
+    }
+
+    /// Whether it stands for a sign-out a session or turn found that the agent's check couldn't
+    /// settle (BRUK-157), which trying again gets past.
+    pub fn is_refused(&self) -> bool {
+        matches!(
+            self,
+            Self::NeedsSignIn {
+                reason: SignInNeeded::Refused,
+                ..
+            }
+        )
     }
 
     /// What can't be reached, and why when the agent's module says, as the banners say it:
@@ -215,6 +244,7 @@ impl ChatLock {
                 SignInNeeded::Installing => {
                     format!("{cause}. This chat goes on once it's installed.")
                 }
+                SignInNeeded::Refused => format!("{cause}. Try Again once that's fixed."),
             },
         }
     }
@@ -237,6 +267,9 @@ impl ChatLock {
                     "{cause}. Install it on its page in Settings \u{203a} Providers to chat with it."
                 ),
                 SignInNeeded::Installing => format!("{cause}. Chat with it once it's installed."),
+                SignInNeeded::Refused => format!(
+                    "{cause}. Once that's fixed, Try Again in a chat with it, or sign in again on its page in Settings \u{203a} Providers."
+                ),
             },
         }
     }
@@ -252,6 +285,11 @@ impl ChatLock {
                 Some(ChatLockAction::OpenModules)
             }
             Self::Frozen(FrozenChat::ModelGone { .. } | FrozenChat::UnreadableAgent { .. }) => None,
+            Self::NeedsSignIn {
+                provider,
+                reason: SignInNeeded::Refused,
+                ..
+            } => Some(ChatLockAction::TryAgain(provider.clone())),
             Self::NeedsSignIn {
                 provider, reason, ..
             } => Some(ChatLockAction::OpenAgentPage(provider.clone(), *reason)),
@@ -318,20 +356,25 @@ impl Core {
     }
 
     /// What needs signing in (or installing) before `provider` can run, as its last check found,
-    /// if anything. A sign-out a session or turn found that no check has answered for since
-    /// counts only `with_findings`.
+    /// if anything. A sign-out a session or turn found that no check has settled counts only
+    /// `with_findings`: none has answered since, or the one that did couldn't tell whether the
+    /// login works, which stands as refused (BRUK-157).
     pub(crate) fn sign_in_needed(
         &self,
         provider: &AgentProviderId,
         with_findings: bool,
     ) -> Option<SignInNeeded> {
-        if !with_findings && self.unchecked_sign_outs.contains(provider) {
+        if !with_findings && self.sign_out_found(provider) {
             return None;
         }
-        self.preferences
+        let check = self
+            .preferences
             .agent_modules
-            .last_check(provider.as_str())
-            .and_then(SignInNeeded::from_check)
+            .last_check(provider.as_str())?;
+        if self.sign_out_kept(provider) && matches!(check, AgentModuleCheck::SignedOut { .. }) {
+            return Some(SignInNeeded::Refused);
+        }
+        SignInNeeded::from_check(check)
     }
 
     /// Why `provider` needs signing in, as its last check found, when its module said.

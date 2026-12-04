@@ -1,7 +1,9 @@
 # Status, installing and updating
 
 `status` reports an `AgentStatus`: whether the agent is installed (`InstallStatus`), whether it is
-signed in (`AuthStatus`), the models and effort levels it offers, and any warnings. Bruk calls it
+signed in (`AuthStatus`) and, when that sign-in can't be proved before a session uses it, what to
+do when it's refused (`sign_in_unverified`, since API 0.3; see
+[Signing in](signing-in.md)), the models and effort levels it offers, and any warnings. Bruk calls it
 whenever it needs to know (at launch, when the agent is added or its module turned on, when its
 page opens, on Check Again, after an install, sign-in or settings change, when a chat or held run
 its last call locked is opened, and at once when a session or turn finds it signed out), off the UI

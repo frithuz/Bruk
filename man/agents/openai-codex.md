@@ -34,6 +34,20 @@ expired, Codex signs itself out, which also removes the link to your login from 
 the run waits at that step, or the chat freezes, as Needs sign-in until Codex is signed in again
 (see [Held runs](../workflows/held-runs.md#runs-whose-agent-turns-out-to-be-signed-out)).
 
+When that was your linked login, your `auth.json` still holds the tokens Codex just revoked, so
+linking it again would only fail the same way. Bruk remembers which login it was, by a hash of its
+refresh token (never the token itself), and doesn't link that file again: Codex's page, and the
+banners of the runs and chats waiting for it, say your Codex login no longer works and to run
+`codex login` in your own Codex, and **Use your Codex login** isn't offered for it. Once
+`codex login` has written a new login to that file (a new refresh token), Bruk's next check of
+Codex links it by itself, with nothing to choose, and **Retry Step** or the chat goes on. Signing in
+to Bruk's own Codex instead works too.
+
+Codex (`codex-acp` 2.13.0) also logs out when it can't load a workspace's cloud requirements, an
+error that ends in the same "Please log out and sign in again": its logout revokes the tokens of a
+login that worked, your own Codex's included when it's linked. Bruk can't prevent that. It reads
+like any revoked login: run `codex login` in your own Codex to sign in again.
+
 ## Settings
 
 Its settings page has the session defaults (model, reasoning effort and fast mode) and **Hide from

@@ -64,6 +64,33 @@ impl CodexAgent {
         login::find_user_auth_file(&self.user_auth_files, &home.path)
     }
 
+    /// `user_file`, when it holds a login found dead that Bruk doesn't link
+    /// ([`login::dead_user_login`]): Codex needs signing in, and isn't offered that login.
+    fn dead_login<'a>(
+        &self,
+        home: &LockedHome,
+        user_file: Option<&'a Path>,
+    ) -> Result<Option<&'a Path>, ModuleError> {
+        let Some(file) = user_file else {
+            return Ok(None);
+        };
+        Ok(login::dead_user_login(&home.path, file)
+            .map_err(storage_error)?
+            .then_some(file))
+    }
+
+    /// The user's login to offer to link (`user_file`), unless it was found dead.
+    fn offered_user_file<'a>(
+        &self,
+        home: &LockedHome,
+        user_file: Option<&'a Path>,
+    ) -> Result<Option<&'a Path>, ModuleError> {
+        Ok(match self.dead_login(home, user_file)? {
+            Some(_) => None,
+            None => user_file,
+        })
+    }
+
     fn connect(
         &self,
         ctx: &ModuleContext,
@@ -80,11 +107,18 @@ impl CodexAgent {
         // limit, and a server that fails comes after the session opens, as a failed
         // `mcp__<server>__startup` tool call (`StartupReports`).
         let options = ClientOptions::for_host(ctx.host()).with_elicitation_url(true);
+        let linked = match login::PrivateLogin::read(&home.path).map_err(storage_error)? {
+            login::PrivateLogin::Linked { target } => Some((home.path.clone(), target)),
+            _ => None,
+        };
         AcpConnection::spawn(
             ctx,
             spec,
             options,
-            Arc::new(CodexAdapter { _launch: launch }),
+            Arc::new(CodexAdapter {
+                _launch: launch,
+                linked,
+            }),
             cancel,
         )
     }
@@ -112,13 +146,26 @@ impl CodexAgent {
 
     /// Whether it is signed in, and, once it is, the models and effort levels its sessions offer,
     /// read from a session and kept ([`SessionChoices::read`]).
+    ///
+    /// A linked login found dead isn't linked again, and its status says to run `codex login`
+    /// (BRUK-157): codex-acp's own status, which goes over the network, might still call it signed
+    /// in, or not answer in time.
     fn auth_status(&self, ctx: &ModuleContext) -> Result<AuthStatus, AgentError> {
         let cancel = CancelToken::new();
         let home = LockedHome::open(ctx, &cancel)?;
         let user_file = self.user_auth_file(&home);
         let login = home.current_login(user_file.as_deref())?;
+        let dead = self.dead_login(&home, user_file.as_deref())?;
+        let offered = self.offered_user_file(&home, user_file.as_deref())?;
         let conn = self.connect(ctx, &home, None, &cancel)?;
-        let status = self.read_status(&conn, &login, user_file.as_deref(), &cancel)?;
+        let status = self.read_status(&conn, &login, offered, &cancel)?;
+        let status = match dead {
+            Some(file) if !status.is_signed_in() => AuthStatus::needs_sign_in(
+                login::dead_user_login_reason(file),
+                status.methods().to_vec(),
+            ),
+            _ => status,
+        };
         if status.is_signed_in() {
             SessionChoices::read(ctx, &conn, &cancel);
         }
@@ -246,6 +293,11 @@ impl AgentProvider for CodexAgent {
             let file = user_file
                 .as_deref()
                 .ok_or_else(|| ModuleError::not_found("Your Codex login"))?;
+            if self.dead_login(&home, Some(file))?.is_some() {
+                return Err(ModuleError::invalid_input(login::dead_user_login_reason(
+                    file,
+                )));
+            }
             if ctx.host().os == "macos"
                 && login::PrivateLogin::read(&home.path).map_err(storage_error)?
                     == login::PrivateLogin::None
@@ -265,7 +317,7 @@ impl AgentProvider for CodexAgent {
             return Ok(self.read_status(&conn, &login, Some(file), cancel)?);
         }
         let mut conn = self.connect(ctx, &home, None, cancel)?;
-        let methods = self.methods(&conn, user_file.as_deref());
+        let methods = self.methods(&conn, self.offered_user_file(&home, user_file.as_deref())?);
         if !methods.iter().any(|m| m.id == request.method_id) {
             return Err(ModuleError::unsupported(format!(
                 "Codex sign-in method {}",
@@ -308,7 +360,7 @@ impl AgentProvider for CodexAgent {
             logged_out = Some(conn);
             Ok(())
         })?;
-        let user_file = user_file.as_deref();
+        let user_file = self.offered_user_file(&home, user_file.as_deref())?;
         let methods = match logged_out {
             Some(conn) => self.methods(&conn, user_file),
             None => self

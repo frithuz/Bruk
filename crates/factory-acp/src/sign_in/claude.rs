@@ -33,6 +33,10 @@
 //!   `data.errorKind: "cloud_credential_error"`, which is. An organisation that isn't allowed
 //!   (`oauth_org_not_allowed`) comes as a bare `-32000` in 0.114.0, which can't be told from a
 //!   sign-out; should a later adapter name it in `data.errorKind`, it isn't one.
+//! - **A cloud sign-in's status proves nothing**: `claude auth status` says "logged in" for
+//!   Bedrock or Vertex without asking AWS or Google, so a turn that finds their credentials
+//!   refused, or the model not enabled in the region, can't be overturned by a check
+//!   ([`unverified_sign_in`]).
 
 use std::time::Duration;
 
@@ -111,6 +115,25 @@ pub fn reports_login(method_id: &str, status: &AcpAuthStatus) -> bool {
         BEDROCK_LOGIN => kind.is_none_or(|kind| kind == "external") && label.contains("bedrock"),
         VERTEX_LOGIN => kind.is_none_or(|kind| kind == "external") && label.contains("vertex"),
         _ => true,
+    }
+}
+
+/// What to do when Amazon Bedrock or Google Vertex AI refuses a cloud sign-in Claude's status says
+/// is signed in, for
+/// [`AgentStatus::sign_in_unverified`](factory_module_api::agent::AgentStatus::sign_in_unverified):
+/// `claude auth status` reports any cloud provider signed in without asking AWS or Google, so
+/// expired credentials, and a model not enabled in the region, show only once a turn fails
+/// (`cloud_credential_error`, or a bare `-32000` when AWS or Google refuses them). `None` for
+/// any other method, whose status Claude does check.
+pub fn unverified_sign_in(method_id: &str) -> Option<&'static str> {
+    match method_id {
+        BEDROCK_LOGIN => Some(
+            "Claude reaches Amazon Bedrock with your AWS credentials, which it can't check before it uses them: when AWS refuses them, refresh them (aws sso login, say), or check that the model is enabled for Bedrock in the region",
+        ),
+        VERTEX_LOGIN => Some(
+            "Claude reaches Google Vertex AI with your Google Cloud credentials, which it can't check before it uses them: when Google refuses them, refresh them (gcloud auth application-default login), or check that the model is enabled for Vertex AI in the region",
+        ),
+        _ => None,
     }
 }
 
@@ -344,6 +367,30 @@ mod tests {
         let other = RpcError::new(RpcError::INTERNAL_ERROR, "Internal error: overloaded")
             .with_data(json!({ "errorKind": "overloaded" }));
         assert_eq!(classify_error(&other, &context()), None);
+    }
+
+    #[test]
+    fn only_a_cloud_sign_in_is_unverified_and_it_says_how_to_fix_it() {
+        let bedrock = unverified_sign_in(BEDROCK_LOGIN).unwrap();
+        assert!(bedrock.contains("aws sso login"), "{bedrock}");
+        assert!(
+            bedrock.contains("enabled for Bedrock in the region"),
+            "{bedrock}"
+        );
+        let vertex = unverified_sign_in(VERTEX_LOGIN).unwrap();
+        assert!(
+            vertex.contains("gcloud auth application-default login"),
+            "{vertex}"
+        );
+        assert!(vertex.contains("in the region"), "{vertex}");
+        for checked in [
+            API_KEY_LOGIN,
+            SUBSCRIPTION_LOGIN,
+            CONSOLE_LOGIN,
+            "something-else",
+        ] {
+            assert_eq!(unverified_sign_in(checked), None, "{checked}");
+        }
     }
 
     #[test]

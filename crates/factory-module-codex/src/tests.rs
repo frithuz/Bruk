@@ -14,8 +14,9 @@ use factory_acp::{
 use factory_module_api::{
     CancelToken, HostInfo, ModuleContext, ModuleError,
     agent::{
-        AgentError, AgentEvent, AgentProvider, McpServerConfig, McpServerState, McpServerTransport,
-        PromptRequest, SandboxMode, SessionStartRequest, SignInRequest, ToolPolicy,
+        AgentError, AgentEvent, AgentProvider, AuthStatus, McpServerConfig, McpServerState,
+        McpServerTransport, PromptRequest, SandboxMode, SessionStartRequest, SignInRequest,
+        ToolPolicy,
     },
     services::{ProcessEnvMode, SessionEnvToken},
     settings::{FieldKind, SelectChoice, SettingsSchema},
@@ -1064,6 +1065,148 @@ fn a_session_whose_tokens_codex_acp_logged_out_needs_signing_in() {
         Err(other) => panic!("expected a sign-in error, got {other:?}"),
         Ok(_) => panic!("the session opened"),
     }
+}
+
+/// A linked login codex-acp logged Codex out of isn't linked again: the session's sign-out and
+/// Codex's page say to run codex login, and choosing the login is refused, until the user signs
+/// their own Codex in again, which the next check links by itself (BRUK-157).
+#[cfg(unix)]
+#[test]
+fn a_linked_login_found_dead_isnt_linked_again_until_codex_login_replaces_it() {
+    let f = Fixture::with(|fake| {
+        fake.failing_opens(
+            -32603,
+            "Internal error",
+            Some(json!(format!(
+                "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.\n\n{}",
+                login::LOGGED_OUT
+            ))),
+        )
+    });
+    fs::write(
+        &f.user_file,
+        r#"{"tokens":{"access_token":"a1","refresh_token":"r1"}}"#,
+    )
+    .unwrap();
+    let reason = login::dead_user_login_reason(&f.user_file);
+    let opened = f.agent.open_session(
+        &f.ctx,
+        f.request(),
+        Arc::new(RecordingSessionCallbacks::new()),
+        &CancelToken::new(),
+    );
+    match opened {
+        Err(AgentError::AuthRequired { message }) => {
+            assert!(message.starts_with(&reason), "{message}");
+            assert!(message.contains("refresh token was revoked"), "{message}");
+        }
+        Err(other) => panic!("expected a sign-in error, got {other:?}"),
+        Ok(_) => panic!("the session opened"),
+    }
+
+    // codex-acp has no login left. The check doesn't link the same file again, and the page says
+    // to run codex login, without offering the dead login.
+    f.fake.set_signed_in(false);
+    for _ in 0..2 {
+        let status = f.agent.status(&f.ctx).unwrap();
+        match &status.auth {
+            AuthStatus::SignedOut {
+                reason: Some(said),
+                methods,
+            } => {
+                assert_eq!(said, &reason);
+                assert!(said.contains("Run codex login in your own Codex"), "{said}");
+                assert!(
+                    !methods.iter().any(|method| method.id == login::USER_LOGIN),
+                    "{methods:?}"
+                );
+                assert!(methods.iter().any(|method| method.id == login::DEVICE_CODE));
+            }
+            other => panic!("expected a sign-out saying why, got {other:?}"),
+        }
+        assert!(fs::symlink_metadata(f.home.join("auth.json")).is_err());
+    }
+    let chosen = f.agent.sign_in(
+        &f.ctx,
+        SignInRequest::new(login::USER_LOGIN),
+        &|_| {},
+        &CancelToken::new(),
+    );
+    assert!(
+        matches!(&chosen, Err(ModuleError::InvalidInput { message }) if message == &reason),
+        "{chosen:?}"
+    );
+
+    // codex login writes a new refresh token: the next check links it, and Codex is signed in.
+    fs::write(
+        &f.user_file,
+        r#"{"tokens":{"access_token":"b1","refresh_token":"r2"}}"#,
+    )
+    .unwrap();
+    f.fake.set_signed_in(true);
+    let status = f.agent.status(&f.ctx).unwrap();
+    assert!(
+        matches!(
+            &status.auth,
+            AuthStatus::SignedIn {
+                linked_login: true,
+                ..
+            }
+        ),
+        "{:?}",
+        status.auth
+    );
+    assert_eq!(
+        fs::read_link(f.home.join("auth.json")).unwrap(),
+        f.user_file
+    );
+}
+
+/// A sign-out codex-acp reports for a login of Bruk's own isn't the user's login found dead: their
+/// file is linked as before once Bruk's own login has gone.
+#[cfg(unix)]
+#[test]
+fn a_logged_out_session_of_bruks_own_login_leaves_the_users_alone() {
+    let f = Fixture::with(|fake| {
+        fake.failing_opens(
+            -32603,
+            "Internal error",
+            Some(json!(format!(
+                "Your access token could not be refreshed. Please log out and sign in again.\n\n{}",
+                login::LOGGED_OUT
+            ))),
+        )
+    });
+    fs::write(
+        &f.user_file,
+        r#"{"tokens":{"access_token":"a1","refresh_token":"r1"}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(&f.home).unwrap();
+    fs::write(
+        f.home.join("auth.json"),
+        r#"{"tokens":{"access_token":"b1","refresh_token":"rb"}}"#,
+    )
+    .unwrap();
+    let opened = f.agent.open_session(
+        &f.ctx,
+        f.request(),
+        Arc::new(RecordingSessionCallbacks::new()),
+        &CancelToken::new(),
+    );
+    assert!(
+        matches!(&opened, Err(AgentError::AuthRequired { message }) if !message.contains("codex login")),
+        "{:?}",
+        opened.err()
+    );
+    // codex-acp's logout removed Bruk's own login; the user's is linked at the next start.
+    fs::remove_file(f.home.join("auth.json")).unwrap();
+    assert!(!login::dead_user_login(&f.home, &f.user_file).unwrap());
+    f.agent.status(&f.ctx).unwrap();
+    assert_eq!(
+        fs::read_link(f.home.join("auth.json")).unwrap(),
+        f.user_file
+    );
 }
 
 #[test]

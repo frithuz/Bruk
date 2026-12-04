@@ -49,7 +49,7 @@ pub use agent_pages::{
     is_openable_sign_in_url, load_agent_module_page, offered_agents, open_agent_module_sign_in_url,
     pin_agent_module_version, refresh_agent_module_status, replace_builtin_modules,
     rollback_agent_module_version, run_agent_module_action, set_agent_module_setting,
-    sign_in_agent_module, sign_out_agent_module,
+    sign_in_agent_module, sign_out_agent_module, try_agent_again,
 };
 pub use chats::access::{
     ChatLock, ChatLockAction, FrozenChat, SignInNeeded, active_chat_lock, chat_summary_lock,
@@ -88,7 +88,7 @@ pub use chats::{
     chat_mcp_offer, chat_summaries_for_project, chat_try_again_offer, delete_chat,
     deny_chat_permission, flush_chat_saves, open_chats_for_project, select_chat,
     start_chat_without_mcp_server, start_chat_without_mcp_servers, start_new_chat,
-    toggle_chat_context, try_chat_turn_again, unarchive_chat,
+    toggle_chat_context, try_chat_again, try_chat_turn_again, unarchive_chat,
 };
 pub use commands::{
     BUILTIN_SHORTCUTS, ModuleCommand, ModuleMenuEntry, ModuleStatusItem, ModuleToolbarAction,

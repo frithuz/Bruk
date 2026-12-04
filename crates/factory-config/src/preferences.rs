@@ -1,6 +1,9 @@
 //! Application preferences, provider account configuration, and validation logic.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -268,6 +271,18 @@ pub struct AgentModuleSettings {
     /// older than schema version 5), until the Inbox › Setup item that says what the move means
     /// is fixed or dismissed.
     pub move_notice_pending: bool,
+    /// Sign-outs a session found that a check couldn't settle, by agent id: the check said signed
+    /// in, but its module couldn't ask the agent's provider whether the login works (Claude
+    /// through Amazon Bedrock or Google Vertex AI). The agent's last check stays signed out until
+    /// people try the step or chat again, sign in again or a check finds the login changed, and
+    /// each keeps what that check found, which comes back then.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub kept_sign_outs: BTreeMap<String, AgentModuleCheck>,
+    /// Agents whose module is to delete the secrets it keeps for them (Claude's API key) as soon
+    /// as it loads, by id: they were removed, or Preferences were reset, while their module was
+    /// turned off or hadn't loaded yet.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub pending_forgets: BTreeSet<String>,
 }
 
 impl AgentModuleSettings {
@@ -592,6 +607,7 @@ impl AppPreferences {
                 ("antigravity".to_owned(), ready(None, None)),
             ]),
             move_notice_pending: false,
+            ..AgentModuleSettings::default()
         };
         Self {
             schema_version: PREFERENCES_SCHEMA_VERSION,
@@ -855,6 +871,38 @@ impl AppPreferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kept_sign_outs_and_pending_forgets_survive_a_restart() {
+        // Preferences saved before either was kept have neither, and save neither while empty.
+        let json = serde_json::to_value(AppPreferences::sample()).unwrap();
+        assert!(json["agent_modules"].get("kept_sign_outs").is_none());
+        assert!(json["agent_modules"].get("pending_forgets").is_none());
+        let mut prefs: AppPreferences = serde_json::from_value(json).unwrap();
+        assert!(prefs.agent_modules.kept_sign_outs.is_empty());
+        assert!(prefs.agent_modules.pending_forgets.is_empty());
+
+        let ready = AgentModuleCheck::Ready {
+            version: "1.2.0".to_owned(),
+            account: Some("Amazon Bedrock".to_owned()),
+            plan: None,
+        };
+        prefs
+            .agent_modules
+            .kept_sign_outs
+            .insert("claude".to_owned(), ready.clone());
+        prefs
+            .agent_modules
+            .pending_forgets
+            .insert("claude".to_owned());
+        let saved: AppPreferences =
+            serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
+        assert_eq!(
+            saved.agent_modules.kept_sign_outs.get("claude"),
+            Some(&ready)
+        );
+        assert!(saved.agent_modules.pending_forgets.contains("claude"));
+    }
 
     #[test]
     fn agent_module_checks_are_kept_and_say_whether_they_changed() {

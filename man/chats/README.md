@@ -142,7 +142,10 @@ out too (see [Held runs](../workflows/held-runs.md#runs-whose-agent-turns-out-to
 Only the agent's own sign-in error counts, not an error that only reads like one (an MCP
 server's), nor one signing in won't fix, which fails the reply with the agent's message. A chat
 waiting for a sign-in that can't work (Claude through Amazon Bedrock with no region, say) says why
-in its banner, as the agent's page does. Either way the chat list and the chat's header say so, the transcript stays readable,
+in its banner, as the agent's page does. When the agent's check can't tell whether the login works
+(Claude through Amazon Bedrock or Google Vertex AI), a sign-out a reply found stands: the banner
+says the agent's sign-in was refused and what to do, and offers **Try Again**, which tries the
+agent again and sends the chat's last message again when its reply failed. Either way the chat list and the chat's header say so, the transcript stays readable,
 and a banner takes the composer's place saying why, naming the agent or the model, so nothing is
 sent. A frozen chat's banner offers what gives it back (adding the agent again, or
 **Open Modules**; nothing gives back a model its agent no longer lists) and **Start Fresh**: a new

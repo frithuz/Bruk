@@ -1481,7 +1481,8 @@ fn archived_chat_banner(meta: Memo<Option<ActiveChatMeta>>) -> impl IntoElement 
 
 /// Stands in for the composer of a chat that is frozen or needs its agent signed in (BRUK-104):
 /// why, naming the agent or the model, with what gives the chat back (adding the agent, Preferences
-/// › Modules, or the agent's page) and, for a frozen chat, Start Fresh. A reply that was running
+/// › Modules, the agent's page, or Try Again for a sign-in its check can't verify, BRUK-157) and,
+/// for a frozen chat, Start Fresh. A reply that was running
 /// can still be stopped. It goes once access is back.
 fn locked_chat_banner(
     meta: Memo<Option<ActiveChatMeta>>,
@@ -1523,7 +1524,7 @@ fn locked_chat_banner(
                     };
                     let mut actions = view().flex_row().items_center().gap(px(8.0));
                     if let Some(action) = lock.action() {
-                        actions = actions.child(lock_action_button(action));
+                        actions = actions.child(lock_action_button(action, meta));
                     }
                     if lock.offers_start_fresh() {
                         actions = actions.child(banner_button(
@@ -1614,17 +1615,25 @@ fn settings_change_banner(
 }
 
 /// The banner button that gives a locked chat back.
-fn lock_action_button(action: store::ChatLockAction) -> impl IntoElement {
+fn lock_action_button(
+    action: store::ChatLockAction,
+    meta: Memo<Option<ActiveChatMeta>>,
+) -> impl IntoElement {
     let label = action.label();
     let test_id = match &action {
         store::ChatLockAction::AddAgent(_) => "chat-locked-add-agent",
         store::ChatLockAction::OpenModules => "chat-locked-open-modules",
         store::ChatLockAction::OpenAgentPage(..) => "chat-locked-open-agent",
+        store::ChatLockAction::TryAgain(_) => "chat-locked-try-again",
     };
     banner_button(test_id, label, move || match &action {
         store::ChatLockAction::AddAgent(provider) => store::add_agent_in_providers(provider),
         store::ChatLockAction::OpenModules => store::open_modules_preferences(),
         store::ChatLockAction::OpenAgentPage(provider, _) => store::open_agent_page(provider),
+        store::ChatLockAction::TryAgain(provider) => match meta.get_untracked() {
+            Some(meta) => store::try_chat_again(&meta.id),
+            None => store::try_agent_again(provider),
+        },
     })
 }
 
