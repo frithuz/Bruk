@@ -11,6 +11,7 @@ use factory_config::{
     AttentionRequestKind, InboxFilter, LoopExhaustedDetail, PermissionDetail, QuestionDetail,
     ReviewDetail,
 };
+use factory_module_api::settings::Notice;
 use factory_types::{AgentProviderId, ProviderLabel};
 use nsh_base::{button, input};
 use nsh_core::{
@@ -701,7 +702,11 @@ fn pending_detail_surface(req: &AttentionRequest) -> impl IntoElement {
         );
     }
 
-    body = body.child(agent_why_callout(req.badge_agent(), &req.why_text));
+    body = body.child(agent_why_callout(
+        req.badge_agent(),
+        req.badge_module(),
+        &req.why_text,
+    ));
 
     match &req.body {
         AttentionRequestBody::Permission(detail) => {
@@ -727,6 +732,9 @@ fn pending_detail_surface(req: &AttentionRequest) -> impl IntoElement {
         }
         AttentionRequestBody::RunHeld(detail) => {
             body = body.child(run_held_detail_section(detail));
+        }
+        AttentionRequestBody::ModuleNotice(detail) => {
+            body = body.child(module_notice_detail_section(detail));
         }
     }
 
@@ -808,7 +816,13 @@ fn detail_header(req: &AttentionRequest) -> impl IntoElement {
         )
 }
 
-fn agent_why_callout(agent: Option<&AgentProviderId>, why_text: &str) -> impl IntoElement {
+/// Why the item waits, beside the badge of the agent it came from, or of the module that posted
+/// it.
+fn agent_why_callout(
+    agent: Option<&AgentProviderId>,
+    module: Option<&str>,
+    why_text: &str,
+) -> impl IntoElement {
     let mut callout = view()
         .px(px(14.0))
         .py(px(11.0))
@@ -837,6 +851,12 @@ fn agent_why_callout(agent: Option<&AgentProviderId>, why_text: &str) -> impl In
                         .text_color(palette::text_secondary()),
                 ),
         );
+    }
+    if let Some(module) = module {
+        callout = callout.child(factory_ui_common::module_view::module_badge(
+            module,
+            "inbox-why-module-badge",
+        ));
     }
     callout.child(
         view()
@@ -1839,6 +1859,68 @@ fn run_held_detail_section(detail: &factory_config::RunHeldDetail) -> impl IntoE
                 .text_size(px(12.0))
                 .text_color(palette::text_muted()),
         )
+        .child(actions)
+}
+
+/// What a module posted (BRUK-143): its title, body and tone as the module's own notice, with
+/// its action (an agent's settings page or an `https://` page) and Dismiss.
+fn module_notice_detail_section(detail: &factory_config::ModuleNoticeDetail) -> impl IntoElement {
+    let notification = &detail.notification;
+    let notice = Notice::new(
+        "module-notice",
+        notification.tone,
+        notification.title.clone(),
+        notification.body.clone(),
+    );
+    let mut actions = view().flex_row().items_center().gap(px(10.0));
+    if let Some(action) = &notification.action {
+        actions = actions.child(
+            button()
+                .test_id("inbox-module-action")
+                .accessibility_label(action.label.clone())
+                .on_press(store::inbox_fix_setup_item)
+                .h(px(34.0))
+                .px(px(16.0))
+                .rounded(px(8.0))
+                .bg(palette::nav_active_bg())
+                .items_center()
+                .justify_center()
+                .active(|s| s.opacity(0.85))
+                .child(
+                    text(action.label.clone())
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::nav_active_fg()),
+                ),
+        );
+    }
+    actions = actions.child(
+        button()
+            .test_id("inbox-module-dismiss")
+            .accessibility_label("Dismiss")
+            .on_press(store::inbox_dismiss_setup_item)
+            .h(px(34.0))
+            .px(px(16.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::control_bg())
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(palette::subtle_surface_bg()))
+            .child(
+                text("Dismiss")
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette::text_primary()),
+            ),
+    );
+    view()
+        .gap(px(14.0))
+        .child(factory_ui_common::settings_form::notice_banner(
+            &notice,
+            "inbox-module-notice",
+        ))
         .child(actions)
 }
 

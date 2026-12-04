@@ -5,13 +5,17 @@ use factory_config::{
     AgentsMovedDetail, AttentionRequest, AttentionRequestBody, AttentionRequestKind,
     PreferencesTab, SecretProblemDetail,
 };
+use factory_module_api::services::ActionTarget;
 use factory_secrets::SecretProblem;
 use factory_types::{AgentProviderId, default_provider};
 use nsh_core::prelude::*;
 
+use crate::host::module_host;
 use crate::inbox::{Inbox, inbox, inbox_selected_pending};
 use crate::mcp::apply_mcp_fix;
-use crate::preferences::{PreferencesWindow, open_preferences_tab, preferences_window};
+use crate::preferences::{
+    PreferencesWindow, open_agent_page, open_preferences_tab, preferences_window,
+};
 use crate::secrets::{Secrets, apply_secret_fix, secrets};
 use crate::state::{Core, core};
 
@@ -292,12 +296,26 @@ pub fn inbox_fix_setup_item() {
             crate::runs::hold::open_held_run(&detail.run_id);
             nsh_core::element::desktop::main_window().focus();
         }
+        // It stays until the module clears it, once it sees the problem fixed.
+        AttentionRequestBody::ModuleNotice(detail) => match detail
+            .notification
+            .action
+            .as_ref()
+            .map(|action| &action.target)
+        {
+            Some(ActionTarget::OpenAgentSettings { provider }) => open_agent_page(provider),
+            Some(ActionTarget::OpenUrl { url }) if url.starts_with("https://") => {
+                drop(nsh_core::element::open_url(url.clone()));
+            }
+            _ => inbox_dismiss_setup_item(),
+        },
         _ => {}
     }
 }
 
 pub fn inbox_dismiss_setup_item() {
     let mut closed = None;
+    let mut module_notice = None;
     batch(|| {
         core().update(|core| {
             inbox().update(|inbox| {
@@ -306,7 +324,15 @@ pub fn inbox_dismiss_setup_item() {
                         let Some(id) = inbox.inbox_selected_id.clone() else {
                             return;
                         };
+                        let posted = match inbox.inbox.pending_by_id(&id).map(|req| &req.body) {
+                            Some(AttentionRequestBody::ModuleNotice(detail)) => Some((
+                                detail.module_id.clone(),
+                                detail.notification.dedupe_key.clone(),
+                            )),
+                            _ => None,
+                        };
                         if let Some(answered) = inbox.inbox.dismiss_setup_item(&id) {
+                            module_notice = posted;
                             if answered.id == AGENTS_MOVED_ID {
                                 core.agents_moved_notice_done(prefs_window, secrets);
                             }
@@ -318,6 +344,12 @@ pub fn inbox_dismiss_setup_item() {
             })
         })
     });
+    // The module host forgets it too, so it comes back only if the module posts it again.
+    if let Some((module_id, dedupe_key)) = module_notice
+        && let Some(host) = module_host()
+    {
+        host.dismiss_setup_item(&module_id, &dedupe_key);
+    }
     if let Some(id) = closed {
         nsh_core::element::close_notification(id);
     }

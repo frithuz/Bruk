@@ -24,7 +24,7 @@ use factory_module_api::{
         WorkspaceSideEffects,
     },
     definitions::DefinitionBundle,
-    services::{PipedProcess, ProcessEnvMode, ProcessSpec, SettingsScope},
+    services::{Notification, PipedProcess, ProcessEnvMode, ProcessSpec, SettingsScope},
     settings::{
         Field, FieldKind, FieldProblem, SelectChoice, SettingAction, SettingActionOutcome,
         SettingsMap, SettingsSchema, SettingsSection,
@@ -746,6 +746,85 @@ fn modules_turned_off_stay_off_across_launches_until_turned_on() {
     assert!(host.provides("fake"));
     assert!(host.module_settings_schema("acme.pane").is_ok());
     assert!(host.module_infos().iter().all(|info| info.enabled));
+}
+
+/// A module that posts notifications when a test asks it to.
+#[derive(Default)]
+struct NoticesModule {
+    ctx: Mutex<Option<ModuleContext>>,
+}
+
+impl Module for NoticesModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::new(ModuleId::from_static("acme.notices"), "Notices", "0.1.0")
+            .with_capability(Capability::Notifications)
+    }
+
+    fn init(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+        *lock(&self.ctx) = Some(ctx.clone());
+        Ok(())
+    }
+}
+
+/// What the host delivered to the app: the keys shown as macOS notifications, and how often the
+/// Setup items changed.
+#[derive(Default)]
+struct Delivered {
+    shown: Mutex<Vec<String>>,
+    changes: AtomicU32,
+}
+
+impl crate::NotificationSink for Delivered {
+    fn show(&self, _module_id: &ModuleId, notification: &Notification) {
+        lock(&self.shown).push(notification.dedupe_key.clone());
+    }
+
+    fn setup_items_changed(&self) {
+        self.changes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn setup_items_go_when_people_dismiss_them_or_the_module_is_turned_off() {
+    let module = Arc::new(NoticesModule::default());
+    let (_home, host) = pane_host(
+        Arc::new(MemorySettings::new()),
+        vec![Arc::clone(&module) as Arc<dyn Module>],
+    );
+    let delivered = Arc::new(Delivered::default());
+    host.set_notification_sink(Some(delivered.clone()));
+    let ctx = lock(&module.ctx).clone().unwrap();
+    let post = |key: &str| {
+        ctx.notifications()
+            .notify(Notification::new(key, "Fix it", "Do this.").with_inbox_setup(true))
+            .unwrap();
+    };
+    let keys = || -> Vec<String> {
+        host.setup_items()
+            .into_iter()
+            .map(|item| item.notification.dedupe_key)
+            .collect()
+    };
+
+    post("a");
+    post("b");
+    post("b");
+    assert_eq!(keys(), ["a", "b"]);
+    assert_eq!(*lock(&delivered.shown), ["a", "b"]);
+
+    // Dismissed, an item goes, and comes back with a notification when the module posts it
+    // again.
+    host.dismiss_setup_item(&ModuleId::from_static("acme.notices"), "a");
+    assert_eq!(keys(), ["b"]);
+    post("a");
+    assert_eq!(keys(), ["a", "b"]);
+    assert_eq!(*lock(&delivered.shown), ["a", "b", "a"]);
+
+    // Turned off, the module's items go, and the app hears so.
+    let before = delivered.changes.load(Ordering::SeqCst);
+    host.set_module_enabled("acme.notices", false).unwrap();
+    assert!(host.setup_items().is_empty());
+    assert_eq!(delivered.changes.load(Ordering::SeqCst), before + 1);
 }
 
 /// A module that contributes nothing but definitions.

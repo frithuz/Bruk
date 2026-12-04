@@ -60,6 +60,8 @@ pub(crate) fn start_module_host() {
     let view_refreshes = crate::module_views::start_view_refreshes();
     // What modules with `workspace_read` read is this window's copy of what it shows.
     let window = crate::workspace_read::window();
+    // What modules post comes to this window's Inbox and to macOS notifications.
+    let notifications = crate::inbox::modules::start_module_notifications();
     let spawned = std::thread::Builder::new()
         .name("bruk-module-host".to_owned())
         .spawn(move || {
@@ -110,6 +112,7 @@ pub(crate) fn start_module_host() {
             // Modules' views, and what modules with `workspace_read` read of the window.
             host.set_view_refresh_sink(Some(view_refreshes));
             host.set_workspace(Some(window));
+            host.set_notification_sink(Some(notifications));
             // GitHub Issues was Bruk's own before it was a module: what each project set for it
             // becomes the module's settings for the project, once.
             crate::issue_sources::move_github_settings(&host, github_settings);
@@ -131,6 +134,8 @@ pub(crate) fn start_module_host() {
             crate::issue_sources::refresh_issue_sources_once_modules_start();
             crate::step_types::refresh_step_types_once_modules_start();
             crate::commands::refresh_module_commands_once_modules_start();
+            // What modules posted as they loaded, before they had the window to tell.
+            crate::inbox::modules::refresh_module_notices_once_modules_start();
             // Settings › Providers leaves out the agents of the modules that are turned off, and
             // chats whose agent no module that is on provides are frozen.
             crate::agent_pages::refresh_module_agents_once_modules_start();

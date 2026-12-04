@@ -129,6 +129,12 @@ fn clear(ctx: &ModuleContext, keys: impl IntoIterator<Item = String>) {
     }
 }
 
+/// A key was picked on the settings pane: Model call steps no longer lack one, whether or not
+/// OpenRouter takes it, which a call or *Test Connection* shows.
+pub(crate) fn key_picked(ctx: &ModuleContext) {
+    clear(ctx, [NO_KEY.to_owned()]);
+}
+
 /// OpenRouter took the key picked as `reference` (*Test Connection* worked): it is picked, it
 /// exists, and OpenRouter accepts it. Whether the account has credits is for a call to show.
 pub(crate) fn key_accepted(ctx: &ModuleContext, reference: &str) {

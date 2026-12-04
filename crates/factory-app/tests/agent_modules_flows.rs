@@ -37,7 +37,7 @@ use factory_module_api::{
         Issue, IssueFilterClause, IssueList, IssueProject, IssueSourceDescriptor,
         IssueSourceProvider,
     },
-    services::SettingsScope,
+    services::{ActionTarget, Notification, NotificationAction, SettingsScope},
     settings::{
         Field, FieldCondition, FieldKind, InfoRow, Notice, NoticeTone, SelectChoice, SettingAction,
         SettingActionOutcome, SettingsMap, SettingsSchema, SettingsSection,
@@ -270,6 +270,7 @@ impl Module for FakeModule {
         .with_capability(Capability::Storage)
         .with_capability(Capability::Settings)
         .with_capability(Capability::Secrets)
+        .with_capability(Capability::Notifications)
         .with_agent_provider(AgentProviderId::from_static(id))
     }
 
@@ -5835,4 +5836,231 @@ fn a_running_step_agrees_with_validate_about_its_subagents_models() {
         WAIT,
     )
     .unwrap();
+}
+
+// ---- What modules post: Inbox › Setup ----------------------------------------------------------
+
+/// The fake module's context, once the module host has started it, to post notifications as the
+/// module does.
+fn module_context(fake: &Fake) -> ModuleContext {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(ctx) = fake.state().ctx.clone() {
+            return ctx;
+        }
+        assert!(Instant::now() < deadline, "the fake module never started");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What the fake Claude module posts when Claude can't find Node.js.
+fn needs_node(body: &str) -> Notification {
+    Notification::new("node", "Claude needs Node.js", body)
+        .with_tone(NoticeTone::Warning)
+        .with_inbox_setup(true)
+        .with_action(NotificationAction::new(
+            "Open Claude Settings",
+            ActionTarget::OpenAgentSettings {
+                provider: AgentProviderId::from_static("claude"),
+            },
+        ))
+}
+
+#[test]
+fn what_a_module_posts_waits_in_inbox_setup_until_it_is_cleared_dismissed_or_turned_off() {
+    let fake = Fake::ready();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let mut app = start_with_claude(temp.path().join("factory.db"));
+    let module = module_context(&fake);
+    module
+        .notifications()
+        .notify(needs_node("Install Node.js 20 or later."))
+        .unwrap();
+
+    // It waits in Inbox › Setup, with the module's badge rather than an agent's, what the module
+    // wrote, and its action as a button.
+    app.press("id:sidebar-inbox-btn").unwrap();
+    press_until(
+        &mut app,
+        "label:Select Claude needs Node.js",
+        "id:inbox-module-notice",
+    );
+    {
+        let screen = app.screen();
+        assert!(screen.matches("id:inbox-why-module-badge").unwrap());
+        assert!(!screen.matches("id:inbox-why-agent-badge").unwrap());
+        assert!(screen.shows("Fake Claude"));
+        assert!(screen.shows("Install Node.js 20 or later."));
+        assert!(screen.shows("Open Claude Settings"));
+        assert!(
+            screen
+                .shows("Clears once Fake Claude sees it fixed, or when the module is turned off.")
+        );
+        assert!(screen.shows("All 1"));
+    }
+
+    // Posted again with the same key, the item is updated rather than another added.
+    module
+        .notifications()
+        .notify(needs_node("Install Node.js 22 or later."))
+        .unwrap();
+    app.wait_for_within("Install Node.js 22 or later.", WAIT)
+        .unwrap();
+    assert!(!app.screen().shows("Install Node.js 20 or later."));
+    assert!(app.screen().shows("All 1"));
+
+    // Its action opens the agent's settings page.
+    app.press("id:inbox-module-action").unwrap();
+    app.wait_for_within(CHECK, WAIT).unwrap();
+    app.press_key("mod+w").unwrap();
+    app.wait_for_gone(CHECK, WAIT).unwrap();
+
+    // One that links to a page opens the page.
+    let guide = "https://example.com/claude-setup";
+    module
+        .notifications()
+        .notify(
+            Notification::new("guide", "Finish setting Claude up", "")
+                .with_inbox_setup(true)
+                .with_action(NotificationAction::new(
+                    "Open the Guide",
+                    ActionTarget::OpenUrl {
+                        url: guide.to_owned(),
+                    },
+                )),
+        )
+        .unwrap();
+    press_until(
+        &mut app,
+        "label:Select Finish setting Claude up",
+        "role:button[Open the Guide]",
+    );
+    assert!(app.screen().shows("From the Fake Claude module"));
+    app.press("id:inbox-module-action").unwrap();
+    app.wait_until("the guide opened", WAIT, |screen| {
+        screen.opened_urls().iter().any(|url| url == guide)
+    })
+    .unwrap();
+
+    // Cleared by the module, an item goes.
+    module.notifications().clear("node").unwrap();
+    app.wait_for_gone("label:Select Claude needs Node.js", WAIT)
+        .unwrap();
+
+    // Dismissed, it goes, and comes back only when the module posts it again.
+    press_until(
+        &mut app,
+        "label:Select Finish setting Claude up",
+        "role:button[Open the Guide]",
+    );
+    app.press("id:inbox-module-dismiss").unwrap();
+    app.wait_for_gone("label:Select Finish setting Claude up", WAIT)
+        .unwrap();
+    module
+        .notifications()
+        .notify(Notification::new("guide", "Finish setting Claude up", "").with_inbox_setup(true))
+        .unwrap();
+    app.wait_for_within("label:Select Finish setting Claude up", WAIT)
+        .unwrap();
+
+    // Turned off, the module's items go.
+    module
+        .notifications()
+        .notify(needs_node("Install Node.js 22 or later."))
+        .unwrap();
+    app.wait_for_within("label:Select Claude needs Node.js", WAIT)
+        .unwrap();
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-tab-modules").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for_within("id:prefs-module-row-test-claude", WAIT)
+        .unwrap();
+    app.press("id:prefs-module-row-test-claude").unwrap();
+    app.wait_for("id:prefs-module-test-claude-switch").unwrap();
+    app.press("id:prefs-module-test-claude-switch").unwrap();
+    app.wait_for_within("id:prefs-module-test-claude-off", WAIT)
+        .unwrap();
+    app.press_key("mod+w").unwrap();
+    app.wait_for_gone("label:Select Claude needs Node.js", WAIT)
+        .unwrap();
+    app.wait_for_gone("label:Select Finish setting Claude up", WAIT)
+        .unwrap();
+    assert!(app.screen().shows("All 0"));
+}
+
+#[test]
+fn openrouters_item_about_a_missing_key_shows_in_the_inbox_until_a_key_is_picked() {
+    let fake = Fake::ready();
+    let mut modules: Vec<Arc<dyn Module>> = vec![Arc::new(FakeModule(fake.clone()))];
+    modules.extend(factory_modules::offline_builtin_modules());
+    let _serial = with_modules(modules);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    // A key to pick, as Preferences › Secrets keeps it, shared with no project, so that runs
+    // don't need its value.
+    let key = factory_core::SecretRecord::new_keychain(
+        "OPENROUTER_API_KEY",
+        factory_core::SecretKind::Env {
+            scope: factory_core::EnvScope::App {
+                shared_with: factory_core::Sharing::NoProjects,
+            },
+            exposure: factory_core::Exposure::AgentAndSteps,
+        },
+        0,
+    );
+    ProjectDatabase::open(&db_path)
+        .unwrap()
+        .insert_secret_row(&key)
+        .unwrap();
+    let repo_dir = temp.path().join("ask-repo");
+    init_repo(&repo_dir);
+    let workflows = repo_dir.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("ask.yaml"),
+        "id: ask\nname: Ask a model\nnodes:\n  - kind: module_step\n    id: ask\n    name: Ask\n    uses: bruk.openrouter/model_call\n    with:\n      prompt: Hi\n",
+    )
+    .unwrap();
+    let mut app = start_with_claude(db_path);
+    link_project(&mut app, "ask-repo", &repo_dir);
+
+    // A Model call step with no key picked fails, and OpenRouter's item says where to pick one.
+    start_run(&mut app, "ask");
+    app.press("id:sidebar-inbox-btn").unwrap();
+    press_until(
+        &mut app,
+        "label:Select OpenRouter needs an API key",
+        "id:inbox-module-notice",
+    );
+    {
+        let screen = app.screen();
+        assert!(screen.matches("id:inbox-why-module-badge").unwrap());
+        assert!(screen.shows("Create a Key"));
+        assert!(screen.shows(
+            "Model call steps fail until you pick your OpenRouter key under Preferences › Modules › OpenRouter."
+        ));
+    }
+
+    // Picked under Preferences › Modules › OpenRouter, the key takes the item away.
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:prefs-tab-modules").unwrap();
+    app.press("id:prefs-tab-modules").unwrap();
+    app.wait_for_within("id:prefs-module-row-bruk-openrouter", WAIT)
+        .unwrap();
+    app.press("id:prefs-module-row-bruk-openrouter").unwrap();
+    app.wait_for_within("id:prefs-module-bruk-openrouter-setting-api_key", WAIT)
+        .unwrap();
+    app.press("id:prefs-module-bruk-openrouter-setting-api_key")
+        .unwrap();
+    app.wait_for("OPENROUTER_API_KEY").unwrap();
+    app.press(&format!(
+        "id:prefs-module-bruk-openrouter-setting-api_key-option-{}",
+        key.id
+    ))
+    .unwrap();
+    app.press_key("mod+w").unwrap();
+    app.wait_for_gone("label:Select OpenRouter needs an API key", WAIT)
+        .unwrap();
+    assert!(app.screen().shows("All 0"));
 }

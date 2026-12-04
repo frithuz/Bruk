@@ -15,9 +15,13 @@ use crate::{lock, log::ActiveRedactors};
 
 /// Where the host delivers notifications. The app implements it to post macOS notifications and
 /// to refresh Inbox › Setup from [`ModuleHost::setup_items`](crate::ModuleHost::setup_items).
+/// Called on the thread the module posted from.
 pub trait NotificationSink: Send + Sync {
-    /// Shows `notification` as a macOS notification. Called when its
-    /// [`show_system_notification`](Notification::show_system_notification) is set.
+    /// Shows `notification` as a macOS notification. Called once per key: the first time the
+    /// module posts it with [`show_system_notification`](Notification::show_system_notification)
+    /// set, and again only once the module has cleared it, people dismissed its Inbox › Setup
+    /// item ([`ModuleHost::dismiss_setup_item`](crate::ModuleHost::dismiss_setup_item)), or the
+    /// module was turned off.
     fn show(&self, module_id: &ModuleId, notification: &Notification);
 
     /// The Inbox › Setup items changed.
@@ -34,8 +38,16 @@ pub struct SetupItem {
 /// Every module's Inbox › Setup items, and the sink notifications go to.
 #[derive(Default)]
 pub(crate) struct NotificationCenter {
-    items: Mutex<BTreeMap<(ModuleId, String), Notification>>,
+    posted: Mutex<Posted>,
     sink: RwLock<Option<Arc<dyn NotificationSink>>>,
+}
+
+/// What modules posted, by module and key.
+#[derive(Default)]
+struct Posted {
+    items: BTreeMap<(ModuleId, String), Notification>,
+    /// The keys shown as a macOS notification since they were last cleared.
+    shown: BTreeSet<(ModuleId, String)>,
 }
 
 impl NotificationCenter {
@@ -58,7 +70,8 @@ impl NotificationCenter {
     }
 
     pub(crate) fn setup_items(&self) -> Vec<SetupItem> {
-        lock(&self.items)
+        lock(&self.posted)
+            .items
             .iter()
             .map(|((module_id, _), notification)| SetupItem {
                 module_id: module_id.clone(),
@@ -70,10 +83,11 @@ impl NotificationCenter {
     /// Drops every item `module_id` posted, when the module is shut down.
     pub(crate) fn clear_module(&self, module_id: &ModuleId) {
         let removed = {
-            let mut items = lock(&self.items);
-            let before = items.len();
-            items.retain(|(module, _), _| module != module_id);
-            before != items.len()
+            let mut posted = lock(&self.posted);
+            posted.shown.retain(|(module, _)| module != module_id);
+            let before = posted.items.len();
+            posted.items.retain(|(module, _), _| module != module_id);
+            before != posted.items.len()
         };
         if removed && let Some(sink) = self.sink() {
             sink.setup_items_changed();
@@ -82,29 +96,38 @@ impl NotificationCenter {
 
     fn post(&self, module_id: &ModuleId, notification: Notification) {
         let key = (module_id.clone(), notification.dedupe_key.clone());
-        let changed = {
-            let mut items = lock(&self.items);
-            if notification.surface_in_inbox_setup {
-                items.insert(key, notification.clone()) != Some(notification.clone())
-            } else {
-                items.remove(&key).is_some()
-            }
-        };
         let sink = self.sink();
-        if let Some(sink) = &sink
-            && notification.show_system_notification
-        {
-            sink.show(module_id, &notification);
-        }
-        if changed && let Some(sink) = &sink {
-            sink.setup_items_changed();
+        let (changed, show) = {
+            let mut posted = lock(&self.posted);
+            let changed = if notification.surface_in_inbox_setup {
+                posted.items.insert(key.clone(), notification.clone()) != Some(notification.clone())
+            } else {
+                posted.items.remove(&key).is_some()
+            };
+            // Once per key: posting it again updates its item, without another notification.
+            let show =
+                sink.is_some() && notification.show_system_notification && posted.shown.insert(key);
+            (changed, show)
+        };
+        if let Some(sink) = &sink {
+            if show {
+                sink.show(module_id, &notification);
+            }
+            if changed {
+                sink.setup_items_changed();
+            }
         }
     }
 
-    fn clear(&self, module_id: &ModuleId, dedupe_key: &str) {
-        let removed = lock(&self.items)
-            .remove(&(module_id.clone(), dedupe_key.to_owned()))
-            .is_some();
+    /// Forgets what `module_id` posted with `dedupe_key`: its item goes, and posting it again
+    /// shows a macOS notification again.
+    pub(crate) fn clear(&self, module_id: &ModuleId, dedupe_key: &str) {
+        let key = (module_id.clone(), dedupe_key.to_owned());
+        let removed = {
+            let mut posted = lock(&self.posted);
+            posted.shown.remove(&key);
+            posted.items.remove(&key).is_some()
+        };
         if removed && let Some(sink) = self.sink() {
             sink.setup_items_changed();
         }
@@ -238,6 +261,47 @@ mod tests {
         service.clear("node").unwrap();
         assert!(center.setup_items().is_empty());
         assert_eq!(sink.changed.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_key_shows_one_macos_notification_until_it_is_cleared() {
+        let center = NotificationCenter::new();
+        let sink = Arc::new(CountingSink::default());
+        center.set_sink(Some(sink.clone()));
+        let service = service(&center, ActiveRedactors::new());
+        let shown = || sink.shown.load(Ordering::SeqCst);
+
+        let key = Notification::new("key", "Codex needs a key", "Pick one.").with_inbox_setup(true);
+        service.notify(key.clone()).unwrap();
+        assert_eq!(shown(), 1);
+        // Posted again, as each failing step does, it updates the item and shows nothing more.
+        service
+            .notify(
+                Notification::new("key", "Codex needs a key", "Still none.").with_inbox_setup(true),
+            )
+            .unwrap();
+        assert_eq!(shown(), 1);
+        assert_eq!(center.setup_items().len(), 1);
+        assert_eq!(center.setup_items()[0].notification.body, "Still none.");
+
+        // Cleared, or dismissed in the Inbox, it shows again the next time it's posted.
+        center.clear(&ModuleId::from_static("bruk.codex"), "key");
+        assert!(center.setup_items().is_empty());
+        service.notify(key.clone()).unwrap();
+        assert_eq!(shown(), 2);
+
+        // Turning the module off forgets it too.
+        center.clear_module(&ModuleId::from_static("bruk.codex"));
+        assert!(center.setup_items().is_empty());
+        service.notify(key).unwrap();
+        assert_eq!(shown(), 3);
+
+        // A notification that isn't a Setup item shows once per key all the same.
+        let done = Notification::new("installed", "Codex 0.173 is installed", "");
+        service.notify(done.clone()).unwrap();
+        service.notify(done).unwrap();
+        assert_eq!(shown(), 4);
+        assert_eq!(center.setup_items().len(), 1);
     }
 
     #[test]

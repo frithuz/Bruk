@@ -20,8 +20,9 @@ pub use bruk_home::{
 pub use inbox::{
     AgentsMovedDetail, AlwaysAllowScope, AnsweredInboxItem, AttentionRequest, AttentionRequestBody,
     AttentionRequestKind, InboxFilter, InboxState, LoopAttemptSummary, LoopExhaustedDetail,
-    McpProblemDetail, PermissionDetail, PermissionRiskTag, QuestionDetail, QuestionOption,
-    ReviewDetail, ReviewFileStat, RunHeldDetail, SecretProblemDetail, WaitingRulesConfig,
+    McpProblemDetail, ModuleNoticeDetail, PermissionDetail, PermissionRiskTag, QuestionDetail,
+    QuestionOption, ReviewDetail, ReviewFileStat, RunHeldDetail, SecretProblemDetail,
+    WaitingRulesConfig,
 };
 pub use preferences::{
     AdvancedSettings, AgentAccount, AgentModuleCheck, AgentModuleSettings, AppPreferences,

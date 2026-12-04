@@ -15,7 +15,9 @@
 //!   can name its own model and pick its own key.
 //!
 //! A key OpenRouter refuses, an account out of credits, and a picked key that was deleted from
-//! Bruk's secrets each leave an Inbox › Setup item, until a call with that key works again.
+//! Bruk's secrets each leave an Inbox › Setup item, until a call with that key works again. A step
+//! that runs with no key picked leaves one too, until a key is picked on the settings pane or a
+//! call with one works.
 //!
 //! Everything goes through `factory-module-api`, as a module from outside Bruk would: requests
 //! go through the host's HTTP service, limited to [`API_HOST`], and the key comes from its

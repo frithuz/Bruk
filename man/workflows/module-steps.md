@@ -58,4 +58,11 @@ and count toward the run.
 The step's outputs also include the model that answered, the finish reason, the token counts and
 the cost; with your own provider key on the OpenRouter account, the provider's charge is included.
 A key OpenRouter refuses, an account out of credits and a picked key that was deleted each fail the
-step, saying why.
+step, saying why, and so does a step that runs with no key picked. Each also puts an item in the
+Inbox's **Setup** list, with the OpenRouter module's badge and a macOS notification:
+*OpenRouter needs an API key* goes once you pick a key under Preferences › Modules › OpenRouter,
+*OpenRouter didn't accept an API key* once *Test Connection* or a call takes that key, and
+*OpenRouter is out of credits* once a call with that key works; *The OpenRouter key was deleted*
+stays until you dismiss it. Each item's button (**Create a Key**, **Manage Keys** or **Add
+Credits**) opens the page on OpenRouter where you fix it, and **Dismiss** takes it away until a
+step runs into the same problem again.

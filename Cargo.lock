@@ -1356,6 +1356,7 @@ dependencies = [
  "factory-flags",
  "factory-logging",
  "factory-machines",
+ "factory-module-api",
  "factory-storage",
  "factory-store",
  "factory-types",

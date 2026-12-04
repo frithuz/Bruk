@@ -62,7 +62,7 @@ impl ModuleSettingsHandler for OpenRouterSettings {
 
     fn validate_settings(
         &self,
-        _ctx: &ModuleContext,
+        ctx: &ModuleContext,
         values: &SettingsMap,
     ) -> Result<Vec<FieldProblem>, ModuleError> {
         let mut problems = Vec::new();
@@ -70,6 +70,11 @@ impl ModuleSettingsHandler for OpenRouterSettings {
             && let Err(message) = check_model_id(model)
         {
             problems.push(FieldProblem::new(settings::DEFAULT_MODEL, message));
+        }
+        // Bruk saves what passes, right after: with a key picked, the Inbox › Setup item about
+        // having none goes.
+        if problems.is_empty() && setting_text(values, settings::API_KEY).is_some() {
+            notices::key_picked(ctx);
         }
         Ok(problems)
     }

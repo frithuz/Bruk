@@ -1,5 +1,6 @@
 //! The Inbox: what runs and chats ask of the user, selecting an item, and answering it.
 
+pub(crate) mod modules;
 pub(crate) mod permissions;
 pub(crate) mod setup;
 

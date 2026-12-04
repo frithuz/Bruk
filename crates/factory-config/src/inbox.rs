@@ -4,6 +4,7 @@
 //! exhausted loop) lives in one shared [`InboxState`] so answering it in the
 //! menu bar popover, the Inbox window, or a workflow run clears it everywhere.
 
+use factory_module_api::{ModuleId, services::Notification};
 use factory_types::{AgentProviderId, current_unix_seconds};
 use serde::{Deserialize, Serialize};
 
@@ -173,6 +174,19 @@ pub enum AttentionRequestBody {
     AgentsMoved(AgentsMovedDetail),
     /// A workflow run stopped before a step whose agent or model can't be reached (BRUK-105).
     RunHeld(RunHeldDetail),
+    /// What a module posted for people to fix (BRUK-143).
+    ModuleNotice(ModuleNoticeDetail),
+}
+
+/// A notification a module posted with `with_inbox_setup(true)`, as the module host keeps it:
+/// shown until the module clears it or is turned off, or people dismiss it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleNoticeDetail {
+    pub module_id: ModuleId,
+    /// The module's name, for its badge.
+    pub module_name: String,
+    /// Its title, body, tone and action, as the module posted them (secrets removed).
+    pub notification: Notification,
 }
 
 /// A workflow run held before a step: frozen, or waiting for its agent to be signed in again.
@@ -261,11 +275,21 @@ pub struct AttentionRequest {
 
 impl AttentionRequest {
     /// The agent whose badge the Inbox detail view shows, or `None` for an item about every agent
-    /// the user has, such as the one about the agents moving to their modules.
+    /// the user has, such as the one about the agents moving to their modules, and for one a
+    /// module posted, which shows the module's badge instead ([`Self::badge_module`]).
     pub fn badge_agent(&self) -> Option<&AgentProviderId> {
         match self.body {
-            AttentionRequestBody::AgentsMoved(_) => None,
+            AttentionRequestBody::AgentsMoved(_) | AttentionRequestBody::ModuleNotice(_) => None,
             _ => Some(&self.agent),
+        }
+    }
+
+    /// The name of the module whose badge the Inbox detail view shows: the one that posted the
+    /// item, for an item a module posted.
+    pub fn badge_module(&self) -> Option<&str> {
+        match &self.body {
+            AttentionRequestBody::ModuleNotice(detail) => Some(&detail.module_name),
+            _ => None,
         }
     }
 
@@ -333,7 +357,7 @@ impl AttentionRequest {
     }
 
     /// Label for the primary answer button in the Inbox window.
-    pub fn primary_action_label(&self) -> &'static str {
+    pub fn primary_action_label(&self) -> &str {
         match self.kind {
             AttentionRequestKind::Permission => "Allow Once",
             AttentionRequestKind::Question => "Send Answer",
@@ -348,6 +372,11 @@ impl AttentionRequest {
                 }
                 AttentionRequestBody::AgentsMoved(_) => "Open Settings",
                 AttentionRequestBody::RunHeld(_) => "Open Run",
+                AttentionRequestBody::ModuleNotice(detail) => detail
+                    .notification
+                    .action
+                    .as_ref()
+                    .map_or("Dismiss", |action| action.label.as_str()),
                 _ => "Fix…",
             },
         }

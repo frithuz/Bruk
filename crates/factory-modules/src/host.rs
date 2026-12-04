@@ -1200,6 +1200,13 @@ impl ModuleHost {
         self.shared.notifications.setup_items()
     }
 
+    /// People dismissed the Inbox › Setup item `module` posted with `dedupe_key`: it goes as if
+    /// the module had cleared it, and comes back, with a macOS notification, only when the module
+    /// posts it again.
+    pub fn dismiss_setup_item(&self, module: &ModuleId, dedupe_key: &str) {
+        self.shared.notifications.clear(module, dedupe_key);
+    }
+
     /// A redactor for Bruk's own secrets (its internal credentials, say), applied to everything
     /// modules log and post, on top of each live session's.
     pub fn set_app_redactor(&self, redactor: Option<Arc<SecretRedactor>>) {

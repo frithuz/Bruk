@@ -777,6 +777,30 @@ fn without_a_key_it_can_use_the_step_says_where_to_pick_one() {
 }
 
 #[test]
+fn picking_a_key_on_the_pane_clears_the_item_about_having_none() {
+    let f = Fixture::new();
+    f.host
+        .settings()
+        .set(SettingsScope::Global, SettingsMap::new());
+    f.run(json!({ "prompt": "Hi" })).0.unwrap_err();
+    assert_eq!(f.active_notifications(), ["no-key"]);
+
+    // Saved without a key, or not saved at all, it stays.
+    let problems = |values: Value| f.pane().validate_settings(&f.ctx(), &map(values)).unwrap();
+    assert!(problems(json!({ "default_model": DEFAULT_MODEL })).is_empty());
+    assert_eq!(f.active_notifications(), ["no-key"]);
+    assert_eq!(
+        problems(json!({ "api_key": "key-1", "default_model": "swift-1" })).len(),
+        1
+    );
+    assert_eq!(f.active_notifications(), ["no-key"]);
+
+    // Saved with a key picked, it goes.
+    assert!(problems(json!({ "api_key": "key-1", "default_model": DEFAULT_MODEL })).is_empty());
+    assert!(f.active_notifications().is_empty());
+}
+
+#[test]
 fn stop_ends_the_call_and_no_answer_means_the_step_could_not_run() {
     let f = Fixture::new();
     f.reply(answer("ok"));

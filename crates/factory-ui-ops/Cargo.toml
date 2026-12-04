@@ -12,6 +12,7 @@ factory-config.workspace = true
 factory-flags.workspace = true
 factory-logging.workspace = true
 factory-machines.workspace = true
+factory-module-api.workspace = true
 factory-storage.workspace = true
 factory-store.workspace = true
 factory-types.workspace = true

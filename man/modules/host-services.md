@@ -105,9 +105,11 @@ let download = DownloadRequest::new(tarball_url, destination)
 ctx.http().download_file(download, progress, cancel)?;
 ```
 
-**Notifications.** A notification with `with_inbox_setup(true)` stays in Inbox › Setup until the
-module clears it by its `dedupe_key`, or is turned off; posting again with the same key replaces
-it. Give it an action to take people to the fix: the settings page of one of the module's own
+**Notifications.** A notification with `with_inbox_setup(true)` shows in Inbox › Setup, with your
+module's badge, its title, body and tone, and its action as a button, until the module clears it by
+its `dedupe_key` or is turned off, or people dismiss it. Posting again with the same key updates
+the item rather than adding another, and an item people dismissed comes back when the module posts
+it again. Give it an action to take people to the fix: the settings page of one of the module's own
 agents, or an `https://` URL. Bruk refuses any other, and a notification without a key or title:
 
 ```rust
@@ -124,9 +126,13 @@ ctx.notifications().notify(
 ctx.notifications().clear("node-missing")?;
 ```
 
-For now Bruk doesn't show them: the host keeps what a module posts and clears, as above, but no
-macOS notification or Inbox › Setup item appears. Say what to fix where people already look as well,
-such as in the error a step or settings pane action returns.
+Each notification also shows as a macOS notification, unless it's posted with
+`with_system_notification(false)`, once per key: posting the same key again, as each step that
+fails for the same reason might, updates its item without notifying again, until the module clears
+the key, people dismiss its item or the module is turned off. While people have snoozed the
+Inbox's notifications, none shows, then or later. Pressing one opens the Inbox on its item. Say what
+to fix where people already look as well, such as in the error a step or settings pane action
+returns.
 
 **Logging.** What a module logs goes to Bruk's system log under `bruk::module::<module id>`, in
 the `modules` category (see [Reading Bruk's system logs](../troubleshooting/logging.md)), with
