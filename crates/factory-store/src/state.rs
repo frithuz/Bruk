@@ -2,6 +2,7 @@
 //! draws again only what reads that domain. [`AppState`] holds every domain's state at once: what
 //! Bruk builds as it opens a Bruk folder or switches Demo Mode, and installs in the signals.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -9,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use factory_config::{AppPreferences, BrukHome, HomeEnvironment};
 use factory_secrets::{MemoryStore, default_secret_store};
 use factory_storage::ProjectDatabase;
-use factory_types::ProjectId;
+use factory_types::{AgentProviderId, ProjectId};
 use factory_workflows::FactoryState;
 use nsh_core::prelude::*;
 
@@ -67,6 +68,10 @@ pub(crate) struct Core {
     pub(crate) path_lookup: PathLookup,
     pub(crate) selected_project: Option<ProjectId>,
     pub(crate) preferences: AppPreferences,
+    /// The agents a session or turn found signed out (BRUK-117) that no check has answered for
+    /// since: their last check says signed out, but only chats and new runs count it yet. Runs
+    /// already going count it once a check confirms it (BRUK-125).
+    pub(crate) unchecked_sign_outs: BTreeSet<AgentProviderId>,
 }
 
 /// The signal that holds [`Core`]: what reads it draws again when it changes, and only then.

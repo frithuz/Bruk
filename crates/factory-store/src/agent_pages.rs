@@ -10,9 +10,10 @@
 //! the UI thread. Status checks (BRUK-37) go through the host's `refresh_status`, whose sequence
 //! numbers drop an answer that a newer check overtook. An agent is checked at launch, when its
 //! page opens, on Check Again, and after installs, sign-ins and settings changes, and at once when
-//! a session or turn finds it signed out, which counts as signed out until that check answers
-//! (BRUK-117). What each check finds is kept in Preferences for the agent's row, and the
-//! models it lists and the effort levels its settings page offers fill the agent's pickers.
+//! a session or turn finds it signed out, which counts as signed out for chats and new runs until
+//! that check answers (BRUK-117), and for runs already going only once it confirms it (BRUK-125).
+//! What each check finds is kept in Preferences for the agent's row, and the models it lists and
+//! the effort levels its settings page offers fill the agent's pickers.
 //! Installs and sign-ins are followed while they run:
 //! their progress, the page to sign in at and the device code are read every quarter second.
 //! Pages are kept in a signal of their own, so following an install doesn't draw the rest of the
@@ -48,7 +49,7 @@ use crate::{
     jobs::{WorkerPanicked, catch_worker_panic, run_in_background},
     preferences::preferences_window,
     secrets::secrets,
-    state::core,
+    state::{Core, core},
 };
 
 /// How often a running install or sign-in is read again.
@@ -334,9 +335,11 @@ pub fn refresh_agent_module_status(provider: &AgentProviderId) {
 }
 
 /// A session or turn of `provider`'s found it signed out (BRUK-117): ACP's auth error, or its
-/// module's own judgment. It counts as signed out at once, so its chats freeze, runs stop before
-/// its steps, workflows that need it are held back and intake passes them over, without waiting
-/// for a check; and it is checked again, whose answer says whether it still is.
+/// module's own judgment. It counts as signed out at once for its chats, which freeze, and for the
+/// workflows that need it, which are held back and which intake passes over, without waiting for
+/// a check; and it is checked again, whose answer says whether it still is. Runs already going
+/// stop before their next step only once that check confirms it (BRUK-125), so a finding the check
+/// overturns holds none of them ([`Core::step_lock`]).
 pub(crate) fn agent_found_signed_out(provider: &AgentProviderId) {
     let version = core().with_untracked(|s| {
         s.preferences
@@ -350,15 +353,55 @@ pub(crate) fn agent_found_signed_out(provider: &AgentProviderId) {
         "agent.found_signed_out agent={} version={version:?}",
         provider.as_str()
     );
-    record_check(
-        provider,
-        AgentModuleCheck::SignedOut {
-            version: version.unwrap_or_default(),
-        },
-        Offered::default(),
-        false,
-    );
+    batch(|| {
+        core().update(|core| {
+            preferences_window().update(|prefs_window| {
+                secrets().update(|secrets| {
+                    if core.note_found_signed_out(provider) {
+                        core.persist_preferences(prefs_window, secrets);
+                    }
+                })
+            })
+        })
+    });
     refresh_agent_module_status(provider);
+}
+
+impl Core {
+    /// Keeps that a session or turn found `provider` signed out (BRUK-117), before any check says
+    /// so: its last check says signed out, with the version the one before found. Unless that one
+    /// said signed out already, runs already going don't count it until a check confirms it
+    /// (BRUK-125). Says whether its last check changed, so it is saved.
+    pub(crate) fn note_found_signed_out(&mut self, provider: &AgentProviderId) -> bool {
+        let slug = provider.as_str();
+        let last = self.preferences.agent_modules.last_check(slug);
+        let confirmed = matches!(last, Some(AgentModuleCheck::SignedOut { .. }))
+            && !self.unchecked_sign_outs.contains(provider);
+        let version = last
+            .and_then(AgentModuleCheck::version)
+            .map(str::to_owned)
+            .unwrap_or_default();
+        if !confirmed {
+            self.unchecked_sign_outs.insert(provider.clone());
+        }
+        self.preferences
+            .agent_modules
+            .record_check(slug, AgentModuleCheck::SignedOut { version })
+    }
+
+    /// Keeps what a check of `provider`'s found as its last check, which settles a sign-out a
+    /// session or turn found before it answered (BRUK-125). Says whether its last check changed,
+    /// so it is saved.
+    pub(crate) fn note_agent_check(
+        &mut self,
+        provider: &AgentProviderId,
+        check: AgentModuleCheck,
+    ) -> bool {
+        self.unchecked_sign_outs.remove(provider);
+        self.preferences
+            .agent_modules
+            .record_check(provider.as_str(), check)
+    }
 }
 
 /// Checks whether the agent is installed and signed in because the user asked (Check Again, or
@@ -592,7 +635,9 @@ fn record_check(
     let differs = core().with_untracked(|s| {
         let prefs = &s.preferences;
         let account = prefs.agent_account_for(provider);
-        prefs.agent_modules.last_check(slug) != Some(&check)
+        // It settles a sign-out a session or turn found, whatever it found.
+        s.unchecked_sign_outs.contains(provider)
+            || prefs.agent_modules.last_check(slug) != Some(&check)
             || models.as_ref().is_some_and(|models| {
                 account.is_some_and(|account| &account.available_models != models)
             })
@@ -607,7 +652,7 @@ fn record_check(
         core().update(|core| {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
-                    let changed = core.preferences.agent_modules.record_check(slug, check);
+                    let changed = core.note_agent_check(provider, check);
                     if let Some(models) = models {
                         core.preferences.set_agent_module_models(provider, models);
                     }

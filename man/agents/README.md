@@ -58,8 +58,11 @@ it's signed in.
 
 Whether an agent is installed and signed in comes from its module. Bruk checks at launch, when the
 agent's page opens, on **Check Again** (which says what it found), after an install, sign-in or
-settings change, and at once when a step or chat finds it signed out (it counts as signed out until
-that check answers), and saves what the last check found for the agent's row.
+settings change, and at once when a step or chat finds it signed out, and saves what the last check
+found for the agent's row. An agent a step or chat found signed out counts as signed out for its
+chats and new runs until that check answers, but stops runs already going only once the check
+finds it signed out too (see
+[Held runs](../workflows/held-runs.md#runs-whose-agent-turns-out-to-be-signed-out)).
 
 ## Models and effort
 

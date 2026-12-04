@@ -102,11 +102,13 @@ agent's module no longer lists the chat's model (before the module has listed an
 model counts as unknown, not gone). A chat whose agent's last check found it signed out, not
 installed, still installing or failed to install **Needs sign-in**, and so does one whose message
 just found its agent signed out: its reply fails, and Bruk counts the agent as signed out at once
-and checks it again, so every chat with that agent freezes and its workflows wait too, without
-waiting for the check. Only the agent's own sign-in error counts, not an error that only reads like
-one (an MCP server's). Either way the chat list and the chat's header say so, the transcript stays
-readable, and a banner takes the composer's place saying why, naming the agent or the model, so
-nothing is sent. A frozen chat's banner offers what gives it back (adding the agent again, or
+and checks it again, so every chat with that agent freezes and workflows that use it start no new
+runs, without waiting for the check. Runs already going stop only once the check finds it signed
+out too (see [Held runs](../workflows/held-runs.md#runs-whose-agent-turns-out-to-be-signed-out)).
+Only the agent's own sign-in error counts, not an error that only reads like one (an MCP
+server's). Either way the chat list and the chat's header say so, the transcript stays readable,
+and a banner takes the composer's place saying why, naming the agent or the model, so nothing is
+sent. A frozen chat's banner offers what gives it back (adding the agent again, or
 **Open Modules**; nothing gives back a model its agent no longer lists) and **Start Fresh**: a new
 chat in the same project with the chat's access and workspace and an agent that can run (its own
 when it can, else the project's default or the first one added), leaving the frozen chat as it

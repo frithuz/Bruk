@@ -1213,6 +1213,70 @@ fn a_workflow_with_a_step_whose_agent_cant_run_is_held_back_and_says_why() {
     assert_eq!(model_gone.action(), None);
 }
 
+/// A session or turn that finds an agent signed out (BRUK-117) counts at once for its chats, its
+/// held-back workflows and new runs, but not for runs already going until the agent's check
+/// confirms it (BRUK-125): a check that finds it signed in after all leaves those runs going, and
+/// one that finds it signed out holds them too, until it's signed in. Found signed out again while
+/// its check says so, they stay held.
+#[test]
+fn a_sign_out_a_session_found_holds_runs_going_only_once_its_check_confirms_it() {
+    use crate::chats::access::SignInNeeded;
+    use crate::state::Core;
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let mut s = state_for(&db_path);
+    let claude = AgentProviderId::from_static("claude");
+    s.core.preferences.add_agent_account(&claude);
+    let ready = || AgentModuleCheck::Ready {
+        version: "1.2.0".to_owned(),
+        account: Some("me@example.com".to_owned()),
+        plan: None,
+    };
+    let signed_out = || AgentModuleCheck::SignedOut {
+        version: "1.2.0".to_owned(),
+    };
+    // What chats, held-back workflows and new runs read, then what runs already going read.
+    let needs = |core: &Core| {
+        (
+            core.sign_in_needed(&claude, true),
+            core.sign_in_needed(&claude, false),
+        )
+    };
+    let out = Some(SignInNeeded::SignedOut);
+
+    assert!(s.core.note_agent_check(&claude, ready()));
+    assert_eq!(needs(&s.core), (None, None));
+
+    // Found signed out: saved as signed out with the version its last check found, and counted at
+    // once, but not by runs already going.
+    assert!(s.core.note_found_signed_out(&claude));
+    assert_eq!(
+        s.core.preferences.agent_modules.last_check("claude"),
+        Some(&signed_out())
+    );
+    assert_eq!(needs(&s.core), (out, None));
+    // Its check finds it signed in after all: nothing counts it any more.
+    assert!(s.core.note_agent_check(&claude, ready()));
+    assert_eq!(needs(&s.core), (None, None));
+
+    // Found again, and its check finds it signed out too: runs already going count it as well.
+    s.core.note_found_signed_out(&claude);
+    assert_eq!(needs(&s.core), (out, None));
+    assert!(
+        !s.core.note_agent_check(&claude, signed_out()),
+        "nothing new to save"
+    );
+    assert_eq!(needs(&s.core), (out, out));
+    // Found again while its check says so: they still count it.
+    assert!(!s.core.note_found_signed_out(&claude));
+    assert_eq!(needs(&s.core), (out, out));
+
+    // Signed in again, nothing counts it.
+    s.core.note_agent_check(&claude, ready());
+    assert_eq!(needs(&s.core), (None, None));
+}
+
 /// A run held before a step is still held when Bruk opens again (BRUK-105): it keeps its Inbox
 /// item and its work queue item stays in progress, rather than going back to Ready for agents.
 /// What its banner offers follows what can be reached now: with its agent not added, adding it

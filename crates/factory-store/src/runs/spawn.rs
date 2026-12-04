@@ -619,8 +619,9 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                 let is_finished = matches!(event, RunnerEvent::RunFinished { .. });
                 if let RunnerEvent::RunHeld { report } = &event {
                     held_report = Some(report.clone());
-                    // Its step found its agent signed out (BRUK-117): everything else that needs
-                    // the agent follows at once, and the agent is checked again.
+                    // Its step found its agent signed out (BRUK-117): its chats and the workflows
+                    // that need it follow at once, and the agent is checked again. Other runs stop
+                    // for it only once that check confirms it (BRUK-125).
                     if report.signed_out {
                         agent_found_signed_out(&report.blocked.agent.provider);
                     }

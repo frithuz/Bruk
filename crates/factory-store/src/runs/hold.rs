@@ -6,7 +6,9 @@
 //! failing when it gets there: the runner looks before each step at which agents and models can't
 //! run ([`factory_runner::RunAccess`]), which [`watch_run_access`] keeps up to date for every run
 //! still going, from the same reading of Bruk's settings a chat is frozen by
-//! ([`Core::chat_lock`]). A run that would stop before its first step doesn't start at all.
+//! ([`Core::chat_lock`]), except that a sign-out a session or turn found counts only once the
+//! agent's check confirms it ([`Core::step_lock`]). A run that would stop before its first step
+//! doesn't start at all.
 //!
 //! A held run keeps its finished steps, their outputs and its worktree, saved with its record
 //! ([`HeldRunRecord`]), and shows in the run view (naming the step it stopped before and what
@@ -26,7 +28,8 @@
 //! step: the agent counts as signed out at once and is checked again
 //! ([`agent_found_signed_out`](crate::agent_pages::agent_found_signed_out)), and once its check
 //! no longer says so, Retry Step runs the step again. Until then only signing in and Stop Run are
-//! offered.
+//! offered. Other runs still going stop for it only once the check confirms it (BRUK-125), so a
+//! finding the check overturns holds no run but that one.
 //!
 //! And a run whose read-only step moved its checkout in a way Bruk doesn't undo (BRUK-131):
 //! another branch checked out, or the branch's history rewritten. It's frozen at that step, its
@@ -425,12 +428,14 @@ impl Core {
         })
     }
 
-    /// Which of `agents` can't run a step now, and why, as a run looks before each step.
+    /// Which of `agents` can't run a step now, and why, as a run looks before each step. An
+    /// agent a session or turn found signed out holds no run until its check confirms it
+    /// (BRUK-125).
     pub(crate) fn agent_holds(&self, agents: &[StepAgent]) -> BTreeMap<StepAgent, AgentHold> {
         agents
             .iter()
             .filter_map(|agent| {
-                let lock = self.chat_lock(&agent.provider, agent.model.as_deref())?;
+                let lock = self.step_lock(&agent.provider, agent.model.as_deref())?;
                 Some((
                     agent.clone(),
                     AgentHold {

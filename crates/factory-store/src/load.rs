@@ -749,6 +749,7 @@ impl AppState {
                 path_lookup,
                 selected_project,
                 preferences,
+                unchecked_sign_outs: BTreeSet::new(),
             },
             shell: Shell {
                 home_setup: None,

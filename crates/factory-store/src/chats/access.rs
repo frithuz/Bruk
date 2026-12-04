@@ -238,11 +238,52 @@ impl ChatLock {
 impl Core {
     /// Why a chat with `provider` and `model` (`None`: the default) can't be sent to, if it
     /// can't. Reads the agents added, what the module host says of their modules, each agent's
-    /// last check and the models it listed, so it follows each of them changing.
+    /// last check and the models it listed, so it follows each of them changing. An agent a
+    /// session or turn has just found signed out counts as signed out at once.
     pub(crate) fn chat_lock(
         &self,
         provider: &AgentProviderId,
         model: Option<&str>,
+    ) -> Option<ChatLock> {
+        self.agent_lock(provider, model, true)
+    }
+
+    /// Why a run already going can't run a step with `provider` and `model` now, if it can't:
+    /// as a chat reads it ([`Core::chat_lock`]), except that an agent a session or turn has just
+    /// found signed out counts as signed out only once its check confirms it (BRUK-125). Until
+    /// then a step that reaches the agent finds out for itself, so a finding the check overturns
+    /// holds no run but the one whose step found it.
+    pub(crate) fn step_lock(
+        &self,
+        provider: &AgentProviderId,
+        model: Option<&str>,
+    ) -> Option<ChatLock> {
+        self.agent_lock(provider, model, false)
+    }
+
+    /// What needs signing in (or installing) before `provider` can run, as its last check found,
+    /// if anything. A sign-out a session or turn found that no check has answered for since
+    /// counts only `with_findings`.
+    pub(crate) fn sign_in_needed(
+        &self,
+        provider: &AgentProviderId,
+        with_findings: bool,
+    ) -> Option<SignInNeeded> {
+        if !with_findings && self.unchecked_sign_outs.contains(provider) {
+            return None;
+        }
+        self.preferences
+            .agent_modules
+            .last_check(provider.as_str())
+            .and_then(SignInNeeded::from_check)
+    }
+
+    /// [`Core::chat_lock`], or [`Core::step_lock`] without `with_findings`.
+    fn agent_lock(
+        &self,
+        provider: &AgentProviderId,
+        model: Option<&str>,
+        with_findings: bool,
     ) -> Option<ChatLock> {
         let Some(account) = self.preferences.agent_account_for(provider) else {
             return Some(ChatLock::Frozen(FrozenChat::NotAdded(provider.clone())));
@@ -263,12 +304,7 @@ impl Core {
         }
         // A signed-out agent may list fewer models than it offers once signed in, so signing in
         // comes before its models are trusted.
-        if let Some(reason) = self
-            .preferences
-            .agent_modules
-            .last_check(provider.as_str())
-            .and_then(SignInNeeded::from_check)
-        {
+        if let Some(reason) = self.sign_in_needed(provider, with_findings) {
             return Some(ChatLock::NeedsSignIn {
                 provider: provider.clone(),
                 reason,

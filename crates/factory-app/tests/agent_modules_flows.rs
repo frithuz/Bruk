@@ -87,6 +87,9 @@ struct FakeState {
     /// turns fail with the agent's auth error, and the status says signed out once it's asked.
     /// Signing in again brings it back.
     login_gone: bool,
+    /// How many more prompts fail with the agent's auth error though the login is still there:
+    /// an auth error that passes, which the next check doesn't find.
+    passing_auth_errors: u32,
     finish_install: bool,
     finish_sign_in: bool,
     redetected: u32,
@@ -656,7 +659,8 @@ impl AgentSession for FakeChatSession {
         let script = {
             let mut state = self.fake.state();
             state.prompts.push(request.content.clone());
-            if state.login_gone {
+            if state.login_gone || state.passing_auth_errors > 0 {
+                state.passing_auth_errors = state.passing_auth_errors.saturating_sub(1);
                 return Err(AgentError::AuthRequired {
                     message: "Authentication required".to_owned(),
                 });
@@ -4268,6 +4272,176 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
         .unwrap();
     app.wait_for_gone("id:wf-held-banner", WAIT).unwrap();
     assert_eq!(fake.prompt_texts(), ["Review built", "Review built"]);
+}
+
+/// Starts the project `name` at `repo_dir` with Claude checked and ready, and two workflows with a
+/// Claude step: `review-it`, which waits at a gate first, and `check-it`, which doesn't. Starts a
+/// run of `review-it`, run #1, and leaves it waiting at its gate.
+fn start_run_at_gate(fake: &Fake, db_path: &Path, name: &str, repo_dir: &Path) -> Headless {
+    write_held_workflow(repo_dir, "review-it", true, None);
+    write_held_workflow(repo_dir, "check-it", false, None);
+    let mut app = start_with_claude(db_path.to_path_buf());
+    wait_until(&mut app, "checking Claude at launch", || {
+        saved_check(db_path) == Some(ready_as("me@example.com"))
+    });
+    link_project(&mut app, name, repo_dir);
+    start_ad_hoc(&mut app, "review-it");
+    app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
+    assert!(fake.prompt_texts().is_empty());
+    app
+}
+
+/// Starts a run of `check-it`, run #2, whose Claude step finds Claude signed out, and waits until
+/// it is held at that step.
+fn start_run_that_finds_claude_signed_out(app: &mut Headless) {
+    start_ad_hoc(app, "check-it");
+    wait_held(
+        app,
+        "Needs sign-in",
+        "Step 'Review' stopped: Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to retry the step.",
+        "Needs sign-in \u{b7} step 2 of 3",
+    );
+}
+
+/// Approves run #1's gate, Check, from the Inbox.
+fn approve_check_in_inbox(app: &mut Headless) {
+    app.press("id:sidebar-inbox-btn").unwrap();
+    press_until(app, "label:Select Check", "id:inbox-approve-review");
+    app.press("id:inbox-approve-review").unwrap();
+}
+
+/// Opens held run #`number` from its Inbox item.
+fn open_held_run_from_inbox(app: &mut Headless, number: u32) {
+    app.press("id:sidebar-inbox-btn").unwrap();
+    press_until(
+        app,
+        &format!("label:/^Select Run #{number} /"),
+        "id:inbox-held-open-run",
+    );
+    app.press("id:inbox-held-open-run").unwrap();
+    app.wait_for_within("id:wf-held-banner", WAIT).unwrap();
+}
+
+/// A step that finds Claude signed out holds its own run at once, but no other run until Claude's
+/// check confirms it (BRUK-125). Here the auth error passes: while the check hasn't answered, a run
+/// waiting at a gate goes on to its Claude step and finishes, and once the check finds Claude signed
+/// in, the run whose step found it offers Retry Step, without signing in, and finishes too.
+#[test]
+fn a_sign_out_the_check_overturns_holds_only_the_run_whose_step_found_it() {
+    let fake = Fake::ready();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("overturned");
+    let mut app = start_run_at_gate(&fake, &db_path, "overturned", &repo_dir);
+
+    // Run #2's turn fails with Claude's auth error once, and the check that starts waits.
+    {
+        let mut state = fake.state();
+        state.passing_auth_errors = 1;
+        state.hold_next_status = true;
+    }
+    start_run_that_finds_claude_signed_out(&mut app);
+    wait_until(&mut app, "checking Claude again", || fake.state().holding);
+    assert!(matches!(
+        saved_check(&db_path),
+        Some(AgentModuleCheck::SignedOut { .. })
+    ));
+
+    // Run #1 isn't held for it: approved, it runs its Claude step and finishes before the check
+    // answers.
+    approve_check_in_inbox(&mut app);
+    app.wait_for_within("Completed 'review-it' (4 steps)", WAIT)
+        .unwrap();
+    assert!(fake.state().holding, "the check hasn't answered yet");
+    assert_eq!(fake.prompt_texts(), ["Review built", "Review built"]);
+
+    // The check finds Claude signed in: run #2 can retry its step, and finishes.
+    fake.state().release_status = true;
+    wait_until(&mut app, "the check answering", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+    open_held_run_from_inbox(&mut app, 2);
+    app.wait_for_within(
+        "Everything this run needs is reachable again. Retry Step runs step 'Review' again, and the steps before it keep their work.",
+        WAIT,
+    )
+    .unwrap();
+    app.press("id:wf-held-retry-step").unwrap();
+    app.wait_for_within("Completed 'check-it' (3 steps)", WAIT)
+        .unwrap();
+    app.wait_for_gone("id:wf-held-banner", WAIT).unwrap();
+    assert_eq!(fake.prompt_texts().len(), 3);
+}
+
+/// A sign-out a step found that Claude's check confirms holds every other run with a Claude step
+/// ahead before its next step (BRUK-125), as signing out on Claude's page does, without the run
+/// reaching Claude. Signed in again, the run goes on from that step, and the run whose step found
+/// it retries its step.
+#[test]
+fn a_sign_out_the_check_confirms_holds_other_runs_before_their_next_step_until_signed_in() {
+    let fake = Fake::ready();
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("confirmed");
+    let mut app = start_run_at_gate(&fake, &db_path, "confirmed", &repo_dir);
+
+    // Signed out in another app: run #2's step finds out, and the check after it finds the same,
+    // as does checking Claude again from its page.
+    let calls = fake.state().status_calls;
+    fake.state().login_gone = true;
+    start_run_that_finds_claude_signed_out(&mut app);
+    wait_until(&mut app, "checking Claude again", || {
+        fake.state().status_calls > calls
+    });
+    check_claude_again(
+        &mut app,
+        "Found Claude 1.2.0, but it isn\u{2019}t signed in.",
+    );
+
+    // Approved, run #1 stops before its Claude step without reaching Claude.
+    approve_check_in_inbox(&mut app);
+    open_held_run_from_inbox(&mut app, 1);
+    wait_held(
+        &mut app,
+        "Needs sign-in",
+        "Stopped before step 'Review': Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to resume.",
+        "Needs sign-in \u{b7} before step 3 of 4",
+    );
+    assert_eq!(fake.prompt_texts(), ["Review built"]);
+    assert_eq!(
+        saved_run(&db_path, 1).status,
+        factory_core::RunExecutionState::NeedsSignIn
+    );
+
+    // Signed in from run #1's banner, it goes on from its Claude step, and run #2 retries its step.
+    app.press("id:wf-held-open-agent").unwrap();
+    app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
+        .unwrap();
+    app.idle(Duration::from_millis(750)).unwrap();
+    app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
+        .unwrap();
+    app.press("id:prefs-claude-module-sign-in-key").unwrap();
+    app.wait_for_within("Signed in to Claude as API key user.", WAIT)
+        .unwrap();
+    app.press_window_close("preferences").unwrap();
+    resume_and_finish(
+        &mut app,
+        "Everything this run needs is reachable again. Resume to go on from step 'Review', or restart it fresh.",
+        "review-it",
+        4,
+    );
+    open_held_run_from_inbox(&mut app, 2);
+    app.wait_for_within(
+        "Everything this run needs is reachable again. Retry Step runs step 'Review' again, and the steps before it keep their work.",
+        WAIT,
+    )
+    .unwrap();
+    app.press("id:wf-held-retry-step").unwrap();
+    app.wait_for_within("Completed 'check-it' (3 steps)", WAIT)
+        .unwrap();
+    assert_eq!(fake.prompt_texts().len(), 3);
 }
 
 /// Stop Run on a held run ends it as stopped, and it leaves the sidebar and the Inbox.

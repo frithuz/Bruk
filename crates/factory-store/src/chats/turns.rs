@@ -722,8 +722,9 @@ pub(crate) fn start_chat_turn(chat_id: String, request: ChatTurnRequest) {
                     })
                 });
                 // The chat's agent turned out to be signed out (BRUK-117): it counts as signed out
-                // at once, which freezes this chat and everything else that needs it, and is
-                // checked again.
+                // at once, which freezes this chat and the others with it and holds back the
+                // workflows that need it, and is checked again. Runs already going stop for it
+                // only once that check confirms it (BRUK-125).
                 if batch
                     .iter()
                     .any(|event| matches!(event, ChatEvent::AgentSignedOut))

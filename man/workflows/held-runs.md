@@ -15,9 +15,12 @@ Bruk reads that the way it freezes a chat (see [Chats](../chats/README.md#frozen
 is **Frozen** when a step's agent isn't added in Settings › Providers, its module is turned off in
 Preferences › Modules or didn't load, or its module no longer lists the step's model, and it
 **Needs sign-in** when the agent's last check found it signed out or not installed (or still
-installing), or a session or turn of the agent has just found it signed out. A run that loses
-access while it's open (running, or waiting at a gate) finishes the step it's on and stops before
-the next one. While Bruk starts its modules at launch, runs wait for them rather than stopping.
+installing). A session or turn that has just found the agent signed out stops other runs only once
+the check it starts says so too (see
+[Runs whose agent turns out to be signed out](#runs-whose-agent-turns-out-to-be-signed-out)). A
+run that loses access while it's open (running, or waiting at a gate) finishes the step it's on and
+stops before the next one. While Bruk starts its modules at launch, runs wait for them rather than
+stopping.
 
 A held run keeps its finished steps, their outputs and its worktree, saved with its record in
 `bruk.db`, so it is still there after Bruk restarts, and its work queue item stays in progress.
@@ -58,13 +61,18 @@ held. The step shows as Needs sign-in with what it used and what the agent said,
 its finished steps, their outputs, its worktree and what it has spent. Its Inbox item ("Run #12
 needs sign-in") opens it.
 
-Bruk counts the agent as signed out at once and checks it again, so everything else that needs it
-follows without waiting: its chats freeze, other runs that could still reach a step that uses it
-stop before their next step, whatever kind it is, workflows with a step that uses it are held
-back, and intake passes over their issues. While the agent is signed out, the run offers only its
-page in Settings › Providers and **Stop Run**. Once it's signed in again (or its check no longer
-finds it signed out), **Retry Step** runs the step again, as the same step of the run view and with
-what the steps before it gave. Restart Fresh isn't offered.
+Bruk counts the agent as signed out at once and checks it again, so its chats freeze, workflows
+with a step that uses it are held back, and intake passes over their issues, without waiting for
+the check. Other runs that could still reach a step that uses it keep going until the check
+answers: once it finds the agent signed out too, they stop before their next step, whatever kind it
+is, and one that reaches a step of the agent before that and finds it signed out itself is held at
+that step the same way. If the check finds the agent signed in after all (its sign-in error
+passed), its chats and workflows go on by themselves, and no other run has stopped for it.
+
+While the agent is signed out, the run offers only its page in Settings › Providers and **Stop
+Run**. Once it's signed in again (or its check no longer finds it signed out), **Retry Step** runs
+the step again, as the same step of the run view and with what the steps before it gave. Restart
+Fresh isn't offered.
 
 Only the agent's own sign-in error counts (ACP's authentication error, or what its module knows to
 be one), never wording: an MCP server's error that says "please sign in" fails the step as any
@@ -92,9 +100,11 @@ run. Restart Fresh isn't offered.
 ## Held-back workflows
 
 A workflow with a step that a run of it would be held for, read the same way, starts no new run
-at all, however the run would start. The Workflows page marks it **Frozen** or **Needs sign-in**,
-and its inspector, like the workflow editor, names the step and what to fix, with what gives it
-back (adding the agent, Open Modules, or the agent's page). **Ad-hoc Run** is unavailable on the
+at all, however the run would start, and neither does one with a step whose agent a session or
+turn has just found signed out, before the check that starts has answered. The Workflows page
+marks it **Frozen** or **Needs sign-in**, and its inspector, like the workflow editor, names the
+step and what to fix, with what gives it back (adding the agent, Open Modules, or the agent's
+page). **Ad-hoc Run** is unavailable on the
 Workflows page and in the editor until it can run, and a run started any other way (Restart Fresh,
 or an ad-hoc run from the Work Queue) is refused, saying why. Work queue issues routed to it stay
 in Ready for agents, marked as held back: **Start Now** is unavailable and the issue's inspector
