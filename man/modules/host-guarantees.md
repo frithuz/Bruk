@@ -74,7 +74,8 @@ modules from outside Bruk:
   server the agent or step names that a deny rule in the agent's tool lists kept out, naming the
   rule. A session Bruk gives tools of its own (subagents' start and wait tools) gets Bruk's own MCP
   server (see [Bruk's own MCP server](agent-providers/sessions.md#bruks-own-mcp-server)), or starts
-  without those tools, with a warning, when the agent can't start stdio servers. Model, effort and other
+  without those tools, with a warning that subagents aren't available, when the agent can't start
+  stdio servers or Bruk has no relay to give it. Model, effort and other
   options a step or chat doesn't set come from the agent's settings page, project values over global
   ones. An effort the page's `reasoning_effort` choice doesn't offer moves to the nearest level it
   does, with a warning. Stop calls `AgentSession::cancel`, and if the turn hasn't ended after a

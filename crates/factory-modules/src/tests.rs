@@ -250,12 +250,20 @@ struct Fixture {
 }
 
 fn host_with(agent: FakeAgent) -> Fixture {
+    host_configured(agent, |config| config)
+}
+
+/// [`host_with`], with the host's configuration changed by `configure`.
+fn host_configured(
+    agent: FakeAgent,
+    configure: impl FnOnce(ModuleHostConfig) -> ModuleHostConfig,
+) -> Fixture {
     let home = tempfile::tempdir().unwrap();
     let module = FakeModule::new("bruk.fake", agent);
     let agent = Arc::clone(&module.agents[0]);
     let shutdowns = Arc::clone(&module.shutdowns);
     let host = ModuleHost::start(
-        ModuleHostConfig::new(home.path().join("modules")),
+        configure(ModuleHostConfig::new(home.path().join("modules"))),
         vec![Arc::new(module)],
     );
     assert!(host.failures().is_empty(), "{:?}", host.failures());
@@ -2478,4 +2486,68 @@ fn calls_of_bruks_own_tools_dont_keep_a_quiet_turn_going() {
     assert_eq!(outcome.stop_reason, StopReason::EndTurn);
     assert_eq!(session.went_quiet(), None);
     assert_eq!(cancels.load(Ordering::SeqCst), 1);
+}
+
+/// A session given Bruk's tools that can't have them opens without them, saying subagents aren't
+/// available: on a host without a relay (a build whose binary wouldn't answer as one), and on an
+/// agent that can't start stdio MCP servers.
+#[test]
+fn a_session_that_cant_have_bruks_tools_opens_without_them_and_says_so() {
+    let script: Arc<Script> =
+        Arc::new(|_turn: &Turn<'_>| Ok(PromptOutcome::new(StopReason::EndTurn)));
+    let tools = || {
+        let handler = |_: &BrukToolCall, _: &CancelToken| Ok("Started.".to_owned());
+        BrukTools::new(Arc::new(handler))
+            .with_tool(BrukTool::new("delegate_to_helper", "Starts Helper."))
+    };
+    let warnings = |events: &Mutex<Vec<AgentEvent>>| -> Vec<String> {
+        lock(events)
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Warning { message } if message.contains("subagents") => {
+                    Some(message.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    let no_relay = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new().with_mcp_stdio(true),
+        Arc::clone(&script),
+    ));
+    let (session, events) = open(
+        &no_relay,
+        request(&no_relay, SandboxMode::WorkspaceWrite).with_bruk_tools(tools()),
+    );
+    assert_eq!(session.bruk_mcp_socket(), None);
+    assert_eq!(lock(&no_relay.agent.starts)[0].bruk_mcp_server, None);
+    assert_eq!(
+        warnings(&events),
+        [
+            "This build of Bruk can't give agents its own tools, so this session starts without them: subagents aren't available in it."
+        ]
+    );
+    let outcome = session
+        .prompt(PromptRequest::text("go"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+
+    let no_stdio = host_configured(
+        FakeAgent::new("fake", AgentCapabilities::new(), script),
+        |config| config.with_mcp_relay(McpRelay::new("/bin/relay", ["--relay"])),
+    );
+    let (session, events) = open(
+        &no_stdio,
+        request(&no_stdio, SandboxMode::WorkspaceWrite).with_bruk_tools(tools()),
+    );
+    assert_eq!(session.bruk_mcp_socket(), None);
+    assert_eq!(lock(&no_stdio.agent.starts)[0].bruk_mcp_server, None);
+    assert_eq!(
+        warnings(&events),
+        [
+            "Fake can't start stdio MCP servers, so this session starts without Bruk's own tools: subagents aren't available in it."
+        ]
+    );
 }

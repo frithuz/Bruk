@@ -1016,18 +1016,33 @@ fn servers_whose_tools_agents_would_take_for_bruks_are_left_out_too() {
     );
 }
 
+/// A build that can't give agents a relay never gives them one that would start the app: its
+/// sessions start without Bruk's tools, saying subagents aren't available, as they do on an agent
+/// that can't start stdio servers.
 #[test]
-fn a_host_without_a_relay_opens_no_session_with_bruks_tools() {
-    let f = fixture_with(Agent::Claude, false, |fake| fake);
-    let error = f
-        .host
-        .open_session(
-            f.request(SandboxMode::WorkspaceWrite),
-            Arc::new(|_event: AgentEvent| {}),
-            &CancelToken::new(),
-        )
-        .err()
-        .unwrap();
-    assert!(error.to_string().contains("relay"), "{error}");
-    assert!(f.fake.received("session/new").is_empty());
+fn a_host_without_a_relay_opens_sessions_without_bruks_tools_and_says_so() {
+    for agent in AGENTS {
+        let f = fixture_with(agent, false, |fake| fake);
+        let (session, events) = f.open(f.request(SandboxMode::WorkspaceWrite));
+        assert_eq!(session.bruk_mcp_socket(), None, "{agent:?}");
+        assert!(
+            f.fake
+                .mcp_servers(session.session_id())
+                .iter()
+                .all(|server| server.name() != "bruk"),
+            "{agent:?}"
+        );
+        let warnings: Vec<String> = lock(&events)
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Warning { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            warnings.iter().any(|warning| warning
+                == "This build of Bruk can't give agents its own tools, so this session starts without them: subagents aren't available in it."),
+            "{agent:?}: {warnings:?}"
+        );
+    }
 }

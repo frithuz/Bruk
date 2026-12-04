@@ -83,8 +83,10 @@ pub(crate) fn start_module_host() {
             if let Some(path) = tool_path {
                 config = config.with_tool_path(path);
             }
-            // Agents reach Bruk's own MCP server through this binary in helper mode (the
-            // desktop app's `main` runs it first), for the tools Bruk gives sessions.
+            // Agents reach Bruk's own MCP server through this binary in helper mode, for the
+            // tools Bruk gives sessions: once its entry point has looked for the relay's flag
+            // (`factory-desktop`'s `main`, or `factory-app`'s native module in the builds nsh
+            // makes). Without a relay, those sessions start without Bruk's tools and say so.
             match factory_modules::McpRelay::current_exe() {
                 Ok(relay) => config = config.with_mcp_relay(relay),
                 Err(err) => {

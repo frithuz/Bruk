@@ -985,6 +985,7 @@ dependencies = [
  "factory-github",
  "factory-logging",
  "factory-module-api",
+ "factory-modules",
  "factory-storage",
  "factory-store",
  "factory-types",

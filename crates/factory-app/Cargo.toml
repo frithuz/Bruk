@@ -22,6 +22,9 @@ factory-fonts.workspace = true
 factory-github.workspace = true
 factory-logging.workspace = true
 factory-module-api.workspace = true
+# Its native module runs the relay to Bruk's own MCP server when an agent starts the packaged app
+# in helper mode.
+factory-modules.workspace = true
 factory-storage.workspace = true
 factory-store.workspace = true
 factory-types.workspace = true

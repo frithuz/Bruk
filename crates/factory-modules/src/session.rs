@@ -254,7 +254,9 @@ impl SessionRequest {
     /// server (see [`crate::bruk_mcp`]): served on a socket of the session's own while it's
     /// open, never asking anyone about their calls, and outside the agent's tool lists and the
     /// step's `mcp:` list. The host needs an [`McpRelay`](crate::McpRelay) for it
-    /// ([`ModuleHostConfig::with_mcp_relay`](crate::ModuleHostConfig::with_mcp_relay)).
+    /// ([`ModuleHostConfig::with_mcp_relay`](crate::ModuleHostConfig::with_mcp_relay)), and the
+    /// agent has to start stdio MCP servers: otherwise the session opens without them, with a
+    /// warning that subagents aren't available.
     #[must_use]
     pub fn with_bruk_tools(mut self, tools: BrukTools) -> Self {
         self.bruk_tools = Some(tools);
@@ -1554,13 +1556,22 @@ impl ModuleHost {
             ));
         }
 
-        // Bruk's own MCP server, when the session is given tools of Bruk's.
+        // Bruk's own MCP server, when the session is given tools of Bruk's. A session that can't
+        // have it starts without it: subagents are all it serves.
         let bruk_mcp = match &request.bruk_tools {
             Some(_) if !capabilities.supports_mcp_stdio => {
                 warnings.push(format!(
-                    "{} can't start stdio MCP servers, so this session starts without Bruk's own tools.",
+                    "{} can't start stdio MCP servers, so this session starts without Bruk's own tools: subagents aren't available in it.",
                     descriptor.name
                 ));
+                None
+            }
+            Some(_) if !self.shared.bruk_mcp.has_relay() => {
+                log::warn!(target: "bruk::modules", "{label} bruk_mcp.no_relay");
+                warnings.push(
+                    "This build of Bruk can't give agents its own tools, so this session starts without them: subagents aren't available in it."
+                        .to_owned(),
+                );
                 None
             }
             Some(tools) => Some(

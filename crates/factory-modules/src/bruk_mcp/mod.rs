@@ -11,7 +11,11 @@
 //! - **The helper.** The agent starts a small relay as a stdio MCP server
 //!   ([`McpRelay`]: Bruk's own binary in helper mode), with the socket's path in its arguments and
 //!   the token in its environment (`BRUK_MCP_TOKEN`), never its arguments. It sends the token,
-//!   then relays MCP messages both ways until its stdin closes or the app closes the socket.
+//!   then relays MCP messages both ways until its stdin closes or the app closes the socket. The
+//!   app gives agents its own binary only once it knows the binary answers as the relay
+//!   ([`McpRelay::current_exe`]), never one that would start the app. A host without a relay, or
+//!   an agent that can't start stdio servers, opens the session without Bruk's tools, with a
+//!   warning that subagents aren't available.
 //! - **The token** is a secret: the session's redactor removes it from events, errors and the
 //!   log, and it's never written to a file. It's in the relay's environment, though, which the
 //!   user's other processes can read (`ps -E`). What keeps such a process out is that the relay

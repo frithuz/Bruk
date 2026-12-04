@@ -25,6 +25,19 @@ pub fn without_builtin_modules() {
     }
 }
 
+/// Looks for the relay's flag once, as the app's native module does first thing in the `main`
+/// that `nsh` generates, so the module host gives agents this binary as the relay to Bruk's own
+/// MCP server, as in the packaged app; the fake agents connect to the socket themselves. Not the
+/// whole native module: the rest of it turns on the system log for the process (`boot_log`),
+/// which headless tests keep off, and which slows every log call in every test running beside
+/// it. `factory-app`'s own tests check that the native module looks for the flag.
+pub fn look_for_relay_flag() {
+    static LOOKED: Once = Once::new();
+    LOOKED.call_once(|| {
+        let _ = factory_modules::McpRelay::run_if_asked();
+    });
+}
+
 pub fn start_with_db(db_path: PathBuf) -> Headless {
     start_with_db_and_path_env(db_path, OsString::new())
 }
@@ -45,6 +58,7 @@ pub fn start_with_db_watching_panics(db_path: PathBuf) -> (Headless, EnginePanic
 
 fn db_config(db_path: PathBuf, path_env: OsString) -> EngineConfig {
     without_builtin_modules();
+    look_for_relay_flag();
     let mut config = EngineConfig::new(factory_app::root_with_db_path_and_path_env(
         db_path, path_env,
     ));
@@ -140,6 +154,7 @@ pub fn enable_demo_mode_in_db(db_path: &std::path::Path) {
 /// (`gh`, agent CLIs) comes from this machine.
 pub fn start_with_demo_db(db_path: PathBuf) -> Headless {
     without_builtin_modules();
+    look_for_relay_flag();
     enable_demo_mode_in_db(&db_path);
     let mut config = EngineConfig::new(factory_app::root_with_db_path_and_path_env(
         db_path,
@@ -155,6 +170,7 @@ pub fn start_with_demo_db(db_path: PathBuf) -> Headless {
 /// Starts the app with its menu bar popover open, on `db_path`.
 pub fn start_menubar_popover(db_path: PathBuf) -> Headless {
     without_builtin_modules();
+    look_for_relay_flag();
     let mut config = EngineConfig::new(factory_app::root_with_db_path_and_menubar_popover(db_path));
     config.environment.os = Os::MacOs;
     config.viewport = Size::new(px(1360.0), px(920.0));
@@ -187,6 +203,7 @@ pub fn isolated_home_environment(temp: &std::path::Path) -> factory_core::HomeEn
 
 pub fn start_with_home_environment(environment: factory_core::HomeEnvironment) -> Headless {
     without_builtin_modules();
+    look_for_relay_flag();
     let mut config = EngineConfig::new(factory_app::root_with_home_environment(
         environment,
         OsString::new(),

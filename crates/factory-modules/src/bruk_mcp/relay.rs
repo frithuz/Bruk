@@ -7,7 +7,10 @@ use std::{
     io::{self, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
 };
 
@@ -15,6 +18,11 @@ use factory_module_api::agent::BRUK_MCP_TOKEN_ENV;
 
 /// The argument that starts Bruk's own binary as the relay: `<app> --bruk-mcp-relay <socket>`.
 pub const MCP_RELAY_FLAG: &str = "--bruk-mcp-relay";
+
+/// Whether this process has looked for [`MCP_RELAY_FLAG`] ([`McpRelay::run_if_asked`]), as every
+/// entry point of the app does before anything else: its binary, started with the flag, runs the
+/// relay rather than the app.
+static LOOKED_FOR_FLAG: AtomicBool = AtomicBool::new(false);
 
 /// How agents start the relay: a program, and the arguments that go before the socket's path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,8 +44,17 @@ impl McpRelay {
     }
 
     /// The running binary in helper mode (`<binary> --bruk-mcp-relay <socket>`): what the app
-    /// gives agents, since its `main` starts with [`McpRelay::run_if_asked`].
+    /// gives agents. Only once this process has called [`McpRelay::run_if_asked`], which the app's
+    /// entry points do first thing (`factory-desktop`'s `main`, and `factory-app`'s native
+    /// module in the builds `nsh` makes), so that the binary is known to answer as the relay. An
+    /// error otherwise: started with the flag, a binary that never looks for it would open a second
+    /// Bruk instead.
     pub fn current_exe() -> io::Result<Self> {
+        if !LOOKED_FOR_FLAG.load(Ordering::SeqCst) {
+            return Err(io::Error::other(format!(
+                "this binary doesn't look for {MCP_RELAY_FLAG} before it starts, so it can't be the relay"
+            )));
+        }
         Ok(Self::new(std::env::current_exe()?, [MCP_RELAY_FLAG]))
     }
 
@@ -54,8 +71,11 @@ impl McpRelay {
 
     /// Runs the relay when this process was started in helper mode (`<binary> --bruk-mcp-relay
     /// <socket>`), and returns its exit code. `None` otherwise: start the app as usual. Call it
-    /// first thing in `main`.
+    /// first thing in `main`, or wherever the binary's code starts, before anything reads the
+    /// arguments, stdin or stdout. Once it has been called, [`McpRelay::current_exe`] gives this
+    /// binary as the relay.
     pub fn run_if_asked() -> Option<i32> {
+        LOOKED_FOR_FLAG.store(true, Ordering::SeqCst);
         let mut args = std::env::args_os().skip(1);
         if args.next()? != MCP_RELAY_FLAG {
             return None;

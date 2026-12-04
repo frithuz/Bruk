@@ -66,6 +66,11 @@ impl BrukMcpHost {
         }
     }
 
+    /// Whether agents can be given the server: the host knows how they start the relay.
+    pub(crate) fn has_relay(&self) -> bool {
+        self.relay.is_some()
+    }
+
     /// Starts serving `tools` to one session: a socket of its own, with a token of its own.
     /// `label` names the session in the log.
     pub(crate) fn open(&self, tools: BrukTools, label: &str) -> Result<BrukMcpEndpoint, String> {

@@ -97,7 +97,11 @@ yourself, and never put it on a command line or in a file. The socket serves one
 the token at a time, so have the agent start the relay once per session; one started again after
 the first has ended connects as usual. It isn't in `mcp_servers`, and a server of the project's
 with that name, or one whose tools Claude would name `mcp__bruk__…` too (`bruk__db`, `bruk_`;
-`mcp_server_name_reads_as`), is left out of the session, with a warning.
+`mcp_server_name_reads_as`), is left out of the session, with a warning. The relay is Bruk's own
+app, started in helper mode (`Bruk --bruk-mcp-relay <socket>`), so it opens no window. A session
+whose agent can't start stdio servers (`supports_mcp_stdio`), or that Bruk has no relay for, gets
+no `bruk_mcp_server` and opens without Bruk's tools, with a warning that subagents aren't
+available.
 
 Give it to the agent on every open (`session/new`, `session/load` and `session/resume`) the way the
 agent takes it, and keep the agent from asking about its calls where it can be told, since nobody

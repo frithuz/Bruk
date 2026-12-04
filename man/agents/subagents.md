@@ -31,6 +31,12 @@ say, and nobody is asked about their calls. A deny rule that would cover them (`
 `mcp__*` for every server) doesn't apply to them, and Validate warns about it; `mcp__*` still
 keeps the agent from the project's servers.
 
+The agent starts that server itself, as a copy of Bruk run as a small relay to the Bruk you're
+using, which opens no window. When Bruk can't give the agent these tools, because the agent can't
+start such a server or this build of Bruk can't serve them, the step or chat still starts, without
+them: the agent can't hand out work, and the step's transcript or the chat says that subagents
+aren't available.
+
 ## What a subagent works with
 
 - **The agent and working directory of its step or chat:** the run's worktree, the chat's

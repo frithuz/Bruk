@@ -130,6 +130,9 @@ struct OpenedSession {
     resumed: Option<String>,
     model: Option<String>,
     reasoning_effort: Option<String>,
+    /// How it was told to start the relay to Bruk's own MCP server, when it was given its tools:
+    /// the program and its arguments.
+    bruk_relay: Option<(String, Vec<String>)>,
 }
 
 type Script = Arc<dyn Fn(&Turn<'_>) -> PromptOutcome + Send + Sync>;
@@ -612,6 +615,14 @@ impl AgentProvider for FakeAgent {
             resumed: request.resume_session_id.clone(),
             model: request.model.clone(),
             reasoning_effort: request.reasoning_effort.clone(),
+            bruk_relay: request.bruk_mcp_server.as_ref().and_then(|server| {
+                match &server.transport {
+                    McpServerTransport::Stdio { command, args, .. } => {
+                        Some((command.clone(), args.clone()))
+                    }
+                    _ => None,
+                }
+            }),
         });
         Ok(Arc::new(FakeChatSession {
             fake: self.0.clone(),
@@ -5105,6 +5116,20 @@ fn a_steps_subagents_show_in_its_transcript_inspector_inbox_and_run_history() {
             fake.state().bruk_answer,
             Some(PermissionDecision::selected("once"))
         );
+        // Lead was told to start this binary in helper mode, which looked for the relay's flag as
+        // the app's native module does, as the packaged app tells agents to start its own; its
+        // children got no relay.
+        let relays: Vec<(String, Vec<String>)> = fake
+            .state()
+            .sessions
+            .iter()
+            .filter_map(|session| session.bruk_relay.clone())
+            .collect();
+        assert_eq!(relays.len(), 1, "{relays:?}");
+        let (program, args) = &relays[0];
+        assert_eq!(Path::new(program), std::env::current_exe().unwrap());
+        assert_eq!(args.len(), 2, "{args:?}");
+        assert_eq!(args[0], "--bruk-mcp-relay");
         app.press("role:button[Subagent Helper (helper-1)]")
             .unwrap();
         app.wait_for("Looked at src/lib.rs.").unwrap();

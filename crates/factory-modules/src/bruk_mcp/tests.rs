@@ -15,7 +15,7 @@ use factory_module_api::{
 use serde_json::{Value, json};
 
 use super::{
-    BrukMcpHost, BrukTool, BrukToolCall, BrukTools, McpRelay,
+    BrukMcpHost, BrukTool, BrukToolCall, BrukTools, MCP_RELAY_FLAG, McpRelay,
     server::{MAX_UNAUTHENTICATED, SUPPORTED_PROTOCOLS},
 };
 use crate::lock;
@@ -384,6 +384,21 @@ fn closing_removes_the_socket_ends_connections_and_cancels_calls() {
         "wait"
     );
     assert!(UnixStream::connect(&socket).is_err());
+}
+
+/// The only test in this binary that looks for the relay's flag, so that nothing has before it.
+#[test]
+fn the_running_binary_is_the_relay_only_once_it_has_looked_for_the_flag() {
+    // Started with the flag, a binary that never looks for it would start whatever it starts.
+    let error = McpRelay::current_exe().unwrap_err();
+    assert!(error.to_string().contains(MCP_RELAY_FLAG), "{error}");
+    // Looking for it first thing, as the app's entry points do, and not finding it: this test
+    // binary wasn't started as the relay.
+    assert_eq!(McpRelay::run_if_asked(), None);
+    assert_eq!(
+        McpRelay::current_exe().unwrap(),
+        McpRelay::new(std::env::current_exe().unwrap(), [MCP_RELAY_FLAG])
+    );
 }
 
 #[test]

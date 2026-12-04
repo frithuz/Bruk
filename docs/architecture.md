@@ -46,12 +46,24 @@ as soon as the agent starts it, so a process that reads the token after that is 
 relay runs. Before the relay connects, or after its connection drops and before the agent starts
 it again, a process with the token could get in, and start subagents in that session, in its mode
 and on its budget. A socket keeps a few connections at most waiting for the token, 10 s each, and
-closes the rest as they come. The relay is the app's own binary in helper mode
-(`factory-desktop`'s `main` checks for it before starting the app), so nothing more ships; tests
-use the same relay built as `factory-modules`' `bruk-mcp-relay`. The host answers every permission
-request for the server itself, and each agent's module gives it the server the way the agent takes
-it (`factory_acp::bruk_mcp`). The measurements behind these choices are in BRUK-109's spike
-document.
+closes the rest as they come.
+
+The relay is the app's own binary in helper mode, `<binary> --bruk-mcp-relay <socket>`, so nothing
+more ships. Every build looks for that flag (`McpRelay::run_if_asked`) before it starts the app:
+under `cargo run` in `factory-desktop`'s `main`, and under `nsh run` and in the app `nsh package`
+builds in `factory-app`'s native module, which the `main` nsh generates calls before it starts the
+app and which is the only code of Bruk's that runs before then. The host gives agents the running
+binary as the relay only once that check has run in its process (`McpRelay::current_exe`), so a
+build whose entry point doesn't look for the flag never has agents open a second Bruk. Without a
+relay, a session given Bruk's tools starts without them, with a warning that subagents aren't
+available, as it does on an agent that can't start stdio servers. The release workflow checks
+that the packaged binary answers the flag as the relay (`scripts/check-mcp-relay.sh`). Tests give
+agents the same relay built as an executable of its own (`factory-modules`' `bruk-mcp-relay`, and
+the runner's and chat's copies), and the app flows' fake agents connect to the socket themselves.
+
+The host answers every permission request for the server itself, and each agent's module gives it
+the server the way the agent takes it (`factory_acp::bruk_mcp`). The measurements behind these
+choices are in BRUK-109's spike document.
 
 ## Subagents
 

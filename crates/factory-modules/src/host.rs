@@ -136,7 +136,8 @@ impl ModuleHostConfig {
 
     /// How agents start the relay to Bruk's own MCP server, for sessions given tools of Bruk's
     /// ([`SessionRequest::with_bruk_tools`](crate::SessionRequest::with_bruk_tools)): the app
-    /// passes [`McpRelay::current_exe`]. Without one, such a session doesn't open.
+    /// passes [`McpRelay::current_exe`] when its binary answers as one. Without one, such a session
+    /// opens without them, with a warning that subagents aren't available.
     #[must_use]
     pub fn with_mcp_relay(mut self, relay: McpRelay) -> Self {
         self.mcp_relay = Some(relay);

@@ -30,7 +30,9 @@ agent's edit to the file in its worktree applies from the next step or turn.
 tools of [subagents](subagents.md). So are names whose tools agents would take for its tools:
 names that start with `bruk__` (`bruk__db`), and `bruk_`. A server with one of these names in
 the file is left out of every step and chat, even one that names it, and the step's transcript or
-the chat says to rename it.
+the chat says to rename it. The agent starts Bruk's own server as a stdio server: Bruk's own app,
+run as a small relay to the Bruk you're using, which opens no window and ends with the step's or
+chat's session (`ps` shows it as `Bruk --bruk-mcp-relay`).
 
 **Secrets.** Bruk fills `${VAR}` (or `${VAR:-default}`) from the agent's environment and
 nothing else: the project's variables and its "Agent and steps" secrets (Project Settings ›

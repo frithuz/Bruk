@@ -18,8 +18,16 @@ use nsh_base::theme;
 use nsh_core::{element::Root, prelude::*};
 
 /// Registers this crate's Native Shell UI set (`nsh.json` `"rust"`).
+///
+/// The `main` that `nsh` generates for `nsh run` and `nsh package` calls it before it starts the
+/// app, and does nothing else of Bruk's, so it first checks whether an agent started this binary
+/// as the relay to Bruk's own MCP server, and relays instead of starting the app when it did.
+/// `factory-desktop`'s `main` (`cargo run`) checks the same way before it starts the app.
 #[native_module("software-factory/native")]
 fn native(registry: &mut Registry) {
+    if let Some(code) = factory_modules::McpRelay::run_if_asked() {
+        std::process::exit(code);
+    }
     boot_log::init_with_metadata(
         "nsh_native_module",
         factory_types::BRUK_APP_VERSION,
@@ -233,6 +241,20 @@ mod tests {
     use nsh_core::element::AssetKind;
 
     use super::*;
+
+    /// The builds `nsh` makes start in the native module, so it's where the binary has to look for
+    /// the relay's flag for the module host to give agents the binary as the relay.
+    #[test]
+    fn the_native_module_makes_this_binary_the_relay_agents_are_given() {
+        let _ = registry();
+        assert_eq!(
+            factory_modules::McpRelay::current_exe().unwrap(),
+            factory_modules::McpRelay::new(
+                std::env::current_exe().unwrap(),
+                [factory_modules::bruk_mcp::MCP_RELAY_FLAG]
+            )
+        );
+    }
 
     #[test]
     fn native_module_registry_bundles_all_embedded_fonts() {
