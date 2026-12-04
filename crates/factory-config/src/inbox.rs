@@ -176,6 +176,16 @@ pub enum AttentionRequestBody {
     RunHeld(RunHeldDetail),
     /// What a module posted for people to fix (BRUK-143).
     ModuleNotice(ModuleNoticeDetail),
+    /// Bruk turned a project's Start matching work automatically off after its runs failed in a
+    /// row (BRUK-153).
+    AutoStartOff(AutoStartOffDetail),
+}
+
+/// The runs whose failing in a row turned a project's automatic starting off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoStartOffDetail {
+    /// The runs, the latest last, each with its error.
+    pub failed_runs: Vec<crate::project_settings::FailedRun>,
 }
 
 /// A notification a module posted with `with_inbox_setup(true)`, as the module host keeps it:
@@ -274,12 +284,15 @@ pub struct AttentionRequest {
 }
 
 impl AttentionRequest {
-    /// The agent whose badge the Inbox detail view shows, or `None` for an item about every agent
-    /// the user has, such as the one about the agents moving to their modules, and for one a
-    /// module posted, which shows the module's badge instead ([`Self::badge_module`]).
+    /// The agent whose badge the Inbox detail view shows, or `None` for an item about no agent in
+    /// particular: about every agent the user has, such as the one about the agents moving to
+    /// their modules, or about a project's automatic starting, and for one a module posted, which
+    /// shows the module's badge instead ([`Self::badge_module`]).
     pub fn badge_agent(&self) -> Option<&AgentProviderId> {
         match self.body {
-            AttentionRequestBody::AgentsMoved(_) | AttentionRequestBody::ModuleNotice(_) => None,
+            AttentionRequestBody::AgentsMoved(_)
+            | AttentionRequestBody::ModuleNotice(_)
+            | AttentionRequestBody::AutoStartOff(_) => None,
             _ => Some(&self.agent),
         }
     }
@@ -372,6 +385,7 @@ impl AttentionRequest {
                 }
                 AttentionRequestBody::AgentsMoved(_) => "Open Settings",
                 AttentionRequestBody::RunHeld(_) => "Open Run",
+                AttentionRequestBody::AutoStartOff(_) => "Turn Back On",
                 AttentionRequestBody::ModuleNotice(detail) => detail
                     .notification
                     .action

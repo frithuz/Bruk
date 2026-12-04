@@ -736,6 +736,9 @@ fn pending_detail_surface(req: &AttentionRequest) -> impl IntoElement {
         AttentionRequestBody::ModuleNotice(detail) => {
             body = body.child(module_notice_detail_section(detail));
         }
+        AttentionRequestBody::AutoStartOff(detail) => {
+            body = body.child(auto_start_off_detail_section(detail));
+        }
     }
 
     let mut pane = view()
@@ -1856,6 +1859,90 @@ fn run_held_detail_section(detail: &factory_config::RunHeldDetail) -> impl IntoE
         )
         .child(
             text("It goes on from where it stopped once you resume it, with its finished steps and worktree as they were.")
+                .text_size(px(12.0))
+                .text_color(palette::text_muted()),
+        )
+        .child(actions)
+}
+
+/// Bruk turned a project's automatic starting off after runs failed in a row (BRUK-153): each run
+/// with its error, Turn Back On and Dismiss.
+fn auto_start_off_detail_section(detail: &factory_config::AutoStartOffDetail) -> impl IntoElement {
+    let mut runs = view().test_id("inbox-auto-start-off").gap(px(8.0));
+    for run in &detail.failed_runs {
+        runs = runs.child(
+            view()
+                .px(px(11.0))
+                .py(px(8.0))
+                .rounded(px(7.0))
+                .bg(palette::subtle_surface_bg())
+                .gap(px(4.0))
+                .child(
+                    text(format!(
+                        "Run #{} \u{b7} {}",
+                        run.run_number, run.workflow_name
+                    ))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::destructive_text()),
+                )
+                .child(
+                    text(run.error.clone())
+                        .selectable(true)
+                        .text_size(px(12.0))
+                        .text_color(palette::text_secondary()),
+                ),
+        );
+    }
+    let actions = view()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            button()
+                .test_id("inbox-auto-start-on")
+                .accessibility_label("Turn Back On")
+                .on_press(store::inbox_fix_setup_item)
+                .h(px(34.0))
+                .px(px(16.0))
+                .rounded(px(8.0))
+                .bg(palette::nav_active_bg())
+                .items_center()
+                .justify_center()
+                .active(|s| s.opacity(0.85))
+                .child(
+                    text("Turn Back On")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::nav_active_fg()),
+                ),
+        )
+        .child(
+            button()
+                .test_id("inbox-auto-start-dismiss")
+                .accessibility_label("Dismiss")
+                .on_press(store::inbox_dismiss_setup_item)
+                .h(px(34.0))
+                .px(px(16.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(palette::border_color())
+                .bg(palette::control_bg())
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(palette::subtle_surface_bg()))
+                .child(
+                    text("Dismiss")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_primary()),
+                ),
+        );
+    view()
+        .gap(px(14.0))
+        .child(runs)
+        .child(
+            text("Turned back on, here or in Project Settings \u{203a} Issues & intake, it starts queued issues again at the next check or when a run ends. Dismissed, it stays off.")
                 .text_size(px(12.0))
                 .text_color(palette::text_muted()),
         )

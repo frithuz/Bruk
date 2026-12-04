@@ -1,6 +1,7 @@
 //! The work queue: each project's issues, the workflows they go to, and starting, reviewing,
 //! stopping and requeueing them.
 
+pub(crate) mod auto_start;
 pub(crate) mod checks;
 pub(crate) mod source;
 

@@ -19,10 +19,10 @@ pub use bruk_home::{
 };
 pub use inbox::{
     AgentsMovedDetail, AlwaysAllowScope, AnsweredInboxItem, AttentionRequest, AttentionRequestBody,
-    AttentionRequestKind, InboxFilter, InboxState, LoopAttemptSummary, LoopExhaustedDetail,
-    McpProblemDetail, ModuleNoticeDetail, PermissionDetail, PermissionRiskTag, QuestionDetail,
-    QuestionOption, ReviewDetail, ReviewFileStat, RunHeldDetail, SecretProblemDetail,
-    WaitingRulesConfig,
+    AttentionRequestKind, AutoStartOffDetail, InboxFilter, InboxState, LoopAttemptSummary,
+    LoopExhaustedDetail, McpProblemDetail, ModuleNoticeDetail, PermissionDetail, PermissionRiskTag,
+    QuestionDetail, QuestionOption, ReviewDetail, ReviewFileStat, RunHeldDetail,
+    SecretProblemDetail, WaitingRulesConfig,
 };
 pub use preferences::{
     AdvancedSettings, AgentAccount, AgentModuleCheck, AgentModuleSettings, AppPreferences,
@@ -32,10 +32,11 @@ pub use preferences::{
     detected_ssh_auth_sock, format_dollars_cents, format_whole_or_cents,
 };
 pub use project_settings::{
-    DEFAULT_ISSUE_CHECK_MINUTES, DEFAULT_STEP_TIMEOUT_MINUTES, IssueSourceAuthMode,
-    IssueSourceKind, MAX_ISSUE_CHECK_MINUTES, MAX_STEP_TIMEOUT_MINUTES, MIN_ISSUE_CHECK_MINUTES,
-    MIN_STEP_TIMEOUT_MINUTES, ProjectEnvVar, ProjectIntakeRule, ProjectSandboxMode,
-    ProjectSettings, ProjectSettingsError, ProjectSettingsTab, ProjectWorkflowSetting,
+    DEFAULT_ISSUE_CHECK_MINUTES, DEFAULT_STEP_TIMEOUT_MINUTES, FAILED_RUNS_BEFORE_AUTO_START_OFF,
+    FailedRun, IssueSourceAuthMode, IssueSourceKind, MAX_ISSUE_CHECK_MINUTES,
+    MAX_STEP_TIMEOUT_MINUTES, MIN_ISSUE_CHECK_MINUTES, MIN_STEP_TIMEOUT_MINUTES, ProjectEnvVar,
+    ProjectIntakeRule, ProjectSandboxMode, ProjectSettings, ProjectSettingsError,
+    ProjectSettingsTab, ProjectWorkflowSetting,
 };
 pub use sandbox_policy::{SandboxNetworkPolicy, SandboxRequestAnswer, TrustedHostError};
 pub use subagents::{DEFAULT_SUBAGENTS_AT_ONCE, MAX_SUBAGENTS_AT_ONCE, subagents_at_once};

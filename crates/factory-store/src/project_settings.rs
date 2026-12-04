@@ -660,14 +660,24 @@ pub fn step_project_issue_check_minutes(delta: i32) {
     });
 }
 
+/// Turns the active project's Start matching work automatically on or off. Turning it on starts
+/// the count of failed runs in a row again and settles the Inbox item about Bruk having turned it
+/// off after failed runs (BRUK-153).
 pub fn toggle_project_auto_start() {
+    let mut turned_on = None;
     core().with_untracked(|core| {
         project_settings().update(|settings_state| {
-            let settings = settings_state.ensure_project_settings_mut(core);
-            settings.auto_start_matching_work = !settings.auto_start_matching_work;
-            settings_state.persist_active_project_settings(core);
+            let on = !settings_state
+                .ensure_project_settings_mut(core)
+                .auto_start_matching_work;
+            let project = core.selected_project_name();
+            settings_state.set_auto_start(core, &project, on);
+            turned_on = on.then_some(project);
         })
     });
+    if let Some(project) = turned_on {
+        crate::work_queue::auto_start::settle_auto_start_off_item(&project);
+    }
 }
 
 /// Turns the check that only queues issues from the repository's owner, members and

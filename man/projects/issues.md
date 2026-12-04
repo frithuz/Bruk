@@ -33,7 +33,8 @@ which workflow each one runs:
   project** says (1 to 16, 2 unless changed; also under Agents & limits) are in progress. A run that
   was stopped leaves its own issue, back in Ready for agents, to the next sync. Off, they wait in
   Ready for agents until you press **Start Now**, which starts one whatever that limit says, its
-  workflow getting the issue.
+  workflow getting the issue. Two of the project's runs failing in a row turn it off (see
+  [Runs that fail in a row](#runs-that-fail-in-a-row)).
 - **Check for new issues every N minutes** (1 to 60, 5 unless changed) is how often Bruk syncs the
   project by itself (see [Syncing](#syncing)).
 - **Update the issue as work moves**: **Add the label agent-working while a run is active**, and
@@ -44,6 +45,25 @@ A queued issue's inspector says when it starts: **When a run finishes** while ev
 project's runs at once is taken, **At the next check (in 3 min)** while one is free, and **When you
 press Start Now** while the project doesn't start matching work automatically, or Bruk doesn't
 check it by itself. An issue that waits for its workflow says why instead.
+
+### Runs that fail in a row
+
+So that a failure that repeats (an agent's usage limit, an MCP server a workflow needs that doesn't
+start, a problem in the repository every run trips over) can't turn the whole queue into failed
+runs while nobody watches, two of a project's runs failing in a row turn its **Start matching work
+automatically** off. Every run of the project counts, wherever it was started from: one that fails
+adds to the count, one that succeeds starts it again, and one you stopped or that's held (see
+[Held runs](../workflows/held-runs.md)) counts for nothing either way. Runs that end while automatic
+starting is off, or the project archived, don't count. The count is kept in `bruk.db`, so it
+carries on after Bruk restarts, and the number is fixed at two.
+
+Bruk then starts nothing more by itself: runs already going finish, and queued issues wait in Ready
+for agents, their inspector saying **When you press Start Now**. An Inbox › Setup item, with a macOS
+notification, says so (**Automatic starting turned off**), naming the two runs and each one's
+error. **Turn Back On** there, or the setting itself, turns it back on and starts the count again;
+queued issues then start at the project's next check or when one of its runs ends, as before. Until
+then the item stays, after Bruk restarts too. **Dismiss** takes it away and leaves automatic starting
+off.
 
 Filters and rules use the source's qualifiers. Bruk checks the standard ones (labels, assignees,
 author, milestone, mentions, missing fields, text, comments, dates and search expressions of those)

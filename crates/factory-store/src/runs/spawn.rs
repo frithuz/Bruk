@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use factory_config::ProjectSettings;
+use factory_config::{FailedRun, ProjectSettings};
 use factory_github::{QueueRunOutcome, issue_input_values, issue_task_prompt, one_line};
 use factory_module_api::issues::Issue;
 use factory_runner::{
@@ -41,6 +41,7 @@ use crate::runs::view::{RunStartGate, StartGateReason, run_views};
 use crate::secrets::{Secrets, secrets};
 use crate::shell::shell;
 use crate::state::{Core, core, update_app_state};
+use crate::work_queue::auto_start::count_run_end;
 use crate::work_queue::source::spawn_working_label_update;
 use crate::work_queue::{queues, start_matching_work};
 use crate::workflows_overview::workflows;
@@ -1081,6 +1082,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         total_tokens,
                         total_cost_micros,
                         ref summary,
+                        ref error,
                         ..
                     } = event
                     {
@@ -1249,11 +1251,30 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                 .is_none_or(|ps| ps.auto_cleanup_worktrees),
                             s.core.preferences.advanced.keep_worktrees_on_failure,
                         );
+                        // Runs that fail in a row turn automatic starting off (BRUK-153). A run
+                        // held, stopped, or stopped by Bruk as it quits counts for nothing.
+                        let auto_start_off = if record_is_ours && held.is_none() {
+                            count_run_end(s.core, s.settings, s.inbox, &proj_name, status, || {
+                                FailedRun {
+                                    run_number,
+                                    workflow_name: wf_name.clone(),
+                                    error: error.clone().unwrap_or_else(|| summary.clone()),
+                                }
+                            })
+                        } else {
+                            None
+                        };
                         match held {
                             Some(held) => hold_run(s, held),
-                            // A run Bruk stopped as it quits starts nothing.
-                            None if record_is_ours => start_next_after = Some(issue_number),
+                            // A run Bruk stopped as it quits starts nothing, and neither does one
+                            // that turned automatic starting off.
+                            None if record_is_ours && auto_start_off.is_none() => {
+                                start_next_after = Some(issue_number);
+                            }
                             None => {}
+                        }
+                        if let Some(off) = auto_start_off {
+                            post_mcp_notifications(off.notification.into_iter().collect());
                         }
                     }
                 });

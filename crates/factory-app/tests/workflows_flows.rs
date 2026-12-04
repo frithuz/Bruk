@@ -1879,6 +1879,155 @@ fn a_finished_run_starts_the_next_queued_issue_while_work_starts_automatically()
     assert!(!started(303));
 }
 
+/// In a project that starts matching work automatically, two runs failing in a row turn that off
+/// and post an Inbox item naming them and their errors, and nothing more starts. Turned back on,
+/// with the item's Turn Back On or in Project Settings, it counts from nothing again, and the item
+/// goes; dismissed, the item goes and automatic starting stays off (BRUK-153). Its project and
+/// issues have names of their own: runs going are known across the tests that run at once.
+#[cfg(unix)]
+#[test]
+fn two_failed_runs_in_a_row_turn_automatic_starting_off_until_it_is_turned_back_on() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let bin_dir = temp.path().join("bin");
+    let marks = temp.path().join("marks");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&marks).unwrap();
+    let repo_dir = github_repo_dir(temp.path(), "flaky-api");
+
+    // Fix issue's one step says it has started its issue, then fails.
+    let workflows = repo_dir.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("fix-issue.yaml"),
+        format!(
+            "id: fix-issue\nname: Fix issue\ninputs:\n  issue:\n    type: issue\n    required: true\nnodes:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch \"{dir}/$ISSUE_NUMBER.started\"\n      exit 3\n    env:\n      ISSUE_NUMBER: \"{{{{ inputs.issue.number }}}}\"\n",
+            dir = marks.display()
+        ),
+    )
+    .unwrap();
+    let started = |issue: u32| marks.join(format!("{issue}.started")).exists();
+
+    let search = temp.path().join("search.json");
+    std::fs::write(
+        &search,
+        issue_search_json("flaky-api", &[311, 312, 313, 314, 315, 316, 317]),
+    )
+    .unwrap();
+    write_fake_cli(
+        &bin_dir,
+        "gh",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"api\" ]; then\n  cat \"{}\"\nfi\nexit 0\n",
+            search.display()
+        ),
+    );
+    let project_id = {
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let project = db
+            .register_project("flaky-api", &repo_dir, "main", "")
+            .unwrap();
+        let mut settings = synced_intake_settings("flaky-api", &repo_dir);
+        settings.auto_start_matching_work = true;
+        settings.max_concurrent_runs = 1;
+        db.save_project_settings(project.id, &settings).unwrap();
+        project.id
+    };
+    let saved_settings = || {
+        factory_core::ProjectDatabase::open(&db_path)
+            .unwrap()
+            .load_project_settings(project_id)
+            .unwrap()
+            .unwrap()
+    };
+    let counted = || -> Vec<u32> {
+        saved_settings()
+            .failed_runs_in_a_row
+            .iter()
+            .map(|run| run.run_number)
+            .collect()
+    };
+    let item = "label:Select Automatic starting turned off";
+    let gone = std::time::Duration::from_secs(10);
+
+    // The check at launch starts #311, whose failure starts #312, whose failure turns automatic
+    // starting off, so #313 waits.
+    let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
+    wait_until("#312's run to start", || started(312));
+    wait_until("automatic starting to turn off", || {
+        !saved_settings().auto_start_matching_work
+    });
+    assert_eq!(counted(), [1, 2]);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!started(313));
+
+    // The Inbox says why, naming both runs and their errors.
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for(item).unwrap();
+    app.press(item).unwrap();
+    app.wait_for("id:inbox-auto-start-off").unwrap();
+    {
+        let screen = app.screen();
+        assert!(screen.shows("Runs #1 and #2 failed in a row."));
+        assert!(screen.shows("Run #1 \u{b7} Fix issue"));
+        assert!(screen.shows("Run #2 \u{b7} Fix issue"));
+        assert!(
+            screen.shows("process execution failed: shell step 'Work' exited with status 3"),
+            "{:?}",
+            screen.texts()
+        );
+    }
+
+    // Turn Back On turns it back on, counting from nothing again, and the item goes.
+    app.press("id:inbox-auto-start-on").unwrap();
+    app.wait_for_gone(item, gone).unwrap();
+    assert!(saved_settings().auto_start_matching_work);
+    assert!(counted().is_empty());
+
+    // Started by hand, #313 fails, the first in a row, so #314 starts. Its failure turns automatic
+    // starting off again.
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("id:wq-card-313").unwrap();
+    app.press_key("alt+mod+enter").unwrap();
+    wait_until("#314's run to start", || started(314));
+    wait_until("automatic starting to turn off again", || {
+        !saved_settings().auto_start_matching_work
+    });
+    assert_eq!(counted(), [3, 4]);
+
+    // Turned back on in Project Settings, it counts from nothing again, and the item goes too.
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("id:ps-auto-start-checkbox").unwrap();
+    app.press("id:ps-auto-start-checkbox").unwrap();
+    wait_until("automatic starting to be back on", || {
+        saved_settings().auto_start_matching_work
+    });
+    assert!(counted().is_empty());
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for_gone(item, gone).unwrap();
+
+    // Once more off, the item dismissed goes, and automatic starting stays off with nothing
+    // counted, so the item isn't filed again when Bruk opens.
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("id:wq-card-315").unwrap();
+    app.press_key("alt+mod+enter").unwrap();
+    wait_until("#316's run to start", || started(316));
+    wait_until("automatic starting to turn off once more", || {
+        !saved_settings().auto_start_matching_work
+    });
+    app.press("id:sidebar-inbox-btn").unwrap();
+    app.wait_for(item).unwrap();
+    app.press(item).unwrap();
+    app.wait_for("id:inbox-auto-start-dismiss").unwrap();
+    assert!(app.screen().shows("Runs #5 and #6 failed in a row."));
+    app.press("id:inbox-auto-start-dismiss").unwrap();
+    app.wait_for_gone(item, gone).unwrap();
+    wait_until("the runs to be forgotten", || counted().is_empty());
+    assert!(!saved_settings().auto_start_matching_work);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!started(317));
+}
+
 #[cfg(unix)]
 #[test]
 fn github_intake_supports_optional_assignee_and_search_filter_rules() {

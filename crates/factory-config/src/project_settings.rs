@@ -21,6 +21,9 @@ pub const DEFAULT_STEP_TIMEOUT_MINUTES: u32 = 30;
 pub const MIN_STEP_TIMEOUT_MINUTES: u32 = 5;
 /// The longest step timeout Project Settings offers, in minutes.
 pub const MAX_STEP_TIMEOUT_MINUTES: u32 = 120;
+/// How many of a project's runs failing one after another turn its Start matching work
+/// automatically off (BRUK-153). Fixed, not a setting.
+pub const FAILED_RUNS_BEFORE_AUTO_START_OFF: usize = 2;
 /// How often Bruk checks a project's issue source for new issues by itself unless the project
 /// says otherwise, in minutes (BRUK-141).
 pub const DEFAULT_ISSUE_CHECK_MINUTES: u32 = 5;
@@ -149,6 +152,16 @@ pub struct ProjectWorkflowSetting {
     pub enabled: bool,
 }
 
+/// One of a project's runs that failed while the project started matching work automatically, as
+/// the count of failed runs in a row keeps it (BRUK-153).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedRun {
+    pub run_number: u32,
+    pub workflow_name: String,
+    /// Why it failed, as the run said.
+    pub error: String,
+}
+
 /// Validation errors returned when editing Project Settings.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProjectSettingsError {
@@ -230,6 +243,12 @@ pub struct ProjectSettings {
     /// [`DEFAULT_ISSUE_CHECK_MINUTES`].
     #[serde(default = "default_issue_check_minutes")]
     pub issue_check_minutes: u32,
+    /// The project's runs that have failed in a row, the latest last, counted only while it starts
+    /// matching work automatically (BRUK-153). A run that succeeds clears them, and so
+    /// does turning automatic starting back on. The [`FAILED_RUNS_BEFORE_AUTO_START_OFF`]th turns
+    /// automatic starting off, and they stay as the reason until it's back on.
+    #[serde(default)]
+    pub failed_runs_in_a_row: Vec<FailedRun>,
     pub add_working_label: bool,
     pub comment_with_run_summary: bool,
     pub link_pr_closes_issue: bool,
@@ -348,6 +367,60 @@ impl ProjectSettings {
             && !self.archived
     }
 
+    /// Turns Start matching work automatically on or off. Turning it on starts the count of failed
+    /// runs in a row again (BRUK-153).
+    pub fn set_auto_start_matching_work(&mut self, on: bool) {
+        if on {
+            self.failed_runs_in_a_row.clear();
+        }
+        self.auto_start_matching_work = on;
+    }
+
+    /// Whether the project starts matching work automatically: its switch is on, and it isn't
+    /// archived.
+    pub fn starts_matching_work_automatically(&self) -> bool {
+        self.auto_start_matching_work && !self.archived
+    }
+
+    /// Notes that one of the project's runs succeeded (BRUK-153): while the project starts
+    /// matching work automatically, the runs that failed before it no longer count. Returns
+    /// whether that changed anything.
+    pub fn note_run_succeeded(&mut self) -> bool {
+        if !self.starts_matching_work_automatically() || self.failed_runs_in_a_row.is_empty() {
+            return false;
+        }
+        self.failed_runs_in_a_row.clear();
+        true
+    }
+
+    /// Notes that run `run` of the project failed (BRUK-153). While the project starts matching
+    /// work automatically, it counts, and the [`FAILED_RUNS_BEFORE_AUTO_START_OFF`]th in a row
+    /// turns automatic starting off: then it returns the runs that did, the latest last. While
+    /// automatic starting is off, or the project archived, a run counts for nothing: turning it
+    /// back on starts again.
+    pub fn note_run_failed(&mut self, run: FailedRun) -> Option<Vec<FailedRun>> {
+        if !self.starts_matching_work_automatically() {
+            return None;
+        }
+        self.failed_runs_in_a_row.push(run);
+        let count = self.failed_runs_in_a_row.len();
+        if count < FAILED_RUNS_BEFORE_AUTO_START_OFF {
+            return None;
+        }
+        self.failed_runs_in_a_row
+            .drain(..count - FAILED_RUNS_BEFORE_AUTO_START_OFF);
+        self.auto_start_matching_work = false;
+        Some(self.failed_runs_in_a_row.clone())
+    }
+
+    /// The runs after which Bruk turned Start matching work automatically off, the latest last,
+    /// while it is still off for them (BRUK-153).
+    pub fn auto_start_turned_off_after(&self) -> Option<&[FailedRun]> {
+        (!self.auto_start_matching_work
+            && self.failed_runs_in_a_row.len() >= FAILED_RUNS_BEFORE_AUTO_START_OFF)
+            .then_some(self.failed_runs_in_a_row.as_slice())
+    }
+
     /// Clean initial settings for a real project with no mocked issue counts, rules, or secrets.
     pub fn empty(project_name: &str, root_path: &str, default_branch: &str) -> Self {
         let branch = if default_branch.trim().is_empty() {
@@ -385,6 +458,7 @@ impl ProjectSettings {
             max_concurrent_subagents: None,
             auto_start_matching_work: false,
             issue_check_minutes: DEFAULT_ISSUE_CHECK_MINUTES,
+            failed_runs_in_a_row: Vec::new(),
             add_working_label: true,
             comment_with_run_summary: true,
             link_pr_closes_issue: true,
@@ -493,6 +567,7 @@ impl ProjectSettings {
             max_concurrent_subagents: None,
             auto_start_matching_work: true,
             issue_check_minutes: DEFAULT_ISSUE_CHECK_MINUTES,
+            failed_runs_in_a_row: Vec::new(),
             add_working_label: true,
             comment_with_run_summary: true,
             link_pr_closes_issue: true,
@@ -1188,6 +1263,94 @@ mod tests {
         let round_trip: ProjectSettings =
             serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
         assert_eq!(round_trip.issue_check_minutes, 15);
+    }
+
+    fn failed(run_number: u32) -> FailedRun {
+        FailedRun {
+            run_number,
+            workflow_name: "Fix issue".to_owned(),
+            error: format!("step 'Work' failed: exit code {run_number}"),
+        }
+    }
+
+    /// Two of a project's runs failing one after another turn its automatic starting off, giving
+    /// the runs that did; it stays off, with them as the reason, until it's turned back on, which
+    /// starts the count again (BRUK-153).
+    #[test]
+    fn two_failed_runs_in_a_row_turn_automatic_starting_off_until_it_is_turned_back_on() {
+        let mut settings = ProjectSettings::empty("api", "/tmp/api", "main");
+        settings.set_auto_start_matching_work(true);
+        assert_eq!(settings.note_run_failed(failed(1)), None);
+        assert!(settings.auto_start_matching_work);
+        assert_eq!(settings.auto_start_turned_off_after(), None);
+
+        assert_eq!(
+            settings.note_run_failed(failed(2)),
+            Some(vec![failed(1), failed(2)])
+        );
+        assert!(!settings.auto_start_matching_work);
+        assert_eq!(
+            settings.auto_start_turned_off_after(),
+            Some([failed(1), failed(2)].as_slice())
+        );
+
+        // While it's off, runs count for nothing either way, so the reason stays.
+        assert_eq!(settings.note_run_failed(failed(3)), None);
+        assert!(!settings.note_run_succeeded());
+        assert_eq!(settings.failed_runs_in_a_row, [failed(1), failed(2)]);
+
+        // Turned back on, the count starts again: one more failure leaves it on.
+        settings.set_auto_start_matching_work(true);
+        assert!(settings.failed_runs_in_a_row.is_empty());
+        assert_eq!(settings.auto_start_turned_off_after(), None);
+        assert_eq!(settings.note_run_failed(failed(4)), None);
+        assert!(settings.auto_start_matching_work);
+    }
+
+    /// A run that succeeds between two that fail starts the count again (BRUK-153).
+    #[test]
+    fn a_run_that_succeeds_starts_the_count_of_failed_runs_again() {
+        let mut settings = ProjectSettings::empty("api", "/tmp/api", "main");
+        settings.set_auto_start_matching_work(true);
+        assert!(!settings.note_run_succeeded());
+        assert_eq!(settings.note_run_failed(failed(1)), None);
+        assert!(settings.note_run_succeeded());
+        assert_eq!(settings.note_run_failed(failed(3)), None);
+        assert!(settings.auto_start_matching_work);
+        assert_eq!(settings.failed_runs_in_a_row, [failed(3)]);
+
+        // In an archived project, which starts nothing by itself, runs count for nothing.
+        settings.archived = true;
+        assert_eq!(settings.note_run_failed(failed(4)), None);
+        assert!(!settings.note_run_succeeded());
+        assert!(settings.auto_start_matching_work);
+        assert_eq!(settings.failed_runs_in_a_row, [failed(3)]);
+        settings.archived = false;
+
+        // Turned off by hand, the count stays as it was, and turning it on starts it again.
+        settings.set_auto_start_matching_work(false);
+        assert_eq!(settings.failed_runs_in_a_row, [failed(3)]);
+        assert_eq!(settings.auto_start_turned_off_after(), None);
+        settings.set_auto_start_matching_work(true);
+        assert!(settings.failed_runs_in_a_row.is_empty());
+    }
+
+    /// The count is saved with the settings, and settings saved before it existed have none
+    /// (BRUK-153).
+    #[test]
+    fn the_count_of_failed_runs_is_saved_with_the_settings() {
+        let mut json =
+            serde_json::to_value(ProjectSettings::empty("api", "/tmp/api", "main")).unwrap();
+        json.as_object_mut().unwrap().remove("failed_runs_in_a_row");
+        let loaded: ProjectSettings = serde_json::from_value(json).unwrap();
+        assert!(loaded.failed_runs_in_a_row.is_empty());
+
+        let mut counting = loaded;
+        counting.set_auto_start_matching_work(true);
+        counting.note_run_failed(failed(7));
+        let round_trip: ProjectSettings =
+            serde_json::from_str(&serde_json::to_string(&counting).unwrap()).unwrap();
+        assert_eq!(round_trip.failed_runs_in_a_row, [failed(7)]);
     }
 
     /// Only a module's source whose issues have synced checks for new ones by itself, and not

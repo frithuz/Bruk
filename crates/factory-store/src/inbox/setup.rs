@@ -291,6 +291,10 @@ pub fn inbox_fix_setup_item() {
             inbox_dismiss_setup_item();
             open_preferences_tab(PreferencesTab::Providers);
         }
+        // Turn Back On: it settles as automatic starting is back on.
+        AttentionRequestBody::AutoStartOff(_) => {
+            crate::work_queue::auto_start::turn_auto_start_back_on(&req.project_name);
+        }
         // It settles once the run is resumed, restarted or stopped.
         AttentionRequestBody::RunHeld(detail) => {
             crate::runs::hold::open_held_run(&detail.run_id);
@@ -316,6 +320,7 @@ pub fn inbox_fix_setup_item() {
 pub fn inbox_dismiss_setup_item() {
     let mut closed = None;
     let mut module_notice = None;
+    let mut auto_start_off = None;
     batch(|| {
         core().update(|core| {
             inbox().update(|inbox| {
@@ -331,8 +336,14 @@ pub fn inbox_dismiss_setup_item() {
                             )),
                             _ => None,
                         };
+                        let auto_start_project = inbox
+                            .inbox
+                            .pending_by_id(&id)
+                            .filter(|req| matches!(req.body, AttentionRequestBody::AutoStartOff(_)))
+                            .map(|req| req.project_name.clone());
                         if let Some(answered) = inbox.inbox.dismiss_setup_item(&id) {
                             module_notice = posted;
+                            auto_start_off = auto_start_project;
                             if answered.id == AGENTS_MOVED_ID {
                                 core.agents_moved_notice_done(prefs_window, secrets);
                             }
@@ -349,6 +360,10 @@ pub fn inbox_dismiss_setup_item() {
         && let Some(host) = module_host()
     {
         host.dismiss_setup_item(&module_id, &dedupe_key);
+    }
+    // Automatic starting stays off, and the item isn't filed again when Bruk opens.
+    if let Some(project_name) = auto_start_off {
+        crate::work_queue::auto_start::forget_auto_start_failures(&project_name);
     }
     if let Some(id) = closed {
         nsh_core::element::close_notification(id);
