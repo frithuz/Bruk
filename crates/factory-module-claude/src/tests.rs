@@ -26,6 +26,7 @@ use factory_module_api::{
         SessionStartRequest, SignInRequest, ToolKind, ToolPolicy, UsageReport,
     },
     services::{ProcessEnvMode, ProcessSpec, SessionEnvToken, SettingsScope},
+    settings::{FieldKind, SelectChoice, SettingsSchema},
     testing::{RecordingAuthEvents, RecordingSessionCallbacks, TestHost},
 };
 use serde_json::{Value, json};
@@ -159,6 +160,75 @@ impl Fixture {
             .nth(n)
             .expect("the adapter was started")
     }
+}
+
+fn values(choices: &[SelectChoice]) -> Vec<String> {
+    choices.iter().map(|choice| choice.value.clone()).collect()
+}
+
+/// The choices of the page's field `id`.
+fn field_values(schema: &SettingsSchema, id: &str) -> Vec<String> {
+    match &schema.field(id).unwrap().kind {
+        FieldKind::Choice { options, .. } => values(options),
+        other => panic!("{id} is {other:?}"),
+    }
+}
+
+/// Once Claude is signed in, its check reads the models and effort levels a session offers and
+/// keeps them for its status and settings page; until then the fixed lists stand in. A session
+/// whose effort option has no `default` leaves the page's effort without one (BRUK-138).
+#[test]
+fn the_check_offers_the_models_and_efforts_a_session_offers() {
+    let select = |id: &str, category: &str, values: &[&str]| {
+        json!({
+            "id": id, "name": id, "type": "select", "category": category, "currentValue": values[0],
+            "options": values.iter().map(|value| json!({ "value": value, "name": value })).collect::<Vec<_>>(),
+        })
+    };
+    let f = Fixture::new();
+    let _ = f.fake.clone().with_config_options(json!([
+        select("mode", "mode", &["default", "acceptEdits", "plan"]),
+        select("model", "model", &["opus", "opus[1m]", "sonnet"]),
+        select("effort", "thought_level", &["low", "medium", "high", "max"]),
+    ]));
+    f.install(VERSION);
+    let status = f.agent.status(&f.ctx()).unwrap();
+    assert!(!status.auth.is_signed_in(), "{:?}", status.auth);
+    assert!(f.fake.received("session/new").is_empty());
+    assert_eq!(
+        values(&status.available_models),
+        ["default", "opus", "fable", "sonnet", "haiku"]
+    );
+    let schema = f.agent.settings_schema(&f.ctx()).unwrap();
+    assert_eq!(
+        schema.field("effort").unwrap().default,
+        Some(json!("default"))
+    );
+
+    f.fake.set_signed_in(true);
+    let status = f.agent.status(&f.ctx()).unwrap();
+    assert!(status.auth.is_signed_in(), "{:?}", status.auth);
+    assert_eq!(f.fake.received("session/new").len(), 1);
+    assert_eq!(
+        values(&status.available_models),
+        ["opus", "opus[1m]", "sonnet"]
+    );
+    assert_eq!(
+        values(&status.available_efforts),
+        ["low", "medium", "high", "max"]
+    );
+    let schema = f.agent.settings_schema(&f.ctx()).unwrap();
+    schema.validate().unwrap();
+    assert_eq!(
+        field_values(&schema, "model"),
+        ["opus", "opus[1m]", "sonnet"]
+    );
+    assert_eq!(
+        field_values(&schema, "effort"),
+        ["low", "medium", "high", "max"]
+    );
+    assert_eq!(schema.field("effort").unwrap().default, None);
+    assert_eq!(schema.field("model").unwrap().default, None);
 }
 
 fn turn_usage(callbacks: &RecordingSessionCallbacks) -> Vec<UsageReport> {

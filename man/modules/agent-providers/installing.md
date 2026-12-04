@@ -1,12 +1,14 @@
 # Status, installing and updating
 
 `status` reports an `AgentStatus`: whether the agent is installed (`InstallStatus`), whether it is
-signed in (`AuthStatus`), the models it offers, and any warnings. Bruk calls it whenever it needs
-to know (at launch, when the agent is added or its module turned on, when its page opens, on Check
-Again, after an install, sign-in or settings change, when a chat or held run its last call locked
-is opened, and at once when a session or turn finds it signed out), off the UI thread, and ignores
-answers that come back after a newer call, so it can run probes. The models fill the agent's model
-pickers, and what the call found is saved for the agent's row in Settings › Providers.
+signed in (`AuthStatus`), the models and effort levels it offers, and any warnings. Bruk calls it
+whenever it needs to know (at launch, when the agent is added or its module turned on, when its
+page opens, on Check Again, after an install, sign-in or settings change, when a chat or held run
+its last call locked is opened, and at once when a session or turn finds it signed out), off the UI
+thread, and ignores answers that come back after a newer call, so it can run probes, such as
+opening a session to read what the agent offers (see [Agent settings](settings.md)). The models and
+effort levels fill the agent's pickers, and what the call found, those lists included, is saved for
+the agent's row in Settings › Providers.
 
 What the last call found also decides whether chats with the agent take messages, whether workflow
 runs with a step ahead that uses it go on, and whether workflows that use it start new runs. While

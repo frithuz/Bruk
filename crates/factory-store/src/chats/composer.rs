@@ -129,7 +129,8 @@ impl Chats {
 }
 
 impl Core {
-    /// The effort levels `provider`'s settings page offered at its module's last check.
+    /// The effort levels `provider`'s module listed at its last check, as the agent's sessions
+    /// offer them.
     fn effort_levels(&self, provider: &AgentProviderId) -> &[SelectChoice] {
         self.preferences
             .agent_account_for(provider)
@@ -449,8 +450,8 @@ pub fn watch_chat_new_model_agent() {
     });
 }
 
-/// Effort levels the next new chat's agent offers, as `(value, name)`: the ones its settings page
-/// offered at its module's last check, in the page's order.
+/// Effort levels the next new chat's agent offers, as `(value, name)`: the ones its module listed
+/// at its last check, in the agent's order.
 pub fn chat_effort_options() -> Vec<(String, String)> {
     core().with(|core| {
         chats().with(|chats| {

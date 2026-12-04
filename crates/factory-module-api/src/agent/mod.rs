@@ -86,8 +86,10 @@ pub trait AgentProvider: Send + Sync {
         )))
     }
 
-    /// Whether the agent is installed and signed in, and which models it offers. The host calls
-    /// it off the UI thread and ignores answers that arrive after a newer request.
+    /// Whether the agent is installed and signed in, and which models and effort levels it offers,
+    /// as its sessions offer them where the module can tell. The host calls it off the UI thread
+    /// and ignores answers that arrive after a newer request, so it may open a session to read
+    /// them.
     fn status(&self, ctx: &ModuleContext) -> Result<AgentStatus, ModuleError>;
 
     /// Installs, updates or checks for an update, reporting progress.

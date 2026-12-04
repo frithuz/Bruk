@@ -21,6 +21,7 @@ use factory_module_api::{
         SessionStartRequest, SignInRequest, ToolPolicy,
     },
     services::{ProcessEnvMode, ProcessSpec, SessionEnvToken, SettingsScope},
+    settings::{FieldKind, SelectChoice, SettingsSchema},
     testing::{RecordingAuthEvents, RecordingSessionCallbacks, TestHost},
 };
 use serde_json::{Value, json};
@@ -236,6 +237,18 @@ impl Fixture {
     }
 }
 
+fn values(choices: &[SelectChoice]) -> Vec<String> {
+    choices.iter().map(|choice| choice.value.clone()).collect()
+}
+
+/// The choices of the page's field `id`.
+fn field_values(schema: &SettingsSchema, id: &str) -> Vec<String> {
+    match &schema.field(id).unwrap().kind {
+        FieldKind::Choice { options, .. } => values(options),
+        other => panic!("{id} is {other:?}"),
+    }
+}
+
 fn method_ids(status: &AuthStatus) -> Vec<String> {
     status
         .methods()
@@ -360,6 +373,80 @@ fn the_settings_page_is_valid_and_leaves_the_defaults_to_antigravity() {
 
     let shown = serde_json::to_string(&schema).unwrap();
     assert!(shown.contains(&f.home().display().to_string()), "{shown}");
+}
+
+/// The models and thinking levels follow what the session's options offer for each sign-in
+/// (BRUK-138): with a Google login the levels run to `max` with `xhigh`, with an API key they're
+/// the fixed list with `extra_high`. Once a method is set, the check reads them from a session,
+/// the status and the settings page offer them, and a step's level goes as the session's option
+/// writes it. Before, the fixed lists stand in.
+#[test]
+fn the_thinking_levels_follow_the_sessions_option_for_each_sign_in() {
+    let select = |id: &str, category: &str, values: &[&str]| {
+        json!({
+            "id": id, "name": id, "type": "select", "category": category, "currentValue": values[0],
+            "options": values.iter().map(|value| json!({ "value": value, "name": value })).collect::<Vec<_>>(),
+        })
+    };
+    let google = (
+        GOOGLE_LOGIN,
+        &["gemini-5-flash", "gemini-3.6-flash"][..],
+        &["low", "medium", "high", "xhigh", "max"][..],
+        "extra_high",
+        "xhigh",
+    );
+    let api_key = (
+        API_KEY,
+        &["gemini-3.8-flash", "gemini-3.6-flash"][..],
+        &["low", "medium", "high", "extra_high"][..],
+        "xhigh",
+        "extra_high",
+    );
+    for (method, models, levels, wanted, sent) in [google, api_key] {
+        let f = Fixture::new();
+        f.install(VERSION);
+        let _ = f.fake.clone().with_config_options(json!([
+            select("model", "model", models),
+            select("thinking_level", "thought_level", levels),
+            select("mode", "mode", &["default", "yolo"]),
+        ]));
+
+        // No method, so no session starts: the fixed lists stand in.
+        let status = f.agent.status(&f.ctx()).unwrap();
+        assert!(f.fake.received("session/new").is_empty());
+        assert!(values(&status.available_models).contains(&"gemini-3.6-flash".to_owned()));
+        assert_eq!(
+            values(&status.available_efforts),
+            ["low", "medium", "high", "extra_high"]
+        );
+
+        fs::write(
+            f.settings_file(),
+            json!({ "auth": { "type": method } }).to_string(),
+        )
+        .unwrap();
+        let status = f.agent.status(&f.ctx()).unwrap();
+        assert_eq!(f.fake.received("session/new").len(), 1, "{method}");
+        assert_eq!(values(&status.available_models), models, "{method}");
+        assert_eq!(values(&status.available_efforts), levels, "{method}");
+        let schema = f.agent.settings_schema(&f.ctx()).unwrap();
+        schema.validate().unwrap();
+        assert_eq!(field_values(&schema, "model"), models, "{method}");
+        assert_eq!(field_values(&schema, "thinking_level"), levels, "{method}");
+
+        let callbacks = Arc::new(RecordingSessionCallbacks::new());
+        let session = f.open(
+            f.request(SandboxMode::WorkspaceWrite)
+                .with_reasoning_effort(wanted),
+            &callbacks,
+        );
+        let set = f.config_set();
+        assert!(
+            set.contains(&("thinking_level".to_owned(), json!(sent))),
+            "{method}: {set:?}"
+        );
+        session.close().unwrap();
+    }
 }
 
 #[test]
@@ -834,8 +921,9 @@ fn signing_in_opens_the_google_page_and_sessions_then_start_with_that_method() {
     assert_eq!(probe.env_mode, ProcessEnvMode::Minimal);
     assert_eq!(probe.current_dir.as_deref(), Some(f.home().as_path()));
     assert_eq!(probe.env["GEMINI_HOME"], f.home().display().to_string());
-    // Only sessions are kept from a browser: signing in is what one is for.
-    assert!(!probe.env.contains_key("BROWSER"));
+    // It opens a session to read what sessions offer, should it be signed in, so it is kept from a
+    // browser as a session is (BRUK-138).
+    assert_eq!(probe.env["BROWSER"], "/usr/bin/true");
 
     let events = RecordingAuthEvents::new();
     let status = f
@@ -855,8 +943,9 @@ fn signing_in_opens_the_google_page_and_sessions_then_start_with_that_method() {
         ),
         "{status:?}"
     );
-    // The server only prints the page, so Bruk opens it.
+    // The server only prints the page, so Bruk opens it. Signing in is what a browser is for.
     assert_eq!(events.events(), [AuthEvent::open_url(GOOGLE_URL)]);
+    assert!(!f.server_spec(1).env.contains_key("BROWSER"));
     assert_eq!(
         read_json(f.settings_file()),
         json!({ "auth": { "type": GOOGLE_LOGIN }, "gcp": { "project": "my-project" } })

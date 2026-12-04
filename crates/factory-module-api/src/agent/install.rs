@@ -135,9 +135,13 @@ pub enum InstallRequest {
 pub struct AgentStatus {
     pub install: InstallStatus,
     pub auth: AuthStatus,
-    /// Models for pickers; empty when the agent doesn't say.
+    /// Models for pickers, as the agent's sessions offer them; empty when the agent doesn't say.
     #[serde(default)]
     pub available_models: Vec<SelectChoice>,
+    /// Reasoning effort levels for pickers, written as the agent's sessions write them; empty when
+    /// the agent doesn't say, and Bruk then takes the choices of the settings page's effort field.
+    #[serde(default)]
+    pub available_efforts: Vec<SelectChoice>,
     #[serde(default)]
     pub warnings: Vec<Notice>,
 }
@@ -148,6 +152,7 @@ impl AgentStatus {
             install,
             auth,
             available_models: Vec::new(),
+            available_efforts: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -161,5 +166,7 @@ impl AgentStatus {
 setters!(AgentStatus {
     with_model(available_models): push SelectChoice;
     with_models(available_models): extend SelectChoice;
+    with_effort(available_efforts): push SelectChoice;
+    with_efforts(available_efforts): extend SelectChoice;
     with_warning(warnings): push Notice;
 });

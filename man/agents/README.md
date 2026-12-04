@@ -59,18 +59,34 @@ it's signed in.
 Whether an agent is installed and signed in comes from its module. Bruk checks at launch, when the
 agent's page opens, on **Check Again** (which says what it found), after an install, sign-in or
 settings change, and at once when a step or chat finds it signed out, and saves what the last check
-found for the agent's row. An agent a step or chat found signed out counts as signed out for its
+found for the agent's row. A check of an agent that's signed in also reads the models and effort
+levels it offers (see [Models and effort](#models-and-effort)). An agent a step or chat found signed out counts as signed out for its
 chats and new runs until that check answers, but stops runs already going only once the check
 finds it signed out too (see
 [Held runs](../workflows/held-runs.md#runs-whose-agent-turns-out-to-be-signed-out)).
 
 ## Models and effort
 
-The models an agent's last check listed, and the effort levels its settings page offers, fill the
-agent's pickers, the new chat's Effort picker included (so Antigravity offers its thinking levels).
+The models and effort levels Bruk offers for an agent are the ones the agent's own sessions offer.
+A check of an agent that's signed in opens a session in an empty folder of its module's, reads the
+models and effort levels the session lists, and closes it without sending it anything. Bruk saves
+them with the check, so they're there at the next launch, and a check that can't open a session
+(the agent is signed out, or offline) keeps what the last one read. The lists Bruk ships with only
+stand in until the first check that can. So a model an agent adds, or gets from its own catalog
+(Codex from OpenAI, Antigravity from Google with a Google login), shows without a Bruk update, and
+one it drops goes.
+
+That one list is used everywhere: the agent's pickers, the new chat's Effort picker included (so
+Antigravity offers its thinking levels), the model and effort on the agent's settings page,
+Validate, and the model a subagent runs on in a running step or chat (see
+[Subagents](subagents.md#what-a-subagent-works-with)).
+
 A session asked for an effort its agent doesn't offer, such as an agent's or chat's `minimal` from
 Codex's CLI, uses the nearest level the agent does, or its default when Bruk can't place the level,
-and says so in a warning.
+and says so in a warning. A level goes to the agent written as its session writes it: `xhigh` and
+`extra_high` are the same level, sent as whichever the session lists. Not every model offers every
+level: an agent that won't set a level for the session's model says so in a warning, and the
+session keeps the agent's own.
 
 ## What an agent sees
 

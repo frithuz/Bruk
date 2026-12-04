@@ -1,10 +1,13 @@
 //! Reasoning effort levels as each agent's module offers them (BRUK-98).
 //!
-//! The levels come from the agent's settings page: the choices of the field linked to the
-//! `reasoning_effort` session option. Bruk lists them in the chat composer, and checks every
-//! effort a session is opened with against them, so a level saved for another agent, or one an
-//! older module offered, isn't passed on as it is: it moves to the nearest level the agent offers,
-//! or, when Bruk can't tell where it falls, is left to the agent's default.
+//! The levels come from the agent's check, which lists them as the agent's sessions offer them
+//! (BRUK-138), or else from its settings page: the choices of the field linked to the
+//! `reasoning_effort` session option, where the agent modules list the same levels. Bruk lists
+//! them in the chat composer, and checks every effort a session is opened with against the page's,
+//! so a level saved for another agent, or one the agent no longer offers, isn't passed on as it
+//! is: it moves to the nearest level the agent offers, or, when Bruk can't tell where it falls, is
+//! left to the agent's default. The session then sends the level as its own option writes it
+//! (`xhigh` or `extra_high`).
 
 use factory_module_api::settings::{FieldKind, SelectChoice, SettingsSchema};
 

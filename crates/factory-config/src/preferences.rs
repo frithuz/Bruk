@@ -122,13 +122,14 @@ pub struct AgentAccount {
     pub id: String,
     pub provider: AgentProviderId,
     pub display_name: String,
-    /// The models the agent's module listed at its last check, for the agent's pickers. Never
-    /// saved, so a newer module's list replaces them.
-    #[serde(skip)]
+    /// The models the agent's module listed at its last check, as the agent's sessions offer them,
+    /// for the agent's pickers and Validate. Saved with the account, so they're there at launch
+    /// before the module is asked again; each check replaces them (BRUK-138).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_models: Vec<ClaudeModelOption>,
-    /// The reasoning effort levels the agent's settings page offered at its last check, for the
-    /// agent's pickers. Never saved, like the models.
-    #[serde(skip)]
+    /// The reasoning effort levels the agent's module listed at its last check, as the agent's
+    /// sessions write them, for the agent's pickers. Saved like the models.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_efforts: Vec<SelectChoice>,
     #[serde(default)]
     pub used_by_projects: Vec<String>,
@@ -765,25 +766,35 @@ impl AppPreferences {
             )
     }
 
-    /// Puts the models an agent's module reported in its pickers. They aren't saved.
+    /// Puts the models an agent's module listed at a check in its pickers, which keep them until
+    /// the next. Returns whether they changed, so they are saved.
     pub fn set_agent_module_models(
         &mut self,
         provider: &AgentProviderId,
         models: Vec<ClaudeModelOption>,
-    ) {
-        if let Some(account) = self.agent_account_mut(provider) {
-            account.available_models = models;
+    ) -> bool {
+        match self.agent_account_mut(provider) {
+            Some(account) if account.available_models != models => {
+                account.available_models = models;
+                true
+            }
+            _ => false,
         }
     }
 
-    /// Puts the effort levels an agent's settings page offers in its pickers. They aren't saved.
+    /// Puts the effort levels an agent's module listed at a check in its pickers, which keep them
+    /// until the next. Returns whether they changed, so they are saved.
     pub fn set_agent_module_efforts(
         &mut self,
         provider: &AgentProviderId,
         efforts: Vec<SelectChoice>,
-    ) {
-        if let Some(account) = self.agent_account_mut(provider) {
-            account.available_efforts = efforts;
+    ) -> bool {
+        match self.agent_account_mut(provider) {
+            Some(account) if account.available_efforts != efforts => {
+                account.available_efforts = efforts;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1244,16 +1255,20 @@ mod tests {
         let account = prefs.agent_account_for(&codex).unwrap();
         assert_eq!(account.available_models.len(), 1);
         assert_eq!(account.available_efforts.len(), 2);
-        // Like the models, the levels come from the module at each check, so they aren't saved.
+        // What the last check listed is saved with the account, for the pickers at launch.
         let saved: AppPreferences =
             serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
+        let saved_account = saved.agent_account_for(&codex).unwrap();
+        assert_eq!(saved_account.available_models, account.available_models);
+        assert_eq!(saved_account.available_efforts, account.available_efforts);
+        // Setting the same again changes nothing, so nothing needs saving.
         assert!(
-            saved
-                .agent_account_for(&codex)
-                .unwrap()
-                .available_efforts
-                .is_empty()
+            !prefs.set_agent_module_efforts(
+                &codex,
+                sample_efforts(&[("low", "low"), ("high", "high")])
+            )
         );
+        assert!(prefs.set_agent_module_efforts(&codex, sample_efforts(&[("low", "low")])));
 
         // Removing one selects the first agent left, and none once all are gone.
         assert_eq!(

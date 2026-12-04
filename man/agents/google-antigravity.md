@@ -47,6 +47,18 @@ untrusted instead, so the hooks don't run. Each session gets the project's
 `.agents/mcp_config.json`), and runs in the server's `default` mode for read-only and workspace write,
 or `yolo` for full access, never `auto_edit`. The model and thinking level are set for each session.
 
+## Models and thinking levels
+
+The models and thinking levels depend on how Antigravity is signed in. With a Google login, Google
+decides which models you get, and the thinking levels are `low`, `medium`, `high`, `xhigh` and
+`max`. With an API key or Agent Platform, the server has a fixed list, whose highest level is
+`extra_high`. Once a sign-in method is kept, each check opens a session to read them (with
+`BROWSER` set to `/usr/bin/true`, as a session's is, and stopped should the server start a
+sign-in by itself), so the settings page, the pickers and Validate offer what your sign-in does
+(see [Models and effort](README.md#models-and-effort)). Until then they're the API key's list. A
+step's or chat's thinking level goes to the server as the session writes it: `xhigh` or
+`extra_high`, whichever it lists.
+
 The server reads the repository's `AGENTS.md` and `GEMINI.md` itself, whatever the step's or chat's
 Bruk agent says: Bruk can't keep them out, and a session whose Bruk agent leaves the repository's
 instructions out says it has them anyway.

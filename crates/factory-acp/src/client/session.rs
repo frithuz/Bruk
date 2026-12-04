@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    path::Path,
     sync::{
         Arc, Condvar, Mutex, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
@@ -31,7 +32,7 @@ use super::{
     lock, permission,
     usage::UsageTracker,
 };
-use crate::instructions;
+use crate::{choices::SessionChoices, instructions};
 
 /// How long closing a session waits for `session/close`.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -125,14 +126,7 @@ impl State {
     fn set_options(&mut self, options: &[Value], adapter: &dyn super::AcpAdapter) {
         self.options.clear();
         self.boolean_options.clear();
-        for option in options {
-            // One option the SDK can't read doesn't hide the others.
-            let Ok(option) = serde_json::from_value::<acp::SessionConfigOption>(option.clone())
-            else {
-                continue;
-            };
-            let (mut option, boolean) = config_option(&option);
-            adapter.refine_config_option(&mut option);
+        for (option, boolean) in read_options(options, adapter) {
             if boolean {
                 self.boolean_options.insert(option.id.clone());
             }
@@ -174,6 +168,25 @@ impl State {
             .find(|option| option.id == id)
             .map(|option| option.current_value.clone())
     }
+}
+
+/// The options an answer lists, as the adapter refines them, each with whether it is a boolean.
+/// One option the SDK can't read doesn't hide the others.
+fn read_options(
+    options: &[Value],
+    adapter: &dyn super::AcpAdapter,
+) -> Vec<(SessionConfigOption, bool)> {
+    options
+        .iter()
+        .filter_map(|option| {
+            serde_json::from_value::<acp::SessionConfigOption>(option.clone()).ok()
+        })
+        .map(|option| {
+            let (mut option, boolean) = config_option(&option);
+            adapter.refine_config_option(&mut option);
+            (option, boolean)
+        })
+        .collect()
 }
 
 fn category_name(category: &acp::SessionConfigOptionCategory) -> Option<String> {
@@ -684,12 +697,15 @@ fn set_option_params(core: &SessionCore, setting: &ConfigSetting) -> Value {
     params
 }
 
-/// Sets one option, keeping the options list the agent answers with.
+/// Sets one option, keeping the options list the agent answers with. A value the option lists
+/// written another way goes as the option writes it ([`as_listed`]).
 fn apply_setting(
     connection: &AcpConnection,
     core: &SessionCore,
     setting: &ConfigSetting,
 ) -> Result<(), AgentError> {
+    let listed = as_listed(&lock(&core.state), setting);
+    let setting = listed.as_ref().unwrap_or(setting);
     let method = "session/set_config_option";
     let answer = connection
         .send(method, set_option_params(core, setting))
@@ -705,6 +721,48 @@ fn apply_setting(
         lock(&core.state).set_options(options, core.shared.adapter.as_ref());
     }
     Ok(())
+}
+
+/// `setting` with its value as its option lists it, when the option lists it written another way:
+/// in other letters (`High`), or as the same effort level by its other name, Antigravity's
+/// `extra_high` for `xhigh` and the other way round, whichever its option offers (BRUK-138).
+/// `None` when it goes as it is: the option lists it so, lists nothing like it, or isn't a choice.
+fn as_listed(state: &State, setting: &ConfigSetting) -> Option<ConfigSetting> {
+    let ConfigValue::Id(value) = &setting.value else {
+        return None;
+    };
+    let option = state
+        .options
+        .iter()
+        .find(|option| option.id == setting.option_id)?;
+    if state.boolean_options.contains(&option.id)
+        || option.choices.iter().any(|choice| choice.value == *value)
+    {
+        return None;
+    }
+    let wanted = listed_name(value);
+    let choice = option
+        .choices
+        .iter()
+        .find(|choice| listed_name(&choice.value) == wanted)?;
+    let mut listed = setting.clone();
+    listed.value = ConfigValue::Id(choice.value.clone());
+    Some(listed)
+}
+
+/// A value as [`as_listed`] compares it with an option's: in lower case without `_`, `-` or
+/// spaces, and `extra high` as `xhigh`, as other agents call that level.
+fn listed_name(value: &str) -> String {
+    let name: String = value
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-' | ' '))
+        .flat_map(char::to_lowercase)
+        .collect();
+    if name == "extrahigh" {
+        "xhigh".to_owned()
+    } else {
+        name
+    }
 }
 
 fn set_mode(connection: &AcpConnection, core: &SessionCore, mode: &str) -> Result<(), AgentError> {
@@ -758,6 +816,51 @@ fn put_in_mode(
 }
 
 impl AcpConnection {
+    /// What the agent's sessions offer to choose from (BRUK-138): opens a session in
+    /// `working_dir` with `session/new`, with no MCP servers and nothing of the adapter's, reads
+    /// the models and effort levels its config options list (as the adapter refines them), and
+    /// closes it again with `session/close` when the agent has it. Nothing is prompted, and the
+    /// connection stays open. For an agent's check, which keeps what this finds
+    /// ([`SessionChoices::keep`]).
+    pub fn session_choices(
+        &self,
+        working_dir: &Path,
+        cancel: &CancelToken,
+    ) -> Result<SessionChoices, AgentError> {
+        let method = OpenKind::New.method();
+        let answer = self
+            .send(method, json!({ "cwd": working_dir, "mcpServers": [] }))
+            .and_then(|pending| {
+                pending.wait_cancellable(
+                    Some(self.options.request_timeout),
+                    Some(cancel),
+                    self.options.cancel_grace,
+                )
+            })
+            .map_err(|err| self.agent_error(err, method, &[], true))?;
+        if let Some(id) = answer.get("sessionId").and_then(Value::as_str) {
+            if self.info.close_session && !self.has_ended() {
+                let _ = self.request(
+                    "session/close",
+                    json!({ "sessionId": id }),
+                    Some(CLOSE_TIMEOUT),
+                    None,
+                );
+            }
+            // Drops what it reported meanwhile.
+            self.shared.unregister(id);
+        }
+        let options: Vec<SessionConfigOption> = answer
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .map(|options| read_options(options, self.shared.adapter.as_ref()))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(option, _)| option)
+            .collect();
+        Ok(SessionChoices::from_options(&options))
+    }
+
     /// Opens a session on this connection.
     ///
     /// - A new session uses `session/new`. Reopening one (with

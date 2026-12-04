@@ -480,8 +480,9 @@ fn check_range<T: PartialOrd + fmt::Display>(
     Ok(())
 }
 
-/// One option of a [`FieldKind::Choice`], or a model in
-/// [`AgentStatus::available_models`](crate::agent::AgentStatus::available_models).
+/// One option of a [`FieldKind::Choice`], a model in
+/// [`AgentStatus::available_models`](crate::agent::AgentStatus::available_models), or an effort
+/// level in [`AgentStatus::available_efforts`](crate::agent::AgentStatus::available_efforts).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SelectChoice {

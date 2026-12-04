@@ -3,6 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use factory_acp::{
+    choices::SessionChoices,
     client::{AcpAuthState, AcpAuthStatus, AcpConnection, ClientOptions, SessionOptions},
     install::{AgentLaunch, BinaryAgentInstaller, BinaryAgentSpec},
     registry::RegistryClient,
@@ -128,7 +129,8 @@ impl ClaudeAgent {
     /// the sign-in Bruk made, so it says whether Claude uses them. A sign-in that can't work (a
     /// cloud one missing a setting, or one Claude reports another login than) needs signing in
     /// again, rather than being unknown, so runs and chats wait for it (BRUK-117); Bruk keeps the
-    /// method, which is still the one chosen.
+    /// method, which is still the one chosen. Once it is signed in, the models and effort levels its
+    /// sessions offer are read from a session and kept ([`SessionChoices::read`]).
     fn auth_status(&self, ctx: &ModuleContext) -> Result<AuthStatus, AgentError> {
         let cancel = CancelToken::new();
         let mut method = login::method(ctx);
@@ -176,7 +178,11 @@ impl ClaudeAgent {
                 status
             }
         };
-        Ok(login::with_method(status, method))
+        let status = login::with_method(status, method);
+        if status.is_signed_in() {
+            SessionChoices::read(ctx, &running.connection, &cancel);
+        }
+        Ok(status)
     }
 
     /// Signs in with one of Bruk's own methods: checks that Claude, started with the key or cloud
@@ -403,7 +409,10 @@ impl AgentProvider for ClaudeAgent {
         let config_dir = ClaudeHome::locate(ctx)
             .ok()
             .map(|home| home.config_dir().display().to_string());
-        Ok(settings::schema(config_dir.as_deref()))
+        Ok(settings::schema(
+            config_dir.as_deref(),
+            &SessionChoices::kept(ctx),
+        ))
     }
 
     fn status(&self, ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
@@ -420,7 +429,10 @@ impl AgentProvider for ClaudeAgent {
                 methods: Vec::new(),
             }
         };
-        Ok(AgentStatus::new(install, auth).with_models(settings::models()))
+        let offered = SessionChoices::kept(ctx);
+        Ok(AgentStatus::new(install, auth)
+            .with_models(settings::models(&offered))
+            .with_efforts(settings::efforts(&offered)))
     }
 
     fn install_or_update(

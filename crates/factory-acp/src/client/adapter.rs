@@ -377,7 +377,8 @@ pub struct StandardAdapter;
 
 impl AcpAdapter for StandardAdapter {}
 
-fn find_option<'a>(
+/// The option among `options` with one of `ids`, or else the first in `category`.
+pub(crate) fn find_option<'a>(
     options: &'a [SessionConfigOption],
     ids: &[&str],
     category: &str,

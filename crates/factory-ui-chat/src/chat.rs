@@ -531,7 +531,7 @@ fn provider_and_model_card() -> impl IntoElement {
                 .border_color(palette::divider_color())
                 .bg(palette::card_inset_bg())
                 .child(dynamic(|| {
-                    // Only agents whose settings page offers effort levels get the picker.
+                    // Only agents that offer effort levels get the picker.
                     let has_effort = !store::chat_effort_options().is_empty();
                     if has_effort {
                         view()

@@ -54,6 +54,7 @@ use std::{
     time::Duration,
 };
 
+pub(crate) use adapter::find_option;
 pub use adapter::{
     AcpAdapter, ConfigSetting, ConfigValue, EFFORT_OPTION_IDS, ErrorContext, EventFilter,
     InputTokens, OpenKind, PERSISTENT_OPTION_IDS, SessionOpen, StandardAdapter,

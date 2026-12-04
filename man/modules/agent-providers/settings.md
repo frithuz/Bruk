@@ -59,8 +59,20 @@ Bruk stores the values through the module's `SettingsStore` (ask for `Capability
 the module reads them with `ctx.settings().load(..)`. A field with a `session_option_key`
 (`model`, `reasoning_effort`, `mode`, ...) is the default that a workflow step or a chat can
 override for one session; Bruk puts the result in the `SessionStartRequest`. Make the
-`reasoning_effort` field a choice: its options are the effort levels Bruk's pickers offer for the
-agent, and a level a step, chat or older page asks for that isn't one of them moves to the nearest
-one (`minimal` to `low`, say), or to the agent's default when Bruk can't place it, with a warning
-in the session. `SettingsSchema::validate` checks a schema and `check_values` checks values
-against it; call both in the module's tests.
+`reasoning_effort` field a choice: a level a step, chat or older page asks for that isn't one of
+its options moves to the nearest one (`minimal` to `low`, say), or to the agent's default when
+Bruk can't place it, with a warning in the session. `SettingsSchema::validate` checks a schema and
+`check_values` checks values against it; call both in the module's tests.
+
+Bruk's pickers offer the models and effort levels `status` lists (`AgentStatus::available_models`
+and `available_efforts`, written as the agent's sessions write them), and Bruk saves them with the
+check. Without effort levels there, the pickers offer the `reasoning_effort` field's options.
+Validate and a running step or chat check a subagent's model against the models the last check
+listed. So list the same models and levels on the page, as the `model` and `reasoning_effort`
+fields' options, and leave a field without a default its options don't have (`validate` refuses
+one on a choice that takes no typed-in values). Bruk's own agent modules read both lists from a session their check opens once the agent is
+signed in, `factory_acp::choices::SessionChoices::read` on the check's connection, which keeps
+them in the module's data folder; `SessionChoices::kept` gives the page and later checks what the
+last one read, so the lists the module ships with only stand in until then. The ACP client sends
+each option's value as the session's option lists it, so `xhigh` reaches an agent that lists
+`extra_high` as `extra_high`.

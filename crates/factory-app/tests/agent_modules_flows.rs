@@ -29,8 +29,8 @@ use factory_module_api::{
         AuthStatus, BRUK_MCP_TOKEN_ENV, DownloadPreview, InstallRequest, InstallStatus,
         McpServerState, McpServerTransport, PermissionDecision, PermissionOption,
         PermissionOptionKind, PermissionRequest, PromptCapabilities, PromptContent, PromptOutcome,
-        PromptRequest, SessionStartRequest, SignInRequest, StopReason, ToolCall, ToolCallStatus,
-        ToolCallUpdate, ToolKind, UsageReport, UsageScope,
+        PromptRequest, SessionConfigOption, SessionStartRequest, SignInRequest, StopReason,
+        ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind, UsageReport, UsageScope,
     },
     definitions::DefinitionBundle,
     issues::{
@@ -120,6 +120,8 @@ struct FakeState {
     agent: Option<(&'static str, &'static str)>,
     /// The models the status lists.
     models: Vec<SelectChoice>,
+    /// The models a session's model option offers; without any, it has no options.
+    session_models: Vec<SelectChoice>,
     /// How Bruk answered the agent's question about calling one of Bruk's own tools.
     bruk_answer: Option<PermissionDecision>,
     /// What each of the agent's waits for its subagents answered, in order.
@@ -647,6 +649,20 @@ impl AgentSession for FakeChatSession {
         &self.id
     }
 
+    fn config_options(&self) -> Vec<SessionConfigOption> {
+        let models = self.fake.state().session_models.clone();
+        let Some(current) = models.first() else {
+            return Vec::new();
+        };
+        let option = SessionConfigOption::new("model", "Model", current.value.clone())
+            .with_category("model");
+        vec![
+            models
+                .into_iter()
+                .fold(option, SessionConfigOption::with_choice),
+        ]
+    }
+
     fn prompt(
         &self,
         request: PromptRequest,
@@ -840,7 +856,12 @@ impl BrukClient {
 
     /// Starts Helper on `task`, and returns its id.
     fn delegate(&mut self, task: &str) -> String {
-        let answer = self.call("delegate_to_helper", json!({ "task": task }));
+        self.delegate_to("helper", task)
+    }
+
+    /// Starts the subagent `id` on `task`, and returns its child's id.
+    fn delegate_to(&mut self, id: &str, task: &str) -> String {
+        let answer = self.call(&format!("delegate_to_{id}"), json!({ "task": task }));
         answer.split('`').nth(1).unwrap_or_default().to_owned()
     }
 
@@ -1032,6 +1053,23 @@ fn saved_check(db_path: &Path) -> Option<AgentModuleCheck> {
         .agent_modules
         .last_check("claude")
         .cloned()
+}
+
+/// The models Preferences has saved for Claude, as its last check listed them.
+fn saved_models(db_path: &Path) -> Vec<String> {
+    ProjectDatabase::open(db_path)
+        .ok()
+        .and_then(|db| db.load_preferences().ok().flatten())
+        .and_then(|prefs| {
+            prefs.agent_account("claude").map(|account| {
+                account
+                    .available_models
+                    .iter()
+                    .map(|model| model.value.clone())
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
 }
 
 fn ready_as(account: &str) -> AgentModuleCheck {
@@ -5584,4 +5622,99 @@ fn validating_a_workflow_warns_about_subagents_that_run_otherwise_than_written()
     assert!(screen.shows(
         "• Warning: Step 'Lead the work': Claude doesn't offer the model 'fake-model-1' that subagent 'helper' asks for, so it runs on its parent's model."
     ));
+}
+
+/// A running step runs a subagent on the model it asks for only when the step's agent's check
+/// listed it, the list Validate checks against, whatever the step's session offers (BRUK-138):
+/// Validate warns about Helper's model, the session offers it, and Helper still runs on the step's
+/// model, saying so, while Checker runs on the listed model it names.
+#[test]
+fn a_running_step_agrees_with_validate_about_its_subagents_models() {
+    let fake = Fake::ready();
+    fake.state().models = vec![SelectChoice::new("fake-model-9", "Fake Model 9")];
+    fake.state().session_models = vec![
+        SelectChoice::new("fake-model-1", "Fake Model 1"),
+        SelectChoice::new("fake-model-9", "Fake Model 9"),
+    ];
+    fake.script(|turn| match turn.text.as_str() {
+        "Help." | "Check." => {
+            turn.reply("My part is done.");
+            done()
+        }
+        _ => {
+            let mut bruk = turn.bruk();
+            let helper = bruk.delegate_to("helper", "Help.");
+            let checker = bruk.delegate_to("checker", "Check.");
+            let waits = vec![bruk.wait(&[&helper]), bruk.wait(&[&checker])];
+            turn.fake.state().waits = waits;
+            turn.reply("Both are in.");
+            done()
+        }
+    });
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("lead-repo");
+    init_repo(&repo_dir);
+    let agents = repo_dir.join(".agents/bruk/agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    for (file, text) in [
+        (
+            "lead.md",
+            "---\nname: Lead\ndescription: Leads the work.\nsandbox: workspace_write\nsubagents: [helper, checker]\n---\nYou lead the work.\n",
+        ),
+        (
+            "helper.md",
+            "---\nname: Helper\ndescription: Does one part of the work.\nsandbox: workspace_write\nmodel: fake-model-1\n---\nYou help.\n",
+        ),
+        (
+            "checker.md",
+            "---\nname: Checker\ndescription: Checks the work.\nsandbox: workspace_write\nmodel: Fake Model 9\n---\nYou check.\n",
+        ),
+    ] {
+        std::fs::write(agents.join(file), text).unwrap();
+    }
+    write_delegate_workflow(&repo_dir);
+
+    let mut app = start_with_claude(db_path.clone());
+    wait_until(&mut app, "checking Claude at launch", || {
+        saved_check(&db_path) == Some(ready_as("me@example.com"))
+    });
+    // What the check listed is saved with it, for the pickers at the next launch.
+    wait_until(&mut app, "Claude's models to be saved", || {
+        saved_models(&db_path) == ["fake-model-9"]
+    });
+    link_project(&mut app, "lead-repo", &repo_dir);
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for_within("id:wfo-row-delegate", WAIT).unwrap();
+    app.press("id:wfo-row-delegate").unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    press_until(
+        &mut app,
+        "id:wfe-header-validate",
+        "Valid workflow — 1 steps, ready to run, with 1 warning.",
+    );
+    assert!(app.screen().shows(
+        "• Warning: Step 'Lead the work': Claude doesn't offer the model 'fake-model-1' that subagent 'helper' asks for, so it runs on its parent's model."
+    ));
+
+    // Run from the editor.
+    app.press("id:wfe-header-run").unwrap();
+    app.wait_for("id:wfe-run-start").unwrap();
+    app.press("id:wfe-run-start").unwrap();
+    wait_until(&mut app, "the run to end", || run_saved(&db_path, 1));
+    let sessions = fake.state().sessions.clone();
+    let [lead, helper, checker] = sessions.as_slice() else {
+        panic!("{sessions:#?}");
+    };
+    assert_ne!(helper.model.as_deref(), Some("fake-model-1"));
+    assert_eq!(helper.model, lead.model);
+    assert_eq!(checker.model.as_deref(), Some("fake-model-9"));
+    app.press("role:button[Subagent Helper (helper-1)]")
+        .unwrap();
+    app.wait_for_within(
+        "Claude doesn't offer the model fake-model-1 that subagent Helper asks for, so it runs on the step's model.",
+        WAIT,
+    )
+    .unwrap();
 }

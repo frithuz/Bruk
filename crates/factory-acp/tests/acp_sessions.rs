@@ -8,6 +8,7 @@ use std::{
 };
 
 use factory_acp::{
+    choices::SessionChoices,
     client::{AcpAdapter, AcpConnection, AcpSession, ClientOptions, EventFilter, SessionOptions},
     instructions::{self, RepoInstructions},
     testing::{FakeAcpAgent, FakeTurnEnd},
@@ -20,6 +21,7 @@ use factory_module_api::{
         SessionStartRequest, StopReason, ToolKind, UsageScope,
     },
     services::{ProcessSpec, SessionEnvToken},
+    settings::SelectChoice,
     testing::RecordingSessionCallbacks,
 };
 use serde_json::{Map, Value, json};
@@ -1179,6 +1181,84 @@ fn a_required_mode_the_agent_lacks_stops_the_session() {
         "{result:?}"
     );
     assert_eq!(agent.received("session/close").len(), 1);
+}
+
+/// What an agent's check reads (BRUK-138): a session opened for nothing else, its models and
+/// effort levels as its options list them, closed again on a connection that stays open.
+#[test]
+fn a_session_opened_to_read_its_choices_lists_them_and_closes() {
+    let agent = FakeAcpAgent::new();
+    let connection = connect(&agent);
+    let choices = connection
+        .session_choices(std::path::Path::new("/data/check"), &CancelToken::new())
+        .unwrap();
+    let listed = |values: &[&str]| -> Vec<SelectChoice> {
+        values
+            .iter()
+            .map(|value| SelectChoice::new(*value, *value))
+            .collect()
+    };
+    assert_eq!(
+        choices,
+        SessionChoices::new(
+            listed(&["large", "small"]),
+            listed(&["low", "medium", "high"])
+        )
+    );
+    let new = &agent.received("session/new")[0];
+    assert_eq!(new["cwd"], "/data/check");
+    assert_eq!(new["mcpServers"], json!([]));
+    assert!(new.get("_meta").is_none(), "{new}");
+    let new_id = agent.received("session/close")[0]["sessionId"].clone();
+    assert!(new_id.is_string());
+    // Nothing was set or prompted, and the connection still opens sessions.
+    assert!(agent.received("session/set_config_option").is_empty());
+    assert!(agent.received("session/prompt").is_empty());
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let _session = open(&connection, &request(SandboxMode::ReadOnly), &callbacks);
+}
+
+/// An effort level goes as the session's own option writes it (BRUK-138): `xhigh` to an option
+/// that lists `extra_high` and the other way round, and in the option's letters.
+#[test]
+fn effort_levels_go_as_the_sessions_option_writes_them() {
+    let options = |levels: &[&str]| {
+        json!([
+            {
+                "id": "thinking_level", "name": "Thinking", "type": "select",
+                "category": "thought_level", "currentValue": "low",
+                "options": levels.iter().map(|level| json!({ "value": level, "name": level })).collect::<Vec<_>>(),
+            },
+        ])
+    };
+    for (levels, wanted, sent) in [
+        (&["low", "high", "extra_high"][..], "xhigh", "extra_high"),
+        (&["low", "high", "xhigh", "max"][..], "extra_high", "xhigh"),
+        (&["low", "high", "xhigh", "max"][..], "High", "high"),
+        (&["low", "high", "xhigh", "max"][..], "max", "max"),
+    ] {
+        let agent = FakeAcpAgent::new().with_config_options(options(levels));
+        // An agent with no modes, so only the effort is set.
+        let connection = connect_with(&agent, Arc::new(factory_acp::client::StandardAdapter));
+        let callbacks = Arc::new(RecordingSessionCallbacks::new());
+        let session = open(
+            &connection,
+            &request(SandboxMode::ReadOnly).with_reasoning_effort(wanted),
+            &callbacks,
+        );
+        assert_eq!(
+            config_sets(&agent),
+            [("thinking_level".to_owned(), json!(sent))],
+            "{wanted} to {levels:?}"
+        );
+        assert!(callbacks.events().is_empty(), "{:?}", callbacks.events());
+        let option = session
+            .config_options()
+            .into_iter()
+            .find(|option| option.id == "thinking_level")
+            .unwrap();
+        assert_eq!(option.current_value, sent);
+    }
 }
 
 #[test]

@@ -18,6 +18,7 @@ use factory_module_api::{
         PromptRequest, SandboxMode, SessionStartRequest, SignInRequest, ToolPolicy,
     },
     services::{ProcessEnvMode, SessionEnvToken},
+    settings::{FieldKind, SelectChoice, SettingsSchema},
     testing::{RecordingSessionCallbacks, TestHost},
 };
 use serde_json::{Value, json};
@@ -120,6 +121,61 @@ impl Fixture {
     fn config(&self) -> toml::Table {
         toml::from_str(&fs::read_to_string(self.home.join("config.toml")).unwrap()).unwrap()
     }
+}
+
+fn values(choices: &[SelectChoice]) -> Vec<String> {
+    choices.iter().map(|choice| choice.value.clone()).collect()
+}
+
+/// The choices of the page's field `id`.
+fn field_values(schema: &SettingsSchema, id: &str) -> Vec<String> {
+    match &schema.field(id).unwrap().kind {
+        FieldKind::Choice { options, .. } => values(options),
+        other => panic!("{id} is {other:?}"),
+    }
+}
+
+/// Once Codex is signed in, its check reads the models and effort levels a session offers and
+/// keeps them: its status and its settings page offer them from then on, even when a later check
+/// can't open a session. Until then the fixed lists stand in (BRUK-138).
+#[test]
+fn the_check_offers_the_models_and_efforts_a_session_offers() {
+    let f = Fixture::new();
+    let status = f.agent.status(&f.ctx).unwrap();
+    assert!(!status.auth.is_signed_in(), "{:?}", status.auth);
+    assert!(f.fake.received("session/new").is_empty());
+    let fixed = values(&status.available_models);
+    assert_eq!(fixed.len(), 11, "{fixed:?}");
+    assert!(fixed.iter().any(|model| model == "gpt-5.5"), "{fixed:?}");
+    assert_eq!(
+        values(&status.available_efforts),
+        ["low", "medium", "high", "xhigh", "max", "ultra"]
+    );
+
+    f.fake.set_signed_in(true);
+    let status = f.agent.status(&f.ctx).unwrap();
+    assert!(status.auth.is_signed_in(), "{:?}", status.auth);
+    assert_eq!(values(&status.available_models), ["default", "small"]);
+    assert_eq!(values(&status.available_efforts), ["low", "ultra"]);
+    let new = &f.fake.received("session/new")[0];
+    assert_eq!(new["mcpServers"], json!([]));
+    assert!(f.fake.received("session/prompt").is_empty());
+    let schema = f.agent.settings_schema(&f.ctx).unwrap();
+    schema.validate().unwrap();
+    assert_eq!(field_values(&schema, "model"), ["default", "small"]);
+    assert_eq!(field_values(&schema, "reasoning_effort"), ["low", "ultra"]);
+    assert_eq!(
+        schema.field("reasoning_effort").unwrap().default,
+        Some(json!("low"))
+    );
+    // Codex no longer offers the page's usual model, so the page has no default model.
+    assert_eq!(schema.field("model").unwrap().default, None);
+
+    f.fake.set_signed_in(false);
+    let status = f.agent.status(&f.ctx).unwrap();
+    assert_eq!(f.fake.received("session/new").len(), 1);
+    assert_eq!(values(&status.available_models), ["default", "small"]);
+    assert_eq!(values(&status.available_efforts), ["low", "ultra"]);
 }
 
 #[test]

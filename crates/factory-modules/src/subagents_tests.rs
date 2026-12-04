@@ -846,7 +846,7 @@ fn a_child_runs_on_the_model_its_subagent_asks_for_only_when_the_parents_agent_o
         model: model.map(str::to_owned),
         not_offered: not_offered.map(str::to_owned),
     };
-    let models = ChildModels::new(Some("big-model".to_owned()));
+    let models = ChildModels::new(Some("big-model".to_owned()), Vec::new());
     // Before the parent's session is open, nothing is known to be offered.
     assert_eq!(
         models.pick(Some("fast-model")),
@@ -869,13 +869,39 @@ fn a_child_runs_on_the_model_its_subagent_asks_for_only_when_the_parents_agent_o
         pick(Some("big-model"), Some("huge-model"))
     );
     // A parent left on the agent's default leaves its children on it too.
-    let default = ChildModels::new(None);
+    let default = ChildModels::new(None, Vec::new());
     default.set_offered(&offering_models());
     assert_eq!(
         default.pick(Some("huge-model")),
         pick(None, Some("huge-model"))
     );
     assert_eq!(default.pick(Some("Big")), pick(Some("big-model"), None));
+}
+
+/// The models the agent's check listed decide, whatever the parent's session offers, so a running
+/// step agrees with Validate, which checks against the same list (BRUK-138).
+#[test]
+fn the_models_the_agents_check_listed_decide_over_the_sessions() {
+    use factory_module_api::settings::SelectChoice;
+    let listed = vec![
+        SelectChoice::new("fast-model", "Fast"),
+        SelectChoice::new("new-model", "New"),
+    ];
+    let models = ChildModels::new(Some("big-model".to_owned()), listed);
+    let pick = |wanted: &str| models.pick(Some(wanted));
+    // Before the session is open as after, and whatever it offers.
+    assert_eq!(pick("New").model.as_deref(), Some("new-model"));
+    models.set_offered(&offering_models());
+    assert_eq!(pick("new-model").model.as_deref(), Some("new-model"));
+    assert_eq!(pick("fast").model.as_deref(), Some("fast-model"));
+    // The session offers `big-model`, but the check didn't list it.
+    assert_eq!(
+        pick("Big"),
+        ModelPick {
+            model: Some("big-model".to_owned()),
+            not_offered: Some("Big".to_owned()),
+        }
+    );
 }
 
 #[test]

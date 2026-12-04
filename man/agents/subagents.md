@@ -49,7 +49,9 @@ aren't available.
   (Antigravity reads `AGENTS.md` and `GEMINI.md` itself either way), and its effort.
 - **Its own tool lists,** `tools.allow` and `tools.deny`, not those of the agent that starts it.
   Bruk holds it to them as it holds a step's agent, whichever agent it runs on.
-- **Its model** when the agent offers it, by value or name. One that asks for none, or for
+- **Its model** when the agent offers it, by value or name: one of the models the agent's last
+  check listed, the list Validate checks it against, whatever the step's or chat's session offers
+  (see [Models and effort](README.md#models-and-effort)). One that asks for none, or for
   `inherit`, runs on the step's or chat's model; so does one whose model the agent doesn't offer,
   and the step's transcript or the chat says so.
 - **The step's sandbox mode or the chat's access,** or its own when that's narrower, never a wider
@@ -195,7 +197,8 @@ agent that step runs on:
   step or chat itself.
 - **A subagent that asks for a model its agent doesn't offer** gets a warning, since it would run
   on the step's model. Validate checks it against the models the step's agent listed at its last
-  check, so an agent that hasn't listed any yet, or needs signing in, isn't checked.
+  check, as a running step does, so an agent that hasn't listed any yet, or needs signing in,
+  isn't checked.
 - **An agent whose `tools.deny` covers Bruk's own server** (`mcp__bruk`, `mcp__*`, or one of its
   tools) gets a warning that those rules don't apply to the start and wait tools.
 

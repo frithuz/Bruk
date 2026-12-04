@@ -376,7 +376,10 @@ fn step_children(
             step_title: transcript.step_name.to_owned(),
             provider: transcript.provider.clone(),
         },
-        models: ChildModels::new(bundle.model.clone()),
+        models: ChildModels::new(
+            bundle.model.clone(),
+            host.offered_models(transcript.provider.as_str()),
+        ),
         agent: host
             .agent(transcript.provider.as_str())
             .map(|info| info.descriptor),
@@ -1179,7 +1182,8 @@ fn run_session(
         session.close();
         return SessionEnd::Blocked;
     }
-    // A child runs on the model its subagent asks for only when the step's agent offers it.
+    // A child runs on the model its subagent asks for only when the step's agent offers it: one its
+    // check listed, or, for an agent that lists none, one its session does.
     if let Some(children) = children {
         children
             .launcher

@@ -12,8 +12,9 @@
 //! page opens, on Check Again, and after installs, sign-ins and settings changes, and at once when
 //! a session or turn finds it signed out, which counts as signed out for chats and new runs until
 //! that check answers (BRUK-117), and for runs already going only once it confirms it (BRUK-125).
-//! What each check finds is kept in Preferences for the agent's row, and the models it lists and
-//! the effort levels its settings page offers fill the agent's pickers.
+//! What each check finds is kept in Preferences for the agent's row, and the models and effort
+//! levels it lists, as the agent's sessions offer them (BRUK-138), fill the agent's pickers and are
+//! kept with it.
 //! Installs and sign-ins are followed while they run:
 //! their progress, the page to sign in at and the device code are read every quarter second.
 //! Pages are kept in a signal of their own, so following an install doesn't draw the rest of the
@@ -486,8 +487,12 @@ fn check_status(provider: &AgentProviderId, explicit: bool) {
                 Ok(_) => answered.recv().ok(),
                 Err(err) => Some(Err(err)),
             };
-            // The effort levels its settings page offers, for the agent's pickers (BRUK-98).
+            // The effort levels it offers, for the agent's pickers: as its check listed them, or
+            // else as its settings page does (BRUK-98, BRUK-138).
             let efforts = match &status {
+                Some(Ok(status)) if !status.available_efforts.is_empty() => {
+                    Some(status.available_efforts.clone())
+                }
                 Some(Ok(_)) => host
                     .settings_schema(slug)
                     .ok()
@@ -507,7 +512,7 @@ fn check_status(provider: &AgentProviderId, explicit: bool) {
 }
 
 /// Shows a check's answer on the page, saying what it found when the user asked for it, and keeps
-/// it for the agent's row, with the effort levels its settings page offers.
+/// it for the agent's row, with the models and effort levels it listed.
 fn apply_status(
     provider: &AgentProviderId,
     status: Result<AgentStatus, HostError>,
@@ -630,8 +635,9 @@ fn model_options(models: &[SelectChoice]) -> Vec<ClaudeModelOption> {
 }
 
 /// Keeps what a check found in Preferences, for the agent's row and the next launch, and puts the
-/// models the module listed and the effort levels its settings page offers in the agent's
-/// pickers. It is saved when it changed, and after every check the user asked for.
+/// models and effort levels the module listed, as the agent's sessions offer them, in the agent's
+/// pickers, which Validate and running steps check subagents' models against too (BRUK-138). It
+/// is saved, the lists with it, when it changed, and after every check the user asked for.
 fn record_check(
     provider: &AgentProviderId,
     check: AgentModuleCheck,
@@ -660,12 +666,12 @@ fn record_check(
         core().update(|core| {
             preferences_window().update(|prefs_window| {
                 secrets().update(|secrets| {
-                    let changed = core.note_agent_check(provider, check);
+                    let mut changed = core.note_agent_check(provider, check);
                     if let Some(models) = models {
-                        core.preferences.set_agent_module_models(provider, models);
+                        changed |= core.preferences.set_agent_module_models(provider, models);
                     }
                     if let Some(efforts) = efforts {
-                        core.preferences.set_agent_module_efforts(provider, efforts);
+                        changed |= core.preferences.set_agent_module_efforts(provider, efforts);
                     }
                     if changed || explicit {
                         core.persist_preferences(prefs_window, secrets);

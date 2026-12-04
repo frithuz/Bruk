@@ -28,7 +28,12 @@ the run waits at that step, or the chat freezes, as Needs sign-in until Codex is
 
 Its settings page has the session defaults (model, reasoning effort and fast mode) and **Hide from
 shell commands**, the environment variables kept out of the shell Codex runs commands in (Bruk
-always hides `CODEX_CONFIG`). It shows the installed ACP adapter and Codex versions, and the
+always hides `CODEX_CONFIG`). The models and effort levels are the ones Codex's sessions offer, as
+its last check read them (see [Models and effort](README.md#models-and-effort)): Codex refreshes
+its catalog from OpenAI, so they follow it. Until Codex has been checked while signed in, they're
+the visible models of Codex 0.172's own catalog, with every effort level from `low` to `ultra`.
+Not every model offers every level (`gpt-6-luna` has no `ultra`, `gpt-5.5` stops at `xhigh`): when
+Codex won't set a level for the session's model, the session says so in a warning. It shows the installed ACP adapter and Codex versions, and the
 Node.js and pnpm in use, each with a button to switch between yours and Bruk's copy, and
 **Re-detect**. When a Codex release refuses your Node.js, Bruk installs and runs that release on its
 own copy, and the page says why. Bruk installs a release only once it, and everything it needs, is a

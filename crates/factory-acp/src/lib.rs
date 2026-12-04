@@ -6,6 +6,8 @@
 //!
 //! - [`bruk_mcp`]: how Claude, Codex and Antigravity are given Bruk's own MCP server, which serves a
 //!   session the tools Bruk gives it, and how each says a permission request is about it.
+//! - [`choices`]: the models and effort levels an agent's sessions offer, which its check reads
+//!   from a session and keeps for its settings page and its next checks.
 //! - [`client`]: the ACP client: a connection to an agent over its stdin and stdout, signing in,
 //!   and the module API's `AgentSession` on top, with hooks for each agent's quirks.
 //! - [`registry`]: the live ACP Registry, with the last copy kept for offline use and refreshed
@@ -35,6 +37,7 @@
 
 pub mod archive;
 pub mod bruk_mcp;
+pub mod choices;
 pub mod client;
 mod fsutil;
 pub mod install;

@@ -3,12 +3,15 @@
 //! The defaults a step or chat can override: the model, the effort, and Claude's `fast` and
 //! `ultracode` switches. Bruk sets each with `session/set_config_option` after every
 //! `session/new`, `session/load` and `session/resume`, when the adapter offers the option. The
-//! mode isn't here: the step's or chat's sandbox mode decides it.
+//! model and effort fields offer what the agent's last check read from a session
+//! ([`SessionChoices`]); the lists here only stand in until then (BRUK-138). The mode isn't here:
+//! the step's or chat's sandbox mode decides it.
 //!
 //! Also how long Claude waits for an MCP server to start (`MCP_TIMEOUT`), and what signing in with
 //! Amazon Bedrock or Google Vertex AI needs (the region, the AWS profile, the Google Cloud project),
 //! which the adapter is started with.
 
+use factory_acp::choices::SessionChoices;
 use factory_module_api::{
     ModuleContext,
     services::SettingsScope,
@@ -31,7 +34,8 @@ pub(crate) const VERTEX_REGION_FIELD: &str = "vertex_region";
 /// The range the page accepts for `MCP_TIMEOUT`: a second to five minutes.
 const MCP_TIMEOUT_RANGE: (i64, i64) = (1_000, 300_000);
 
-/// The models Claude's `model` option offers. Others can be typed in.
+/// The models Claude's `model` option offers until a check reads them from a session. Others can
+/// be typed in.
 pub(crate) const MODELS: &[(&str, &str)] = &[
     ("default", "Default (Opus)"),
     ("opus", "Opus"),
@@ -40,7 +44,7 @@ pub(crate) const MODELS: &[(&str, &str)] = &[
     ("haiku", "Haiku"),
 ];
 
-/// The values of Claude's `effort` option.
+/// The values of Claude's `effort` option until a check reads them from a session.
 pub(crate) const EFFORTS: &[(&str, &str)] = &[
     ("default", "Default"),
     ("low", "Low"),
@@ -50,8 +54,20 @@ pub(crate) const EFFORTS: &[(&str, &str)] = &[
     ("max", "Max"),
 ];
 
-pub(crate) fn models() -> Vec<SelectChoice> {
-    choices(MODELS)
+/// The model sessions use unless a step, chat or the page says otherwise, when Claude offers it.
+const DEFAULT_MODEL: &str = "default";
+
+/// The effort sessions use unless a step, chat or the page says otherwise, when Claude offers it.
+const DEFAULT_EFFORT: &str = "default";
+
+/// The models Claude offers: as its last check read them from a session, or the fixed list.
+pub(crate) fn models(offered: &SessionChoices) -> Vec<SelectChoice> {
+    offered.models_or(|| choices(MODELS))
+}
+
+/// The effort levels Claude offers: as its last check read them from a session, or the fixed list.
+pub(crate) fn efforts(offered: &SessionChoices) -> Vec<SelectChoice> {
+    offered.efforts_or(|| choices(EFFORTS))
 }
 
 fn choices(values: &[(&str, &str)]) -> Vec<SelectChoice> {
@@ -73,29 +89,37 @@ fn text_field(id: &str, label: &str, placeholder: &str, description: &str) -> Fi
     .with_description(description)
 }
 
-/// The page: the session defaults, the MCP start timeout, what the Bedrock and Vertex sign-ins
-/// need, and where Bruk keeps Claude's own files.
-pub(crate) fn schema(config_dir: Option<&str>) -> SettingsSchema {
+/// `field` with `default` when `choices` has it: one Claude doesn't offer isn't the page's default.
+fn default_if_offered(field: Field, choices: &[SelectChoice], default: &str) -> Field {
+    if choices.iter().any(|choice| choice.value == default) {
+        field.with_default(default)
+    } else {
+        field
+    }
+}
+
+/// The page: the session defaults, offering what `offered` has (each with its default when Claude
+/// offers it), the MCP start timeout, what the Bedrock and Vertex sign-ins need, and where Bruk
+/// keeps Claude's own files.
+pub(crate) fn schema(config_dir: Option<&str>, offered: &SessionChoices) -> SettingsSchema {
+    let models = models(offered);
+    let efforts = efforts(offered);
+    let model = Field::new(
+        "model",
+        "Model",
+        FieldKind::Choice {
+            options: models.clone(),
+            allow_custom: true,
+        },
+    )
+    .with_session_option_key("model");
+    let effort = Field::new("effort", "Effort", FieldKind::choice(efforts.clone()))
+        .with_description("How much Claude thinks before it answers.")
+        .with_session_option_key("reasoning_effort");
     let defaults = SettingsSection::new("defaults", "Defaults")
         .with_description("Used unless a step or chat chooses otherwise.")
-        .with_item(
-            Field::new(
-                "model",
-                "Model",
-                FieldKind::Choice {
-                    options: models(),
-                    allow_custom: true,
-                },
-            )
-            .with_default("default")
-            .with_session_option_key("model"),
-        )
-        .with_item(
-            Field::new("effort", "Effort", FieldKind::choice(choices(EFFORTS)))
-                .with_description("How much Claude thinks before it answers.")
-                .with_default("default")
-                .with_session_option_key("reasoning_effort"),
-        )
+        .with_item(default_if_offered(model, &models, DEFAULT_MODEL))
+        .with_item(default_if_offered(effort, &efforts, DEFAULT_EFFORT))
         .with_item(
             Field::new("fast", "Fast mode", FieldKind::Bool)
                 .with_description("Faster output, on models that offer it.")

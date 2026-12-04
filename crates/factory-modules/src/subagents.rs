@@ -128,11 +128,19 @@ impl SubagentSettings {
 
 /// The model each child runs on: the one its subagent asks for when the parent's agent offers it,
 /// and otherwise the parent's.
+///
+/// What the agent offers is the list of models its last check listed (Bruk's agent modules read it
+/// from a session), which Validate checks subagents' models against too, so the two agree
+/// (BRUK-138). Only for an agent that lists no models is it the parent's session's model option,
+/// once that session is open.
 #[derive(Debug, Default)]
 pub struct ChildModels {
     /// The parent's model; `None` leaves it to the agent.
     parent: Option<String>,
-    /// The models the parent's session offers, once it's open.
+    /// The models the agent offers, as its last check listed them (by
+    /// [`ModuleHost::offered_models`](crate::ModuleHost::offered_models)).
+    listed: Vec<SelectChoice>,
+    /// The models the parent's session offers, once it's open, for an agent that lists none.
     offered: Mutex<Option<Vec<SelectChoice>>>,
 }
 
@@ -147,15 +155,18 @@ pub struct ModelPick {
 }
 
 impl ChildModels {
-    /// Children of a parent on `parent`'s model.
-    pub fn new(parent: Option<String>) -> Self {
+    /// Children of a parent on `parent`'s model, whose agent offers the models `listed`, as its
+    /// last check listed them.
+    pub fn new(parent: Option<String>, listed: Vec<SelectChoice>) -> Self {
         Self {
             parent,
+            listed,
             offered: Mutex::new(None),
         }
     }
 
-    /// The models the parent's open session offers: its model option's choices.
+    /// The models the parent's open session offers: its model option's choices. They count only
+    /// when the agent's check listed none.
     pub fn set_offered(&self, options: &[SessionConfigOption]) {
         let models = options
             .iter()
@@ -178,7 +189,12 @@ impl ChildModels {
             };
         };
         let offered = lock(&self.offered);
-        let found = offered.as_ref().and_then(|choices| {
+        let choices = if self.listed.is_empty() {
+            offered.as_deref()
+        } else {
+            Some(self.listed.as_slice())
+        };
+        let found = choices.and_then(|choices| {
             choices.iter().find(|choice| {
                 choice.value.eq_ignore_ascii_case(wanted)
                     || choice.label.eq_ignore_ascii_case(wanted)

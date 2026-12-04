@@ -314,7 +314,10 @@ fn chat_children(
             .as_ref()
             .map_or_else(|| request.provider.label(), |agent| agent.name.clone()),
         base: base.clone(),
-        models: ChildModels::new(bundle.model.clone()),
+        models: ChildModels::new(
+            bundle.model.clone(),
+            host.offered_models(request.provider.as_str()),
+        ),
         agent: agent.clone(),
         specs: bundle.subagents.clone(),
         redactor: Arc::clone(redactor),
@@ -1303,7 +1306,8 @@ pub(crate) fn run_module_turn(
         session.close();
         return Ok(failed(&reason));
     }
-    // A child runs on the model its subagent asks for only when the chat's agent offers it.
+    // A child runs on the model its subagent asks for only when the chat's agent offers it: one its
+    // check listed, or, for an agent that lists none, one its session does.
     if let Some(children) = &children {
         children
             .launcher

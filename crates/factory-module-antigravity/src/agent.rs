@@ -3,6 +3,7 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use factory_acp::{
+    choices::SessionChoices,
     client::{AcpConnection, ClientOptions, SessionOptions, SignInOptions},
     install::{AgentLaunch, BinaryAgentInstaller, BinaryAgentSpec},
     registry::RegistryClient,
@@ -74,21 +75,29 @@ impl AntigravityAgent {
         &self.installer
     }
 
-    /// Starts the server outside any session, to read or change its login.
+    /// Starts the server outside any session, to read or change its login. With `watch`, for a
+    /// check that opens a session to read what it offers (BRUK-138), it gets no browser to open and
+    /// is stopped should it start a Google sign-in by itself, as a session's server is.
     fn connect(
         &self,
         ctx: &ModuleContext,
         home: &GeminiHome,
+        watch: Option<&SignInPrompts>,
         cancel: &CancelToken,
     ) -> Result<Running, AgentError> {
         let launch = self.installer.launch(ctx)?;
-        let spec = home
+        let mut spec = home
             .apply(launch.process_spec())
             .with_current_dir(home.path())
             .with_env_mode(ProcessEnvMode::Minimal);
+        if watch.is_some() {
+            let (browser, no_browser) = sign_in::NO_BROWSER;
+            spec = spec.with_required_env(browser, no_browser);
+        }
+        let prompts = watch.cloned().unwrap_or_default();
         let adapter = Arc::new(AntigravityAdapter::new(
             TurnFailures::default(),
-            SignInPrompts::default(),
+            prompts.clone(),
         ));
         let connection = AcpConnection::spawn(
             ctx,
@@ -97,6 +106,9 @@ impl AntigravityAgent {
             adapter,
             cancel,
         )?;
+        if watch.is_some() {
+            prompts.attach(&connection);
+        }
         Ok(Running {
             connection,
             _launch: launch,
@@ -127,11 +139,19 @@ impl AntigravityAgent {
         })
     }
 
+    /// Whether it is signed in ([`read_status`](Self::read_status)), and, unless it is signed out,
+    /// the models and thinking levels its sessions offer, which depend on the sign-in, read from a
+    /// session and kept ([`SessionChoices::read`]). No session starts without a method.
     fn auth_status(&self, ctx: &ModuleContext) -> Result<AuthStatus, AgentError> {
         let cancel = CancelToken::new();
         let home = GeminiHome::prepare(ctx, &cancel)?;
-        let running = self.connect(ctx, &home, &cancel)?;
-        self.read_status(&home, &running.connection, &cancel)
+        let prompts = SignInPrompts::default();
+        let running = self.connect(ctx, &home, Some(&prompts), &cancel)?;
+        let status = self.read_status(&home, &running.connection, &cancel)?;
+        if home.auth_type().is_some() && !status.is_signed_out() {
+            SessionChoices::read(ctx, &running.connection, &cancel);
+        }
+        Ok(status)
     }
 }
 
@@ -256,7 +276,10 @@ impl AgentProvider for AntigravityAgent {
         let home = GeminiHome::locate(ctx)
             .ok()
             .map(|home| home.path().display().to_string());
-        Ok(settings::schema(home.as_deref()))
+        Ok(settings::schema(
+            home.as_deref(),
+            &SessionChoices::kept(ctx),
+        ))
     }
 
     fn status(&self, ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
@@ -273,7 +296,10 @@ impl AgentProvider for AntigravityAgent {
                 methods: Vec::new(),
             }
         };
-        Ok(AgentStatus::new(install, auth).with_models(settings::models()))
+        let offered = SessionChoices::kept(ctx);
+        Ok(AgentStatus::new(install, auth)
+            .with_models(settings::models(&offered))
+            .with_efforts(settings::thinking_levels(&offered)))
     }
 
     fn install_or_update(
@@ -310,7 +336,7 @@ impl AgentProvider for AntigravityAgent {
         cancel: &CancelToken,
     ) -> Result<AuthStatus, ModuleError> {
         let home = GeminiHome::prepare(ctx, cancel)?;
-        let running = self.connect(ctx, &home, cancel)?;
+        let running = self.connect(ctx, &home, None, cancel)?;
         let methods = sign_in::methods(running.connection.agent_info());
         if !methods.iter().any(|method| method.id == request.method_id) {
             return Err(ModuleError::unsupported(format!(
@@ -343,7 +369,7 @@ impl AgentProvider for AntigravityAgent {
     fn sign_out(&self, ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
         let cancel = CancelToken::new();
         let home = GeminiHome::prepare(ctx, &cancel)?;
-        let running = self.connect(ctx, &home, &cancel)?;
+        let running = self.connect(ctx, &home, None, &cancel)?;
         running.connection.logout(&cancel)?;
         self.proof.renew();
         home.lock(&cancel)?.forget_sign_in()?;

@@ -25,7 +25,7 @@ use factory_module_api::{
     commands::CommandHandler,
     definitions::DefinitionBundle,
     services::{SettingsScope, StorageError},
-    settings::{SettingActionOutcome, SettingsMap, SettingsSchema},
+    settings::{FieldKind, SelectChoice, SettingActionOutcome, SettingsMap, SettingsSchema},
     views::ViewProvider,
 };
 use factory_secrets::{MemoryStore, SecretRedactor, SecretStore};
@@ -365,9 +365,23 @@ impl ModuleInfo {
 #[derive(Default)]
 struct StatusGenerations {
     latest: Mutex<BTreeMap<AgentProviderId, u64>>,
+    /// The models each agent's last check listed (BRUK-138).
+    listed: Mutex<BTreeMap<AgentProviderId, Vec<SelectChoice>>>,
 }
 
 impl StatusGenerations {
+    /// Keeps the models a check of `provider` listed, when it found any status at all.
+    fn note(&self, provider: &AgentProviderId, status: &Result<AgentStatus, HostError>) {
+        if let Ok(status) = status {
+            lock(&self.listed).insert(provider.clone(), status.available_models.clone());
+        }
+    }
+
+    /// The models `provider`'s last check listed; `None` before its first.
+    fn listed(&self, provider: &AgentProviderId) -> Option<Vec<SelectChoice>> {
+        lock(&self.listed).get(provider).cloned()
+    }
+
     fn next(&self, provider: &AgentProviderId) -> u64 {
         let mut latest = lock(&self.latest);
         let generation = latest.get(provider).copied().unwrap_or(0) + 1;
@@ -1215,9 +1229,11 @@ impl ModuleHost {
     /// Whether the agent is installed and signed in. Blocks; see [`ModuleHost::refresh_status`].
     pub fn status(&self, provider: &str) -> Result<AgentStatus, HostError> {
         let agent = self.loaded(provider)?;
-        self.call("checking the agent's status", || {
+        let status = self.call("checking the agent's status", || {
             agent.provider.status(&agent.ctx)
-        })
+        });
+        self.status.note(&agent.descriptor.id, &status);
+        status
     }
 
     /// Checks the agent's status on a worker thread and calls `on_done` with the answer, unless a
@@ -1241,6 +1257,7 @@ impl ModuleHost {
                 .and_then(|result| result)
                 .map_err(|err| HostError::Module(redactors.redact_value(err)));
                 if generations.is_current(&agent.descriptor.id, generation) {
+                    generations.note(&agent.descriptor.id, &result);
                     on_done(result);
                 }
             })
@@ -1264,6 +1281,33 @@ impl ModuleHost {
             )))
         })?;
         Ok(schema)
+    }
+
+    /// The models the agent offers, as its last check listed them
+    /// ([`AgentStatus::available_models`]): the list Bruk keeps for the agent's pickers and
+    /// Validate checks a subagent's model against, so a running step or chat checks it against the
+    /// same one (BRUK-138). Before the agent's first check since the host started, the models its
+    /// settings page lists, the choices of its field linked to the `model` session option, where
+    /// the agent modules list the same ones. Empty when neither lists any, or the agent can't be
+    /// found.
+    pub fn offered_models(&self, provider: &str) -> Vec<SelectChoice> {
+        let Ok(agent) = self.loaded(provider) else {
+            return Vec::new();
+        };
+        if let Some(listed) = self.status.listed(&agent.descriptor.id) {
+            return listed;
+        }
+        let Ok(schema) = self.settings_schema(provider) else {
+            return Vec::new();
+        };
+        schema
+            .fields()
+            .find(|field| field.session_option_key.as_deref() == Some("model"))
+            .and_then(|field| match &field.kind {
+                FieldKind::Choice { options, .. } => Some(options.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 
     /// The values saved on the agent's settings page for `scope`.

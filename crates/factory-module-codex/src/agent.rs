@@ -1,6 +1,7 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use factory_acp::{
+    choices::SessionChoices,
     client::{AcpConnection, ClientOptions, SessionOptions},
     install::{NpmAgentInstaller, NpmAgentSpec},
     registry::RegistryClient,
@@ -97,12 +98,18 @@ impl CodexAgent {
         })
     }
 
+    /// Whether it is signed in, and, once it is, the models and effort levels its sessions offer,
+    /// read from a session and kept ([`SessionChoices::read`]).
     fn auth_status(&self, ctx: &ModuleContext) -> Result<AuthStatus, AgentError> {
         let cancel = CancelToken::new();
         let home = LockedHome::open(ctx, &cancel)?;
         let login = home.current_login(self.user_auth_file.as_deref())?;
         let conn = self.connect(ctx, &home, None, &cancel)?;
-        self.read_status(&conn, &login, &cancel)
+        let status = self.read_status(&conn, &login, &cancel)?;
+        if status.is_signed_in() {
+            SessionChoices::read(ctx, &conn, &cancel);
+        }
+        Ok(status)
     }
 }
 
@@ -147,11 +154,10 @@ impl AgentProvider for CodexAgent {
     }
 
     fn settings_schema(&self, ctx: &ModuleContext) -> Result<SettingsSchema, ModuleError> {
-        Ok(self
-            .installer
-            .settings_sections(ctx)
-            .into_iter()
-            .fold(settings::schema(), SettingsSchema::with_section))
+        Ok(self.installer.settings_sections(ctx).into_iter().fold(
+            settings::schema(&SessionChoices::kept(ctx)),
+            SettingsSchema::with_section,
+        ))
     }
 
     fn invoke_setting_action(
@@ -179,7 +185,10 @@ impl AgentProvider for CodexAgent {
                 methods: vec![],
             }
         };
-        Ok(AgentStatus::new(install, auth).with_models(settings::models()))
+        let offered = SessionChoices::kept(ctx);
+        Ok(AgentStatus::new(install, auth)
+            .with_models(settings::models(&offered))
+            .with_efforts(settings::efforts(&offered)))
     }
 
     fn install_or_update(

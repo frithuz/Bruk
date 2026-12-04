@@ -7,8 +7,8 @@ use std::{
 
 use factory_acp::{
     client::{
-        AcpAdapter, AcpConnection, ConfigSetting, ConfigValue, ErrorContext, EventFilter,
-        InputTokens, RpcError, SessionOpen, default_config_settings, merge_json,
+        AcpAdapter, AcpConnection, ErrorContext, EventFilter, InputTokens, RpcError, SessionOpen,
+        merge_json,
     },
     instructions::{ANTIGRAVITY_FILES, RepoInstructions},
     sandbox::antigravity as sandbox,
@@ -23,9 +23,6 @@ use factory_module_api::{
     services::LogLevel,
 };
 use serde_json::{Map, Value, json};
-
-/// The config option the server takes the thinking level in.
-pub(crate) const THINKING_LEVEL_OPTION: &str = "thinking_level";
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -228,25 +225,6 @@ impl AcpAdapter for AntigravityAdapter {
             &tools::mcp_servers_used_unasked(request),
         )
         .warning(self.label())
-    }
-
-    // Other agents call the thinking level `xhigh`; Antigravity calls it `extra_high`.
-    fn config_settings(
-        &self,
-        request: &SessionStartRequest,
-        options: &[SessionConfigOption],
-    ) -> Vec<ConfigSetting> {
-        default_config_settings(request, options)
-            .into_iter()
-            .map(|mut setting| {
-                if setting.option_id == THINKING_LEVEL_OPTION
-                    && setting.value == ConfigValue::from("xhigh")
-                {
-                    setting.value = ConfigValue::from("extra_high");
-                }
-                setting
-            })
-            .collect()
     }
 
     fn event_filter(&self, request: &SessionStartRequest) -> Option<Box<dyn EventFilter>> {
