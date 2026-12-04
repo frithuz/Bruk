@@ -20,11 +20,26 @@ Ids are lowercase letters, digits, `-` and `_`. Every workflow and composite fil
 `name:`, or it doesn't load. An agent or skill file without `id:` takes the file's name (a skill in
 `skills/<id>/SKILL.md` takes its folder's), and one without `name:` reads its id capitalised
 (`test-writer` reads Test Writer). A workflow or composite file with a key Bruk doesn't read
-doesn't load; an agent file with one loads, and Bruk's [system log](../troubleshooting/logging.md)
-warns about the key, since other tools read these files too. A skill file's other keys do nothing.
-Validate in the workflow editor reports what's wrong with a workflow and with the agents, skills
-and composites its steps use, and warns about an intake rule or fallback that sends issues to a
-workflow an issue can't run (see [Inputs](#inputs)).
+doesn't load; an agent file with one loads, and Validate and Bruk's
+[system log](../troubleshooting/logging.md) warn about the key, since other tools read these files
+too. A skill file's other keys do nothing. Validate in the workflow editor reports what's wrong
+with a workflow and with the agents, skills and composites its steps use, those inside its
+composites included: an agent's skills that no definition has, its `extends` that would change
+what its base sets, the keys in its file Bruk doesn't read, and what's wrong with a composite's
+steps. It also warns about an intake rule or fallback that sends issues to a workflow an issue
+can't run (see [Inputs](#inputs)).
+
+A file that doesn't load (a missing `id:` or `name:`, a key Bruk doesn't read, a value that
+doesn't parse) is left out, and Bruk says which and why. The Workflows page shows a banner, **Didn't
+load**, that lists each such file with the reason, along with a `bruk.yaml` or a definition pack
+that doesn't load (see [bruk.yaml](#brukyaml)); press **Reload** once it's fixed. Project
+Settings › Workflows lists the workflow and composite files among Discovered workflows as **Not
+loaded**, with the reason, and a `bruk.yaml`, definition pack or module's definitions that don't
+load too, since they take their workflows with them. Validate reports a file that a workflow's
+steps would use: an issue when nothing else has its id, and a warning when another layer's
+definition with that id is used instead (Bruk's own `reviewer` when the project's `reviewer.md`
+doesn't load, say). Of two workflow files in one folder with the same id, only the one whose name
+sorts last loads, and the other is listed as not loaded.
 
 ## Agents
 
@@ -61,9 +76,10 @@ Review the change. Report what's wrong, most serious first.
 `extends` only adds to the agent it names: its instructions come after the base's, and its lists
 (`skills`, `subagents`, `tools` and `mcp`) add to the base's. Its `provider`, `model`,
 `reasoning_effort`, `sandbox` and `include_repo_instructions` fill in only what the base leaves
-unset: one that would change what the base sets keeps the base's. Its own `name` stands, and its
-`description` unless it has none. An agent that extends its own id builds on the one it overrides,
-so a project's `reviewer` with `extends: reviewer` builds on Bruk's.
+unset: one that would change what the base sets keeps the base's, and Validate warns about it for
+each step that uses the agent. Its own `name` stands, and its `description` unless it has none. An
+agent that extends its own id builds on the one it overrides, so a project's `reviewer` with
+`extends: reviewer` builds on Bruk's.
 
 ## Skills
 
@@ -188,5 +204,8 @@ modules:
 ```
 
 A pack declared later wins over one declared earlier, and the project's own definitions win over
-every pack. The key is `modules:` for compatibility; definition packs aren't Bruk modules (see
+every pack. A pack that doesn't load (its folder isn't there, say), and a `bruk.yaml` that doesn't,
+show on the Workflows page and in Project Settings › Workflows with the reason, and so does a
+pack's file that doesn't load, named after the pack (`acme/workflows/ship.yaml`). The key is
+`modules:` for compatibility; definition packs aren't Bruk modules (see
 [Modules and definition packs](../modules/managing.md#modules-and-definition-packs)).

@@ -22,7 +22,9 @@ given.
 The Workflows page lists each workflow's inputs, and its inspector says whether it starts from
 intake or only from Run…; the **Picks up issues** filter shows the workflows an issue can run.
 A workflow switched off in Project Settings › Workflows starts no run from anywhere, and the
-Workflows page marks it **Off**; runs already going finish. A draft starts switched off.
+Workflows page marks it **Off**; runs already going finish. A draft starts switched off. A workflow
+file that doesn't load isn't listed: the Workflows page's **Didn't load** banner names it and says
+why (see [Definitions](../projects/definitions.md)).
 
 - [Module steps](module-steps.md): steps of a kind a module adds, such as OpenRouter's *Model call*.
 - [Subagents](../agents/subagents.md): the agents a step's agent can hand work to.

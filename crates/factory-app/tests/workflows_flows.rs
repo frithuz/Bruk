@@ -2253,6 +2253,124 @@ fn a_project_workflow_is_saved_and_deleted_by_the_file_it_was_loaded_from() {
     assert!(!source.exists());
 }
 
+/// A workflow file without `name:`, one with a key Bruk doesn't read and a definition pack that
+/// doesn't load each show with why on the Workflows page and in Project Settings › Workflows, and
+/// Validate warns about an agent's `extends` that would change what its base sets (BRUK-142).
+#[test]
+fn definitions_that_dont_load_show_with_why_and_validate_reports_their_agents_problems() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("broken-repo");
+    let bruk_dir = repo_dir.join(".agents/bruk");
+    std::fs::create_dir_all(bruk_dir.join("workflows")).unwrap();
+    std::fs::create_dir_all(bruk_dir.join("agents")).unwrap();
+    std::fs::write(
+        bruk_dir.join("bruk.yaml"),
+        "schema_version: 1\nmodules:\n  - name: acme\n    source:\n      path: ../missing-pack\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bruk_dir.join("workflows/nameless.yaml"),
+        "id: nameless\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bruk_dir.join("workflows/typo.yaml"),
+        "id: typo\nname: Typo\ncolour: red\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
+    )
+    .unwrap();
+    // Would change the sandbox Bruk's planner sets.
+    std::fs::write(
+        bruk_dir.join("agents/planner.md"),
+        "---\nextends: planner\nsandbox: full_access\n---\nPlan more.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bruk_dir.join("workflows/plan.yaml"),
+        "id: plan\nname: Plan\nnodes:\n  - kind: agent_task\n    id: plan\n    name: Plan it\n    agent: planner\n    provider: claude\n    prompt: Plan the change\n",
+    )
+    .unwrap();
+
+    let mut app = start_with_db(db_path);
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "broken-repo").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'broken-repo'").unwrap();
+
+    let missing_name = "Line 2 column 1: missing field `name`";
+    let unknown_key = "Line 3 column 1: unknown field `colour`";
+    let shows_starting = |app: &nsh_testing::Headless, start: &str| {
+        app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.trim().starts_with(start))
+    };
+    let shows_ending = |app: &nsh_testing::Headless, end: &str| {
+        app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.trim().ends_with(end))
+    };
+
+    // The Workflows page lists what didn't load, each with why.
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("broken-repo · 3 workflows · 0 running")
+        .unwrap();
+    app.wait_for("id:wfo-unloaded-banner").unwrap();
+    assert!(app.screen().shows("Didn't load"));
+    assert!(
+        app.screen()
+            .shows("Definition pack 'acme' (../missing-pack)")
+    );
+    assert!(shows_ending(&app, "missing-pack' does not exist"));
+    assert!(app.screen().shows(".agents/bruk/workflows/nameless.yaml"));
+    assert!(app.screen().shows(missing_name));
+    assert!(app.screen().shows(".agents/bruk/workflows/typo.yaml"));
+    assert!(shows_starting(&app, unknown_key));
+    assert!(!app.screen().shows("Nameless"));
+    assert!(!app.screen().shows("Typo"));
+
+    // So does Project Settings › Workflows, among the workflows that loaded.
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("id:ps-tab-workflows").unwrap();
+    app.press("id:ps-tab-workflows").unwrap();
+    app.wait_for("Discovered workflows").unwrap();
+    app.wait_for("id:ps-workflow-unloaded-2").unwrap();
+    assert!(app.screen().shows("Plan"));
+    assert!(
+        app.screen()
+            .matches("id:ps-workflow-unloaded-0-pill")
+            .unwrap()
+    );
+    assert!(app.screen().shows("Not loaded"));
+    assert!(
+        app.screen()
+            .shows("Definition pack 'acme' (../missing-pack)")
+    );
+    assert!(shows_ending(&app, "missing-pack' does not exist"));
+    assert!(app.screen().shows(".agents/bruk/workflows/nameless.yaml"));
+    assert!(app.screen().shows(missing_name));
+    assert!(app.screen().shows(".agents/bruk/workflows/typo.yaml"));
+    assert!(shows_starting(&app, unknown_key));
+
+    // Validate warns that the agent the workflow's step uses keeps its base's sandbox.
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-row-plan").unwrap();
+    app.press("id:wfo-row-plan").unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for("id:wfe-origin-badge").unwrap();
+    app.press("id:wfe-header-validate").unwrap();
+    app.wait_for(
+        "• Warning: Step 'Plan it': agent 'project/planner' sets 'sandbox' under `extends`, which \
+         is additive-only; base value kept.",
+    )
+    .unwrap();
+}
+
 #[test]
 fn real_workflow_run_executes_shell_and_approval_gate_via_inbox_and_persists_to_sqlite() {
     let temp = TempDir::new().unwrap();

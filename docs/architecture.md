@@ -100,11 +100,16 @@ child's tokens and cost as it ends, until the step's own total replaces them.
 
 Subagent definitions are checked (BRUK-114) by `BrukCatalog::subagent_problems`, given the agent
 the parent runs on and the models each agent listed at its last check (`AgentModels`). The
-catalog's `validate_with_models` knows only an agent definition's own `provider:`, so the
-workflow editor's `validate_with_catalog`, which resolves each step's agent as a run does, is
-where a model the step's agent doesn't offer shows; such warnings
-(`ValidationReport::warnings`) leave the workflow valid. A workflow's `max_concurrent_subagents`
-is refused as its file is read, so no workflow in a catalog has one below 1.
+catalog alone knows only an agent definition's own `provider:`, so its `validate` checks no
+models, and the workflow editor's `validate_with_catalog`, which resolves each step's agent as a
+run does, is where a model the step's agent doesn't offer shows; such warnings
+(`ValidationReport::warnings`) leave the workflow valid. It also reports, for each step, what
+`BrukCatalog::used_definition_problems` finds in the agents, skills and composites the step uses
+(BRUK-142): `extends` conflicts, unknown skills, keys Bruk doesn't read, a composite's own
+problems, and a file in `BrukCatalog::unloaded` that would have been what the step names. That
+list, of what was left out of the catalog and why, is also what the Workflows page and Project
+Settings › Workflows show. A workflow's `max_concurrent_subagents` is refused as its file is read,
+so no workflow in a catalog has one below 1.
 
 Children end before their parent: on Stop the runner or the chat turn closes the children (stops
 them and waits) before it stops its own turn, and closes any still running once its turn is over;

@@ -20,9 +20,10 @@ pub use definitions::{
     ISSUE_INPUT_TYPE, InputParamDef, LoadedModuleInfo, LoopExitConditionDef, LoopNodeDef,
     ModuleDecl, ModuleDefinitions, ModuleSource, ModuleStepDef, OpenPullRequestStepDef,
     PROJECT_NAMESPACE, RUN_TITLE_INPUT, ResolvedAgent, SetIssueStatusStepDef, ShellCommandStepDef,
-    SkillDef, SubagentProblem, TRIGGERS_DO_NOTHING, UndeclaredInput, WorkflowDef,
-    WorkflowInputSpec, WorkflowNodeDef, check_step_ids, invalid_module_steps, invalid_step_ids,
-    issue_problem, sync_project_workflows_from_catalog, validate_identifier,
+    SkillDef, SubagentProblem, TRIGGERS_DO_NOTHING, UndeclaredInput, UnloadedDefinition,
+    UnloadedKind, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef, check_step_ids,
+    invalid_module_steps, invalid_step_ids, issue_problem, sync_project_workflows_from_catalog,
+    validate_identifier,
 };
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
 pub use run_hold::{

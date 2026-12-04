@@ -1500,6 +1500,108 @@ pub struct LoadedModuleInfo {
     pub error: Option<String>,
 }
 
+/// What didn't load into a catalog: a definition file of one of the four kinds, `bruk.yaml`, a
+/// definition pack, or an installed module's definitions as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UnloadedKind {
+    Agent,
+    Skill,
+    Composite,
+    Workflow,
+    /// `bruk.yaml`, so none of the definition packs it declares load either.
+    Manifest,
+    /// A definition pack `bruk.yaml` declares, none of whose definitions load.
+    Pack,
+    /// An installed module's definitions, none of which load.
+    Module,
+}
+
+impl UnloadedKind {
+    /// The kind as the app names it (`"Workflow"`, `"Definition pack"`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Agent => "Agent",
+            Self::Skill => "Skill",
+            Self::Composite => "Composite",
+            Self::Workflow => "Workflow",
+            Self::Manifest => "bruk.yaml",
+            Self::Pack => "Definition pack",
+            Self::Module => "Module",
+        }
+    }
+
+    /// Whether it can take workflows with it: a workflow or composite file, `bruk.yaml`, a
+    /// definition pack or a module's definitions. Project Settings › Workflows lists these among
+    /// the project's workflows.
+    pub fn affects_workflows(self) -> bool {
+        !matches!(self, Self::Agent | Self::Skill)
+    }
+}
+
+/// Something that didn't load into a catalog, and why (BRUK-142): a definition file, `bruk.yaml`,
+/// a definition pack or an installed module's definitions. It's left out of the catalog, so the
+/// Workflows page lists each one, Project Settings › Workflows those that can take workflows with
+/// them, and Validate one that a workflow's steps name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnloadedDefinition {
+    pub kind: UnloadedKind,
+    /// The namespace it would have been in: `project`, a definition pack's name or a module's id.
+    pub namespace: String,
+    /// The id it would have had: the one its file declares, else its file's name (a skill in
+    /// `skills/<id>/SKILL.md`, its folder's). Empty for `bruk.yaml`, a definition pack or a
+    /// module.
+    pub id: String,
+    /// Where it is, as the app shows it: `.agents/bruk/workflows/ship.yaml`, a definition pack's
+    /// file under the pack's name (`acme/workflows/ship.yaml`), a module's under its id
+    /// (`acme.review-kit/workflows/ship.yaml`); a definition pack's source; or a module's name.
+    pub path: String,
+    /// Why it didn't load, as a sentence without its full stop.
+    pub reason: String,
+}
+
+impl UnloadedDefinition {
+    /// What it is, as the Workflows page and Project Settings name it: a file's path, `Definition
+    /// pack 'acme' (../acme)` or `The module Review Kit's definitions`.
+    pub fn label(&self) -> String {
+        match self.kind {
+            UnloadedKind::Pack => format!("Definition pack '{}' ({})", self.namespace, self.path),
+            UnloadedKind::Module => format!("The module {}'s definitions", self.path),
+            _ => self.path.clone(),
+        }
+    }
+}
+
+/// The folder a layer of definitions is read from, to name a file of it that doesn't load.
+struct LayerFiles<'a> {
+    root: &'a Path,
+    /// What the app shows for `root`: `.agents/bruk` for the project's own, a definition pack's
+    /// name for its.
+    shown_root: String,
+    namespace: String,
+}
+
+impl<'a> LayerFiles<'a> {
+    fn new(root: &'a Path, origin: &DefinitionOrigin) -> Self {
+        let shown_root = match origin {
+            DefinitionOrigin::Project { .. } => BRUK_CONFIG_DIR.to_owned(),
+            other => other.namespace().to_owned(),
+        };
+        Self {
+            root,
+            shown_root,
+            namespace: origin.namespace().to_owned(),
+        }
+    }
+
+    /// `file_path` as the app shows it: `.agents/bruk/workflows/ship.yaml`.
+    fn shown(&self, file_path: &Path) -> String {
+        match file_path.strip_prefix(self.root) {
+            Ok(relative) => format!("{}/{}", self.shown_root, relative.display()),
+            Err(_) => file_path.display().to_string(),
+        }
+    }
+}
+
 /// Unified 4-layer catalog (`Built-in -> Installed modules -> Definition packs -> Project`) for
 /// one project.
 #[derive(Debug, Clone, Default)]
@@ -1513,6 +1615,9 @@ pub struct BrukCatalog {
     /// also the order they win in.
     pub installed_modules: Vec<String>,
     pub load_diagnostics: Vec<CatalogDiagnostic>,
+    /// What didn't load, and why: definition files, `bruk.yaml`, definition packs and modules'
+    /// definitions. Each also has its diagnostic in [`Self::load_diagnostics`].
+    pub unloaded: Vec<UnloadedDefinition>,
     /// The project's MCP servers (`.agents/mcp_config.json`, else `.mcp.json`), read from the
     /// project's checkout when the catalog loads, to report a broken file. Steps and chat turns
     /// read the file from their own working directory.
@@ -1529,6 +1634,9 @@ pub struct BrukCatalog {
     effective_skills: BTreeMap<String, String>,
     effective_composites: BTreeMap<String, String>,
     effective_workflows: BTreeMap<String, String>,
+
+    /// The frontmatter keys Bruk doesn't read in each agent's file, by its canonical id.
+    agent_unknown_keys: BTreeMap<String, Vec<String>>,
 }
 
 impl BrukCatalog {
@@ -1582,6 +1690,7 @@ impl BrukCatalog {
                             subject: manifest_path.display().to_string(),
                             message: format!("Invalid bruk.yaml manifest: {err}"),
                         });
+                        catalog.push_unloaded_manifest(parser_reason(&err.to_string()));
                     }
                 },
                 Err(err) => {
@@ -1590,6 +1699,7 @@ impl BrukCatalog {
                         subject: manifest_path.display().to_string(),
                         message: format!("Could not read bruk.yaml: {err}"),
                     });
+                    catalog.push_unloaded_manifest(format!("It can't be read: {err}"));
                 }
             }
         }
@@ -1608,6 +1718,7 @@ impl BrukCatalog {
                     subject: format!("module:{}", module.name),
                     message: err.to_string(),
                 });
+                catalog.push_unloaded_pack(&module, &err);
                 catalog.loaded_modules.push(LoadedModuleInfo {
                     name: module.name.clone(),
                     source: module.source.display_source(),
@@ -1641,6 +1752,7 @@ impl BrukCatalog {
                         subject: format!("module:{}", module.name),
                         message: err.to_string(),
                     });
+                    catalog.push_unloaded_pack(&module, &err);
                     catalog.loaded_modules.push(LoadedModuleInfo {
                         name: module.name,
                         source: module.source.display_source(),
@@ -1701,7 +1813,7 @@ impl BrukCatalog {
                 &path,
             )
             .expect("embedded builtin agent must be valid");
-            self.push_unknown_agent_keys(&path, &unknown_keys);
+            self.push_unknown_agent_keys(&path, &agent, &unknown_keys);
             self.insert_agent(agent);
         }
         for &(id, raw) in BUILTIN_SKILL_FILES {
@@ -1764,6 +1876,13 @@ impl BrukCatalog {
                         module.module_name
                     ),
                 });
+                self.unloaded.push(UnloadedDefinition {
+                    kind: UnloadedKind::Module,
+                    namespace: namespace.to_owned(),
+                    id: String::new(),
+                    path: module.module_name.clone(),
+                    reason: capitalized(&reason),
+                });
                 continue;
             }
             self.installed_modules.push(namespace.to_owned());
@@ -1795,23 +1914,29 @@ impl BrukCatalog {
             kind.extension()
         );
         let (id, text, origin) = (source.id.as_str(), source.source.as_str(), origin.clone());
-        let parsed = match kind {
-            DefinitionKind::Agent => AgentDef::parse_markdown_and_unknown_keys(
-                id, text, origin, &path,
-            )
-            .map(|(agent, unknown_keys)| {
-                self.push_unknown_agent_keys(&path, &unknown_keys);
-                ModuleDefinition::Agent(agent)
-            }),
-            DefinitionKind::Skill => {
-                SkillDef::parse_markdown(id, text, origin, &path).map(ModuleDefinition::Skill)
-            }
-            DefinitionKind::Composite => {
-                CompositeDef::parse_yaml(id, text, origin, &path).map(ModuleDefinition::Composite)
-            }
-            DefinitionKind::Workflow => {
-                WorkflowDef::parse_yaml(id, text, origin, &path).map(ModuleDefinition::Workflow)
-            }
+        let namespace = origin.namespace().to_owned();
+        let (unloaded_kind, parsed) = match kind {
+            DefinitionKind::Agent => (
+                UnloadedKind::Agent,
+                AgentDef::parse_markdown_and_unknown_keys(id, text, origin, &path).map(
+                    |(agent, unknown_keys)| {
+                        self.push_unknown_agent_keys(&path, &agent, &unknown_keys);
+                        ModuleDefinition::Agent(agent)
+                    },
+                ),
+            ),
+            DefinitionKind::Skill => (
+                UnloadedKind::Skill,
+                SkillDef::parse_markdown(id, text, origin, &path).map(ModuleDefinition::Skill),
+            ),
+            DefinitionKind::Composite => (
+                UnloadedKind::Composite,
+                CompositeDef::parse_yaml(id, text, origin, &path).map(ModuleDefinition::Composite),
+            ),
+            DefinitionKind::Workflow => (
+                UnloadedKind::Workflow,
+                WorkflowDef::parse_yaml(id, text, origin, &path).map(ModuleDefinition::Workflow),
+            ),
             other => {
                 self.load_diagnostics.push(CatalogDiagnostic {
                     severity: DiagnosticSeverity::Warning,
@@ -1829,8 +1954,15 @@ impl BrukCatalog {
                 log::warn!("catalog.module_definition_invalid path={path} error={err}");
                 self.load_diagnostics.push(CatalogDiagnostic {
                     severity: DiagnosticSeverity::Error,
-                    subject: path,
+                    subject: path.clone(),
                     message: err.to_string(),
+                });
+                self.unloaded.push(UnloadedDefinition {
+                    kind: unloaded_kind,
+                    namespace,
+                    id: id.to_owned(),
+                    path,
+                    reason: load_failure_reason(&err),
                 });
                 return;
             }
@@ -1838,10 +1970,20 @@ impl BrukCatalog {
         if definition.id() != id {
             self.load_diagnostics.push(CatalogDiagnostic {
                 severity: DiagnosticSeverity::Error,
-                subject: path,
+                subject: path.clone(),
                 message: format!(
                     "The module {module_name} lists this {kind} as '{id}', but its id says '{}', \
                      so it doesn't load.",
+                    definition.id()
+                ),
+            });
+            self.unloaded.push(UnloadedDefinition {
+                kind: unloaded_kind,
+                namespace,
+                id: id.to_owned(),
+                path,
+                reason: format!(
+                    "The module {module_name} lists it as '{id}', but its id says '{}'",
                     definition.id()
                 ),
             });
@@ -1860,59 +2002,51 @@ impl BrukCatalog {
         root: &Path,
         make_origin: impl Fn(PathBuf) -> DefinitionOrigin,
     ) {
+        let layer = LayerFiles::new(root, &make_origin(PathBuf::new()));
+
         // Agents: `<root>/agents/*.md`
         let agents_dir = root.join(BRUK_AGENTS_SUBDIR);
         for file_path in sorted_files_with_extensions(&agents_dir, &["md"]) {
             let fallback_id = file_stem_or_empty(&file_path);
+            let kind = UnloadedKind::Agent;
+            let Some(raw) = self.read_layer_file(&layer, kind, &file_path, &fallback_id) else {
+                continue;
+            };
             let display = file_path.display().to_string();
-            match fs::read_to_string(&file_path) {
-                Ok(raw) => match AgentDef::parse_markdown_and_unknown_keys(
-                    &fallback_id,
-                    &raw,
-                    make_origin(file_path.clone()),
-                    &display,
-                ) {
-                    Ok((agent, unknown_keys)) => {
-                        self.push_unknown_agent_keys(&display, &unknown_keys);
-                        self.insert_agent(agent);
-                    }
-                    Err(err) => self.load_diagnostics.push(CatalogDiagnostic {
-                        severity: DiagnosticSeverity::Error,
-                        subject: display,
-                        message: err.to_string(),
-                    }),
-                },
-                Err(err) => self.load_diagnostics.push(CatalogDiagnostic {
-                    severity: DiagnosticSeverity::Error,
-                    subject: display,
-                    message: format!("Could not read agent file: {err}"),
-                }),
+            match AgentDef::parse_markdown_and_unknown_keys(
+                &fallback_id,
+                &raw,
+                make_origin(file_path.clone()),
+                &display,
+            ) {
+                Ok((agent, unknown_keys)) => {
+                    self.push_unknown_agent_keys(&display, &agent, &unknown_keys);
+                    self.insert_agent(agent);
+                }
+                Err(err) => {
+                    self.push_unparsed_file(&layer, kind, &file_path, &fallback_id, &raw, &err);
+                }
             }
         }
 
         // Skills: `<root>/skills/*.md` and `<root>/skills/<id>/SKILL.md`
         let skills_dir = root.join(BRUK_SKILLS_SUBDIR);
         for (fallback_id, file_path) in sorted_skill_files(&skills_dir) {
+            let kind = UnloadedKind::Skill;
+            let Some(raw) = self.read_layer_file(&layer, kind, &file_path, &fallback_id) else {
+                continue;
+            };
             let display = file_path.display().to_string();
-            match fs::read_to_string(&file_path) {
-                Ok(raw) => match SkillDef::parse_markdown(
-                    &fallback_id,
-                    &raw,
-                    make_origin(file_path.clone()),
-                    &display,
-                ) {
-                    Ok(skill) => self.insert_skill(skill),
-                    Err(err) => self.load_diagnostics.push(CatalogDiagnostic {
-                        severity: DiagnosticSeverity::Error,
-                        subject: display,
-                        message: err.to_string(),
-                    }),
-                },
-                Err(err) => self.load_diagnostics.push(CatalogDiagnostic {
-                    severity: DiagnosticSeverity::Error,
-                    subject: display,
-                    message: format!("Could not read skill file: {err}"),
-                }),
+            match SkillDef::parse_markdown(
+                &fallback_id,
+                &raw,
+                make_origin(file_path.clone()),
+                &display,
+            ) {
+                Ok(skill) => self.insert_skill(skill),
+                Err(err) => {
+                    self.push_unparsed_file(&layer, kind, &file_path, &fallback_id, &raw, &err);
+                }
             }
         }
 
@@ -1920,94 +2054,183 @@ impl BrukCatalog {
         let composites_dir = root.join(BRUK_COMPOSITES_SUBDIR);
         for file_path in sorted_files_with_extensions(&composites_dir, &["yaml", "yml"]) {
             let fallback_id = file_stem_or_empty(&file_path);
+            let kind = UnloadedKind::Composite;
+            let Some(raw) = self.read_layer_file(&layer, kind, &file_path, &fallback_id) else {
+                continue;
+            };
             let display = file_path.display().to_string();
-            match fs::read_to_string(&file_path) {
-                Ok(raw) => match CompositeDef::parse_yaml(
-                    &fallback_id,
-                    &raw,
-                    make_origin(file_path.clone()),
-                    &display,
-                ) {
-                    Ok(composite) => self.insert_composite(composite),
-                    Err(err) => self.load_diagnostics.push(CatalogDiagnostic {
-                        severity: DiagnosticSeverity::Error,
-                        subject: display,
-                        message: err.to_string(),
-                    }),
-                },
-                Err(err) => self.load_diagnostics.push(CatalogDiagnostic {
-                    severity: DiagnosticSeverity::Error,
-                    subject: display,
-                    message: format!("Could not read composite file: {err}"),
-                }),
+            match CompositeDef::parse_yaml(
+                &fallback_id,
+                &raw,
+                make_origin(file_path.clone()),
+                &display,
+            ) {
+                Ok(composite) => self.insert_composite(composite),
+                Err(err) => {
+                    self.push_unparsed_file(&layer, kind, &file_path, &fallback_id, &raw, &err);
+                }
             }
         }
 
         // Workflows: `<root>/workflows/*.yaml` or `*.yml`
         let workflows_dir = root.join(BRUK_WORKFLOWS_SUBDIR);
-        // The files that define each workflow id in this layer, in load order. A later file
-        // replaces an earlier one with the same id, so an id that more than one file uses is
-        // reported. Replacing a workflow from an earlier layer is how overrides work, so that
-        // isn't.
-        let mut workflow_files: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+        // The files that define each workflow id in this layer, in load order, by their full path
+        // and as the app shows them. A later file replaces an earlier one with the same id, so an
+        // id that more than one file uses is reported, and the files it ignores didn't load.
+        // Replacing a workflow from an earlier layer is how overrides work, so that isn't.
+        let mut workflow_files: BTreeMap<String, (String, Vec<(String, String)>)> = BTreeMap::new();
         for file_path in sorted_files_with_extensions(&workflows_dir, &["yaml", "yml"]) {
             let fallback_id = file_stem_or_empty(&file_path);
+            let kind = UnloadedKind::Workflow;
+            let Some(raw) = self.read_layer_file(&layer, kind, &file_path, &fallback_id) else {
+                continue;
+            };
             let display = file_path.display().to_string();
-            match fs::read_to_string(&file_path) {
-                Ok(raw) => match WorkflowDef::parse_yaml(
-                    &fallback_id,
-                    &raw,
-                    make_origin(file_path.clone()),
-                    &display,
-                ) {
-                    Ok(workflow) => {
-                        workflow_files
-                            .entry(workflow.id.clone())
-                            .or_insert_with(|| (workflow.canonical_id(), Vec::new()))
-                            .1
-                            .push(display);
-                        self.insert_workflow(workflow);
-                    }
-                    Err(err) => self.load_diagnostics.push(CatalogDiagnostic {
-                        severity: DiagnosticSeverity::Error,
-                        subject: display,
-                        message: err.to_string(),
-                    }),
-                },
-                Err(err) => self.load_diagnostics.push(CatalogDiagnostic {
-                    severity: DiagnosticSeverity::Error,
-                    subject: display,
-                    message: format!("Could not read workflow file: {err}"),
-                }),
+            match WorkflowDef::parse_yaml(
+                &fallback_id,
+                &raw,
+                make_origin(file_path.clone()),
+                &display,
+            ) {
+                Ok(workflow) => {
+                    workflow_files
+                        .entry(workflow.id.clone())
+                        .or_insert_with(|| (workflow.canonical_id(), Vec::new()))
+                        .1
+                        .push((display, layer.shown(&file_path)));
+                    self.insert_workflow(workflow);
+                }
+                Err(err) => {
+                    self.push_unparsed_file(&layer, kind, &file_path, &fallback_id, &raw, &err);
+                }
             }
         }
         for (id, (canonical, files)) in workflow_files {
             // Only an id that more than one file uses.
-            let [_, .., loaded] = files.as_slice() else {
+            let [ignored @ .., (loaded, loaded_shown)] = files.as_slice() else {
                 continue;
             };
+            if ignored.is_empty() {
+                continue;
+            }
             log::warn!(
                 "catalog.duplicate_workflow_id id={id:?} loaded={loaded} files={}",
                 files.len()
             );
+            let all: Vec<&str> = files.iter().map(|(display, _)| display.as_str()).collect();
             self.load_diagnostics.push(CatalogDiagnostic {
                 severity: DiagnosticSeverity::Warning,
                 subject: canonical,
                 message: format!(
                     "Workflow id '{id}' is used by more than one file: {}. Bruk loads {loaded} and \
                      ignores the others; give each workflow its own id.",
-                    files.join(", ")
+                    all.join(", ")
                 ),
             });
+            for (_, shown) in ignored {
+                self.unloaded.push(UnloadedDefinition {
+                    kind: UnloadedKind::Workflow,
+                    namespace: layer.namespace.clone(),
+                    id: id.clone(),
+                    path: shown.clone(),
+                    reason: format!(
+                        "Its id, '{id}', is {loaded_shown}'s too, and Bruk loads that one. Give \
+                         each workflow its own id"
+                    ),
+                });
+            }
         }
     }
 
-    /// Warns about the frontmatter keys in the agent file `subject` that Bruk doesn't read: they
-    /// do nothing, so each is a misspelt key or one only another tool reads.
-    fn push_unknown_agent_keys(&mut self, subject: &str, keys: &[String]) {
+    /// Reads the file `file_path` of `layer`, of `kind`, or records that it doesn't load since
+    /// it can't be read.
+    fn read_layer_file(
+        &mut self,
+        layer: &LayerFiles<'_>,
+        kind: UnloadedKind,
+        file_path: &Path,
+        fallback_id: &str,
+    ) -> Option<String> {
+        match fs::read_to_string(file_path) {
+            Ok(raw) => Some(raw),
+            Err(err) => {
+                let path = layer.shown(file_path);
+                log::warn!("catalog.definition_unreadable path={path} error={err}");
+                self.load_diagnostics.push(CatalogDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    subject: file_path.display().to_string(),
+                    message: format!("Could not read {} file: {err}", kind.label().to_lowercase()),
+                });
+                self.unloaded.push(UnloadedDefinition {
+                    kind,
+                    namespace: layer.namespace.clone(),
+                    id: fallback_id.to_owned(),
+                    path,
+                    reason: format!("It can't be read: {err}"),
+                });
+                None
+            }
+        }
+    }
+
+    /// Records that the file `file_path` of `layer`, of `kind`, which says `raw`, doesn't load,
+    /// for `err`: under the id it declares, else `fallback_id`.
+    fn push_unparsed_file(
+        &mut self,
+        layer: &LayerFiles<'_>,
+        kind: UnloadedKind,
+        file_path: &Path,
+        fallback_id: &str,
+        raw: &str,
+        err: &CatalogError,
+    ) {
+        let path = layer.shown(file_path);
+        log::warn!("catalog.definition_not_loaded path={path} error={err}");
+        self.load_diagnostics.push(CatalogDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            subject: file_path.display().to_string(),
+            message: err.to_string(),
+        });
+        self.unloaded.push(UnloadedDefinition {
+            kind,
+            namespace: layer.namespace.clone(),
+            id: declared_id(kind, raw).unwrap_or_else(|| fallback_id.to_owned()),
+            path,
+            reason: load_failure_reason(err),
+        });
+    }
+
+    /// Records that the project's `bruk.yaml` doesn't load, for `reason`.
+    fn push_unloaded_manifest(&mut self, reason: String) {
+        self.unloaded.push(UnloadedDefinition {
+            kind: UnloadedKind::Manifest,
+            namespace: PROJECT_NAMESPACE.to_owned(),
+            id: String::new(),
+            path: format!("{BRUK_CONFIG_DIR}/{BRUK_MANIFEST_FILE}"),
+            reason,
+        });
+    }
+
+    /// Records that the definition pack `pack` doesn't load, for `err`.
+    fn push_unloaded_pack(&mut self, pack: &ModuleDecl, err: &CatalogError) {
+        self.unloaded.push(UnloadedDefinition {
+            kind: UnloadedKind::Pack,
+            namespace: pack.name.clone(),
+            id: String::new(),
+            path: pack.source.display_source(),
+            reason: load_failure_reason(err),
+        });
+    }
+
+    /// Warns about the frontmatter keys in the agent file `subject`, which defines `agent`, that
+    /// Bruk doesn't read: they do nothing, so each is a misspelt key or one only another tool reads.
+    fn push_unknown_agent_keys(&mut self, subject: &str, agent: &AgentDef, keys: &[String]) {
         if keys.is_empty() {
+            self.agent_unknown_keys.remove(&agent.canonical_id());
             return;
         }
+        self.agent_unknown_keys
+            .insert(agent.canonical_id(), keys.to_vec());
         log::warn!("catalog.agent_unknown_keys path={subject} keys={keys:?}");
         let quoted: Vec<String> = keys.iter().map(|key| format!("'{key}'")).collect();
         self.load_diagnostics.push(CatalogDiagnostic {
@@ -2430,16 +2653,11 @@ impl BrukCatalog {
     }
 
     /// Validates all effective agents, composites, and workflows in this catalog. Subagents'
-    /// models aren't checked: [`Self::validate_with_models`] does that.
+    /// models aren't checked: a subagent runs on its step's or chat's agent, which only a step
+    /// knows, so Validate checks them for each step
+    /// ([`crate::WorkflowEditorDocument::validate_with_catalog`]), with what each agent offers.
     pub fn validate(&self) -> Vec<CatalogDiagnostic> {
-        self.validate_with_models(&AgentModels::default())
-    }
-
-    /// [`Self::validate`], also warning about the subagents that ask for a model the agent they'd
-    /// run on doesn't offer, by `models`. An agent definition's subagents run on the agent its
-    /// `provider:` names; one that names none runs them on its step's or chat's, which only a
-    /// step knows ([`crate::WorkflowEditorDocument::validate_with_catalog`] checks those).
-    pub fn validate_with_models(&self, models: &AgentModels) -> Vec<CatalogDiagnostic> {
+        let models = AgentModels::default();
         let mut diagnostics = self.load_diagnostics.clone();
 
         for agent in self.effective_agents() {
@@ -2462,7 +2680,7 @@ impl BrukCatalog {
                         }
                     }
                     for problem in
-                        self.subagent_problems(&resolved, resolved.provider.as_ref(), models)
+                        self.subagent_problems(&resolved, resolved.provider.as_ref(), &models)
                     {
                         diagnostics.push(CatalogDiagnostic {
                             severity: problem.severity(),
@@ -2480,22 +2698,12 @@ impl BrukCatalog {
         }
 
         for composite in self.effective_composites() {
-            let subject = composite.canonical_id();
-            if composite.nodes.is_empty() {
-                diagnostics.push(CatalogDiagnostic {
-                    severity: DiagnosticSeverity::Error,
-                    subject: subject.clone(),
-                    message: "Composite must contain at least one step.".to_owned(),
-                });
-            }
-            let mut visited_composites = BTreeSet::from([composite.canonical_id()]);
-            self.validate_nodes(
-                &subject,
+            diagnostics.extend(self.composite_problems(composite));
+            self.push_shell_step_problems(
+                &composite.canonical_id(),
                 &composite.nodes,
-                &mut visited_composites,
                 &mut diagnostics,
             );
-            self.push_shell_step_problems(&subject, &composite.nodes, &mut diagnostics);
         }
 
         for workflow in self.effective_workflows() {
@@ -2537,6 +2745,289 @@ impl BrukCatalog {
             }
         }
 
+        diagnostics
+    }
+
+    /// What Validate reports about the agents, skills and composites the steps `nodes` use, beyond
+    /// whether each is there (BRUK-142). Each diagnostic is about the step that uses it, whose name
+    /// is its subject: a step inside a composite reports as the step that runs the composite.
+    ///
+    /// - A file that didn't load and would have been what a step names: an error when nothing
+    ///   else is, a warning when another layer's definition is used instead. The same goes for
+    ///   the agent's skills and subagents, and the base agent its `extends` names.
+    /// - An agent's `extends` that would change what its base sets, and the keys in its file
+    ///   Bruk doesn't read (warnings), and the skills it names that no definition has (errors).
+    /// - What's wrong with a composite and its steps, and with what they use, in turn.
+    pub fn used_definition_problems(&self, nodes: &[WorkflowNodeDef]) -> Vec<CatalogDiagnostic> {
+        let mut problems = Vec::new();
+        self.push_used_definition_problems(nodes, None, &mut BTreeSet::new(), &mut problems);
+        problems
+    }
+
+    /// [`Self::used_definition_problems`] for `nodes`: a workflow's (`within` is `None`), or
+    /// the steps of a composite, `within.1`, that the workflow's step `within.0` runs. `visited`
+    /// has the composites being read, so a cyclic one isn't read again.
+    fn push_used_definition_problems(
+        &self,
+        nodes: &[WorkflowNodeDef],
+        within: Option<(&str, &str)>,
+        visited: &mut BTreeSet<String>,
+        problems: &mut Vec<CatalogDiagnostic>,
+    ) {
+        for node in nodes {
+            let mut push = |severity: DiagnosticSeverity, message: String| {
+                let (subject, message) = match within {
+                    Some((step, composite)) => (
+                        step.to_owned(),
+                        format!("composite '{composite}', step '{}': {message}", node.name()),
+                    ),
+                    None => (node.name().to_owned(), message),
+                };
+                problems.push(CatalogDiagnostic {
+                    severity,
+                    subject,
+                    message,
+                });
+            };
+            match node {
+                WorkflowNodeDef::AgentTask(step) => {
+                    if let Some(reference) = step.agent.as_deref() {
+                        self.push_agent_reference_problems(reference, &mut push);
+                    }
+                    for skill in &step.skills {
+                        self.push_unloaded_reference(UnloadedKind::Skill, skill, &mut push);
+                    }
+                }
+                WorkflowNodeDef::Composite(step) => {
+                    self.push_unloaded_reference(UnloadedKind::Composite, &step.uses, &mut push);
+                    let Some(composite) = self.resolve_composite(&step.uses) else {
+                        continue;
+                    };
+                    let canonical = composite.canonical_id();
+                    if !visited.insert(canonical.clone()) {
+                        continue;
+                    }
+                    // The catalog's own checks of a composite read the composites it uses too.
+                    if within.is_none() {
+                        for diagnostic in self.composite_problems(composite) {
+                            let message = match diagnostic.subject.split_once("::") {
+                                Some((_, inner)) => format!(
+                                    "composite '{canonical}', step '{}': {}",
+                                    node_name(&composite.nodes, inner).unwrap_or(inner),
+                                    clause(&diagnostic.message)
+                                ),
+                                None => format!(
+                                    "composite '{canonical}': {}",
+                                    clause(&diagnostic.message)
+                                ),
+                            };
+                            push(diagnostic.severity, message);
+                        }
+                    }
+                    let step_name = within.map_or(step.name.as_str(), |(outer, _)| outer);
+                    self.push_used_definition_problems(
+                        &composite.nodes,
+                        Some((step_name, &canonical)),
+                        visited,
+                        problems,
+                    );
+                    visited.remove(&canonical);
+                }
+                WorkflowNodeDef::Loop(lp) => {
+                    self.push_used_definition_problems(&lp.steps, within, visited, problems);
+                    if let Some(fallback) = lp.fallback.as_deref() {
+                        self.push_used_definition_problems(
+                            std::slice::from_ref(fallback),
+                            within,
+                            visited,
+                            problems,
+                        );
+                    }
+                }
+                WorkflowNodeDef::ShellCommand(_)
+                | WorkflowNodeDef::ApprovalGate(_)
+                | WorkflowNodeDef::CommentOnIssue(_)
+                | WorkflowNodeDef::SetIssueStatus(_)
+                | WorkflowNodeDef::OpenPullRequest(_)
+                | WorkflowNodeDef::Condition(_)
+                | WorkflowNodeDef::ModuleStep(_) => {}
+            }
+        }
+    }
+
+    /// [`Self::used_definition_problems`] for the agent a step names, `reference`.
+    fn push_agent_reference_problems(
+        &self,
+        reference: &str,
+        push: &mut impl FnMut(DiagnosticSeverity, String),
+    ) {
+        let agent = match self.resolve_agent(reference) {
+            Ok(agent) => agent,
+            Err(err) => {
+                // What's missing: the agent, or the base agent its `extends` names.
+                let missing = match &err {
+                    CatalogError::AgentNotFound(_) => Some(reference),
+                    CatalogError::AgentExtendsNotFound { base, .. } => Some(base.as_str()),
+                    _ => None,
+                };
+                if let Some(missing) = missing {
+                    self.push_unloaded_reference(UnloadedKind::Agent, missing, push);
+                }
+                return;
+            }
+        };
+        self.push_unloaded_reference(UnloadedKind::Agent, reference, push);
+        for canonical in &agent.lineage {
+            if let Some(keys) = self.agent_unknown_keys.get(canonical) {
+                let quoted: Vec<String> = keys.iter().map(|key| format!("'{key}'")).collect();
+                push(
+                    DiagnosticSeverity::Warning,
+                    format!(
+                        "agent '{canonical}' has {} in its frontmatter, which Bruk doesn't read, so \
+                         {} nothing: check for a misspelling (a key meant for another tool can \
+                         stay)",
+                        quoted.join(", "),
+                        if keys.len() == 1 {
+                            "it does"
+                        } else {
+                            "they do"
+                        }
+                    ),
+                );
+            }
+        }
+        for notice in &agent.notices {
+            push(DiagnosticSeverity::Warning, clause(notice));
+        }
+        for skill in &agent.skills {
+            if self.resolve_skill(skill).is_none() {
+                push(
+                    DiagnosticSeverity::Error,
+                    format!(
+                        "agent '{}' references unknown skill '{skill}'",
+                        agent.canonical_id
+                    ),
+                );
+            }
+            self.push_unloaded_reference(UnloadedKind::Skill, skill, push);
+        }
+        for subagent in &agent.subagents {
+            self.push_unloaded_reference(UnloadedKind::Agent, subagent, push);
+        }
+    }
+
+    /// Reports the file of `kind` that didn't load and would have been what `reference` means,
+    /// if there is one: an error when `reference` means nothing without it, else a warning that it
+    /// means another layer's definition.
+    fn push_unloaded_reference(
+        &self,
+        kind: UnloadedKind,
+        reference: &str,
+        push: &mut impl FnMut(DiagnosticSeverity, String),
+    ) {
+        let means = match kind {
+            UnloadedKind::Agent => self.raw_agent(reference).map(AgentDef::canonical_id),
+            UnloadedKind::Skill => self.resolve_skill(reference).map(SkillDef::canonical_id),
+            UnloadedKind::Composite => self
+                .resolve_composite(reference)
+                .map(CompositeDef::canonical_id),
+            UnloadedKind::Workflow => self
+                .resolve_workflow(reference)
+                .map(WorkflowDef::canonical_id),
+            UnloadedKind::Manifest | UnloadedKind::Pack | UnloadedKind::Module => return,
+        };
+        let namespace = means
+            .as_deref()
+            .and_then(|canonical| canonical.split_once('/'))
+            .map(|(namespace, _)| namespace);
+        let Some(unloaded) = self.unloaded_behind(kind, reference, namespace) else {
+            return;
+        };
+        let what = kind.label().to_lowercase();
+        let (path, reason) = (&unloaded.path, &unloaded.reason);
+        match means {
+            Some(canonical) => push(
+                DiagnosticSeverity::Warning,
+                format!(
+                    "{what} '{reference}' means {canonical}, since {path} doesn't load: {reason}"
+                ),
+            ),
+            None => push(
+                DiagnosticSeverity::Error,
+                format!("{what} '{reference}' is in {path}, which doesn't load: {reason}"),
+            ),
+        }
+    }
+
+    /// The file of `kind` that didn't load and would have been what `reference` means: one with
+    /// its id (and in its namespace, when it names one) in a layer that wins over `resolved`, the
+    /// namespace of the definition it means instead, or in any layer when it means none. The one
+    /// in the layer that wins, when there are several.
+    fn unloaded_behind(
+        &self,
+        kind: UnloadedKind,
+        reference: &str,
+        resolved: Option<&str>,
+    ) -> Option<&UnloadedDefinition> {
+        let parsed = DefinitionRef::parse(reference)?;
+        let floor = resolved.map(|namespace| self.namespace_rank(namespace));
+        self.unloaded
+            .iter()
+            .filter(|unloaded| unloaded.kind == kind && unloaded.id == parsed.id)
+            .filter(|unloaded| {
+                parsed
+                    .namespace
+                    .as_deref()
+                    .is_none_or(|namespace| unloaded.namespace == namespace)
+            })
+            .filter(|unloaded| {
+                floor.is_none_or(|floor| self.namespace_rank(&unloaded.namespace) > floor)
+            })
+            .max_by_key(|unloaded| self.namespace_rank(&unloaded.namespace))
+    }
+
+    /// How `namespace`'s layer ranks: a definition wins over one with its id in a layer that ranks
+    /// lower. Bruk's built-ins rank lowest, then the installed modules in load order, the
+    /// definition packs in the order `bruk.yaml` declares them, and the project's own.
+    fn namespace_rank(&self, namespace: &str) -> usize {
+        if namespace == PROJECT_NAMESPACE {
+            return usize::MAX;
+        }
+        let modules = self.installed_modules.len();
+        if let Some(index) = self
+            .manifest
+            .modules
+            .iter()
+            .rposition(|pack| pack.name == namespace)
+        {
+            return 1 + modules + index;
+        }
+        self.installed_modules
+            .iter()
+            .position(|id| id == namespace)
+            .map_or(0, |index| 1 + index)
+    }
+
+    /// What [`Self::validate`] says is wrong with `composite`, but for its shell steps: one with
+    /// no steps, and what's wrong with its steps and the composites they use. Each diagnostic's
+    /// subject is the composite's canonical id, followed by `::<step id>` for one about a step.
+    fn composite_problems(&self, composite: &CompositeDef) -> Vec<CatalogDiagnostic> {
+        let subject = composite.canonical_id();
+        let mut diagnostics = Vec::new();
+        if composite.nodes.is_empty() {
+            diagnostics.push(CatalogDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                subject: subject.clone(),
+                message: "Composite must contain at least one step.".to_owned(),
+            });
+        }
+        let mut visited_composites = BTreeSet::from([subject.clone()]);
+        self.validate_nodes(
+            &subject,
+            &composite.nodes,
+            &mut visited_composites,
+            &mut diagnostics,
+        );
         diagnostics
     }
 
@@ -3119,6 +3610,74 @@ fn capitalized(message: &str) -> String {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
     }
+}
+
+/// The name of the step `id` among `nodes`, those of a loop included.
+fn node_name<'a>(nodes: &'a [WorkflowNodeDef], id: &str) -> Option<&'a str> {
+    nodes.iter().find_map(|node| match node {
+        WorkflowNodeDef::Loop(lp) if lp.id != id => node_name(&lp.steps, id).or_else(|| {
+            lp.fallback
+                .as_deref()
+                .and_then(|fallback| node_name(std::slice::from_ref(fallback), id))
+        }),
+        other => (other.id() == id).then(|| other.name()),
+    })
+}
+
+/// `message` as a sentence without its full stop: capitalised, as the reason something didn't
+/// load is ([`UnloadedDefinition::reason`]).
+fn sentence(message: &str) -> String {
+    capitalized(message.trim().trim_end_matches('.'))
+}
+
+/// `message`, a sentence, as a clause that follows a colon: its first letter in lower case, unless
+/// it starts a word in capitals (`YAML`), and without its full stop.
+fn clause(message: &str) -> String {
+    let message = message.trim().trim_end_matches('.');
+    let mut chars = message.chars();
+    match (chars.next(), chars.next()) {
+        (Some(first), Some(second)) if first.is_uppercase() && !second.is_uppercase() => first
+            .to_lowercase()
+            .chain(message[first.len_utf8()..].chars())
+            .collect(),
+        _ => message.to_owned(),
+    }
+}
+
+/// Why a definition file didn't load, for `err`: what its parser said, without the file's path,
+/// which the app shows beside it.
+fn load_failure_reason(err: &CatalogError) -> String {
+    match err {
+        CatalogError::YamlParse { message, .. }
+        | CatalogError::Frontmatter { message, .. }
+        | CatalogError::ModuleLoad { message, .. } => parser_reason(message),
+        other => sentence(&other.to_string()),
+    }
+}
+
+/// What a YAML parser said, `message`, as the reason a file didn't load: its first line, which
+/// says where and what (the rest quotes the file), without its `error: `.
+fn parser_reason(message: &str) -> String {
+    let first = message.lines().next().unwrap_or_default();
+    sentence(first.strip_prefix("error: ").unwrap_or(first))
+}
+
+/// The id a definition file of `kind` that doesn't load declares, when its YAML (a Markdown
+/// file's frontmatter) reads far enough to say one that could be an id.
+fn declared_id(kind: UnloadedKind, raw: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct DeclaredId {
+        #[serde(default)]
+        id: Option<String>,
+    }
+    let yaml = match kind {
+        UnloadedKind::Agent | UnloadedKind::Skill => split_frontmatter(raw, "").ok()?.0,
+        _ => raw.to_owned(),
+    };
+    let declared = serde_saphyr::from_str::<DeclaredId>(&yaml).ok()?.id?;
+    let id = declared.trim();
+    validate_identifier(id).ok()?;
+    Some(id.to_owned())
 }
 
 fn title_case_slug(slug: &str) -> String {
@@ -3752,6 +4311,51 @@ mod tests {
             "The definitions of the module Sneaky don't load: 'builtin' is a namespace Bruk keeps \
              for itself."
         );
+
+        // Each that doesn't load is listed, a whole module's definitions by the module's name.
+        let unloaded: Vec<(UnloadedKind, String, &str)> = catalog
+            .unloaded
+            .iter()
+            .map(|unloaded| (unloaded.kind, unloaded.label(), unloaded.id.as_str()))
+            .collect();
+        assert_eq!(
+            unloaded,
+            [
+                (
+                    UnloadedKind::Agent,
+                    "acme.broken/agents/renamed.md".to_owned(),
+                    "renamed"
+                ),
+                (
+                    UnloadedKind::Composite,
+                    "acme.broken/composites/bad-yaml.yaml".to_owned(),
+                    "bad-yaml"
+                ),
+                (
+                    UnloadedKind::Workflow,
+                    "acme.broken/workflows/untrusted.yaml".to_owned(),
+                    "untrusted"
+                ),
+                (
+                    UnloadedKind::Module,
+                    "The module Acme's definitions".to_owned(),
+                    ""
+                ),
+                (
+                    UnloadedKind::Module,
+                    "The module Sneaky's definitions".to_owned(),
+                    ""
+                ),
+            ]
+        );
+        assert_eq!(
+            catalog.unloaded[0].reason,
+            "The module Broken lists it as 'renamed', but its id says 'other'"
+        );
+        assert_eq!(
+            catalog.unloaded[4].reason,
+            "'builtin' is a namespace Bruk keeps for itself"
+        );
     }
 
     #[test]
@@ -4147,6 +4751,35 @@ mod tests {
             catalog.resolve_workflow("ship").unwrap().name,
             "Ship from yml"
         );
+        // The files Bruk ignores didn't load.
+        let ignored: Vec<(&str, &str, &str)> = catalog
+            .unloaded
+            .iter()
+            .map(|unloaded| {
+                (
+                    unloaded.id.as_str(),
+                    unloaded.path.as_str(),
+                    unloaded.reason.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ignored,
+            [
+                (
+                    "release",
+                    "acme/workflows/release.yaml",
+                    "Its id, 'release', is acme/workflows/tag.yaml's too, and Bruk loads that \
+                     one. Give each workflow its own id"
+                ),
+                (
+                    "ship",
+                    ".agents/bruk/workflows/deploy.yaml",
+                    "Its id, 'ship', is .agents/bruk/workflows/ship.yml's too, and Bruk loads that \
+                     one. Give each workflow its own id"
+                ),
+            ]
+        );
         assert_eq!(
             catalog
                 .resolve_workflow("fix-issue")
@@ -4186,6 +4819,183 @@ mod tests {
             DefinitionOrigin::BuiltIn.display_path("workflows", "ship.yaml"),
             "builtin/workflows/ship.yaml"
         );
+    }
+
+    /// A definition file that doesn't load, and a definition pack or `bruk.yaml` that doesn't, is
+    /// listed with why, under the id it would have had and as the app shows it (BRUK-142).
+    #[test]
+    fn what_doesnt_load_is_listed_with_why() {
+        let temp = TempDir::new().unwrap();
+        let write = |path: PathBuf, raw: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, raw).unwrap();
+        };
+        let project = temp.path().join("repo");
+        let bruk = project.join(BRUK_CONFIG_DIR);
+        write(
+            bruk.join(BRUK_MANIFEST_FILE),
+            "schema_version: 1\nmodules:\n  - name: acme\n    source:\n      path: ../missing-pack\n",
+        );
+        // No `name:`, in a file not named after its id.
+        write(
+            bruk.join("workflows/release.yaml"),
+            "id: ship\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
+        );
+        // A key Bruk doesn't read.
+        write(
+            bruk.join("workflows/typo.yml"),
+            "id: typo\nname: Typo\ncolour: red\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
+        );
+        write(
+            bruk.join("composites/fixer.yaml"),
+            "id: fixer\nname: Fixer\nnodes: [\n",
+        );
+        write(
+            bruk.join("agents/scout.md"),
+            "---\nsandbox: sometimes\n---\nScout.\n",
+        );
+        write(bruk.join("skills/tidy/SKILL.md"), "---\nname: Tidy\n");
+
+        let catalog = BrukCatalog::load_for_project(&project);
+
+        let listed: Vec<(UnloadedKind, &str, &str, &str)> = catalog
+            .unloaded
+            .iter()
+            .map(|unloaded| {
+                (
+                    unloaded.kind,
+                    unloaded.namespace.as_str(),
+                    unloaded.id.as_str(),
+                    unloaded.path.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (UnloadedKind::Pack, "acme", "", "../missing-pack"),
+                (
+                    UnloadedKind::Agent,
+                    "project",
+                    "scout",
+                    ".agents/bruk/agents/scout.md"
+                ),
+                (
+                    UnloadedKind::Skill,
+                    "project",
+                    "tidy",
+                    ".agents/bruk/skills/tidy/SKILL.md"
+                ),
+                (
+                    UnloadedKind::Composite,
+                    "project",
+                    "fixer",
+                    ".agents/bruk/composites/fixer.yaml"
+                ),
+                (
+                    UnloadedKind::Workflow,
+                    "project",
+                    "ship",
+                    ".agents/bruk/workflows/release.yaml"
+                ),
+                (
+                    UnloadedKind::Workflow,
+                    "project",
+                    "typo",
+                    ".agents/bruk/workflows/typo.yml"
+                ),
+            ]
+        );
+        let reason = |path: &str| {
+            catalog
+                .unloaded
+                .iter()
+                .find(|unloaded| unloaded.path == path)
+                .map(|unloaded| unloaded.reason.as_str())
+                .unwrap()
+        };
+        assert_eq!(
+            reason(".agents/bruk/workflows/release.yaml"),
+            "Line 2 column 1: missing field `name`"
+        );
+        for (path, says) in [
+            ("../missing-pack", "missing-pack"),
+            (".agents/bruk/agents/scout.md", "sometimes"),
+            (".agents/bruk/skills/tidy/SKILL.md", "closing '---'"),
+            (".agents/bruk/composites/fixer.yaml", "unclosed bracket"),
+            (".agents/bruk/workflows/typo.yml", "unknown field `colour`"),
+        ] {
+            let reason = reason(path);
+            assert!(reason.contains(says), "{path}: {reason}");
+            // The app shows the file beside it, so the reason doesn't name it again.
+            assert!(!reason.contains(BRUK_CONFIG_DIR), "{path}: {reason}");
+            assert!(reason.starts_with(char::is_uppercase), "{path}: {reason}");
+            assert!(!reason.ends_with('.'), "{path}: {reason}");
+            // Only what the parser said, not the lines of the file it quotes.
+            assert!(!reason.contains('\n'), "{path}: {reason}");
+        }
+        assert_eq!(
+            catalog.unloaded[0].label(),
+            "Definition pack 'acme' (../missing-pack)"
+        );
+        assert_eq!(
+            catalog.unloaded[4].label(),
+            ".agents/bruk/workflows/release.yaml"
+        );
+        let with_workflows: Vec<&str> = catalog
+            .unloaded
+            .iter()
+            .filter(|unloaded| unloaded.kind.affects_workflows())
+            .map(|unloaded| unloaded.id.as_str())
+            .collect();
+        assert_eq!(with_workflows, ["", "fixer", "ship", "typo"]);
+        // Each has its diagnostic too.
+        assert_eq!(
+            catalog.load_diagnostics.len(),
+            catalog.unloaded.len(),
+            "{:?}",
+            catalog.load_diagnostics
+        );
+        assert!(catalog.resolve_workflow("ship").is_none());
+
+        // A definition pack's file that doesn't load is shown under the pack's name.
+        let pack = temp.path().join("acme-pack");
+        write(
+            pack.join("workflows/broken.yaml"),
+            "id: broken\nname: Broken\nnodes: 3\n",
+        );
+        let packed = temp.path().join("packed");
+        write(
+            packed.join(BRUK_CONFIG_DIR).join(BRUK_MANIFEST_FILE),
+            &format!(
+                "schema_version: 1\nmodules:\n  - name: acme\n    source:\n      path: {}\n",
+                pack.display()
+            ),
+        );
+        let catalog = BrukCatalog::load_for_project(&packed);
+        let [broken] = catalog.unloaded.as_slice() else {
+            panic!("{:?}", catalog.unloaded);
+        };
+        assert_eq!(
+            (broken.kind, broken.namespace.as_str(), broken.path.as_str()),
+            (UnloadedKind::Workflow, "acme", "acme/workflows/broken.yaml")
+        );
+
+        // A `bruk.yaml` that doesn't load takes its definition packs with it.
+        let unread = temp.path().join("unread");
+        write(
+            unread.join(BRUK_CONFIG_DIR).join(BRUK_MANIFEST_FILE),
+            "modules: 3\n",
+        );
+        let catalog = BrukCatalog::load_for_project(&unread);
+        let [manifest] = catalog.unloaded.as_slice() else {
+            panic!("{:?}", catalog.unloaded);
+        };
+        assert_eq!(
+            (manifest.kind, manifest.label().as_str()),
+            (UnloadedKind::Manifest, ".agents/bruk/bruk.yaml")
+        );
+        assert!(manifest.kind.affects_workflows());
     }
 
     #[test]
@@ -4859,25 +5669,29 @@ mod tests {
         let codex = AgentProviderId::from_static("codex");
         let models =
             AgentModels::default().with_offered(codex.clone(), &[offered("codex-1", "gpt-5.5")]);
-        let lead = diagnostics_of(&catalog.validate_with_models(&models), "project/lead");
-        assert!(
-            lead.contains(&nested) && lead.contains(&unknown),
-            "{lead:?}"
-        );
+        // The catalog doesn't check them: a step checks its agent's subagents against the agent
+        // it runs on.
+        let resolved = catalog.resolve_agent("lead").unwrap();
+        let problems = catalog.subagent_problems(&resolved, resolved.provider.as_ref(), &models);
+        let opus = SubagentProblem::ModelNotOffered {
+            subagent: "reviewer".to_owned(),
+            model: "opus".to_owned(),
+            provider: codex.clone(),
+        };
+        assert!(problems.contains(&opus), "{problems:?}");
         assert_eq!(
-            lead[1],
-            (
-                DiagnosticSeverity::Warning,
-                "Codex doesn't offer the model 'opus' that subagent 'reviewer' asks for, so it runs on its parent's model".to_owned(),
-            ),
-            "{lead:?}"
+            opus.to_string(),
+            "Codex doesn't offer the model 'opus' that subagent 'reviewer' asks for, so it runs on its parent's model"
         );
-        assert_eq!(lead.len(), 4, "{lead:?}");
+        assert_eq!(problems.len(), 4, "{problems:?}");
+        assert_eq!(diagnostics_of(&catalog.validate(), "project/lead"), lead);
 
         // Until an agent has listed its models, a model is unknown, not missing.
         let unlisted = AgentModels::default().with_offered(codex, &[]);
         assert_eq!(
-            diagnostics_of(&catalog.validate_with_models(&unlisted), "project/lead").len(),
+            catalog
+                .subagent_problems(&resolved, resolved.provider.as_ref(), &unlisted)
+                .len(),
             3
         );
     }
@@ -4937,7 +5751,7 @@ mod tests {
             .with_offered(codex.clone(), &[offered("gpt-5.5", "GPT-5.5")]);
 
         // The catalog can't tell which agent a step or chat runs Lead on.
-        assert_eq!(catalog.validate_with_models(&models), []);
+        assert_eq!(catalog.validate(), []);
         assert_eq!(catalog.subagent_problems(&lead, None, &models), []);
         assert_eq!(catalog.subagent_problems(&lead, Some(&claude), &models), []);
         assert_eq!(

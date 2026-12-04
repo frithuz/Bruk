@@ -8,9 +8,9 @@ use factory_modules::HOST_START_LIMIT;
 use factory_types::{ProjectId, default_provider};
 use factory_workflows::{
     AgentDef, AgentTaskStepDef, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, CompositeDef, DefinitionOrigin,
-    InputParamDef, ProjectWorkflowsOverview, SkillDef, WorkflowDef, WorkflowNodeDef,
-    WorkflowTemplateKind, WorkflowsFilter, WorkflowsSort, new_workflow_prompt_input,
-    sync_project_workflows_from_catalog,
+    InputParamDef, ProjectWorkflowsOverview, SkillDef, UnloadedDefinition, WorkflowDef,
+    WorkflowNodeDef, WorkflowTemplateKind, WorkflowsFilter, WorkflowsSort,
+    new_workflow_prompt_input, sync_project_workflows_from_catalog,
 };
 use nsh_core::prelude::*;
 
@@ -212,6 +212,21 @@ pub fn active_workflows_overview() -> ProjectWorkflowsOverview {
         workflows().with(|workflows| {
             let name = core.selected_project_name();
             workflows.workflows_overview_for_name(core, &name)
+        })
+    })
+}
+
+/// What didn't load into the active project's catalog, and why (BRUK-142): definition files,
+/// `bruk.yaml`, definition packs and modules' definitions, which the Workflows page and Project
+/// Settings › Workflows list. None in Demo Mode, which keeps no project catalogs.
+pub fn active_project_unloaded_definitions() -> Vec<UnloadedDefinition> {
+    core().with(|core| {
+        workflows().with(|workflows| {
+            workflows
+                .catalogs
+                .get(&core.selected_project_name())
+                .map(|catalog| catalog.unloaded.clone())
+                .unwrap_or_default()
         })
     })
 }

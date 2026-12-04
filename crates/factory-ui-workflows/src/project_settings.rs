@@ -2127,9 +2127,15 @@ fn workflows_tab() -> impl IntoElement {
             .gap(px(18.0))
             .child(dynamic(|| {
                 let settings = store::active_project_settings();
+                // The files that would have been among them but didn't load, and what took
+                // workflows with it (BRUK-142).
+                let unloaded: Vec<_> = store::active_project_unloaded_definitions()
+                    .into_iter()
+                    .filter(|item| item.kind.affects_workflows())
+                    .collect();
 
                 let mut list_card = grouped_card("Discovered workflows");
-                if settings.workflows.is_empty() {
+                if settings.workflows.is_empty() && unloaded.is_empty() {
                     list_card = list_card.child(card_divider()).child(
                         view().px(px(16.0)).py(px(14.0)).child(
                             text("No workflow files discovered yet. Add definitions in .agents/bruk/workflows/ or create one from Workflows.")
@@ -2153,6 +2159,16 @@ fn workflows_tab() -> impl IntoElement {
                             wf.enabled,
                             move || store::toggle_project_workflow(&wf_toggle_name),
                         ));
+                    }
+                    for (index, item) in unloaded.iter().enumerate() {
+                        let id = format!("ps-workflow-unloaded-{index}");
+                        list_card = list_card.child(card_divider()).child(
+                            view().test_id(&id).child(setting_row(
+                                item.label(),
+                                item.reason.clone(),
+                                crate::held_back::state_pill(&format!("{id}-pill"), "Not loaded"),
+                            )),
+                        );
                     }
                 }
 
@@ -2186,7 +2202,7 @@ fn workflows_tab() -> impl IntoElement {
                     .gap(px(18.0))
                     .child(section_heading(
                         "Workflows",
-                        "Workflow definitions loaded from this repository. One switched off starts no run, by Run… or through intake; runs already going finish.",
+                        "Workflow definitions loaded from this repository. One switched off starts no run, by Run… or through intake; runs already going finish. A file that doesn't load is listed as Not loaded, with why.",
                     ))
                     .child(list_card)
                     .child(defaults_card)

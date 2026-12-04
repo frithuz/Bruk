@@ -3,7 +3,7 @@
 //! matching `12 Workflows.png`.
 
 use factory_workflows::{
-    ProjectWorkflowsOverview, RecentRunStatus, RunOutcomeDot, WorkflowNowTone,
+    ProjectWorkflowsOverview, RecentRunStatus, RunOutcomeDot, UnloadedDefinition, WorkflowNowTone,
     WorkflowOverviewEntry, WorkflowRecentRun, WorkflowStepGroup, WorkflowStepPreview,
     WorkflowTemplateKind, WorkflowsFilter, WorkflowsSort,
 };
@@ -163,12 +163,13 @@ pub fn workflows_view() -> impl IntoElement {
                 .or_else(|| overview.default_selected_id());
             let new_open = store::workflows_new_drawer_open();
             let import_open = store::workflows_import_drawer_open();
+            let unloaded = store::active_project_unloaded_definitions();
 
-            let mut body = view()
-                .flex_1()
-                .p(px(18.0))
-                .gap(px(14.0))
-                .child(filter_and_sort_bar());
+            let mut body = view().flex_1().p(px(18.0)).gap(px(14.0));
+            if !unloaded.is_empty() {
+                body = body.child(unloaded_banner(&unloaded));
+            }
+            body = body.child(filter_and_sort_bar());
 
             if new_open {
                 body = body.child(new_workflow_drawer(new_name, new_desc, new_is_draft));
@@ -194,6 +195,60 @@ pub fn workflows_view() -> impl IntoElement {
         .child(when(store::workflows_inspector_visible, move || {
             inspector_panel(edit_name, edit_desc, edit_is_draft)
         }))
+}
+
+/// Names each of the project's definitions that didn't load, and why (BRUK-142): they're left out
+/// of the catalog, so nothing else on the page shows them.
+fn unloaded_banner(unloaded: &[UnloadedDefinition]) -> impl IntoElement + use<> {
+    let mut banner = view()
+        .test_id("wfo-unloaded-banner")
+        .gap(px(7.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(palette::pill_warning_border())
+        .bg(palette::pill_warning_bg())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(icons::alert_circle(palette::pill_warning_text()))
+                .child(
+                    text("Didn't load")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::pill_warning_text()),
+                ),
+        )
+        .child(
+            text("Bruk left these out of the project's catalog. Fix them, then press Reload.")
+                .text_size(px(12.5))
+                .text_color(palette::text_primary()),
+        );
+    for (index, item) in unloaded.iter().enumerate() {
+        banner = banner.child(
+            view()
+                .gap(px(2.0))
+                .child(
+                    text(item.label())
+                        .test_id(&format!("wfo-unloaded-{index}"))
+                        .selectable(true)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text_primary()),
+                )
+                .child(
+                    text(item.reason.clone())
+                        .test_id(&format!("wfo-unloaded-{index}-reason"))
+                        .selectable(true)
+                        .text_size(px(12.0))
+                        .text_color(palette::text_secondary()),
+                ),
+        );
+    }
+    banner
 }
 
 // --- Filter & Sort Bar ------------------------------------------------------------------

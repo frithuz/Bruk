@@ -1795,7 +1795,9 @@ impl WorkflowEditorDocument {
     /// composites, and checks the subagents each step's agent declares (BRUK-114): one the catalog
     /// doesn't have, or whose `skills:` names a skill it doesn't have, is an issue, and one that
     /// declares subagents of its own, or asks for a model `models` says the step's agent doesn't
-    /// offer, a warning.
+    /// offer, a warning. What's wrong with the agents, skills and composites the steps use, and a
+    /// file that would have been one of them but doesn't load, is reported for each step that uses
+    /// it too ([`BrukCatalog::used_definition_problems`], BRUK-142).
     pub fn validate_with_catalog(
         &self,
         catalog: &BrukCatalog,
@@ -1851,6 +1853,16 @@ impl WorkflowEditorDocument {
                         step.name
                     ));
                 }
+            }
+        }
+        for problem in catalog.used_definition_problems(&workflow.nodes) {
+            let message = format!("Step '{}': {}.", problem.subject, problem.message);
+            let list = match problem.severity {
+                DiagnosticSeverity::Error => &mut report.issues,
+                DiagnosticSeverity::Warning => &mut warnings,
+            };
+            if !list.contains(&message) {
+                list.push(message);
             }
         }
         // `validate` already read the shell steps on their own; add what the composites they use
@@ -3152,6 +3164,109 @@ mod tests {
             ["Step 'Lead': subagent 'helper' references unknown skill 'ghost'."]
         );
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    /// Validate says what's wrong with the agents, skills and composites a workflow's steps use,
+    /// those inside its composites included, and names a file that would have been one of them
+    /// but doesn't load (BRUK-142).
+    #[test]
+    fn validation_reports_what_the_steps_use_and_the_files_of_it_that_dont_load() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let bruk = temp.path().join(crate::BRUK_CONFIG_DIR);
+        let write = |path: &str, raw: &str| {
+            let path = bruk.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, raw).unwrap();
+        };
+        // Changes what Bruk's planner sets, names a skill no definition has, and has a key Bruk
+        // doesn't read.
+        write(
+            "agents/planner.md",
+            "---\nextends: planner\nsandbox: full_access\nskills: [ghost]\ncolour: red\n---\nPlan more.\n",
+        );
+        // Would be used over Bruk's reviewer, but doesn't load.
+        write(
+            "agents/reviewer.md",
+            "---\nsandbox: sometimes\n---\nReview.\n",
+        );
+        // Only the project has a scout, and it doesn't load.
+        write("agents/scout.md", "---\nsandbox: sometimes\n---\nScout.\n");
+        write(
+            "composites/fixer.yaml",
+            "id: fixer\nname: Fixer\nnodes: [\n",
+        );
+        write(
+            "composites/checks.yaml",
+            "id: checks\nname: Checks\nnodes:\n  - kind: agent_task\n    id: replan\n    name: Plan again\n    agent: planner\n    prompt: Plan\n    skills: [nowhere]\n",
+        );
+        let catalog = BrukCatalog::load_for_project(temp.path());
+        let reason = |id: &str| {
+            catalog
+                .unloaded
+                .iter()
+                .find(|unloaded| unloaded.id == id)
+                .map(|unloaded| unloaded.reason.clone())
+                .unwrap()
+        };
+        let composite = |id: &str, name: &str, uses: &str| {
+            WorkflowNodeDef::Composite(CompositeStepDef {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                uses: uses.to_owned(),
+                with: BTreeMap::new(),
+            })
+        };
+        let original = shell_workflow(vec![
+            agent_step("planner", "Plan", Some("claude")),
+            agent_step("reviewer", "Review", Some("claude")),
+            agent_step("scout", "Scout", Some("claude")),
+            composite("fix", "Fix", "fixer"),
+            composite("check", "Checks", "checks"),
+        ]);
+        let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+
+        let report = doc.validate_with_catalog(&catalog, &AgentModels::default());
+        let extends = "agent 'project/planner' sets 'sandbox' under `extends`, which is \
+                       additive-only; base value kept";
+        let colour = "agent 'project/planner' has 'colour' in its frontmatter, which Bruk doesn't \
+                      read, so it does nothing: check for a misspelling (a key meant for another \
+                      tool can stay)";
+        let inside = "Step 'Checks': composite 'project/checks', step 'Plan again'";
+        assert!(!report.is_valid);
+        assert_eq!(
+            report.issues,
+            [
+                "Step 'Scout': agent 'scout' was not found in catalog".to_owned(),
+                "Step 'Fix' references unknown composite 'fixer'.".to_owned(),
+                "Step 'Plan': agent 'project/planner' references unknown skill 'ghost'.".to_owned(),
+                format!(
+                    "Step 'Scout': agent 'scout' is in .agents/bruk/agents/scout.md, which doesn't \
+                     load: {}.",
+                    reason("scout")
+                ),
+                format!(
+                    "Step 'Fix': composite 'fixer' is in .agents/bruk/composites/fixer.yaml, which \
+                     doesn't load: {}.",
+                    reason("fixer")
+                ),
+                format!("{inside}: references unknown skill 'nowhere'."),
+                format!("{inside}: agent 'project/planner' references unknown skill 'ghost'."),
+            ]
+        );
+        assert_eq!(
+            report.warnings,
+            [
+                format!("Step 'Plan': {colour}."),
+                format!("Step 'Plan': {extends}."),
+                format!(
+                    "Step 'Review': agent 'reviewer' means builtin/reviewer, since \
+                     .agents/bruk/agents/reviewer.md doesn't load: {}.",
+                    reason("reviewer")
+                ),
+                format!("{inside}: {colour}."),
+                format!("{inside}: {extends}."),
+            ]
+        );
     }
 
     #[test]

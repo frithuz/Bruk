@@ -311,9 +311,9 @@ pub use workflow_editor::{
 };
 pub use workflows_overview::{
     active_catalog_agents, active_catalog_composites, active_catalog_skills,
-    active_workflows_overview, close_workflows_run_form, create_overview_workflow,
-    create_workflow_from_template, delete_overview_workflow, duplicate_overview_workflow,
-    duplicate_selected_overview_workflow, export_overview_workflow,
+    active_project_unloaded_definitions, active_workflows_overview, close_workflows_run_form,
+    create_overview_workflow, create_workflow_from_template, delete_overview_workflow,
+    duplicate_overview_workflow, duplicate_selected_overview_workflow, export_overview_workflow,
     export_selected_overview_workflow, import_overview_workflow, open_import_workflow_drawer,
     open_new_workflow_drawer, open_run_form, open_workflow_run_from_overview,
     open_workflows_for_project, open_workflows_run_form, reload_active_project_catalog,

@@ -66,13 +66,13 @@ A definition's unqualified `extends` of its own id reaches the layer below it, s
 inside a module's definitions follow the same rules, so qualify the ones that must reach the
 module's own (`agent: acme.review-kit/security-reviewer`). A module whose id is the name of a
 project's definition pack, or `builtin` or `project`, adds nothing to that project's catalog, and
-the project's catalog problems say why.
+the project's Workflows page says why.
 
 Bruk shows a module's definitions with its badge ("Module · Review Kit"): workflows on the Workflows
 page, agents and composites in the workflow editor's palette (under Agents and Composites), and
 agents wherever one is picked. They're read-only: saving one of its workflows from the editor writes
-a copy into the project, which then wins. A definition that doesn't load is reported with the
-project's other catalog problems, named `<module id>/<folder>/<id>.<extension>`, and the module's
-other definitions load anyway. Turning the module off takes its definitions out of every catalog,
-and turning it on puts them back. Preferences › Modules lists them under what the module
-contributes.
+a copy into the project, which then wins. A definition that doesn't load is listed with the reason
+on each project's Workflows page, named `<module id>/<folder>/<id>.<extension>` (see
+[Definitions](../projects/definitions.md) in the user guide), and the module's other definitions
+load anyway. Turning the module off takes its definitions out of every catalog, and turning it on
+puts them back. Preferences › Modules lists them under what the module contributes.
