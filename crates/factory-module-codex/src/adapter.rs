@@ -65,7 +65,9 @@ impl AcpAdapter for CodexAdapter {
         tools::codex_gaps(request).warning(self.label())
     }
 
-    // The repository's rules can approve commands outside the sandbox, which nothing undoes.
+    // The repository's rules can approve commands outside the sandbox, which nothing undoes:
+    // `codex-acp` trusts every session's folders itself, so they load in read-only sessions and
+    // those that leave the repository out as well (BRUK-156).
     fn repository_settings_warning(&self, request: &SessionStartRequest) -> Option<String> {
         crate::home::repository_rules_warning(request)
     }

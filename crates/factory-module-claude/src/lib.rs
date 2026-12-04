@@ -20,8 +20,11 @@
 //!   rules, a repository that adds working folders keeps the session out of `acceptEdits`, and a
 //!   read-only session runs none of its hooks (`disableAllHooks`), while a session that can write
 //!   warns about those that can approve tool calls or run commands
-//!   ([`factory_acp::sandbox::claude`]). A Bruk agent with `include_repo_instructions: false`
-//!   passes `settingSources: []` instead, so none of the repository's settings load.
+//!   ([`factory_acp::sandbox::claude`]). Its deny rules can't be undone, and Claude checks them
+//!   first: a session whose repository denies Bruk's own tools starts without Bruk's own MCP
+//!   server, so without its subagents, and says so. A Bruk agent with
+//!   `include_repo_instructions: false` passes `settingSources: []` instead, so none of the
+//!   repository's settings load.
 //! - **Permissions.** `<config>/settings.json` turns off `auto` and `bypassPermissions`, and each
 //!   session runs in the mode [`factory_acp::sandbox::claude`] maps its sandbox mode to, with the
 //!   command sandbox on where it works.

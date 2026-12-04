@@ -193,7 +193,7 @@ pub fn claude_hook_warning(
 
 /// A settings file's JSON, if it's a regular file of at most 1 MiB that parses. Checked before
 /// opening, so a named pipe can't block Validate.
-fn read_settings(path: &Path) -> Option<Value> {
+pub(crate) fn read_settings(path: &Path) -> Option<Value> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_SETTINGS_BYTES {
         return None;

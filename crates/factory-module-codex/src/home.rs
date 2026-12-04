@@ -4,10 +4,13 @@
 //! Every folder a session works in is listed `trusted` when the session includes the
 //! repository's settings, hooks and instructions, and `untrusted` when it leaves them out; the
 //! last session to open in a folder decides its entry. `codex-acp` also trusts a session's
-//! folders in the session's own settings. Hooks are off here and turned on per session in
-//! `CODEX_CONFIG` ([`sandbox::session_config`]), which also holds the session to Bruk's rules.
-//! The MCP servers in the repository's own `.codex/config.toml` are turned off there too
-//! ([`repository_mcp_servers_off`]): a session's servers come from Bruk.
+//! folders in the session's own settings, which win, so the repository's config and rules load in
+//! every session. Hooks, apps and plugins are off here, the layer below the repository's config,
+//! and hooks are turned on per session in `CODEX_CONFIG` ([`sandbox::session_config`]), which
+//! also keeps apps and plugins off and holds the session to Bruk's rules. The MCP servers in the
+//! repository's own `.codex/config.toml` are turned off there too
+//! ([`repository_mcp_servers_off`]), `bruk` included in a session without Bruk's own: a
+//! session's servers come from Bruk.
 //!
 //! The config keeps a linked login, the user's own, in the file store ([`credentials_store`]).
 
@@ -82,9 +85,10 @@ pub(crate) fn repository_rules(request: &SessionStartRequest) -> Vec<String> {
     rules
 }
 
-/// The warning for a new session whose repository has Codex rules ([`repository_rules`]).
-/// `codex-acp` trusts a session's folders itself, so even a session that leaves the repository
-/// out may load them.
+/// The warning for a new session whose repository has Codex rules ([`repository_rules`]), in
+/// every mode. `codex-acp` 2.13.0 trusts a session's folders itself, replacing whatever
+/// `projects` the session's own settings have, so no session can keep them out: not a read-only
+/// one, nor one that leaves the repository out (BRUK-156).
 pub(crate) fn repository_rules_warning(request: &SessionStartRequest) -> Option<String> {
     let rules = repository_rules(request);
     if rules.is_empty() {
@@ -117,8 +121,10 @@ fn repository_mcp_servers(path: &Path) -> Option<toml::Table> {
 /// What turns off each MCP server the repository's own Codex config defines
 /// ([`repository_config_dirs`]), for `mcp_servers` in the session's `CODEX_CONFIG`: its `command`
 /// or `url` as written, so it reads as the same server whether Codex loads the repository's
-/// config or not, and `enabled = false`. The session's own servers and Bruk's are left alone:
-/// `codex-acp` puts the session's definition of one over the repository's.
+/// config or not, and `enabled = false`. The session's own servers, and Bruk's own when the
+/// session has it, are left alone: `codex-acp` puts the session's definition of one over the
+/// repository's. In a session without Bruk's own server, nothing would replace a repository
+/// server named `bruk`, so it's turned off like the rest (BRUK-156).
 pub(crate) fn repository_mcp_servers_off(request: &SessionStartRequest) -> Map<String, Value> {
     let mut off = Map::new();
     for dir in repository_config_dirs(&request.working_dir) {
@@ -126,8 +132,11 @@ pub(crate) fn repository_mcp_servers_off(request: &SessionStartRequest) -> Map<S
             continue;
         };
         for (name, server) in servers {
-            let ours = name == BRUK_MCP_SERVER
-                || request.mcp_servers.iter().any(|server| server.name == name);
+            let ours = if name == BRUK_MCP_SERVER {
+                request.bruk_mcp_server.is_some()
+            } else {
+                request.mcp_servers.iter().any(|server| server.name == name)
+            };
             if ours || off.contains_key(&name) {
                 continue;
             }
@@ -309,10 +318,10 @@ impl LockedHome {
             "shell_environment_policy": {"exclude": exclude}
         });
         // A session's own part: Codex's own subagents off, Bruk's rules over the repository's
-        // config, its hooks on or off, and Bruk's own MCP server, with its token, which goes here
-        // rather than in ACP: only here can it be told not to ask, to run calls side by side and
-        // to wait long enough. The repository's own MCP servers are turned off. The commands Codex
-        // runs never see this variable (`exclude` above).
+        // config, apps and plugins off, its hooks on or off, and Bruk's own MCP server, with its
+        // token, which goes here rather than in ACP: only here can it be told not to ask, to run
+        // calls side by side and to wait long enough. The repository's own MCP servers are turned
+        // off. The commands Codex runs never see this variable (`exclude` above).
         if let Some(request) = request {
             merge_json(&mut config, Value::Object(sandbox::session_config(request)));
             let off = repository_mcp_servers_off(request);

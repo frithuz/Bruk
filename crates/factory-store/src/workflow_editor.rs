@@ -6,8 +6,8 @@ use factory_types::{
     ExitField, ExitOperator, LoopExhaustedAction, LoopRepeatMode, LoopWaitBetween,
 };
 use factory_workflows::{
-    AgentModels, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, ClaudeRepositoryHooks, DefinitionOrigin,
-    EditorSelection, StepTypeKind, ValidationReport, WorkflowEditorDocument,
+    AgentModels, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, ClaudeBrukDenials, ClaudeRepositoryHooks,
+    DefinitionOrigin, EditorSelection, StepTypeKind, ValidationReport, WorkflowEditorDocument,
 };
 use nsh_core::prelude::*;
 
@@ -628,6 +628,13 @@ pub fn validate_workflow_editor() {
                                     &models,
                                     project_sandbox_mode(project),
                                     &ClaudeRepositoryHooks::read(&root),
+                                ));
+                                // Its Claude deny rules can keep Bruk's own tools, and so the
+                                // subagents, from the steps that declare them (BRUK-156).
+                                report.add_warnings(doc.repository_deny_warning(
+                                    &catalog,
+                                    &models,
+                                    &ClaudeBrukDenials::read(&root),
                                 ));
                             }
                             report

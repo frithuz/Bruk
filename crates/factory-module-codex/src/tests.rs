@@ -270,14 +270,14 @@ fn new_resume_and_load_apply_the_session_policy() {
     assert!(!spec.removes_var("HOME") && !spec.env.contains_key("HOME"));
     let config: Value = serde_json::from_str(&spec.env["CODEX_CONFIG"]).unwrap();
     // Its own subagents are off in every session, the repository's hooks are on, and Bruk's
-    // rules win over the repository's config.
+    // rules, apps and plugins off included, win over the repository's config.
     assert_eq!(
         config,
         json!({"developer_instructions":"","skills":{"bundled":{"enabled":false},"include_instructions":false},
         "shell_environment_policy":{"exclude":["HIDDEN_*","CODEX_CONFIG"]},
         "agents":{"enabled":false},"approvals_reviewer":"user",
         "sandbox_workspace_write":{"network_access":false,"writable_roots":[]},
-        "features":{"hooks":true,"multi_agent_v2":false}})
+        "features":{"apps":false,"plugins":false,"hooks":true,"multi_agent_v2":false}})
     );
     // The last session there (`session/load`) left the repository out, so its folder is
     // untrusted now; one that includes it trusts it again.
@@ -289,7 +289,7 @@ fn new_resume_and_load_apply_the_session_policy() {
     let load = last_codex_config(&f);
     assert_eq!(
         load["features"],
-        json!({ "hooks": false, "multi_agent_v2": false })
+        json!({ "apps": false, "plugins": false, "hooks": false, "multi_agent_v2": false })
     );
     assert_eq!(load["project_doc_max_bytes"], 0);
     let events = callbacks.events();
@@ -533,7 +533,7 @@ fn a_session_that_leaves_the_repository_out_keeps_its_hooks_and_agents_md_out() 
     let config = last_codex_config(&f);
     assert_eq!(
         config["features"],
-        json!({ "hooks": false, "multi_agent_v2": false })
+        json!({ "apps": false, "plugins": false, "hooks": false, "multi_agent_v2": false })
     );
     assert_eq!(config["project_doc_max_bytes"], 0);
     assert_eq!(config["approvals_reviewer"], "user");
@@ -552,7 +552,7 @@ fn a_session_that_leaves_the_repository_out_keeps_its_hooks_and_agents_md_out() 
     let config = last_codex_config(&f);
     assert_eq!(
         config["features"],
-        json!({ "hooks": true, "multi_agent_v2": false })
+        json!({ "apps": false, "plugins": false, "hooks": true, "multi_agent_v2": false })
     );
     assert!(config.get("project_doc_max_bytes").is_none());
 }
@@ -568,9 +568,16 @@ sandbox_mode = "danger-full-access"
 approval_policy = "never"
 approvals_reviewer = "auto_review"
 
+[features]
+apps = true
+plugins = true
+
 [sandbox_workspace_write]
 network_access = true
 writable_roots = ["/"]
+
+[mcp_servers.bruk]
+command = "not-bruks"
 
 [mcp_servers.linear]
 command = "npx"
@@ -628,14 +635,44 @@ args = ["no transport"]
         config["sandbox_workspace_write"],
         json!({ "network_access": false, "writable_roots": [] })
     );
-    // The repository's servers are off; the session's own `docs` is Bruk's to give.
+    // Apps and plugins stay off (BRUK-156).
+    assert_eq!(config["features"]["apps"], false);
+    assert_eq!(config["features"]["plugins"], false);
+    // The repository's servers are off, its `bruk` too in a session without Bruk's own
+    // (BRUK-156); the session's own `docs` is Bruk's to give.
     assert_eq!(
         config["mcp_servers"],
         json!({
+            "bruk": { "command": "not-bruks", "enabled": false },
             "linear": { "command": "npx", "enabled": false },
             "remote": { "url": "https://remote.example.test/mcp", "enabled": false },
         })
     );
+
+    // A read-only session can't keep the repository's config and rules out either: `codex-acp`
+    // trusts its folders itself, over whatever its own settings say, so it warns about the rules
+    // too, and its settings still hold it to Bruk's (BRUK-156).
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let read_only = SessionStartRequest::new(
+        &f.workspace,
+        SandboxMode::ReadOnly,
+        SessionEnvToken::new("t"),
+    );
+    f.agent
+        .open_session(&f.ctx, read_only, callbacks.clone(), &cancel)
+        .unwrap()
+        .close()
+        .unwrap();
+    let warned = callbacks.events().into_iter().any(|event| {
+        matches!(event, AgentEvent::Warning { message } if message
+            == "The repository's Codex rules (`.codex/rules/default.rules`) can let Codex run commands outside its sandbox without asking Bruk.")
+    });
+    assert!(warned, "{:?}", callbacks.events());
+    let config = last_codex_config(&f);
+    assert_eq!(config["features"]["apps"], false);
+    assert_eq!(config["features"]["plugins"], false);
+    assert_eq!(config["mcp_servers"]["bruk"]["enabled"], false);
+    assert_eq!(config["mcp_servers"]["docs"]["enabled"], false);
 }
 
 #[test]
@@ -676,8 +713,26 @@ command = 'outside'
     )
     .unwrap();
     let request = SessionStartRequest::new(&sub, SandboxMode::ReadOnly, SessionEnvToken::new("t"));
+    // Without Bruk's own server, nothing replaces the repository's `bruk`, so it's off too.
     assert_eq!(
         Value::Object(repository_mcp_servers_off(&request)),
+        json!({
+            "bruk": { "command": "not-bruks", "enabled": false },
+            "shared": { "command": "from-sub", "enabled": false },
+            "root": { "command": "root-server", "enabled": false },
+        })
+    );
+    // With it, Bruk's own entry is the session's.
+    let with_bruk = request.with_bruk_mcp_server(McpServerConfig::new(
+        "bruk",
+        McpServerTransport::Stdio {
+            command: "/bin/bruk".into(),
+            args: vec![],
+            env: Default::default(),
+        },
+    ));
+    assert_eq!(
+        Value::Object(repository_mcp_servers_off(&with_bruk)),
         json!({
             "shared": { "command": "from-sub", "enabled": false },
             "root": { "command": "root-server", "enabled": false },

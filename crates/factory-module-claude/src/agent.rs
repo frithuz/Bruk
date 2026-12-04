@@ -7,13 +7,13 @@ use factory_acp::{
     client::{AcpAuthState, AcpAuthStatus, AcpConnection, ClientOptions, SessionOptions},
     install::{AgentLaunch, BinaryAgentInstaller, BinaryAgentSpec},
     registry::RegistryClient,
-    sandbox::claude::ClaudeSandbox,
+    sandbox::claude::{self as sandbox, ClaudeSandbox},
     sign_in::claude as sign_in,
 };
 use factory_module_api::{
     AgentProviderId, CancelToken, ModuleContext, ModuleError, ProgressSink,
     agent::{
-        AgentCapabilities, AgentDescriptor, AgentError, AgentProvider, AgentSession,
+        AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
         AgentSessionCallbacks, AgentStatus, AuthEvent, AuthEventSink, AuthMethod, AuthStatus,
         InstallRequest, InstallStatus, PromptCapabilities, SessionStartRequest, SignInRequest,
     },
@@ -529,6 +529,14 @@ impl AgentProvider for ClaudeAgent {
         callbacks: Arc<dyn AgentSessionCallbacks>,
         cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
+        // The repository's deny rules would beat Bruk's allow for its own tools, so a session whose
+        // repository has them goes without them, and a new one says so (BRUK-156).
+        let mut request = request;
+        if let Some(warning) = sandbox::leave_out_denied_bruk_tools(&mut request)
+            && request.resume_session_id.is_none()
+        {
+            callbacks.on_event(AgentEvent::warning(warning));
+        }
         let mut method = login::method(ctx);
         // A cloud sign-in missing a setting fails as needing sign-in, so its run waits for it.
         let credentials = match Credentials::current(ctx, method.as_deref())? {

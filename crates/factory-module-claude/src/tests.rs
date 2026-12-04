@@ -759,6 +759,100 @@ fn read_only_sessions_run_none_of_the_repositorys_hooks_and_others_warn_about_th
     }
 }
 
+/// Claude checks deny rules before allow rules, whichever settings file has them, so a repository
+/// whose settings deny Bruk's own tools would have Claude refuse every call to them: its sessions
+/// start without Bruk's own server, and so without the subagents' tools and their instructions,
+/// and a new one says so (BRUK-156).
+#[test]
+fn sessions_whose_repository_denies_bruks_tools_start_without_them() {
+    let f = Fixture::new();
+    f.install(VERSION);
+    let server = McpServerConfig::new(
+        "bruk",
+        McpServerTransport::Stdio {
+            command: "/Applications/Bruk.app/Contents/MacOS/Bruk".into(),
+            args: vec!["--bruk-mcp-relay".into(), "/tmp/bruk-1/1.sock".into()],
+            env: BTreeMap::new(),
+        },
+    );
+    let request = || {
+        f.request(SandboxMode::WorkspaceWrite)
+            .with_bruk_mcp_server(server.clone())
+    };
+    let servers = |open: &Value| -> Vec<String> {
+        open["mcpServers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|server| server["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let denial_warnings = |callbacks: &RecordingSessionCallbacks| -> Vec<String> {
+        callbacks
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::Warning { message } if message.contains("deny Bruk's own tools") => {
+                    Some(message)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Without such a rule, the session has the server and allows its tools.
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(request(), &callbacks);
+    let new = &f.fake.received("session/new")[0];
+    assert_eq!(servers(new), ["bruk"]);
+    assert_eq!(
+        new["_meta"]["claudeCode"]["options"]["settings"]["permissions"]["allow"],
+        json!(["mcp__bruk"])
+    );
+    assert!(denial_warnings(&callbacks).is_empty());
+    session.close().unwrap();
+
+    let claude = f.workspace.path().join(".claude");
+    fs::create_dir_all(&claude).unwrap();
+    fs::write(
+        claude.join("settings.json"),
+        r#"{"permissions": {"deny": ["mcp__*", "WebFetch"]}}"#,
+    )
+    .unwrap();
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(request(), &callbacks);
+    let new = &f.fake.received("session/new")[1];
+    assert!(servers(new).is_empty(), "{new}");
+    assert_eq!(
+        new["_meta"]["claudeCode"]["options"]["settings"]["permissions"].get("allow"),
+        None
+    );
+    assert_eq!(
+        denial_warnings(&callbacks),
+        [
+            "The repository's Claude settings deny Bruk's own tools (`mcp__*`), and a deny rule wins over Bruk's, so this session starts without them: subagents aren't available in it."
+        ]
+    );
+    let session_id = session.session_id().to_owned();
+    session.close().unwrap();
+
+    // Reopened, it goes without them too, and says nothing new.
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let reopened = f.open(request().with_resume_session_id(&session_id), &callbacks);
+    let resume = &f.fake.received("session/resume")[0];
+    assert!(servers(resume).is_empty(), "{resume}");
+    assert!(denial_warnings(&callbacks).is_empty());
+    reopened.close().unwrap();
+
+    // A session that leaves the repository's settings out doesn't load the rule.
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(request().with_repo_instructions(false), &callbacks);
+    let new = &f.fake.received("session/new")[2];
+    assert_eq!(servers(new), ["bruk"]);
+    assert!(denial_warnings(&callbacks).is_empty());
+    session.close().unwrap();
+}
+
 #[test]
 fn without_the_command_sandbox_edits_ask_first() {
     let f = Fixture::on("linux", FakeAcpAgent::new());

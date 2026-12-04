@@ -1918,6 +1918,19 @@ impl WorkflowEditorDocument {
             hooks,
         )
     }
+
+    /// Validate's warning about the repository's own Claude deny rules that cover Bruk's own tools
+    /// (BRUK-156), which keep the Claude steps whose agents declare subagents from them
+    /// ([`claude_bruk_denial_warning`](crate::claude_bruk_denial_warning)): `denials` are those of
+    /// the project's checkout, and `models` names its default agent.
+    pub fn repository_deny_warning(
+        &self,
+        catalog: &BrukCatalog,
+        models: &AgentModels,
+        denials: &crate::ClaudeBrukDenials,
+    ) -> Option<String> {
+        crate::claude_bruk_denial_warning(&self.to_workflow_def(), catalog, models, denials)
+    }
 }
 
 /// The agent the step `step_id` of `workflow` runs on, and so its subagents: the step's own, else

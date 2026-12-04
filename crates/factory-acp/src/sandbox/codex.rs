@@ -28,12 +28,18 @@
 //!   (a layer above the user's config and below the session's own settings), its hooks, rules
 //!   and `AGENTS.md`. The session's own settings ([`session_config`]) and its mode, set after
 //!   every open, win over the repository's: its `sandbox_mode`, `approval_policy` and
-//!   `approvals_reviewer` don't replace the session's, and its `sandbox_workspace_write`
-//!   doesn't open the network or other folders to the sandbox. Its MCP servers are turned off,
-//!   since a session's servers come from Bruk. A session that leaves the repository's
-//!   instructions out turns hooks off and reads no `AGENTS.md`
-//!   (`project_doc_max_bytes = 0`): `codex-acp` trusts a session's folders itself, so the
-//!   repository's config may load all the same.
+//!   `approvals_reviewer` don't replace the session's, its `sandbox_workspace_write`
+//!   doesn't open the network or other folders to the sandbox, and its `features` don't turn
+//!   apps or plugins back on (BRUK-156). Its MCP servers are turned off, `bruk` included in a
+//!   session without Bruk's own, since a session's servers come from Bruk. A session that leaves
+//!   the repository's instructions out turns hooks off and reads no `AGENTS.md`
+//!   (`project_doc_max_bytes = 0`).
+//! - No session can keep the repository's config and rules out, read-only ones included:
+//!   `codex-acp` 2.13.0 trusts a session's folders itself, replacing whatever `projects` the
+//!   session's own settings have with its own, every folder `trusted`, so marking one
+//!   `untrusted` there has no effect (BRUK-156). A known gap: the repository's rules can still
+//!   let Codex run commands outside its sandbox without asking, in a read-only session too, and
+//!   every new session whose repository has them says so.
 
 use factory_module_api::agent::{
     PermissionRequest, SandboxMode, SessionStartRequest, ToolKind, mcp_tool_name,
@@ -85,6 +91,9 @@ pub const APPROVALS_REVIEWER: &str = "user";
 /// - `sandbox_workspace_write` with the network off and no extra writable folders (`codex-acp`
 ///   adds the session's extra folders to them), so a repository can't open either to the
 ///   sandbox;
+/// - `features.apps` and `features.plugins` off, as the module's own configuration has them: that
+///   is the layer below the repository's, so without them here a repository's `[features]` could
+///   turn them back on (BRUK-156);
 /// - `features.hooks`: on when the session includes the repository's settings, hooks and
 ///   instructions ([`SessionStartRequest::include_repo_instructions`]), off otherwise, when
 ///   `project_doc_max_bytes = 0` keeps `AGENTS.md` out too; and `features.multi_agent_v2` off.
@@ -98,7 +107,12 @@ pub fn session_config(request: &SessionStartRequest) -> Map<String, Value> {
     );
     config.insert(
         "features".to_owned(),
-        json!({ "hooks": request.include_repo_instructions, "multi_agent_v2": false }),
+        json!({
+            "apps": false,
+            "plugins": false,
+            "hooks": request.include_repo_instructions,
+            "multi_agent_v2": false,
+        }),
     );
     if !request.include_repo_instructions {
         config.insert("project_doc_max_bytes".to_owned(), json!(0));
@@ -225,7 +239,12 @@ mod tests {
                 "agents": { "enabled": false },
                 "approvals_reviewer": "user",
                 "sandbox_workspace_write": { "network_access": false, "writable_roots": [] },
-                "features": { "hooks": true, "multi_agent_v2": false },
+                "features": {
+                    "apps": false,
+                    "plugins": false,
+                    "hooks": true,
+                    "multi_agent_v2": false,
+                },
             })
         );
         let with_server = request.with_bruk_mcp_server(McpServerConfig::new(
@@ -252,7 +271,7 @@ mod tests {
         let config = session_config(&included);
         assert_eq!(
             config["features"],
-            json!({ "hooks": true, "multi_agent_v2": false })
+            json!({ "apps": false, "plugins": false, "hooks": true, "multi_agent_v2": false })
         );
         assert!(!config.contains_key("project_doc_max_bytes"));
 
@@ -260,12 +279,33 @@ mod tests {
         let config = session_config(&isolated);
         assert_eq!(
             config["features"],
-            json!({ "hooks": false, "multi_agent_v2": false })
+            json!({ "apps": false, "plugins": false, "hooks": false, "multi_agent_v2": false })
         );
         assert_eq!(config["project_doc_max_bytes"], 0);
         // Bruk's rules hold either way.
         assert_eq!(config["approvals_reviewer"], "user");
         assert_eq!(config["sandbox_workspace_write"]["network_access"], false);
+    }
+
+    /// The module's own configuration turns apps and plugins off, but the repository's config is
+    /// the layer above it, so every session pins them off in its own settings, which win
+    /// (BRUK-156).
+    #[test]
+    fn every_session_keeps_apps_and_plugins_off_over_the_repositorys_config() {
+        use factory_module_api::services::SessionEnvToken;
+
+        for mode in [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::FullAccess,
+        ] {
+            let request = SessionStartRequest::new("/w", mode, SessionEnvToken::new("t"));
+            for request in [request.clone(), request.with_repo_instructions(false)] {
+                let config = session_config(&request);
+                assert_eq!(config["features"]["apps"], false, "{mode:?}");
+                assert_eq!(config["features"]["plugins"], false, "{mode:?}");
+            }
+        }
     }
 
     #[test]

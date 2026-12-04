@@ -46,7 +46,10 @@ tool skips the questions this page describes, though the agent's tool lists stil
 they deny. Validate in the workflow editor warns about the Claude steps that would run hooks that
 can approve tool calls or run commands, naming the settings files they're in, and each such session
 says so as it starts (see [Claude](anthropic-claude.md#sessions)). Antigravity's hooks can block a
-tool call but never approve one, and Codex doesn't run the repository's hooks.
+tool call but never approve one, and Codex doesn't run the repository's hooks. Codex's rules
+(`.codex/rules`) can let it run a command outside its sandbox without asking, though, in a read-only
+session too, and Bruk can't keep them out of any session: a session whose repository has them says
+so (see [Codex](openai-codex.md#sessions)).
 
 ## Read-only on Antigravity
 

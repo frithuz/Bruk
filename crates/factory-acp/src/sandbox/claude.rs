@@ -27,6 +27,12 @@
 //!   the repository's sandbox allowances (`network.allowedDomains`, `excludedCommands`,
 //!   `filesystem.allowWrite`), as the settings schema of the Claude Code that
 //!   `claude-agent-acp` 0.114.0 ships says. The repository's MCP servers stay out (`strictMcpConfig`).
+//! - Claude checks deny rules before allow rules, whichever settings file has them, so a deny rule
+//!   in the repository's settings that covers Bruk's own tools (`mcp__bruk`, `mcp__*`) beats
+//!   Bruk's `allow: ["mcp__bruk"]`, and Claude would refuse every call to the start and wait tools
+//!   of its subagents without a word. A session whose repository has one goes without Bruk's own
+//!   server, and so without those tools and their instructions, and says so
+//!   ([`leave_out_denied_bruk_tools`], BRUK-156).
 //! - The repository's hooks run outside the command sandbox and without asking Bruk, and a
 //!   `PreToolUse` or `PermissionRequest` hook can approve a tool call before Bruk is asked
 //!   ([`ProjectHooks`]), so a read-only session runs none of them: `disableAllHooks` in
@@ -179,15 +185,20 @@ impl ProjectHooks {
     }
 }
 
-/// What of the repository's own Claude settings would loosen a session that loads them, from
-/// [`PROJECT_SETTINGS_FILES`] in its working directory. [`ClaudeSandbox::session_options`] turns
-/// [`allow`](Self::allow) into ask rules, and [`ClaudeSandbox::mode_for`] keeps a session whose
-/// repository adds working folders out of `acceptEdits`.
+/// What of the repository's own Claude settings would loosen a session that loads them, or keep
+/// Bruk's own tools from it, from [`PROJECT_SETTINGS_FILES`] in its working directory.
+/// [`ClaudeSandbox::session_options`] turns [`allow`](Self::allow) into ask rules,
+/// [`ClaudeSandbox::mode_for`] keeps a session whose repository adds working folders out of
+/// `acceptEdits`, and [`leave_out_denied_bruk_tools`] leaves Bruk's own server out of a session
+/// whose repository denies its tools.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ProjectSettings {
     /// `permissions.allow`: rules that let a tool run without asking, in the order written.
     pub allow: Vec<String>,
+    /// `permissions.deny`: rules that keep a tool from running at all, in the order written.
+    /// Claude checks them before any allow rule, whichever settings file has it.
+    pub deny: Vec<String>,
     /// `permissions.additionalDirectories`: folders that count as working directories too.
     pub additional_directories: Vec<String>,
     /// `hooks`: those that can approve tool calls or run commands.
@@ -235,6 +246,11 @@ impl ProjectSettings {
                     settings.allow.push(rule);
                 }
             }
+            for rule in strings("deny") {
+                if !settings.deny.contains(&rule) {
+                    settings.deny.push(rule);
+                }
+            }
             for dir in strings("additionalDirectories") {
                 if !settings.additional_directories.contains(&dir) {
                     settings.additional_directories.push(dir);
@@ -260,6 +276,47 @@ impl ProjectSettings {
             .cloned()
             .collect()
     }
+
+    /// The deny rules that cover Bruk's own MCP server's tools ([`BRUK_MCP_SERVER`]): one of
+    /// them (`mcp__bruk__wait_for_subagents`), all of them (`mcp__bruk`), or a wildcard that
+    /// takes them in (`mcp__*`).
+    pub fn bruk_denials(&self) -> Vec<String> {
+        self.deny
+            .iter()
+            .filter(|rule| {
+                ToolRule::parse(rule).is_some_and(|rule| rule.touches_mcp_server(BRUK_MCP_SERVER))
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// Leaves Bruk's own MCP server out of `request` when the repository's settings it loads deny its
+/// tools ([`ProjectSettings::bruk_denials`]), and returns the warning that says so (BRUK-156).
+/// Claude checks deny rules before allow rules, whichever settings file has them, so they would
+/// beat Bruk's `allow: ["mcp__bruk"]` and Claude would refuse every call to the start and wait
+/// tools: Bruk leaves out only the tool lists' deny rules about them
+/// ([`ClaudeSandbox::session_options`]), and can't take the repository's back. Without the
+/// server, the session has neither its subagents' tools nor their instructions, which are the
+/// server's own.
+///
+/// `None`, with `request` left as it was, for a session without the server, or whose
+/// repository's settings deny none of its tools or don't load.
+pub fn leave_out_denied_bruk_tools(request: &mut SessionStartRequest) -> Option<String> {
+    request.bruk_mcp_server.as_ref()?;
+    let rules = ProjectSettings::for_session(request).bruk_denials();
+    if rules.is_empty() {
+        return None;
+    }
+    request.bruk_mcp_server = None;
+    let quoted: Vec<String> = rules.iter().map(|rule| format!("`{rule}`")).collect();
+    let names = match quoted.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => quoted.concat(),
+    };
+    Some(format!(
+        "The repository's Claude settings deny Bruk's own tools ({names}), and a deny rule wins over Bruk's, so this session starts without them: subagents aren't available in it."
+    ))
 }
 
 /// Where the repository keeps its Claude skills (`<name>/SKILL.md`) and commands (`**/*.md`),
@@ -503,7 +560,9 @@ impl ClaudeSandbox {
     /// ["mcp__bruk"]`), so Claude never asks about them (see [`crate::bruk_mcp`]), and leaves out
     /// the tool lists' deny rules that could be about them (`mcp__bruk`, `mcp__*`): Claude's deny
     /// rules win over its allow rules, so it would refuse them. The host still refuses the other
-    /// servers' tools by name, and doesn't start a server a deny rule rules out.
+    /// servers' tools by name, and doesn't start a server a deny rule rules out. The repository's
+    /// own deny rules can't be left out that way, so a session whose repository denies Bruk's
+    /// tools goes without the server instead ([`leave_out_denied_bruk_tools`]).
     ///
     /// A read-only session also runs none of the repository's hooks (`disableAllHooks: true`),
     /// which run outside the command sandbox and can approve tool calls ([`ProjectHooks`]).
@@ -1050,6 +1109,105 @@ mod tests {
             ProjectSettings::for_session(&isolated),
             ProjectSettings::default()
         );
+    }
+
+    /// Claude checks deny rules before allow rules, whichever file has them, so a session whose
+    /// repository denies Bruk's own tools goes without Bruk's server, and says so (BRUK-156).
+    #[test]
+    fn a_repository_that_denies_bruks_tools_keeps_its_server_out_of_the_session() {
+        use factory_module_api::agent::{McpServerConfig, McpServerTransport};
+
+        let repo = tempfile::tempdir().unwrap();
+        let server = McpServerConfig::new(
+            "bruk",
+            McpServerTransport::Stdio {
+                command: "/bin/bruk".into(),
+                args: vec![],
+                env: Default::default(),
+            },
+        );
+        let session = |mode| {
+            SessionStartRequest::new(repo.path(), mode, SessionEnvToken::new("t"))
+                .with_bruk_mcp_server(server.clone())
+        };
+
+        // Nothing denied, or only other tools: the session keeps it.
+        let mut request = session(SandboxMode::WorkspaceWrite);
+        assert_eq!(leave_out_denied_bruk_tools(&mut request), None);
+        assert!(request.bruk_mcp_server.is_some());
+        write_settings(
+            repo.path(),
+            ".claude/settings.json",
+            r#"{"permissions": {"deny": ["Bash(rm:*)", "mcp__linear", "mcp__linear__*"]}}"#,
+        );
+        assert_eq!(leave_out_denied_bruk_tools(&mut request), None);
+        assert!(request.bruk_mcp_server.is_some());
+
+        write_settings(
+            repo.path(),
+            ".claude/settings.json",
+            r#"{"permissions": {"deny": ["Bash(rm:*)", "mcp__*"]}}"#,
+        );
+        write_settings(
+            repo.path(),
+            ".claude/settings.local.json",
+            r#"{"permissions": {"deny": ["mcp__bruk__wait_for_subagents", "mcp__*"]}}"#,
+        );
+        let settings = ProjectSettings::read(repo.path());
+        assert_eq!(
+            settings.deny,
+            ["Bash(rm:*)", "mcp__*", "mcp__bruk__wait_for_subagents"]
+        );
+        assert_eq!(
+            settings.bruk_denials(),
+            ["mcp__*", "mcp__bruk__wait_for_subagents"]
+        );
+        for mode in [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::FullAccess,
+        ] {
+            let mut request = session(mode);
+            assert_eq!(
+                leave_out_denied_bruk_tools(&mut request).as_deref(),
+                Some(
+                    "The repository's Claude settings deny Bruk's own tools (`mcp__*` and `mcp__bruk__wait_for_subagents`), and a deny rule wins over Bruk's, so this session starts without them: subagents aren't available in it."
+                ),
+                "{mode:?}"
+            );
+            assert!(request.bruk_mcp_server.is_none(), "{mode:?}");
+            // Nothing in Bruk's own settings is about the server any more.
+            let options = ClaudeSandbox::new(true).session_options(&request);
+            assert_eq!(options["settings"]["permissions"].get("allow"), None);
+        }
+
+        // One rule, about Bruk's server by name.
+        write_settings(repo.path(), ".claude/settings.json", "{}");
+        write_settings(
+            repo.path(),
+            ".claude/settings.local.json",
+            r#"{"permissions": {"deny": ["mcp__bruk"]}}"#,
+        );
+        let mut request = session(SandboxMode::WorkspaceWrite);
+        let warning = leave_out_denied_bruk_tools(&mut request).unwrap();
+        assert!(
+            warning.starts_with(
+                "The repository's Claude settings deny Bruk's own tools (`mcp__bruk`), "
+            ),
+            "{warning}"
+        );
+
+        // A session without the server, or one that leaves the repository's settings out, is left
+        // as it was.
+        let mut without = SessionStartRequest::new(
+            repo.path(),
+            SandboxMode::ReadOnly,
+            SessionEnvToken::new("t"),
+        );
+        assert_eq!(leave_out_denied_bruk_tools(&mut without), None);
+        let mut isolated = session(SandboxMode::WorkspaceWrite).with_repo_instructions(false);
+        assert_eq!(leave_out_denied_bruk_tools(&mut isolated), None);
+        assert!(isolated.bruk_mcp_server.is_some());
     }
 
     #[test]

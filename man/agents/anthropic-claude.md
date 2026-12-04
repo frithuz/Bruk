@@ -74,6 +74,12 @@ Bruk's settings win where the repository's would loosen a session:
 A read-only session runs none of the repository's hooks: Bruk turns off every hook in its settings
 files (`disableAllHooks`), while the parts of Claude that Bruk relies on keep working.
 
+The repository's deny rules (`permissions.deny`) hold as they would in your checkout, and Claude
+checks them before Bruk's own rules. So one that covers Bruk's own tools (`mcp__bruk`, `mcp__*`,
+or one of its tools) would keep the agent from starting and waiting on its
+[subagents](subagents.md): a session whose repository has one starts without them and says so, and
+Validate in the workflow editor warns about the steps whose agents declare subagents.
+
 Two things can't be held. In workspace write and full access, the repository's hooks run outside
 the command sandbox and without asking Bruk, and a `PreToolUse` or `PermissionRequest` hook can
 approve a tool call before Bruk is asked: one that allows a call skips Bruk's check for any tool

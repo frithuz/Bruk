@@ -60,19 +60,25 @@ says, never `agent` (Auto review).
 
 Bruk's settings win where the repository's config would loosen a session: its `sandbox_mode` and
 `approval_policy` don't replace the session's mode, which is set once the session opens; its
-`approvals_reviewer` can't hand Codex's requests to a reviewer model; and its
+`approvals_reviewer` can't hand Codex's requests to a reviewer model; its
 `sandbox_workspace_write` can't open the network or other folders to the sandbox (see
-[Sandbox](#sandbox)). The MCP servers in the repository's `.codex/config.toml` are turned off: the
-session gets the project's [MCP servers](mcp-servers.md) from Bruk.
+[Sandbox](#sandbox)); and its `[features]` can't turn apps or plugins back on. The MCP servers in
+the repository's `.codex/config.toml` are turned off, one named `bruk` included: the session gets
+the project's [MCP servers](mcp-servers.md) from Bruk, and Bruk's own server when its agent
+declares [subagents](subagents.md).
 
 What can't be held: the repository's rules (`.codex/rules`) can let Codex run commands outside
-its sandbox without asking Bruk, which a session whose repository has them says. Codex doesn't run
-the repository's hooks.
+its sandbox without asking Bruk, in read-only sessions too, which a session whose repository has
+them says. Codex's ACP adapter marks every folder a session works in as trusted itself, over
+anything Bruk sets for the session, so Bruk can't keep the repository's `.codex` config and rules
+out of any session, read-only ones included. This is a known gap: leave rules that allow commands
+out of repositories where read-only steps must stay read-only. Codex doesn't run the repository's
+hooks.
 
 A step or chat whose Bruk agent sets `include_repo_instructions: false` lists its folders as
-untrusted, turns hooks off and reads no `AGENTS.md`. Codex's ACP adapter trusts a session's
-folders itself, though, so the repository's other `.codex` settings and rules may still load,
-held to Bruk's rules as above.
+untrusted, turns hooks off and reads no `AGENTS.md`. The adapter's own trust still wins, though,
+so the repository's other `.codex` settings and rules load all the same, held to Bruk's rules as
+above.
 
 Codex can be steered: a message sent while it replies reaches the running turn.
 

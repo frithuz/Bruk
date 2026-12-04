@@ -31,11 +31,18 @@ say, and nobody is asked about their calls. A deny rule that would cover them (`
 `mcp__*` for every server) doesn't apply to them, and Validate warns about it; `mcp__*` still
 keeps the agent from the project's servers.
 
+The repository's own Claude settings are another matter. Claude checks their deny rules before any
+of Bruk's, so a step or chat on Claude whose repository's `.claude/settings.json` or
+`.claude/settings.local.json` denies these tools (`mcp__bruk`, `mcp__*`, or one of the tools)
+starts without them, as below, and Validate warns about the steps it affects. To use subagents
+there, narrow the rule to the servers it's meant for, or leave the repository's settings out of
+the agent (`include_repo_instructions: false`).
+
 The agent starts that server itself, as a copy of Bruk run as a small relay to the Bruk you're
 using, which opens no window. When Bruk can't give the agent these tools, because the agent can't
-start such a server or this build of Bruk can't serve them, the step or chat still starts, without
-them: the agent can't hand out work, and the step's transcript or the chat says that subagents
-aren't available.
+start such a server, this build of Bruk can't serve them or the repository's Claude settings deny
+them, the step or chat still starts, without them: the agent can't hand out work, and the step's
+transcript or the chat says that subagents aren't available.
 
 ## What a subagent works with
 
@@ -208,6 +215,10 @@ agent that step runs on:
   isn't checked.
 - **An agent whose `tools.deny` covers Bruk's own server** (`mcp__bruk`, `mcp__*`, or one of its
   tools) gets a warning that those rules don't apply to the start and wait tools.
+- **A Claude step whose agent declares subagents, in a repository whose Claude settings deny Bruk's
+  own tools** (`mcp__bruk`, `mcp__*`, or one of its tools, in `.claude/settings.json` or
+  `.claude/settings.local.json`) gets a warning that it starts without its subagents, unless its
+  agent leaves the repository's settings out.
 
 Warnings show in amber after any issues, and a workflow with warnings only is valid and runs.
 

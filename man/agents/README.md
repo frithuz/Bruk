@@ -106,14 +106,19 @@ session keeps the agent's own.
   config, rules and `AGENTS.md`; Antigravity its hooks, `AGENTS.md` and `GEMINI.md`. Bruk
   adds no instructions of its own from the repository, so none appear twice. A Bruk agent with
   `include_repo_instructions: false` (see [Definitions](../projects/definitions.md#agents)) keeps
-  all of that out on Claude and Codex. Antigravity reads `AGENTS.md` and `GEMINI.md` whatever
+  all of that out on Claude. On Codex it keeps out `AGENTS.md` and hooks, but not the `.codex`
+  config and rules, which Codex's adapter loads in every session, read-only ones included (see
+  [Codex](openai-codex.md#sessions)). Antigravity reads `AGENTS.md` and `GEMINI.md` whatever
   the Bruk agent says, and a session set to leave them out says it has them anyway; its hooks stay
   out.
 - **Bruk's rules still win.** The step's or chat's sandbox mode, tool lists, network policy, model
   and effort, and the MCP servers Bruk gives the session, hold whatever the repository's settings
   say: a Claude allow rule in the repository still asks Bruk first, and a Codex `sandbox_mode`,
-  `approval_policy` or `network_access` in it doesn't replace the session's. Each agent's page
-  says how, and what can't be held.
+  `approval_policy` or `network_access` in it doesn't replace the session's, nor can its
+  `[features]` turn Codex's apps and plugins back on. Each agent's page says how, and what can't
+  be held. Nor can Bruk override a Claude deny rule in the repository: one that covers Bruk's own
+  tools keeps a step or chat from its subagents, which it says, as Validate does (see
+  [Subagents](subagents.md)).
 - **Hooks run only where a step or chat can write.** A read-only step, chat or subagent runs none
   of the repository's hooks, whatever the step or chat that started it may do. In workspace write
   and full access, Claude and Antigravity run them: they are the repository's own code, run
@@ -142,7 +147,8 @@ session keeps the agent's own.
   [MCP servers](mcp-servers.md)): Bruk passes them itself, so no agent starts one from the
   repository's own files (Claude's `.mcp.json`, Codex's `.codex/config.toml`), and none starts
   twice. A step or chat whose agent declares subagents also gets Bruk's own
-  server, `bruk` (see [Subagents](subagents.md)).
+  server, `bruk` (see [Subagents](subagents.md)); a server of that name in the repository's own
+  files never starts.
 - **Environment.** The project's variables and its "Agent and steps" secrets are in the agent's
   environment, and so is an SSH agent socket: the project's own `SSH_AUTH_SOCK`, else the one set
   in Preferences › Advanced, else the one Bruk found.
