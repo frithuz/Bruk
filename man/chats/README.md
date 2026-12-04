@@ -132,3 +132,9 @@ sign-in, or one whose model is gone, checks the agent again, since the last chec
 date. Each state clears by itself, even while the chat is open, once access is back, and a new chat
 whose agent or model would leave it locked isn't started. While Bruk starts its modules at launch,
 chats wait for them rather than freezing.
+
+A chat saved with an agent id Bruk can't read (one edited by hand in `bruk.db`, say) is listed
+all the same, frozen for good: its transcript stays readable, the chat list and its header say
+Frozen, and its banner says what's wrong with the id ("Bruk can't read the agent id this chat was
+saved with (…), so this chat is read-only") and offers only **Start Fresh**. Archiving the chat, or
+anything else that saves it, keeps the id it was saved with.

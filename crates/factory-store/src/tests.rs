@@ -1107,6 +1107,102 @@ fn a_new_chats_model_goes_back_to_default_once_its_agent_changes_on_its_own() {
 /// its project with its access and workspace and an agent that can run (BRUK-104). Until the
 /// module host has started, nothing is locked for a module's sake: an agent's module, its last
 /// check and the models it listed wait for the host.
+/// A chat saved with an agent id Bruk can't read is listed rather than left out, frozen for good:
+/// its banner says what's wrong with the id and offers only Start Fresh, it sends nothing, and
+/// Start Fresh goes on with an agent that can run (BRUK-136).
+#[test]
+fn a_chat_saved_with_an_unreadable_agent_id_is_listed_read_only_saying_whats_wrong() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let project = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let mut chat = ChatSession::new(
+        "chat-odd",
+        project.id,
+        project.name.clone(),
+        AgentProviderId::from_static("claude"),
+        None,
+        None,
+        ProjectSandboxMode::ReadOnly,
+        0,
+    );
+    chat.push_user_message("Hello", 1);
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&chat.to_saved_json().unwrap()).unwrap();
+    saved["provider"] = "Claude Code".into();
+    db.save_chat_session(&ChatSession::from_saved_json(&saved.to_string()).unwrap())
+        .unwrap();
+    drop(db);
+
+    let mut s = state_for(&db_path);
+    let codex = AgentProviderId::from_static("codex");
+    s.core.preferences.add_agent_account(&codex);
+    s.core.selected_project = Some(project.id);
+    s.chats
+        .chat_selected
+        .insert(project.id, "chat-odd".to_owned());
+    let chat = s
+        .chats
+        .chat_sessions
+        .get("chat-odd")
+        .expect("the chat is listed");
+    assert_eq!(
+        chat.summary().unreadable_provider,
+        chat.unreadable_provider().cloned()
+    );
+    let lock = s.core.chat_session_lock(chat).expect("read-only");
+    assert_eq!(
+        lock,
+        ChatLock::Frozen(FrozenChat::UnreadableAgent {
+            why: "`Claude Code` has to start with a lowercase letter or a digit".to_owned()
+        })
+    );
+    assert_eq!(lock.label(), "Frozen");
+    assert_eq!(
+        lock.message(),
+        "Bruk can't read the agent id this chat was saved with (`Claude Code` has to start with a lowercase letter or a digit), so this chat is read-only. Start fresh to go on with another agent."
+    );
+    assert_eq!(lock.action(), None);
+    assert!(lock.offers_start_fresh());
+    assert_eq!(lock.agent_to_check_again(), None);
+
+    // It sends nothing: neither a new message nor the last one again.
+    let sent = s.chats.begin_chat_turn(
+        &s.core,
+        &s.settings,
+        &s.workflows,
+        &s.secrets,
+        "Still there?",
+        &[],
+        2,
+    );
+    assert_eq!(sent.map(|(id, _)| id), Err(lock.message()));
+    let retried = s.chats.retry_last_chat_turn(
+        &s.core,
+        &s.settings,
+        &s.workflows,
+        &s.secrets,
+        "chat-odd",
+        2,
+    );
+    assert_eq!(retried.err(), Some(lock.message()));
+    assert_eq!(s.chats.chat_sessions["chat-odd"].message_count(), 1);
+
+    // Start Fresh goes on with an agent that can run, leaving the chat as it is.
+    assert_eq!(
+        s.chats.prepare_fresh_chat(&s.core, &s.settings, "chat-odd"),
+        Some(project.id)
+    );
+    assert_eq!(s.chats.chat_new_provider, Some(codex));
+    assert!(
+        s.chats.chat_sessions["chat-odd"]
+            .unreadable_provider()
+            .is_some()
+    );
+}
+
 #[test]
 fn a_chat_whose_agent_isnt_added_is_frozen_sends_nothing_and_starts_fresh_with_one_that_can_run() {
     let temp = TempDir::new().unwrap();

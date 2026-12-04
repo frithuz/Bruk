@@ -78,6 +78,10 @@ impl WorkflowHold {
             ChatLock::Frozen(FrozenChat::ModelGone { .. }) => {
                 "This workflow runs once it offers the model again, or with a model it offers."
             }
+            // Only a chat is saved with an agent id Bruk can't read.
+            ChatLock::Frozen(FrozenChat::UnreadableAgent { .. }) => {
+                "Pick another agent for the step."
+            }
             ChatLock::NeedsSignIn { reason, .. } => match reason {
                 SignInNeeded::SignedOut => {
                     "Sign in on its page in Settings \u{203a} Providers to run this workflow."

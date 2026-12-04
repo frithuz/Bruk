@@ -38,6 +38,48 @@ pub enum NoHost {
     Stopped,
     /// Why the agent can't run, naming it.
     Unavailable(String),
+    /// The host is up, but doesn't run the agent's sessions: its module is turned off, or no
+    /// module Bruk loaded provides it. Only an agent's host ([`AgentModules::wait_for_host`])
+    /// says so; as a reason, it is what [`NotProvided`] says.
+    NotProvided(NotProvided),
+}
+
+/// Why the host that is up doesn't run an agent's sessions ([`AgentModules::not_provided`]),
+/// for whoever says it in their own words: a run held for it says it as Bruk's settings would.
+/// As text, it says why and what to do: `"Claude runs through the Claude module, which is turned
+/// off. Turn it on in Preferences › Modules."`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotProvided {
+    /// `provider` runs through the module named `module`, which is turned off.
+    TurnedOff {
+        provider: AgentProviderId,
+        module: String,
+    },
+    /// No module Bruk loaded provides `provider`. `failure` is why the first module that didn't
+    /// load didn't, when one didn't.
+    NotLoaded {
+        provider: AgentProviderId,
+        failure: Option<String>,
+    },
+}
+
+impl fmt::Display for NotProvided {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TurnedOff { provider, module } => write!(
+                f,
+                "{} runs through the {module} module, which is turned off. Turn it on in Preferences \u{203a} Modules.",
+                provider.label()
+            ),
+            Self::NotLoaded { provider, failure } => {
+                write!(f, "No agent module for {} is loaded", provider.label())?;
+                if let Some(error) = failure {
+                    write!(f, " (a module didn't load: {error})")?;
+                }
+                f.write_str(".")
+            }
+        }
+    }
 }
 
 impl AgentModules {
@@ -74,6 +116,7 @@ impl AgentModules {
     pub fn unavailable(&self, provider: &AgentProviderId) -> Option<String> {
         match self.check(provider) {
             Check::Unavailable(reason) => Some(reason),
+            Check::NotProvided(why) => Some(why.to_string()),
             Check::Ready(_) | Check::Starting => None,
         }
     }
@@ -83,7 +126,7 @@ impl AgentModules {
     /// starts or isn't running, and when it provides the agent; whether the agent is added is
     /// left to whoever asks. A run stops before a step whose agent this rules out instead of
     /// failing at it (BRUK-105).
-    pub fn not_provided(&self, provider: &AgentProviderId) -> Option<String> {
+    pub fn not_provided(&self, provider: &AgentProviderId) -> Option<NotProvided> {
         if !self.agents.contains(provider) {
             return None;
         }
@@ -98,7 +141,7 @@ impl AgentModules {
     pub fn ready_host(&self, provider: &AgentProviderId) -> Option<Arc<ModuleHost>> {
         match self.check(provider) {
             Check::Ready(host) => Some(host),
-            Check::Starting | Check::Unavailable(_) => None,
+            Check::Starting | Check::Unavailable(_) | Check::NotProvided(_) => None,
         }
     }
 
@@ -109,7 +152,8 @@ impl AgentModules {
 
     /// The host that runs `provider`'s sessions, or why there is none. While the host starts,
     /// `on_wait` is called once and this waits for it, until it is up, the start limit passes,
-    /// or `stopped` says the work was stopped.
+    /// or `stopped` says the work was stopped. A host that is up, or comes up, without the agent
+    /// says why ([`NoHost::NotProvided`]), so a run can stop before the step rather than fail it.
     pub fn wait_for_host(
         &self,
         provider: &AgentProviderId,
@@ -119,6 +163,7 @@ impl AgentModules {
         match self.check(provider) {
             Check::Ready(host) => return Ok(host),
             Check::Unavailable(reason) => return Err(NoHost::Unavailable(reason)),
+            Check::NotProvided(why) => return Err(NoHost::NotProvided(why)),
             Check::Starting => {}
         }
         on_wait();
@@ -131,7 +176,7 @@ impl AgentModules {
         match self.host.wait(self.start_limit, stopped) {
             Ok(host) => self
                 .provided_by(provider, host)
-                .map_err(NoHost::Unavailable),
+                .map_err(NoHost::NotProvided),
             Err(HostWaitError::Stopped) => Err(NoHost::Stopped),
             Err(err) => {
                 log::warn!(
@@ -248,7 +293,7 @@ impl AgentModules {
             HostState::Starting => Check::Starting,
             HostState::Ready(host) => match self.provided_by(provider, host) {
                 Ok(host) => Check::Ready(host),
-                Err(reason) => Check::Unavailable(reason),
+                Err(why) => Check::NotProvided(why),
             },
             HostState::NotRunning => {
                 Check::Unavailable(cant_start(provider, &HostWaitError::NotRunning))
@@ -264,7 +309,7 @@ impl AgentModules {
         &self,
         provider: &AgentProviderId,
         host: Arc<ModuleHost>,
-    ) -> Result<Arc<ModuleHost>, String> {
+    ) -> Result<Arc<ModuleHost>, NotProvided> {
         if host.provides(provider.as_str()) {
             return Ok(host);
         }
@@ -272,23 +317,19 @@ impl AgentModules {
             .module_for_agent(provider.as_str())
             .filter(|module| !module.enabled)
         {
-            return Err(format!(
-                "{} runs through the {} module, which is turned off. Turn it on in Preferences \u{203a} Modules.",
-                provider.label(),
-                module.manifest.name
-            ));
+            return Err(NotProvided::TurnedOff {
+                provider: provider.clone(),
+                module: module.manifest.name,
+            });
         }
-        let why = host
-            .failures()
-            .iter()
-            .map(|failure| failure.error.to_string())
-            .next()
-            .map(|error| format!(" (a module didn't load: {error})"))
-            .unwrap_or_default();
-        Err(format!(
-            "No agent module for {} is loaded{why}.",
-            provider.label()
-        ))
+        Err(NotProvided::NotLoaded {
+            provider: provider.clone(),
+            failure: host
+                .failures()
+                .iter()
+                .map(|failure| failure.error.to_string())
+                .next(),
+        })
     }
 }
 
@@ -296,6 +337,7 @@ enum Check {
     Ready(Arc<ModuleHost>),
     Starting,
     Unavailable(String),
+    NotProvided(NotProvided),
 }
 
 /// Why issue source `source` can't be reached when the host isn't there.
@@ -386,6 +428,20 @@ mod tests {
             modules.unavailable(&agent("codex")).unwrap(),
             "No agent module for Codex is loaded."
         );
+        let not_loaded = NotProvided::NotLoaded {
+            provider: agent("codex"),
+            failure: None,
+        };
+        assert_eq!(
+            modules.not_provided(&agent("codex")),
+            Some(not_loaded.clone())
+        );
+        assert_eq!(
+            no_host(modules.wait_for_host(&agent("codex"), || panic!("it's up"), &never)),
+            NoHost::NotProvided(not_loaded)
+        );
+        // An agent that isn't added is left to whoever asks.
+        assert_eq!(modules.not_provided(&agent("claude")), None);
         assert!(AgentModules::none().agents.is_empty());
     }
 
@@ -421,6 +477,16 @@ mod tests {
             modules.unavailable(&agent("claude")).unwrap(),
             "Claude runs through the Claude module, which is turned off. Turn it on in Preferences \u{203a} Modules."
         );
+        // Who asks gets the module's name rather than a message to take apart.
+        let off = NotProvided::TurnedOff {
+            provider: agent("claude"),
+            module: "Claude".to_owned(),
+        };
+        assert_eq!(modules.not_provided(&agent("claude")), Some(off.clone()));
+        assert_eq!(
+            no_host(modules.wait_for_host(&agent("claude"), || panic!("it's up"), &never)),
+            NoHost::NotProvided(off)
+        );
     }
 
     #[test]
@@ -448,10 +514,10 @@ mod tests {
         up.join().unwrap();
         assert!(waited.get());
         // The host that came up has no module for Claude.
-        assert_eq!(
-            no_host(got),
-            NoHost::Unavailable("No agent module for Claude is loaded.".to_owned())
-        );
+        let NoHost::NotProvided(why) = no_host(got) else {
+            panic!("the host is up");
+        };
+        assert_eq!(why.to_string(), "No agent module for Claude is loaded.");
     }
 
     #[test]

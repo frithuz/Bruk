@@ -9,8 +9,11 @@
 //! modules that are on, each agent's last check and the models it listed), so a chat unlocks by
 //! itself once access is back. While Bruk starts its modules nothing is locked for their sake:
 //! work waits for them, as it always has.
+//!
+//! A chat saved with an agent id Bruk can't read is frozen for good (BRUK-136): it lists and opens
+//! like any other, its banner says what's wrong with the id, and it offers only Start Fresh.
 
-use factory_chat::ChatSessionSummary;
+use factory_chat::{ChatSession, ChatSessionSummary, UnreadableProvider};
 use factory_config::{AgentModuleCheck, ProjectSettings};
 use factory_types::{AgentProviderId, ProjectId, ProviderLabel};
 use nsh_core::prelude::*;
@@ -54,6 +57,9 @@ pub enum FrozenChat {
         provider: AgentProviderId,
         model: String,
     },
+    /// The agent id it was saved with isn't one Bruk can read, for the reason given (BRUK-136):
+    /// nothing gives it back. Only a chat is ever saved so; a workflow step's agent always reads.
+    UnreadableAgent { why: String },
 }
 
 /// What the agent of a chat that needs signing in lacks, as its last check found.
@@ -138,6 +144,9 @@ impl ChatLock {
             Self::Frozen(FrozenChat::ModelGone { provider, model }) => {
                 format!("{} no longer offers the model {model}", provider.label())
             }
+            Self::Frozen(FrozenChat::UnreadableAgent { why }) => {
+                format!("Bruk can't read the agent id this chat was saved with ({why})")
+            }
             Self::NeedsSignIn {
                 provider, reason, ..
             } => {
@@ -193,6 +202,9 @@ impl ChatLock {
             Self::Frozen(FrozenChat::ModelGone { .. }) => format!(
                 "{cause} this chat uses, so it is frozen. Start fresh to go on with a model it offers."
             ),
+            Self::Frozen(FrozenChat::UnreadableAgent { .. }) => format!(
+                "{cause}, so this chat is read-only. Start fresh to go on with another agent."
+            ),
             Self::NeedsSignIn { reason, .. } => match reason {
                 SignInNeeded::SignedOut => format!(
                     "{cause}. Sign in on its page in Settings \u{203a} Providers to keep chatting."
@@ -230,7 +242,7 @@ impl ChatLock {
     }
 
     /// What the banner offers to give the chat back, besides Start Fresh: nothing gives back a
-    /// model its agent no longer lists.
+    /// model its agent no longer lists, or an agent id Bruk can't read.
     pub fn action(&self) -> Option<ChatLockAction> {
         match self {
             Self::Frozen(FrozenChat::NotAdded(provider)) => {
@@ -239,7 +251,7 @@ impl ChatLock {
             Self::Frozen(FrozenChat::ModuleOff { .. } | FrozenChat::NoModule(_)) => {
                 Some(ChatLockAction::OpenModules)
             }
-            Self::Frozen(FrozenChat::ModelGone { .. }) => None,
+            Self::Frozen(FrozenChat::ModelGone { .. } | FrozenChat::UnreadableAgent { .. }) => None,
             Self::NeedsSignIn {
                 provider, reason, ..
             } => Some(ChatLockAction::OpenAgentPage(provider.clone(), *reason)),
@@ -263,7 +275,23 @@ impl ChatLock {
     }
 }
 
+/// Why a chat saved with an agent id Bruk can't read can't be sent to, if it was saved so.
+fn unreadable_lock(unreadable: Option<&UnreadableProvider>) -> Option<ChatLock> {
+    unreadable.map(|unreadable| {
+        ChatLock::Frozen(FrozenChat::UnreadableAgent {
+            why: unreadable.error.clone(),
+        })
+    })
+}
+
 impl Core {
+    /// Why chat `chat` can't be sent to, if it can't: as [`Core::chat_lock`] reads its agent and
+    /// model, unless Bruk can't read the agent id it was saved with, which nothing gives back.
+    pub(crate) fn chat_session_lock(&self, chat: &ChatSession) -> Option<ChatLock> {
+        unreadable_lock(chat.unreadable_provider())
+            .or_else(|| self.chat_lock(&chat.provider, chat.model.as_deref()))
+    }
+
     /// Why a chat with `provider` and `model` (`None`: the default) can't be sent to, if it
     /// can't. Reads the agents added, what the module host says of their modules, each agent's
     /// last check and the models it listed, so it follows each of them changing. An agent a
@@ -399,7 +427,7 @@ pub fn active_chat_lock() -> Option<ChatLock> {
                 .active_chat_id(core)
                 .and_then(|id| chats.chat_sessions.get(id))
                 .filter(|chat| !chat.is_archived())?;
-            core.chat_lock(&chat.provider, chat.model.as_deref())
+            core.chat_session_lock(chat)
         })
     })
 }
@@ -410,7 +438,8 @@ pub fn chat_summary_lock(chat: &ChatSessionSummary) -> Option<ChatLock> {
     if chat.archived_at.is_some() {
         return None;
     }
-    core().with(|core| core.chat_lock(&chat.provider, chat.model.as_deref()))
+    unreadable_lock(chat.unreadable_provider.as_ref())
+        .or_else(|| core().with(|core| core.chat_lock(&chat.provider, chat.model.as_deref())))
 }
 
 /// Checks the agent of the chat `chat_id` again when what locks the chat comes from the agent's
@@ -423,7 +452,7 @@ pub(crate) fn recheck_locked_chat_agent(chat_id: &str) {
             if chat.is_archived() {
                 return None;
             }
-            core.chat_lock(&chat.provider, chat.model.as_deref())?
+            core.chat_session_lock(chat)?
                 .agent_to_check_again()
                 .cloned()
         })

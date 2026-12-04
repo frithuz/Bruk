@@ -223,7 +223,7 @@ impl Chats {
         if session.is_archived() {
             return Err("This chat is archived. Unarchive it to keep chatting.".to_owned());
         }
-        if let Some(lock) = core.chat_lock(&session.provider, session.model.as_deref()) {
+        if let Some(lock) = core.chat_session_lock(session) {
             return Err(lock.message());
         }
         if self.chats_pruning.contains(&chat_id) {
@@ -273,7 +273,7 @@ impl Chats {
         if !chat.is_running() {
             return None;
         }
-        if let Some(lock) = core.chat_lock(&chat.provider, chat.model.as_deref()) {
+        if let Some(lock) = core.chat_session_lock(chat) {
             return Some(Err(lock.message()));
         }
         let agent = chat.agent_label();
@@ -424,7 +424,7 @@ impl Chats {
         if session.is_archived() {
             return Err("This chat is archived. Unarchive it to keep chatting.".to_owned());
         }
-        if let Some(lock) = core.chat_lock(&session.provider, session.model.as_deref()) {
+        if let Some(lock) = core.chat_session_lock(session) {
             return Err(lock.message());
         }
         let (text, attachments) = session
@@ -793,9 +793,7 @@ fn send_messages_left_for_next_turn(chat_id: &str, messages: Vec<String>) {
             chat.status,
             ChatSessionStatus::Stopped | ChatSessionStatus::Failed
         ) || chat.is_archived()
-            || s.core
-                .chat_lock(&chat.provider, chat.model.as_deref())
-                .is_some()
+            || s.core.chat_session_lock(chat).is_some()
         {
             let quoted: Vec<String> = messages
                 .iter()

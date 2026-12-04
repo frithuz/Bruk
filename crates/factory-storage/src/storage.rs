@@ -655,7 +655,7 @@ impl ProjectDatabase {
             for row in rows {
                 let (id, value_json) = row?;
                 // A chat that doesn't parse isn't listed anyway.
-                if let Ok(session) = serde_json::from_str::<ChatSession>(&value_json) {
+                if let Ok(session) = ChatSession::from_saved_json(&value_json) {
                     details.push((id, session.message_count(), session.preview()));
                 }
             }
@@ -1294,9 +1294,10 @@ impl ProjectDatabase {
     /// hasn't been loaded ([`ChatSession::transcript_loaded`]) keeps the transcript it was saved
     /// with, and what the chat list shows of it.
     pub fn save_chat_session(&self, session: &ChatSession) -> Result<(), StorageError> {
-        let provider = serde_json::to_string(&session.provider)?;
+        // A chat saved with an agent id Bruk can't read keeps it.
+        let provider = session.saved_provider_json()?;
         let status = serde_json::to_string(&session.status)?;
-        let json = serde_json::to_string(session)?;
+        let json = session.to_saved_json()?;
         self.conn.execute(
             "INSERT INTO chat_sessions (
                  id, project_id, title, provider, status, total_tokens, total_cost_cents,
@@ -1338,7 +1339,8 @@ impl ProjectDatabase {
     /// Loads every chat session across projects, most recently active first, without its
     /// transcript ([`ChatSession::without_transcript`]): SQLite leaves each saved transcript
     /// out, so none is parsed or kept until its chat is opened ([`Self::load_chat_transcript`]).
-    /// Rows that no longer parse are skipped.
+    /// A chat saved with an agent id Bruk can't read is listed, saying so
+    /// ([`ChatSession::from_saved_json`]); other rows that no longer parse are skipped.
     pub fn list_chat_session_headers(&self) -> Result<Vec<ChatSession>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, json_remove(value_json, '$.entries'), message_count, preview
@@ -1357,11 +1359,22 @@ impl ProjectDatabase {
         let mut out = Vec::new();
         for row in rows {
             let (id, header, message_count, preview) = row?;
-            match serde_json::from_str::<ChatSession>(&header) {
-                Ok(session) => out.push(
-                    session
-                        .without_transcript(usize::try_from(message_count).unwrap_or(0), preview),
-                ),
+            match ChatSession::from_saved_json(&header) {
+                Ok(session) => {
+                    if let Some(unreadable) = session.unreadable_provider() {
+                        log::warn!(
+                            "db.chat_session_provider_unreadable chat_id={id} provider={:?} err={}",
+                            unreadable.saved,
+                            unreadable.error
+                        );
+                    }
+                    out.push(
+                        session.without_transcript(
+                            usize::try_from(message_count).unwrap_or(0),
+                            preview,
+                        ),
+                    );
+                }
                 Err(err) => log::warn!("db.chat_session_unreadable chat_id={id} err={err}"),
             }
         }
@@ -1385,8 +1398,9 @@ impl ProjectDatabase {
         }
     }
 
-    /// Loads every chat session across projects, most recently active first. Rows that no
-    /// longer parse are skipped.
+    /// Loads every chat session across projects, most recently active first. A chat saved with
+    /// an agent id Bruk can't read is loaded, saying so ([`ChatSession::from_saved_json`]); other
+    /// rows that no longer parse are skipped.
     pub fn list_chat_sessions(&self) -> Result<Vec<ChatSession>, StorageError> {
         let mut stmt = self
             .conn
@@ -1394,7 +1408,7 @@ impl ProjectDatabase {
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
-            if let Ok(session) = serde_json::from_str::<ChatSession>(&row?) {
+            if let Ok(session) = ChatSession::from_saved_json(&row?) {
                 out.push(session);
             }
         }
@@ -2096,7 +2110,7 @@ impl ProjectDatabase {
                 };
                 // The chat list's line of the latest message, from the scrubbed transcript, so
                 // that a value cut short at its end isn't left there either.
-                let new_preview = serde_json::from_str::<ChatSession>(&new_value_json)
+                let new_preview = ChatSession::from_saved_json(&new_value_json)
                     .map(|chat| chat.preview())
                     .unwrap_or_else(|_| redactor.redact(&preview));
                 if new_title != title || new_value_json != value_json || new_preview != preview {
@@ -3935,6 +3949,70 @@ mod tests {
         saved.title = "Auth".to_owned();
         assert_eq!(header, saved);
         assert_eq!(db.load_chat_transcript("chat-9").unwrap(), None);
+    }
+
+    /// A chat saved with an agent id Bruk can't read is listed, saying what's wrong, rather than
+    /// left out, and saving it keeps the id it was saved with (BRUK-136).
+    #[test]
+    fn a_chat_with_an_unreadable_agent_id_is_listed_and_keeps_its_id() {
+        use factory_types::ProjectSandboxMode;
+
+        let db = ProjectDatabase::open_in_memory().unwrap();
+        let project = db.register_project("api", "/work/api", "main", "").unwrap();
+        let mut chat = ChatSession::new(
+            "chat-1",
+            project.id,
+            "api",
+            AgentProviderId::from_static("claude"),
+            None,
+            None,
+            ProjectSandboxMode::ReadOnly,
+            10,
+        );
+        chat.push_user_message("Where is auth handled?", 10);
+        db.save_chat_session(&chat).unwrap();
+        db.conn
+            .execute(
+                "UPDATE chat_sessions
+                 SET value_json = json_set(value_json, '$.provider', 'Claude Code'),
+                     provider = '\"Claude Code\"'
+                 WHERE id = 'chat-1'",
+                [],
+            )
+            .unwrap();
+
+        let mut header = db.list_chat_session_headers().unwrap().remove(0);
+        let unreadable = header.unreadable_provider().unwrap().clone();
+        assert_eq!(unreadable.saved, "Claude Code");
+        assert_eq!(
+            unreadable.error,
+            "`Claude Code` has to start with a lowercase letter or a digit"
+        );
+        assert_eq!(header.message_count(), 1);
+        assert_eq!(header.preview(), "Where is auth handled?");
+        assert_eq!(
+            db.load_chat_transcript("chat-1").unwrap().unwrap(),
+            chat.entries
+        );
+
+        // Saved again (renamed, say), it keeps the id it was saved with.
+        header.title = "Auth".to_owned();
+        db.save_chat_session(&header).unwrap();
+        let (provider, saved_provider): (String, String) = db
+            .conn
+            .query_row(
+                "SELECT provider, value_json ->> '$.provider' FROM chat_sessions
+                 WHERE id = 'chat-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(provider, "\"Claude Code\"");
+        assert_eq!(saved_provider, "Claude Code");
+        let saved = db.list_chat_sessions().unwrap().remove(0);
+        assert_eq!(saved.title, "Auth");
+        assert_eq!(saved.unreadable_provider(), Some(&unreadable));
+        assert_eq!(saved.entries, chat.entries);
     }
 
     #[test]

@@ -65,10 +65,10 @@ use factory_module_api::{
 };
 use factory_modules::{
     ChildChange, ChildModels, ChildOutcome, ChildSignal, ChildSignedOut, HostError, HostSession,
-    ModuleHost, NoHost, PermissionPrompt, PermissionPrompter, PromptSettled, PromptSubagent,
-    ReadOnlyCheck, STARTING_AGENTS, SessionEnvironment, SessionEventSink, SessionRequest,
-    SubagentChild, SubagentDef, SubagentLauncher, Subagents, TurnError, TurnOutcome,
-    open_timed_out_message, sandbox_mode,
+    ModuleHost, NoHost, NotProvided, PermissionPrompt, PermissionPrompter, PromptSettled,
+    PromptSubagent, ReadOnlyCheck, STARTING_AGENTS, SessionEnvironment, SessionEventSink,
+    SessionRequest, SubagentChild, SubagentDef, SubagentLauncher, Subagents, TurnError,
+    TurnOutcome, open_timed_out_message, sandbox_mode,
     subagents::{is_subagent_tool_call, quiet_cause, signed_out_cause},
     unreachable_mcp_servers,
 };
@@ -87,7 +87,8 @@ use factory_workflows::{
 use crate::{
     AgentHold, ExecutionCursor, GateDecision, RunHeldAt, RunnerError, RunnerEvent, StepAgentInfo,
     StepOutputCapture, WorkflowRunRequest, announce_agent_step, begin_agent_step, emit_live_diffs,
-    record_step_outputs, report_mcp_failure, step_agent_info, truncate_for_prompt,
+    not_provided_hold, record_step_outputs, report_mcp_failure, step_agent_info,
+    truncate_for_prompt,
 };
 
 /// How long Stop waits for the agent to end its turn before the host stops its processes.
@@ -1545,6 +1546,11 @@ pub(crate) fn execute_module_step(
                 cursor, step_index, started, reason, &no_usage,
             ));
         }
+        // Its module was turned off (or the host came up without it) after the run looked
+        // before the step: the run stops before it, as it would have then.
+        Err(NoHost::NotProvided(why)) => {
+            return Err(hold_before_session(cursor, step, &bundle, step_index, &why));
+        }
     };
     let agent = host.agent(provider.as_str());
     let module = agent.as_ref().map(|info| info.module_id.to_string());
@@ -1972,6 +1978,61 @@ fn time_out_step(
         ahead,
         quiet: Some(quiet),
         quiet_subagents: transcript.quiet_subagents.clone(),
+        signed_out: false,
+        moved: None,
+        frames: Vec::new(),
+    }))
+}
+
+/// Stops the run before an agent step whose agent the host doesn't run as its session is about to
+/// open (BRUK-136): its module was turned off after the run looked before the step (BRUK-105),
+/// or the host Bruk was starting came up without it. The run is held before the step, frozen,
+/// as it would have been had it seen that then, rather than failing the step: the step, which
+/// never reached its agent, shows as queued again once the run is held, its transcript says why,
+/// and going on (Resume) runs it from the start.
+fn hold_before_session(
+    cursor: &mut ExecutionCursor<'_>,
+    step: &AgentTaskStepDef,
+    bundle: &StepContextBundle,
+    step_index: usize,
+    why: &NotProvided,
+) -> RunnerError {
+    let hold = not_provided_hold(why);
+    let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
+        step_index,
+        entry: StepTranscriptEntry::Notice {
+            message: format!(
+                "{}, so the run stopped before this step. Resume runs it once that's fixed, and the steps before it keep their work.",
+                hold.cause
+            ),
+        },
+    });
+    log::info!(
+        "workflow.step.held_before_session run_id={} step_index={step_index} step={:?} provider={} why={why:?}",
+        cursor.request.run_id,
+        step.name,
+        bundle.provider.as_str(),
+    );
+    // Going on starts this step, as the same step of the run view.
+    cursor.next_step_index = step_index;
+    let ahead = cursor.agent_steps_from(&WorkflowNodeDef::AgentTask(step.clone()));
+    RunnerError::Held(Box::new(RunHeldAt {
+        before: HeldStep {
+            index: step_index,
+            title: step.name.clone(),
+        },
+        blocked: AgentStepRef {
+            step_id: step.id.clone(),
+            title: step.name.clone(),
+            agent: StepAgent {
+                provider: bundle.provider.clone(),
+                model: bundle.model.clone(),
+            },
+        },
+        hold,
+        ahead,
+        quiet: None,
+        quiet_subagents: Vec::new(),
         signed_out: false,
         moved: None,
         frames: Vec::new(),

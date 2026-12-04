@@ -290,6 +290,8 @@ fn held_message(before: &str, step: &str, lock: &ChatLock, held_at: HeldAt) -> S
             ChatLock::Frozen(FrozenChat::ModelGone { .. }) => {
                 "Retry the step once it offers the model again."
             }
+            // Only a chat is saved with an agent id Bruk can't read.
+            ChatLock::Frozen(FrozenChat::UnreadableAgent { .. }) => "Stop the run.",
             ChatLock::NeedsSignIn { reason, .. } => match reason {
                 SignInNeeded::SignedOut => {
                     "Sign in on its page in Settings \u{203a} Providers to retry the step."
@@ -330,6 +332,8 @@ fn held_message(before: &str, step: &str, lock: &ChatLock, held_at: HeldAt) -> S
         ChatLock::Frozen(FrozenChat::ModelGone { .. }) => {
             "Resume once it offers the model again, or restart fresh with a model it offers."
         }
+        // Only a chat is saved with an agent id Bruk can't read.
+        ChatLock::Frozen(FrozenChat::UnreadableAgent { .. }) => "Restart fresh.",
         ChatLock::NeedsSignIn { reason, .. } => match reason {
             SignInNeeded::SignedOut => {
                 "Sign in on its page in Settings \u{203a} Providers to resume."

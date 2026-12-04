@@ -1281,6 +1281,26 @@ fn held_summary(held: &RunHeldAt) -> String {
     )
 }
 
+/// What holds a run whose step's agent the host that is up doesn't run, in the words a hold from
+/// Bruk's settings ([`RunAccess`]) puts it in, so the run says the same whichever saw it first:
+/// `"Claude runs through the Claude module, which is turned off in Preferences › Modules"`, or
+/// `"No module Bruk loaded provides Codex"`.
+pub(crate) fn not_provided_hold(why: &factory_modules::NotProvided) -> AgentHold {
+    let cause = match why {
+        factory_modules::NotProvided::TurnedOff { provider, module } => format!(
+            "{} runs through the {module} module, which is turned off in Preferences \u{203a} Modules",
+            provider.label()
+        ),
+        factory_modules::NotProvided::NotLoaded { provider, .. } => {
+            format!("No module Bruk loaded provides {}", provider.label())
+        }
+    };
+    AgentHold {
+        needs_sign_in: false,
+        cause,
+    }
+}
+
 /// What resolves the agent and model of `request`'s agent steps besides the steps.
 fn agent_defaults(request: &WorkflowRunRequest) -> StepAgentDefaults<'_> {
     StepAgentDefaults {
@@ -1342,11 +1362,6 @@ impl ExecutionCursor<'_> {
         self.resume_frames.pop()
     }
 
-    /// Stops the run before `node` when a step it could still reach (`node`'s own, and every one
-    /// after it) uses an agent or model that can't be reached: a step already running finishes,
-    /// and none starts that can't finish (BRUK-105). Bruk's settings say which can't
-    /// ([`RunAccess`]); the host that is up says too, for the agent of the step about to run, in
-    /// case its module was turned off a moment ago.
     /// The agent steps the run could still reach from `node` on: its own, then every one after
     /// it, level by level outwards.
     fn agent_steps_from(&self, node: &WorkflowNodeDef) -> Vec<AgentStepRef> {
@@ -1357,6 +1372,11 @@ impl ExecutionCursor<'_> {
         ahead
     }
 
+    /// Stops the run before `node` when a step it could still reach (`node`'s own, and every one
+    /// after it) uses an agent or model that can't be reached: a step already running finishes,
+    /// and none starts that can't finish (BRUK-105). Bruk's settings say which can't
+    /// ([`RunAccess`]); the host that is up says too, for the agent of the step about to run, in
+    /// case its module was turned off a moment ago.
     fn hold_before_step(&self, node: &WorkflowNodeDef) -> Result<(), RunnerError> {
         let own = agent_steps(std::slice::from_ref(node), agent_defaults(self.request)).len();
         let ahead = self.agent_steps_from(node);
@@ -1369,13 +1389,7 @@ impl ExecutionCursor<'_> {
                             .not_provided(&step.agent.provider)
                     })
                     .flatten()
-                    .map(|cause| AgentHold {
-                        needs_sign_in: false,
-                        cause: cause
-                            .trim_end_matches(" Turn it on in Preferences \u{203a} Modules.")
-                            .trim_end_matches('.')
-                            .to_owned(),
-                    })
+                    .map(|why| not_provided_hold(&why))
             })?;
             Some((step.clone(), hold))
         });
@@ -2687,6 +2701,7 @@ fn issue_source_host(
         .map_err(|err| match err {
             factory_modules::NoHost::Stopped => RunnerError::Stopped,
             factory_modules::NoHost::Unavailable(reason) => RunnerError::Process(reason),
+            factory_modules::NoHost::NotProvided(why) => RunnerError::Process(why.to_string()),
         })
 }
 
@@ -2925,6 +2940,9 @@ fn execute_module_step(
         Ok(host) => host,
         Err(factory_modules::NoHost::Stopped) => return Err(RunnerError::Stopped),
         Err(factory_modules::NoHost::Unavailable(reason)) => return Err(fail(cursor, reason)),
+        Err(factory_modules::NoHost::NotProvided(why)) => {
+            return Err(fail(cursor, why.to_string()));
+        }
     };
     let step_type = host.step_type(&uses);
     announce(cursor, module_step_info(&uses, step_type.as_ref()));
@@ -4394,8 +4412,15 @@ pub fn apply_runner_event_to_view_data(
             }
         }
         RunnerEvent::RunHeld { report } => {
-            if report.before.index < view.steps.len() {
+            if let Some(step) = view.steps.get_mut(report.before.index) {
                 view.active_step_index = report.before.index;
+                // A step the run is held before that had started never reached its agent (its
+                // module was turned off as its session was about to open): it is queued again,
+                // and going on starts it.
+                if step.status == RunStepStatus::Running {
+                    step.status = RunStepStatus::Queued;
+                    step.duration = None;
+                }
             }
             view.attempt_summary = None;
         }

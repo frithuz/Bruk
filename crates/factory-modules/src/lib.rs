@@ -130,7 +130,7 @@ pub use host::{AgentInfo, ModuleFailure, ModuleHost, ModuleHostConfig, ModuleInf
 pub use issues::IssueSourceInfo;
 pub use notification::{NotificationSink, SetupItem};
 pub use process::{INTERNAL_ENV_PREFIXES, INTERNAL_ENV_VARS, internal_credentials_redactor};
-pub use routing::{AgentModules, NoHost, sandbox_mode};
+pub use routing::{AgentModules, NoHost, NotProvided, sandbox_mode};
 pub use secrets::PickedSecrets;
 pub use session::{
     HostSession, MAX_REFUSAL_RECOVERIES, PromptChannel, Refusal, SessionEventSink, SessionRequest,

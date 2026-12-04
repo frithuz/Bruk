@@ -1186,6 +1186,7 @@ pub(crate) fn run_module_turn(
         Ok(host) => host,
         Err(NoHost::Stopped) => return Ok((ChatSessionStatus::Stopped, None)),
         Err(NoHost::Unavailable(reason)) => return Ok(failed(&reason)),
+        Err(NoHost::NotProvided(why)) => return Ok(failed(&why.to_string())),
     };
     let Some(agent) = host.agent(provider.as_str()) else {
         return Ok(failed(&format!("No agent module for {label} is loaded.")));

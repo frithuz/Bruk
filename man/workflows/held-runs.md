@@ -19,7 +19,10 @@ installing). A session or turn that has just found the agent signed out stops ot
 the check it starts says so too (see
 [Runs whose agent turns out to be signed out](#runs-whose-agent-turns-out-to-be-signed-out)). A
 run that loses access while it's open (running, or waiting at a gate) finishes the step it's on and
-stops before the next one. While Bruk starts its modules at launch, runs wait for them rather than
+stops before the next one. One whose agent step is about to open its session when that agent's
+module is turned off, or when Bruk's agents come up at launch without it, stops before that step
+too rather than failing it: the step shows as queued again, its transcript says why, and Resume
+runs it from the start. While Bruk starts its modules at launch, runs wait for them rather than
 stopping.
 
 A held run keeps its finished steps, their outputs and its worktree, saved with its record in

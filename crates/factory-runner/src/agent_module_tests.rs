@@ -1811,14 +1811,9 @@ fn a_step_whose_agent_has_no_module_fails_and_says_why() {
     assert_eq!(error, None);
     let report = held(&events);
     assert_eq!(report.blocked.step_id, "work");
-    assert!(
-        report
-            .hold
-            .cause
-            .contains("No agent module for Codex is loaded"),
-        "{}",
-        report.hold.cause
-    );
+    // In the words Bruk's settings put it in, built from what the host says rather than cut out
+    // of its message.
+    assert_eq!(report.hold.cause, "No module Bruk loaded provides Codex");
 
     // The user hasn't added the step's agent.
     let req = module_request(&repo, vec![step], temp.path().join("rt"), modules(&host));
@@ -2909,6 +2904,154 @@ fn a_run_stops_before_its_next_step_once_an_agent_ahead_is_lost_and_goes_on_from
     );
     assert!(worktree.join("after.txt").exists());
     assert!(!repo.join("after.txt").exists());
+}
+
+/// A run whose step's agent the host says is turned off, when Bruk's settings haven't said so yet,
+/// stops before the step, saying so as a hold from the settings would.
+#[test]
+fn a_step_whose_module_the_host_has_off_holds_the_run_before_it_saying_so() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, rec) = fake_host(temp.path(), caps(), ends_well());
+    host.set_module_enabled("bruk.fake-claude", false).unwrap();
+    let req = module_request(
+        &repo,
+        vec![
+            shell("build", "echo built"),
+            agent_step("work", None, "Go", &[]),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let mut view = WorkflowRunViewData::empty("repo", "Work");
+    let events = run_with(req, |_, event| {
+        apply_runner_event_to_view_data(&mut view, event, 500)
+    });
+
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Frozen);
+    assert_eq!(error, None);
+    let report = held(&events);
+    assert_eq!(
+        report.before,
+        HeldStep {
+            index: 1,
+            title: "Step work".to_owned()
+        }
+    );
+    assert_eq!(
+        report.hold,
+        AgentHold {
+            needs_sign_in: false,
+            cause: "Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules".to_owned(),
+        }
+    );
+    assert_eq!(started_steps(&events), [0]);
+    assert!(lock(&rec.starts).is_empty());
+    assert_eq!(
+        view.subtitle,
+        "Frozen before step 'Step work': Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules"
+    );
+}
+
+/// A step whose agent's module is turned off after the run looked before it, as its session is
+/// about to open, doesn't fail: the run is held before it, frozen, as it would have been had it
+/// seen that then. The step, which never reached its agent, is queued again, and once the module
+/// is back on, going on runs it from the start.
+#[test]
+fn a_module_turned_off_as_the_step_opens_its_session_holds_the_run_before_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let (host, rec) = fake_host(temp.path(), caps(), ends_well());
+    let runtime_root = temp.path().join("rt");
+    let nodes = vec![
+        shell("build", "echo built"),
+        agent_step("work", None, "Go", &[]),
+        shell("after", "echo done > after.txt"),
+    ];
+    // Bruk's agents are still starting when the run looks before the step, so nothing holds it
+    // there; the module is off by the time the step's session is about to open.
+    let slot = ModuleHostSlot::new();
+    let mut start = Some(slot.begin_start());
+    let req = module_request(
+        &repo,
+        nodes.clone(),
+        runtime_root.clone(),
+        AgentModules::new(slot.clone(), [AgentProviderId::from_static("claude")]),
+    );
+    let mut view = WorkflowRunViewData::empty("repo", "Work");
+    let events = run_with(req, |_, event| {
+        apply_runner_event_to_view_data(&mut view, event, 500);
+        if let RunnerEvent::TranscriptAppended {
+            step_index: 1,
+            entry: StepTranscriptEntry::Notice { message },
+        } = event
+            && message == STARTING_AGENTS
+            && let Some(start) = start.take()
+        {
+            host.set_module_enabled("bruk.fake-claude", false).unwrap();
+            slot.started(start, Arc::clone(&host));
+        }
+    });
+
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Frozen, "{error:?}");
+    assert_eq!(error, None);
+    let cause = "Claude runs through the Fake Claude module, which is turned off in Preferences \u{203a} Modules";
+    let report = held(&events);
+    assert_eq!(
+        report.before,
+        HeldStep {
+            index: 1,
+            title: "Step work".to_owned()
+        }
+    );
+    assert_eq!(report.blocked.step_id, "work");
+    assert_eq!(report.hold.cause, cause);
+    assert_eq!(report.state(), RunExecutionState::Frozen);
+    assert!(!report.signed_out && report.quiet.is_none() && report.moved.is_none());
+    let resume = report.resume.clone().expect("it can go on");
+    assert_eq!(resume.next_step_index, 1);
+    assert_eq!(resume.held_at_step, None);
+    assert_eq!(resume.frames, [ResumeFrame::Steps { next: 1 }]);
+    // The step never finished, and never reached its agent.
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RunnerEvent::StepFinished { step_index: 1, .. }))
+    );
+    assert!(lock(&rec.starts).is_empty());
+    assert!(!repo.join("after.txt").exists());
+    assert_eq!(
+        notices(&events, 1),
+        [
+            STARTING_AGENTS.to_owned(),
+            format!(
+                "{cause}, so the run stopped before this step. Resume runs it once that's fixed, and the steps before it keep their work."
+            )
+        ]
+    );
+    assert_eq!(view.execution_state, RunExecutionState::Frozen);
+    assert_eq!(view.active_step_index, 1);
+    assert_eq!(view.steps[1].status, RunStepStatus::Queued);
+    assert_eq!(view.steps[1].duration, None);
+    assert_eq!(
+        view.subtitle,
+        format!("Frozen before step 'Step work': {cause}")
+    );
+
+    // With the module on again, going on runs the step from the start.
+    host.set_module_enabled("bruk.fake-claude", true).unwrap();
+    let mut req = module_request(&repo, nodes, runtime_root, modules(&host));
+    req.resume = Some(resume);
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert_eq!(started_steps(&events), [1, 2]);
+    assert_eq!(rec.prompt_texts(), ["Go"]);
+    assert!(repo.join("after.txt").exists());
 }
 
 /// A run stopped inside a loop goes on in the attempt and at the step it stopped at, and the loop

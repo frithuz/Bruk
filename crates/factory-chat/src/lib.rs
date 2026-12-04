@@ -12,8 +12,9 @@ pub use chat::{
     ChatEntry, ChatEvent, ChatNoticeTone, ChatProviderTotals, ChatSession, ChatSessionStatus,
     ChatSessionSummary, ChatSubagentRun, ChatTokenBreakdown, ChatToolStatus, ChatTurnControl,
     ChatTurnError, ChatTurnRequest, ChatUsageDelta, ChatWorkspace, ChatWorktree, ChatWorktreeSetup,
-    TokenScope, UNTITLED_CHAT_TITLE, UsageCount, chat_title_from_message, chat_worktree_branch,
-    execute_chat_turn_blocking, remove_chat_worktree, spawn_chat_turn, worktree_has_submodules,
+    TokenScope, UNTITLED_CHAT_TITLE, UnreadableProvider, UsageCount, chat_title_from_message,
+    chat_worktree_branch, execute_chat_turn_blocking, remove_chat_worktree, spawn_chat_turn,
+    worktree_has_submodules,
 };
 pub use chat_attachment::{
     CHAT_ATTACHMENT_MAX_BYTES, CHAT_ATTACHMENTS_DIR, ChatAttachment, ChatAttachmentUpload,

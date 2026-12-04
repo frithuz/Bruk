@@ -456,6 +456,23 @@ fn transcript_is_loaded() -> bool {
     true
 }
 
+/// What a chat whose saved agent id Bruk can't read talks to instead
+/// ([`ChatSession::from_saved_json`]): no module provides it, and the chat never sends.
+const UNREADABLE_PROVIDER_STAND_IN: &str = "unknown";
+
+/// The agent id a chat was saved with, when it isn't one Bruk can read: edited by hand, say, or
+/// saved by a Bruk with other rules for ids. The chat still lists and opens, read-only, saying
+/// what's wrong (BRUK-136).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableProvider {
+    /// The id as it was saved: its text, or its JSON when it isn't text.
+    pub saved: String,
+    /// Why Bruk can't read it, as the rules for ids say it.
+    pub error: String,
+    /// The value as it was saved, which saving the chat keeps.
+    value: Value,
+}
+
 /// A conversation with one agent in one project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSession {
@@ -553,6 +570,11 @@ pub struct ChatSession {
     /// sandbox), oldest first. Never saved: a question doesn't outlive its turn.
     #[serde(skip)]
     pub permission_prompts: Vec<PermissionPrompt>,
+    /// The agent id the chat was saved with, when Bruk can't read it
+    /// ([`ChatSession::from_saved_json`]): `provider` only stands in for it then, the chat is
+    /// read-only, and saving the chat keeps the id it was saved with.
+    #[serde(skip)]
+    unreadable_provider: Option<UnreadableProvider>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -571,6 +593,8 @@ pub struct ChatSessionSummary {
     pub message_count: usize,
     pub updated_at: i64,
     pub archived_at: Option<i64>,
+    /// The agent id the chat was saved with, when Bruk can't read it: the chat is read-only.
+    pub unreadable_provider: Option<UnreadableProvider>,
 }
 
 impl ChatSession {
@@ -618,9 +642,68 @@ impl ChatSession {
             archived_at: None,
             mcp_left_out: Vec::new(),
             permission_prompts: Vec::new(),
+            unreadable_provider: None,
             created_at: now,
             updated_at: now,
         }
+    }
+
+    /// Reads a chat as [`ChatSession::to_saved_json`] saved it. One whose agent id Bruk can't
+    /// read reads too, rather than being left out of the chat list: `provider` stands in for the
+    /// id with an agent no module provides, and [`ChatSession::unreadable_provider`] says what was
+    /// saved and what's wrong with it, so the chat shows read-only, saying so (BRUK-136). Anything
+    /// else that doesn't read is an error.
+    pub fn from_saved_json(json: &str) -> Result<Self, serde_json::Error> {
+        let err = match serde_json::from_str::<Self>(json) {
+            Ok(chat) => return Ok(chat),
+            Err(err) => err,
+        };
+        let Ok(Value::Object(mut fields)) = serde_json::from_str::<Value>(json) else {
+            return Err(err);
+        };
+        let value = fields.get("provider").cloned().unwrap_or(Value::Null);
+        let Err(why) = serde_json::from_value::<AgentProviderId>(value.clone()) else {
+            // The agent id isn't what's wrong.
+            return Err(err);
+        };
+        fields.insert("provider".to_owned(), UNREADABLE_PROVIDER_STAND_IN.into());
+        let mut chat = serde_json::from_value::<Self>(Value::Object(fields)).map_err(|_| err)?;
+        chat.unreadable_provider = Some(UnreadableProvider {
+            saved: match &value {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            },
+            error: why.to_string(),
+            value,
+        });
+        Ok(chat)
+    }
+
+    /// The chat as it is saved, with the agent id it was saved with when Bruk couldn't read it.
+    pub fn to_saved_json(&self) -> Result<String, serde_json::Error> {
+        let Some(unreadable) = &self.unreadable_provider else {
+            return serde_json::to_string(self);
+        };
+        let mut chat = serde_json::to_value(self)?;
+        if let Value::Object(fields) = &mut chat {
+            fields.insert("provider".to_owned(), unreadable.value.clone());
+        }
+        serde_json::to_string(&chat)
+    }
+
+    /// The agent id as it is saved, as JSON: the one Bruk couldn't read, for a chat saved with
+    /// one.
+    pub fn saved_provider_json(&self) -> Result<String, serde_json::Error> {
+        match &self.unreadable_provider {
+            Some(unreadable) => serde_json::to_string(&unreadable.value),
+            None => serde_json::to_string(&self.provider),
+        }
+    }
+
+    /// The agent id the chat was saved with and what's wrong with it, when Bruk can't read it:
+    /// the chat is read-only then.
+    pub fn unreadable_provider(&self) -> Option<&UnreadableProvider> {
+        self.unreadable_provider.as_ref()
     }
 
     /// Every token the chat used by kind, the running turn's so far included.
@@ -734,6 +817,7 @@ impl ChatSession {
             message_count: self.message_count(),
             updated_at: self.updated_at,
             archived_at: self.archived_at,
+            unreadable_provider: self.unreadable_provider.clone(),
         }
     }
 
@@ -2027,6 +2111,62 @@ mod tests {
             ProjectSandboxMode::WorkspaceWrite,
             100,
         )
+    }
+
+    /// A chat saved with an agent id Bruk can't read still reads, standing in an agent no module
+    /// provides and saying what's wrong, and saving it keeps the id it was saved with (BRUK-136).
+    /// Anything else that doesn't read is still an error.
+    #[test]
+    fn a_chat_with_an_unreadable_agent_id_reads_and_keeps_its_id() {
+        let mut saved = session();
+        saved.push_user_message("Hello", 101);
+        let readable = saved.to_saved_json().unwrap();
+        let chat = ChatSession::from_saved_json(&readable).unwrap();
+        assert_eq!(chat.unreadable_provider(), None);
+        assert_eq!(chat.saved_provider_json().unwrap(), "\"claude\"");
+
+        let mut json: Value = serde_json::from_str(&readable).unwrap();
+        json["provider"] = "Claude Code".into();
+        let mut chat = ChatSession::from_saved_json(&json.to_string()).unwrap();
+        let unreadable = chat.unreadable_provider().unwrap();
+        assert_eq!(unreadable.saved, "Claude Code");
+        assert_eq!(
+            unreadable.error,
+            "`Claude Code` has to start with a lowercase letter or a digit"
+        );
+        assert_eq!(chat.provider, UNREADABLE_PROVIDER_STAND_IN);
+        // The rest of it reads as saved, and its list row says so too.
+        assert_eq!(chat.message_count(), 1);
+        assert_eq!(chat.agent_label(), "Implementer");
+        assert_eq!(
+            chat.summary().unreadable_provider.as_ref(),
+            Some(unreadable)
+        );
+        // Saving it keeps the id it was saved with, so it reads the same way again.
+        chat.title = "Renamed".to_owned();
+        let resaved: Value = serde_json::from_str(&chat.to_saved_json().unwrap()).unwrap();
+        assert_eq!(resaved["provider"], "Claude Code");
+        assert_eq!(resaved["title"], "Renamed");
+        assert_eq!(chat.saved_provider_json().unwrap(), "\"Claude Code\"");
+        let again = ChatSession::from_saved_json(&resaved.to_string()).unwrap();
+        assert_eq!(again.unreadable_provider(), chat.unreadable_provider());
+
+        // An id that isn't text, or no id at all, reads the same way.
+        json["provider"] = 7.into();
+        let chat = ChatSession::from_saved_json(&json.to_string()).unwrap();
+        assert_eq!(chat.unreadable_provider().unwrap().saved, "7");
+        json.as_object_mut().unwrap().remove("provider");
+        let chat = ChatSession::from_saved_json(&json.to_string()).unwrap();
+        assert_eq!(chat.unreadable_provider().unwrap().saved, "null");
+
+        // A chat that doesn't read for another reason is still an error.
+        let mut broken: Value = serde_json::from_str(&readable).unwrap();
+        broken["provider"] = "Claude Code".into();
+        broken["created_at"] = "yesterday".into();
+        assert!(ChatSession::from_saved_json(&broken.to_string()).is_err());
+        broken["provider"] = "claude".into();
+        assert!(ChatSession::from_saved_json(&broken.to_string()).is_err());
+        assert!(ChatSession::from_saved_json("not json").is_err());
     }
 
     /// A subagent's run goes where the agent started it, takes its entries (a tool call's output
