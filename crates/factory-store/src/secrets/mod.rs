@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use factory_config::{PreferencesTab, ProjectSettingsTab};
 use factory_secrets::{
-    EnvScope, InternalPurpose, MemoryStore, ONE_PASSWORD_MANAGER_ID, SecretFix, SecretId,
-    SecretKind, SecretRecord, SecretResolver, SecretState, SecretStore, SecretsMetadataSnapshot,
-    Sharing, StoreStatus,
+    EnvScope, HandledSecrets, InternalPurpose, MemoryStore, ONE_PASSWORD_MANAGER_ID, SecretFix,
+    SecretId, SecretKind, SecretRecord, SecretResolver, SecretState, SecretStore,
+    SecretsMetadataSnapshot, Sharing, StoreStatus,
 };
 use factory_storage::ProjectDatabase;
 use nsh_core::prelude::*;
@@ -74,6 +74,21 @@ impl Default for Secrets {
 /// The signal that holds [`Secrets`]: what reads it draws again when it changes, and only then.
 pub(crate) fn secrets() -> Signal<Secrets> {
     global::<Secrets>()
+}
+
+/// The app secrets this Bruk has read since it started, kept apart from [`Secrets`], which each
+/// Bruk folder opened replaces.
+#[derive(Clone, Default)]
+struct HandledSecretsSlot(Arc<HandledSecrets>);
+
+/// The app secrets this Bruk has read since it started: every Bruk folder's resolver adds what
+/// it reads (BRUK-145), and the module host removes each from what modules say, so a value read
+/// under one folder, or before a secret changed or went, stays removed until Bruk quits. Read on
+/// the UI thread; outside the UI (a unit test of the state), each call has a list of its own.
+pub(crate) fn handled_secrets() -> Arc<HandledSecrets> {
+    try_global::<HandledSecretsSlot>().map_or_else(HandledSecrets::new, |slot| {
+        slot.with_untracked(|slot| Arc::clone(&slot.0))
+    })
 }
 
 impl Secrets {

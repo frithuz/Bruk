@@ -168,7 +168,12 @@ fn start_one_password_test(
     });
     s.secrets_test_in_progress = true;
     s.secrets_test_result = None;
-    Some((cfg, Arc::clone(&s.secret_store), db_id))
+    // The service account token the test reads stays removed from what modules say.
+    let store = s
+        .secret_resolver
+        .handled_secrets()
+        .watching(Arc::clone(&s.secret_store));
+    Some((cfg, store, db_id))
 }
 
 /// Ends a 1Password test with what it found.

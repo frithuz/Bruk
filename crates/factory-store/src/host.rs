@@ -87,6 +87,16 @@ pub(crate) fn start_module_host() {
                 }
                 None => {}
             }
+            // Bruk's own credentials in its environment (`GH_TOKEN`, `OP_*`), which built-in
+            // modules could read since they run in Bruk's process, and every app secret Bruk reads,
+            // from the moment it's read, are removed from what modules say (BRUK-145).
+            config = config
+                .with_app_redactor(Arc::new(factory_modules::internal_credentials_redactor(
+                    std::env::vars_os().filter_map(|(name, value)| {
+                        Some((name.into_string().ok()?, value.into_string().ok()?))
+                    }),
+                )))
+                .with_handled_secrets(resolver.handled_secrets());
             // The secrets people pick for modules on Preferences › Modules are read through this
             // folder's resolver.
             config =

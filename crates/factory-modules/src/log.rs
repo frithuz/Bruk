@@ -10,17 +10,20 @@ use factory_module_api::{
     ModuleId,
     services::{LogLevel, LogService},
 };
-use factory_secrets::SecretRedactor;
+use factory_secrets::{HandledSecrets, SecretRedactor};
 
 use crate::lock;
 
-/// The redactors of every live session, plus one the app sets for its own secrets. Anything a
-/// module logs or posts passes through all of them.
+/// The redactors of every live session and of the secrets each module kept or read, plus
+/// Bruk's: one for its own credentials, and the app secrets it has read, which grow as it reads
+/// them. Anything a module logs or posts passes through all of them.
 #[derive(Default)]
 pub(crate) struct ActiveRedactors {
     next: AtomicU64,
     sessions: Mutex<Vec<(u64, Arc<SecretRedactor>)>>,
     app: RwLock<Option<Arc<SecretRedactor>>>,
+    /// The app secrets Bruk has read, each kept until it quits.
+    handled: RwLock<Option<Arc<HandledSecrets>>>,
 }
 
 impl ActiveRedactors {
@@ -33,6 +36,13 @@ impl ActiveRedactors {
             .app
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = redactor;
+    }
+
+    pub(crate) fn set_handled(&self, handled: Option<Arc<HandledSecrets>>) {
+        *self
+            .handled
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = handled;
     }
 
     /// Adds a session's redactor until the lease is dropped.
@@ -85,6 +95,13 @@ impl ActiveRedactors {
             Some(app) => app.redact(text),
             None => text.to_owned(),
         };
+        if let Some(handled) = &*self
+            .handled
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            out = handled.redact(&out);
+        }
         for (_, redactor) in lock(&self.sessions).iter() {
             out = redactor.redact(&out);
         }
@@ -178,6 +195,30 @@ mod tests {
                 .contains("lin_api_0123456789"),
             "an ended session's redactor stays active"
         );
+    }
+
+    #[test]
+    fn redactors_cover_the_app_secrets_bruk_reads_as_it_reads_them() {
+        let redactors = ActiveRedactors::new();
+        let handled = HandledSecrets::new();
+        redactors.set_handled(Some(Arc::clone(&handled)));
+        assert_eq!(
+            redactors.redact("sk-app-0123456789"),
+            "sk-app-0123456789",
+            "nothing read yet"
+        );
+
+        handled.add(
+            "DEPLOY_TOKEN",
+            &secrecy::SecretString::from("sk-app-0123456789".to_owned()),
+        );
+        assert_eq!(
+            redactors.redact("deploying with sk-app-0123456789"),
+            "deploying with [secret:DEPLOY_TOKEN]"
+        );
+
+        redactors.set_handled(None);
+        assert!(redactors.redact("sk-app-0123456789").contains("sk-app"));
     }
 
     #[test]

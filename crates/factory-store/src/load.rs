@@ -727,10 +727,12 @@ impl AppState {
         } else {
             (Vec::new(), SecretsMetadataSnapshot::default())
         };
-        let secret_resolver = Arc::new(SecretResolver::new(
-            Arc::clone(&secret_store),
-            secrets_snapshot,
-        ));
+        // What it reads stays removed from what modules say until Bruk quits, whichever folder
+        // read it.
+        let secret_resolver = Arc::new(
+            SecretResolver::new(Arc::clone(&secret_store), secrets_snapshot)
+                .with_handled_secrets(crate::secrets::handled_secrets()),
+        );
 
         let inbox_selected_id = inbox.default_selected_id();
         let (inbox_edited_command, inbox_always_allow_pattern, inbox_question_choice) =

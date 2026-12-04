@@ -28,7 +28,7 @@ use factory_module_api::{
     settings::{FieldKind, SelectChoice, SettingActionOutcome, SettingsMap, SettingsSchema},
     views::ViewProvider,
 };
-use factory_secrets::{MemoryStore, SecretRedactor, SecretStore};
+use factory_secrets::{HandledSecrets, MemoryStore, SecretRedactor, SecretStore};
 
 use crate::{
     HostError,
@@ -70,6 +70,8 @@ pub struct ModuleHostConfig {
     picked_secrets: Option<Arc<dyn PickedSecrets>>,
     tool_path: Option<Arc<[PathBuf]>>,
     mcp_relay: Option<McpRelay>,
+    app_redactor: Option<Arc<SecretRedactor>>,
+    handled_secrets: Option<Arc<HandledSecrets>>,
 }
 
 impl ModuleHostConfig {
@@ -88,6 +90,8 @@ impl ModuleHostConfig {
             picked_secrets: None,
             tool_path: None,
             mcp_relay: None,
+            app_redactor: None,
+            handled_secrets: None,
         }
     }
 
@@ -122,6 +126,24 @@ impl ModuleHostConfig {
     #[must_use]
     pub fn with_picked_secrets(mut self, picked: Arc<dyn PickedSecrets>) -> Self {
         self.picked_secrets = Some(picked);
+        self
+    }
+
+    /// A redactor for Bruk's own secrets, removed from everything modules log and post from the
+    /// moment they load: the app passes one for the credentials in its environment
+    /// ([`internal_credentials_redactor`](crate::internal_credentials_redactor)), which built-in
+    /// modules could read, since they run in Bruk's process. See [`ModuleHost::set_app_redactor`].
+    #[must_use]
+    pub fn with_app_redactor(mut self, redactor: Arc<SecretRedactor>) -> Self {
+        self.app_redactor = Some(redactor);
+        self
+    }
+
+    /// The app secrets Bruk has read, which its secret resolvers add to as they read them: each is
+    /// removed from everything modules log and post, from the moment it's read until Bruk quits.
+    #[must_use]
+    pub fn with_handled_secrets(mut self, handled: Arc<HandledSecrets>) -> Self {
+        self.handled_secrets = Some(handled);
         self
     }
 
@@ -461,12 +483,16 @@ impl ModuleHost {
             BTreeSet::new()
         });
         let bruk_mcp = BrukMcpHost::new(config.mcp_relay, config.app_version.clone());
+        // Bruk's own secrets are removed from what modules say from the moment they load.
+        let redactors = ActiveRedactors::new();
+        redactors.set_app(config.app_redactor);
+        redactors.set_handled(config.handled_secrets);
         let shared = Arc::new(Shared {
             host_info: HostInfo::new(config.app_version),
             modules_dir: config.modules_dir,
             sessions: SessionEnvRegistry::new(),
             processes: Arc::new(ProcessTracker::default()),
-            redactors: ActiveRedactors::new(),
+            redactors,
             notifications: NotificationCenter::new(),
             settings: config.settings,
             secret_store: config.secret_store,
@@ -1208,7 +1234,8 @@ impl ModuleHost {
     }
 
     /// A redactor for Bruk's own secrets (its internal credentials, say), applied to everything
-    /// modules log and post, on top of each live session's.
+    /// modules log and post, on top of the app secrets Bruk has read and each live session's. It
+    /// takes the place of the one [`ModuleHostConfig::with_app_redactor`] gave.
     pub fn set_app_redactor(&self, redactor: Option<Arc<SecretRedactor>>) {
         self.shared.redactors.set_app(redactor);
     }

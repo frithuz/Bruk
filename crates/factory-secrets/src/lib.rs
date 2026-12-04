@@ -3,6 +3,7 @@
 //! Names (e.g. `${LINEAR_TOKEN}`) are the repository contract; bindings to OS keychains or
 //! external managers live strictly in local user state and never enter git.
 
+pub mod handled;
 pub mod managers;
 pub mod redactor;
 pub mod resolver;
@@ -14,6 +15,7 @@ use factory_types::ProjectId;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use handled::HandledSecrets;
 pub use managers::{
     BUILT_IN_COMMAND_MANAGER_PRESETS, CancellationToken, CommandManagerPreset,
     CommandSecretManager, ManagerRegistry, ManagerStatus, OnePasswordManager, SecretManager,

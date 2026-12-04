@@ -13,7 +13,14 @@ modules from outside Bruk:
 - **Redaction.** Bruk removes secret values from every event, tool input and output, diff, warning,
   error and log line a module sends, and from a workflow step's log, summary and outputs (with the
   run's secrets live while the step runs), keeping separate streaming redactors for messages and
-  thoughts. A stream is flushed only at its own boundary (`MessageBoundary`, `ThoughtBoundary`) and
+  thoughts. From what a module logs, posts, returns as an error, says in a command message, draws
+  in a view or returns from a step, it also removes Bruk's own credentials (the `GH_TOKEN` and
+  `OP_*` values in its environment, which built-in modules could read, since they run in Bruk's
+  process) and every app secret Bruk has read since it started: those from Settings › Secrets, the
+  GitHub tokens, the pull-request token and a project's secrets, each from the moment Bruk reads
+  it, for whatever reason, until it quits, even once the secret changes or goes, since a module may
+  already have it. Nothing is read for this: no Keychain read or 1Password unlock happens because
+  of it. A stream is flushed only at its own boundary (`MessageBoundary`, `ThoughtBoundary`) and
   when the turn ends; usage, tool calls, plans and other metadata never flush it, so a secret split
   across chunks never shows. Bruk stores the redacted reply, not the chunks joined together. Text
   sent outside a turn, like a reopened session's replayed history, is closed off once the session

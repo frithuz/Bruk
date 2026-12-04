@@ -21,6 +21,7 @@ use factory_module_api::{
         ProcessService, ProcessSpec, SessionEnvToken,
     },
 };
+use factory_secrets::SecretRedactor;
 use factory_types::{ChildCommand, ChildError, ChildTerminator, PipedChild, SSH_AUTH_SOCK_ENV};
 
 use crate::{
@@ -40,6 +41,17 @@ fn is_internal(name: &str) -> bool {
         || INTERNAL_ENV_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
+}
+
+/// A redactor for the values of Bruk's own credentials among `vars` (Bruk's environment):
+/// [`INTERNAL_ENV_VARS`] and [`INTERNAL_ENV_PREFIXES`], each under its name. No module process
+/// gets them, but built-in modules run in Bruk's process and could read them, so the host removes
+/// them from what modules say
+/// ([`ModuleHostConfig::with_app_redactor`](crate::ModuleHostConfig::with_app_redactor)).
+pub fn internal_credentials_redactor(
+    vars: impl IntoIterator<Item = (String, String)>,
+) -> SecretRedactor {
+    SecretRedactor::from_raw_pairs(vars.into_iter().filter(|(name, _)| is_internal(name)))
 }
 
 /// The variable from Bruk's own environment, with the user's home folder as a fallback for
@@ -409,6 +421,29 @@ mod tests {
             "OPENAI_API_KEY" => Some("sk-ambient".into()),
             _ => None,
         }
+    }
+
+    #[test]
+    fn the_internal_credentials_redactor_covers_only_bruks_own_credentials() {
+        let redactor = internal_credentials_redactor(
+            [
+                ("GH_TOKEN", "ghp_internal_0123456789"),
+                ("OP_SERVICE_ACCOUNT_TOKEN", "ops_service_account_0123"),
+                ("OP_CONNECT_TOKEN", "op_connect_token_0123"),
+                ("OPENAI_API_KEY", "sk-ambient-0123456789"),
+                ("PATH", "/usr/bin:/bin:/usr/local/bin"),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned())),
+        );
+        assert_eq!(
+            redactor.redact(
+                "ghp_internal_0123456789 ops_service_account_0123 op_connect_token_0123 \
+                 sk-ambient-0123456789 /usr/bin:/bin:/usr/local/bin"
+            ),
+            "[secret:GH_TOKEN] [secret:OP_SERVICE_ACCOUNT_TOKEN] [secret:OP_CONNECT_TOKEN] \
+             sk-ambient-0123456789 /usr/bin:/bin:/usr/local/bin"
+        );
+        assert!(internal_credentials_redactor(Vec::new()).is_empty());
     }
 
     #[test]

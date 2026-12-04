@@ -16,7 +16,9 @@ use factory_types::{ProjectId, current_unix_seconds};
 
 use super::{
     EnvScope, Exposure, ManagerId, SecretFailure, SecretId, SecretKind, SecretRecord, SecretSource,
-    SecretState, SecretsSettings, keychain_account_key,
+    SecretState, SecretsSettings,
+    handled::HandledSecrets,
+    keychain_account_key,
     managers::{CancellationToken, ManagerRegistry},
     redactor::SecretRedactor,
     store::{SecretError, SecretStore},
@@ -342,6 +344,8 @@ pub struct SecretResolver {
     single_flight: Mutex<BTreeMap<ManagerId, Arc<SingleFlightEntry>>>,
     pending_last_used: Mutex<BTreeMap<SecretId, i64>>,
     pending_needs_value: Mutex<BTreeSet<SecretId>>,
+    /// Every value read, kept until Bruk quits.
+    handled: Arc<HandledSecrets>,
 }
 
 impl std::fmt::Debug for SecretResolver {
@@ -362,7 +366,25 @@ impl SecretResolver {
             single_flight: Mutex::new(BTreeMap::new()),
             pending_last_used: Mutex::new(BTreeMap::new()),
             pending_needs_value: Mutex::new(BTreeSet::new()),
+            handled: HandledSecrets::new(),
         }
+    }
+
+    /// Keeps every value this resolver reads in `handled`, which other resolvers may share: the
+    /// app gives each Bruk folder's resolver the same, so what one read stays for the rest of the
+    /// launch.
+    #[must_use]
+    pub fn with_handled_secrets(mut self, handled: Arc<HandledSecrets>) -> Self {
+        self.handled = handled;
+        self
+    }
+
+    /// The values of the secrets this resolver has read, for whatever reason: a run's or chat's
+    /// secrets, a GitHub token, a secret picked for a module, and what secret managers read of
+    /// their own credentials. Each stays, even after its secret changes or goes, until Bruk quits.
+    /// Nothing is read just for this.
+    pub fn handled_secrets(&self) -> Arc<HandledSecrets> {
+        Arc::clone(&self.handled)
     }
 
     pub fn store(&self) -> Arc<dyn SecretStore> {
@@ -422,12 +444,19 @@ impl SecretResolver {
         std::mem::take(&mut *guard).into_iter().collect()
     }
 
-    fn record_last_used(&self, id: &str) {
+    /// Notes that `rec`'s value was read: when, for its `last_used_at`, and the value itself, kept
+    /// in [`Self::handled_secrets`] until Bruk quits.
+    fn record_read(&self, rec: &SecretRecord, value: &SecretString) {
         let now = current_unix_seconds();
         self.pending_last_used
             .lock()
             .expect("last_used lock poisoned")
-            .insert(id.to_owned(), now);
+            .insert(rec.id.clone(), now);
+        let label = match rec.kind {
+            SecretKind::Env { .. } => rec.name.as_str(),
+            SecretKind::Internal { .. } => "internal",
+        };
+        self.handled.add(label, value);
     }
 
     fn record_needs_value_downgrade(&self, id: &str) {
@@ -438,9 +467,10 @@ impl SecretResolver {
     }
 
     fn build_manager_registry(&self, snap: &SecretsMetadataSnapshot) -> ManagerRegistry {
+        // What the managers read of their own credentials is kept too.
         let mut reg = ManagerRegistry::from_settings(
             &snap.settings,
-            Arc::clone(&self.store),
+            self.handled.watching(Arc::clone(&self.store)),
             &snap.db_instance_id,
         );
         for mgr in self
@@ -645,7 +675,7 @@ impl SecretResolver {
 
             // Check execution cache first.
             if let Some(cached) = cache.get(&rec.id, current_gen) {
-                self.record_last_used(&rec.id);
+                self.record_read(rec, &cached);
                 out.values.insert(
                     canonical_name.clone(),
                     ResolvedValue {
@@ -676,7 +706,7 @@ impl SecretResolver {
                     match self.store.get(&account_key) {
                         Ok(Some(val)) => {
                             cache.insert(rec.id.clone(), val.clone(), current_gen);
-                            self.record_last_used(&rec.id);
+                            self.record_read(rec, &val);
                             out.values.insert(
                                 canonical_name.clone(),
                                 ResolvedValue {
@@ -754,7 +784,7 @@ impl SecretResolver {
                 match batch_res.get(&reference) {
                     Some(Ok(val)) => {
                         cache.insert(rec.id.clone(), val.clone(), current_gen);
-                        self.record_last_used(&rec.id);
+                        self.record_read(rec, val);
                         out.values.insert(
                             canonical_name,
                             ResolvedValue {
@@ -936,7 +966,7 @@ impl SecretResolver {
                 let account_key = keychain_account_key(&snap.db_instance_id, &rec.id);
                 match self.store.get(&account_key) {
                     Ok(Some(val)) => {
-                        self.record_last_used(&rec.id);
+                        self.record_read(rec, &val);
                         Ok(val)
                     }
                     Ok(None) => {
@@ -970,7 +1000,7 @@ impl SecretResolver {
                 );
                 match batch.get(reference) {
                     Some(Ok(val)) => {
-                        self.record_last_used(&rec.id);
+                        self.record_read(rec, val);
                         Ok(val.clone())
                     }
                     Some(Err(err)) => Err(enrich_failure_with_record(err.clone(), rec)),
@@ -1594,5 +1624,322 @@ mod tests {
 
         cancel.cancel();
         assert!(matches!(read("app-key"), Err(SecretFailure::Cancelled)));
+    }
+
+    /// A store that notes each account read from it.
+    struct CountingStore {
+        store: MemoryStore,
+        reads: Mutex<Vec<String>>,
+    }
+
+    impl SecretStore for CountingStore {
+        fn status(&self) -> crate::StoreStatus {
+            self.store.status()
+        }
+        fn get(&self, account_key: &str) -> Result<Option<SecretString>, SecretError> {
+            self.reads.lock().unwrap().push(account_key.to_owned());
+            self.store.get(account_key)
+        }
+        fn set(&self, key: &str, label: &str, value: &SecretString) -> Result<(), SecretError> {
+            self.store.set(key, label, value)
+        }
+        fn update_label(&self, key: &str, label: &str) -> Result<(), SecretError> {
+            self.store.update_label(key, label)
+        }
+        fn delete(&self, key: &str) -> Result<(), SecretError> {
+            self.store.delete(key)
+        }
+        fn is_memory(&self) -> bool {
+            true
+        }
+    }
+
+    /// A "1password" manager that notes each reference it's asked for and answers
+    /// `value-of-<reference>`.
+    #[derive(Default)]
+    struct NotingManager {
+        id: ManagerId,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl SecretManager for NotingManager {
+        fn id(&self) -> &ManagerId {
+            &self.id
+        }
+        fn status(&self, _: &CancellationToken) -> ManagerStatus {
+            ManagerStatus::Ready
+        }
+        fn resolve(
+            &self,
+            refs: &[&str],
+            _: &CancellationToken,
+        ) -> BTreeMap<String, Result<SecretString, SecretFailure>> {
+            refs.iter()
+                .map(|r| {
+                    self.asked.lock().unwrap().push((*r).to_owned());
+                    (
+                        (*r).to_owned(),
+                        Ok(SecretString::from(format!("value-of-{r}"))),
+                    )
+                })
+                .collect()
+        }
+        fn validate_reference(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Every value a resolver reads is kept in its handled secrets, under the secret's name or
+    /// `internal`, until Bruk quits, even after the secret changes or goes, and other resolvers
+    /// given the same keep adding to it. Nothing is read for it: a secret no one asked for is
+    /// neither read from the Keychain or 1Password nor kept (BRUK-145).
+    #[test]
+    fn every_value_read_is_kept_until_bruk_quits_and_nothing_is_read_for_it() {
+        let store = Arc::new(CountingStore {
+            store: MemoryStore::new(),
+            reads: Mutex::default(),
+        });
+        for (account, value) in [
+            ("db1:proj-key", "proj_key_0123456789"),
+            ("db1:pat", "ghp_pat_0123456789abcd"),
+            ("db1:picked", "sk-or-picked-0123456789"),
+            ("db1:unread", "app_unread_0123456789"),
+        ] {
+            store
+                .set(account, "label", &SecretString::from(value.to_owned()))
+                .unwrap();
+        }
+        let unshared = || EnvScope::App {
+            shared_with: Sharing::NoProjects,
+        };
+        let from_1password =
+            |id: &str, name: &str, project: ProjectId, reference: &str| SecretRecord {
+                source: SecretSource::Manager {
+                    manager: "1password".to_owned(),
+                    reference: reference.to_owned(),
+                },
+                ..make_env_record(
+                    id,
+                    name,
+                    EnvScope::Project(project),
+                    Exposure::AgentAndSteps,
+                    SecretState::Ready,
+                )
+            };
+        let snap = SecretsMetadataSnapshot {
+            db_instance_id: "db1".to_owned(),
+            records: vec![
+                make_env_record(
+                    "proj-key",
+                    "PROJ_KEY",
+                    EnvScope::Project(1),
+                    Exposure::AgentAndSteps,
+                    SecretState::Ready,
+                ),
+                from_1password("op-linear", "LINEAR_TOKEN", 1, "op://Eng/Linear/token"),
+                from_1password("op-other", "OTHER_TOKEN", 2, "op://Eng/Other/token"),
+                SecretRecord {
+                    kind: SecretKind::Internal {
+                        purpose: InternalPurpose::GitHubPat,
+                    },
+                    ..make_env_record(
+                        "pat",
+                        "Work PAT",
+                        EnvScope::Project(1),
+                        Exposure::AgentAndSteps,
+                        SecretState::Ready,
+                    )
+                },
+                make_env_record(
+                    "picked",
+                    "PICKED_KEY",
+                    unshared(),
+                    Exposure::AgentAndSteps,
+                    SecretState::Ready,
+                ),
+                make_env_record(
+                    "unread",
+                    "UNREAD_KEY",
+                    unshared(),
+                    Exposure::AgentAndSteps,
+                    SecretState::Ready,
+                ),
+            ],
+            ..Default::default()
+        };
+        let handled = HandledSecrets::new();
+        let resolver =
+            SecretResolver::new(Arc::clone(&store) as Arc<dyn SecretStore>, snap.clone())
+                .with_handled_secrets(Arc::clone(&handled));
+        let manager = Arc::new(NotingManager {
+            id: "1password".to_owned(),
+            ..Default::default()
+        });
+        resolver.register_custom_manager(manager.clone());
+        assert!(Arc::ptr_eq(&resolver.handled_secrets(), &handled));
+        assert!(handled.redactor().is_empty());
+        assert!(store.reads.lock().unwrap().is_empty());
+
+        let cancel = CancellationToken::new();
+        let run = resolver.resolve_for_execution(1, &mut RunSecretsCache::new(), &cancel);
+        assert!(run.failures.is_empty(), "{:?}", run.failures);
+        resolver
+            .resolve_internal(&"pat".to_owned(), &cancel)
+            .unwrap();
+        resolver
+            .resolve_picked(&"picked".to_owned(), &cancel)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            handled.redact(
+                "proj_key_0123456789 value-of-op://Eng/Linear/token ghp_pat_0123456789abcd \
+                 sk-or-picked-0123456789"
+            ),
+            "[secret:PROJ_KEY] [secret:LINEAR_TOKEN] [secret:internal] [secret:PICKED_KEY]"
+        );
+        // What nobody asked for was neither read nor kept.
+        assert_eq!(
+            *store.reads.lock().unwrap(),
+            ["db1:proj-key", "db1:pat", "db1:picked"]
+        );
+        assert_eq!(*manager.asked.lock().unwrap(), ["op://Eng/Linear/token"]);
+        for unread in ["app_unread_0123456789", "value-of-op://Eng/Other/token"] {
+            assert_eq!(handled.redact(unread), unread);
+        }
+
+        // A value read again from a run's cache is still kept.
+        let fresh = HandledSecrets::new();
+        let cached = SecretResolver::new(Arc::clone(&store) as Arc<dyn SecretStore>, snap.clone())
+            .with_handled_secrets(Arc::clone(&fresh));
+        let mut cache = RunSecretsCache::new();
+        cache.insert(
+            "proj-key".to_owned(),
+            SecretString::from("proj_key_cached_0123".to_owned()),
+            cached.generation(),
+        );
+        cached.register_custom_manager(manager.clone());
+        cached.resolve_for_execution(1, &mut cache, &cancel);
+        assert_eq!(
+            handled.redact("proj_key_cached_0123"),
+            "proj_key_cached_0123"
+        );
+        assert_eq!(fresh.redact("proj_key_cached_0123"), "[secret:PROJ_KEY]");
+
+        // A secret changed or deleted keeps its old value until Bruk quits; the new one is kept
+        // once read.
+        store
+            .set(
+                "db1:proj-key",
+                "label",
+                &SecretString::from("proj_key_rotated_0123".to_owned()),
+            )
+            .unwrap();
+        let mut changed = snap;
+        changed.records.retain(|rec| rec.id != "pat");
+        resolver.update_snapshot(changed);
+        resolver.resolve_for_execution(1, &mut RunSecretsCache::new(), &cancel);
+        assert_eq!(
+            handled.redact("proj_key_0123456789 proj_key_rotated_0123 ghp_pat_0123456789abcd"),
+            "[secret:PROJ_KEY] [secret:PROJ_KEY] [secret:internal]"
+        );
+
+        // Another Bruk folder's resolver given the same keeps adding to it.
+        let other = Arc::new(MemoryStore::new());
+        other
+            .set(
+                "db2:key",
+                "label",
+                &SecretString::from("other_folder_0123456".to_owned()),
+            )
+            .unwrap();
+        let next = SecretResolver::new(
+            other,
+            SecretsMetadataSnapshot {
+                db_instance_id: "db2".to_owned(),
+                records: vec![make_env_record(
+                    "key",
+                    "OTHER_KEY",
+                    EnvScope::Project(1),
+                    Exposure::AgentAndSteps,
+                    SecretState::Ready,
+                )],
+                ..Default::default()
+            },
+        )
+        .with_handled_secrets(Arc::clone(&handled));
+        next.resolve_for_execution(1, &mut RunSecretsCache::new(), &cancel);
+        assert_eq!(
+            handled.redact("other_folder_0123456 proj_key_0123456789"),
+            "[secret:OTHER_KEY] [secret:PROJ_KEY]"
+        );
+    }
+
+    /// What a secret manager reads of its own credentials while resolving (a command manager's
+    /// variables, 1Password's service account token) is kept too.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_secret_manager_reads_of_its_own_credentials_is_kept_too() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let script = temp.path().join("vault");
+        std::fs::write(&script, "#!/bin/sh\nprintf 'vault_value_0123456789'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store = Arc::new(MemoryStore::new());
+        store
+            .set(
+                "db1:vault-auth",
+                "label",
+                &SecretString::from("hvs_vault_auth_0123456789".to_owned()),
+            )
+            .unwrap();
+        let snap = SecretsMetadataSnapshot {
+            db_instance_id: "db1".to_owned(),
+            records: vec![SecretRecord {
+                source: SecretSource::Manager {
+                    manager: "vault".to_owned(),
+                    reference: "secret/api".to_owned(),
+                },
+                ..make_env_record(
+                    "api",
+                    "API_TOKEN",
+                    EnvScope::Project(1),
+                    Exposure::AgentAndSteps,
+                    SecretState::Ready,
+                )
+            }],
+            settings: SecretsSettings {
+                command_managers: vec![crate::CommandManagerConfig {
+                    id: "vault".to_owned(),
+                    name: "Vault".to_owned(),
+                    program: script.display().to_string(),
+                    args: vec!["{ref}".to_owned()],
+                    timeout_secs: 30,
+                    auth_env: BTreeMap::from([("VAULT_TOKEN".to_owned(), "vault-auth".to_owned())]),
+                    not_found_pattern: None,
+                    enabled: true,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let resolver = SecretResolver::new(store, snap);
+
+        let run = resolver.resolve_for_execution(
+            1,
+            &mut RunSecretsCache::new(),
+            &CancellationToken::new(),
+        );
+        assert_eq!(
+            run.values["API_TOKEN"].value.expose_secret(),
+            "vault_value_0123456789"
+        );
+        assert_eq!(
+            resolver
+                .handled_secrets()
+                .redact("vault_value_0123456789 hvs_vault_auth_0123456789"),
+            "[secret:API_TOKEN] [secret:internal]"
+        );
     }
 }

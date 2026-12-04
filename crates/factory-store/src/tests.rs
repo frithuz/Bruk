@@ -3262,3 +3262,71 @@ fn a_finished_run_starts_the_next_queued_issue_only_with_automatic_starting_on()
     settings.archived = true;
     assert!(take_matching_work(&mut queue, &settings, &BTreeMap::new(), Some(4)).is_empty());
 }
+
+/// Every Bruk folder's resolver keeps what it reads in the one list of the app secrets this Bruk
+/// has read, which the module host removes from what modules say, so a value read under one
+/// folder stays removed after another opens, until Bruk quits (BRUK-145).
+#[test]
+fn every_folders_resolver_keeps_what_it_reads_for_the_rest_of_the_launch() {
+    use factory_secrets::{
+        CancellationToken, EnvScope, Exposure, SecretKind, SecretRecord, SecretStore,
+        SecretsMetadataSnapshot, Sharing,
+    };
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let temp = TempDir::new().unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let open = |name: &str| {
+        let db_path = temp.path().join(name);
+        AppState::from_database_result_with_path(
+            ProjectDatabase::open(&db_path),
+            Some(BrukHome::with_database_path(&db_path)),
+            PathLookup::ExplicitPath(OsString::new()),
+            Arc::clone(&store) as Arc<dyn SecretStore>,
+            Vec::new(),
+        )
+    };
+    let first = open("first.db");
+
+    // The first folder reads one of its app secrets (picked for a module, say).
+    let record = SecretRecord::new_keychain(
+        "DEPLOY_TOKEN",
+        SecretKind::Env {
+            scope: EnvScope::App {
+                shared_with: Sharing::AllProjects,
+            },
+            exposure: Exposure::AgentAndSteps,
+        },
+        0,
+    );
+    store
+        .set(
+            &format!("db1:{}", record.id),
+            "label",
+            &secrecy::SecretString::from("sk-app-deploy-0123456789".to_owned()),
+        )
+        .unwrap();
+    let resolver = Arc::clone(&first.secrets.secret_resolver);
+    resolver.update_snapshot(SecretsMetadataSnapshot {
+        db_instance_id: "db1".to_owned(),
+        records: vec![record.clone()],
+        ..Default::default()
+    });
+    resolver
+        .resolve_picked(&record.id, &CancellationToken::new())
+        .unwrap()
+        .unwrap();
+
+    // Another folder opened, its resolver adds to the same list, which still has it.
+    let second = open("second.db");
+    let handled = crate::secrets::handled_secrets();
+    assert!(Arc::ptr_eq(
+        &second.secrets.secret_resolver.handled_secrets(),
+        &handled
+    ));
+    assert_eq!(
+        handled.redact("token sk-app-deploy-0123456789"),
+        "token [secret:DEPLOY_TOKEN]"
+    );
+}

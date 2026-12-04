@@ -124,6 +124,11 @@ impl SecretRedactor {
         self.automaton.is_none()
     }
 
+    /// Whether `raw` is one of the values this redactor removes, as it was given.
+    pub(crate) fn covers(&self, raw: &str) -> bool {
+        self.entries.iter().any(|(pattern, _)| pattern == raw)
+    }
+
     pub fn max_pattern_len(&self) -> usize {
         self.max_pattern_len
     }

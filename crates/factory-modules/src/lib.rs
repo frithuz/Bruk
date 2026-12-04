@@ -63,6 +63,8 @@
 //!
 //! [`MINIMAL_ENV_VARS`]: factory_module_api::services::MINIMAL_ENV_VARS
 
+#[cfg(test)]
+mod app_secrets_tests;
 mod approval;
 pub mod bruk_mcp;
 mod builtin;
@@ -127,7 +129,7 @@ pub use error::{HostError, open_timed_out_message};
 pub use host::{AgentInfo, ModuleFailure, ModuleHost, ModuleHostConfig, ModuleInfo};
 pub use issues::IssueSourceInfo;
 pub use notification::{NotificationSink, SetupItem};
-pub use process::{INTERNAL_ENV_PREFIXES, INTERNAL_ENV_VARS};
+pub use process::{INTERNAL_ENV_PREFIXES, INTERNAL_ENV_VARS, internal_credentials_redactor};
 pub use routing::{AgentModules, NoHost, sandbox_mode};
 pub use secrets::PickedSecrets;
 pub use session::{
