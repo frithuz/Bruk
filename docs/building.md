@@ -33,6 +33,12 @@ tests, and in anything a test starts, never reads your global or system git conf
 needs a git setting sets it in its own repository. Headless tests don't start the system logger;
 run from a terminal with `RUST_LOG` set, the app also echoes matching log records to stderr.
 
+Workflow steps, chats and app flows are also tested end to end against Bruk's own agent module
+crates, loaded into a real module host with the fake ACP agent standing in for the agents they
+install: `factory_modules::testing`, behind `factory-modules`' `testing` feature, which the
+runner's, chats' and app's tests turn on. There every agent runs in every sandbox mode, as a step
+and as a chat turn, so a change to a module or to the host's policy shows in each agent's results.
+
 ## Commits and releases
 
 A commit can carry a `Version-Bump` trailer (`Major`, `Minor` or `Patch`) with one or more

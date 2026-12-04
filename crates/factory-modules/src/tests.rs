@@ -1974,112 +1974,26 @@ fn costs_the_agent_reports_are_kept_as_they_are() {
     assert!(!billed.cost_is_estimate);
 }
 
-/// Where an installed Codex adapter's entry point is.
-const CODEX_ENTRY: &str = "node_modules/@agentclientprotocol/codex-acp/dist/index.js";
-
-/// The Codex module's own agent, adapter and all, with the fake ACP agent standing in for the
-/// Codex it installs and starts.
-struct RealCodex {
-    agent: factory_module_codex::CodexAgent,
-    fake: factory_acp::testing::FakeAcpAgent,
-}
-
-impl AgentProvider for RealCodex {
-    fn descriptor(&self) -> AgentDescriptor {
-        self.agent.descriptor()
-    }
-
-    fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
-        Ok(AgentStatus::new(
-            InstallStatus::installed("2.12.1"),
-            AuthStatus::signed_in(),
-        ))
-    }
-
-    fn open_session(
-        &self,
-        ctx: &ModuleContext,
-        request: SessionStartRequest,
-        callbacks: Arc<dyn AgentSessionCallbacks>,
-        cancel: &CancelToken,
-    ) -> Result<Arc<dyn AgentSession>, AgentError> {
-        let ctx = ModuleContext::new(
-            ctx.module_id().clone(),
-            ctx.host().clone(),
-            self.fake.services(ctx.services().clone()),
-        );
-        self.agent.open_session(&ctx, request, callbacks, cancel)
-    }
-}
-
-struct RealCodexModule(Arc<RealCodex>);
-
-impl Module for RealCodexModule {
-    fn manifest(&self) -> ModuleManifest {
-        factory_module_codex::CodexModule::new().manifest()
-    }
-
-    /// Installs Codex and Bruk's Node.js, as the settings page would.
-    fn init(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
-        use factory_acp::{
-            install::{InstalledVersion, VersionStore},
-            toolchain::{Tool, Toolchain},
-        };
-        let install = |store: &VersionStore, version: &str, command: &str| {
-            let staged = store.stage(ctx, version)?;
-            let file = staged.path().join(command);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, "").unwrap();
-            store
-                .commit(ctx, staged, InstalledVersion::new(version, command))
-                .map(drop)
-        };
-        install(&VersionStore::new(), "2.12.1", CODEX_ENTRY)?;
-        install(Toolchain::new().store(Tool::Node), "26.13.1", "bin/node")
-    }
-
-    fn agent_providers(&self) -> Vec<Arc<dyn AgentProvider>> {
-        vec![Arc::clone(&self.0) as Arc<dyn AgentProvider>]
-    }
-}
-
 #[test]
 fn a_codex_turn_counts_each_token_once_and_no_cost_through_the_codex_adapter() {
-    use factory_acp::testing::{FakeAcpAgent, FakeTurnEnd};
+    use factory_acp::testing::FakeTurnEnd;
 
-    let select = |id: &str, current: &str, values: &[&str]| {
-        json!({
-            "id": id, "name": id, "category": id, "type": "select", "currentValue": current,
-            "options": values.iter().map(|value| json!({ "value": value, "name": value })).collect::<Vec<_>>(),
-        })
-    };
-    let fake = FakeAcpAgent::new()
-        .with_config_options(json!([
-            select(
-                "mode",
-                "agent",
-                &["read-only", "workspace-write", "agent", "agent-full-access"]
-            ),
-            select("model", "gpt-6.2-sol", &["gpt-6.2-sol"]),
-        ]))
-        .on_prompt(|_| {
-            // Input without the cached tokens and reasoning inside the output, as Codex counts
-            // them, and no cost. As many cached as reasoning tokens: only knowing how Codex
-            // counts its input tells the 200 cached tokens apart from the input.
-            FakeTurnEnd::end_turn().with_usage(json!({
-                "totalTokens": 1100, "inputTokens": 600, "cachedReadTokens": 200,
-                "outputTokens": 300, "thoughtTokens": 200,
-            }))
-        });
-    let home = tempfile::tempdir().unwrap();
-    let codex = Arc::new(RealCodex {
-        // Never the user's own login.
-        agent: factory_module_codex::CodexAgent::new().with_user_auth_files([]),
-        fake,
+    use crate::testing::{BuiltinAgent, ModuleUnderTest};
+
+    let fake = BuiltinAgent::Codex.fake().on_prompt(|_| {
+        // Input without the cached tokens and reasoning inside the output, as Codex counts
+        // them, and no cost. As many cached as reasoning tokens: only knowing how Codex
+        // counts its input tells the 200 cached tokens apart from the input.
+        FakeTurnEnd::end_turn().with_usage(json!({
+            "totalTokens": 1100, "inputTokens": 600, "cachedReadTokens": 200,
+            "outputTokens": 300, "thoughtTokens": 200,
+        }))
     });
+    let codex = ModuleUnderTest::new(BuiltinAgent::Codex, fake);
+    let home = tempfile::tempdir().unwrap();
     let host = ModuleHost::start(
         ModuleHostConfig::new(home.path().join("modules")),
-        vec![Arc::new(RealCodexModule(codex))],
+        vec![codex.module()],
     );
     assert!(host.failures().is_empty(), "{:?}", host.failures());
     let workspace = home.path().join("work");
@@ -2112,10 +2026,11 @@ fn a_codex_turn_counts_each_token_once_and_no_cost_through_the_codex_adapter() {
         ),
         (600, 200, 100, 200)
     );
-    assert_eq!(usage.model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(usage.model.as_deref(), Some("gpt-5.5"));
     // Codex reports no cost, and Bruk works none out: the tokens are all there is.
     assert_eq!(usage.cost_micros, None);
     assert!(!usage.cost_is_estimate);
+    assert_eq!(codex.starts().len(), 1);
     host.shutdown();
 }
 

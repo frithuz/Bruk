@@ -59,6 +59,12 @@ impl CodexAgent {
         self
     }
 
+    /// What installs Codex's adapter, and Bruk's Node.js that runs it: its version stores, for
+    /// tests that put an install in place as the settings page would.
+    pub fn installer(&self) -> &NpmAgentInstaller {
+        &self.installer
+    }
+
     /// The user's login to link into `home` now ([`login::find_user_auth_file`]).
     fn user_auth_file(&self, home: &LockedHome) -> Option<PathBuf> {
         login::find_user_auth_file(&self.user_auth_files, &home.path)

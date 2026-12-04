@@ -106,6 +106,8 @@ mod storage;
 pub mod subagents;
 #[cfg(test)]
 mod subagents_tests;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 #[cfg(test)]
 mod tests;
 mod views;

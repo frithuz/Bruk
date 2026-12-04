@@ -1,0 +1,888 @@
+//! Bruk's own agent modules in chats end to end (BRUK-74): each chat turn runs through the module
+//! crate of Claude, Codex or Antigravity itself, adapter and all, loaded into a real module host,
+//! with the fake ACP agent standing in for the agent the module installs
+//! ([`factory_modules::testing`]). Each agent in each sandbox mode: the mode its session runs in
+//! and how its permission requests are answered, the read-only copy Antigravity works in,
+//! attachments, messages sent mid-turn (steering Claude and Codex, queued for Antigravity), Stop,
+//! quitting mid-turn, reopening a chat with its model, effort and mode, an MCP server that fails
+//! to start, subagents, a turn that changes the agent's settings, an agent found signed out, and
+//! the tokens and cost a turn reports.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use factory_acp::{
+    sandbox::{antigravity, claude::ClaudeSandbox, codex},
+    testing::{FakeAcpAgent, FakeTurn, FakeTurnEnd},
+};
+use factory_chat::{
+    ChatAttachment, ChatAttachmentUpload, ChatEvent, ChatSessionStatus, ChatTurnControl,
+    ChatTurnRequest, UsageCount, spawn_chat_turn,
+};
+use factory_config::SandboxNetworkPolicy;
+use factory_module_api::agent::{SandboxMode, ToolPolicy};
+use factory_modules::{
+    AgentModules, McpRelay, ModuleHost, ModuleHostConfig, ModuleHostSlot, SubagentSettings,
+    testing::{BuiltinAgent, ModuleUnderTest},
+};
+use factory_types::ProjectSandboxMode;
+use factory_workflows::definitions::{BRUK_CONFIG_DIR, BrukCatalog};
+use serde_json::{Value, json};
+
+const RELAY: &str = env!("CARGO_BIN_EXE_chat-mcp-relay");
+
+const MODES: [ProjectSandboxMode; 3] = [
+    ProjectSandboxMode::ReadOnly,
+    ProjectSandboxMode::WorkspaceWrite,
+    ProjectSandboxMode::FullAccess,
+];
+
+const PROMPT: &str = "Look into it.";
+
+/// What a turn uses.
+const TOKENS: u64 = 1050;
+
+fn usage() -> Value {
+    json!({ "inputTokens": 1000, "outputTokens": 50, "totalTokens": TOKENS })
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+/// The chats' agents: Lead, which declares Helper, a read-only subagent, and Lister, which names
+/// the project's `docs` server.
+const AGENT_FILES: [(&str, &str); 3] = [
+    (
+        "lead",
+        "---\nname: Lead\ndescription: Leads.\nsubagents: [helper]\n---\nYou lead.\n",
+    ),
+    (
+        "helper",
+        "---\nname: Helper\ndescription: Helps.\nsandbox: read_only\n---\nYou help.\n",
+    ),
+    (
+        "lister",
+        "---\nname: Lister\ndescription: Lists.\nmcp: [docs]\n---\nYou list.\n",
+    ),
+];
+
+struct Fixture {
+    _home: tempfile::TempDir,
+    repo: PathBuf,
+    host: Arc<ModuleHost>,
+    module: ModuleUnderTest,
+}
+
+/// A repository with the agents of [`AGENT_FILES`] and a project MCP file with `docs`, and a host
+/// with `agent`'s module starting `fake`.
+fn fixture(agent: BuiltinAgent, fake: FakeAcpAgent) -> Fixture {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("repo");
+    let agents = repo.join(BRUK_CONFIG_DIR).join("agents");
+    fs::create_dir_all(&agents).unwrap();
+    for (id, text) in AGENT_FILES {
+        fs::write(agents.join(format!("{id}.md")), text).unwrap();
+    }
+    fs::create_dir_all(repo.join(".agents")).unwrap();
+    fs::write(
+        repo.join(".agents").join("mcp_config.json"),
+        r#"{ "mcpServers": { "docs": { "command": "docs-mcp" } } }"#,
+    )
+    .unwrap();
+    fs::write(repo.join("README.md"), "# Repo\n").unwrap();
+    git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "init"]);
+    let module = ModuleUnderTest::new(agent, fake);
+    let config = ModuleHostConfig::new(home.path().join("modules"))
+        .with_mcp_relay(McpRelay::new(RELAY, Vec::<String>::new()));
+    let host = ModuleHost::start(config, vec![module.module()]);
+    assert!(host.failures().is_empty(), "{:?}", host.failures());
+    Fixture {
+        _home: home,
+        repo,
+        host: Arc::new(host),
+        module,
+    }
+}
+
+impl Fixture {
+    fn agent(&self) -> BuiltinAgent {
+        self.module.agent()
+    }
+
+    fn fake(&self) -> &FakeAcpAgent {
+        self.module.fake()
+    }
+
+    /// A chat turn with no Bruk agent of its own in the project's checkout, in `sandbox`.
+    fn request(&self, sandbox: ProjectSandboxMode) -> ChatTurnRequest {
+        let provider = self.agent().provider_id();
+        ChatTurnRequest {
+            session_id: "chat-modules".to_owned(),
+            project_id: 7,
+            provider: provider.clone(),
+            agent: None,
+            model: None,
+            reasoning_effort: None,
+            sandbox,
+            resume_session_id: None,
+            resume_via_module: false,
+            prompt: PROMPT.to_owned(),
+            attachments: Vec::new(),
+            working_dir: self.repo.clone(),
+            worktree: None,
+            runtime_dir: self
+                .repo
+                .parent()
+                .unwrap()
+                .join("chats")
+                .join("chat-modules"),
+            catalog: BrukCatalog::load_for_project(&self.repo),
+            project_model_override: None,
+            project_env: BTreeMap::new(),
+            secret_resolver: None,
+            secrets_cache: None,
+            agent_modules: AgentModules::new(
+                ModuleHostSlot::running(Arc::clone(&self.host)),
+                [provider],
+            ),
+            mcp_left_out: Vec::new(),
+            sandbox_network: SandboxNetworkPolicy::default(),
+            subagents: SubagentSettings::default(),
+            quiet_timeout: None,
+        }
+    }
+}
+
+/// Collects a chat turn's events until it finishes, calling `on_event` with each as it arrives,
+/// and returns its control too.
+fn turn_with(
+    req: ChatTurnRequest,
+    mut on_event: impl FnMut(&ChatTurnControl, &ChatEvent),
+) -> (ChatTurnControl, Vec<ChatEvent>) {
+    let (control, rx) = spawn_chat_turn(req);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut events = Vec::new();
+    loop {
+        let event = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(event) => event,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                control.stop();
+                panic!("the turn didn't finish within 60s: {events:#?}");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        on_event(&control, &event);
+        let done = matches!(event, ChatEvent::TurnFinished { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    (control, events)
+}
+
+fn turn(req: ChatTurnRequest) -> Vec<ChatEvent> {
+    turn_with(req, |_, _| {}).1
+}
+
+fn finished(events: &[ChatEvent]) -> (ChatSessionStatus, Option<String>) {
+    events
+        .iter()
+        .find_map(|event| match event {
+            ChatEvent::TurnFinished { status, error } => Some((*status, error.clone())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the turn didn't finish: {events:#?}"))
+}
+
+/// The agent's whole reply: its finished blocks.
+fn reply(events: &[ChatEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ChatEvent::AssistantMessage { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn notices(events: &[ChatEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ChatEvent::Notice { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The turn's tokens and cost, as its usage events add them up.
+fn turn_usage(events: &[ChatEvent]) -> (u64, u64, bool) {
+    let mut tokens = 0;
+    let mut cost = 0;
+    let mut unreported = false;
+    for event in events {
+        if let ChatEvent::Usage {
+            tokens: UsageCount::Turn(used),
+            cost_micros,
+            cost_unreported,
+            ..
+        } = event
+        {
+            tokens += used;
+            if let UsageCount::Turn(spent) = cost_micros {
+                cost += spent;
+            }
+            unreported |= cost_unreported;
+        }
+    }
+    (tokens, cost, unreported)
+}
+
+/// The agent's session id, as the turn reported it.
+fn provider_session(events: &[ChatEvent]) -> String {
+    events
+        .iter()
+        .find_map(|event| match event {
+            ChatEvent::ProviderSessionStarted { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no session: {events:#?}"))
+}
+
+fn agent_mode(agent: BuiltinAgent, mode: SandboxMode, lists: &ToolPolicy) -> &'static str {
+    match agent {
+        BuiltinAgent::Claude => ClaudeSandbox::new(true).session_mode(mode, lists),
+        BuiltinAgent::Codex => codex::session_mode(mode),
+        BuiltinAgent::Antigravity => antigravity::session_mode(mode),
+    }
+}
+
+fn ask(turn: &FakeTurn, call: Value) -> String {
+    turn.request_permission(
+        call,
+        json!([
+            { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+            { "optionId": "reject", "name": "Reject", "kind": "reject_once" },
+        ]),
+    )
+    .unwrap_or_else(|| "-".to_owned())
+}
+
+/// Asks to edit `path` as `agent` does.
+fn ask_edit(agent: BuiltinAgent, turn: &FakeTurn, id: &str, path: &Path) -> String {
+    let path = path.display().to_string();
+    let mut call = json!({
+        "toolCallId": id, "title": format!("Edit {path}"), "kind": "edit",
+        "locations": [{ "path": path }],
+    });
+    if agent == BuiltinAgent::Claude {
+        call["rawInput"] = json!({ "file_path": path, "old_string": "a", "new_string": "b" });
+        call["_meta"] = json!({ "claudeCode": { "toolName": "Edit" } });
+    }
+    ask(turn, call)
+}
+
+/// Asks to run a command outside the agent's sandbox as `agent` does.
+fn ask_command(agent: BuiltinAgent, turn: &FakeTurn, id: &str, command: &str) -> String {
+    let mut call = json!({
+        "toolCallId": id, "title": command, "kind": "execute",
+        "rawInput": { "command": command },
+    });
+    if agent == BuiltinAgent::Claude {
+        call["rawInput"]["dangerouslyDisableSandbox"] = json!(true);
+        call["_meta"] = json!({ "claudeCode": { "toolName": "Bash" } });
+    }
+    ask(turn, call)
+}
+
+fn report_cost(agent: BuiltinAgent, turn: &FakeTurn) {
+    if agent == BuiltinAgent::Claude {
+        turn.add_cost(0.025, 1_000, 200_000);
+    } else {
+        turn.context(1_000, 200_000);
+    }
+}
+
+fn wait_until(done: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+// ---- Modes and policy ------------------------------------------------------------------------
+
+/// Every agent in every sandbox mode answers a chat turn in the agent's own mode for it, with what
+/// it asks answered as the mode says, and read-only Antigravity in a throwaway copy, so what it
+/// writes never reaches the checkout. The turn counts its tokens and the cost Claude reports, and
+/// says the others reported none.
+#[test]
+fn each_agent_answers_a_chat_turn_in_each_sandbox_mode_through_its_module() {
+    for agent in BuiltinAgent::ALL {
+        let worked_in: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let fake = agent.fake().on_prompt({
+            let worked_in = Arc::clone(&worked_in);
+            move |turn| {
+                let cwd = turn.cwd().expect("the session has a working directory");
+                lock(&worked_in).push(cwd.clone());
+                if agent == BuiltinAgent::Antigravity {
+                    fs::write(cwd.join("unasked.txt"), "written without asking\n").unwrap();
+                }
+                let inside = ask_edit(agent, turn, "e1", &cwd.join("src/main.rs"));
+                let outside = ask_edit(agent, turn, "e2", Path::new("/etc/hosts"));
+                let command = ask_command(agent, turn, "c1", "curl https://example.com");
+                report_cost(agent, turn);
+                turn.message(&format!(
+                    "inside={inside} outside={outside} command={command}"
+                ));
+                FakeTurnEnd::end_turn().with_usage(usage())
+            }
+        });
+        let f = fixture(agent, fake);
+        for mode in MODES {
+            let events = turn(f.request(mode));
+            let (status, error) = finished(&events);
+            assert_eq!(
+                status,
+                ChatSessionStatus::Idle,
+                "{agent} {mode:?} {error:?} {:#?}",
+                notices(&events)
+            );
+            let session = provider_session(&events);
+            let expected_mode = agent_mode(
+                agent,
+                factory_modules::sandbox_mode(mode),
+                &ToolPolicy::default(),
+            );
+            assert_eq!(
+                f.fake().session_option(&session, "mode"),
+                Some(json!(expected_mode)),
+                "{agent} {mode:?}"
+            );
+            let expected = match mode {
+                ProjectSandboxMode::ReadOnly => "inside=reject outside=reject command=reject",
+                ProjectSandboxMode::WorkspaceWrite => "inside=allow outside=reject command=reject",
+                ProjectSandboxMode::FullAccess => "inside=allow outside=allow command=allow",
+            };
+            assert_eq!(reply(&events), expected, "{agent} {mode:?}");
+            let refused = notices(&events)
+                .iter()
+                .filter(|notice| notice.starts_with("Bruk refused"))
+                .count();
+            assert_eq!(
+                refused,
+                expected.matches("=reject").count(),
+                "{agent} {mode:?} {:#?}",
+                notices(&events)
+            );
+            let (tokens, cost, unreported) = turn_usage(&events);
+            assert_eq!(tokens, TOKENS, "{agent} {mode:?}");
+            if agent == BuiltinAgent::Claude {
+                assert_eq!((cost, unreported), (25_000, false), "{agent} {mode:?}");
+            } else {
+                assert_eq!((cost, unreported), (0, true), "{agent} {mode:?}");
+            }
+            let cwd = lock(&worked_in).last().cloned().unwrap();
+            let in_copy =
+                agent == BuiltinAgent::Antigravity && mode == ProjectSandboxMode::ReadOnly;
+            assert_eq!(
+                cwd.canonicalize().ok() != f.repo.canonicalize().ok(),
+                in_copy,
+                "{agent} {mode:?}: {}",
+                cwd.display()
+            );
+            if in_copy {
+                assert!(!f.repo.join("unasked.txt").exists(), "{agent}");
+                assert!(wait_until(|| !cwd.exists()), "{agent}: the copy is gone");
+            } else if agent == BuiltinAgent::Antigravity {
+                fs::remove_file(f.repo.join("unasked.txt")).unwrap();
+            }
+        }
+    }
+}
+
+// ---- Attachments -----------------------------------------------------------------------------
+
+/// A chat's attachments reach each agent in its prompt: an image as an image, and a text file's
+/// contents embedded, since all three take both.
+#[test]
+fn attachments_reach_each_agent_in_its_prompt() {
+    for agent in BuiltinAgent::ALL {
+        let f = fixture(
+            agent,
+            agent.fake().on_prompt(|turn| {
+                turn.message("I see them.");
+                FakeTurnEnd::end_turn().with_usage(usage())
+            }),
+        );
+        let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
+        let sources = f.repo.parent().unwrap().join("downloads");
+        fs::create_dir_all(&sources).unwrap();
+        let attach = |name: &str, mime: &str, bytes: &[u8]| {
+            let source = sources.join(name);
+            fs::write(&source, bytes).unwrap();
+            ChatAttachmentUpload {
+                source,
+                attachment: ChatAttachment {
+                    name: name.to_owned(),
+                    path: req.runtime_dir.join("attachments").join(name),
+                    mime_type: mime.to_owned(),
+                    size_bytes: bytes.len() as u64,
+                },
+            }
+        };
+        let image = attach("shot.png", "image/png", b"\x89PNG fake");
+        let log = attach("build.log", "text/plain", b"error: nope\n");
+        req.attachments = vec![image, log];
+        let events = turn(req);
+        let (status, error) = finished(&events);
+        assert_eq!(status, ChatSessionStatus::Idle, "{agent} {error:?}");
+        let prompt = f.fake().received("session/prompt").pop().unwrap()["prompt"].clone();
+        let blocks = prompt.as_array().unwrap();
+        assert!(
+            blocks
+                .iter()
+                .any(|block| block["type"] == "image" && block["mimeType"] == "image/png"),
+            "{agent} {prompt}"
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|block| block["type"] == "resource"
+                    && block["resource"]["text"] == "error: nope\n"),
+            "{agent} {prompt}"
+        );
+    }
+}
+
+// ---- Messages mid-turn and Stop --------------------------------------------------------------
+
+/// A message sent while a turn runs steers Claude's and Codex's turn, which carries on with it;
+/// Antigravity can't be steered, so the message waits for the next turn.
+#[test]
+fn a_message_mid_turn_steers_claude_and_codex_and_waits_for_antigravity() {
+    for agent in BuiltinAgent::ALL {
+        let steerable = agent != BuiltinAgent::Antigravity;
+        let pushed = Arc::new(AtomicBool::new(false));
+        let fake = agent.fake().on_prompt({
+            let pushed = Arc::clone(&pushed);
+            move |turn| {
+                turn.message("Working on it.");
+                if steerable {
+                    let steered = turn
+                        .wait_for_steering(Duration::from_secs(20))
+                        .unwrap_or_default();
+                    turn.message(&format!(" Also: {steered}"));
+                } else {
+                    wait_until(|| pushed.load(Ordering::SeqCst));
+                }
+                FakeTurnEnd::end_turn().with_usage(usage())
+            }
+        });
+        let f = fixture(agent, fake);
+        let (control, events) = turn_with(
+            f.request(ProjectSandboxMode::WorkspaceWrite),
+            |control, event| {
+                if matches!(event, ChatEvent::ProviderSessionStarted { .. })
+                    && !pushed.load(Ordering::SeqCst)
+                {
+                    assert!(control.push_message("check the tests too"));
+                    pushed.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        let (status, error) = finished(&events);
+        assert_eq!(status, ChatSessionStatus::Idle, "{agent} {error:?}");
+        let steered = events.iter().any(
+            |event| matches!(event, ChatEvent::Steered { text } if text == "check the tests too"),
+        );
+        assert_eq!(steered, steerable, "{agent} {events:#?}");
+        if steerable {
+            assert!(
+                reply(&events).contains("Also: check the tests too"),
+                "{agent}"
+            );
+            assert!(control.take_messages().is_empty(), "{agent}");
+        } else {
+            assert_eq!(control.take_messages(), ["check the tests too"]);
+        }
+        assert_eq!(f.fake().received("session/prompt").len(), 1, "{agent}");
+    }
+}
+
+/// Stop ends each agent's chat turn through its module: its turn is cancelled.
+#[test]
+fn stop_ends_each_agents_chat_turn() {
+    for agent in BuiltinAgent::ALL {
+        let started = Arc::new(AtomicBool::new(false));
+        let fake = agent.fake().on_prompt({
+            let started = Arc::clone(&started);
+            move |turn| {
+                turn.message("Thinking hard.");
+                started.store(true, Ordering::SeqCst);
+                turn.wait_for_cancel(Duration::from_secs(20));
+                FakeTurnEnd::cancelled().with_usage(usage())
+            }
+        });
+        let f = fixture(agent, fake);
+        let begun = Instant::now();
+        let (_, events) = turn_with(
+            f.request(ProjectSandboxMode::WorkspaceWrite),
+            |control, event| {
+                if matches!(event, ChatEvent::TurnStarted) {
+                    let control = control.clone();
+                    let started = Arc::clone(&started);
+                    thread::spawn(move || {
+                        if wait_until(|| started.load(Ordering::SeqCst)) {
+                            control.stop();
+                        }
+                    });
+                }
+            },
+        );
+        let (status, _) = finished(&events);
+        assert_ne!(status, ChatSessionStatus::Running, "{agent}");
+        assert!(begun.elapsed() < Duration::from_secs(10), "{agent}");
+        assert_eq!(f.fake().received("session/cancel").len(), 1, "{agent}");
+    }
+}
+
+/// Quitting mid-turn, as Bruk does (every turn asked to stop, then every session closed), ends
+/// each agent's chat turn, and closes its session where the agent can close one.
+#[test]
+fn quitting_mid_turn_ends_each_agents_chat_session() {
+    for agent in BuiltinAgent::ALL {
+        let started = Arc::new(AtomicBool::new(false));
+        let session: Arc<Mutex<String>> = Arc::default();
+        let fake = agent.fake().on_prompt({
+            let started = Arc::clone(&started);
+            let session = Arc::clone(&session);
+            move |turn| {
+                *lock(&session) = turn.session_id().to_owned();
+                turn.message("Thinking hard.");
+                started.store(true, Ordering::SeqCst);
+                turn.wait_for_cancel(Duration::from_secs(20));
+                FakeTurnEnd::cancelled().with_usage(usage())
+            }
+        });
+        let f = fixture(agent, fake);
+        let host = Arc::clone(&f.host);
+        let (_, events) = turn_with(f.request(ProjectSandboxMode::WorkspaceWrite), |_, event| {
+            if matches!(event, ChatEvent::TurnStarted) {
+                let host = Arc::clone(&host);
+                let started = Arc::clone(&started);
+                thread::spawn(move || {
+                    if wait_until(|| started.load(Ordering::SeqCst)) {
+                        host.cancel_all_sessions();
+                        host.shutdown();
+                    }
+                });
+            }
+        });
+        let (status, _) = finished(&events);
+        assert_ne!(status, ChatSessionStatus::Idle, "{agent}");
+        let session = lock(&session).clone();
+        assert!(
+            f.fake()
+                .received("session/cancel")
+                .iter()
+                .any(|params| params["sessionId"] == session),
+            "{agent}"
+        );
+        // Antigravity can't close a session (`antigravity-acp` 1.5.2 offers no `session/close`):
+        // its server is stopped instead.
+        let closed = f
+            .fake()
+            .received("session/close")
+            .iter()
+            .any(|params| params["sessionId"] == session);
+        assert_eq!(closed, agent != BuiltinAgent::Antigravity, "{agent}");
+    }
+}
+
+// ---- Reopening -------------------------------------------------------------------------------
+
+/// A chat's next turn reopens the agent's session rather than opening a new one, and puts its
+/// model, effort and mode back, whatever the agent reopened it in.
+#[test]
+fn a_reopened_chat_keeps_its_model_effort_and_mode_on_each_agent() {
+    for agent in BuiltinAgent::ALL {
+        let f = fixture(
+            agent,
+            agent.fake().on_prompt(|turn| {
+                turn.message("Done.");
+                FakeTurnEnd::end_turn().with_usage(usage())
+            }),
+        );
+        let (model_id, models) = agent.models();
+        let (effort_id, efforts) = agent.efforts();
+        let mut req = f.request(ProjectSandboxMode::ReadOnly);
+        req.model = Some(models[1].to_owned());
+        req.reasoning_effort = Some(efforts[2].to_owned());
+        let events = turn(req.clone());
+        assert_eq!(finished(&events).0, ChatSessionStatus::Idle, "{agent}");
+        let session = provider_session(&events);
+
+        req.resume_session_id = Some(session.clone());
+        req.resume_via_module = true;
+        req.prompt = "And again.".to_owned();
+        let events = turn(req);
+        let (status, error) = finished(&events);
+        assert_eq!(status, ChatSessionStatus::Idle, "{agent} {error:?}");
+        assert_eq!(f.fake().received("session/new").len(), 1, "{agent}");
+        let reopened =
+            f.fake().received("session/resume").len() + f.fake().received("session/load").len();
+        assert_eq!(reopened, 1, "{agent}");
+        assert_eq!(
+            f.fake().received("session/prompt").last().unwrap()["sessionId"],
+            json!(session),
+            "{agent}"
+        );
+        assert_eq!(
+            f.fake().session_option(&session, model_id),
+            Some(json!(models[1])),
+            "{agent}"
+        );
+        assert_eq!(
+            f.fake().session_option(&session, effort_id),
+            Some(json!(efforts[2])),
+            "{agent}"
+        );
+        assert_eq!(
+            f.fake().session_option(&session, "mode"),
+            Some(json!(agent_mode(
+                agent,
+                SandboxMode::ReadOnly,
+                &ToolPolicy::default()
+            ))),
+            "{agent}"
+        );
+    }
+}
+
+// ---- MCP servers ------------------------------------------------------------------------------
+
+/// How `agent` tells Bruk the project's `docs` server failed to start, on a session's first
+/// turn: Claude with a notice, Codex with a failed `mcp__docs__startup` tool call, and Antigravity
+/// with a reply of its own, its turn ending as usual. Returns whether the turn waits to be stopped.
+fn report_docs_failed(agent: BuiltinAgent, turn: &mut FakeTurn) -> bool {
+    match agent {
+        BuiltinAgent::Claude => {
+            turn.notice("warning", "MCP server \"docs\" failed to start");
+            true
+        }
+        BuiltinAgent::Codex => {
+            turn.update(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "mcp_startup.docs",
+                "title": "mcp__docs__startup", "status": "failed",
+                "content": [{ "type": "content",
+                    "content": { "type": "text", "text": "The docs server timed out" } }],
+            }));
+            true
+        }
+        BuiltinAgent::Antigravity => {
+            turn.message(
+                "The MCP server 'docs' failed to initialize: docs_mcp: connection closed: calling \"initialize\": EOF. Fix the MCP server, or remove it from your configuration and start a new session, to continue.",
+            );
+            false
+        }
+    }
+}
+
+/// A server the chat's agent names that each agent says failed to start stops the chat's turn,
+/// naming it, and the next turn started without it (Start Without It) gets an answer.
+#[test]
+fn a_server_that_fails_to_start_fails_each_agents_turn_until_its_left_out() {
+    for agent in BuiltinAgent::ALL {
+        let turns = Arc::new(AtomicU32::new(0));
+        let fake = agent.fake().on_prompt({
+            let turns = Arc::clone(&turns);
+            move |turn| {
+                if turns.fetch_add(1, Ordering::SeqCst) == 0 {
+                    if report_docs_failed(agent, turn) {
+                        turn.wait_for_cancel(Duration::from_secs(10));
+                        return FakeTurnEnd::cancelled();
+                    }
+                    return FakeTurnEnd::end_turn();
+                }
+                turn.message("Answered without docs.");
+                FakeTurnEnd::end_turn().with_usage(usage())
+            }
+        });
+        let f = fixture(agent, fake);
+        let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
+        req.agent = Some("lister".to_owned());
+        let begun = Instant::now();
+        let events = turn(req.clone());
+        let (status, _) = finished(&events);
+        assert_eq!(status, ChatSessionStatus::Failed, "{agent} {events:#?}");
+        assert!(
+            begun.elapsed() < Duration::from_secs(5),
+            "{agent}: stopped at once"
+        );
+        let failed: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                ChatEvent::McpServerFailed(problem) => problem.server.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed, ["docs"], "{agent} {events:#?}");
+
+        req.mcp_left_out = vec!["docs".to_owned()];
+        let events = turn(req);
+        let (status, error) = finished(&events);
+        assert_eq!(status, ChatSessionStatus::Idle, "{agent} {error:?}");
+        assert!(reply(&events).contains("Answered without docs."), "{agent}");
+        let servers: Vec<Vec<String>> = f
+            .module
+            .starts()
+            .iter()
+            .map(|start| start.mcp_servers.iter().map(|s| s.name.clone()).collect())
+            .collect();
+        assert_eq!(servers.first(), Some(&vec!["docs".to_owned()]), "{agent}");
+        assert_eq!(servers.last(), Some(&Vec::new()), "{agent}");
+    }
+}
+
+// ---- Subagents, settings changes and sign-outs -------------------------------------------------
+
+fn text_of(answer: &Value) -> String {
+    answer["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Each agent's chat hands work to its subagent through Bruk's own MCP server and gets its report
+/// (BRUK-112), the subagent read-only in a session of its own.
+#[test]
+fn each_agents_chat_hands_work_to_its_subagent() {
+    for agent in BuiltinAgent::ALL {
+        let fake = agent.fake().starting_mcp_servers().on_prompt(|turn| {
+            if turn.prompt_text() != PROMPT {
+                turn.message(&format!("done: {}", turn.prompt_text()));
+                return FakeTurnEnd::end_turn().with_usage(usage());
+            }
+            let server = turn.mcp_server("bruk").expect("the chat has Bruk's server");
+            let started =
+                text_of(&server.call("delegate_to_helper", json!({ "task": "Count the files." })));
+            let id = started.split('`').nth(1).unwrap_or_default().to_owned();
+            let report = text_of(&server.call("wait_for_subagents", json!({ "ids": [id] })));
+            turn.message(&report);
+            FakeTurnEnd::end_turn().with_usage(usage())
+        });
+        let f = fixture(agent, fake);
+        let mut req = f.request(ProjectSandboxMode::WorkspaceWrite);
+        req.agent = Some("lead".to_owned());
+        let events = turn(req);
+        let (status, error) = finished(&events);
+        assert_eq!(status, ChatSessionStatus::Idle, "{agent} {error:?}");
+        let reply = reply(&events);
+        assert!(
+            reply
+                .contains("## Report from `helper-1` (Helper, finished)\n\ndone: Count the files."),
+            "{agent} {reply}"
+        );
+        let starts = f.module.starts();
+        let [chat, child] = starts.as_slice() else {
+            panic!("{agent}: {} sessions", starts.len());
+        };
+        assert!(chat.bruk_mcp_server.is_some(), "{agent}");
+        assert_eq!(child.sandbox_mode, SandboxMode::ReadOnly, "{agent}");
+        assert!(child.bruk_mcp_server.is_none(), "{agent}");
+        assert_eq!(turn_usage(&events).0, 2 * TOKENS, "{agent}");
+    }
+}
+
+/// A workspace-write turn that writes the agent's own settings in the checkout says so, so the
+/// chat's next turn waits for someone to keep or undo the change (BRUK-154).
+#[test]
+fn a_turn_that_changes_its_agents_settings_holds_the_chat_for_each_agent() {
+    for agent in BuiltinAgent::ALL {
+        let file = match agent {
+            BuiltinAgent::Claude => ".claude/settings.json",
+            BuiltinAgent::Codex => ".codex/config.toml",
+            BuiltinAgent::Antigravity => ".agents/hooks.json",
+        };
+        let fake = agent.fake().on_prompt(move |turn| {
+            let path = turn.cwd().unwrap().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "{}\n").unwrap();
+            turn.message("Changed my settings.");
+            FakeTurnEnd::end_turn().with_usage(usage())
+        });
+        let f = fixture(agent, fake);
+        let events = turn(f.request(ProjectSandboxMode::WorkspaceWrite));
+        let changed = events.iter().find_map(|event| match event {
+            ChatEvent::AgentSettingsChanged(change) => Some(change.clone()),
+            _ => None,
+        });
+        let change = changed.unwrap_or_else(|| panic!("{agent}: {events:#?}"));
+        assert_eq!(change.paths().collect::<Vec<_>>(), [file], "{agent}");
+    }
+}
+
+/// An agent found signed out, by the session's opening or by the turn, says so as each module
+/// reads ACP's auth error, so the chat freezes until it's signed in again (BRUK-117).
+#[test]
+fn a_chat_that_finds_its_agent_signed_out_says_so_for_each_agent() {
+    for agent in BuiltinAgent::ALL {
+        for at_open in [true, false] {
+            let fake = agent
+                .fake()
+                .requiring_auth()
+                .on_prompt(|_| FakeTurnEnd::failing(-32000, "Authentication required"));
+            fake.set_signed_in(!at_open);
+            let f = fixture(agent, fake);
+            let events = turn(f.request(ProjectSandboxMode::WorkspaceWrite));
+            let (status, _) = finished(&events);
+            assert_eq!(
+                status,
+                ChatSessionStatus::Failed,
+                "{agent} at_open={at_open}"
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, ChatEvent::AgentSignedOut)),
+                "{agent} at_open={at_open} {events:#?}"
+            );
+        }
+    }
+}

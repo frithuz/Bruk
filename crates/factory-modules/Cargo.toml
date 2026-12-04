@@ -8,6 +8,11 @@ description = "The module host: loads Bruk's built-in modules, gives them host s
 [lib]
 doctest = false
 
+[features]
+# `factory_modules::testing`: Bruk's own agent modules with the fake ACP agent standing in for the
+# agents they install, for the end-to-end tests of the runner, chats and the app.
+testing = ["dep:factory-acp"]
+
 # The relay to Bruk's own MCP server as an executable of its own, for tests that run agents through
 # it. The app starts its own binary in helper mode instead (`McpRelay::current_exe`).
 [[bin]]
@@ -19,6 +24,7 @@ doc = false
 [dependencies]
 base64.workspace = true
 dirs.workspace = true
+factory-acp = { workspace = true, optional = true }
 factory-config.workspace = true
 factory-module-api.workspace = true
 factory-module-claude.workspace = true

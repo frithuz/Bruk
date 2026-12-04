@@ -42,6 +42,9 @@ nsh-core.workspace = true
 [dev-dependencies]
 factory-core.workspace = true
 factory-flags = { workspace = true, features = ["test-override"] }
+# Bruk's own agent modules with the fake ACP agent in place of their agents, for the flows that run
+# through them (`tests/builtin_agent_flows.rs`).
+factory-modules = { workspace = true, features = ["testing"] }
 nsh-engine.workspace = true
 nsh-testing.workspace = true
 serde_json.workspace = true

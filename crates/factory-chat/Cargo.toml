@@ -31,4 +31,7 @@ thiserror.workspace = true
 [dev-dependencies]
 # The fake ACP agent and each agent's adapter parts, for the subagent tests.
 factory-acp.workspace = true
+# Bruk's own agent modules with the fake ACP agent in place of their agents, for the chat turns
+# that run through them (`tests/agent_modules.rs`).
+factory-modules = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
