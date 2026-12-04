@@ -2,10 +2,6 @@ id: review-pr
 name: Review a pull request
 description: Run an automated read-only review pass and summarize findings.
 draft: false
-triggers:
-  work_queue: false
-  ad_hoc: true
-  issue_labels: []
 inputs:
   prompt:
     type: string

@@ -161,10 +161,15 @@ pub struct HeldStep {
 /// What a run held before a step keeps, to go on from there or start again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldRunRecord {
-    /// What the run was started for: an issue's title, or the task as the person wrote it.
+    /// The run's title: its issue's title, or else its workflow's name.
     pub task: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue_number: Option<u32>,
+    /// The inputs the run was started with, as its steps read them. Empty for a run held
+    /// before Bruk kept them, which goes on with the inputs runs were given then, made from its
+    /// task and issue.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, String>,
     /// The workflow as the run started it, which it goes on with.
     pub workflow: WorkflowDef,
     /// The step the run stopped before.
@@ -377,6 +382,7 @@ nodes:
         let record = HeldRunRecord {
             task: "Fix it".to_owned(),
             issue_number: Some(7),
+            inputs: BTreeMap::from([("issue.number".to_owned(), "7".to_owned())]),
             workflow,
             before_step: HeldStep {
                 index: 1,

@@ -146,7 +146,7 @@ fn workflow_run_empty_state(run: &WorkflowRunViewData) -> impl IntoElement {
                 .text_color(palette::text_primary()),
         )
         .child(
-            text("Start an ad-hoc run or queue an issue to see live step output, diffs, and execution progress here.")
+            text("Run a workflow or queue an issue to see live step output, diffs, and execution progress here.")
                 .text_center()
                 .w(px(420.0))
                 .text_size(px(13.0))

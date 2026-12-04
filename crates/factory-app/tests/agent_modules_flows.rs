@@ -1686,7 +1686,7 @@ fn a_step_held_up_by_servers_starting_starts_without_each_one_chosen() {
     let mut app = start_with_claude(db_path);
     link_project(&mut app, "stalled-step", &repo_dir);
 
-    start_ad_hoc(&mut app, "look-it-up");
+    start_run(&mut app, "look-it-up");
     // Neither server reported in, so either may be holding it up.
     app.wait_for_within("id:wf-mcp-start-without-one", WAIT)
         .unwrap();
@@ -1738,7 +1738,7 @@ fn a_step_whose_session_didnt_open_tries_again() {
     let mut app = start_with_claude(db_path);
     link_project(&mut app, "open-timeout-step", &repo_dir);
 
-    start_ad_hoc(&mut app, "review-it");
+    start_run(&mut app, "review-it");
     app.wait_for_within("id:wf-open-try-again", WAIT).unwrap();
     assert!(app.screen().shows(
         "Claude didn't open the session within 60 s, and no MCP server was still starting. Try again, or stop the run."
@@ -3838,7 +3838,7 @@ fn a_chat_turn_that_finds_its_agent_signed_out_freezes_it_and_holds_back_its_wor
 
 /// Writes the workflow `id` to `repo_dir`: a shell step that prints "built", a gate when `gate`,
 /// Claude reviewing what the shell step printed (with `model`, when set), and a shell step after
-/// it.
+/// it. It takes an issue, which it doesn't need, so intake can run it for one.
 fn write_held_workflow(repo_dir: &Path, id: &str, gate: bool, model: Option<&str>) {
     let dir = repo_dir.join(".agents/bruk/workflows");
     std::fs::create_dir_all(&dir).unwrap();
@@ -3853,7 +3853,7 @@ fn write_held_workflow(repo_dir: &Path, id: &str, gate: bool, model: Option<&str
     std::fs::write(
         dir.join(format!("{id}.yaml")),
         format!(
-            "id: {id}\nname: {id}\ntriggers:\n  work_queue: true\n  ad_hoc: true\nnodes:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: echo built\n{gate}  - kind: agent_task\n    id: review\n    name: Review\n    provider: claude\n{model}    prompt: \"Review {{{{ steps.build.output }}}}\"\n  - kind: shell_command\n    id: after\n    name: After\n    command: echo after\n"
+            "id: {id}\nname: {id}\ninputs:\n  issue:\n    type: issue\nnodes:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: echo built\n{gate}  - kind: agent_task\n    id: review\n    name: Review\n    provider: claude\n{model}    prompt: \"Review {{{{ steps.build.output }}}}\"\n  - kind: shell_command\n    id: after\n    name: After\n    command: echo after\n"
         ),
     )
     .unwrap();
@@ -3872,7 +3872,7 @@ fn write_mcp_workflow(repo_dir: &Path, id: &str) {
     std::fs::write(
         dir.join(format!("{id}.yaml")),
         format!(
-            "id: {id}\nname: {id}\ntriggers:\n  ad_hoc: true\nnodes:\n  - kind: agent_task\n    id: look\n    name: Look\n    provider: claude\n    prompt: Look it up\n    mcp: [slow, stuck, ok]\n"
+            "id: {id}\nname: {id}\nnodes:\n  - kind: agent_task\n    id: look\n    name: Look\n    provider: claude\n    prompt: Look it up\n    mcp: [slow, stuck, ok]\n"
         ),
     )
     .unwrap();
@@ -3891,16 +3891,15 @@ fn link_project(app: &mut Headless, name: &str, repo_dir: &Path) {
         .unwrap();
 }
 
-/// Starts an ad-hoc run of the workflow `id` from the Workflows page, which opens the run view.
-fn start_ad_hoc(app: &mut Headless, id: &str) {
+/// Starts a run of the workflow `id` with Run… on the Workflows page, which opens the run view.
+fn start_run(app: &mut Headless, id: &str) {
     app.press("id:sidebar-workflows-1").unwrap();
     app.wait_for_within(&format!("id:wfo-row-{id}"), WAIT)
         .unwrap();
     app.press(&format!("id:wfo-row-{id}")).unwrap();
-    app.press("id:wfo-inspector-adhoc").unwrap();
-    app.wait_for("id:wfo-adhoc-input").unwrap();
-    app.type_text("id:wfo-adhoc-input", "Ship it").unwrap();
-    app.press("id:wfo-adhoc-start").unwrap();
+    app.press("id:wfo-inspector-run").unwrap();
+    app.wait_for("id:wfo-run-start").unwrap();
+    app.press("id:wfo-run-start").unwrap();
 }
 
 /// Waits until the run view shows its run held as `state` ("Frozen", "Needs sign-in"), saying
@@ -3940,7 +3939,7 @@ fn saved_run(db_path: &Path, number: u32) -> factory_storage::PersistedWorkflowR
 }
 
 /// A workflow with a step whose agent's module is turned off starts no run (BRUK-106): the
-/// Workflows page marks it Frozen, naming the step and what to fix, with Ad-hoc Run unavailable,
+/// Workflows page marks it Frozen, naming the step and what to fix, with Run… unavailable,
 /// and so does the workflow editor, and nothing runs or is saved. Once the module is back on, it
 /// runs.
 #[test]
@@ -3969,13 +3968,13 @@ fn a_workflow_whose_agents_module_is_off_starts_no_run_until_its_back_on() {
     );
     assert!(screen.matches("id:wfo-held-banner >> text:Frozen").unwrap());
     assert!(screen.matches("id:wfo-held-open-modules").unwrap());
-    assert!(!screen.enabled("id:wfo-inspector-adhoc").unwrap());
+    assert!(!screen.enabled("id:wfo-inspector-run").unwrap());
 
-    // The workflow editor says so too, and its Ad-hoc Run waits.
+    // The workflow editor says so too, and its Run… waits.
     app.press("id:wfo-inspector-edit").unwrap();
     app.wait_for_within("id:wfe-held-banner", WAIT).unwrap();
     assert!(app.screen().shows(frozen));
-    assert!(!app.screen().enabled("id:wfe-header-adhoc").unwrap());
+    assert!(!app.screen().enabled("id:wfe-header-run").unwrap());
     app.press("id:wfe-header-back").unwrap();
     assert!(fake.prompt_texts().is_empty());
     assert!(
@@ -3993,7 +3992,7 @@ fn a_workflow_whose_agents_module_is_off_starts_no_run_until_its_back_on() {
     app.wait_for_within("id:wfo-row-review-it", WAIT).unwrap();
     app.wait_for_gone("id:wfo-row-review-it-held", WAIT)
         .unwrap();
-    start_ad_hoc(&mut app, "review-it");
+    start_run(&mut app, "review-it");
     app.wait_for_within("Completed 'review-it' (3 steps)", WAIT)
         .unwrap();
     assert_eq!(fake.prompt_texts(), ["Review built"]);
@@ -4018,7 +4017,7 @@ fn a_run_stops_before_a_step_whose_module_is_turned_off_and_goes_on_once_its_bac
     let mut app = start_with_claude(db_path.clone());
     link_project(&mut app, "held-midway", &repo_dir);
 
-    start_ad_hoc(&mut app, "review-it");
+    start_run(&mut app, "review-it");
     app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
     switch_agent_module(&mut app, "claude", "Claude", false);
     app.press("id:wf-approve-gate-btn").unwrap();
@@ -4090,7 +4089,7 @@ fn restart_fresh_starts_a_new_run_and_stops_the_frozen_one() {
     let mut app = start_with_claude(db_path.clone());
     link_project(&mut app, "held-fresh", &repo_dir);
 
-    start_ad_hoc(&mut app, "review-it");
+    start_run(&mut app, "review-it");
     app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
     switch_agent_module(&mut app, "claude", "Claude", false);
     app.press("id:wf-approve-gate-btn").unwrap();
@@ -4146,7 +4145,7 @@ fn a_run_stops_before_a_step_whose_model_its_agent_stops_listing() {
     });
     link_project(&mut app, "held-model", &repo_dir);
 
-    start_ad_hoc(&mut app, "review-it");
+    start_run(&mut app, "review-it");
     app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
     let verified = "Verified Claude 1.2.0, signed in as me@example.com.";
     fake.state().models = vec![SelectChoice::new("fake-model-8", "Fake Model 8")];
@@ -4190,7 +4189,7 @@ fn a_run_needs_sign_in_before_a_step_whose_agent_is_signed_out_and_goes_on_once_
     });
     link_project(&mut app, "held-sign-in", &repo_dir);
 
-    start_ad_hoc(&mut app, "review-it");
+    start_run(&mut app, "review-it");
     app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
     sign_claude_out(&mut app, &db_path);
     app.press("id:wf-approve-gate-btn").unwrap();
@@ -4258,7 +4257,7 @@ fn a_run_whose_step_finds_its_agent_signed_out_waits_at_it_and_retries_it_once_s
 
     // Signed out in another app: the run starts, and finds out at its Claude step.
     fake.state().login_gone = true;
-    start_ad_hoc(&mut app, "review-it");
+    start_run(&mut app, "review-it");
     wait_held(
         &mut app,
         "Needs sign-in",
@@ -4320,7 +4319,7 @@ fn start_run_at_gate(fake: &Fake, db_path: &Path, name: &str, repo_dir: &Path) -
         saved_check(db_path) == Some(ready_as("me@example.com"))
     });
     link_project(&mut app, name, repo_dir);
-    start_ad_hoc(&mut app, "review-it");
+    start_run(&mut app, "review-it");
     app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
     assert!(fake.prompt_texts().is_empty());
     app
@@ -4329,7 +4328,7 @@ fn start_run_at_gate(fake: &Fake, db_path: &Path, name: &str, repo_dir: &Path) -
 /// Starts a run of `check-it`, run #2, whose Claude step finds Claude signed out, and waits until
 /// it is held at that step.
 fn start_run_that_finds_claude_signed_out(app: &mut Headless) {
-    start_ad_hoc(app, "check-it");
+    start_run(app, "check-it");
     wait_held(
         app,
         "Needs sign-in",
@@ -4491,7 +4490,7 @@ fn stop_run_ends_a_held_run() {
     let mut app = start_with_claude(db_path.clone());
     link_project(&mut app, "held-stop", &repo_dir);
 
-    start_ad_hoc(&mut app, "review-it");
+    start_run(&mut app, "review-it");
     app.wait_for_within("id:wf-approve-gate-btn", WAIT).unwrap();
     switch_agent_module(&mut app, "claude", "Claude", false);
     app.press("id:wf-approve-gate-btn").unwrap();
@@ -5180,7 +5179,7 @@ fn write_delegate_workflow(repo_dir: &Path) {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("delegate.yaml"),
-        "id: delegate\nname: Delegate\nmax_concurrent_subagents: 1\ntriggers:\n  ad_hoc: true\nnodes:\n  - kind: agent_task\n    id: lead\n    name: Lead the work\n    agent: lead\n    provider: claude\n    prompt: Lead the work.\n",
+        "id: delegate\nname: Delegate\nmax_concurrent_subagents: 1\nnodes:\n  - kind: agent_task\n    id: lead\n    name: Lead the work\n    agent: lead\n    provider: claude\n    prompt: Lead the work.\n",
     )
     .unwrap();
 }
@@ -5293,7 +5292,7 @@ fn a_steps_subagents_show_in_its_transcript_inspector_inbox_and_run_history() {
         let mut app = start_with_claude(db_path.clone());
         link_project(&mut app, "lead-repo", &repo_dir);
         ask_about_untrusted_hosts(&mut app);
-        start_ad_hoc(&mut app, "delegate");
+        start_run(&mut app, "delegate");
 
         // Helper's first part runs while its second waits its turn, each where Lead started it,
         // after what Lead said first, and each in the step inspector.

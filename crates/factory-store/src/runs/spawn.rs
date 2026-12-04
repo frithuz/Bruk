@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use factory_config::ProjectSettings;
-use factory_github::{QueueRunOutcome, issue_task_prompt};
+use factory_github::{QueueRunOutcome, issue_input_values, issue_task_prompt, one_line};
+use factory_module_api::issues::Issue;
 use factory_runner::{
     GateDecision, RunAccess, RunHoldReport, RunnerEvent, SubagentSettings, WorkflowRunRequest,
     spawn_workflow_run,
@@ -90,36 +91,183 @@ pub(crate) fn resolve_runner_gate_by_id(gate_id: &str, decision: GateDecision) {
     }
 }
 
-/// The run inputs naming a run's task: `prompt`, which agents read, and `run.title`, which names
-/// the task in pull request titles and the like. For an issue, `task` is the issue's title,
-/// which whoever opened the issue wrote, so the prompt quotes it as data instead of passing it on
-/// as if Bruk had written it, and `run.title` is `Issue #N: <title>` on one line. `source` names
-/// where the issue comes from (`GitHub Issues`).
-pub(crate) fn run_task_inputs(
+/// What a run of a workflow is started with: what its inputs are given.
+#[derive(Clone, Debug)]
+pub(crate) enum RunInputs {
+    /// Intake's: the issue numbered `.0` for the workflow's input of type `issue`, and nothing
+    /// else, so only a workflow an issue can run takes it.
+    Issue(u32),
+    /// Run…'s: what was given for the workflow's inputs, by name. A text input gets the text, and
+    /// an input of type `issue` the number of one of the project's issues.
+    Given(BTreeMap<String, String>),
+    /// Restart Fresh's: the inputs an earlier run was started with, for the same issue.
+    Again(RunStart),
+}
+
+/// A run's inputs, worked out from what they were given (see [`resolve_run_inputs`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RunStart {
+    /// The inputs but those the issues give, by name.
+    inputs: BTreeMap<String, String>,
+    /// The issue each of the workflow's inputs of type `issue` was given, by input name.
+    issues: Vec<(String, Issue)>,
+    /// The run's issue: the one its workflow's issue input got.
+    pub(crate) issue_number: Option<u32>,
+    /// The run's title: its issue's title, or else its workflow's name.
+    pub(crate) task: String,
+}
+
+impl RunStart {
+    /// The inputs an earlier run was started with, again.
+    pub(crate) fn again(
+        inputs: BTreeMap<String, String>,
+        issue_number: Option<u32>,
+        task: &str,
+    ) -> Self {
+        Self {
+            inputs,
+            issues: Vec::new(),
+            issue_number,
+            task: task.to_owned(),
+        }
+    }
+
+    /// The run's inputs, as its steps read them, its issues being from `source` (`GitHub
+    /// Issues`). Each issue input gives its issue as an agent reads it, quoting what whoever
+    /// opened the issue wrote, and its number, title and body ([`issue_input_values`]).
+    pub(crate) fn inputs(&self, source: &str) -> BTreeMap<String, String> {
+        let mut inputs = self.inputs.clone();
+        for (name, issue) in &self.issues {
+            inputs.extend(issue_input_values(
+                name,
+                source,
+                issue.number,
+                &issue.title,
+                &issue.body,
+            ));
+        }
+        inputs
+    }
+}
+
+/// The inputs a run of `workflow` gets from `given`, or why it can't start: what Run… was
+/// given, intake's issue, or an earlier run's inputs. `issue` finds one of the project's issues
+/// by number. A required input without a default has to be given, an issue input an issue the
+/// project knows, and intake's issue only goes to a workflow an issue can run. Text given for an
+/// input the workflow doesn't declare goes nowhere. Every run gets `run.title`: `Issue #N:
+/// <title>` for its issue, or else the workflow's name.
+pub(crate) fn resolve_run_inputs(
+    workflow: &WorkflowDef,
+    given: RunInputs,
+    issue: impl Fn(u32) -> Option<Issue>,
+) -> Result<RunStart, NotStarted> {
+    let values = match given {
+        RunInputs::Again(start) => return Ok(start),
+        RunInputs::Issue(number) => {
+            if let Some(reason) = workflow.issue_problem() {
+                return Err(NotStarted::NotForIssues {
+                    workflow: workflow.name.clone(),
+                    reason,
+                });
+            }
+            let input = workflow.issue_input().unwrap_or_default().to_owned();
+            BTreeMap::from([(input, number.to_string())])
+        }
+        RunInputs::Given(values) => values,
+    };
+
+    let mut start = RunStart {
+        inputs: BTreeMap::new(),
+        issues: Vec::new(),
+        issue_number: None,
+        task: workflow.name.clone(),
+    };
+    let mut missing = Vec::new();
+    for (name, param) in &workflow.inputs {
+        let value = values
+            .get(name)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty());
+        let Some(value) = value else {
+            if param.needs_value() {
+                missing.push(name.clone());
+            }
+            continue;
+        };
+        if !param.is_issue() {
+            start.inputs.insert(name.clone(), value.to_owned());
+            continue;
+        }
+        let number = value.trim_start_matches('#');
+        let Some(found) = number.parse::<u32>().ok().and_then(&issue) else {
+            return Err(NotStarted::Failed(format!(
+                "Couldn't start '{}': {value} isn't one of the project's issues",
+                workflow.name
+            )));
+        };
+        if workflow.issue_input() == Some(name.as_str()) {
+            start.issue_number = Some(found.number);
+            start.task = one_line(&found.title);
+        }
+        start.issues.push((name.clone(), found));
+    }
+    if !missing.is_empty() {
+        return Err(NotStarted::MissingInputs {
+            workflow: workflow.name.clone(),
+            inputs: missing,
+        });
+    }
+    let run_title = match start.issue_number {
+        Some(number) => format!("Issue #{number}: {}", start.task),
+        None => workflow.name.clone(),
+    };
+    start
+        .inputs
+        .insert(factory_workflows::RUN_TITLE_INPUT.to_owned(), run_title);
+    Ok(start)
+}
+
+/// The inputs a run held before Bruk kept its inputs goes on with: those runs were given then,
+/// made from its task and its issue from `source`.
+fn inputs_runs_had(
     task: &str,
     issue_number: Option<u32>,
     source: &str,
 ) -> BTreeMap<String, String> {
     let mut inputs = BTreeMap::new();
     match issue_number {
-        Some(issue_no) => {
+        Some(number) => {
             inputs.insert(
                 "prompt".to_owned(),
-                issue_task_prompt(source, issue_no, task),
+                issue_task_prompt(source, number, task, ""),
             );
-            let title = task.split_whitespace().collect::<Vec<_>>().join(" ");
             inputs.insert(
-                "run.title".to_owned(),
-                format!("Issue #{issue_no}: {title}"),
+                factory_workflows::RUN_TITLE_INPUT.to_owned(),
+                format!("Issue #{number}: {}", one_line(task)),
             );
-            inputs.insert("issue.number".to_owned(), issue_no.to_string());
+            inputs.insert("issue.number".to_owned(), number.to_string());
         }
         None => {
             inputs.insert("prompt".to_owned(), task.to_owned());
-            inputs.insert("run.title".to_owned(), task.to_owned());
+            inputs.insert(
+                factory_workflows::RUN_TITLE_INPUT.to_owned(),
+                task.to_owned(),
+            );
         }
     }
     inputs
+}
+
+/// Whether `workflow` is switched off in the project's `settings` (Project Settings ›
+/// Workflows), so it starts no run. A workflow the settings don't list yet is off when it's a
+/// draft, as a draft's switch starts off.
+pub(crate) fn workflow_switched_off(
+    settings: Option<&ProjectSettings>,
+    workflow: &WorkflowDef,
+) -> bool {
+    settings
+        .and_then(|settings| settings.workflow_switched_on(&workflow.name))
+        .map_or(workflow.draft, |on| !on)
 }
 
 /// Why a run wasn't started.
@@ -127,6 +275,15 @@ pub(crate) fn run_task_inputs(
 pub(crate) enum NotStarted {
     /// Its workflow is held back: a step it could reach can't run now (BRUK-106).
     HeldBack(WorkflowHold),
+    /// Its workflow is switched off in Project Settings › Workflows.
+    SwitchedOff(String),
+    /// It was for an issue, and an issue can't run its workflow, for `reason`.
+    NotForIssues { workflow: String, reason: String },
+    /// Required inputs of its workflow, without a default, weren't given.
+    MissingInputs {
+        workflow: String,
+        inputs: Vec<String>,
+    },
     /// Anything else, as the status line says it.
     Failed(String),
 }
@@ -136,20 +293,54 @@ impl NotStarted {
     pub(crate) fn message(&self) -> String {
         match self {
             Self::HeldBack(hold) => hold.refusal(),
+            Self::SwitchedOff(workflow) => switched_off_message(workflow),
+            Self::NotForIssues { workflow, reason } => not_for_issues_message(workflow, reason),
+            Self::MissingInputs { workflow, inputs } => {
+                let names = inputs
+                    .iter()
+                    .map(|name| format!("'{name}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let noun = if inputs.len() == 1 { "input" } else { "inputs" };
+                format!("Couldn't start '{workflow}': give it its required {noun} {names}")
+            }
             Self::Failed(message) => message.clone(),
         }
     }
+
+    /// Whether a work queue item it was for waits in Ready for agents: its workflow is held
+    /// back, switched off, or can't take the issue. Otherwise the item needs setup.
+    pub(crate) fn item_waits(&self) -> bool {
+        matches!(
+            self,
+            Self::HeldBack(_) | Self::SwitchedOff(_) | Self::NotForIssues { .. }
+        )
+    }
 }
 
-/// Starts a real run of a workflow for `task`: an issue's title when `issue_number` is set, or
-/// else the task as the person wrote it. A workflow with a step it could reach whose agent or
-/// model can't be reached, or whose agent needs signing in again, doesn't start a run, however
-/// the run is started (BRUK-106).
+/// Why a switched-off workflow starts no run: `"'Fix issue' is switched off. Switch it on in
+/// Project Settings › Workflows to run it."`
+pub(crate) fn switched_off_message(workflow: &str) -> String {
+    format!(
+        "'{workflow}' is switched off. Switch it on in Project Settings \u{203a} Workflows to run it."
+    )
+}
+
+/// Why intake sends no issue to a workflow, `reason` saying why an issue can't run it.
+pub(crate) fn not_for_issues_message(workflow: &str, reason: &str) -> String {
+    format!(
+        "An issue can't run '{workflow}': {reason}. Intake only sends issues to a workflow with an input of type issue and no other required input without a default."
+    )
+}
+
+/// Starts a real run of a workflow with `inputs` (see [`resolve_run_inputs`]). A workflow
+/// switched off in Project Settings › Workflows doesn't start a run, however the run is started,
+/// and neither does one with a step it could reach whose agent or model can't be reached, or
+/// whose agent needs signing in again (BRUK-106).
 pub(crate) fn spawn_real_workflow_run(
     project_name: &str,
     workflow_id_or_name: &str,
-    task: &str,
-    issue_number: Option<u32>,
+    inputs: RunInputs,
     open_run_view: bool,
 ) -> Result<(String, u32), NotStarted> {
     let setup = core().with_untracked(|core| {
@@ -170,12 +361,23 @@ pub(crate) fn spawn_real_workflow_run(
                     let workflow = catalog
                         .resolve_workflow_by_id_or_name(workflow_id_or_name)?
                         .clone();
-                    if let Some(hold) = core.workflow_hold(
-                        settings_state.project_settings.get(project_name),
-                        &catalog,
-                        &workflow,
-                    ) {
-                        return Some(Err(hold));
+                    let settings = settings_state.project_settings.get(project_name);
+                    if workflow_switched_off(settings, &workflow) {
+                        return Some(Err(NotStarted::SwitchedOff(workflow.name.clone())));
+                    }
+                    let start = match resolve_run_inputs(&workflow, inputs.clone(), |number| {
+                        queues().with_untracked(|queues| {
+                            queues
+                                .work_queues
+                                .get(project_name)
+                                .and_then(|queue| queue.known_issue(number))
+                        })
+                    }) {
+                        Ok(start) => start,
+                        Err(not_started) => return Some(Err(not_started)),
+                    };
+                    if let Some(hold) = core.workflow_hold(settings, &catalog, &workflow) {
+                        return Some(Err(NotStarted::HeldBack(hold)));
                     }
 
                     let next_in_database = core
@@ -194,6 +396,7 @@ pub(crate) fn spawn_real_workflow_run(
                         })
                         .unwrap_or(1);
                     let run_id = format!("run-{}-{seq}", current_unix_seconds());
+                    let task = start.task.clone();
                     let request = run_request(
                         core,
                         settings_state,
@@ -201,15 +404,14 @@ pub(crate) fn spawn_real_workflow_run(
                         &project,
                         catalog,
                         workflow,
-                        task,
-                        issue_number,
+                        &start,
                         run_id,
                         run_number,
                     );
 
                     Some(Ok(RunLaunch {
                         request,
-                        task: task.to_owned(),
+                        task,
                         started_at: current_unix_seconds(),
                         db: core.db.clone(),
                         view: None,
@@ -221,18 +423,25 @@ pub(crate) fn spawn_real_workflow_run(
 
     let launch = match setup {
         Some(Ok(launch)) => launch,
-        Some(Err(hold)) => {
-            log::info!(
-                target: "bruk::workflow",
-                "workflow.launch.held_back project={project_name:?} workflow={workflow_id_or_name:?} state={:?} step={:?}",
-                hold.state(),
-                hold.step
-            );
+        Some(Err(not_started)) => {
+            match &not_started {
+                NotStarted::HeldBack(hold) => log::info!(
+                    target: "bruk::workflow",
+                    "workflow.launch.held_back project={project_name:?} workflow={workflow_id_or_name:?} state={:?} step={:?}",
+                    hold.state(),
+                    hold.step
+                ),
+                other => log::info!(
+                    target: "bruk::workflow",
+                    "workflow.launch.refused project={project_name:?} workflow={workflow_id_or_name:?} why={:?}",
+                    other.message()
+                ),
+            }
             if open_run_view {
-                let message = hold.refusal();
+                let message = not_started.message();
                 shell().update(|s| s.status_message = Some(message));
             }
-            return Err(NotStarted::HeldBack(hold));
+            return Err(not_started);
         }
         None => {
             log::warn!(
@@ -288,7 +497,7 @@ pub(crate) fn spawn_real_workflow_run(
 /// What a run is launched with, besides its request.
 pub(crate) struct RunLaunch {
     pub(crate) request: WorkflowRunRequest,
-    /// What it was started for: an issue's title, or the task as the person wrote it.
+    /// Its title: its issue's title, or else its workflow's name.
     pub(crate) task: String,
     pub(crate) started_at: i64,
     /// The database of the Bruk it is started in.
@@ -298,9 +507,9 @@ pub(crate) struct RunLaunch {
     pub(crate) view: Option<WorkflowRunViewData>,
 }
 
-/// The request to run `workflow` of `project` for `task` (an issue's title when `issue_number` is
-/// set) as run `run_number`, with id `run_id`, with the project's settings as they are now. It
-/// starts knowing which of its agents and models can't run a step now.
+/// The request to run `workflow` of `project` with the inputs `start` works out as run
+/// `run_number`, with id `run_id`, with the project's settings as they are now. It starts knowing
+/// which of its agents and models can't run a step now.
 #[allow(clippy::too_many_arguments)]
 fn run_request(
     core: &Core,
@@ -309,11 +518,11 @@ fn run_request(
     project: &Project,
     catalog: BrukCatalog,
     workflow: WorkflowDef,
-    task: &str,
-    issue_number: Option<u32>,
+    start: &RunStart,
     run_id: String,
     run_number: u32,
 ) -> WorkflowRunRequest {
+    let issue_number = start.issue_number;
     let settings = settings_state
         .project_settings
         .get(&project.name)
@@ -341,7 +550,7 @@ fn run_request(
         || "the project's issue tracker".to_owned(),
         |s| s.name.clone(),
     );
-    let inputs = run_task_inputs(task, issue_number, &source_name);
+    let inputs = start.inputs(&source_name);
     let runtime_root = core.home.as_ref().map(|home| home.run_dir(&run_id));
     let step_timeout = settings.step_timeout();
     let request = WorkflowRunRequest {
@@ -417,6 +626,30 @@ fn workflow_agents(request: &WorkflowRunRequest) -> Vec<StepAgent> {
     agents
 }
 
+/// The inputs held run `record` of project `project_name` was started with: those it kept, or,
+/// for a run held before Bruk kept them, those runs were given then.
+pub(crate) fn held_run_start(
+    core: &Core,
+    settings_state: &ProjectSettingsState,
+    project_name: &str,
+    record: &HeldRunRecord,
+) -> RunStart {
+    let inputs = if record.inputs.is_empty() {
+        let source = settings_state
+            .project_settings
+            .get(project_name)
+            .and_then(|settings| crate::issue_sources::run_issue_source(core, settings))
+            .map_or_else(
+                || "the project's issue tracker".to_owned(),
+                |source| source.name,
+            );
+        inputs_runs_had(&record.task, record.issue_number, &source)
+    } else {
+        record.inputs.clone()
+    };
+    RunStart::again(inputs, record.issue_number, &record.task)
+}
+
 /// Goes on with held run `held` from where it stopped, in its own checkout and with what its
 /// steps gave, in the run view; or starts it, when it was held before it started. It goes on
 /// with the workflow it was started with, and the project's settings as they are now. The work
@@ -433,6 +666,7 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
                         .get(&project.name)
                         .cloned()
                         .unwrap_or_else(|| crate::host::load_catalog(&project.root_path));
+                    let start = held_run_start(core, settings_state, &project.name, &held.record);
                     let mut request = run_request(
                         core,
                         settings_state,
@@ -440,8 +674,7 @@ pub(crate) fn resume_run(held: HeldRun) -> Result<(), String> {
                         &project,
                         catalog,
                         held.record.workflow.clone(),
-                        &held.record.task,
-                        held.record.issue_number,
+                        &start,
                         saved.id.clone(),
                         saved.run_number,
                     );
@@ -505,6 +738,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
     } = launch;
     let issue_number = request.issue_number;
     let held_workflow = request.workflow.clone();
+    let held_inputs = request.inputs.clone();
     let resume = request.resume.clone();
     let run_id = request.run_id.clone();
     let run_number = request.run_number;
@@ -902,6 +1136,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                 record: HeldRunRecord {
                                     task: task.clone(),
                                     issue_number,
+                                    inputs: held_inputs.clone(),
                                     workflow: held_workflow.clone(),
                                     before_step: report.before,
                                     ahead: report.ahead,

@@ -518,7 +518,7 @@ pub fn edit_active_workflow() {
                             editors.workflow_editor_return_view = shell.active_view;
                             editors.workflow_editor_inspector_visible = true;
                             editors.workflow_editor_history_open = false;
-                            editors.workflow_editor_ad_hoc_open = false;
+                            editors.workflow_editor_run_open = false;
                             editors.workflow_editor_validation = None;
                             shell.active_view = ActiveView::WorkflowEditor;
                             shell.status_message = None;

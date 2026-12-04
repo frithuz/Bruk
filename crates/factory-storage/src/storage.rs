@@ -3729,7 +3729,7 @@ mod tests {
     #[test]
     fn a_held_run_keeps_where_it_stopped_until_it_goes_on_or_ends() {
         use factory_workflows::run_hold::{AgentStepRef, HeldStep, StepAgent};
-        use factory_workflows::{DefinitionOrigin, WorkflowDef, WorkflowTriggersDef};
+        use factory_workflows::{DefinitionOrigin, WorkflowDef};
 
         let db = ProjectDatabase::open_in_memory().unwrap();
         let project = db.register_project("api", "/work/api", "main", "").unwrap();
@@ -3760,11 +3760,11 @@ mod tests {
                 name: "Fix issue".to_owned(),
                 description: String::new(),
                 draft: false,
-                triggers: WorkflowTriggersDef::default(),
                 inputs: BTreeMap::new(),
                 nodes: Vec::new(),
                 max_concurrent_subagents: None,
                 origin: DefinitionOrigin::BuiltIn,
+                has_triggers: false,
             },
             before_step: HeldStep {
                 index: 0,
@@ -3783,6 +3783,7 @@ mod tests {
             quiet_subagents: Vec::new(),
             signed_out: false,
             moved: None,
+            inputs: BTreeMap::new(),
         };
         let finished = PersistedWorkflowRun {
             id: "run-2".to_owned(),

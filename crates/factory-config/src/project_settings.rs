@@ -136,8 +136,9 @@ impl ProjectEnvVar {
 pub struct ProjectWorkflowSetting {
     pub name: String,
     pub file_path: String,
-    pub trigger_label: String,
     pub summary: String,
+    /// Its switch: a workflow switched off starts no run, by Run… or through intake. A draft's
+    /// starts off.
     pub enabled: bool,
 }
 
@@ -459,35 +460,30 @@ impl ProjectSettings {
                 ProjectWorkflowSetting {
                     name: "Fix issue".to_owned(),
                     file_path: ".agents/bruk/workflows/fix-issue.yaml".to_owned(),
-                    trigger_label: "Intake".to_owned(),
                     summary: "4 steps · Claude / Codex".to_owned(),
                     enabled: true,
                 },
                 ProjectWorkflowSetting {
                     name: "Docs refresh".to_owned(),
                     file_path: ".agents/bruk/workflows/docs-refresh.yaml".to_owned(),
-                    trigger_label: "Intake".to_owned(),
                     summary: "3 steps · Claude".to_owned(),
                     enabled: true,
                 },
                 ProjectWorkflowSetting {
                     name: "Triage new issues".to_owned(),
                     file_path: ".agents/bruk/workflows/triage-new-issues.yaml".to_owned(),
-                    trigger_label: "Intake".to_owned(),
                     summary: "2 steps · Claude".to_owned(),
                     enabled: true,
                 },
                 ProjectWorkflowSetting {
                     name: "Dependency upgrade".to_owned(),
                     file_path: ".agents/bruk/workflows/dependency-upgrade.yaml".to_owned(),
-                    trigger_label: "Intake".to_owned(),
                     summary: "4 steps · Codex".to_owned(),
                     enabled: true,
                 },
                 ProjectWorkflowSetting {
                     name: "Release prep".to_owned(),
                     file_path: ".agents/bruk/workflows/release-prep.yaml".to_owned(),
-                    trigger_label: "Ad-hoc only".to_owned(),
                     summary: "5 steps · Claude / Codex".to_owned(),
                     enabled: true,
                 },
@@ -1009,6 +1005,14 @@ impl ProjectSettings {
         let before = self.env_vars.len();
         self.env_vars.retain(|v| v.id != id);
         self.env_vars.len() != before
+    }
+
+    /// Whether the workflow named `name` is switched on, when the project lists it.
+    pub fn workflow_switched_on(&self, name: &str) -> Option<bool> {
+        self.workflows
+            .iter()
+            .find(|wf| wf.name == name)
+            .map(|wf| wf.enabled)
     }
 
     /// Toggles whether a project workflow is enabled.

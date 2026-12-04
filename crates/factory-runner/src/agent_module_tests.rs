@@ -37,7 +37,6 @@ use factory_workflows::{
     definitions::{
         AgentTaskStepDef, ApprovalGateStepDef, BRUK_CONFIG_DIR, BrukCatalog, DefinitionOrigin,
         LoopExitConditionDef, LoopNodeDef, ShellCommandStepDef, WorkflowDef, WorkflowNodeDef,
-        WorkflowTriggersDef,
     },
     workflow_run::{
         RunExecutionState, RunStepStatus, StepTranscriptEntry, ToolStatusTone, WorkflowRunViewData,
@@ -362,11 +361,11 @@ fn module_request(
             name: "Work".to_owned(),
             description: String::new(),
             draft: false,
-            triggers: WorkflowTriggersDef::default(),
             inputs: BTreeMap::new(),
             nodes,
             max_concurrent_subagents: None,
             origin: DefinitionOrigin::BuiltIn,
+            has_triggers: false,
         },
         catalog: BrukCatalog::builtin_only(),
         inputs: BTreeMap::new(),

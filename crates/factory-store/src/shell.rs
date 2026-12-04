@@ -245,7 +245,6 @@ pub fn open_work_queue_for_project(id: ProjectId) {
                     shell.active_view = ActiveView::WorkQueue;
                     if project_changed {
                         queues.work_queue_selected_issue = None;
-                        queues.work_queue_ad_hoc_open = false;
                         queues.work_queue_unmatched_expanded = false;
                     }
                     queues.sync_selected_issue_for_active_project(core);

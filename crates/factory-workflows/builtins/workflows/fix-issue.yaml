@@ -2,20 +2,11 @@ id: fix-issue
 name: Fix issue
 description: Inspect the issue, plan a fix, iterate until tests pass, pause for review, and open a PR.
 draft: false
-triggers:
-  work_queue: true
-  ad_hoc: true
-  issue_labels:
-    - bug
 inputs:
   issue:
     type: issue
-    required: false
-    description: Linked issue from the project work queue.
-  prompt:
-    type: string
-    required: false
-    description: Ad-hoc task prompt when launched outside the work queue.
+    required: true
+    description: The issue to fix.
   test_command:
     type: string
     required: false
@@ -27,8 +18,8 @@ nodes:
     name: Read issue & plan
     agent: planner
     prompt: |
-      Inspect the task and write a concise fix plan:
-      {{ inputs.prompt }}
+      Inspect the issue and write a concise fix plan:
+      {{ inputs.issue }}
   - kind: composite
     id: fix_loop
     name: Fix until tests pass

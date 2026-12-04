@@ -444,30 +444,6 @@ fn work_queue_header_controls() -> impl IntoElement {
                     .text_color(palette::text_primary()),
                 ),
         )
-        .child(
-            button()
-                .test_id("wq-header-adhoc")
-                .accessibility_label("Ad-hoc Run...")
-                .on_press(|| {
-                    let open = store::work_queue_ad_hoc_open();
-                    store::set_work_queue_ad_hoc_open(!open);
-                })
-                .h(px(30.0))
-                .px(px(12.0))
-                .rounded(px(8.0))
-                .bg(palette::nav_active_bg())
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .active(|s| s.opacity(0.85))
-                .child(icons::play_filled(palette::nav_active_fg()))
-                .child(
-                    text("Ad-hoc Run...")
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::nav_active_fg()),
-                ),
-        )
 }
 
 fn work_queue_mode_segmented_control() -> impl IntoElement {

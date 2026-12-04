@@ -216,7 +216,7 @@ pub fn sync_arrows(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement 
     .text_color(color)
 }
 
-/// Small filled play triangle for the Ad-hoc Run CTA button.
+/// Small filled play triangle for the Run… button.
 pub fn play_filled(color: impl IntoReactive<AdaptiveColor>) -> impl IntoElement {
     icon_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="currentColor"><path d="M3.2 2.4 9.6 6 3.2 9.6V2.4Z"/></svg>"#,

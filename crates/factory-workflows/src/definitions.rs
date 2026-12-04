@@ -40,7 +40,9 @@ use factory_types::{
 
 use crate::shell_safety::{
     ShellStepProblem, shell_step_problems, shell_step_problems_with_catalog,
+    workflow_shell_step_problems,
 };
+use crate::step_context::{TemplateRef, template_expressions};
 
 /// Relative root directory for project-checked-in Bruk definitions.
 pub const BRUK_CONFIG_DIR: &str = ".agents/bruk";
@@ -668,27 +670,20 @@ impl SkillDef {
     }
 }
 
-/// Workflow trigger configuration persisted in `workflows/<id>.yaml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkflowTriggersDef {
-    #[serde(default = "default_true")]
-    pub work_queue: bool,
-    #[serde(default = "default_true")]
-    pub ad_hoc: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub issue_labels: Vec<String>,
-}
+/// What Validate says of a workflow whose file still has `triggers:`.
+pub const TRIGGERS_DO_NOTHING: &str = "Its file has `triggers:`, which does nothing: a workflow runs from its inputs, with Run… or through intake for an issue. Saving it in the editor leaves `triggers:` out.";
 
-impl Default for WorkflowTriggersDef {
-    fn default() -> Self {
-        Self {
-            work_queue: true,
-            ad_hoc: true,
-            issue_labels: Vec::new(),
-        }
-    }
-}
+/// The `type` of a workflow input that takes an issue: a run of the workflow gets the issue's
+/// number, title and body through it.
+pub const ISSUE_INPUT_TYPE: &str = "issue";
+
+/// What an input of type `issue` named `<name>` gives besides the issue itself:
+/// `{{ inputs.<name>.number }}`, `.title` and `.body`.
+pub const ISSUE_INPUT_FIELDS: &[&str] = &["number", "title", "body"];
+
+/// The run input every run gets whatever its workflow declares: the run's title, `Issue #N:
+/// <title>` for a run for an issue and the workflow's name otherwise.
+pub const RUN_TITLE_INPUT: &str = "run.title";
 
 /// Typed input parameter declaration on a workflow or composite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -702,6 +697,99 @@ pub struct InputParamDef {
     pub default: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+}
+
+impl InputParamDef {
+    /// Whether it takes an issue (`type: issue`) rather than text.
+    pub fn is_issue(&self) -> bool {
+        self.r#type.trim().eq_ignore_ascii_case(ISSUE_INPUT_TYPE)
+    }
+
+    /// Whether a run has to be given it: it's required and has no default.
+    pub fn needs_value(&self) -> bool {
+        self.required && self.default.is_none()
+    }
+}
+
+/// One of a workflow's inputs, as Run… asks for it and intake fills it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowInputSpec {
+    pub name: String,
+    /// Whether it takes an issue (`type: issue`) rather than text.
+    #[serde(default)]
+    pub issue: bool,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+impl WorkflowInputSpec {
+    /// A text input named `name`, neither required nor with a default.
+    pub fn text(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            issue: false,
+            required: false,
+            default: None,
+            description: String::new(),
+        }
+    }
+
+    /// An input named `name` that takes an issue.
+    pub fn issue(name: impl Into<String>) -> Self {
+        Self {
+            issue: true,
+            ..Self::text(name)
+        }
+    }
+
+    pub fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+
+    pub fn with_default(mut self, default: impl Into<String>) -> Self {
+        self.default = Some(default.into());
+        self
+    }
+
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = description.into();
+        self
+    }
+
+    /// Whether a run has to be given it: it's required and has no default.
+    pub fn needs_value(&self) -> bool {
+        self.required && self.default.is_none()
+    }
+}
+
+/// Why an issue can't run a workflow whose inputs are `inputs`, if it can't, to follow "An issue
+/// can't run it: ": intake sends an issue only to a workflow with an input of type `issue`,
+/// which gets the issue, and no other required input without a default.
+pub fn issue_problem(inputs: &[WorkflowInputSpec]) -> Option<String> {
+    let Some(issue_input) = inputs.iter().find(|input| input.issue) else {
+        return Some("it has no input of type issue".to_owned());
+    };
+    inputs
+        .iter()
+        .filter(|input| input.name != issue_input.name)
+        .find(|input| input.needs_value())
+        .map(|input| format!("its input '{}' is required and has no default", input.name))
+}
+
+/// A `{{ }}` expression in one of a workflow's steps that reads an input the workflow doesn't
+/// declare: it would read nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("step '{step}' reads '{{{{ {expression} }}}}', an input the workflow doesn't declare")]
+pub struct UndeclaredInput {
+    /// The step's name.
+    pub step: String,
+    /// The expression, as written.
+    pub expression: String,
 }
 
 /// Exit condition evaluated after each loop iteration.
@@ -1062,7 +1150,6 @@ pub struct WorkflowDef {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub description: String,
     pub draft: bool,
-    pub triggers: WorkflowTriggersDef,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, InputParamDef>,
     pub nodes: Vec<WorkflowNodeDef>,
@@ -1070,6 +1157,10 @@ pub struct WorkflowDef {
     /// Preferences' (`max_concurrent_subagents`); `None` leaves it to them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrent_subagents: Option<u32>,
+    /// Whether its file has `triggers:`, from before a workflow ran only from its inputs: it's
+    /// read and does nothing, Validate says so, and saving the workflow leaves it out.
+    #[serde(skip)]
+    pub has_triggers: bool,
     #[serde(skip)]
     pub origin: DefinitionOrigin,
 }
@@ -1085,8 +1176,9 @@ struct WorkflowFile {
     description: String,
     #[serde(default)]
     draft: bool,
+    /// From before a workflow ran only from its inputs; still read, and does nothing.
     #[serde(default)]
-    triggers: WorkflowTriggersDef,
+    triggers: Option<IgnoredAny>,
     #[serde(default)]
     inputs: BTreeMap<String, InputParamDef>,
     #[serde(default)]
@@ -1105,10 +1197,10 @@ impl From<WorkflowFile> for WorkflowDef {
             name: file.name,
             description: file.description,
             draft: file.draft,
-            triggers: file.triggers,
             inputs: file.inputs,
             nodes: file.nodes,
             max_concurrent_subagents: file.max_concurrent_subagents,
+            has_triggers: file.triggers.is_some(),
             origin: DefinitionOrigin::default(),
         }
     }
@@ -1138,7 +1230,7 @@ impl WorkflowDef {
         validate_identifier(&parsed.id)?;
         check_subagents_at_once(parsed.max_concurrent_subagents)?;
         check_step_ids(&parsed.nodes)?;
-        check_shell_steps(&parsed.nodes)?;
+        check_workflow_shell_steps(&parsed)?;
         check_module_steps(&parsed.nodes)?;
         if parsed.name.trim().is_empty() {
             parsed.name = title_case_slug(&parsed.id);
@@ -1149,6 +1241,54 @@ impl WorkflowDef {
 
     pub fn to_yaml(&self) -> Result<String, CatalogError> {
         serde_saphyr::to_string(self).map_err(|err| CatalogError::YamlSerialize(err.to_string()))
+    }
+
+    /// Its inputs as Run… asks for them, by name.
+    pub fn input_specs(&self) -> Vec<WorkflowInputSpec> {
+        self.inputs
+            .iter()
+            .map(|(name, param)| WorkflowInputSpec {
+                name: name.clone(),
+                issue: param.is_issue(),
+                required: param.required,
+                default: param.default.clone(),
+                description: param.description.clone(),
+            })
+            .collect()
+    }
+
+    /// The names of its inputs of type `issue`, by name.
+    pub fn issue_inputs(&self) -> Vec<String> {
+        self.inputs
+            .iter()
+            .filter(|(_, param)| param.is_issue())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// The input that gets the issue a run is for: its first input of type `issue`, by name.
+    pub fn issue_input(&self) -> Option<&str> {
+        self.inputs
+            .iter()
+            .find(|(_, param)| param.is_issue())
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// Why an issue can't run it, if it can't, to follow "An issue can't run it: " (see
+    /// [`issue_problem`]).
+    pub fn issue_problem(&self) -> Option<String> {
+        issue_problem(&self.input_specs())
+    }
+
+    /// The `{{ }}` expressions its steps render that read an input it doesn't declare, each
+    /// once per step. A step reads its workflow's inputs, `run.title`, an issue input's
+    /// `.number`, `.title` and `.body`, and, in an agent step's prompt, the step's own
+    /// `inputs`. A composite's steps read the composite's inputs, so only what a composite step
+    /// passes in its `with:` counts.
+    pub fn undeclared_input_references(&self) -> Vec<UndeclaredInput> {
+        let mut found = Vec::new();
+        undeclared_in_nodes(self, &self.nodes, &mut found);
+        found
     }
 
     /// Counts executable leaf steps (expanding loop steps, counting composites as 1 top-level step).
@@ -2354,14 +2494,34 @@ impl BrukCatalog {
                 &mut visited_composites,
                 &mut diagnostics,
             );
-            self.push_shell_step_problems(&subject, &workflow.nodes, &mut diagnostics);
+            for problem in workflow_shell_step_problems(workflow, Some(self)) {
+                diagnostics.push(CatalogDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    subject: subject.clone(),
+                    message: problem.to_string(),
+                });
+            }
+            for reference in workflow.undeclared_input_references() {
+                diagnostics.push(CatalogDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    subject: subject.clone(),
+                    message: capitalized(&reference.to_string()),
+                });
+            }
+            if workflow.has_triggers {
+                diagnostics.push(CatalogDiagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    subject: subject.clone(),
+                    message: TRIGGERS_DO_NOTHING.to_owned(),
+                });
+            }
         }
 
         diagnostics
     }
 
-    /// Reports the shell steps `nodes` run that can't run safely, following the composites they
-    /// use, as errors about `subject`.
+    /// Reports the shell steps `nodes` of a composite run that can't run safely, following the
+    /// composites they use, as errors about `subject`.
     fn push_shell_step_problems(
         &self,
         subject: &str,
@@ -2503,7 +2663,7 @@ impl BrukCatalog {
         // A file the catalog would refuse to load isn't written.
         check_subagents_at_once(workflow.max_concurrent_subagents)?;
         check_step_ids(&workflow.nodes)?;
-        check_shell_steps(&workflow.nodes)?;
+        check_workflow_shell_steps(workflow)?;
         check_module_steps(&workflow.nodes)?;
         let dir = project_workflows_dir(project_root.as_ref());
         fs::create_dir_all(&dir).map_err(|source| CatalogError::WriteFile {
@@ -2665,12 +2825,138 @@ fn check_module_steps(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
     }
 }
 
-/// Refuses a workflow or composite whose shell steps, read on their own, can't run safely: a
-/// command that takes untrusted text, or an `env:` name the shell can't read.
+/// Refuses a composite whose shell steps, read on their own, can't run safely: a command that
+/// takes untrusted text, or an `env:` name the shell can't read.
 fn check_shell_steps(nodes: &[WorkflowNodeDef]) -> Result<(), CatalogError> {
     match shell_step_problems(nodes).into_iter().next() {
         Some(problem) => Err(problem.into()),
         None => Ok(()),
+    }
+}
+
+/// [`check_shell_steps`] for a workflow, whose issue inputs hold untrusted text too.
+fn check_workflow_shell_steps(workflow: &WorkflowDef) -> Result<(), CatalogError> {
+    match workflow_shell_step_problems(workflow, None)
+        .into_iter()
+        .next()
+    {
+        Some(problem) => Err(problem.into()),
+        None => Ok(()),
+    }
+}
+
+/// Whether `key`, an input a step of `workflow` reads (`inputs.<key>`), is one it has: one it
+/// declares, `run.title`, an issue input's `.number`, `.title` or `.body`, or one of
+/// `step_inputs`, an agent step's own.
+fn reads_declared_input(
+    workflow: &WorkflowDef,
+    key: &str,
+    step_inputs: Option<&BTreeMap<String, String>>,
+) -> bool {
+    if workflow.inputs.contains_key(key)
+        || key == RUN_TITLE_INPUT
+        || step_inputs.is_some_and(|inputs| inputs.contains_key(key))
+    {
+        return true;
+    }
+    key.split_once('.').is_some_and(|(name, field)| {
+        workflow
+            .inputs
+            .get(name)
+            .is_some_and(InputParamDef::is_issue)
+            && ISSUE_INPUT_FIELDS.contains(&field)
+    })
+}
+
+/// Adds to `found` the expressions `nodes` of `workflow` render that read an input
+/// `workflow` doesn't declare (see [`WorkflowDef::undeclared_input_references`]).
+fn undeclared_in_nodes(
+    workflow: &WorkflowDef,
+    nodes: &[WorkflowNodeDef],
+    found: &mut Vec<UndeclaredInput>,
+) {
+    for node in nodes {
+        let mut texts: Vec<&str> = Vec::new();
+        match node {
+            WorkflowNodeDef::AgentTask(step) => {
+                texts.extend(step.inputs.values().map(String::as_str));
+                // The step's own inputs are only its prompt's.
+                push_undeclared(
+                    workflow,
+                    node.name(),
+                    &step.prompt,
+                    Some(&step.inputs),
+                    found,
+                );
+            }
+            WorkflowNodeDef::ShellCommand(step) => {
+                texts.push(&step.command);
+                texts.extend(step.env.values().map(String::as_str));
+            }
+            WorkflowNodeDef::ApprovalGate(step) => texts.push(&step.prompt),
+            WorkflowNodeDef::Composite(step) => {
+                texts.extend(step.with.values().map(String::as_str));
+            }
+            WorkflowNodeDef::Loop(lp) => {
+                undeclared_in_nodes(workflow, &lp.steps, found);
+                if let Some(fallback) = lp.fallback.as_deref() {
+                    undeclared_in_nodes(workflow, std::slice::from_ref(fallback), found);
+                }
+            }
+            WorkflowNodeDef::CommentOnIssue(step) => texts.push(&step.body),
+            WorkflowNodeDef::OpenPullRequest(step) => {
+                texts.push(&step.title);
+                texts.push(&step.body);
+            }
+            WorkflowNodeDef::Condition(step) => texts.push(&step.expression),
+            WorkflowNodeDef::ModuleStep(step) => {
+                fn strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+                    match value {
+                        serde_json::Value::String(text) => out.push(text),
+                        serde_json::Value::Array(items) => {
+                            items.iter().for_each(|item| strings(item, out));
+                        }
+                        serde_json::Value::Object(map) => {
+                            map.values().for_each(|item| strings(item, out));
+                        }
+                        _ => {}
+                    }
+                }
+                step.with
+                    .values()
+                    .for_each(|value| strings(value, &mut texts));
+            }
+            WorkflowNodeDef::SetIssueStatus(_) => {}
+        }
+        for text in texts {
+            push_undeclared(workflow, node.name(), text, None, found);
+        }
+    }
+}
+
+/// Adds to `found` the expressions in `template`, of the step named `step`, that read an input
+/// `workflow` doesn't declare, each once per step.
+fn push_undeclared(
+    workflow: &WorkflowDef,
+    step: &str,
+    template: &str,
+    step_inputs: Option<&BTreeMap<String, String>>,
+    found: &mut Vec<UndeclaredInput>,
+) {
+    for expression in template_expressions(template) {
+        let TemplateRef::Input(key) = TemplateRef::parse(expression) else {
+            continue;
+        };
+        if key.is_empty() || reads_declared_input(workflow, key, step_inputs) {
+            continue;
+        }
+        let reference = UndeclaredInput {
+            step: step.to_owned(),
+            expression: expression.to_owned(),
+        };
+        if !found.contains(&reference) {
+            found.push(reference);
+        }
     }
 }
 
@@ -2987,11 +3273,6 @@ pub fn sync_project_workflows_from_catalog(
         .effective_workflows()
         .into_iter()
         .map(|wf| {
-            let trigger_label = if wf.triggers.work_queue {
-                "Intake"
-            } else {
-                "Ad-hoc only"
-            };
             let steps = wf.step_count();
             let summary = format!(
                 "{steps} step{} · {}",
@@ -3003,7 +3284,6 @@ pub fn sync_project_workflows_from_catalog(
                 file_path: wf
                     .origin
                     .display_path("workflows", &format!("{}.yaml", wf.id)),
-                trigger_label: trigger_label.to_owned(),
                 summary,
                 enabled: prev_enabled.get(&wf.name).copied().unwrap_or(!wf.draft),
             }
@@ -3627,11 +3907,6 @@ mod tests {
             name: "Audit Repo".to_owned(),
             description: "Run static analysis and review".to_owned(),
             draft: false,
-            triggers: WorkflowTriggersDef {
-                work_queue: false,
-                ad_hoc: true,
-                issue_labels: Vec::new(),
-            },
             inputs: BTreeMap::new(),
             nodes: vec![
                 WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
@@ -3655,6 +3930,7 @@ mod tests {
             ],
             max_concurrent_subagents: None,
             origin: DefinitionOrigin::BuiltIn,
+            has_triggers: false,
         };
 
         let saved_path = BrukCatalog::save_project_workflow(&project, &wf).unwrap();
@@ -4162,7 +4438,6 @@ mod tests {
             name: "Leaky".to_owned(),
             description: String::new(),
             draft: false,
-            triggers: WorkflowTriggersDef::default(),
             inputs: BTreeMap::new(),
             nodes: vec![WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
                 id: "run".to_owned(),
@@ -4172,6 +4447,7 @@ mod tests {
             })],
             max_concurrent_subagents: None,
             origin: DefinitionOrigin::BuiltIn,
+            has_triggers: false,
         };
 
         let saved = BrukCatalog::save_project_workflow(temp.path(), &workflow);
@@ -4287,7 +4563,6 @@ mod tests {
             name: "Escape".to_owned(),
             description: String::new(),
             draft: false,
-            triggers: WorkflowTriggersDef::default(),
             inputs: BTreeMap::new(),
             nodes: vec![WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
                 id: "a/../../x".to_owned(),
@@ -4297,6 +4572,7 @@ mod tests {
             })],
             max_concurrent_subagents: None,
             origin: DefinitionOrigin::BuiltIn,
+            has_triggers: false,
         };
 
         let saved = BrukCatalog::save_project_workflow(temp.path(), &workflow);
@@ -4331,10 +4607,6 @@ mod tests {
             (
                 "node",
                 "id: wf\nname: Wf\nnode:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
-            ),
-            (
-                "issue_label",
-                "id: wf\nname: Wf\ntriggers:\n  ad_hoc: true\n  issue_label:\n    - bug\n",
             ),
             (
                 "requried",
@@ -4749,11 +5021,11 @@ mod tests {
             name: "None at once".to_owned(),
             description: String::new(),
             draft: false,
-            triggers: WorkflowTriggersDef::default(),
             inputs: BTreeMap::new(),
             nodes: Vec::new(),
             max_concurrent_subagents: Some(0),
             origin: DefinitionOrigin::BuiltIn,
+            has_triggers: false,
         };
 
         let saved = BrukCatalog::save_project_workflow(temp.path(), &workflow);
@@ -4763,5 +5035,142 @@ mod tests {
             "{saved:?}"
         );
         assert!(!temp.path().join(BRUK_CONFIG_DIR).exists());
+    }
+    /// A project workflow file from `.agents/bruk/workflows/` in `temp`, loaded with Bruk's
+    /// built-in definitions.
+    fn catalog_with_workflow(temp: &TempDir, yaml: &str) -> BrukCatalog {
+        let workflows = temp
+            .path()
+            .join(BRUK_CONFIG_DIR)
+            .join(BRUK_WORKFLOWS_SUBDIR);
+        fs::create_dir_all(&workflows).unwrap();
+        fs::write(workflows.join("wf.yaml"), yaml).unwrap();
+        BrukCatalog::load_for_project(temp.path())
+    }
+
+    /// `triggers:` does nothing any more: a file that still has it loads, Validate warns that it
+    /// does nothing, and the workflow saves without it.
+    #[test]
+    fn a_workflow_file_with_triggers_loads_with_a_warning_that_they_do_nothing() {
+        let temp = TempDir::new().unwrap();
+        let catalog = catalog_with_workflow(
+            &temp,
+            "id: wf\nname: Wf\ntriggers:\n  work_queue: false\n  ad_hoc: true\n  issue_labels:\n    - bug\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
+        );
+        let workflow = catalog
+            .resolve_workflow("wf")
+            .unwrap_or_else(|| panic!("loads: {:?}", catalog.load_diagnostics));
+        assert!(workflow.has_triggers);
+
+        let diagnostics = catalog.validate();
+        let warnings: Vec<&CatalogDiagnostic> = diagnostics
+            .iter()
+            .filter(|d| d.subject == "project/wf")
+            .collect();
+        assert_eq!(warnings.len(), 1, "{diagnostics:?}");
+        assert_eq!(warnings[0].severity, DiagnosticSeverity::Warning);
+        assert_eq!(warnings[0].message, TRIGGERS_DO_NOTHING);
+
+        let saved = workflow.to_yaml().unwrap();
+        assert!(!saved.contains("triggers"), "{saved}");
+        let reread =
+            WorkflowDef::parse_yaml("wf", &saved, DefinitionOrigin::BuiltIn, "wf.yaml").unwrap();
+        assert!(!reread.has_triggers);
+
+        // Even a `triggers:` with keys Bruk never read loads.
+        let other = TempDir::new().unwrap();
+        let catalog = catalog_with_workflow(
+            &other,
+            "id: wf\nname: Wf\ntriggers:\n  issue_label: [bug]\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: \"true\"\n",
+        );
+        assert!(
+            catalog
+                .resolve_workflow("wf")
+                .is_some_and(|wf| wf.has_triggers)
+        );
+    }
+
+    /// A step that reads an input its workflow doesn't declare reads nothing, so Validate reports
+    /// it. Declared inputs, `run.title`, an issue input's number, title and body, and an agent
+    /// step's own inputs in its prompt are fine.
+    #[test]
+    fn validate_reports_references_to_inputs_the_workflow_does_not_declare() {
+        let temp = TempDir::new().unwrap();
+        let catalog = catalog_with_workflow(
+            &temp,
+            concat!(
+                "id: wf\nname: Wf\n",
+                "inputs:\n  bug:\n    type: issue\n    required: true\n  target:\n    default: main\n",
+                "nodes:\n",
+                "  - kind: agent_task\n    id: plan\n    name: Plan\n    inputs:\n      focus: \"{{ inputs.target }}\"\n",
+                "    prompt: \"{{ inputs.bug }} {{ inputs.bug.title }} {{ focus }} {{ inputs.run.title }} {{ inputs.prompt }}\"\n",
+                "  - kind: comment_on_issue\n    id: note\n    name: Note\n",
+                "    body: \"#{{ inputs.bug.number }} {{ inputs.bug.labels }} {{ inputs.focus }} {{ steps.plan.output }}\"\n",
+            ),
+        );
+        assert!(
+            catalog.resolve_workflow("wf").is_some(),
+            "{:?}",
+            catalog.load_diagnostics
+        );
+
+        let errors: Vec<String> = catalog
+            .validate()
+            .into_iter()
+            .filter(|d| d.subject == "project/wf" && d.severity == DiagnosticSeverity::Error)
+            .map(|d| d.message)
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                "Step 'Plan' reads '{{ inputs.prompt }}', an input the workflow doesn't declare",
+                "Step 'Note' reads '{{ inputs.bug.labels }}', an input the workflow doesn't declare",
+                "Step 'Note' reads '{{ inputs.focus }}', an input the workflow doesn't declare",
+            ]
+        );
+    }
+
+    /// An input of type `issue` carries the issue's text, whatever it's named, so a shell step
+    /// takes it only through `env:`.
+    #[test]
+    fn an_issue_input_is_untrusted_text_for_shell_steps_whatever_its_name() {
+        let refused = WorkflowDef::parse_yaml(
+            "wf",
+            "id: wf\nname: Wf\ninputs:\n  bug:\n    type: issue\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: echo {{ inputs.bug.title }}\n",
+            DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        );
+        assert!(
+            matches!(&refused, Err(err) if err.to_string().contains("'{{ inputs.bug.title }}'")),
+            "{refused:?}"
+        );
+
+        let through_env = WorkflowDef::parse_yaml(
+            "wf",
+            "id: wf\nname: Wf\ninputs:\n  bug:\n    type: issue\n  bugs_dir:\n    default: bugs\nnodes:\n  - kind: shell_command\n    id: run\n    name: Run\n    command: echo \"$TITLE\" > {{ inputs.bugs_dir }}/latest\n    env:\n      TITLE: \"{{ inputs.bug.title }}\"\n",
+            DefinitionOrigin::BuiltIn,
+            "wf.yaml",
+        );
+        assert!(through_env.is_ok(), "{through_env:?}");
+    }
+
+    /// Intake sends an issue only to a workflow with an input of type `issue` and no other
+    /// required input without a default. The built-in Fix issue takes issues; Review a pull
+    /// request, which needs what to review, doesn't.
+    #[test]
+    fn only_workflows_with_an_issue_input_and_nothing_else_required_take_issues() {
+        let catalog = BrukCatalog::builtin_only();
+        let fix = catalog.resolve_workflow("fix-issue").unwrap();
+        assert_eq!(fix.issue_input(), Some("issue"));
+        assert!(fix.inputs["issue"].needs_value());
+        assert_eq!(fix.issue_problem(), None);
+
+        let review = catalog.resolve_workflow("review-pr").unwrap();
+        assert_eq!(review.issue_input(), None);
+        assert!(review.inputs["prompt"].needs_value());
+        assert_eq!(
+            review.issue_problem().as_deref(),
+            Some("it has no input of type issue")
+        );
     }
 }

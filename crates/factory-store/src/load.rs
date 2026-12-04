@@ -545,7 +545,7 @@ impl AppState {
                         .unwrap_or((None, 1));
                     let mut queue =
                         loaded_queue.unwrap_or_else(|| ProjectWorkQueue::empty(&project.name));
-                    queue.separate_ad_hoc_numbers();
+                    queue.forget_ad_hoc_runs();
                     // The runs the project has had, wherever they were started from, are the
                     // ones the database numbered and any still going.
                     queue.next_run_number = runner_registry()
@@ -814,7 +814,6 @@ impl AppState {
                 work_queue_view_mode: WorkQueueViewMode::Board,
                 work_queue_selected_issue,
                 work_queue_inspector_visible: true,
-                work_queue_ad_hoc_open: false,
                 work_queue_unmatched_expanded: false,
                 work_queue_syncing: false,
             },
@@ -874,7 +873,7 @@ impl AppState {
                 workflows_new_drawer_open: false,
                 workflows_import_drawer_open: false,
                 workflows_editing_selected: false,
-                workflows_ad_hoc_open: false,
+                workflows_run_open: false,
                 workflows_more_menu_open: false,
             },
             editors: WorkflowEditors {
@@ -884,7 +883,7 @@ impl AppState {
                 workflow_editor_palette_search: String::new(),
                 workflow_editor_inspector_visible: true,
                 workflow_editor_history_open: false,
-                workflow_editor_ad_hoc_open: false,
+                workflow_editor_run_open: false,
                 workflow_editor_validation: None,
             },
             secrets: Secrets {

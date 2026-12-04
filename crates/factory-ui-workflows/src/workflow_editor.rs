@@ -17,7 +17,8 @@ use nsh_core::prelude::*;
 use factory_store as store;
 use factory_ui_kit::{icons, palette};
 
-use crate::held_back::held_back_banner;
+use crate::held_back::{held_back_banner, notice_banner};
+use crate::run_form::run_form_card;
 
 const PALETTE_WIDTH: f32 = 252.0;
 const INSPECTOR_WIDTH: f32 = 316.0;
@@ -252,15 +253,21 @@ fn header_actions_cluster() -> impl IntoElement {
         )
         .child(
             button()
-                .test_id("wfe-header-adhoc")
-                .accessibility_label("Ad-hoc Run...")
-                // A workflow held back from new runs (BRUK-106) runs once it can; the canvas
-                // says why.
-                .disabled(|| store::active_workflow_editor_hold().is_some())
+                .test_id("wfe-header-run")
+                .accessibility_label("Run…")
+                // A workflow switched off, or held back from new runs (BRUK-106), runs once it
+                // can; the canvas says why.
+                .disabled(|| {
+                    store::active_workflow_editor_hold().is_some()
+                        || store::workflow_switched_off(&store::active_workflow_editor_workflow_id())
+                })
                 .disabled_style(|s| s.opacity(0.45))
                 .on_press(|| {
-                    let open = store::workflow_editor_ad_hoc_open();
-                    store::set_workflow_editor_ad_hoc_open(!open);
+                    if store::workflow_editor_run_open() {
+                        store::close_workflow_editor_run_form();
+                    } else {
+                        store::open_workflow_editor_run_form();
+                    }
                 })
                 .h(px(30.0))
                 .px(px(12.0))
@@ -272,7 +279,7 @@ fn header_actions_cluster() -> impl IntoElement {
                 .active(|s| s.opacity(0.85))
                 .child(icons::play_filled(palette::nav_active_fg()))
                 .child(
-                    text("Ad-hoc Run...")
+                    text("Run…")
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::nav_active_fg()),
@@ -285,8 +292,6 @@ fn header_actions_cluster() -> impl IntoElement {
 
 /// Main visual workflow editor surface: step palette, visual flow canvas, and right inspector.
 pub fn workflow_editor_view() -> impl IntoElement {
-    let ad_hoc_prompt = signal(String::new());
-
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -294,7 +299,7 @@ pub fn workflow_editor_view() -> impl IntoElement {
         .flex_row()
         .bg(palette::canvas_bg())
         .child(left_step_palette())
-        .child(center_workflow_canvas(ad_hoc_prompt))
+        .child(center_workflow_canvas())
         .child(when(
             store::workflow_editor_inspector_visible,
             right_inspector_pane,
@@ -762,7 +767,7 @@ fn palette_step_card(kind: StepTypeKind, is_highlighted: bool) -> impl IntoEleme
 
 // --- Center Pane: Visual Workflow Canvas ------------------------------------------------
 
-fn center_workflow_canvas(ad_hoc_prompt: Signal<String>) -> impl IntoElement {
+fn center_workflow_canvas() -> impl IntoElement {
     scroll()
         .flex_1()
         .min_w(px(0.0))
@@ -771,7 +776,9 @@ fn center_workflow_canvas(ad_hoc_prompt: Signal<String>) -> impl IntoElement {
             let doc = store::active_workflow_editor();
             let validation = store::workflow_editor_validation();
             let history_open = store::workflow_editor_history_open();
-            let ad_hoc_open = store::workflow_editor_ad_hoc_open();
+            let run_open = store::workflow_editor_run_open();
+            let workflow_id = store::active_workflow_editor_workflow_id();
+            let off = store::workflow_switched_off_message(&workflow_id);
 
             let mut inner = view().w(px(CANVAS_FLOW_WIDTH)).gap(px(0.0));
 
@@ -788,23 +795,34 @@ fn center_workflow_canvas(ad_hoc_prompt: Signal<String>) -> impl IntoElement {
                 inner = inner.child(view().mb(px(14.0)).child(version_history_card(&doc)));
             }
 
-            if let Some(hold) = store::active_workflow_editor_hold() {
+            let blocked = off.is_some();
+            if let Some(message) = off {
+                inner = inner.child(view().mb(px(14.0)).child(notice_banner(
+                    "wfe-off-banner",
+                    "Off",
+                    message,
+                )));
+            }
+            let hold = store::active_workflow_editor_hold();
+            if let Some(hold) = &hold {
                 inner = inner.child(
                     view()
                         .mb(px(14.0))
-                        .child(held_back_banner("wfe", &hold, None)),
+                        .child(held_back_banner("wfe", hold, None)),
                 );
             }
 
-            if ad_hoc_open {
-                inner = inner.child(
-                    view()
-                        .mb(px(14.0))
-                        .child(editor_ad_hoc_card(&doc.workflow_name, ad_hoc_prompt)),
-                );
+            if run_open {
+                inner = inner.child(view().mb(px(14.0)).child(run_form_card(
+                    "wfe",
+                    &workflow_id,
+                    &doc.workflow_name,
+                    blocked || hold.is_some(),
+                    store::close_workflow_editor_run_form,
+                )));
             }
 
-            inner = inner.child(trigger_header_card(&doc));
+            inner = inner.child(inputs_header_card(&doc));
             inner = inner.child(canvas_nodes_spine(&doc));
 
             view()
@@ -981,144 +999,15 @@ fn version_history_card(doc: &WorkflowEditorDocument) -> impl IntoElement {
     card
 }
 
-fn editor_ad_hoc_card(workflow_name: &str, ad_hoc_prompt: Signal<String>) -> impl IntoElement {
-    let start = move || {
-        let prompt = ad_hoc_prompt.get_untracked();
-        // What was typed stays when the run doesn't start. A run that starts opens its run view
-        // in place of the editor, box and all (BRUK-118).
-        if store::launch_editor_ad_hoc_run(&prompt) && !prompt.trim().is_empty() {
-            ad_hoc_prompt.try_set(String::new());
-        }
-    };
-
-    view()
-        .p(px(12.0))
-        .rounded(px(10.0))
-        .border_1()
-        .border_color(palette::card_selected_border())
-        .bg(palette::card_bg())
-        .gap(px(8.0))
-        .child(
-            text(format!("Ad-hoc run · {workflow_name}"))
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette::text_primary()),
-        )
-        .child(
-            input()
-                .test_id("wfe-adhoc-input")
-                .value(move || ad_hoc_prompt.get())
-                .on_change(move |next: &str| ad_hoc_prompt.set(next.to_owned()))
-                .placeholder("e.g. Issue #342 · Verify retry backoff")
-                .h(px(30.0))
-                .px(px(9.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::control_bg())
-                .text_size(px(12.0))
-                .text_color(palette::text_primary()),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .child(
-                    button()
-                        .on_press(|| store::set_workflow_editor_ad_hoc_open(false))
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(6.5))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .child(
-                            text("Cancel")
-                                .text_size(px(12.0))
-                                .text_color(palette::text_primary()),
-                        ),
-                )
-                .child(
-                    button()
-                        .test_id("wfe-adhoc-start")
-                        .accessibility_label("Start Run")
-                        .disabled(|| store::active_workflow_editor_hold().is_some())
-                        .disabled_style(|s| s.opacity(0.45))
-                        .on_press(start)
-                        .px(px(11.0))
-                        .py(px(5.0))
-                        .rounded(px(6.5))
-                        .bg(palette::nav_active_bg())
-                        .child(
-                            text("Start Run")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::nav_active_fg()),
-                        ),
-                ),
-        )
-}
-
-fn trigger_header_card(doc: &WorkflowEditorDocument) -> impl IntoElement {
-    let selected = doc.selected == EditorSelection::Trigger;
-
-    let mut pills = view().flex_row().items_center().gap(px(8.0));
-    if doc.trigger.work_queue_enabled {
-        pills = pills.child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(10.0))
-                .py(px(4.5))
-                .rounded_full()
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::subtle_surface_bg())
-                .child(icons::work_queue(palette::text_secondary()))
-                .child(
-                    text(doc.trigger.work_queue_label.clone())
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_primary()),
-                ),
-        );
-    }
-    if doc.trigger.ad_hoc_allowed {
-        pills = pills.child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(10.0))
-                .py(px(4.5))
-                .rounded_full()
-                .border_1()
-                .border_color(palette::border_color())
-                .bg(palette::subtle_surface_bg())
-                .child(icons::play_filled(palette::text_secondary()))
-                .child(
-                    text("Ad-hoc runs allowed")
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::text_primary()),
-                ),
-        );
-    }
-    if !doc.trigger.work_queue_enabled && !doc.trigger.ad_hoc_allowed {
-        pills = pills.child(
-            text("No triggers enabled")
-                .text_size(px(12.0))
-                .text_color(palette::destructive_text()),
-        );
-    }
+/// The workflow's inputs, at the top of the canvas: what a run of it is given, by Run… or by
+/// intake for an issue. Selecting it shows them in the inspector.
+fn inputs_header_card(doc: &WorkflowEditorDocument) -> impl IntoElement {
+    let selected = doc.selected == EditorSelection::Inputs;
 
     let card = button()
-        .test_id("wfe-node-trigger")
-        .accessibility_label("Workflow triggers")
-        .on_press(|| store::select_workflow_editor_node(EditorSelection::Trigger))
+        .test_id("wfe-node-inputs")
+        .accessibility_label("Workflow inputs")
+        .on_press(|| store::select_workflow_editor_node(EditorSelection::Inputs))
         .w_full()
         .rounded(px(12.0))
         .bg(palette::card_inset_bg())
@@ -1139,17 +1028,16 @@ fn trigger_header_card(doc: &WorkflowEditorDocument) -> impl IntoElement {
             .py(px(12.0))
             .gap(px(8.0))
             .child(
-                text("Starts from")
+                text("Inputs")
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette::text_muted()),
             )
-            .child(pills)
             .child(
-                text(doc.trigger.inputs_summary.clone())
+                text(doc.inputs_summary.clone())
                     .app_class("font-mono")
                     .text_size(px(11.5))
-                    .text_color(palette::text_muted()),
+                    .text_color(palette::text_secondary()),
             ),
     )
 }
@@ -1645,7 +1533,7 @@ fn right_inspector_pane() -> impl IntoElement {
                     EditorSelection::Fallback(loop_id) => {
                         fallback_inspector(&loop_id).into_element()
                     }
-                    EditorSelection::Trigger => trigger_inspector().into_element(),
+                    EditorSelection::Inputs => inputs_inspector().into_element(),
                 })),
         )
 }
@@ -2387,7 +2275,7 @@ fn loop_on_exhausted_select(loop_id: String) -> impl IntoElement {
         .trigger(trigger)
 }
 
-// --- Contextual Inspectors for Steps, Triggers, and Fallback ----------------------------
+// --- Contextual Inspectors for Steps, Inputs, and Fallback ------------------------------
 
 fn step_inspector(step_id: &str) -> impl IntoElement {
     let id_hdr = step_id.to_owned();
@@ -2898,7 +2786,7 @@ fn fallback_inspector(loop_id: &str) -> impl IntoElement {
         )
 }
 
-fn trigger_inspector() -> impl IntoElement {
+fn inputs_inspector() -> impl IntoElement {
     view()
         .w_full()
         .child(
@@ -2912,7 +2800,7 @@ fn trigger_inspector() -> impl IntoElement {
                 .border_color(palette::border_color())
                 .child(icons::work_queue(palette::text_secondary()))
                 .child(
-                    text("Starts from · Workflow triggers")
+                    text("Inputs")
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette::text_secondary()),
@@ -2922,51 +2810,6 @@ fn trigger_inspector() -> impl IntoElement {
             view()
                 .p(px(16.0))
                 .gap(px(14.0))
-                .child(
-                    view()
-                        .gap(px(10.0))
-                        .child(inspector_field_label("Entry points"))
-                        .child(
-                            button()
-                                .test_id("wfe-trigger-work-queue")
-                                .accessibility_label("Work queue intake rules")
-                                .on_press(store::toggle_workflow_editor_trigger_work_queue)
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(dynamic(|| {
-                                    checkbox_box(
-                                        store::active_workflow_editor().trigger.work_queue_enabled,
-                                    )
-                                }))
-                                .child(
-                                    text("Work queue · intake rules")
-                                        .text_size(px(12.5))
-                                        .text_color(palette::text_primary()),
-                                ),
-                        )
-                        .child(
-                            button()
-                                .test_id("wfe-trigger-ad-hoc")
-                                .accessibility_label("Allow ad-hoc runs")
-                                .on_press(store::toggle_workflow_editor_trigger_ad_hoc)
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(dynamic(|| {
-                                    checkbox_box(
-                                        store::active_workflow_editor().trigger.ad_hoc_allowed,
-                                    )
-                                }))
-                                .child(
-                                    text("Ad-hoc runs allowed")
-                                        .text_size(px(12.5))
-                                        .text_color(palette::text_primary()),
-                                ),
-                        ),
-                )
                 .child(
                     view()
                         .gap(px(6.0))
@@ -2979,14 +2822,18 @@ fn trigger_inspector() -> impl IntoElement {
                                 .border_color(palette::divider_color())
                                 .bg(palette::card_inset_bg())
                                 .child(
-                                    text(move || {
-                                        store::active_workflow_editor().trigger.inputs_summary
-                                    })
-                                    .app_class("font-mono")
-                                    .text_size(px(11.5))
-                                    .text_color(palette::text_secondary()),
+                                    text(move || store::active_workflow_editor().inputs_summary)
+                                        .app_class("font-mono")
+                                        .text_size(px(11.5))
+                                        .text_color(palette::text_secondary()),
                                 ),
                         ),
+                )
+                .child(
+                    text("A run is given these inputs, by Run… or, when the workflow has an input of type issue and no other required input without a default, by intake for an issue. The workflow file's inputs: declares them.")
+                        .test_id("wfe-inputs-note")
+                        .text_size(px(11.5))
+                        .text_color(palette::text_muted()),
                 ),
         )
 }

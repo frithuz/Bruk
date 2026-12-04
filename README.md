@@ -23,8 +23,8 @@ a chat gives you the same agents with the same project context.
 
 ### Workflows
 
-Chain agent steps, shell commands and module steps into a workflow, with conditions and loops,
-and run it for an issue or an ad-hoc task. Runs
+Chain agent steps, shell commands and module steps into a workflow, with conditions and loops.
+A workflow runs from its inputs: give them with Run…, or let intake run it for an issue. Runs
 that lose access to an agent stop before the step they can't run, and pick up where they left off.
 
 </td>

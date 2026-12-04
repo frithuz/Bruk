@@ -29,7 +29,7 @@ fn quitting_during_a_run_saves_it_as_stopped_and_stops_what_its_step_started() {
     std::fs::write(
         repo_dir.join(".agents/bruk/workflows/long-check.yaml"),
         format!(
-            "id: long-check\nname: Long Check\ndescription: Runs a shell step that outlasts the test\ntriggers:\n  work_queue: false\n  ad_hoc: true\nnodes:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: 'sleep 30 & echo $! > {}; wait'\n",
+            "id: long-check\nname: Long Check\ndescription: Runs a shell step that outlasts the test\nnodes:\n  - kind: shell_command\n    id: wait\n    name: Wait\n    command: 'sleep 30 & echo $! > {}; wait'\n",
             pid_file.display()
         ),
     )
@@ -48,11 +48,9 @@ fn quitting_during_a_run_saves_it_as_stopped_and_stops_what_its_step_started() {
     app.press("id:sidebar-workflows-1").unwrap();
     app.wait_for("Long Check").unwrap();
     app.press("id:wfo-row-long-check").unwrap();
-    app.press("id:wfo-inspector-adhoc").unwrap();
-    app.wait_for("id:wfo-adhoc-input").unwrap();
-    app.type_text("id:wfo-adhoc-input", "Wait for a while")
-        .unwrap();
-    app.press("id:wfo-adhoc-start").unwrap();
+    app.press("id:wfo-inspector-run").unwrap();
+    app.wait_for("id:wfo-run-start").unwrap();
+    app.press("id:wfo-run-start").unwrap();
 
     // The step's command is running, with a process of its own in the background.
     let deadline = Instant::now() + Duration::from_secs(30);

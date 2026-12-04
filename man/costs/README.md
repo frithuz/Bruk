@@ -57,5 +57,5 @@ that used the most tokens, how long agents waited on you, and suggestions under 
 The Dashboard shows one week (Monday to Sunday) or one month at a time by the local calendar,
 back to the first recorded run or chat: a run counts in the period it started in, and a chat turn
 in the one it was recorded in. **Issues resolved** counts each issue once however many of its
-runs succeeded, and leaves out ad-hoc runs. Filtered to one project, the billed cost, working
+runs succeeded, and leaves out runs that weren't for an issue. Filtered to one project, the billed cost, working
 time and providers are that project's own.

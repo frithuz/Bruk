@@ -996,7 +996,7 @@ impl WorkflowRunViewData {
             run_number: 42,
             execution_state: RunExecutionState::Running,
             active_step_index: 2,
-            subtitle: "Started 4 min ago by you on This Mac · Ad-hoc run, no issue attached · Inputs: version 2.8.0, branch release/2.8".to_owned(),
+            subtitle: "Started 4 min ago by you on This Mac · No issue attached · Inputs: version 2.8.0, branch release/2.8".to_owned(),
             worktree_name: "run-42".to_owned(),
             branch_name: "release/2.8".to_owned(),
             active_provider_name: "Codex".to_owned(),
@@ -1101,9 +1101,8 @@ impl WorkflowRunViewData {
         run.project_name = project_name.to_owned();
         run.workflow_name = workflow_name.to_owned();
         run.run_number = 12;
-        run.subtitle = format!(
-            "Started 3 min ago by you on This Mac · Ad-hoc run on {project_name} · Branch main"
-        );
+        run.subtitle =
+            format!("Started 3 min ago by you on This Mac · Run on {project_name} · Branch main");
         run.worktree_name = "run-12".to_owned();
         run.branch_name = "main".to_owned();
         for step in &mut run.steps {

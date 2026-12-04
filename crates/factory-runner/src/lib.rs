@@ -53,7 +53,7 @@ use factory_workflows::{
         AgentStepRef, HeldStep, LoopStepCapture, ResumeFrame, RunResume, StepAgent,
         StepAgentDefaults, agent_steps, loop_fallback,
     },
-    shell_safety::shell_step_problems_with_catalog,
+    shell_safety::workflow_shell_step_problems,
     step_context::{
         StepContextBundle, StepMcpScope, TemplateContext, compile_step_context,
         default_step_runtime_dir,
@@ -839,7 +839,7 @@ pub fn execute_workflow_blocking(
     } else if let Err(err) = check_step_ids(&request.workflow.nodes) {
         Err(RunnerError::InvalidStepId(err))
     } else if let Some(problem) =
-        shell_step_problems_with_catalog(&request.workflow.nodes, &request.catalog)
+        workflow_shell_step_problems(&request.workflow, Some(&request.catalog))
             .into_iter()
             .next()
     {
@@ -4346,7 +4346,7 @@ mod tests {
         SecretStore, SecretsMetadataSnapshot,
     };
     use factory_types::LoopWaitBetween;
-    use factory_workflows::definitions::{ApprovalGateStepDef, WorkflowTriggersDef};
+    use factory_workflows::definitions::ApprovalGateStepDef;
 
     /// A subagent's run goes where its start call was, takes its entries as they come, says when a
     /// queued one starts and how each ended, and counts toward the step's totals as it ends, until
@@ -4687,11 +4687,11 @@ mod tests {
                 name: "Fix".to_owned(),
                 description: String::new(),
                 draft: false,
-                triggers: WorkflowTriggersDef::default(),
                 inputs: BTreeMap::new(),
                 nodes,
                 max_concurrent_subagents: None,
                 origin: factory_workflows::definitions::DefinitionOrigin::BuiltIn,
+                has_triggers: false,
             },
             catalog: BrukCatalog::builtin_only(),
             inputs: BTreeMap::new(),

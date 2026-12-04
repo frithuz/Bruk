@@ -64,7 +64,7 @@ pub use definitions::{
     DefinitionOrigin, DefinitionRef, DiagnosticSeverity, InputParamDef, LoadedModuleInfo,
     LoopExitConditionDef, LoopNodeDef, ModuleDecl, ModuleDefinitions, ModuleSource,
     OpenPullRequestStepDef, PROJECT_NAMESPACE, ResolvedAgent, SetIssueStatusStepDef,
-    ShellCommandStepDef, SkillDef, WorkflowDef, WorkflowNodeDef, WorkflowTriggersDef,
+    ShellCommandStepDef, SkillDef, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef,
     sync_project_workflows_from_catalog, validate_identifier,
 };
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
@@ -132,9 +132,8 @@ pub use work_queue::{
 };
 pub use workflow_editor::{
     EditorFallbackStep, EditorLoopBlock, EditorNode, EditorRevision, EditorSelection, EditorStep,
-    EditorTriggerConfig, ExitField, ExitOperator, LoopExhaustedAction, LoopExitCondition,
-    LoopRepeatMode, LoopWaitBetween, PaletteCategory, StepTypeKind, ValidationReport,
-    WorkflowEditorDocument,
+    ExitField, ExitOperator, LoopExhaustedAction, LoopExitCondition, LoopRepeatMode,
+    LoopWaitBetween, PaletteCategory, StepTypeKind, ValidationReport, WorkflowEditorDocument,
 };
 pub use workflow_run::{
     AttemptBanner, BudgetGuardState, DiffFileChange, DiffLine, DiffLineKind, RunDetailTab,
@@ -145,6 +144,5 @@ pub use workflow_run::{
 pub use workflows_overview::{
     ProjectWorkflowsOverview, RecentRunStatus, RunOutcomeDot, WorkflowNowTone,
     WorkflowOverviewEntry, WorkflowRecentRun, WorkflowStepGroup, WorkflowStepPreview,
-    WorkflowTemplateKind, WorkflowTriggerKind, WorkflowTriggerLine, WorkflowsFilter,
-    WorkflowsOverviewError, WorkflowsSort,
+    WorkflowTemplateKind, WorkflowsFilter, WorkflowsOverviewError, WorkflowsSort,
 };

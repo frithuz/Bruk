@@ -26,6 +26,7 @@ mod preferences;
 mod project_settings;
 mod projects;
 mod quit;
+mod run_form;
 mod runs;
 mod secrets;
 mod shell;
@@ -216,9 +217,14 @@ pub use projects::{
     tracked_project_ids,
 };
 pub use quit::{OpenBruk, shut_down_for_quit};
+pub use run_form::{
+    run_form_inputs, run_form_issue_search, run_form_issues, run_form_missing, run_form_value,
+    set_run_form_issue_search, set_run_form_value, start_run_from_form, workflow_switched_off,
+    workflow_switched_off_message,
+};
 pub use runs::held_back::{
-    WorkflowHold, active_workflow_editor_hold, project_auto_starts_work, watch_held_back_work,
-    work_queue_item_hold, workflow_hold,
+    QueueWait, WorkflowHold, active_workflow_editor_hold, project_auto_starts_work,
+    watch_held_back_work, work_queue_item_wait, workflow_hold,
 };
 pub use runs::hold::{
     HeldRunBanner, active_held_run_banner, held_runs_for_project, held_runs_for_workflow,
@@ -272,52 +278,51 @@ pub use updater::{
 };
 pub use work_queue::source::{sync_work_queue, test_and_sync_project_issue_source};
 pub use work_queue::{
-    active_work_queue, approve_work_queue_review, has_queued_work_issues, launch_ad_hoc_work_run,
-    open_work_queue_ad_hoc, open_work_queue_issue_url, queue_unmatched_work_issue,
-    reassign_work_queue_workflow, request_changes_work_queue_review, requeue_work_queue_issue,
-    resume_queued_work_for_project, resume_work_queue_issue, select_work_queue_issue,
-    selected_work_queue_issue, set_work_queue_ad_hoc_open, set_work_queue_view_mode,
-    skip_work_queue_issue, start_next_queued_issue, start_work_queue_issue, stop_work_queue_issue,
-    toggle_work_queue_inspector, toggle_work_queue_unmatched_expanded, work_queue_ad_hoc_open,
-    work_queue_for_project, work_queue_inspector_visible, work_queue_syncing,
-    work_queue_unmatched_expanded, work_queue_view_mode,
+    active_work_queue, approve_work_queue_review, has_queued_work_issues, intake_workflow_problem,
+    open_work_queue_issue_url, queue_unmatched_work_issue, reassign_work_queue_workflow,
+    request_changes_work_queue_review, requeue_work_queue_issue, resume_queued_work_for_project,
+    resume_work_queue_issue, select_work_queue_issue, selected_work_queue_issue,
+    set_work_queue_view_mode, skip_work_queue_issue, start_next_queued_issue,
+    start_work_queue_issue, stop_work_queue_issue, toggle_work_queue_inspector,
+    toggle_work_queue_unmatched_expanded, work_queue_for_project, work_queue_inspector_visible,
+    work_queue_syncing, work_queue_unmatched_expanded, work_queue_view_mode,
 };
 pub use workflow_editor::{
-    active_workflow_editor, add_workflow_editor_catalog_agent,
+    active_workflow_editor, active_workflow_editor_workflow_id, add_workflow_editor_catalog_agent,
     add_workflow_editor_catalog_composite, add_workflow_editor_exit_condition,
     add_workflow_editor_module_step, add_workflow_editor_step, close_workflow_editor,
-    dismiss_workflow_editor_validation, launch_editor_ad_hoc_run,
+    close_workflow_editor_run_form, dismiss_workflow_editor_validation,
     open_workflow_editor_for_selected_overview, open_workflow_editor_from_overview,
-    open_workflows_from_editor, remove_workflow_editor_exit_condition, remove_workflow_editor_step,
-    save_workflow_editor, select_workflow_editor_node, set_workflow_editor_ad_hoc_open,
-    set_workflow_editor_loop_max_attempts, set_workflow_editor_loop_name,
-    set_workflow_editor_loop_on_exhausted, set_workflow_editor_loop_repeat,
-    set_workflow_editor_loop_wait, set_workflow_editor_module_step_input,
-    set_workflow_editor_palette_search, toggle_workflow_editor_history,
-    toggle_workflow_editor_inspector, toggle_workflow_editor_loop_discard_changes,
-    toggle_workflow_editor_loop_pass_previous, toggle_workflow_editor_trigger_ad_hoc,
-    toggle_workflow_editor_trigger_work_queue, update_workflow_editor_exit_condition,
-    update_workflow_editor_fallback_name, update_workflow_editor_step_agent,
-    update_workflow_editor_step_detail, update_workflow_editor_step_name,
-    update_workflow_editor_step_skills, validate_workflow_editor, workflow_editor_ad_hoc_open,
+    open_workflow_editor_run_form, open_workflows_from_editor,
+    remove_workflow_editor_exit_condition, remove_workflow_editor_step, save_workflow_editor,
+    select_workflow_editor_node, set_workflow_editor_loop_max_attempts,
+    set_workflow_editor_loop_name, set_workflow_editor_loop_on_exhausted,
+    set_workflow_editor_loop_repeat, set_workflow_editor_loop_wait,
+    set_workflow_editor_module_step_input, set_workflow_editor_palette_search,
+    toggle_workflow_editor_history, toggle_workflow_editor_inspector,
+    toggle_workflow_editor_loop_discard_changes, toggle_workflow_editor_loop_pass_previous,
+    update_workflow_editor_exit_condition, update_workflow_editor_fallback_name,
+    update_workflow_editor_step_agent, update_workflow_editor_step_detail,
+    update_workflow_editor_step_name, update_workflow_editor_step_skills, validate_workflow_editor,
     workflow_editor_history_open, workflow_editor_inspector_visible,
-    workflow_editor_palette_search, workflow_editor_validation,
+    workflow_editor_palette_search, workflow_editor_run_open, workflow_editor_validation,
 };
 pub use workflows_overview::{
     active_catalog_agents, active_catalog_composites, active_catalog_skills,
-    active_workflows_overview, create_overview_workflow, create_workflow_from_template,
-    delete_overview_workflow, duplicate_overview_workflow, duplicate_selected_overview_workflow,
-    export_overview_workflow, export_selected_overview_workflow, import_overview_workflow,
-    launch_overview_ad_hoc_run, open_import_workflow_drawer, open_new_workflow_drawer,
-    open_workflow_run_from_overview, open_workflows_for_project, reload_active_project_catalog,
+    active_workflows_overview, close_workflows_run_form, create_overview_workflow,
+    create_workflow_from_template, delete_overview_workflow, duplicate_overview_workflow,
+    duplicate_selected_overview_workflow, export_overview_workflow,
+    export_selected_overview_workflow, import_overview_workflow, open_import_workflow_drawer,
+    open_new_workflow_drawer, open_run_form, open_workflow_run_from_overview,
+    open_workflows_for_project, open_workflows_run_form, reload_active_project_catalog,
     reset_workflows_filters, select_workflow_overview, selected_workflow_overview_id,
-    set_workflows_ad_hoc_open, set_workflows_editing_selected, set_workflows_filter,
-    set_workflows_import_drawer_open, set_workflows_more_menu_open, set_workflows_new_drawer_open,
-    set_workflows_search, set_workflows_sort, toggle_overview_workflow_draft,
-    toggle_workflows_inspector, update_selected_overview_workflow, workflows_ad_hoc_open,
-    workflows_editing_selected, workflows_filter, workflows_import_drawer_open,
-    workflows_inspector_visible, workflows_more_menu_open, workflows_new_drawer_open,
-    workflows_overview_for_project, workflows_search, workflows_sort,
+    set_workflows_editing_selected, set_workflows_filter, set_workflows_import_drawer_open,
+    set_workflows_more_menu_open, set_workflows_new_drawer_open, set_workflows_search,
+    set_workflows_sort, toggle_overview_workflow_draft, toggle_workflows_inspector,
+    update_selected_overview_workflow, workflows_editing_selected, workflows_filter,
+    workflows_import_drawer_open, workflows_inspector_visible, workflows_more_menu_open,
+    workflows_new_drawer_open, workflows_overview_for_project, workflows_run_open,
+    workflows_search, workflows_sort,
 };
 pub use workspace::{
     advance_selected_run, approve_selected_run_step, cancel_selected_run, launch_run, run_by_id,

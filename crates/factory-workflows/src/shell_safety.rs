@@ -5,14 +5,15 @@
 //! run is for an issue, and step outputs carry whatever agents and commands printed, so neither
 //! may appear in a command, not even after passing through a composite's `with:`. A step hands
 //! such text to its command through `env:` instead, and the command reads it as data from a
-//! quoted variable (`"$PROMPT"`).
+//! quoted variable (`"$PROMPT"`). A workflow's inputs of type `issue` carry the issue's text
+//! too, so they count as the prompt does.
 
 use std::collections::BTreeMap;
 
 use thiserror::Error;
 
 use crate::{
-    definitions::{BrukCatalog, WorkflowNodeDef},
+    definitions::{BrukCatalog, WorkflowDef, WorkflowNodeDef},
     step_context::{TemplateRef, is_untrusted_run_input, template_expressions},
 };
 
@@ -47,7 +48,7 @@ pub enum ShellStepProblem {
 /// The problems with the shell steps in `nodes`, inside loops too, read on their own: composites
 /// they use aren't looked into. Each step reports at most one untrusted expression.
 pub fn shell_step_problems(nodes: &[WorkflowNodeDef]) -> Vec<ShellStepProblem> {
-    let mut walk = Walk::new(None);
+    let mut walk = Walk::new(None, Vec::new());
     walk.nodes(nodes, &BTreeMap::new());
     walk.problems
 }
@@ -58,8 +59,20 @@ pub fn shell_step_problems_with_catalog(
     nodes: &[WorkflowNodeDef],
     catalog: &BrukCatalog,
 ) -> Vec<ShellStepProblem> {
-    let mut walk = Walk::new(Some(catalog));
+    let mut walk = Walk::new(Some(catalog), Vec::new());
     walk.nodes(nodes, &BTreeMap::new());
+    walk.problems
+}
+
+/// The problems with the shell steps of `workflow`, whose inputs of type `issue` hold untrusted
+/// text as the prompt does: read on their own, or following the composites they use when
+/// `catalog` is given.
+pub fn workflow_shell_step_problems(
+    workflow: &WorkflowDef,
+    catalog: Option<&BrukCatalog>,
+) -> Vec<ShellStepProblem> {
+    let mut walk = Walk::new(catalog, workflow.issue_inputs());
+    walk.nodes(&workflow.nodes, &BTreeMap::new());
     walk.problems
 }
 
@@ -78,6 +91,9 @@ type UntrustedInputs = BTreeMap<String, String>;
 
 struct Walk<'a> {
     catalog: Option<&'a BrukCatalog>,
+    /// The workflow's inputs of type `issue`, which its own steps read as untrusted text; a
+    /// composite's steps read only the composite's inputs.
+    issue_inputs: Vec<String>,
     /// Ids of the composite steps leading to the nodes being read.
     step_path: Vec<String>,
     /// Canonical ids of the composites being read, so a composite that uses itself ends the walk
@@ -87,9 +103,10 @@ struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
-    fn new(catalog: Option<&'a BrukCatalog>) -> Self {
+    fn new(catalog: Option<&'a BrukCatalog>, issue_inputs: Vec<String>) -> Self {
         Self {
             catalog,
+            issue_inputs,
             step_path: Vec::new(),
             composites: Vec::new(),
             problems: Vec::new(),
@@ -100,8 +117,11 @@ impl<'a> Walk<'a> {
         for node in nodes {
             match node {
                 WorkflowNodeDef::ShellCommand(step) => {
+                    let issue_inputs = self.issue_inputs_here();
                     if let Some((expression, source)) = template_expressions(&step.command)
-                        .find_map(|expr| untrusted_source(expr, untrusted).map(|src| (expr, src)))
+                        .find_map(|expr| {
+                            untrusted_source(expr, untrusted, issue_inputs).map(|src| (expr, src))
+                        })
                     {
                         self.problems.push(ShellStepProblem::UntrustedCommandText {
                             step: self.step_label(&step.id),
@@ -139,12 +159,13 @@ impl<'a> Walk<'a> {
                     }
                     // The runner renders each `with:` value in the caller's context into the
                     // composite's input of that name.
+                    let issue_inputs = self.issue_inputs_here();
                     let inputs: UntrustedInputs = step
                         .with
                         .iter()
                         .filter_map(|(key, value)| {
                             template_expressions(value).find_map(|expr| {
-                                let given = match untrusted_source(expr, untrusted)? {
+                                let given = match untrusted_source(expr, untrusted, issue_inputs)? {
                                     Untrusted::Itself => expr,
                                     Untrusted::Given(given) => given,
                                 };
@@ -170,6 +191,15 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// The issue inputs the nodes being read can read: the workflow's, outside composites.
+    fn issue_inputs_here(&self) -> &[String] {
+        if self.composites.is_empty() {
+            &self.issue_inputs
+        } else {
+            &[]
+        }
+    }
+
     fn step_label(&self, step_id: &str) -> String {
         self.step_path
             .iter()
@@ -188,11 +218,26 @@ enum Untrusted<'a> {
     Given(&'a str),
 }
 
-/// Whether the expression `expr` brings in untrusted text, and from where.
-fn untrusted_source<'a>(expr: &str, untrusted: &'a UntrustedInputs) -> Option<Untrusted<'a>> {
+/// Whether the expression `expr` brings in untrusted text, and from where. `issue_inputs` are
+/// the inputs of type `issue` it can read.
+fn untrusted_source<'a>(
+    expr: &str,
+    untrusted: &'a UntrustedInputs,
+    issue_inputs: &[String],
+) -> Option<Untrusted<'a>> {
+    let reads_issue = |key: &str| {
+        issue_inputs.iter().any(|name| {
+            key == name
+                || key
+                    .strip_prefix(name.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+    };
     match TemplateRef::parse(expr) {
         TemplateRef::StepOutput(_) | TemplateRef::LoopPrevious(_) => Some(Untrusted::Itself),
-        TemplateRef::Input(key) if is_untrusted_run_input(key) => Some(Untrusted::Itself),
+        TemplateRef::Input(key) if is_untrusted_run_input(key) || reads_issue(key) => {
+            Some(Untrusted::Itself)
+        }
         TemplateRef::Input(key) => untrusted.get(key).map(|given| Untrusted::Given(given)),
         TemplateRef::LoopAttempt => None,
     }

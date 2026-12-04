@@ -11,7 +11,7 @@ use crate::host::module_host_slot;
 use crate::issue_sources::{host_error, issue_project, issue_source_unavailable};
 use crate::jobs::{flatten_worker_result, run_in_background};
 use crate::project_settings::{apply_project_settings_to_queue, project_settings};
-use crate::runs::held_back::held_back_queue_workflows;
+use crate::runs::held_back::waiting_queue_workflows;
 use crate::shell::shell;
 use crate::state::core;
 use crate::work_queue::{queues, start_queue_item_run};
@@ -265,10 +265,11 @@ pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
                                                 && settings.auto_start_matching_work
                                                 && !settings.archived
                                             {
-                                                // Issues whose workflow is held back wait in
-                                                // Ready for agents until it can run (BRUK-106).
+                                                // Issues whose workflow is switched off, can't
+                                                // take issues or is held back (BRUK-106) wait in
+                                                // Ready for agents until it can run them.
                                                 let held = workflows().with_untracked(|workflows| {
-                                                    held_back_queue_workflows(
+                                                    waiting_queue_workflows(
                                                         core,
                                                         settings_state,
                                                         workflows,
@@ -278,7 +279,7 @@ pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
                                                 if !held.is_empty() {
                                                     log::info!(
                                                         target: "bruk::work_queue",
-                                                        "work_queue.sync.held_back project={project_name:?} workflows={:?}",
+                                                        "work_queue.sync.waiting project={project_name:?} workflows={:?}",
                                                         held.keys().collect::<Vec<_>>()
                                                     );
                                                 }

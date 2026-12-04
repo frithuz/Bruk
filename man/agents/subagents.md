@@ -130,6 +130,9 @@ when the project sets none.
 id: review
 name: Review
 max_concurrent_subagents: 2
+inputs:
+  prompt:
+    required: true
 nodes:
   - kind: agent_task
     id: lead

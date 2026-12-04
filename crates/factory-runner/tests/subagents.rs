@@ -45,7 +45,7 @@ use factory_types::{IssueSourceAuthMode, ProjectSandboxMode, SubagentStatus, Sub
 use factory_workflows::{
     definitions::{
         AgentTaskStepDef, BRUK_CONFIG_DIR, BrukCatalog, DefinitionOrigin, WorkflowDef,
-        WorkflowNodeDef, WorkflowTriggersDef,
+        WorkflowNodeDef,
     },
     workflow_run::{
         RunExecutionState, RunStepDetail, RunStepStatus, StepSubagentRun, StepTranscriptEntry,
@@ -354,7 +354,6 @@ impl Fixture {
                 name: "Lead".to_owned(),
                 description: String::new(),
                 draft: false,
-                triggers: WorkflowTriggersDef::default(),
                 inputs: BTreeMap::new(),
                 nodes: vec![WorkflowNodeDef::AgentTask(AgentTaskStepDef {
                     id: "lead".to_owned(),
@@ -370,6 +369,7 @@ impl Fixture {
                 })],
                 max_concurrent_subagents: None,
                 origin: DefinitionOrigin::BuiltIn,
+                has_triggers: false,
             },
             catalog: BrukCatalog::load_for_project(&self.repo),
             inputs: BTreeMap::new(),

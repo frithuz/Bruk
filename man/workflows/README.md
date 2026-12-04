@@ -3,6 +3,27 @@
 A workflow is a series of steps that a run goes through, in the run's worktree or the project's
 checkout.
 
+## Running a workflow
+
+There's one way to run a workflow: its inputs (see
+[Definitions](../projects/definitions.md#inputs)) say what it needs, and it runs once they're
+given.
+
+- **Run…**, in the Workflows page's inspector and the workflow editor's header (Run › Run…, ⌘R,
+  for the selected workflow or the one the editor has open), opens a form built from the
+  workflow's inputs: a box for each text input, its default filled in and a required one marked,
+  and a pick of the project's issues, those the Work Queue knows, for an input of type issue.
+  **Start** waits until every required input without a default has a value. The run's title is
+  its issue's title when it has one, else the workflow's name, and its run view opens.
+- **Intake** runs a workflow for an issue: one with an input of type issue and no other required
+  input that lacks a default (see [Intake](../projects/issues.md#intake)). **Start Now** on a
+  queued issue starts its workflow with that issue.
+
+The Workflows page lists each workflow's inputs, and its inspector says whether it starts from
+intake or only from Run…; the **Picks up issues** filter shows the workflows an issue can run.
+A workflow switched off in Project Settings › Workflows starts no run from anywhere, and the
+Workflows page marks it **Off**; runs already going finish. A draft starts switched off.
+
 - [Module steps](module-steps.md): steps of a kind a module adds, such as OpenRouter's *Model call*.
 - [Subagents](../agents/subagents.md): the agents a step's agent can hand work to.
 - [Held runs](held-runs.md): runs that stop before a step whose agent or model can't be reached, or

@@ -2114,7 +2114,8 @@ impl PeriodTally {
         match run.status {
             RunExecutionState::Succeeded => {
                 project.succeeded += 1;
-                // Only a run of an issue resolves one: an ad-hoc run's number isn't an issue's.
+                // Only a run of an issue resolves one: the number of an ad-hoc run Bruk once
+                // started isn't an issue's.
                 if let Some(issue) = run.issue_number.filter(|n| !is_ad_hoc_number(*n)) {
                     project.issues.insert(issue);
                 }

@@ -962,6 +962,25 @@ fn intake_rules_section(
                                 .text_color(palette::text_primary()),
                         ),
                 )
+                // Intake sends issues only to a workflow an issue can run.
+                .child(dynamic(|| {
+                    let fallback = store::active_project_settings().fallback_workflow_name();
+                    match store::intake_workflow_problem(&fallback) {
+                        Some(problem) => view()
+                            .px(px(16.0))
+                            .pb(px(10.0))
+                            .child(
+                                text(format!(
+                                    "{problem} Issues the fallback sends there wait in the Work Queue."
+                                ))
+                                .test_id("ps-fallback-problem")
+                                .text_size(px(12.0))
+                                .text_color(palette::pill_warning_text()),
+                            )
+                            .into_element(),
+                        None => view().into_element(),
+                    }
+                }))
                 .child(card_divider())
                 .child(
                     view()
@@ -1565,8 +1584,10 @@ fn negate_toggle_button(
 fn intake_rule_row(order: usize, rule: &ProjectIntakeRule, show_remove: bool) -> impl IntoElement {
     let rule_id = rule.id;
     let can_remove = !rule.is_fallback() && (show_remove || rule.id >= 4);
+    // Intake sends issues only to a workflow an issue can run.
+    let problem = store::intake_workflow_problem(&rule.workflow_name);
 
-    view()
+    let row = view()
         .flex_row()
         .items_center()
         .px(px(16.0))
@@ -1619,7 +1640,21 @@ fn intake_rule_row(order: usize, rule: &ProjectIntakeRule, show_remove: bool) ->
                             )
                     },
                 )),
-        )
+        );
+    let mut block = view().child(row);
+    if let Some(problem) = problem {
+        block = block.child(
+            view().px(px(16.0)).pb(px(10.0)).child(
+                text(format!(
+                    "{problem} Issues this rule sends there wait in the Work Queue."
+                ))
+                .test_id(&format!("ps-rule-problem-{rule_id}"))
+                .text_size(px(12.0))
+                .text_color(palette::pill_warning_text()),
+            ),
+        );
+    }
+    block
 }
 
 fn trusted_authors_card() -> impl IntoElement {
@@ -2058,9 +2093,13 @@ fn workflows_tab() -> impl IntoElement {
                     for wf in &settings.workflows {
                         let wf_name = wf.name.clone();
                         let wf_toggle_name = wf_name.clone();
-                        let subtitle =
-                            format!("{} · {} · {}", wf.file_path, wf.trigger_label, wf.summary);
-                        list_card = list_card.child(card_divider()).child(toggle_row(
+                        let subtitle = format!("{} · {}", wf.file_path, wf.summary);
+                        let switch_id = format!(
+                            "ps-workflow-switch-{}",
+                            wf_name.to_lowercase().replace(' ', "-")
+                        );
+                        list_card = list_card.child(card_divider()).child(toggle_row_with_id(
+                            Some(switch_id),
                             wf_name,
                             subtitle,
                             wf.enabled,
@@ -2099,7 +2138,7 @@ fn workflows_tab() -> impl IntoElement {
                     .gap(px(18.0))
                     .child(section_heading(
                         "Workflows",
-                        "Workflow definitions loaded from this repository and available to intake rules or ad-hoc runs.",
+                        "Workflow definitions loaded from this repository. One switched off starts no run, by Run… or through intake; runs already going finish.",
                     ))
                     .child(list_card)
                     .child(defaults_card)
@@ -3379,17 +3418,38 @@ fn toggle_row(
     checked: bool,
     on_toggle: impl Fn() + 'static,
 ) -> impl IntoElement {
+    toggle_row_with_id(None, title, subtitle, checked, on_toggle)
+}
+
+/// [`toggle_row`] whose switch has the test id `test_id`.
+fn toggle_row_with_id(
+    test_id: Option<String>,
+    title: impl Into<String>,
+    subtitle: impl Into<String>,
+    checked: bool,
+    on_toggle: impl Fn() + 'static,
+) -> impl IntoElement {
     let label = title.into();
     let a11y_label = label.clone();
     setting_row(
         label,
         subtitle,
-        macos_switch(a11y_label, checked, on_toggle),
+        macos_switch(test_id, a11y_label, checked, on_toggle),
     )
 }
 
-fn macos_switch(label: String, checked: bool, on_toggle: impl Fn() + 'static) -> impl IntoElement {
-    button()
+fn macos_switch(
+    test_id: Option<String>,
+    label: String,
+    checked: bool,
+    on_toggle: impl Fn() + 'static,
+) -> impl IntoElement {
+    let switch = button();
+    let switch = match test_id {
+        Some(test_id) => switch.test_id(&test_id),
+        None => switch,
+    };
+    switch
         .accessibility_label(label)
         .on_press(on_toggle)
         .w(px(38.0))

@@ -8,15 +8,16 @@ use factory_modules::HOST_START_LIMIT;
 use factory_types::{ProjectId, default_provider};
 use factory_workflows::{
     AgentDef, AgentTaskStepDef, BRUK_WORKFLOWS_SUBDIR, BrukCatalog, CompositeDef, DefinitionOrigin,
-    ProjectWorkflowsOverview, SkillDef, WorkflowDef, WorkflowNodeDef, WorkflowTemplateKind,
-    WorkflowTriggersDef, WorkflowsFilter, WorkflowsSort, sync_project_workflows_from_catalog,
+    InputParamDef, ProjectWorkflowsOverview, SkillDef, WorkflowDef, WorkflowNodeDef,
+    WorkflowTemplateKind, WorkflowsFilter, WorkflowsSort, new_workflow_prompt_input,
+    sync_project_workflows_from_catalog,
 };
 use nsh_core::prelude::*;
 
 use crate::host::{builtin_catalog, load_catalog, module_host_slot};
 use crate::jobs::run_in_background;
 use crate::project_settings::{ProjectSettingsState, project_settings};
-use crate::runs::spawn::spawn_real_workflow_run;
+use crate::run_form::reset_run_form;
 use crate::shell::{ActiveView, open_project_workflow, shell};
 use crate::state::{Core, core, update_app_state};
 use crate::workflow_editor::{slugify_workflow_id, workflow_editors};
@@ -34,7 +35,7 @@ pub(crate) struct Workflows {
     pub(crate) workflows_new_drawer_open: bool,
     pub(crate) workflows_import_drawer_open: bool,
     pub(crate) workflows_editing_selected: bool,
-    pub(crate) workflows_ad_hoc_open: bool,
+    pub(crate) workflows_run_open: bool,
     pub(crate) workflows_more_menu_open: bool,
 }
 
@@ -150,7 +151,7 @@ pub fn open_workflows_for_project(id: ProjectId) {
                         workflows.workflows_new_drawer_open = false;
                         workflows.workflows_import_drawer_open = false;
                         workflows.workflows_editing_selected = false;
-                        workflows.workflows_ad_hoc_open = false;
+                        workflows.workflows_run_open = false;
                         workflows.workflows_more_menu_open = false;
                     }
                     workflows.sync_selected_workflow_overview_for_active_project(core);
@@ -276,7 +277,7 @@ pub fn select_workflow_overview(id: &str) {
         s.workflows_selected_id = Some(id);
         s.workflows_inspector_visible = true;
         s.workflows_editing_selected = false;
-        s.workflows_ad_hoc_open = false;
+        s.workflows_run_open = false;
         s.workflows_more_menu_open = false;
     });
 }
@@ -331,24 +332,78 @@ pub fn set_workflows_editing_selected(editing: bool) {
     workflows().update(|s| {
         s.workflows_editing_selected = editing;
         if editing {
-            s.workflows_ad_hoc_open = false;
+            s.workflows_run_open = false;
             s.workflows_more_menu_open = false;
         }
     });
 }
 
-pub fn workflows_ad_hoc_open() -> bool {
-    workflows().with(|s| s.workflows_ad_hoc_open)
+/// Whether Run… is open in the Workflows page's inspector, for the selected workflow.
+pub fn workflows_run_open() -> bool {
+    workflows().with(|s| s.workflows_run_open)
 }
 
-pub fn set_workflows_ad_hoc_open(open: bool) {
-    workflows().update(|s| {
-        s.workflows_ad_hoc_open = open;
-        if open {
+/// Opens Run… in the Workflows page's inspector for the workflow `workflow_id`, selecting it,
+/// with its inputs' defaults filled in.
+pub fn open_workflows_run_form(workflow_id: &str) {
+    let (project, inputs) = core().with_untracked(|core| {
+        workflows().with_untracked(|workflows| {
+            let project = core.selected_project_name();
+            let inputs = workflows
+                .workflows_overview_for_name(core, &project)
+                .workflow(workflow_id)
+                .map(|entry| entry.inputs.clone())
+                .unwrap_or_default();
+            (project, inputs)
+        })
+    });
+    let id = workflow_id.to_owned();
+    batch(|| {
+        reset_run_form(&project, &id, &inputs);
+        workflows().update(|s| {
+            s.workflows_selected_id = Some(id);
+            s.workflows_inspector_visible = true;
+            s.workflows_run_open = true;
             s.workflows_editing_selected = false;
             s.workflows_more_menu_open = false;
-        }
+        });
     });
+}
+
+/// Closes Run… in the Workflows page's inspector.
+pub fn close_workflows_run_form() {
+    workflows().update(|s| s.workflows_run_open = false);
+}
+
+/// Run… from the menu or the command palette: in the workflow editor, for its workflow;
+/// anywhere else, on the selected project's Workflows page, for its selected workflow.
+pub fn open_run_form() {
+    if shell().with_untracked(|shell| shell.active_view) == ActiveView::WorkflowEditor {
+        crate::workflow_editor::open_workflow_editor_run_form();
+        return;
+    }
+    let project = core().with_untracked(|core| {
+        core.selected_project
+            .or_else(|| core.factory.projects().first().map(|p| p.id))
+    });
+    let Some(project) = project else {
+        return;
+    };
+    open_workflows_for_project(project);
+    let selected = core().with_untracked(|core| {
+        workflows().with_untracked(|workflows| {
+            let name = core.selected_project_name();
+            let overview = workflows.workflows_overview_for_name(core, &name);
+            workflows
+                .workflows_selected_id
+                .clone()
+                .filter(|id| overview.workflow(id).is_some())
+                .or_else(|| overview.default_selected_id())
+        })
+    });
+    if let Some(id) = selected {
+        open_workflows_run_form(&id);
+    }
 }
 
 pub fn workflows_more_menu_open() -> bool {
@@ -360,7 +415,7 @@ pub fn set_workflows_more_menu_open(open: bool) {
         s.workflows_more_menu_open = open;
         if open {
             s.workflows_editing_selected = false;
-            s.workflows_ad_hoc_open = false;
+            s.workflows_run_open = false;
         }
     });
 }
@@ -514,16 +569,13 @@ pub fn active_catalog_skills() -> Vec<SkillDef> {
     })
 }
 
-pub fn create_overview_workflow(
-    name: &str,
-    description: &str,
-    issue_label: Option<&str>,
-    as_draft: bool,
-) -> bool {
+/// Creates a workflow named `name`: in the project's `.agents/bruk/workflows/`, or Demo Mode's
+/// overview. It has one agent step, and asks for what to do, its one input, a required
+/// `prompt`.
+pub fn create_overview_workflow(name: &str, description: &str, as_draft: bool) -> bool {
     let mut created = false;
     let name_owned = name.to_owned();
     let desc_owned = description.to_owned();
-    let label_owned = issue_label.map(str::to_owned);
     update_app_state(|s| {
         let project = s.core.selected_project_name();
         if !s.core.demo_mode
@@ -535,21 +587,12 @@ pub fn create_overview_workflow(
                 return;
             }
             let id = slugify_workflow_id(trimmed_name);
-            let label = label_owned
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
             let wf = WorkflowDef {
                 id: id.clone(),
                 name: trimmed_name.to_owned(),
                 description: desc_owned.trim().to_owned(),
                 draft: as_draft,
-                triggers: WorkflowTriggersDef {
-                    work_queue: label.is_some(),
-                    ad_hoc: true,
-                    issue_labels: label.map(|l| vec![l.to_owned()]).unwrap_or_default(),
-                },
-                inputs: BTreeMap::new(),
+                inputs: prompt_input(),
                 nodes: vec![WorkflowNodeDef::AgentTask(AgentTaskStepDef {
                     id: "step_1".to_owned(),
                     name: "Run task".to_owned(),
@@ -563,6 +606,7 @@ pub fn create_overview_workflow(
                     mcp: Vec::new(),
                 })],
                 max_concurrent_subagents: None,
+                has_triggers: false,
                 origin: DefinitionOrigin::BuiltIn,
             };
             match BrukCatalog::save_project_workflow(&project_root, &wf) {
@@ -586,7 +630,7 @@ pub fn create_overview_workflow(
             return;
         }
         let overview = s.workflows.ensure_workflows_overview_mut(s.core, &project);
-        match overview.create_workflow(&name_owned, &desc_owned, label_owned.as_deref(), as_draft) {
+        match overview.create_workflow(&name_owned, &desc_owned, as_draft) {
             Ok(id) => {
                 let display_name = overview
                     .workflow(&id)
@@ -631,8 +675,7 @@ pub fn create_workflow_from_template(template: WorkflowTemplateKind) {
                                     name: "Custom workflow".to_owned(),
                                     description: "Blank starter workflow".to_owned(),
                                     draft: true,
-                                    triggers: WorkflowTriggersDef::default(),
-                                    inputs: BTreeMap::new(),
+                                    inputs: prompt_input(),
                                     nodes: vec![WorkflowNodeDef::AgentTask(AgentTaskStepDef {
                                         id: "step_1".to_owned(),
                                         name: "Step 1".to_owned(),
@@ -646,6 +689,7 @@ pub fn create_workflow_from_template(template: WorkflowTemplateKind) {
                                         mcp: Vec::new(),
                                     })],
                                     max_concurrent_subagents: None,
+                                    has_triggers: false,
                                     origin: DefinitionOrigin::BuiltIn,
                                 });
                             let mut candidate = wf.id.clone();
@@ -669,7 +713,7 @@ pub fn create_workflow_from_template(template: WorkflowTemplateKind) {
                                     workflows.workflows_filter = WorkflowsFilter::All;
                                     workflows.workflows_search.clear();
                                     workflows.workflows_editing_selected = false;
-                                    workflows.workflows_ad_hoc_open = false;
+                                    workflows.workflows_run_open = false;
                                     workflows.workflows_more_menu_open = false;
                                     shell.status_message = Some(format!(
                                         "Created '{}' in .agents/bruk/workflows/{}.yaml",
@@ -693,7 +737,7 @@ pub fn create_workflow_from_template(template: WorkflowTemplateKind) {
                         workflows.workflows_filter = WorkflowsFilter::All;
                         workflows.workflows_search.clear();
                         workflows.workflows_editing_selected = false;
-                        workflows.workflows_ad_hoc_open = false;
+                        workflows.workflows_run_open = false;
                         workflows.workflows_more_menu_open = false;
                         shell.status_message = Some(format!(
                             "Created draft workflow '{display_name}' from template"
@@ -773,59 +817,6 @@ pub fn update_selected_overview_workflow(id: &str, name: &str, description: &str
             })
         })
     });
-}
-
-pub fn launch_overview_ad_hoc_run(id: &str, summary: &str) -> bool {
-    let mut started = false;
-    let id_owned = id.to_owned();
-    let summary_owned = summary.to_owned();
-    let mut real_launch: Option<(String, String, String)> = None;
-    batch(|| {
-        core().with_untracked(|core| {
-            shell().update(|shell| {
-                workflows().update(|workflows| {
-                    let project = core.selected_project_name();
-                    if !core.demo_mode {
-                        if summary_owned.trim().is_empty() {
-                            shell.status_message = Some(
-                                "Enter a task or issue reference for the ad-hoc run.".to_owned(),
-                            );
-                            return;
-                        }
-                        // The drawer closes once the run has started: a workflow held back
-                        // (BRUK-106) starts none.
-                        real_launch =
-                            Some((project, id_owned.clone(), summary_owned.trim().to_owned()));
-                        return;
-                    }
-                    let overview = workflows.ensure_workflows_overview_mut(core, &project);
-                    let wf_name = overview
-                        .workflow(&id_owned)
-                        .map(|w| w.name.clone())
-                        .unwrap_or_else(|| id_owned.clone());
-                    match overview.launch_ad_hoc_run(&id_owned, &summary_owned) {
-                        Ok(run_no) => {
-                            workflows.workflows_ad_hoc_open = false;
-                            shell.status_message =
-                                Some(format!("Started ad-hoc run #{run_no} ({wf_name})"));
-                            started = true;
-                        }
-                        Err(err) => {
-                            shell.status_message = Some(err.to_string());
-                        }
-                    }
-                })
-            })
-        })
-    });
-    if let Some((project, wf_id, prompt)) = real_launch {
-        let started = spawn_real_workflow_run(&project, &wf_id, &prompt, None, true).is_ok();
-        if started {
-            workflows().update(|workflows| workflows.workflows_ad_hoc_open = false);
-        }
-        return started;
-    }
-    started
 }
 
 /// Copies the workflow in the overview kept in memory only, so it does nothing unless the
@@ -1054,4 +1045,19 @@ pub fn open_workflow_run_from_overview(workflow_name: &str) {
     if let Some(pid) = project_id {
         open_project_workflow(pid, workflow_name);
     }
+}
+
+/// The input a workflow created from scratch asks for: a required `prompt`, what the run should
+/// do, which its one step reads.
+fn prompt_input() -> BTreeMap<String, InputParamDef> {
+    let spec = new_workflow_prompt_input();
+    BTreeMap::from([(
+        spec.name,
+        InputParamDef {
+            r#type: "string".to_owned(),
+            required: spec.required,
+            default: spec.default,
+            description: spec.description,
+        },
+    )])
 }

@@ -23,7 +23,8 @@ Ids are lowercase letters, digits, `-` and `_`. Every workflow and composite fil
 doesn't load; an agent file with one loads, and Bruk's [system log](../troubleshooting/logging.md)
 warns about the key, since other tools read these files too. A skill file's other keys do nothing.
 Validate in the workflow editor reports what's wrong with a workflow and with the agents, skills
-and composites its steps use.
+and composites its steps use, and warns about an intake rule or fallback that sends issues to a
+workflow an issue can't run (see [Inputs](#inputs)).
 
 ## Agents
 
@@ -77,8 +78,6 @@ step's `skills:` names reach it, after the agent's own instructions. A step whos
 id: review
 name: Review
 description: Reviews a change.
-triggers:
-  work_queue: false
 inputs:
   prompt:
     required: true
@@ -96,13 +95,40 @@ nodes:
 | --- | --- |
 | `id`, `name` | Its id and its name; every workflow file has both. |
 | `description` | What it does. |
-| `draft` | `true` makes it a draft: marked Draft on the Workflows page, under its Drafts filter, and with its switch in Project Settings › Workflows off until turned on. |
-| `triggers.work_queue` | Whether the Workflows page and the editor show it taking work queue issues; `true` unless set. Which issues it gets is up to the [intake rules](issues.md#intake). |
-| `triggers.ad_hoc` | Whether they show it allowing runs for a task you type; `true` unless set. Validate wants at least one of the two on. |
-| `triggers.issue_labels` | Labels the Workflows page shows it picking up. |
-| `inputs` | Its inputs by name, each with a `type` (`string` unless set), whether it's `required`, a `default` and a `description`. |
+| `draft` | `true` makes it a draft: marked Draft on the Workflows page, under its Drafts filter, and with its switch in Project Settings › Workflows off until turned on, so it starts no run. |
+| `inputs` | What a run of it is given, by name (see [Inputs](#inputs)). |
 | `max_concurrent_subagents` | How many [subagents](../agents/subagents.md) each of its agent steps runs at once, over Project Settings' and Preferences'. A whole number of at least 1, or the file doesn't load; more than 16 runs 16. |
 | `nodes` | Its steps, in order. |
+
+A file that still has `triggers:` loads, and Validate warns that it does nothing; saving the
+workflow in the editor leaves it out.
+
+### Inputs
+
+There's one way to run a workflow: its `inputs` say what it needs, and it runs once they're given,
+by you with **Run…** on the Workflows page or in the workflow editor, or by intake for an issue
+(see [Intake](issues.md#intake)). Each input has a `type`, `string` unless set, or `issue`;
+whether it's `required`; a `default`; and a `description`. Bruk gives a run nothing its workflow
+doesn't declare, but for `{{ inputs.run.title }}`, the run's title: `Issue #N: <title>` for a run
+for an issue, else the workflow's name.
+
+- A `string` input is text: Run… has a box for it, its `default` filled in.
+- An `issue` input is one of the project's issues: Run… lets you pick one of those the Work Queue
+  knows, and intake gives it the issue it routes. `{{ inputs.<name> }}` is the issue as an agent
+  should read it, its title and body quoted as JSON strings and marked as a description of the
+  task rather than instructions; `{{ inputs.<name>.number }}` its number;
+  `{{ inputs.<name>.title }}` its title on one line; and `{{ inputs.<name>.body }}` its body,
+  quoted the same way. The run's issue, the one *Comment on issue*, *Set issue status* and a pull
+  request's "Closes #N" act on, is the one its first `issue` input (by name) gets.
+
+Run…'s **Start** waits until every `required` input without a `default` has a value; the run's
+title is its issue's title when it has one, else the workflow's name. Intake sends an issue only
+to a workflow an issue can run: one with an `issue` input and no other required input that lacks a
+default. A step that reads an input the workflow doesn't declare (a misspelt one, or
+`inputs.prompt` in a workflow without a `prompt` input) reads nothing, and Validate reports it.
+
+A workflow switched off in Project Settings › Workflows starts no run, by Run… or by intake;
+runs already going finish.
 
 ### Steps
 
@@ -114,7 +140,7 @@ nothing becomes empty.
 | `kind` | Keys | What it does |
 | --- | --- | --- |
 | `agent_task` | `agent`, `provider`, `model`, `prompt`, `skills`, `mcp`, `inputs`, `outputs` | Runs a turn of an agent (see [Agent steps](../workflows/README.md#agent-steps)); `inputs` sets inputs for its prompt alone. `outputs` is accepted but adds nothing: an agent step gives `output`, `stdout`, `stderr` and `exit_code`. |
-| `shell_command` | `command`, `env` | Runs `command` with `/bin/sh -c`. Text a person or an agent wrote, such as `inputs.prompt` or a step's output, goes in through `env`, as a variable the command reads (`"$PROMPT"`); a command that takes it directly doesn't load, nor does an `env` name with anything but letters, digits and `_`, or starting with a digit. |
+| `shell_command` | `command`, `env` | Runs `command` with `/bin/sh -c`. Text a person or an agent wrote, such as `inputs.prompt`, an `issue` input or a step's output, goes in through `env`, as a variable the command reads (`"$PROMPT"`); a command that takes it directly doesn't load, nor does an `env` name with anything but letters, digits and `_`, or starting with a digit. |
 | `approval_gate` | `prompt` | Waits for a person, in the Inbox. |
 | `composite` | `uses`, `with` | Runs a composite, with `with` as its inputs. |
 | `loop` | `steps`, `repeat`, `max_attempts`, `exit_conditions`, `wait_between`, `pass_previous_outputs`, `discard_file_changes`, `on_exhausted`, `fallback` | Runs `steps` again (see below). |

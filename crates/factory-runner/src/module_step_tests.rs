@@ -30,7 +30,7 @@ use factory_types::{
 use factory_workflows::{
     definitions::{
         BrukCatalog, DefinitionOrigin, LoopExitConditionDef, LoopNodeDef, ModuleStepDef,
-        ShellCommandStepDef, WorkflowDef, WorkflowNodeDef, WorkflowTriggersDef,
+        ShellCommandStepDef, WorkflowDef, WorkflowNodeDef,
     },
     workflow_run::{RunExecutionState, RunStepStatus, StepTranscriptEntry, ToolStatusTone},
 };
@@ -229,11 +229,11 @@ fn request(
             name: "Notify".to_owned(),
             description: String::new(),
             draft: false,
-            triggers: WorkflowTriggersDef::default(),
             inputs: BTreeMap::new(),
             nodes,
             max_concurrent_subagents: None,
             origin: DefinitionOrigin::BuiltIn,
+            has_triggers: false,
         },
         catalog: BrukCatalog::builtin_only(),
         inputs: BTreeMap::new(),

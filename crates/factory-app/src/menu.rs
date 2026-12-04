@@ -387,13 +387,10 @@ fn run_menu(snapshot: &MenuSnapshot) -> MenuItem {
         "Pause"
     };
     let mut items = vec![
-        MenuItem::new("Ad-hoc Run")
+        MenuItem::new("Run…")
             .shortcut("mod+r")
             .disabled(!snapshot.has_projects)
-            .on_select(open_ad_hoc_run),
-        MenuItem::new("Ad-hoc Run with Inputs…")
-            .shortcut("mod+shift+r")
-            .disabled(true),
+            .on_select(open_run_form),
         MenuItem::new("Start Next Queued Issue")
             .shortcut("alt+mod+enter")
             .disabled(!snapshot.has_queued_issues)
@@ -654,12 +651,9 @@ pub(crate) fn sync_project_issues() {
     main_window().focus();
 }
 
-pub(crate) fn open_ad_hoc_run() {
-    if store::active_view() == store::ActiveView::WorkflowEditor {
-        store::set_workflow_editor_ad_hoc_open(true);
-    } else {
-        store::open_work_queue_ad_hoc();
-    }
+/// Run…: for the workflow the editor has open, or else the Workflows page's selected one.
+pub(crate) fn open_run_form() {
+    store::open_run_form();
     main_window().focus();
 }
 

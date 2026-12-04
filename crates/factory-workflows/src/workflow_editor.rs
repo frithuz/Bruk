@@ -15,13 +15,12 @@ use crate::{
         CommentOnIssueStepDef, CompositeDef, CompositeStepDef, ConditionStepDef, DefinitionOrigin,
         DiagnosticSeverity, LoopExitConditionDef, LoopNodeDef, ModuleStepDef,
         OpenPullRequestStepDef, ResolvedAgent, SetIssueStatusStepDef, ShellCommandStepDef,
-        SubagentProblem, WorkflowDef, WorkflowNodeDef, WorkflowTriggersDef, invalid_module_steps,
-        invalid_step_ids,
+        SubagentProblem, TRIGGERS_DO_NOTHING, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef,
+        invalid_module_steps, invalid_step_ids,
     },
-    shell_safety::{ShellStepProblem, shell_step_problems, shell_step_problems_with_catalog},
+    shell_safety::{ShellStepProblem, workflow_shell_step_problems},
     workflows_overview::{
-        WorkflowOverviewEntry, WorkflowStepGroup, WorkflowStepPreview, WorkflowTriggerKind,
-        module_step_actor,
+        WorkflowOverviewEntry, WorkflowStepGroup, WorkflowStepPreview, module_step_actor,
     },
 };
 
@@ -226,15 +225,6 @@ pub struct LoopExitCondition {
     pub expected: String,
 }
 
-/// Trigger header configuration displayed in the `Starts from` block at the top of the canvas.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EditorTriggerConfig {
-    pub work_queue_enabled: bool,
-    pub work_queue_label: String,
-    pub ad_hoc_allowed: bool,
-    pub inputs_summary: String,
-}
-
 /// Individual step node on the visual canvas (either top-level or inside a loop).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditorStep {
@@ -436,7 +426,8 @@ pub enum EditorNode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EditorSelection {
-    Trigger,
+    /// The workflow's inputs, at the top of the canvas.
+    Inputs,
     Step(String),
     Loop(String),
     Fallback(String),
@@ -464,6 +455,30 @@ pub struct ValidationReport {
 }
 
 impl ValidationReport {
+    /// Adds `warnings` (each once), saying so in the summary.
+    pub fn add_warnings(&mut self, warnings: impl IntoIterator<Item = String>) {
+        let before = self.warnings.len();
+        for warning in warnings {
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
+        if self.warnings.len() == before {
+            return;
+        }
+        self.summary = if self.is_valid {
+            let base = self
+                .summary
+                .split(", with ")
+                .next()
+                .unwrap_or(&self.summary)
+                .to_owned();
+            valid_summary_with_warnings(&base, self.warnings.len())
+        } else {
+            invalid_summary(self.issues.len(), self.warnings.len())
+        };
+    }
+
     /// Adds `issues` (each once), and says the workflow isn't valid when there are any.
     pub fn add_issues(&mut self, issues: impl IntoIterator<Item = String>) {
         for issue in issues {
@@ -512,7 +527,9 @@ pub struct WorkflowEditorDocument {
     #[serde(default)]
     pub origin: Option<DefinitionOrigin>,
     pub has_unsaved_changes: bool,
-    pub trigger: EditorTriggerConfig,
+    /// Its inputs as the top of the canvas lists them (see [`inputs_summary`]).
+    #[serde(default)]
+    pub inputs_summary: String,
     pub nodes: Vec<EditorNode>,
     pub selected: EditorSelection,
     pub revisions: Vec<EditorRevision>,
@@ -540,12 +557,7 @@ impl WorkflowEditorDocument {
             is_draft: false,
             origin: None,
             has_unsaved_changes: true,
-            trigger: EditorTriggerConfig {
-                work_queue_enabled: true,
-                work_queue_label: "Work queue · intake rules".to_owned(),
-                ad_hoc_allowed: true,
-                inputs_summary: "inputs: issue (optional for ad-hoc) · branch".to_owned(),
-            },
+            inputs_summary: inputs_summary(&[WorkflowInputSpec::issue("issue").required()]),
             nodes: vec![
                 EditorNode::Step(EditorStep {
                     id: "step-read-plan".to_owned(),
@@ -779,11 +791,6 @@ impl WorkflowEditorDocument {
             }
         }
 
-        let work_queue_enabled = entry
-            .triggers
-            .iter()
-            .any(|t| t.kind == WorkflowTriggerKind::WorkQueue);
-
         Self {
             project_name: project_name.to_owned(),
             workflow_id: entry.id.clone(),
@@ -792,22 +799,9 @@ impl WorkflowEditorDocument {
             is_draft: false,
             origin: None,
             has_unsaved_changes: false,
-            trigger: EditorTriggerConfig {
-                work_queue_enabled,
-                work_queue_label: if work_queue_enabled {
-                    "Work queue · intake rules".to_owned()
-                } else {
-                    "Work queue disabled".to_owned()
-                },
-                ad_hoc_allowed: entry.ad_hoc_allowed,
-                inputs_summary: if work_queue_enabled {
-                    "inputs: issue (optional for ad-hoc) · branch".to_owned()
-                } else {
-                    "inputs: branch · target_ref".to_owned()
-                },
-            },
+            inputs_summary: inputs_summary(&entry.inputs),
             nodes,
-            selected: default_selection.unwrap_or(EditorSelection::Trigger),
+            selected: default_selection.unwrap_or(EditorSelection::Inputs),
             revisions: vec![EditorRevision {
                 version: 1,
                 label: format!("Initial '{}' workflow definition", entry.name),
@@ -833,14 +827,9 @@ impl WorkflowEditorDocument {
             is_draft: false,
             origin: None,
             has_unsaved_changes: false,
-            trigger: EditorTriggerConfig {
-                work_queue_enabled: false,
-                work_queue_label: "Work queue disabled".to_owned(),
-                ad_hoc_allowed: true,
-                inputs_summary: "inputs: branch".to_owned(),
-            },
+            inputs_summary: inputs_summary(&[]),
             nodes: Vec::new(),
-            selected: EditorSelection::Trigger,
+            selected: EditorSelection::Inputs,
             revisions: Vec::new(),
             next_id_counter: 1,
             loaded_from: None,
@@ -925,7 +914,7 @@ impl WorkflowEditorDocument {
             EditorSelection::Loop(_) => Some(StepTypeKind::Loop),
             EditorSelection::Step(step_id) => self.find_step(step_id).map(|s| s.kind),
             EditorSelection::Fallback(_) => Some(StepTypeKind::CommentOnIssue),
-            EditorSelection::Trigger => None,
+            EditorSelection::Inputs => None,
         }
     }
 
@@ -1115,7 +1104,7 @@ impl WorkflowEditorDocument {
                     EditorNode::Step(s) => EditorSelection::Step(s.id.clone()),
                     EditorNode::Loop(l) => EditorSelection::Loop(l.id.clone()),
                 })
-                .unwrap_or(EditorSelection::Trigger);
+                .unwrap_or(EditorSelection::Inputs);
         }
         removed
     }
@@ -1300,24 +1289,11 @@ impl WorkflowEditorDocument {
         }
     }
 
-    pub fn toggle_trigger_work_queue(&mut self) {
-        self.trigger.work_queue_enabled = !self.trigger.work_queue_enabled;
-        self.has_unsaved_changes = true;
-    }
-
-    pub fn toggle_trigger_ad_hoc(&mut self) {
-        self.trigger.ad_hoc_allowed = !self.trigger.ad_hoc_allowed;
-        self.has_unsaved_changes = true;
-    }
-
     /// Validates the workflow graph and returns structured diagnostics.
     pub fn validate(&self) -> ValidationReport {
         let mut issues = Vec::new();
         if self.workflow_name.trim().is_empty() {
             issues.push("Workflow name cannot be empty.".to_owned());
-        }
-        if !self.trigger.work_queue_enabled && !self.trigger.ad_hoc_allowed {
-            issues.push("Enable at least one trigger (Work queue or Ad-hoc runs).".to_owned());
         }
         if self.total_step_count() == 0 {
             issues.push("Workflow must include at least one step.".to_owned());
@@ -1365,7 +1341,7 @@ impl WorkflowEditorDocument {
             format!("Step id '{id}' can only use lowercase letters, digits, '-' and '_'.")
         }));
         issues.extend(
-            shell_step_problems(&workflow.nodes)
+            workflow_shell_step_problems(&workflow, None)
                 .iter()
                 .map(shell_step_issue),
         );
@@ -1559,16 +1535,7 @@ impl WorkflowEditorDocument {
             }
         }
 
-        let inputs_summary = if workflow.inputs.is_empty() {
-            if workflow.triggers.work_queue {
-                "inputs: issue (optional for ad-hoc) · branch".to_owned()
-            } else {
-                "inputs: prompt · branch".to_owned()
-            }
-        } else {
-            let names: Vec<&str> = workflow.inputs.keys().map(String::as_str).collect();
-            format!("inputs: {}", names.join(" · "))
-        };
+        let inputs_summary = inputs_summary(&workflow.input_specs());
 
         let origin_path = workflow
             .origin
@@ -1586,18 +1553,9 @@ impl WorkflowEditorDocument {
             is_draft: workflow.draft,
             origin: Some(workflow.origin.clone()),
             has_unsaved_changes: false,
-            trigger: EditorTriggerConfig {
-                work_queue_enabled: workflow.triggers.work_queue,
-                work_queue_label: if workflow.triggers.work_queue {
-                    "Work queue · intake rules".to_owned()
-                } else {
-                    "Work queue disabled".to_owned()
-                },
-                ad_hoc_allowed: workflow.triggers.ad_hoc,
-                inputs_summary,
-            },
+            inputs_summary,
             nodes,
-            selected: default_selection.unwrap_or(EditorSelection::Trigger),
+            selected: default_selection.unwrap_or(EditorSelection::Inputs),
             revisions: vec![EditorRevision {
                 version: 1,
                 label: format!("Loaded from {origin_path}"),
@@ -1612,9 +1570,10 @@ impl WorkflowEditorDocument {
     /// `.agents/bruk/workflows/`, keeping the origin it was opened from so it's saved back to
     /// that file.
     ///
-    /// A document opened from a workflow keeps what the editor doesn't edit (its inputs, intake
-    /// labels, id and subagents at once, and each step's settings the editor doesn't show), and
-    /// writes back steps that weren't touched exactly as they were.
+    /// A document opened from a workflow keeps what the editor doesn't edit (its inputs, id and
+    /// subagents at once, and each step's settings the editor doesn't show), and writes back
+    /// steps that weren't touched exactly as they were. A `triggers:` its file had, which does
+    /// nothing, is left out.
     pub fn to_workflow_def(&self) -> WorkflowDef {
         let loaded = self.loaded_from.as_deref();
         let id = match loaded {
@@ -1636,10 +1595,9 @@ impl WorkflowEditorDocument {
                 None => editor_node_to_workflow_node(node),
             })
             .collect();
-        let (issue_labels, inputs, max_concurrent_subagents) = loaded
+        let (inputs, max_concurrent_subagents) = loaded
             .map(|loaded| {
                 (
-                    loaded.workflow.triggers.issue_labels.clone(),
                     loaded.workflow.inputs.clone(),
                     loaded.workflow.max_concurrent_subagents,
                 )
@@ -1650,14 +1608,10 @@ impl WorkflowEditorDocument {
             name: self.workflow_name.clone(),
             description: self.description.clone(),
             draft: self.is_draft,
-            triggers: WorkflowTriggersDef {
-                work_queue: self.trigger.work_queue_enabled,
-                ad_hoc: self.trigger.ad_hoc_allowed,
-                issue_labels,
-            },
             inputs,
             nodes,
             max_concurrent_subagents,
+            has_triggers: false,
             origin: self.origin.clone().unwrap_or_default(),
         }
     }
@@ -1900,11 +1854,26 @@ impl WorkflowEditorDocument {
         }
         // `validate` already read the shell steps on their own; add what the composites they use
         // pass on.
-        for problem in shell_step_problems_with_catalog(&self.to_workflow_def().nodes, catalog) {
+        for problem in workflow_shell_step_problems(&workflow, Some(catalog)) {
             let issue = shell_step_issue(&problem);
             if !report.issues.contains(&issue) {
                 report.issues.push(issue);
             }
+        }
+        // A step that reads an input the workflow doesn't declare reads nothing: inputs are what
+        // a run is given, by Run… or by intake for an issue.
+        for reference in workflow.undeclared_input_references() {
+            let issue = as_sentence(&reference.to_string());
+            if !report.issues.contains(&issue) {
+                report.issues.push(issue);
+            }
+        }
+        if self
+            .loaded_from
+            .as_deref()
+            .is_some_and(|loaded| loaded.workflow.has_triggers)
+        {
+            warnings.push(TRIGGERS_DO_NOTHING.to_owned());
         }
         report.is_valid = report.issues.is_empty();
         report.warnings = warnings;
@@ -1933,9 +1902,34 @@ fn step_agent_provider(
         .or_else(|| models.default_provider.clone())
 }
 
+/// A workflow's inputs as the top of the editor's canvas lists them: `inputs: issue (issue,
+/// required) · test_command (text, default "cargo test")`, or `No inputs`.
+pub fn inputs_summary(inputs: &[WorkflowInputSpec]) -> String {
+    if inputs.is_empty() {
+        return "No inputs".to_owned();
+    }
+    let described: Vec<String> = inputs
+        .iter()
+        .map(|input| {
+            let kind = if input.issue { "issue" } else { "text" };
+            match (&input.default, input.required) {
+                (Some(default), _) => format!("{} ({kind}, default \"{default}\")", input.name),
+                (None, true) => format!("{} ({kind}, required)", input.name),
+                (None, false) => format!("{} ({kind})", input.name),
+            }
+        })
+        .collect();
+    format!("inputs: {}", described.join(" · "))
+}
+
 /// A shell step problem as a sentence in the validation report.
 fn shell_step_issue(problem: &ShellStepProblem) -> String {
-    let message = problem.to_string();
+    as_sentence(&problem.to_string())
+}
+
+/// `message` as a sentence in the validation report: capitalized, ending in a full stop.
+fn as_sentence(message: &str) -> String {
+    let message = message.to_owned();
     let mut chars = message.chars();
     match chars.next() {
         Some(first) => format!("{}{}.", first.to_uppercase(), chars.as_str()),
@@ -2472,6 +2466,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::definitions::InputParamDef;
     use crate::workflows_overview::ProjectWorkflowsOverview;
 
     #[test]
@@ -2505,7 +2500,6 @@ mod tests {
         let saved = doc.to_workflow_def();
         assert_eq!(saved.id, original.id);
         assert_eq!(saved.inputs, original.inputs);
-        assert_eq!(saved.triggers.issue_labels, original.triggers.issue_labels);
         let composites: Vec<&CompositeStepDef> = saved
             .nodes
             .iter()
@@ -2541,10 +2535,19 @@ mod tests {
             name: "Shell".to_owned(),
             description: String::new(),
             draft: false,
-            triggers: WorkflowTriggersDef::default(),
-            inputs: BTreeMap::new(),
+            // What a person typed: the shell steps take it only through env.
+            inputs: BTreeMap::from([(
+                "prompt".to_owned(),
+                InputParamDef {
+                    r#type: "string".to_owned(),
+                    required: false,
+                    default: None,
+                    description: String::new(),
+                },
+            )]),
             nodes,
             max_concurrent_subagents: None,
+            has_triggers: false,
             origin: DefinitionOrigin::BuiltIn,
         }
     }
@@ -3172,5 +3175,33 @@ mod tests {
                 "The workflow's max_concurrent_subagents must be a whole number of at least 1, not 0."
             ]
         );
+    }
+    /// Validate in the editor reports a step that reads an input the workflow doesn't declare,
+    /// and warns about a `triggers:` its file had, which saving leaves out.
+    #[test]
+    fn validate_reports_undeclared_inputs_and_warns_about_triggers() {
+        let catalog = BrukCatalog::builtin_only();
+        let mut original =
+            shell_workflow(vec![WorkflowNodeDef::ShellCommand(ShellCommandStepDef {
+                id: "run".to_owned(),
+                name: "Run".to_owned(),
+                command: "printf '%s' \"$PROMPT\"".to_owned(),
+                env: BTreeMap::from([
+                    ("PROMPT".to_owned(), "{{ inputs.prompt }}".to_owned()),
+                    ("TARGET".to_owned(), "{{ inputs.target }}".to_owned()),
+                ]),
+            })]);
+        original.has_triggers = true;
+        let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+
+        let report = doc.validate_with_catalog(&catalog, &AgentModels::default());
+        assert!(!report.is_valid);
+        assert_eq!(
+            report.issues,
+            ["Step 'Run' reads '{{ inputs.target }}', an input the workflow doesn't declare."]
+        );
+        assert_eq!(report.warnings, [TRIGGERS_DO_NOTHING]);
+        assert!(!doc.to_workflow_def().has_triggers);
+        assert_eq!(doc.inputs_summary, "inputs: prompt (text)");
     }
 }

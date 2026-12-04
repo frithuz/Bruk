@@ -20,10 +20,18 @@ which workflow each one runs:
 - **Intake rules**, in order: an issue runs the workflow of the first rule it matches, else the
   **Fallback workflow**. One that matches no rule, with no fallback, waits in Unmatched. With no
   rules and no fallback at all, every issue queues as Unassigned, for you to pick its workflow.
+  Intake only sends an issue to a workflow an issue can run: one with an input of type issue,
+  which gets the issue, and no other required input that lacks a default (see
+  [Inputs](definitions.md#inputs)). A rule or fallback that names any other is flagged here and by
+  Validate in the workflow editor, and the issues it sends wait in Ready for agents as **Can't
+  take issues**, saying why. So do the issues of a workflow switched off in Project Settings ›
+  Workflows, as **Off**, and of a held-back one (see
+  [Held-back workflows](../workflows/held-runs.md#held-back-workflows)); Start Now is unavailable
+  for them, and the issue's inspector says why.
 - **Start matching work automatically** starts queued issues at each sync, until as many as **Runs
   at once for this project** says (1 to 16, 2 unless changed; also under Agents & limits) are in
   progress. Off, they wait in Ready for agents until you press **Start Now**, which starts one
-  whatever that limit says.
+  whatever that limit says, its workflow getting the issue.
 - **Update the issue as work moves**: **Add the label agent-working while a run is active**, and
   **Link the pull request so merging closes the issue**, which adds "Closes #N" to the pull request
   a run opens (with a GitHub Issues source only).

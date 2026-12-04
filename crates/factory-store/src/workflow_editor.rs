@@ -1,4 +1,4 @@
-//! The visual workflow editor: a workflow's steps, loops and triggers, validating and saving it.
+//! The visual workflow editor: a workflow's steps and loops, validating and saving it.
 
 use std::collections::BTreeMap;
 
@@ -13,7 +13,7 @@ use nsh_core::prelude::*;
 
 use crate::chats::access::SignInNeeded;
 use crate::project_settings::project_settings;
-use crate::runs::spawn::spawn_real_workflow_run;
+use crate::run_form::reset_run_form;
 use crate::shell::{ActiveView, shell};
 use crate::state::{Core, core};
 use crate::workflows_overview::workflows;
@@ -27,7 +27,7 @@ pub(crate) struct WorkflowEditors {
     pub(crate) workflow_editor_palette_search: String,
     pub(crate) workflow_editor_inspector_visible: bool,
     pub(crate) workflow_editor_history_open: bool,
-    pub(crate) workflow_editor_ad_hoc_open: bool,
+    pub(crate) workflow_editor_run_open: bool,
     pub(crate) workflow_editor_validation: Option<ValidationReport>,
 }
 
@@ -106,7 +106,7 @@ pub fn open_workflow_editor_from_overview(workflow_id: &str) {
                         editors.workflow_editor_palette_search.clear();
                         editors.workflow_editor_inspector_visible = true;
                         editors.workflow_editor_history_open = false;
-                        editors.workflow_editor_ad_hoc_open = false;
+                        editors.workflow_editor_run_open = false;
                         editors.workflow_editor_validation = None;
                         shell.active_view = ActiveView::WorkflowEditor;
                         shell.status_message = None;
@@ -144,7 +144,7 @@ pub fn close_workflow_editor() {
                 };
                 shell.active_view = target;
                 editors.workflow_editor_history_open = false;
-                editors.workflow_editor_ad_hoc_open = false;
+                editors.workflow_editor_run_open = false;
                 editors.workflow_editor_validation = None;
                 shell.status_message = None;
             })
@@ -158,7 +158,7 @@ pub fn open_workflows_from_editor() {
             workflow_editors().update(|editors| {
                 shell.active_view = ActiveView::Workflows;
                 editors.workflow_editor_history_open = false;
-                editors.workflow_editor_ad_hoc_open = false;
+                editors.workflow_editor_run_open = false;
                 editors.workflow_editor_validation = None;
                 shell.status_message = None;
             })
@@ -172,7 +172,7 @@ pub fn active_workflow_editor() -> WorkflowEditorDocument {
 }
 
 /// The step selected in the Workflow Editor, as modules learn of it; `None` while the selection is
-/// a loop, a fallback or the trigger.
+/// a loop, a fallback or the inputs.
 pub(crate) fn selected_editor_step() -> Option<factory_module_api::commands::SelectedStep> {
     let pick = |doc: &WorkflowEditorDocument| {
         let EditorSelection::Step(id) = &doc.selected else {
@@ -227,22 +227,47 @@ pub fn toggle_workflow_editor_history() {
     workflow_editors().update(|s| {
         s.workflow_editor_history_open = !s.workflow_editor_history_open;
         if s.workflow_editor_history_open {
-            s.workflow_editor_ad_hoc_open = false;
+            s.workflow_editor_run_open = false;
         }
     });
 }
 
-pub fn workflow_editor_ad_hoc_open() -> bool {
-    workflow_editors().with(|s| s.workflow_editor_ad_hoc_open)
+/// The id of the workflow the editor has open, as it's saved.
+pub fn active_workflow_editor_workflow_id() -> String {
+    workflow_editors().with(|editors| editors.active_workflow_editor_key.1.clone())
 }
 
-pub fn set_workflow_editor_ad_hoc_open(open: bool) {
-    workflow_editors().update(|s| {
-        s.workflow_editor_ad_hoc_open = open;
-        if open {
+/// Whether Run… is open in the workflow editor.
+pub fn workflow_editor_run_open() -> bool {
+    workflow_editors().with(|s| s.workflow_editor_run_open)
+}
+
+/// Opens Run… in the workflow editor for its workflow, as saved, with its inputs' defaults
+/// filled in.
+pub fn open_workflow_editor_run_form() {
+    let (project, workflow_id) =
+        workflow_editors().with_untracked(|editors| editors.active_workflow_editor_key.clone());
+    let inputs = core().with_untracked(|core| {
+        workflows().with_untracked(|workflows| {
+            workflows
+                .workflows_overview_for_name(core, &project)
+                .workflow(&workflow_id)
+                .map(|entry| entry.inputs.clone())
+                .unwrap_or_default()
+        })
+    });
+    batch(|| {
+        reset_run_form(&project, &workflow_id, &inputs);
+        workflow_editors().update(|s| {
+            s.workflow_editor_run_open = true;
             s.workflow_editor_history_open = false;
-        }
+        });
     });
+}
+
+/// Closes Run… in the workflow editor.
+pub fn close_workflow_editor_run_form() {
+    workflow_editors().update(|s| s.workflow_editor_run_open = false);
 }
 
 pub fn workflow_editor_validation() -> Option<ValidationReport> {
@@ -581,26 +606,6 @@ pub fn update_workflow_editor_fallback_name(loop_id: &str, name: &str) {
     });
 }
 
-pub fn toggle_workflow_editor_trigger_work_queue() {
-    core().with_untracked(|core| {
-        workflow_editors().update(|editors| {
-            editors
-                .ensure_workflow_editor_mut(core)
-                .toggle_trigger_work_queue();
-        })
-    });
-}
-
-pub fn toggle_workflow_editor_trigger_ad_hoc() {
-    core().with_untracked(|core| {
-        workflow_editors().update(|editors| {
-            editors
-                .ensure_workflow_editor_mut(core)
-                .toggle_trigger_ad_hoc();
-        })
-    });
-}
-
 pub fn validate_workflow_editor() {
     batch(|| {
         core().with_untracked(|core| {
@@ -620,6 +625,24 @@ pub fn validate_workflow_editor() {
                         if let Some(step_types) = crate::step_types::module_step_types_untracked() {
                             report.add_issues(doc.module_step_issues(&step_types));
                         }
+                        // Intake sends issues only to a workflow an issue can run, as saved.
+                        let (project, workflow_id) = &editors.active_workflow_editor_key;
+                        let intake = project_settings().with_untracked(|settings| {
+                            settings.project_settings.get(project).cloned()
+                        });
+                        let problem = workflows
+                            .workflows_overview_for_name(core, project)
+                            .workflow(workflow_id)
+                            .and_then(|entry| entry.issue_problem());
+                        if let Some(settings) = intake
+                            && let Some(reason) = problem
+                        {
+                            report.add_warnings(intake_rule_warnings(
+                                &settings,
+                                &doc.workflow_name,
+                                &reason,
+                            ));
+                        }
                         let summary = report.summary.clone();
                         editors.workflow_editor_validation = Some(report);
                         shell.status_message = Some(summary);
@@ -628,6 +651,36 @@ pub fn validate_workflow_editor() {
             })
         })
     });
+}
+
+/// What Validate warns of a workflow named `workflow_name` that an issue can't run, for
+/// `reason`: each intake rule of the project's `settings` that sends issues to it, and its
+/// fallback workflow when that's it.
+fn intake_rule_warnings(
+    settings: &factory_config::ProjectSettings,
+    workflow_name: &str,
+    reason: &str,
+) -> Vec<String> {
+    settings
+        .intake_rules
+        .iter()
+        .filter(|rule| rule.workflow_name.trim() == workflow_name)
+        .map(|rule| {
+            let what = if rule.is_fallback() {
+                "The fallback workflow".to_owned()
+            } else {
+                format!(
+                    "Intake rule '{}'",
+                    rule.condition_text(&crate::issue_sources::issue_source_qualifiers_untracked(
+                        &settings.issue_source
+                    ))
+                )
+            };
+            format!(
+                "{what} sends issues to this workflow, but an issue can't run it: {reason}. Those issues wait in the Work Queue."
+            )
+        })
+        .collect()
 }
 
 /// What Validate checks the models of a step's subagents against (BRUK-114): `project`'s default
@@ -704,24 +757,14 @@ pub fn save_workflow_editor() {
                                 }
                                 return;
                             }
-                            let (wf_name, step_groups, ad_hoc_allowed) = {
+                            let (wf_name, step_groups) = {
                                 let doc = editors.ensure_workflow_editor_mut(core);
                                 doc.mark_saved();
-                                (
-                                    doc.workflow_name.clone(),
-                                    doc.to_step_groups(),
-                                    doc.trigger.ad_hoc_allowed,
-                                )
+                                (doc.workflow_name.clone(), doc.to_step_groups())
                             };
                             let overview = workflows.ensure_workflows_overview_mut(core, &project);
                             if let Some(entry) = overview.workflow_mut(&workflow_id) {
                                 entry.step_groups = step_groups;
-                                entry.ad_hoc_allowed = ad_hoc_allowed;
-                                entry.ad_hoc_label = if ad_hoc_allowed {
-                                    "Allowed".to_owned()
-                                } else {
-                                    "Disabled".to_owned()
-                                };
                                 entry.edited_label = "Just now by you".to_owned();
                             }
                             editors.workflow_editor_validation = None;
@@ -752,68 +795,4 @@ pub(crate) fn slugify_workflow_id(input: &str) -> String {
     } else {
         trimmed.to_owned()
     }
-}
-
-pub fn launch_editor_ad_hoc_run(summary: &str) -> bool {
-    let prompt = summary.to_owned();
-    let mut launched = false;
-    let mut real_launch: Option<(String, String, String)> = None;
-    batch(|| {
-        core().with_untracked(|core| {
-            shell().update(|shell| {
-                workflows().update(|workflows| {
-                    workflow_editors().update(|editors| {
-                        let (project, workflow_id) = editors.active_workflow_editor_key.clone();
-                        if !core.demo_mode {
-                            if prompt.trim().is_empty() {
-                                shell.status_message = Some(
-                                    "Enter a task or issue reference for the ad-hoc run."
-                                        .to_owned(),
-                                );
-                                return;
-                            }
-                            // The card closes once the run has started: a workflow held back
-                            // (BRUK-106) starts none.
-                            real_launch = Some((project, workflow_id, prompt.trim().to_owned()));
-                            return;
-                        }
-                        let wf_name = editors.active_workflow_editor_clone(core).workflow_name;
-                        let overview = workflows.ensure_workflows_overview_mut(core, &project);
-                        match overview.launch_ad_hoc_run(&workflow_id, &prompt) {
-                            Ok(run_no) => {
-                                editors.workflow_editor_ad_hoc_open = false;
-                                shell.status_message =
-                                    Some(format!("Started ad-hoc run #{run_no} ({wf_name})"));
-                                launched = true;
-                            }
-                            Err(_) => {
-                                // If the workflow doesn't exist in overview (e.g. ad-hoc fallback), still accept non-empty prompt.
-                                if prompt.trim().is_empty() {
-                                    shell.status_message = Some(
-                                        "Enter a task or issue reference for the ad-hoc run."
-                                            .to_owned(),
-                                    );
-                                } else {
-                                    editors.workflow_editor_ad_hoc_open = false;
-                                    shell.status_message = Some(format!(
-                                        "Started ad-hoc run ({wf_name}): {}",
-                                        prompt.trim()
-                                    ));
-                                    launched = true;
-                                }
-                            }
-                        }
-                    })
-                })
-            })
-        })
-    });
-    if let Some((project, wf_id, prompt_text)) = real_launch {
-        let launched = spawn_real_workflow_run(&project, &wf_id, &prompt_text, None, true).is_ok();
-        if launched {
-            workflow_editors().update(|editors| editors.workflow_editor_ad_hoc_open = false);
-        }
-        return launched;
-    }
-    launched
 }

@@ -57,7 +57,9 @@ use crate::inbox::{Inbox, inbox};
 use crate::project_settings::project_settings;
 use crate::runs::cleanup::{RunCheckout, run_worktree_goes};
 use crate::runs::registry::runner_registry;
-use crate::runs::spawn::{clean_up_finished_run_worktree, resume_run, spawn_real_workflow_run};
+use crate::runs::spawn::{
+    RunInputs, clean_up_finished_run_worktree, held_run_start, resume_run, spawn_real_workflow_run,
+};
 use crate::runs::view::{RunViews, run_views};
 use crate::shell::{ActiveView, shell};
 use crate::state::{AppStateMut, Core, core, update_app_state};
@@ -764,19 +766,23 @@ pub fn resume_held_run(run_id: &str) {
     }
 }
 
-/// Starts a new run of held run `run_id`'s workflow for the same issue (or with the same task),
-/// and stops the held one, keeping its finished work and its worktree. The new run takes the held
-/// one's place in the work queue.
+/// Starts a new run of held run `run_id`'s workflow with the inputs it was started with, for the
+/// same issue, and stops the held one, keeping its finished work and its worktree. The new run
+/// takes the held one's place in the work queue. A workflow switched off since starts none.
 pub fn restart_held_run_fresh(run_id: &str) {
     let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
         return;
     };
     let saved = &run.saved;
+    let start = core().with_untracked(|core| {
+        project_settings().with_untracked(|settings| {
+            held_run_start(core, settings, &saved.project_name, &run.record)
+        })
+    });
     let started = spawn_real_workflow_run(
         &saved.project_name,
         &saved.workflow_id,
-        &run.record.task,
-        run.record.issue_number,
+        RunInputs::Again(start),
         true,
     );
     let (new_run_id, new_number) = match started {

@@ -94,6 +94,67 @@ pub(crate) fn held_back_banner(
     banner
 }
 
+/// A banner saying why a workflow starts no run, or why an issue waits for it, for a reason other
+/// than its being held back: it's switched off, or an issue can't run it. `label` names the
+/// state (`"Off"`), `message` says why and what lets it run. Its test ids are `test_id` and
+/// `<test_id>-message`.
+pub(crate) fn notice_banner(
+    test_id: &str,
+    label: &str,
+    message: String,
+) -> impl IntoElement + use<> {
+    view()
+        .test_id(test_id)
+        .gap(px(7.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(palette::pill_warning_border())
+        .bg(palette::pill_warning_bg())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(icons::alert_circle(palette::pill_warning_text()))
+                .child(
+                    text(label.to_owned())
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::pill_warning_text()),
+                ),
+        )
+        .child(
+            text(message)
+                .test_id(&format!("{test_id}-message"))
+                .selectable(true)
+                .text_size(px(12.5))
+                .text_color(palette::text_primary()),
+        )
+}
+
+/// A small pill naming a state a workflow is in, as [`held_back_pill`] does: `"Off"`.
+pub(crate) fn state_pill(test_id: &str, label: &str) -> impl IntoElement + use<> {
+    view()
+        .test_id(test_id)
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(4.5))
+        .border_1()
+        .border_color(palette::pill_warning_border())
+        .bg(palette::pill_warning_bg())
+        .child(
+            text(label.to_owned())
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::pill_warning_text()),
+        )
+}
+
 /// A small pill naming the state a held-back workflow is in: `"Frozen"`, `"Needs sign-in"`.
 pub(crate) fn held_back_pill(
     test_id: &str,

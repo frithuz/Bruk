@@ -150,7 +150,6 @@ impl IntakeRule {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectWorkflowSummary {
     pub name: String,
-    pub ad_hoc_only: bool,
     #[serde(default)]
     pub has_failed_run: bool,
 }
@@ -179,44 +178,28 @@ pub struct WorkQueueItem {
     pub issue_url: String,
 }
 
-/// The number of a work queue's first ad-hoc run; later ones count up from it. GitHub numbers
-/// issues and pull requests from 1 and never gets near it, so an ad-hoc run never has an issue's
-/// number.
+/// The number Bruk gave the first ad-hoc run it started from the Work Queue, when it still did;
+/// later ones counted up from it. Queues and runs saved then may still have such numbers, which
+/// are no issue's: GitHub numbers issues from 1 and never gets near it.
 pub const FIRST_AD_HOC_NUMBER: u32 = 1 << 31;
 
-/// Whether work queue item `number` is an ad-hoc run rather than an issue.
+/// Whether `number` is one Bruk gave an ad-hoc run rather than an issue's (see
+/// [`FIRST_AD_HOC_NUMBER`]).
 pub fn is_ad_hoc_number(number: u32) -> bool {
     number >= FIRST_AD_HOC_NUMBER
 }
 
-/// How the work queue names item `number`: `#42` for an issue, `Ad-hoc 3` for the third
-/// ad-hoc run.
-pub fn work_item_reference(number: u32) -> String {
-    if is_ad_hoc_number(number) {
-        format!("Ad-hoc {}", number - FIRST_AD_HOC_NUMBER + 1)
-    } else {
-        format!("#{number}")
-    }
-}
-
-/// What the work queue calls item `number` in a sentence: `issue #42`, or `Ad-hoc 3`.
-pub fn work_item_name(number: u32) -> String {
-    if is_ad_hoc_number(number) {
-        work_item_reference(number)
-    } else {
-        format!("issue #{number}")
-    }
-}
-
 impl WorkQueueItem {
-    /// Whether this is an ad-hoc run rather than an issue from the tracker.
-    pub fn is_ad_hoc(&self) -> bool {
-        is_ad_hoc_number(self.issue_number)
+    /// How the item is named on its card: `#42`.
+    pub fn reference(&self) -> String {
+        format!("#{}", self.issue_number)
     }
 
-    /// How the item is named on its card: `#42`, or `Ad-hoc 3`.
-    pub fn reference(&self) -> String {
-        work_item_reference(self.issue_number)
+    /// Whether this is an ad-hoc run a queue saved before they went, rather than an issue.
+    fn is_saved_ad_hoc_run(&self) -> bool {
+        let launched_ad_hoc = self.matched_rule.starts_with("ad-hoc →")
+            || self.description.starts_with("Ad-hoc run launched");
+        is_ad_hoc_number(self.issue_number) || (self.label == "ad-hoc" && launched_ad_hoc)
     }
 }
 
@@ -240,8 +223,6 @@ pub enum WorkQueueError {
     InvalidStageTransition(u32),
     #[error("workflow name cannot be empty")]
     EmptyWorkflowName,
-    #[error("task title cannot be empty")]
-    EmptyTaskTitle,
 }
 
 /// Summary returned after applying a project's open issues, as its issue source listed them, to
@@ -269,7 +250,6 @@ pub struct ProjectWorkQueue {
     pub unmatched_issues: Vec<UnmatchedIssue>,
     pub max_agent_slots: u32,
     pub next_run_number: u32,
-    pub next_ad_hoc_issue_number: u32,
     sync_backlog: Vec<WorkQueueItem>,
     #[serde(default)]
     issue_labels: BTreeMap<u32, Vec<String>>,
@@ -344,7 +324,6 @@ impl ProjectWorkQueue {
             unmatched_issues: Vec::new(),
             max_agent_slots: 2,
             next_run_number: 1,
-            next_ad_hoc_issue_number: FIRST_AD_HOC_NUMBER,
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
@@ -387,27 +366,22 @@ impl ProjectWorkQueue {
             workflows: vec![
                 ProjectWorkflowSummary {
                     name: "Release prep".to_owned(),
-                    ad_hoc_only: true,
                     has_failed_run: false,
                 },
                 ProjectWorkflowSummary {
                     name: "Fix issue".to_owned(),
-                    ad_hoc_only: false,
                     has_failed_run: false,
                 },
                 ProjectWorkflowSummary {
                     name: "Triage new issues".to_owned(),
-                    ad_hoc_only: false,
                     has_failed_run: false,
                 },
                 ProjectWorkflowSummary {
                     name: "Dependency upgrade".to_owned(),
-                    ad_hoc_only: false,
                     has_failed_run: false,
                 },
                 ProjectWorkflowSummary {
                     name: "Docs refresh".to_owned(),
-                    ad_hoc_only: false,
                     has_failed_run: true,
                 },
             ],
@@ -575,7 +549,6 @@ impl ProjectWorkQueue {
             ],
             max_agent_slots: 2,
             next_run_number: 45,
-            next_ad_hoc_issue_number: FIRST_AD_HOC_NUMBER,
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
             unmatched_details: BTreeMap::new(),
@@ -631,22 +604,18 @@ impl ProjectWorkQueue {
             workflows: vec![
                 ProjectWorkflowSummary {
                     name: "Fix issue".to_owned(),
-                    ad_hoc_only: false,
                     has_failed_run: false,
                 },
                 ProjectWorkflowSummary {
                     name: "Docs refresh".to_owned(),
-                    ad_hoc_only: false,
                     has_failed_run: false,
                 },
                 ProjectWorkflowSummary {
                     name: "Triage new issues".to_owned(),
-                    ad_hoc_only: false,
                     has_failed_run: false,
                 },
                 ProjectWorkflowSummary {
                     name: "Release prep".to_owned(),
-                    ad_hoc_only: true,
                     has_failed_run: false,
                 },
             ],
@@ -707,7 +676,6 @@ impl ProjectWorkQueue {
             ],
             max_agent_slots: 2,
             next_run_number: 22,
-            next_ad_hoc_issue_number: FIRST_AD_HOC_NUMBER,
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
@@ -736,22 +704,18 @@ impl ProjectWorkQueue {
             workflows: vec![
                 ProjectWorkflowSummary {
                     name: "Fix issue".to_owned(),
-                    ad_hoc_only: false,
                     has_failed_run: false,
                 },
                 ProjectWorkflowSummary {
                     name: "Triage new issues".to_owned(),
-                    ad_hoc_only: false,
                     has_failed_run: false,
                 },
                 ProjectWorkflowSummary {
                     name: "Dependency upgrade".to_owned(),
-                    ad_hoc_only: false,
                     has_failed_run: false,
                 },
                 ProjectWorkflowSummary {
                     name: "Release prep".to_owned(),
-                    ad_hoc_only: true,
                     has_failed_run: false,
                 },
             ],
@@ -804,7 +768,6 @@ impl ProjectWorkQueue {
             }],
             max_agent_slots: 2,
             next_run_number: 15,
-            next_ad_hoc_issue_number: FIRST_AD_HOC_NUMBER,
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
@@ -833,22 +796,18 @@ impl ProjectWorkQueue {
             workflows: vec![
                 ProjectWorkflowSummary {
                     name: "Fix issue".to_owned(),
-                    ad_hoc_only: false,
                     has_failed_run: false,
                 },
                 ProjectWorkflowSummary {
                     name: "Triage new issues".to_owned(),
-                    ad_hoc_only: false,
                     has_failed_run: false,
                 },
                 ProjectWorkflowSummary {
                     name: "Docs refresh".to_owned(),
-                    ad_hoc_only: false,
                     has_failed_run: false,
                 },
                 ProjectWorkflowSummary {
                     name: "Release prep".to_owned(),
-                    ad_hoc_only: true,
                     has_failed_run: false,
                 },
             ],
@@ -873,7 +832,6 @@ impl ProjectWorkQueue {
             }],
             max_agent_slots: 2,
             next_run_number: 1,
-            next_ad_hoc_issue_number: FIRST_AD_HOC_NUMBER,
             sync_backlog: Vec::new(),
             issue_labels: BTreeMap::new(),
             issue_snapshots: BTreeMap::new(),
@@ -1145,7 +1103,7 @@ impl ProjectWorkQueue {
 
     /// Applies open issues to this work queue, taking them to be every open issue.
     ///
-    /// Preserves in-flight items (`InProgress`, `NeedsYou`, `DoneThisWeek`), ad-hoc items,
+    /// Preserves in-flight items (`InProgress`, `NeedsYou`, `DoneThisWeek`),
     /// manual workflow overrides, and explicitly skipped issue numbers while reconciling
     /// `ReadyForAgents` and `unmatched_issues` against the current intake filters and rules.
     pub fn apply_issues(&mut self, source_label: &str, issues: &[Issue]) -> IntakeDiff {
@@ -1165,13 +1123,12 @@ impl ProjectWorkQueue {
         }
 
         // Remove ReadyForAgents tracker items that were closed in the tracker (or no longer
-        // match a server-side search filter), keeping ad-hoc and already-active work. Only a
-        // complete list shows that: an issue missing from a truncated one may still be open.
+        // match a server-side search filter), keeping already-active work. Only a complete list
+        // shows that: an issue missing from a truncated one may still be open.
         if complete {
             let open_numbers: BTreeSet<u32> = issues.iter().map(|i| i.number).collect();
             self.items.retain(|item| {
                 item.stage != WorkQueueStage::ReadyForAgents
-                    || item.is_ad_hoc()
                     || open_numbers.contains(&item.issue_number)
             });
         }
@@ -1192,12 +1149,11 @@ impl ProjectWorkQueue {
             };
             let primary_badge = self.pick_primary_badge(issue);
 
-            // Check if this issue is already tracked in `self.items`. An ad-hoc run is never the
-            // issue, whatever its number.
+            // Check if this issue is already tracked in `self.items`.
             if let Some(existing_idx) = self
                 .items
                 .iter()
-                .position(|item| !item.is_ad_hoc() && item.issue_number == issue.number)
+                .position(|item| item.issue_number == issue.number)
             {
                 let stage = self.items[existing_idx].stage;
                 let is_manual = self.queued_by_hand(&self.items[existing_idx]);
@@ -1758,14 +1714,10 @@ impl ProjectWorkQueue {
                         "Manually queued from unmatched tracker issues ({}).",
                         unmatched.reason
                     ),
-                    if is_ad_hoc_number(unmatched.issue_number) {
-                        String::new()
-                    } else {
-                        format!(
-                            "https://github.com/{}/issues/{}",
-                            self.repo_slug, unmatched.issue_number
-                        )
-                    },
+                    format!(
+                        "https://github.com/{}/issues/{}",
+                        self.repo_slug, unmatched.issue_number
+                    ),
                 )
             });
 
@@ -1800,44 +1752,37 @@ impl ProjectWorkQueue {
         Some(next)
     }
 
-    /// Launches an ad-hoc run directly into `InProgress`.
-    pub fn launch_ad_hoc(
-        &mut self,
-        workflow_name: &str,
-        title: &str,
-    ) -> Result<(u32, u32), WorkQueueError> {
-        let workflow_name = workflow_name.trim();
-        if workflow_name.is_empty() {
-            return Err(WorkQueueError::EmptyWorkflowName);
+    /// The project's issues a person can run a workflow for: those the last sync listed, and those
+    /// the queue holds that aren't done, newest first. Each has what the queue knows of it.
+    pub fn known_issues(&self) -> Vec<Issue> {
+        let mut issues: BTreeMap<u32, Issue> = self.issue_snapshots.clone();
+        for item in &self.items {
+            if item.stage != WorkQueueStage::DoneThisWeek {
+                issues
+                    .entry(item.issue_number)
+                    .or_insert_with(|| self.issue_from_item(item));
+            }
         }
-        let title = title.trim();
-        if title.is_empty() {
-            return Err(WorkQueueError::EmptyTaskTitle);
+        for unmatched in &self.unmatched_issues {
+            issues.entry(unmatched.issue_number).or_insert_with(|| {
+                let (body, url) = self
+                    .unmatched_details
+                    .get(&unmatched.issue_number)
+                    .cloned()
+                    .unwrap_or_default();
+                Issue::new(unmatched.issue_number, unmatched.title.clone(), url)
+                    .with_body(body)
+                    .with_labels(unmatched.labels.iter().cloned())
+            });
         }
+        issues.into_values().rev().collect()
+    }
 
-        let issue_number = self.next_ad_hoc_issue_number.max(FIRST_AD_HOC_NUMBER);
-        self.next_ad_hoc_issue_number = issue_number.saturating_add(1);
-        let run_number = self.next_run_number;
-        self.next_run_number += 1;
-
-        self.items.insert(
-            0,
-            WorkQueueItem {
-                issue_number,
-                title: title.to_owned(),
-                description: format!("Ad-hoc run launched with workflow '{workflow_name}'."),
-                label: "ad-hoc".to_owned(),
-                workflow_name: workflow_name.to_owned(),
-                matched_rule: format!("ad-hoc → {workflow_name}"),
-                stage: WorkQueueStage::InProgress,
-                run_number: Some(run_number),
-                status_text: "Claude · step 1 of 4".to_owned(),
-                agent_provider: Some("Claude".to_owned()),
-                // An ad-hoc run has no issue to open.
-                issue_url: String::new(),
-            },
-        );
-        Ok((issue_number, run_number))
+    /// The issue numbered `issue_number` among [`Self::known_issues`].
+    pub fn known_issue(&self, issue_number: u32) -> Option<Issue> {
+        self.known_issues()
+            .into_iter()
+            .find(|issue| issue.number == issue_number)
     }
 
     /// Updates intake filters, routing rules, and fallback workflow, then re-matches queued items.
@@ -1888,7 +1833,6 @@ impl ProjectWorkQueue {
         let mut demoted = Vec::new();
         for mut item in std::mem::take(&mut self.items) {
             if item.stage != WorkQueueStage::ReadyForAgents
-                || item.is_ad_hoc()
                 || item.matched_rule.starts_with("manual override")
             {
                 kept.push(item);
@@ -1966,24 +1910,13 @@ impl ProjectWorkQueue {
         )
     }
 
-    /// Moves ad-hoc runs saved when Bruk numbered them among the issues to numbers of their own,
-    /// keeping the number they showed, and drops the issue link they were given. Saved queues
-    /// go through this as they're loaded.
-    pub fn separate_ad_hoc_numbers(&mut self) {
-        let moved = |number: u32| FIRST_AD_HOC_NUMBER.saturating_add(number.saturating_sub(1));
-        if !is_ad_hoc_number(self.next_ad_hoc_issue_number) {
-            self.next_ad_hoc_issue_number = moved(self.next_ad_hoc_issue_number);
-        }
-        for item in &mut self.items {
-            let launched_ad_hoc = item.matched_rule.starts_with("ad-hoc →")
-                || item.description.starts_with("Ad-hoc run launched");
-            if item.label == "ad-hoc" && launched_ad_hoc && !item.is_ad_hoc() {
-                item.issue_number = moved(item.issue_number);
-                item.issue_url.clear();
-                self.next_ad_hoc_issue_number = self
-                    .next_ad_hoc_issue_number
-                    .max(item.issue_number.saturating_add(1));
-            }
+    /// Drops the ad-hoc runs a queue saved before they went: they were no issue, and their runs
+    /// stay in the project's run history. Saved queues go through this as they're loaded.
+    pub fn forget_ad_hoc_runs(&mut self) {
+        let before = self.items.len();
+        self.items.retain(|item| !item.is_saved_ad_hoc_run());
+        if self.items.len() != before {
+            self.refresh_ready_labels();
         }
     }
 
@@ -2014,12 +1947,22 @@ fn capitalize_first(input: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A queue whose fallback sends every issue to Fix issue, with issues 1 to `count` started.
+    fn queue_with_started_issues(count: u32) -> ProjectWorkQueue {
+        let mut queue = ProjectWorkQueue::empty("app");
+        queue.update_intake_rules(Vec::new(), Vec::new(), "Fix issue".to_owned());
+        let issues: Vec<Issue> = (1..=count).map(|n| labeled_issue(n, &[])).collect();
+        queue.apply_issues("acme/app", &issues);
+        for n in 1..=count {
+            queue.start_issue(n).unwrap();
+        }
+        queue
+    }
+
     #[test]
     fn finished_runs_move_their_items_out_of_in_progress() {
-        let mut queue = ProjectWorkQueue::empty("app");
-        let (done, _) = queue.launch_ad_hoc("Fix issue", "Works").unwrap();
-        let (failed, _) = queue.launch_ad_hoc("Fix issue", "Breaks").unwrap();
-        let (stopped, _) = queue.launch_ad_hoc("Fix issue", "Stopped").unwrap();
+        let mut queue = queue_with_started_issues(3);
+        let (done, failed, stopped) = (1, 2, 3);
         assert_eq!(queue.busy_slots(), 3);
 
         assert!(queue.finish_item_run(done, 7, QueueRunOutcome::Succeeded));
@@ -2042,9 +1985,8 @@ mod tests {
 
     #[test]
     fn items_whose_run_is_gone_are_requeued() {
-        let mut queue = ProjectWorkQueue::empty("app");
-        let (gone, _) = queue.launch_ad_hoc("Fix issue", "Interrupted").unwrap();
-        let (live, _) = queue.launch_ad_hoc("Fix issue", "Still going").unwrap();
+        let mut queue = queue_with_started_issues(2);
+        let (gone, live) = (1, 2);
 
         assert_eq!(queue.requeue_interrupted_runs(|n| n == live), vec![gone]);
         assert_eq!(queue.busy_slots(), 1);
@@ -2108,7 +2050,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_unmatched_queue_and_ad_hoc_launch_work() {
+    fn sync_and_queueing_unmatched_issues_work() {
         let mut queue = ProjectWorkQueue::for_project("api-gateway");
 
         let synced = queue.sync_issues().unwrap();
@@ -2118,13 +2060,6 @@ mod tests {
         queue.queue_unmatched_issue(338).unwrap();
         assert_eq!(queue.unmatched_issues.len(), 8);
         assert_eq!(queue.stage_count(WorkQueueStage::ReadyForAgents), 5);
-
-        let (issue_no, run_no) = queue
-            .launch_ad_hoc("Release prep", "Cut v2.4.0 release candidate")
-            .unwrap();
-        assert_eq!(issue_no, FIRST_AD_HOC_NUMBER);
-        assert_eq!(run_no, 45);
-        assert_eq!(queue.stage_count(WorkQueueStage::InProgress), 3);
     }
 
     #[test]
@@ -2391,79 +2326,85 @@ mod tests {
         issue
     }
 
+    /// Bruk once started ad-hoc runs from the Work Queue as items of their own, numbered from
+    /// [`FIRST_AD_HOC_NUMBER`] or, before that, among the issues. A queue saved then drops them
+    /// as it loads, and keeps its issues, even one labeled "ad-hoc".
     #[test]
-    fn ad_hoc_runs_never_share_a_number_or_a_link_with_an_issue() {
+    fn ad_hoc_runs_a_queue_saved_are_dropped_as_it_loads() {
         let mut queue = ProjectWorkQueue::empty("my-app");
-        queue.update_intake_rules(Vec::new(), Vec::new(), "Fix issue".to_owned());
-        let (first, _) = queue.launch_ad_hoc("Release prep", "Cut v2.4").unwrap();
-        let (second, _) = queue.launch_ad_hoc("Release prep", "Cut v2.5").unwrap();
-        assert!(is_ad_hoc_number(first) && is_ad_hoc_number(second));
-        assert_ne!(first, second);
-        assert_eq!(queue.item(first).unwrap().reference(), "Ad-hoc 1");
-        assert_eq!(work_item_name(second), "Ad-hoc 2");
-        assert_eq!(work_item_name(7), "issue #7");
-        assert_eq!(queue.item(first).unwrap().issue_url, "", "no issue to open");
-
-        // Issues numbered 1 and 2 are queued as issues of their own, and leave the ad-hoc runs be.
-        let diff = queue.apply_issues(
-            "acme/my-app",
-            &[labeled_issue(1, &["bug"]), labeled_issue(2, &[])],
-        );
-        assert_eq!(diff.newly_queued, vec![1, 2]);
-        let ad_hoc = queue.item(first).unwrap();
-        assert_eq!(ad_hoc.title, "Cut v2.4");
-        assert_eq!(ad_hoc.label, "ad-hoc");
-        assert_eq!(ad_hoc.issue_url, "");
-        assert_eq!(queue.item(1).unwrap().title, "Issue 1");
-
-        // An ad-hoc run back in Ready for agents isn't an issue a sync can close.
-        queue.stop_in_progress(first).unwrap();
-        queue.apply_issues("acme/my-app", &[]);
-        assert!(queue.item(first).is_some());
-        assert!(queue.item(1).is_none());
-    }
-
-    #[test]
-    fn ad_hoc_runs_saved_among_the_issues_get_numbers_of_their_own() {
-        let mut queue = ProjectWorkQueue::empty("my-app");
-        queue.next_ad_hoc_issue_number = 4;
-        let legacy = WorkQueueItem {
-            issue_number: 3,
+        let numbered = WorkQueueItem {
+            issue_number: FIRST_AD_HOC_NUMBER,
             title: "Cut v2.4".to_owned(),
             description: "Ad-hoc run launched with workflow 'Release prep'.".to_owned(),
             label: "ad-hoc".to_owned(),
             workflow_name: "Release prep".to_owned(),
             matched_rule: "ad-hoc → Release prep".to_owned(),
+            stage: WorkQueueStage::ReadyForAgents,
+            run_number: None,
+            status_text: "Queued".to_owned(),
+            agent_provider: None,
+            issue_url: String::new(),
+        };
+        let among_the_issues = WorkQueueItem {
+            issue_number: 3,
             stage: WorkQueueStage::DoneThisWeek,
             run_number: Some(9),
-            status_text: "Run #9 succeeded".to_owned(),
-            agent_provider: None,
             issue_url: "https://github.com/acme/my-app/issues/3".to_owned(),
+            ..numbered.clone()
         };
-        // An issue whose label happens to be "ad-hoc" is still an issue.
         let issue = WorkQueueItem {
             issue_number: 5,
             title: "Issue 5".to_owned(),
             description: "Something to fix.".to_owned(),
             matched_rule: "fallback → Fix issue".to_owned(),
             issue_url: "https://github.com/acme/my-app/issues/5".to_owned(),
-            ..legacy.clone()
+            ..numbered.clone()
         };
-        queue.items = vec![legacy, issue.clone()];
+        queue.items = vec![numbered, among_the_issues, issue.clone()];
 
-        queue.separate_ad_hoc_numbers();
-        let moved = &queue.items[0];
-        assert!(moved.is_ad_hoc());
-        assert_eq!(moved.reference(), "Ad-hoc 3");
-        assert_eq!(moved.issue_url, "");
-        assert_eq!(queue.items[1], issue);
-        let (next, _) = queue.launch_ad_hoc("Release prep", "Cut v2.5").unwrap();
-        assert_eq!(work_item_reference(next), "Ad-hoc 4");
+        queue.forget_ad_hoc_runs();
+        assert_eq!(queue.items.len(), 1);
+        assert_eq!(queue.items[0].issue_number, issue.issue_number);
+        assert_eq!(queue.items[0].status_text, "Next in queue");
+        assert_eq!(queue.items[0].reference(), "#5");
 
         // Loading the queue again changes nothing.
         let before = queue.clone();
-        queue.separate_ad_hoc_numbers();
+        queue.forget_ad_hoc_runs();
         assert_eq!(queue, before);
+    }
+
+    /// Run… picks from the project's issues: those the last sync listed and those the queue holds
+    /// that aren't done, newest first, each with its body.
+    #[test]
+    fn known_issues_are_the_synced_and_queued_ones_newest_first() {
+        let mut queue = ProjectWorkQueue::empty("my-app");
+        queue.update_intake_rules(
+            vec![IssueFilterClause::label("agent-ready")],
+            Vec::new(),
+            "Fix issue".to_owned(),
+        );
+        let mut ready = labeled_issue(1, &["agent-ready"]);
+        ready.body = "Retry on 503.".to_owned();
+        queue.apply_issues("acme/my-app", &[ready, labeled_issue(2, &[])]);
+        assert_eq!(queue.waiting_count(), 1);
+        assert_eq!(queue.unmatched_issues.len(), 1);
+
+        let known = queue.known_issues();
+        let numbers: Vec<u32> = known.iter().map(|issue| issue.number).collect();
+        assert_eq!(numbers, [2, 1]);
+        assert_eq!(queue.known_issue(1).unwrap().body, "Retry on 503.");
+        assert!(queue.known_issue(3).is_none());
+
+        // An issue the queue holds without a sync's details is still known, by what it holds.
+        let sample = ProjectWorkQueue::for_project("api-gateway");
+        let known = sample.known_issue(331).unwrap();
+        assert_eq!(known.title, "Add request ID to error responses");
+        assert!(sample.known_issues().iter().all(|issue| {
+            sample
+                .item(issue.number)
+                .is_none_or(|item| item.stage != WorkQueueStage::DoneThisWeek)
+        }));
     }
 
     #[test]
@@ -2489,8 +2430,6 @@ mod tests {
         // #4 goes back to Unmatched and people queue it from there themselves.
         queue.skip_issue(4).unwrap();
         queue.queue_unmatched_issue(4).unwrap();
-        let (ad_hoc, _) = queue.launch_ad_hoc("Fix issue", "Tidy up").unwrap();
-        queue.stop_in_progress(ad_hoc).unwrap();
 
         // No rule takes #1 any more and there's no fallback: it doesn't keep waiting for Fix issue.
         queue.update_intake_rules(
@@ -2502,11 +2441,10 @@ mod tests {
         assert_eq!(queue.unmatched_issues[0].issue_number, 1);
         assert_eq!(queue.unmatched_issues[0].reason, "No matching intake rule");
         assert_eq!(queue.item(2).unwrap().workflow_name, "Docs refresh");
-        // A workflow someone chose, an issue someone queued and an ad-hoc run stay as they are,
-        // the queued issue with no workflow now that nothing takes it.
+        // A workflow someone chose and an issue someone queued stay as they are, the queued issue
+        // with no workflow now that nothing takes it.
         assert_eq!(queue.item(3).unwrap().workflow_name, "Release prep");
         assert_eq!(queue.item(4).unwrap().workflow_name, "Unassigned");
-        assert_eq!(queue.item(ad_hoc).unwrap().workflow_name, "Fix issue");
 
         // #2 doesn't have the label the filters now ask for.
         queue.update_intake_rules(
@@ -2523,7 +2461,7 @@ mod tests {
         assert_eq!(unmatched.labels, ["agent-ready", "bug", "docs"]);
         assert!(queue.item(3).is_some() && queue.item(4).is_some());
         assert_eq!(queue.item(4).unwrap().workflow_name, "Fix issue");
-        assert_eq!(queue.waiting_count(), 3);
+        assert_eq!(queue.waiting_count(), 2);
         assert_eq!(
             queue.items_in_stage(WorkQueueStage::ReadyForAgents)[0].status_text,
             "Next in queue"
@@ -2534,13 +2472,17 @@ mod tests {
     fn the_run_count_is_the_projects_last_run_number_whatever_its_name() {
         let mut queue = ProjectWorkQueue::empty("api-gateway");
         assert_eq!(queue.total_run_count(), 0);
-        queue.launch_ad_hoc("Fix issue", "Tidy up").unwrap();
+        queue.update_intake_rules(Vec::new(), Vec::new(), "Fix issue".to_owned());
+        queue.apply_issues(
+            "acme/api-gateway",
+            &[labeled_issue(1, &[]), labeled_issue(2, &[])],
+        );
+        queue.start_issue(1).unwrap();
         assert_eq!(queue.total_run_count(), 1);
         // Runs started from the Workflows view count too.
         queue.record_latest_run_number(6);
         assert_eq!(queue.total_run_count(), 6);
-        let (_, run_number) = queue.launch_ad_hoc("Fix issue", "Tidy up more").unwrap();
-        assert_eq!(run_number, 7);
+        assert_eq!(queue.start_issue(2).unwrap(), 7);
         assert_eq!(queue.total_run_count(), 7);
     }
 

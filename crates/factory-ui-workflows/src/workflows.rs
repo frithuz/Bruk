@@ -5,7 +5,7 @@
 use factory_workflows::{
     ProjectWorkflowsOverview, RecentRunStatus, RunOutcomeDot, WorkflowNowTone,
     WorkflowOverviewEntry, WorkflowRecentRun, WorkflowStepGroup, WorkflowStepPreview,
-    WorkflowTemplateKind, WorkflowTriggerKind, WorkflowsFilter, WorkflowsSort,
+    WorkflowTemplateKind, WorkflowsFilter, WorkflowsSort,
 };
 use nsh_base::{SelectItem, SelectValue, button, input, select};
 use nsh_core::prelude::*;
@@ -13,7 +13,8 @@ use nsh_core::prelude::*;
 use factory_store as store;
 use factory_ui_kit::{icons, palette};
 
-use crate::held_back::{held_back_banner, held_back_pill};
+use crate::held_back::{held_back_banner, held_back_pill, notice_banner, state_pill};
+use crate::run_form::run_form_card;
 
 const INSPECTOR_WIDTH: f32 = 300.0;
 
@@ -137,14 +138,12 @@ fn header_import_button() -> impl IntoElement {
 pub fn workflows_view() -> impl IntoElement {
     let new_name = signal(String::new());
     let new_desc = signal(String::new());
-    let new_label = signal(String::new());
     let new_is_draft = signal(true);
     let import_path = signal("canary-deploy.bruk-workflow".to_owned());
 
     let edit_name = signal(String::new());
     let edit_desc = signal(String::new());
     let edit_is_draft = signal(false);
-    let ad_hoc_summary = signal(String::new());
 
     view()
         .flex_1()
@@ -172,12 +171,7 @@ pub fn workflows_view() -> impl IntoElement {
                 .child(filter_and_sort_bar());
 
             if new_open {
-                body = body.child(new_workflow_drawer(
-                    new_name,
-                    new_desc,
-                    new_label,
-                    new_is_draft,
-                ));
+                body = body.child(new_workflow_drawer(new_name, new_desc, new_is_draft));
             }
 
             if import_open && factory_flags::workflow_overview_actions() {
@@ -198,7 +192,7 @@ pub fn workflows_view() -> impl IntoElement {
             body
         })))
         .child(when(store::workflows_inspector_visible, move || {
-            inspector_panel(edit_name, edit_desc, edit_is_draft, ad_hoc_summary)
+            inspector_panel(edit_name, edit_desc, edit_is_draft)
         }))
 }
 
@@ -328,23 +322,15 @@ fn sort_dropdown() -> impl IntoElement {
 fn new_workflow_drawer(
     name: Signal<String>,
     desc: Signal<String>,
-    label: Signal<String>,
     is_draft: Signal<bool>,
 ) -> impl IntoElement {
     let submit = move || {
         let n = name.get_untracked();
         let d = desc.get_untracked();
-        let l = label.get_untracked();
         let draft = is_draft.get_untracked();
-        let issue_label = if l.trim().is_empty() {
-            None
-        } else {
-            Some(l.as_str())
-        };
-        if store::create_overview_workflow(&n, &d, issue_label, draft) {
+        if store::create_overview_workflow(&n, &d, draft) {
             name.set(String::new());
             desc.set(String::new());
-            label.set(String::new());
             is_draft.set(true);
         }
     };
@@ -377,12 +363,6 @@ fn new_workflow_drawer(
                     "Short description",
                     "What this workflow automates",
                     desc,
-                ))
-                .child(labeled_input(
-                    "wfo-new-label",
-                    "Issue label (optional)",
-                    "e.g. perf",
-                    label,
                 )),
         )
         .child(
@@ -606,7 +586,7 @@ fn table_header_row() -> impl IntoElement {
                 .text_color(palette::text_muted()),
         )
         .child(
-            text("Starts from")
+            text("Inputs")
                 .w(px(152.0))
                 .flex_shrink_0()
                 .text_size(px(11.5))
@@ -742,22 +722,24 @@ fn workflow_table_row(
     let row_test_id = format!("wfo-row-{}", workflow.id);
     let name_for_a11y = workflow.name.clone();
 
-    let mut triggers_col = view().w(px(152.0)).flex_shrink_0().gap(px(3.5));
-    for trigger in &workflow.triggers {
-        let icon_el: AnyElement = match trigger.kind {
-            WorkflowTriggerKind::WorkQueue => {
-                icons::work_queue(palette::text_muted()).into_element()
-            }
-            WorkflowTriggerKind::AdHoc => icons::play_filled(palette::text_muted()).into_element(),
+    // Its inputs, an issue input marked with the work queue's icon: intake can run it for an
+    // issue when it takes issues.
+    let mut inputs_col = view().w(px(152.0)).flex_shrink_0().gap(px(3.5));
+    let mut issue_lines = workflow.inputs.iter().map(|input| input.issue);
+    for line in workflow.input_lines() {
+        let icon_el: AnyElement = if issue_lines.next().unwrap_or(false) {
+            icons::work_queue(palette::text_muted()).into_element()
+        } else {
+            icons::play_filled(palette::text_muted()).into_element()
         };
-        triggers_col = triggers_col.child(
+        inputs_col = inputs_col.child(
             view()
                 .flex_row()
                 .items_center()
                 .gap(px(5.5))
                 .child(icon_el)
                 .child(
-                    text(trigger.label.clone())
+                    text(line)
                         .text_size(px(11.5))
                         .text_color(palette::text_secondary()),
                 ),
@@ -819,7 +801,11 @@ fn workflow_table_row(
                 ),
         );
     }
-    // Held back from new runs (BRUK-106), in the words a held run uses.
+    // Switched off, it starts no run; held back from new runs (BRUK-106), it says so in the
+    // words a held run uses.
+    if store::workflow_switched_off(&workflow.id) {
+        title_row = title_row.child(state_pill(&format!("{row_test_id}-off"), "Off"));
+    }
     if let Some(hold) = store::workflow_hold(&workflow.id) {
         title_row = title_row.child(held_back_pill(&format!("{row_test_id}-held"), &hold));
     }
@@ -847,7 +833,7 @@ fn workflow_table_row(
                         .text_color(palette::text_muted()),
                 ),
         )
-        .child(triggers_col)
+        .child(inputs_col)
         .child(
             view()
                 .w(px(178.0))
@@ -1041,7 +1027,6 @@ fn inspector_panel(
     edit_name: Signal<String>,
     edit_desc: Signal<String>,
     edit_is_draft: Signal<bool>,
-    ad_hoc_summary: Signal<String>,
 ) -> impl IntoElement {
     view()
         .w(px(INSPECTOR_WIDTH))
@@ -1053,7 +1038,7 @@ fn inspector_panel(
             let overview = store::active_workflows_overview();
             let selected = resolve_selected_workflow(&overview);
             let editing = store::workflows_editing_selected();
-            let ad_hoc_open = store::workflows_ad_hoc_open();
+            let run_open = store::workflows_run_open();
             let more_open = store::workflows_more_menu_open();
 
             let Some(workflow) = selected else {
@@ -1067,7 +1052,7 @@ fn inspector_panel(
             let mut panel = view().p(px(16.0)).gap(px(14.0)).child(inspector_header(
                 &workflow,
                 editing,
-                ad_hoc_open,
+                run_open,
                 more_open,
                 edit_name,
                 edit_desc,
@@ -1083,8 +1068,16 @@ fn inspector_panel(
                 ));
             }
 
-            if ad_hoc_open {
-                panel = panel.child(inspector_ad_hoc_card(&workflow, ad_hoc_summary));
+            if run_open {
+                let blocked = store::workflow_switched_off(&workflow.id)
+                    || store::workflow_hold(&workflow.id).is_some();
+                panel = panel.child(run_form_card(
+                    "wfo",
+                    &workflow.id,
+                    &workflow.name,
+                    blocked,
+                    store::close_workflows_run_form,
+                ));
             }
 
             if more_open {
@@ -1109,16 +1102,19 @@ fn resolve_selected_workflow(overview: &ProjectWorkflowsOverview) -> Option<Work
 fn inspector_header(
     workflow: &WorkflowOverviewEntry,
     _editing: bool,
-    ad_hoc_open: bool,
+    run_open: bool,
     more_open: bool,
     _edit_name: Signal<String>,
     _edit_desc: Signal<String>,
     _edit_is_draft: Signal<bool>,
 ) -> impl IntoElement {
     let wf_id_for_editor = workflow.id.clone();
-    // A workflow held back from new runs (BRUK-106) says why, and Ad-hoc Run waits until it can.
+    let wf_id_for_run = workflow.id.clone();
+    // A workflow switched off, or held back from new runs (BRUK-106), says why, and Run… waits
+    // until it can run.
+    let off = store::workflow_switched_off_message(&workflow.id);
     let hold = store::workflow_hold(&workflow.id);
-    let held = hold.is_some();
+    let held = hold.is_some() || off.is_some();
 
     let mut header_title = view().flex_row().items_center().gap(px(7.0)).child(
         text(workflow.name.clone())
@@ -1183,11 +1179,17 @@ fn inspector_header(
                 )
                 .child(
                     button()
-                        .test_id("wfo-inspector-adhoc")
-                        .accessibility_label("Ad-hoc Run...")
+                        .test_id("wfo-inspector-run")
+                        .accessibility_label("Run…")
                         .disabled(held)
                         .disabled_style(|s| s.opacity(0.45))
-                        .on_press(move || store::set_workflows_ad_hoc_open(!ad_hoc_open))
+                        .on_press(move || {
+                            if run_open {
+                                store::close_workflows_run_form();
+                            } else {
+                                store::open_workflows_run_form(&wf_id_for_run);
+                            }
+                        })
                         .h(px(29.0))
                         .px(px(11.0))
                         .rounded(px(7.0))
@@ -1199,7 +1201,7 @@ fn inspector_header(
                         .hover(|s| s.bg(palette::subtle_surface_bg()))
                         .active(|s| s.opacity(0.8))
                         .child(
-                            text("Ad-hoc Run...")
+                            text("Run…")
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette::text_primary()),
@@ -1223,6 +1225,15 @@ fn inspector_header(
                         .child(icons::more_horizontal(palette::text_secondary())),
                 ),
         )
+        .child(off.map_or_else(
+            || view().into_element(),
+            |message| {
+                view()
+                    .mt(px(10.0))
+                    .child(notice_banner("wfo-off-banner", "Off", message))
+                    .into_element()
+            },
+        ))
         .child(hold.map_or_else(
             || view().into_element(),
             |hold| {
@@ -1339,82 +1350,6 @@ fn inspector_edit_card(
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(palette::nav_active_fg()),
                                 ),
-                        ),
-                ),
-        )
-}
-
-fn inspector_ad_hoc_card(
-    workflow: &WorkflowOverviewEntry,
-    ad_hoc_summary: Signal<String>,
-) -> impl IntoElement {
-    let wf_id = workflow.id.clone();
-    let held = store::workflow_hold(&workflow.id).is_some();
-    let start = move || {
-        let prompt = ad_hoc_summary.get_untracked();
-        // What was typed stays when the run doesn't start. A run that starts may open its run
-        // view in place of this page, box and all (BRUK-118).
-        if store::launch_overview_ad_hoc_run(&wf_id, &prompt) && !prompt.trim().is_empty() {
-            ad_hoc_summary.try_set(String::new());
-        }
-    };
-
-    view()
-        .p(px(11.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(palette::card_selected_border())
-        .bg(palette::card_inset_bg())
-        .gap(px(8.0))
-        .child(
-            text(format!("Run {}", workflow.name))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette::text_primary()),
-        )
-        .child(labeled_input(
-            "wfo-adhoc-input",
-            "Task or issue reference",
-            "e.g. Issue #342 · Verify retry backoff",
-            ad_hoc_summary,
-        ))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(6.0))
-                .child(
-                    button()
-                        .on_press(|| store::set_workflows_ad_hoc_open(false))
-                        .px(px(9.0))
-                        .py(px(4.5))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .child(
-                            text("Cancel")
-                                .text_size(px(11.5))
-                                .text_color(palette::text_primary()),
-                        ),
-                )
-                .child(
-                    button()
-                        .test_id("wfo-adhoc-start")
-                        .accessibility_label("Start Run")
-                        .disabled(held)
-                        .disabled_style(|s| s.opacity(0.45))
-                        .on_press(start)
-                        .px(px(10.0))
-                        .py(px(4.5))
-                        .rounded(px(6.0))
-                        .bg(palette::nav_active_bg())
-                        .child(
-                            text("Start Run")
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::nav_active_fg()),
                         ),
                 ),
         )
@@ -1601,8 +1536,10 @@ fn inspector_metadata_section(workflow: &WorkflowOverviewEntry) -> impl IntoElem
         .border_t_1()
         .border_color(palette::divider_color())
         .gap(px(7.5))
-        .child(meta_kv_row("Picks up", workflow.picks_up_label.clone()))
-        .child(meta_kv_row("Ad-hoc runs", workflow.ad_hoc_label.clone()))
+        .child(meta_kv_row(
+            "Starts from",
+            workflow.starts_from_label().to_owned(),
+        ))
         .child(meta_kv_row("Median run", workflow.median_run_label.clone()))
         .child(meta_kv_row("Average cost", workflow.average_cost_display()))
         .child(meta_kv_row("Edited", workflow.edited_label.clone()))

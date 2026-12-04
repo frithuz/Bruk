@@ -11,11 +11,10 @@ pub mod work_queue;
 pub use github::{
     AGENT_WORKING_LABEL, DetectedGitRemote, GH_BINARY_NAME, GH_DEBUG_ENV_VARS, GitHubAuth,
     GitHubError, current_unix_seconds, detect_git_remote_info, disable_gh_debug_output,
-    format_synced_relative, issue_task_prompt, normalize_github_repo_slug, parse_github_repo_slug,
-    resolve_gh_binary,
+    format_synced_relative, issue_input_values, issue_task_prompt, normalize_github_repo_slug,
+    one_line, parse_github_repo_slug, resolve_gh_binary,
 };
 pub use work_queue::{
     IntakeDiff, IntakeRule, ProjectWorkQueue, ProjectWorkflowSummary, QueueRunOutcome,
     UnmatchedIssue, WorkQueueError, WorkQueueItem, WorkQueueStage, WorkQueueViewMode,
-    work_item_name, work_item_reference,
 };

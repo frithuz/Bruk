@@ -4,23 +4,20 @@
 use factory_config::ProjectSettingsTab;
 use factory_github::{
     ProjectWorkQueue, UnmatchedIssue, WorkQueueItem, WorkQueueStage, WorkQueueViewMode,
-    work_item_reference,
 };
-use nsh_base::{button, input};
+use nsh_base::button;
 use nsh_core::prelude::*;
 
 use factory_store as store;
 use factory_ui_kit::{icons, palette};
 
-use crate::held_back::held_back_banner;
+use crate::held_back::{held_back_banner, notice_banner};
 
 const INSPECTOR_WIDTH: f32 = 294.0;
 
 /// Main Work Queue split view (board/list canvas on left, contextual inspector on right).
 pub fn work_queue_view() -> impl IntoElement {
     let workflow_picker_open = signal(false);
-    let ad_hoc_workflow = signal("Release prep".to_owned());
-    let ad_hoc_title = signal(String::new());
 
     view()
         .flex_1()
@@ -74,7 +71,6 @@ pub fn work_queue_view() -> impl IntoElement {
             let selected_issue = store::selected_work_queue_issue()
                 .filter(|num| queue.item(*num).is_some())
                 .or_else(|| queue.default_selected_issue());
-            let ad_hoc_open = store::work_queue_ad_hoc_open();
             let unmatched_expanded = store::work_queue_unmatched_expanded();
 
             let mut body = view()
@@ -88,10 +84,6 @@ pub fn work_queue_view() -> impl IntoElement {
                 .filter(|e| !e.trim().is_empty())
             {
                 body = body.child(sync_error_banner(err));
-            }
-
-            if ad_hoc_open {
-                body = body.child(ad_hoc_run_card(&queue, ad_hoc_workflow, ad_hoc_title));
             }
 
             let is_unconfigured_empty = queue.items.is_empty()
@@ -121,7 +113,7 @@ pub fn work_queue_view() -> impl IntoElement {
         }))
 }
 
-// --- Intake Banner & Ad-Hoc Run Card ----------------------------------------------------
+// --- Intake Banner ----------------------------------------------------------------------
 
 fn intake_banner(queue: &ProjectWorkQueue) -> impl IntoElement {
     let summary_text = queue.intake_summary_sentence();
@@ -213,145 +205,6 @@ fn sync_error_banner(message: String) -> impl IntoElement {
         )
 }
 
-fn ad_hoc_run_card(
-    queue: &ProjectWorkQueue,
-    ad_hoc_workflow: Signal<String>,
-    ad_hoc_title: Signal<String>,
-) -> impl IntoElement {
-    let mut workflow_pills = view().flex_row().items_center().gap(px(6.0));
-    if queue.workflows.is_empty() {
-        workflow_pills = workflow_pills.child(
-            text("No workflows configured for this project yet — running with default ad-hoc workflow.")
-                .text_size(px(11.5))
-                .text_color(palette::text_muted()),
-        );
-    } else {
-        for wf in &queue.workflows {
-            let wf_name = wf.name.clone();
-            let wf_border = wf_name.clone();
-            let wf_bg = wf_name.clone();
-            let wf_text = wf_name.clone();
-            let wf_press = wf_name.clone();
-            workflow_pills = workflow_pills.child(
-                button()
-                    .on_press(move || ad_hoc_workflow.set(wf_press.clone()))
-                    .px(px(9.0))
-                    .py(px(4.5))
-                    .rounded(px(7.0))
-                    .border_1()
-                    .border_color(move || {
-                        if ad_hoc_workflow.get() == wf_border {
-                            palette::nav_active_bg()
-                        } else {
-                            palette::border_color()
-                        }
-                    })
-                    .bg(move || {
-                        if ad_hoc_workflow.get() == wf_bg {
-                            palette::nav_active_bg()
-                        } else {
-                            palette::control_bg()
-                        }
-                    })
-                    .child(
-                        text(wf_name)
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || {
-                                if ad_hoc_workflow.get() == wf_text {
-                                    palette::nav_active_fg()
-                                } else {
-                                    palette::text_primary()
-                                }
-                            }),
-                    ),
-            );
-        }
-    }
-
-    let launch = move || {
-        let wf = ad_hoc_workflow.get_untracked();
-        let title = ad_hoc_title.get_untracked();
-        if store::launch_ad_hoc_work_run(&wf, &title) {
-            ad_hoc_title.set(String::new());
-        }
-    };
-
-    view()
-        .p(px(14.0))
-        .rounded(px(10.0))
-        .border_1()
-        .border_color(palette::border_color())
-        .bg(palette::card_bg())
-        .gap(px(10.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text("Start an ad-hoc run")
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    button()
-                        .on_press(|| store::set_work_queue_ad_hoc_open(false))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .child(
-                            text("Close")
-                                .text_size(px(11.5))
-                                .text_color(palette::text_muted()),
-                        ),
-                ),
-        )
-        .child(workflow_pills)
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    input()
-                        .test_id("wq-adhoc-title")
-                        .value(move || ad_hoc_title.get())
-                        .on_change(move |v: &str| ad_hoc_title.set(v.to_owned()))
-                        .on_submit(move |_: &str| launch())
-                        .placeholder("Describe the ad-hoc task to run...")
-                        .flex_1()
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .text_size(px(12.5))
-                        .text_color(palette::text_primary()),
-                )
-                .child(
-                    button()
-                        .disabled(move || ad_hoc_title.with(|t| t.trim().is_empty()))
-                        .on_press(launch)
-                        .px(px(13.0))
-                        .py(px(7.0))
-                        .rounded(px(7.0))
-                        .bg(palette::nav_active_bg())
-                        .active(|s| s.opacity(0.8))
-                        .disabled_style(|s| s.opacity(0.4))
-                        .child(
-                            text("Start Ad-hoc Run")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette::nav_active_fg()),
-                        ),
-                ),
-        )
-}
-
 // --- Empty State & Board View (3-column Kanban matching 04 WorkQueue.png) ---------------
 
 fn work_queue_empty_card() -> impl IntoElement {
@@ -385,7 +238,7 @@ fn work_queue_empty_card() -> impl IntoElement {
         )
         .child(
             text(
-                "Pick an issue source in Project Settings to pull matching issues in automatically, or launch an ad-hoc run.",
+                "Pick an issue source in Project Settings to pull matching issues in automatically. To run a workflow yourself, use Run… on the Workflows page.",
             )
             .text_center()
             .w(px(440.0))
@@ -417,25 +270,6 @@ fn work_queue_empty_card() -> impl IntoElement {
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette::nav_active_fg()),
-                        ),
-                )
-                .child(
-                    button()
-                        .on_press(|| store::set_work_queue_ad_hoc_open(true))
-                        .h(px(32.0))
-                        .px(px(12.0))
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(palette::control_bg())
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .child(
-                            text("Start Ad-hoc Run…")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::text_primary()),
                         ),
                 ),
         )
@@ -561,9 +395,10 @@ fn issue_card(
     let stage = item.stage;
     let is_next_in_queue =
         stage == WorkQueueStage::ReadyForAgents && item.status_text == "Next in queue";
-    // Waiting for a workflow held back from new runs (BRUK-106).
-    let hold = store::work_queue_item_hold(issue_number);
-    let held = hold.is_some();
+    // Waiting for a workflow switched off, that can't take issues, or held back from new runs
+    // (BRUK-106).
+    let wait = store::work_queue_item_wait(issue_number);
+    let held = wait.is_some();
 
     let workflow_line = match item.run_number {
         Some(run_no) => format!("{} · run #{run_no}", item.workflow_name),
@@ -657,10 +492,8 @@ fn issue_card(
                 })
                 .flex_1()
                 .min_w(px(0.0))
-                .child(match &hold {
-                    Some(hold) => {
-                        held_back_status(&format!("{card_test_id}-held"), hold).into_element()
-                    }
+                .child(match &wait {
+                    Some(wait) => waiting_status(&card_test_id, wait).into_element(),
                     None => status_indicator(stage, &item.status_text).into_element(),
                 }),
         );
@@ -735,17 +568,28 @@ fn label_pill(label: &str) -> impl IntoElement {
         )
 }
 
-/// What an item waiting for a workflow held back from new runs says in place of its status:
-/// `"Frozen · held back"`.
-fn held_back_status(test_id: &str, hold: &store::WorkflowHold) -> impl IntoElement + use<> {
+/// What an item waiting for its workflow says in place of its status: `"Frozen · held back"`
+/// (test id `<prefix>-held`) for a workflow held back from new runs, else `"Off · waiting"` or
+/// `"Can't take issues · waiting"` (`<prefix>-waits`).
+fn waiting_status(prefix: &str, wait: &store::QueueWait) -> impl IntoElement + use<> {
+    let (test_id, status) = match wait.hold() {
+        Some(hold) => (
+            format!("{prefix}-held"),
+            format!("{} \u{b7} held back", hold.label()),
+        ),
+        None => (
+            format!("{prefix}-waits"),
+            format!("{} \u{b7} waiting", wait.label()),
+        ),
+    };
     view()
-        .test_id(test_id)
+        .test_id(&test_id)
         .flex_row()
         .items_center()
         .gap(px(5.5))
         .child(icons::alert_circle(palette::pill_warning_text()))
         .child(
-            text(format!("{} \u{b7} held back", hold.label()))
+            text(status)
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette::pill_warning_text()),
@@ -887,8 +731,8 @@ fn list_issue_row(
         Some(run_no) => format!("{} · run #{run_no}", item.workflow_name),
         None => item.workflow_name.clone(),
     };
-    let hold = store::work_queue_item_hold(issue_number);
-    let held = hold.is_some();
+    let wait = store::work_queue_item_wait(issue_number);
+    let held = wait.is_some();
 
     let mut row = view()
         .flex_row()
@@ -951,10 +795,8 @@ fn list_issue_row(
                                 .text_color(palette::text_muted()),
                         ),
                 )
-                .child(view().w(px(180.0)).child(match &hold {
-                    Some(hold) => {
-                        held_back_status(&format!("{list_row_id}-held"), hold).into_element()
-                    }
+                .child(view().w(px(180.0)).child(match &wait {
+                    Some(wait) => waiting_status(&list_row_id, wait).into_element(),
                     None => status_indicator(stage, &item.status_text).into_element(),
                 })),
         )
@@ -1079,7 +921,7 @@ fn unmatched_issue_row(issue: &UnmatchedIssue, is_last: bool) -> impl IntoElemen
             .items_center()
             .gap(px(8.0))
             .child(
-                text(work_item_reference(issue_number))
+                text(format!("#{issue_number}"))
                     .min_w(px(38.0))
                     .text_size(px(11.5))
                     .tabular_nums()
@@ -1173,12 +1015,7 @@ fn inspector_content(
     };
     let tracker_open_label = format!("Open on {tracker_short}");
 
-    // An ad-hoc run has no issue in the tracker to name or open.
-    let heading = if item.is_ad_hoc() {
-        item.reference()
-    } else {
-        format!("{} #{issue_number}", queue.repo_slug)
-    };
+    let heading = format!("{} #{issue_number}", queue.repo_slug);
     let mut heading_block = view()
         .gap(px(5.0))
         .child(
@@ -1229,8 +1066,9 @@ fn inspector_content(
                 .text_color(palette::text_secondary()),
         );
 
-    // Why it waits, when its workflow is held back from new runs (BRUK-106).
-    let mut held_banner = None;
+    // Why it waits, when its workflow is switched off, can't take issues, or is held back from
+    // new runs (BRUK-106).
+    let mut held_banner: Option<AnyElement> = None;
     // Metadata key-value rows
     let mut meta = view().gap(px(7.5)).child(metadata_row(
         "Matched rule",
@@ -1240,18 +1078,27 @@ fn inspector_content(
 
     match item.stage {
         WorkQueueStage::ReadyForAgents => {
-            if let Some(hold) = store::work_queue_item_hold(issue_number) {
-                let note =
-                    if store::selected_project_id().is_some_and(store::project_auto_starts_work) {
+            match store::work_queue_item_wait(issue_number) {
+                Some(store::QueueWait::HeldBack(hold)) => {
+                    let note = if store::selected_project_id()
+                        .is_some_and(store::project_auto_starts_work)
+                    {
                         "It starts by itself once everything its workflow needs is reachable again."
                     } else {
                         "Start it once everything its workflow needs is reachable again."
                     };
-                held_banner = Some(held_back_banner(
-                    "wq-inspector",
-                    &hold,
-                    Some(note.to_owned()),
-                ));
+                    held_banner = Some(
+                        held_back_banner("wq-inspector", &hold, Some(note.to_owned()))
+                            .into_element(),
+                    );
+                }
+                Some(wait) => {
+                    held_banner = Some(
+                        notice_banner("wq-inspector-waits-banner", wait.label(), wait.message())
+                            .into_element(),
+                    );
+                }
+                None => {}
             }
             if let Some((pos, total)) = queue.queue_position(issue_number) {
                 meta = meta.child(metadata_row(
@@ -1397,7 +1244,7 @@ fn inspector_actions(
                         button()
                             .test_id("wq-inspector-start-now")
                             .accessibility_label("Start Now")
-                            .disabled(store::work_queue_item_hold(issue_number).is_some())
+                            .disabled(store::work_queue_item_wait(issue_number).is_some())
                             .disabled_style(|s| s.opacity(0.45))
                             .on_press(move || {
                                 workflow_picker_open.set(false);

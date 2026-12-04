@@ -5,7 +5,9 @@ use factory_types::ProviderLabel;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::definitions::{BrukCatalog, DefinitionOrigin, WorkflowDef, WorkflowNodeDef};
+use crate::definitions::{
+    BrukCatalog, DefinitionOrigin, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef, issue_problem,
+};
 
 /// Segmented filter tabs shown above the workflows table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -162,21 +164,6 @@ impl RecentRunStatus {
     }
 }
 
-/// Trigger icon kind for entries in the `Starts from` column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkflowTriggerKind {
-    WorkQueue,
-    AdHoc,
-}
-
-/// One trigger line shown in the `Starts from` column.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkflowTriggerLine {
-    pub kind: WorkflowTriggerKind,
-    pub label: String,
-}
-
 /// One step item rendered in the right-hand inspector's `Steps` section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowStepPreview {
@@ -247,7 +234,9 @@ pub struct WorkflowOverviewEntry {
     pub name: String,
     pub description: String,
     pub is_draft: bool,
-    pub triggers: Vec<WorkflowTriggerLine>,
+    /// Its inputs, which Run… asks for and intake fills, by name.
+    #[serde(default)]
+    pub inputs: Vec<WorkflowInputSpec>,
     /// Exactly 10 cells (left = oldest, right = most recent).
     pub last_ten_runs: Vec<RunOutcomeDot>,
     pub last_run_caption: String,
@@ -257,9 +246,6 @@ pub struct WorkflowOverviewEntry {
     pub now_tone: WorkflowNowTone,
     pub active_runs: u32,
     pub needs_you_runs: u32,
-    pub picks_up_label: String,
-    pub ad_hoc_allowed: bool,
-    pub ad_hoc_label: String,
     pub median_run_label: String,
     pub average_cost_cents: Option<u32>,
     pub edited_label: String,
@@ -275,10 +261,47 @@ impl WorkflowOverviewEntry {
     pub fn origin_badge(&self) -> Option<String> {
         self.origin.as_ref().map(DefinitionOrigin::badge_label)
     }
-    pub fn picks_up_issues(&self) -> bool {
-        self.triggers
+
+    /// Why an issue can't run it, if it can't, to follow "An issue can't run it: " (see
+    /// [`issue_problem`]).
+    pub fn issue_problem(&self) -> Option<String> {
+        issue_problem(&self.inputs)
+    }
+
+    /// Whether intake can send it issues: it has an input of type `issue` and no other required
+    /// input without a default.
+    pub fn takes_issues(&self) -> bool {
+        self.issue_problem().is_none()
+    }
+
+    /// How a run of it starts: `"Intake or Run…"` for one an issue can run, else `"Run… only"`.
+    pub fn starts_from_label(&self) -> &'static str {
+        if self.takes_issues() {
+            "Intake or Run…"
+        } else {
+            "Run… only"
+        }
+    }
+
+    /// Its inputs as the table lists them: `issue · issue`, `version · required`,
+    /// `test_command`; `"No inputs"` when it has none.
+    pub fn input_lines(&self) -> Vec<String> {
+        if self.inputs.is_empty() {
+            return vec!["No inputs".to_owned()];
+        }
+        self.inputs
             .iter()
-            .any(|t| t.kind == WorkflowTriggerKind::WorkQueue)
+            .map(|input| {
+                let mut line = input.name.clone();
+                if input.issue {
+                    line.push_str(" · issue");
+                }
+                if input.needs_value() {
+                    line.push_str(" · required");
+                }
+                line
+            })
+            .collect()
     }
 
     pub fn is_active_now(&self) -> bool {
@@ -308,7 +331,7 @@ impl WorkflowOverviewEntry {
         match filter {
             WorkflowsFilter::All => true,
             WorkflowsFilter::Active => self.is_active_now(),
-            WorkflowsFilter::PicksUpIssues => self.picks_up_issues(),
+            WorkflowsFilter::PicksUpIssues => self.takes_issues(),
             WorkflowsFilter::Drafts => self.is_draft,
         }
     }
@@ -322,9 +345,9 @@ impl WorkflowOverviewEntry {
             || self.description.to_ascii_lowercase().contains(&q)
             || self.now_label.to_ascii_lowercase().contains(&q)
             || self
-                .triggers
+                .inputs
                 .iter()
-                .any(|t| t.label.to_ascii_lowercase().contains(&q))
+                .any(|input| input.name.to_ascii_lowercase().contains(&q))
     }
 
     fn push_run_dot(&mut self, dot: RunOutcomeDot) {
@@ -438,16 +461,7 @@ impl ProjectWorkflowsOverview {
                     name: "Fix issue".to_owned(),
                     description: "Plans, fixes until tests pass, then opens a PR".to_owned(),
                     is_draft: false,
-                    triggers: vec![
-                        WorkflowTriggerLine {
-                            kind: WorkflowTriggerKind::WorkQueue,
-                            label: "Work queue · bug".to_owned(),
-                        },
-                        WorkflowTriggerLine {
-                            kind: WorkflowTriggerKind::AdHoc,
-                            label: "Ad-hoc".to_owned(),
-                        },
-                    ],
+                    inputs: vec![WorkflowInputSpec::issue("issue").required()],
                     last_ten_runs: vec![S, S, F, S, S, S, R, S, S, S],
                     last_run_caption: "Last run 3 min ago".to_owned(),
                     last_run_order: 1,
@@ -455,9 +469,6 @@ impl ProjectWorkflowsOverview {
                     now_tone: WorkflowNowTone::Warning,
                     active_runs: 2,
                     needs_you_runs: 1,
-                    picks_up_label: "Issues labeled bug".to_owned(),
-                    ad_hoc_allowed: true,
-                    ad_hoc_label: "Allowed".to_owned(),
                     median_run_label: "14 min".to_owned(),
                     average_cost_cents: Some(112),
                     edited_label: "Today by you".to_owned(),
@@ -528,10 +539,7 @@ impl ProjectWorkflowsOverview {
                     name: "Triage new issues".to_owned(),
                     description: "Labels, asks for repro steps, sizes the work".to_owned(),
                     is_draft: false,
-                    triggers: vec![WorkflowTriggerLine {
-                        kind: WorkflowTriggerKind::WorkQueue,
-                        label: "Work queue · other".to_owned(),
-                    }],
+                    inputs: vec![WorkflowInputSpec::issue("issue").required()],
                     last_ten_runs: vec![S, S, S, S, S, S, S, S, S, R],
                     last_run_caption: "Last run 6 min ago".to_owned(),
                     last_run_order: 2,
@@ -539,9 +547,6 @@ impl ProjectWorkflowsOverview {
                     now_tone: WorkflowNowTone::Running,
                     active_runs: 1,
                     needs_you_runs: 0,
-                    picks_up_label: "All other labeled issues".to_owned(),
-                    ad_hoc_allowed: false,
-                    ad_hoc_label: "Queue only".to_owned(),
                     median_run_label: "4 min".to_owned(),
                     average_cost_cents: Some(28),
                     edited_label: "3 days ago by you".to_owned(),
@@ -586,16 +591,7 @@ impl ProjectWorkflowsOverview {
                     name: "Dependency upgrade".to_owned(),
                     description: "Upgrades one dependency and fixes fallout".to_owned(),
                     is_draft: false,
-                    triggers: vec![
-                        WorkflowTriggerLine {
-                            kind: WorkflowTriggerKind::WorkQueue,
-                            label: "Work queue · chore".to_owned(),
-                        },
-                        WorkflowTriggerLine {
-                            kind: WorkflowTriggerKind::AdHoc,
-                            label: "Ad-hoc".to_owned(),
-                        },
-                    ],
+                    inputs: vec![WorkflowInputSpec::issue("issue").required()],
                     last_ten_runs: vec![N, N, F, S, S, S, S, F, S, R],
                     last_run_caption: "Last run 22 min ago".to_owned(),
                     last_run_order: 3,
@@ -603,9 +599,6 @@ impl ProjectWorkflowsOverview {
                     now_tone: WorkflowNowTone::Running,
                     active_runs: 1,
                     needs_you_runs: 0,
-                    picks_up_label: "Issues labeled chore".to_owned(),
-                    ad_hoc_allowed: true,
-                    ad_hoc_label: "Allowed".to_owned(),
                     median_run_label: "19 min".to_owned(),
                     average_cost_cents: Some(184),
                     edited_label: "Last week by you".to_owned(),
@@ -661,16 +654,7 @@ impl ProjectWorkflowsOverview {
                     name: "Docs refresh".to_owned(),
                     description: "Updates docs pages affected by recent changes".to_owned(),
                     is_draft: false,
-                    triggers: vec![
-                        WorkflowTriggerLine {
-                            kind: WorkflowTriggerKind::WorkQueue,
-                            label: "Work queue · docs".to_owned(),
-                        },
-                        WorkflowTriggerLine {
-                            kind: WorkflowTriggerKind::AdHoc,
-                            label: "Ad-hoc".to_owned(),
-                        },
-                    ],
+                    inputs: vec![WorkflowInputSpec::issue("issue").required()],
                     last_ten_runs: vec![N, N, N, N, S, S, S, S, S, F],
                     last_run_caption: "Failed yesterday".to_owned(),
                     last_run_order: 4,
@@ -678,9 +662,6 @@ impl ProjectWorkflowsOverview {
                     now_tone: WorkflowNowTone::Muted,
                     active_runs: 0,
                     needs_you_runs: 0,
-                    picks_up_label: "Issues labeled docs".to_owned(),
-                    ad_hoc_allowed: true,
-                    ad_hoc_label: "Allowed".to_owned(),
                     median_run_label: "7 min".to_owned(),
                     average_cost_cents: Some(46),
                     edited_label: "Nov 10 by you".to_owned(),
@@ -725,10 +706,7 @@ impl ProjectWorkflowsOverview {
                     name: "Release prep".to_owned(),
                     description: "Changelog, version bump, release PR".to_owned(),
                     is_draft: false,
-                    triggers: vec![WorkflowTriggerLine {
-                        kind: WorkflowTriggerKind::AdHoc,
-                        label: "Ad-hoc only".to_owned(),
-                    }],
+                    inputs: vec![WorkflowInputSpec::text("version").required()],
                     last_ten_runs: vec![N, N, N, N, N, N, N, S, S, R],
                     last_run_caption: "Last run 4 min ago".to_owned(),
                     last_run_order: 5,
@@ -736,9 +714,6 @@ impl ProjectWorkflowsOverview {
                     now_tone: WorkflowNowTone::Running,
                     active_runs: 1,
                     needs_you_runs: 0,
-                    picks_up_label: "None (manual only)".to_owned(),
-                    ad_hoc_allowed: true,
-                    ad_hoc_label: "Ad-hoc only".to_owned(),
                     median_run_label: "11 min".to_owned(),
                     average_cost_cents: Some(84),
                     edited_label: "2 days ago by you".to_owned(),
@@ -804,10 +779,7 @@ impl ProjectWorkflowsOverview {
                     name: "Security audit".to_owned(),
                     description: "Reviews auth code paths and reports findings".to_owned(),
                     is_draft: true,
-                    triggers: vec![WorkflowTriggerLine {
-                        kind: WorkflowTriggerKind::AdHoc,
-                        label: "Ad-hoc".to_owned(),
-                    }],
+                    inputs: vec![WorkflowInputSpec::text("scope").with_default("auth and tokens")],
                     last_ten_runs: vec![N, N, N, N, N, N, N, N, N, N],
                     last_run_caption: "Never run".to_owned(),
                     last_run_order: u32::MAX,
@@ -815,9 +787,6 @@ impl ProjectWorkflowsOverview {
                     now_tone: WorkflowNowTone::Muted,
                     active_runs: 0,
                     needs_you_runs: 0,
-                    picks_up_label: "None (draft)".to_owned(),
-                    ad_hoc_allowed: true,
-                    ad_hoc_label: "Allowed".to_owned(),
                     median_run_label: "—".to_owned(),
                     average_cost_cents: None,
                     edited_label: "Yesterday by you".to_owned(),
@@ -861,16 +830,7 @@ impl ProjectWorkflowsOverview {
                     name: "Fix issue".to_owned(),
                     description: "Resolves layout, copy, and link regressions".to_owned(),
                     is_draft: false,
-                    triggers: vec![
-                        WorkflowTriggerLine {
-                            kind: WorkflowTriggerKind::WorkQueue,
-                            label: "Work queue · bug".to_owned(),
-                        },
-                        WorkflowTriggerLine {
-                            kind: WorkflowTriggerKind::AdHoc,
-                            label: "Ad-hoc".to_owned(),
-                        },
-                    ],
+                    inputs: vec![WorkflowInputSpec::issue("issue").required()],
                     last_ten_runs: vec![N, N, S, S, S, F, S, S, S, R],
                     last_run_caption: "Last run 11 min ago".to_owned(),
                     last_run_order: 1,
@@ -878,9 +838,6 @@ impl ProjectWorkflowsOverview {
                     now_tone: WorkflowNowTone::Running,
                     active_runs: 1,
                     needs_you_runs: 0,
-                    picks_up_label: "Issues labeled bug".to_owned(),
-                    ad_hoc_allowed: true,
-                    ad_hoc_label: "Allowed".to_owned(),
                     median_run_label: "8 min".to_owned(),
                     average_cost_cents: Some(64),
                     edited_label: "Today by you".to_owned(),
@@ -920,16 +877,7 @@ impl ProjectWorkflowsOverview {
                     name: "Content update".to_owned(),
                     description: "Publishes release notes and changelog entries".to_owned(),
                     is_draft: false,
-                    triggers: vec![
-                        WorkflowTriggerLine {
-                            kind: WorkflowTriggerKind::WorkQueue,
-                            label: "Work queue · content".to_owned(),
-                        },
-                        WorkflowTriggerLine {
-                            kind: WorkflowTriggerKind::AdHoc,
-                            label: "Ad-hoc".to_owned(),
-                        },
-                    ],
+                    inputs: vec![WorkflowInputSpec::issue("issue").required()],
                     last_ten_runs: vec![N, N, N, N, N, S, S, S, S, S],
                     last_run_caption: "Last run 2 hours ago".to_owned(),
                     last_run_order: 2,
@@ -937,9 +885,6 @@ impl ProjectWorkflowsOverview {
                     now_tone: WorkflowNowTone::Muted,
                     active_runs: 0,
                     needs_you_runs: 0,
-                    picks_up_label: "Issues labeled content".to_owned(),
-                    ad_hoc_allowed: true,
-                    ad_hoc_label: "Allowed".to_owned(),
                     median_run_label: "5 min".to_owned(),
                     average_cost_cents: Some(32),
                     edited_label: "4 days ago by you".to_owned(),
@@ -986,16 +931,7 @@ impl ProjectWorkflowsOverview {
                     description: "Fixes iOS and Android bugs with simulator verification"
                         .to_owned(),
                     is_draft: false,
-                    triggers: vec![
-                        WorkflowTriggerLine {
-                            kind: WorkflowTriggerKind::WorkQueue,
-                            label: "Work queue · bug".to_owned(),
-                        },
-                        WorkflowTriggerLine {
-                            kind: WorkflowTriggerKind::AdHoc,
-                            label: "Ad-hoc".to_owned(),
-                        },
-                    ],
+                    inputs: vec![WorkflowInputSpec::issue("issue").required()],
                     origin: None,
                     last_ten_runs: vec![N, N, N, S, S, S, S, S, S, R],
                     last_run_caption: "Last run 8 min ago".to_owned(),
@@ -1004,9 +940,6 @@ impl ProjectWorkflowsOverview {
                     now_tone: WorkflowNowTone::Running,
                     active_runs: 1,
                     needs_you_runs: 0,
-                    picks_up_label: "Issues labeled bug".to_owned(),
-                    ad_hoc_allowed: true,
-                    ad_hoc_label: "Allowed".to_owned(),
                     median_run_label: "16 min".to_owned(),
                     average_cost_cents: Some(135),
                     edited_label: "Today by you".to_owned(),
@@ -1038,10 +971,7 @@ impl ProjectWorkflowsOverview {
                     name: "Release prep".to_owned(),
                     description: "Bumps build number, TestFlight notes, and tag".to_owned(),
                     is_draft: false,
-                    triggers: vec![WorkflowTriggerLine {
-                        kind: WorkflowTriggerKind::AdHoc,
-                        label: "Ad-hoc only".to_owned(),
-                    }],
+                    inputs: vec![WorkflowInputSpec::text("version").required()],
                     last_ten_runs: vec![N, N, N, N, N, N, N, N, S, S],
                     last_run_caption: "Last run 3 days ago".to_owned(),
                     last_run_order: 2,
@@ -1049,9 +979,6 @@ impl ProjectWorkflowsOverview {
                     now_tone: WorkflowNowTone::Muted,
                     active_runs: 0,
                     needs_you_runs: 0,
-                    picks_up_label: "None (manual only)".to_owned(),
-                    ad_hoc_allowed: true,
-                    ad_hoc_label: "Ad-hoc only".to_owned(),
                     median_run_label: "12 min".to_owned(),
                     average_cost_cents: Some(92),
                     edited_label: "Last week by you".to_owned(),
@@ -1091,16 +1018,7 @@ impl ProjectWorkflowsOverview {
                 name: "Fix issue".to_owned(),
                 description: "Plans, fixes until tests pass, then opens a PR".to_owned(),
                 is_draft: false,
-                triggers: vec![
-                    WorkflowTriggerLine {
-                        kind: WorkflowTriggerKind::WorkQueue,
-                        label: "Work queue · bug".to_owned(),
-                    },
-                    WorkflowTriggerLine {
-                        kind: WorkflowTriggerKind::AdHoc,
-                        label: "Ad-hoc".to_owned(),
-                    },
-                ],
+                inputs: vec![WorkflowInputSpec::issue("issue").required()],
                 last_ten_runs: vec![N; 10],
                 last_run_caption: "Never run".to_owned(),
                 last_run_order: u32::MAX,
@@ -1108,9 +1026,6 @@ impl ProjectWorkflowsOverview {
                 now_tone: WorkflowNowTone::Muted,
                 active_runs: 0,
                 needs_you_runs: 0,
-                picks_up_label: "Issues labeled bug".to_owned(),
-                ad_hoc_allowed: true,
-                ad_hoc_label: "Allowed".to_owned(),
                 median_run_label: "—".to_owned(),
                 average_cost_cents: None,
                 edited_label: "Today by you".to_owned(),
@@ -1205,7 +1120,6 @@ impl ProjectWorkflowsOverview {
         &mut self,
         name: &str,
         description: &str,
-        issue_label: Option<&str>,
         as_draft: bool,
     ) -> Result<String, WorkflowsOverviewError> {
         let trimmed_name = name.trim();
@@ -1219,38 +1133,12 @@ impl ProjectWorkflowsOverview {
         };
         let id = self.unique_id(trimmed_name);
 
-        let mut triggers = Vec::new();
-        let picks_up_label = match issue_label.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(label) => {
-                triggers.push(WorkflowTriggerLine {
-                    kind: WorkflowTriggerKind::WorkQueue,
-                    label: format!("Work queue · {label}"),
-                });
-                format!("Issues labeled {label}")
-            }
-            None => {
-                if as_draft {
-                    "None (draft)".to_owned()
-                } else {
-                    "None (manual only)".to_owned()
-                }
-            }
-        };
-        triggers.push(WorkflowTriggerLine {
-            kind: WorkflowTriggerKind::AdHoc,
-            label: if triggers.is_empty() {
-                "Ad-hoc only".to_owned()
-            } else {
-                "Ad-hoc".to_owned()
-            },
-        });
-
         let mut entry = WorkflowOverviewEntry {
             id: id.clone(),
             name: trimmed_name.to_owned(),
             description: trimmed_desc,
             is_draft: as_draft,
-            triggers,
+            inputs: vec![new_workflow_prompt_input()],
             last_ten_runs: vec![RunOutcomeDot::NoneYet; 10],
             last_run_caption: "Never run".to_owned(),
             last_run_order: u32::MAX,
@@ -1262,9 +1150,6 @@ impl ProjectWorkflowsOverview {
             now_tone: WorkflowNowTone::Muted,
             active_runs: 0,
             needs_you_runs: 0,
-            picks_up_label,
-            ad_hoc_allowed: true,
-            ad_hoc_label: "Allowed".to_owned(),
             median_run_label: "—".to_owned(),
             average_cost_cents: None,
             edited_label: "Just now by you".to_owned(),
@@ -1283,7 +1168,7 @@ impl ProjectWorkflowsOverview {
 
     /// Creates a new draft workflow from one of the starter template cards.
     pub fn create_from_template(&mut self, template: WorkflowTemplateKind) -> String {
-        let (base_name, desc, step_groups, triggers, picks_up_label) = match template {
+        let (base_name, desc, step_groups, inputs) = match template {
             WorkflowTemplateKind::Blank => (
                 "Untitled workflow",
                 "Start with one step and grow from there",
@@ -1292,11 +1177,7 @@ impl ProjectWorkflowsOverview {
                     name: "Run agent step".to_owned(),
                     actor: "Claude".to_owned(),
                 })],
-                vec![WorkflowTriggerLine {
-                    kind: WorkflowTriggerKind::AdHoc,
-                    label: "Ad-hoc".to_owned(),
-                }],
-                "None (draft)".to_owned(),
+                vec![new_workflow_prompt_input()],
             ),
             WorkflowTemplateKind::FixAnIssue => (
                 "Fix an issue",
@@ -1335,16 +1216,9 @@ impl ProjectWorkflowsOverview {
                     }),
                 ],
                 vec![
-                    WorkflowTriggerLine {
-                        kind: WorkflowTriggerKind::WorkQueue,
-                        label: "Work queue · bug".to_owned(),
-                    },
-                    WorkflowTriggerLine {
-                        kind: WorkflowTriggerKind::AdHoc,
-                        label: "Ad-hoc".to_owned(),
-                    },
+                    WorkflowInputSpec::issue("issue").required(),
+                    WorkflowInputSpec::text("test_command").with_default("cargo test --workspace"),
                 ],
-                "Issues labeled bug".to_owned(),
             ),
             WorkflowTemplateKind::ReviewPullRequest => (
                 "Review a pull request",
@@ -1366,11 +1240,7 @@ impl ProjectWorkflowsOverview {
                         actor: "Claude".to_owned(),
                     }),
                 ],
-                vec![WorkflowTriggerLine {
-                    kind: WorkflowTriggerKind::AdHoc,
-                    label: "Ad-hoc".to_owned(),
-                }],
-                "None (draft)".to_owned(),
+                vec![WorkflowInputSpec::text("prompt").required()],
             ),
         };
 
@@ -1381,7 +1251,7 @@ impl ProjectWorkflowsOverview {
             name,
             description: desc.to_owned(),
             is_draft: true,
-            triggers,
+            inputs,
             last_ten_runs: vec![RunOutcomeDot::NoneYet; 10],
             last_run_caption: "Never run".to_owned(),
             last_run_order: u32::MAX,
@@ -1389,9 +1259,6 @@ impl ProjectWorkflowsOverview {
             now_tone: WorkflowNowTone::Muted,
             active_runs: 0,
             needs_you_runs: 0,
-            picks_up_label,
-            ad_hoc_allowed: true,
-            ad_hoc_label: "Allowed".to_owned(),
             median_run_label: "—".to_owned(),
             average_cost_cents: None,
             edited_label: "Just now by you".to_owned(),
@@ -1428,10 +1295,7 @@ impl ProjectWorkflowsOverview {
             name,
             description: format!("Imported from {trimmed}"),
             is_draft: true,
-            triggers: vec![WorkflowTriggerLine {
-                kind: WorkflowTriggerKind::AdHoc,
-                label: "Ad-hoc".to_owned(),
-            }],
+            inputs: Vec::new(),
             last_ten_runs: vec![RunOutcomeDot::NoneYet; 10],
             last_run_caption: "Never run".to_owned(),
             last_run_order: u32::MAX,
@@ -1439,9 +1303,6 @@ impl ProjectWorkflowsOverview {
             now_tone: WorkflowNowTone::Muted,
             active_runs: 0,
             needs_you_runs: 0,
-            picks_up_label: "None (imported draft)".to_owned(),
-            ad_hoc_allowed: true,
-            ad_hoc_label: "Allowed".to_owned(),
             median_run_label: "—".to_owned(),
             average_cost_cents: None,
             edited_label: "Imported just now".to_owned(),
@@ -1493,12 +1354,10 @@ impl ProjectWorkflowsOverview {
         Ok(())
     }
 
-    /// Starts an ad-hoc run for `id`, updating its recent runs, 10-run strip, and running count.
-    pub fn launch_ad_hoc_run(
-        &mut self,
-        id: &str,
-        summary: &str,
-    ) -> Result<u32, WorkflowsOverviewError> {
+    /// Starts a run of `id` titled `summary` (its name when empty), updating its recent runs,
+    /// 10-run strip, and running count. Only Demo Mode's overview, which starts no real runs,
+    /// counts runs this way.
+    pub fn start_run(&mut self, id: &str, summary: &str) -> Result<u32, WorkflowsOverviewError> {
         let run_number = self.next_run_number;
         let Some(entry) = self.workflows.iter_mut().find(|w| w.id == id) else {
             return Err(WorkflowsOverviewError::NotFound(id.to_owned()));
@@ -1507,7 +1366,7 @@ impl ProjectWorkflowsOverview {
         self.running_count += 1;
 
         let run_summary = if summary.trim().is_empty() {
-            format!("Ad-hoc · {}", entry.name)
+            entry.name.clone()
         } else {
             summary.trim().to_owned()
         };
@@ -1648,38 +1507,14 @@ fn humanize_slug(raw: &str) -> String {
     }
 }
 
+/// The input a workflow created from scratch asks for: what it should do.
+pub fn new_workflow_prompt_input() -> WorkflowInputSpec {
+    WorkflowInputSpec::text("prompt")
+        .required()
+        .with_description("What the run should do.")
+}
+
 fn workflow_entry_from_def(wf: &WorkflowDef, catalog: &BrukCatalog) -> WorkflowOverviewEntry {
-    let mut triggers = Vec::new();
-    if wf.triggers.work_queue {
-        let label = if wf.triggers.issue_labels.is_empty() {
-            "Work queue".to_owned()
-        } else {
-            format!("Work queue · {}", wf.triggers.issue_labels.join(", "))
-        };
-        triggers.push(WorkflowTriggerLine {
-            kind: WorkflowTriggerKind::WorkQueue,
-            label,
-        });
-    }
-    if wf.triggers.ad_hoc {
-        triggers.push(WorkflowTriggerLine {
-            kind: WorkflowTriggerKind::AdHoc,
-            label: "Ad-hoc".to_owned(),
-        });
-    }
-
-    let picks_up_label = if wf.is_draft_or_no_queue() {
-        if wf.draft {
-            "None (draft)".to_owned()
-        } else {
-            "Ad-hoc only".to_owned()
-        }
-    } else if wf.triggers.issue_labels.is_empty() {
-        "Work queue intake rules".to_owned()
-    } else {
-        format!("Issues labeled {}", wf.triggers.issue_labels.join(", "))
-    };
-
     let mut step_num = 1u32;
     let mut step_groups = Vec::new();
     for node in &wf.nodes {
@@ -1730,7 +1565,7 @@ fn workflow_entry_from_def(wf: &WorkflowDef, catalog: &BrukCatalog) -> WorkflowO
         name: wf.name.clone(),
         description: wf.description.clone(),
         is_draft: wf.draft,
-        triggers,
+        inputs: wf.input_specs(),
         last_ten_runs: vec![RunOutcomeDot::NoneYet; 10],
         last_run_caption: "Never run".to_owned(),
         last_run_order: u32::MAX,
@@ -1738,13 +1573,6 @@ fn workflow_entry_from_def(wf: &WorkflowDef, catalog: &BrukCatalog) -> WorkflowO
         now_tone: WorkflowNowTone::Muted,
         active_runs: 0,
         needs_you_runs: 0,
-        picks_up_label,
-        ad_hoc_allowed: wf.triggers.ad_hoc,
-        ad_hoc_label: if wf.triggers.ad_hoc {
-            "Allowed".to_owned()
-        } else {
-            "Disabled".to_owned()
-        },
         median_run_label: "—".to_owned(),
         average_cost_cents: None,
         edited_label: wf
@@ -1753,16 +1581,6 @@ fn workflow_entry_from_def(wf: &WorkflowDef, catalog: &BrukCatalog) -> WorkflowO
         step_groups,
         recent_runs: Vec::new(),
         origin: Some(wf.origin.clone()),
-    }
-}
-
-trait WorkflowDefExt {
-    fn is_draft_or_no_queue(&self) -> bool;
-}
-
-impl WorkflowDefExt for WorkflowDef {
-    fn is_draft_or_no_queue(&self) -> bool {
-        self.draft || !self.triggers.work_queue
     }
 }
 
@@ -1878,7 +1696,7 @@ mod tests {
     }
 
     #[test]
-    fn template_import_adhoc_and_duplicate_mutations_work() {
+    fn template_import_run_and_duplicate_mutations_work() {
         let mut overview = ProjectWorkflowsOverview::sample_api_gateway();
 
         let pr_id = overview.create_from_template(WorkflowTemplateKind::ReviewPullRequest);
@@ -1894,7 +1712,7 @@ mod tests {
         assert_eq!(overview.workflow(&imp_id).unwrap().name, "Canary deploy");
 
         let run_no = overview
-            .launch_ad_hoc_run("fix-issue", "Verify retry jitter")
+            .start_run("fix-issue", "Verify retry jitter")
             .unwrap();
         assert_eq!(run_no, 45);
         assert_eq!(overview.running_count, 3);
@@ -1908,5 +1726,41 @@ mod tests {
             "Docs refresh copy"
         );
         assert!(overview.workflow(&copy_id).unwrap().is_draft);
+    }
+
+    /// Intake sends an issue only to a workflow with an input of type `issue` and no other
+    /// required input without a default; the table lists each input.
+    #[test]
+    fn only_workflows_an_issue_can_run_take_issues() {
+        let overview = ProjectWorkflowsOverview::sample_api_gateway();
+        let fix = overview.workflow("fix-issue").unwrap();
+        assert!(fix.takes_issues());
+        assert_eq!(fix.starts_from_label(), "Intake or Run…");
+        assert_eq!(fix.input_lines(), ["issue · issue · required"]);
+
+        let release = overview.workflow("release-prep").unwrap();
+        assert_eq!(
+            release.issue_problem().as_deref(),
+            Some("it has no input of type issue")
+        );
+        assert_eq!(release.starts_from_label(), "Run… only");
+        assert_eq!(release.input_lines(), ["version · required"]);
+
+        let needs_more = [
+            WorkflowInputSpec::issue("issue"),
+            WorkflowInputSpec::text("target").required(),
+            WorkflowInputSpec::text("mode")
+                .required()
+                .with_default("fast"),
+        ];
+        assert_eq!(
+            issue_problem(&needs_more).as_deref(),
+            Some("its input 'target' is required and has no default")
+        );
+        assert_eq!(issue_problem(&needs_more[..1]), None);
+        assert_eq!(
+            issue_problem(&[needs_more[0].clone(), needs_more[2].clone()]),
+            None
+        );
     }
 }

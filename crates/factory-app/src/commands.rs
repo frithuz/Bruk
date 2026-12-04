@@ -118,8 +118,7 @@ pub(crate) fn builtin_commands(snapshot: &MenuSnapshot) -> Vec<BuiltinCommand> {
             .shortcut("mod+shift+,"),
             BuiltinCommand::new("sync-issues", "Sync Issues", menu::sync_project_issues)
                 .shortcut("mod+shift+i"),
-            BuiltinCommand::new("ad-hoc-run", "Ad-hoc Run", menu::open_ad_hoc_run)
-                .shortcut("mod+r"),
+            BuiltinCommand::new("run-workflow", "Run…", menu::open_run_form).shortcut("mod+r"),
         ]);
     }
     if snapshot.has_queued_issues {

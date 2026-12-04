@@ -29,8 +29,8 @@ it among the workflow's recent runs, the sidebar's Workflows entry counts it, an
 opens it. It doesn't go on by itself: once everything it needs
 is reachable again, **Resume** goes on from the step it stopped before (or starts it, if it never
 started), with the workflow it started with. **Restart Fresh** starts a new run of the workflow
-for the same issue (or with the same task, for an ad-hoc run) and stops the held one, leaving its
-worktree as it is. **Stop Run** ends it, as it would any run. While an agent it needs is signed
+with the inputs the held one was started with, for the same issue, and stops the held one, leaving
+its worktree as it is; a workflow switched off since starts none. **Stop Run** ends it, as it would any run. While an agent it needs is signed
 out, it offers only that agent's page in Settings › Providers (and Stop Run), and opening the run
 checks the agent again.
 
@@ -115,9 +115,9 @@ at all, however the run would start, and neither does one with a step whose agen
 turn has just found signed out, before the check that starts has answered. The Workflows page
 marks it **Frozen** or **Needs sign-in**, and its inspector, like the workflow editor, names the
 step and what to fix, with what gives it back (adding the agent, Open Modules, or the agent's
-page). **Ad-hoc Run** is unavailable on the
+page). **Run…** is unavailable on the
 Workflows page and in the editor until it can run, and a run started any other way (Restart Fresh,
-or an ad-hoc run from the Work Queue) is refused, saying why. Work queue issues routed to it stay
+say) is refused, saying why. Work queue issues routed to it stay
 in Ready for agents, marked as held back: **Start Now** is unavailable and the issue's inspector
 says why, **Start Next Queued Issue** starts the next issue that can start instead, and a sync that
 starts matching work by itself passes them over. In a project that starts matching work by itself
@@ -125,3 +125,9 @@ starts matching work by itself passes them over. In a project that starts matchi
 own once everything the workflow needs is reachable again, as many as the project runs at once;
 otherwise they wait for Start Now as before. All of it follows access being lost and coming back
 while Bruk is open.
+
+A workflow switched off in Project Settings › Workflows is passed over the same way, whatever its
+agents: the Workflows page marks it **Off**, Run… and Start Now are unavailable, saying it's
+switched off, and its issues wait in Ready for agents as **Off**, starting by themselves once it's
+switched back on in a project that starts matching work by itself. Runs of it already going
+finish.

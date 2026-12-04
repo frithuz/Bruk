@@ -133,13 +133,10 @@ fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     app.wait_for("Propagate traceparent header to downstream gRPC calls")
         .unwrap();
 
-    // Launch an ad-hoc run from the header CTA.
-    app.press("id:wq-header-adhoc").unwrap();
-    app.wait_for("Start an ad-hoc run").unwrap();
-    app.type_text("id:wq-adhoc-title", "Cut v2.4.0 release candidate")
-        .unwrap();
-    app.press("role:button[Start Ad-hoc Run]").unwrap();
-    app.wait_for("Cut v2.4.0 release candidate").unwrap();
+    // The Work Queue offers no ad-hoc runs: a workflow runs from its inputs, with Run… on the
+    // Workflows page or through intake.
+    assert!(!app.screen().matches("id:wq-header-adhoc").unwrap());
+    assert!(!app.screen().shows("Ad-hoc"));
 
     // Hide and restore the inspector via View › Hide Inspector (⌥⌘I).
     assert!(app.screen().shows("Bruk will update the issue"));
@@ -434,7 +431,7 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     app.wait_for("Discovered workflows").unwrap();
     assert!(
         app.screen()
-            .shows(".agents/bruk/workflows/fix-issue.yaml · Intake · 4 steps · Claude / Codex")
+            .shows(".agents/bruk/workflows/fix-issue.yaml · 4 steps · Claude / Codex")
     );
 
     app.press("id:ps-tab-environment").unwrap();
@@ -481,7 +478,7 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     assert!(app.screen().shows("Drafts"));
     assert!(app.screen().shows("Sort by"));
     assert!(app.screen().shows("Last run"));
-    assert!(app.screen().shows("Starts from"));
+    assert!(app.screen().shows("Inputs"));
     assert!(app.screen().shows("Last 10 runs"));
     assert!(app.screen().shows("Now"));
 
@@ -490,7 +487,9 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
         app.screen()
             .shows("Plans, fixes until tests pass, then opens a PR")
     );
-    assert!(app.screen().shows("Work queue · bug"));
+    // Each workflow lists its inputs: one that takes an issue can run for one.
+    assert!(app.screen().shows("issue · issue · required"));
+    assert!(!app.screen().shows("Work queue · bug"));
     assert!(app.screen().shows("Last run 3 min ago"));
     assert!(app.screen().shows("2 active · 1 needs you"));
 
@@ -499,7 +498,6 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
         app.screen()
             .shows("Labels, asks for repro steps, sizes the work")
     );
-    assert!(app.screen().shows("Work queue · other"));
     assert!(app.screen().shows("Last run 6 min ago"));
 
     assert!(app.screen().shows("Dependency upgrade"));
@@ -507,7 +505,6 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
         app.screen()
             .shows("Upgrades one dependency and fixes fallout")
     );
-    assert!(app.screen().shows("Work queue · chore"));
     assert!(app.screen().shows("Last run 22 min ago"));
 
     assert!(app.screen().shows("Docs refresh"));
@@ -515,13 +512,13 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
         app.screen()
             .shows("Updates docs pages affected by recent changes")
     );
-    assert!(app.screen().shows("Work queue · docs"));
     assert!(app.screen().shows("Failed yesterday"));
     assert!(app.screen().shows("Idle"));
 
     assert!(app.screen().shows("Release prep"));
     assert!(app.screen().shows("Changelog, version bump, release PR"));
-    assert!(app.screen().shows("Ad-hoc only"));
+    assert!(app.screen().shows("version · required"));
+    assert!(!app.screen().shows("Ad-hoc only"));
     assert!(app.screen().shows("Last run 4 min ago"));
 
     assert!(app.screen().shows("Security audit"));
@@ -547,7 +544,8 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
 
     // Verify default right-hand inspector for Fix issue.
     assert!(app.screen().shows("Edit"));
-    assert!(app.screen().shows("Ad-hoc Run..."));
+    assert!(app.screen().shows("Run…"));
+    assert!(!app.screen().shows("Ad-hoc Run..."));
     assert!(app.screen().shows("Steps"));
     assert!(app.screen().shows("Read issue & plan"));
     assert!(app.screen().shows("Fix until tests pass · max 5"));
@@ -557,8 +555,8 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     assert!(app.screen().shows("Review gate"));
     assert!(app.screen().shows("Open pull request"));
     assert!(app.screen().shows("Comment on issue"));
-    assert!(app.screen().shows("Issues labeled bug"));
-    assert!(app.screen().shows("Allowed"));
+    assert!(app.screen().shows("Starts from"));
+    assert!(app.screen().shows("Intake or Run…"));
     assert!(app.screen().shows("14 min"));
     assert!(app.screen().shows("$1.12"));
     assert!(app.screen().shows("Today by you"));
@@ -587,16 +585,25 @@ fn workflows_overview_renders_reference_table_inspector_templates_and_flows() {
     app.clear("id:wfo-header-filter").unwrap();
     app.wait_for("Last run 3 min ago").unwrap();
 
-    // Launch an ad-hoc run for Fix issue from the inspector.
+    // Run… for Fix issue asks for its required issue: Start waits until one is picked, and the
+    // run takes its title.
     app.press("id:wfo-row-fix-issue").unwrap();
     app.wait_for("Fix until tests pass · max 5").unwrap();
-    app.press("id:wfo-inspector-adhoc").unwrap();
-    app.wait_for("id:wfo-adhoc-input").unwrap();
-    app.type_text("id:wfo-adhoc-input", "Issue #345 · Audit timeout")
+    app.press("id:wfo-inspector-run").unwrap();
+    app.wait_for("id:wfo-run-card").unwrap();
+    assert!(app.screen().shows("issue · issue · required"));
+    assert!(app.screen().shows("Give it issue to start."));
+    assert!(!app.screen().enabled("id:wfo-run-start").unwrap());
+    app.type_text("id:wfo-run-issue-search-issue", "331")
         .unwrap();
-    app.press("id:wfo-adhoc-start").unwrap();
-    app.wait_for("Issue #345 · Audit timeout").unwrap();
+    app.wait_for("id:wfo-run-issue-issue-331").unwrap();
+    app.press("id:wfo-run-issue-issue-331").unwrap();
+    assert!(app.screen().enabled("id:wfo-run-start").unwrap());
+    app.press("id:wfo-run-start").unwrap();
+    app.wait_for("Started run #45 (Fix issue)").unwrap();
+    assert!(app.screen().shows("Add request ID to error responses"));
     assert!(app.screen().shows("api-gateway · 6 workflows · 3 running"));
+    assert!(!app.screen().matches("id:wfo-run-card").unwrap());
 
     // Create a draft workflow from the Review a pull request template card.
     app.press("id:wfo-template-review-pr").unwrap();
@@ -783,7 +790,8 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     assert!(app.screen().shows("Unsaved changes"));
     assert!(app.screen().shows("Validate"));
     assert!(app.screen().shows("Save"));
-    assert!(app.screen().shows("Ad-hoc Run..."));
+    assert!(app.screen().shows("Run…"));
+    assert!(!app.screen().shows("Ad-hoc Run..."));
 
     // Verify left step types palette categories and entries.
     assert!(app.screen().shows("Agents"));
@@ -828,14 +836,11 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     assert!(!app.screen().shows("Post update"));
     assert!(!app.screen().shows("Chat Notifier"));
 
-    // Verify center visual workflow canvas matches 13 WorkflowEditor.png.
-    assert!(app.screen().shows("Starts from"));
-    assert!(app.screen().shows("Work queue · intake rules"));
-    assert!(app.screen().shows("Ad-hoc runs allowed"));
-    assert!(
-        app.screen()
-            .shows("inputs: issue (optional for ad-hoc) · branch")
-    );
+    // Verify center visual workflow canvas matches 13 WorkflowEditor.png, its inputs at the top
+    // in place of triggers.
+    assert!(app.screen().shows("inputs: issue (issue, required)"));
+    assert!(!app.screen().shows("Work queue · intake rules"));
+    assert!(!app.screen().shows("Ad-hoc runs allowed"));
     assert!(app.screen().shows("Read issue & plan"));
     assert!(app.screen().shows("Fix until tests pass"));
     assert!(app.screen().shows("Repeat until · max 5"));
@@ -940,7 +945,7 @@ fn workflow_editor_renders_reference_layout_and_interactive_flows() {
     app.press("id:wfo-recent-run-44").unwrap();
     app.wait_for("id:wf-header-edit").unwrap();
     app.press("id:wf-header-edit").unwrap();
-    app.wait_for("Starts from").unwrap();
+    app.wait_for("id:wfe-node-inputs").unwrap();
     assert!(app.screen().shows("Fix issue"));
 }
 
@@ -986,12 +991,13 @@ fn github_intake_syncs_real_issues_persists_settings_and_updates_working_label()
     // A shell-only stand-in for the builtin Fix issue workflow, so starting an issue runs a real
     // workflow without an agent.
     std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
-    // It records the run's prompt and title, which reach the command only through env.
+    // It takes its issue through an input of type issue, and records the issue as an agent reads
+    // it and the run's title, which reach the command only through env.
     let run_inputs = temp.path().join("run-inputs.txt");
     std::fs::write(
         repo_dir.join(".agents/bruk/workflows/fix-issue.yaml"),
         format!(
-            "id: fix-issue\nname: Fix issue\ndescription: Stand-in for the builtin\ntriggers:\n  work_queue: true\n  ad_hoc: true\n  issue_labels:\n    - bug\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: |\n      printf '%s\\n---\\n%s' \"$PROMPT\" \"$TITLE\" > '{}'\n    env:\n      PROMPT: \"{{{{ inputs.prompt }}}}\"\n      TITLE: \"{{{{ inputs.run.title }}}}\"\n",
+            "id: fix-issue\nname: Fix issue\ndescription: Stand-in for the builtin\ninputs:\n  issue:\n    type: issue\n    required: true\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: |\n      printf '%s\\n---\\n%s' \"$ISSUE\" \"$TITLE\" > '{}'\n    env:\n      ISSUE: \"{{{{ inputs.issue }}}}\"\n      TITLE: \"{{{{ inputs.run.title }}}}\"\n",
             run_inputs.display()
         ),
     )
@@ -1115,17 +1121,20 @@ exit 0
         app.wait_for("Run #1 succeeded").unwrap();
         assert!(app.screen().shows("Fix issue · run #1"));
 
-        // The run's prompt quotes the issue's title as data; its title names the issue plainly.
+        // The issue input quotes the issue's title and body as data; the run's title names the
+        // issue plainly.
         let recorded = std::fs::read_to_string(&run_inputs).unwrap();
         let (prompt, title) = recorded.split_once("\n---\n").unwrap();
         assert!(
             prompt.starts_with(
-                "Work on issue #101 from GitHub Issues. Its title is quoted below as a JSON string"
+                "Work on issue #101 from GitHub Issues. Its title and body are quoted below as JSON strings"
             ),
             "{prompt}"
         );
         assert!(
-            prompt.ends_with("\nTitle: \"Retry webhook timeouts\""),
+            prompt.ends_with(
+                "\nTitle: \"Retry webhook timeouts\"\nBody: \"Add jittered retry for 503s.\""
+            ),
             "{prompt}"
         );
         assert_eq!(title, "Issue #101: Retry webhook timeouts");
@@ -1255,7 +1264,7 @@ fn wait_until(what: &str, ready: impl Fn() -> bool) {
 
 #[cfg(unix)]
 #[test]
-fn stopping_queued_work_stops_its_run_and_labels_only_the_github_issue() {
+fn stopping_queued_work_stops_its_run_and_takes_the_working_label_off() {
     use std::process::{Command, Stdio};
 
     let temp = TempDir::new().unwrap();
@@ -1286,21 +1295,19 @@ fn stopping_queued_work_stops_its_run_and_labels_only_the_github_issue() {
         );
     }
 
-    // Stand-ins for the builtin Fix issue and Release prep workflows whose one shell step says
-    // it has started, then runs until it's stopped.
+    // A stand-in for the builtin Fix issue workflow whose one shell step says it has started,
+    // then runs until it's stopped.
     let workflows = repo_dir.join(".agents/bruk/workflows");
     std::fs::create_dir_all(&workflows).unwrap();
     let started = |id: &str| temp.path().join(format!("{id}.started"));
-    for (id, name) in [("fix-issue", "Fix issue"), ("release-prep", "Release prep")] {
-        std::fs::write(
-            workflows.join(format!("{id}.yaml")),
-            format!(
-                "id: {id}\nname: {name}\ndescription: Stand-in for the builtin\ntriggers:\n  work_queue: true\n  ad_hoc: true\nnodes:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch '{}'\n      sleep 60\n",
-                started(id).display()
-            ),
-        )
-        .unwrap();
-    }
+    std::fs::write(
+        workflows.join("fix-issue.yaml"),
+        format!(
+            "id: fix-issue\nname: Fix issue\ndescription: Stand-in for the builtin\ninputs:\n  issue:\n    type: issue\n    required: true\nnodes:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch '{}'\n      sleep 60\n",
+            started("fix-issue").display()
+        ),
+    )
+    .unwrap();
 
     let search = temp.path().join("search.json");
     std::fs::write(
@@ -1378,32 +1385,6 @@ fn stopping_queued_work_stops_its_run_and_labels_only_the_github_issue() {
     wait_until("the working label to come off #101", || {
         label_edits().len() == 2
     });
-
-    // An ad-hoc run has a number of its own, no issue to open and no label to add or take off.
-    app.press("id:wq-header-adhoc").unwrap();
-    app.wait_for("Start an ad-hoc run").unwrap();
-    app.type_text("id:wq-adhoc-title", "Cut the release")
-        .unwrap();
-    app.press("role:button[Start Ad-hoc Run]").unwrap();
-    app.wait_for("Started ad-hoc run #2 (Release prep): Cut the release")
-        .unwrap();
-    assert!(app.screen().shows("Ad-hoc 1"));
-    assert!(!app.screen().shows("Open on GitHub"));
-    wait_until("Release prep's step to start", || {
-        started("release-prep").exists()
-    });
-    app.press("id:wq-inspector-stop").unwrap();
-    app.wait_for("Stopped 'Release prep' by operator").unwrap();
-
-    // Starting the stopped ad-hoc item again links its run to no issue and labels nothing.
-    std::fs::remove_file(started("release-prep")).unwrap();
-    app.press("id:wq-inspector-start-now").unwrap();
-    app.wait_for("Release prep · run #3").unwrap();
-    wait_until("Release prep's step to start again", || {
-        started("release-prep").exists()
-    });
-    app.press("id:wq-inspector-stop").unwrap();
-    app.wait_for("Stopped 'Release prep' by operator").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert_eq!(
         label_edits(),
@@ -1412,6 +1393,223 @@ fn stopping_queued_work_stops_its_run_and_labels_only_the_github_issue() {
             "ARGS=issue edit 101 --repo acme/billing-api --remove-label agent-working",
         ]
     );
+    // The Work Queue offers no ad-hoc runs.
+    assert!(!app.screen().matches("id:wq-header-adhoc").unwrap());
+}
+
+/// A workflow switched off in Project Settings › Workflows starts no run from anywhere: its
+/// queued issues wait saying why, Start Now and Start Next Queued Issue start none, and Run… on
+/// the Workflows page and in the editor is unavailable, saying it's switched off. A run already
+/// going finishes. Intake sends issues only to a workflow an issue can run: one that needs more
+/// than the issue leaves its issues waiting, and Project Settings flags the rule that names it.
+/// Its project and issues have names of their own: runs going are known across the tests that
+/// run at once.
+#[cfg(unix)]
+#[test]
+fn a_switched_off_workflow_starts_no_run_from_anywhere_while_one_going_finishes() {
+    use std::process::{Command, Stdio};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("ledger-api");
+    let bin_dir = temp.path().join("bin");
+    let gh_log = temp.path().join("gh.log");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    for args in [
+        vec!["init".to_owned(), repo_dir.display().to_string()],
+        vec![
+            "-C".to_owned(),
+            repo_dir.display().to_string(),
+            "remote".to_owned(),
+            "add".to_owned(),
+            "origin".to_owned(),
+            "git@github.com:acme/ledger-api.git".to_owned(),
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(&args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    // Fix issue's one step says it has started, then runs until it's let go. Release notes needs
+    // a version besides its issue, so no issue can run it.
+    let workflows = repo_dir.join(".agents/bruk/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    let started = temp.path().join("fix.started");
+    let release = temp.path().join("fix.release");
+    std::fs::write(
+        workflows.join("fix-issue.yaml"),
+        format!(
+            "id: fix-issue\nname: Fix issue\ninputs:\n  issue:\n    type: issue\n    required: true\nnodes:\n  - kind: shell_command\n    id: work\n    name: Work\n    command: |\n      touch '{}'\n      while [ ! -e '{}' ]; do sleep 0.1; done\n",
+            started.display(),
+            release.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        workflows.join("release-notes.yaml"),
+        "id: release-notes\nname: Release notes\ninputs:\n  issue:\n    type: issue\n  version:\n    required: true\nnodes:\n  - kind: shell_command\n    id: notes\n    name: Notes\n    command: \"true\"\n",
+    )
+    .unwrap();
+
+    let search = temp.path().join("search.json");
+    std::fs::write(
+        &search,
+        serde_json::json!({
+            "total_count": 3,
+            "incomplete_results": false,
+            "items": [
+                {"number": 201, "title": "Retry webhook timeouts", "body": "Add jittered retry.",
+                 "labels": [{"name": "agent-ready"}], "user": {"login": "alice"}, "author_association": "MEMBER",
+                 "state": "open", "html_url": "https://github.com/acme/ledger-api/issues/201"},
+                {"number": 202, "title": "Audit billing metrics", "body": "Verify counters.",
+                 "labels": [{"name": "agent-ready"}], "user": {"login": "bob"}, "author_association": "COLLABORATOR",
+                 "state": "open", "html_url": "https://github.com/acme/ledger-api/issues/202"},
+                {"number": 203, "title": "Write the 2.4 notes", "body": "What changed.",
+                 "labels": [{"name": "agent-ready"}, {"name": "notes"}], "user": {"login": "bob"},
+                 "author_association": "COLLABORATOR", "state": "open",
+                 "html_url": "https://github.com/acme/ledger-api/issues/203"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    write_fake_cli(
+        &bin_dir,
+        "gh",
+        &format!(
+            "#!/bin/sh\necho \"ARGS=$*\" >> \"{}\"\nif [ \"$1\" = \"api\" ]; then\n  cat \"{}\"\nfi\nexit 0\n",
+            gh_log.display(),
+            search.display()
+        ),
+    );
+
+    let mut app = start_with_db_and_path_env(db_path.clone(), bin_dir.as_os_str().to_owned());
+    app.press("id:dashboard-empty-register-project").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "ledger-api").unwrap();
+    app.type_text("text:Repository path", &repo_dir.display().to_string())
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'ledger-api'").unwrap();
+
+    // Issues labeled notes go to Release notes, which Project Settings flags; the rest go to
+    // Fix issue.
+    app.press_key("mod+shift+,").unwrap();
+    app.wait_for("ledger-api · Issues & intake").unwrap();
+    app.press("id:ps-add-filter-btn").unwrap();
+    app.wait_for("id:ps-filter-value").unwrap();
+    app.type_text("id:ps-filter-value", "agent-ready").unwrap();
+    app.press("id:ps-filter-save").unwrap();
+    app.wait_for("Query: label:agent-ready").unwrap();
+    app.type_text("id:ps-fallback-workflow", "Fix issue")
+        .unwrap();
+    app.press("id:ps-add-rule-btn").unwrap();
+    app.wait_for("id:ps-new-rule-label").unwrap();
+    app.type_text("id:ps-new-rule-label", "notes").unwrap();
+    app.clear("id:ps-new-rule-workflow").unwrap();
+    app.type_text("id:ps-new-rule-workflow", "Release notes")
+        .unwrap();
+    app.press("id:ps-rule-save").unwrap();
+    app.wait_for("has label notes").unwrap();
+    app.wait_for(
+        "An issue can't run 'Release notes': its input 'version' is required and has no default. Issues this rule sends there wait in the Work Queue.",
+    )
+    .unwrap();
+    assert!(!app.screen().matches("id:ps-fallback-problem").unwrap());
+    app.press("id:ps-source-sync-btn").unwrap();
+    app.wait_for("Connected · 3 open issues · synced just now")
+        .unwrap();
+
+    // #203 waits for Release notes, saying why.
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("ledger-api · GitHub Issues · acme/ledger-api")
+        .unwrap();
+    app.wait_for("id:wq-card-203-waits").unwrap();
+    assert!(app.screen().shows("Can't take issues \u{b7} waiting"));
+
+    // #201's run starts and keeps going.
+    app.press("id:wq-card-201").unwrap();
+    app.press("id:wq-inspector-start-now").unwrap();
+    app.wait_for("Fix issue · run #1").unwrap();
+    wait_until("Fix issue's step to start", || started.exists());
+
+    // Switched off, Fix issue starts nothing more.
+    app.press_key("mod+shift+,").unwrap();
+    app.press("id:ps-tab-workflows").unwrap();
+    app.wait_for("id:ps-workflow-switch-fix-issue").unwrap();
+    app.press("id:ps-workflow-switch-fix-issue").unwrap();
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("id:wq-card-202-waits").unwrap();
+    assert!(app.screen().shows("Off \u{b7} waiting"));
+    app.press("id:wq-card-202").unwrap();
+    let switched_off = "'Fix issue' is switched off. Switch it on in Project Settings \u{203a} Workflows to run it.";
+    app.wait_for("id:wq-inspector-waits-banner").unwrap();
+    assert!(app.screen().shows(switched_off));
+    assert!(!app.screen().enabled("id:wq-inspector-start-now").unwrap());
+    app.press_key("alt+mod+enter").unwrap();
+    app.wait_for(&format!("No queued issue can start: {switched_off}"))
+        .unwrap();
+
+    // The Workflows page marks it Off, and Run… there and in the editor waits.
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-row-fix-issue-off").unwrap();
+    app.press("id:wfo-row-fix-issue").unwrap();
+    app.wait_for("id:wfo-off-banner").unwrap();
+    assert!(app.screen().shows(switched_off));
+    assert!(!app.screen().enabled("id:wfo-inspector-run").unwrap());
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for("id:wfe-off-banner").unwrap();
+    assert!(!app.screen().enabled("id:wfe-header-run").unwrap());
+    app.press("id:wfe-header-back").unwrap();
+
+    // Validate on Release notes warns about the rule that sends it issues.
+    app.wait_for("id:wfo-row-release-notes").unwrap();
+    app.press("id:wfo-row-release-notes").unwrap();
+    app.press("id:wfo-inspector-edit").unwrap();
+    app.wait_for("id:wfe-header-validate").unwrap();
+    app.press("id:wfe-header-validate").unwrap();
+    app.wait_for(
+        "\u{2022} Warning: Intake rule 'has label notes' sends issues to this workflow, but an issue can't run it: its input 'version' is required and has no default. Those issues wait in the Work Queue.",
+    )
+    .unwrap();
+    assert!(
+        app.screen()
+            .shows("Valid workflow \u{2014} 1 steps, ready to run, with 1 warning.")
+    );
+    app.press("id:wfe-header-back").unwrap();
+
+    // The run already going finishes, and it's the only one.
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("ledger-api · GitHub Issues · acme/ledger-api")
+        .unwrap();
+    std::fs::write(&release, "").unwrap();
+    app.wait_for_within("Run #1 succeeded", std::time::Duration::from_secs(30))
+        .unwrap();
+    let runs = factory_core::ProjectDatabase::open(&db_path)
+        .unwrap()
+        .list_all_workflow_runs()
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+
+    // Switched back on, its issues can start again.
+    app.press_key("mod+shift+,").unwrap();
+    app.press("id:ps-tab-workflows").unwrap();
+    app.wait_for("id:ps-workflow-switch-fix-issue").unwrap();
+    app.press("id:ps-workflow-switch-fix-issue").unwrap();
+    app.press("id:sidebar-work-queue-1").unwrap();
+    app.wait_for("id:wq-card-202").unwrap();
+    app.press("id:wq-card-202").unwrap();
+    app.wait_for_gone("id:wq-card-202-waits", std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(app.screen().enabled("id:wq-inspector-start-now").unwrap());
 }
 
 #[cfg(unix)]
@@ -1723,7 +1921,7 @@ fn a_project_workflow_is_saved_and_deleted_by_the_file_it_was_loaded_from() {
     let source = workflows.join("release.yml");
     std::fs::write(
         &source,
-        "id: ship\nname: Ship\ndescription: Runs one shell step\ntriggers:\n  work_queue: false\n  ad_hoc: true\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
+        "id: ship\nname: Ship\ndescription: Runs one shell step\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: echo ok\n",
     )
     .unwrap();
     let git = |args: &[&str]| {
@@ -1762,10 +1960,9 @@ fn a_project_workflow_is_saved_and_deleted_by_the_file_it_was_loaded_from() {
     app.wait_for(".agents/bruk/workflows/release.yml").unwrap();
 
     // Run it, then edit it from its run and save: the edit goes back to `release.yml`.
-    app.press("id:wfo-inspector-adhoc").unwrap();
-    app.wait_for("id:wfo-adhoc-input").unwrap();
-    app.type_text("id:wfo-adhoc-input", "Ship it").unwrap();
-    app.press("id:wfo-adhoc-start").unwrap();
+    app.press("id:wfo-inspector-run").unwrap();
+    app.wait_for("id:wfo-run-start").unwrap();
+    app.press("id:wfo-run-start").unwrap();
     app.wait_for("Completed 'Ship' (1 step)").unwrap();
     app.press("id:sidebar-workflows-1").unwrap();
     app.press("id:wfo-row-ship").unwrap();
@@ -1798,7 +1995,7 @@ fn real_workflow_run_executes_shell_and_approval_gate_via_inbox_and_persists_to_
     std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
     std::fs::write(
         repo_dir.join(".agents/bruk/workflows/shell-and-approve.yaml"),
-        "id: shell-and-approve\nname: Shell And Approve\ndescription: Runs a real shell command then waits in Inbox\ntriggers:\n  work_queue: false\n  ad_hoc: true\nnodes:\n  - kind: shell_command\n    id: hello\n    name: Run check\n    command: echo 'hello from real runner'\n  - kind: approval_gate\n    id: gate\n    name: Final approval\n    prompt: Please approve the real run\n",
+        "id: shell-and-approve\nname: Shell And Approve\ndescription: Runs a real shell command then waits in Inbox\nnodes:\n  - kind: shell_command\n    id: hello\n    name: Run check\n    command: echo 'hello from real runner'\n  - kind: approval_gate\n    id: gate\n    name: Final approval\n    prompt: Please approve the real run\n",
     )
     .unwrap();
 
@@ -1812,15 +2009,13 @@ fn real_workflow_run_executes_shell_and_approval_gate_via_inbox_and_persists_to_
     app.press("role:button[Link Project]").unwrap();
     app.wait_for("Registered project 'runner-repo'").unwrap();
 
-    // Launch real ad-hoc run from Workflows Overview.
+    // Run it from the Workflows page.
     app.press("id:sidebar-workflows-1").unwrap();
     app.wait_for("Shell And Approve").unwrap();
     app.press("id:wfo-row-shell-and-approve").unwrap();
-    app.press("id:wfo-inspector-adhoc").unwrap();
-    app.wait_for("id:wfo-adhoc-input").unwrap();
-    app.type_text("id:wfo-adhoc-input", "Verify end-to-end runner")
-        .unwrap();
-    app.press("id:wfo-adhoc-start").unwrap();
+    app.press("id:wfo-inspector-run").unwrap();
+    app.wait_for("id:wfo-run-start").unwrap();
+    app.press("id:wfo-run-start").unwrap();
 
     // Runner executes the shell step and pauses on the Approval Gate, posting to Inbox.
     app.wait_for("Review required").unwrap();
@@ -1841,17 +2036,18 @@ fn real_workflow_run_executes_shell_and_approval_gate_via_inbox_and_persists_to_
     assert_eq!(runs[0].status, factory_core::RunExecutionState::Succeeded);
 }
 
-/// Starting an ad-hoc run opens its run view in place of the page it was started from, box and
-/// all: neither the Workflows page nor the workflow editor touches its box once it's gone, so
-/// nothing panics on the UI thread (BRUK-118). What was typed stays when no run starts.
+/// Starting a run with Run… opens its run view in place of the page it was started from, form
+/// and all: neither the Workflows page nor the workflow editor touches its form once it's gone,
+/// so nothing panics on the UI thread (BRUK-118). Start waits until the required input has a
+/// value, and what was typed stays until the run starts.
 #[test]
-fn starting_an_ad_hoc_run_touches_nothing_of_the_page_it_replaces() {
+fn starting_a_run_touches_nothing_of_the_page_it_replaces() {
     let temp = TempDir::new().unwrap();
     let repo_dir = temp.path().join("gate-repo");
     std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
     std::fs::write(
         repo_dir.join(".agents/bruk/workflows/gate.yaml"),
-        "id: gate\nname: Gate\ndescription: Waits at a gate\ntriggers:\n  work_queue: false\n  ad_hoc: true\nnodes:\n  - kind: approval_gate\n    id: approve\n    name: Approval\n    prompt: Approve it\n",
+        "id: gate\nname: Gate\ndescription: Waits at a gate\ninputs:\n  note:\n    required: true\n    description: What to approve.\n  reviewer:\n    required: true\n    default: the team\nnodes:\n  - kind: approval_gate\n    id: approve\n    name: Approval\n    prompt: \"{{ inputs.reviewer }}: approve {{ inputs.note }}\"\n",
     )
     .unwrap();
 
@@ -1865,42 +2061,53 @@ fn starting_an_ad_hoc_run_touches_nothing_of_the_page_it_replaces() {
     app.press("role:button[Link Project]").unwrap();
     app.wait_for("Registered project 'gate-repo'").unwrap();
 
-    // From the Workflows page: a blank task starts nothing and stays in the box.
+    // From the Workflows page: Start waits for the required note, blank or not; the reviewer
+    // has its default filled in.
     app.press("id:sidebar-workflows-1").unwrap();
     app.wait_for("id:wfo-row-gate").unwrap();
     app.press("id:wfo-row-gate").unwrap();
-    app.press("id:wfo-inspector-adhoc").unwrap();
-    app.wait_for("id:wfo-adhoc-input").unwrap();
-    app.type_text("id:wfo-adhoc-input", "   ").unwrap();
-    app.press("id:wfo-adhoc-start").unwrap();
-    app.wait_for("Enter a task or issue reference for the ad-hoc run.")
-        .unwrap();
+    app.press("id:wfo-inspector-run").unwrap();
+    app.wait_for("id:wfo-run-input-note").unwrap();
+    assert!(app.screen().shows("note · required"));
+    assert!(app.screen().shows("What to approve."));
     assert_eq!(
-        app.screen().input_text("id:wfo-adhoc-input").unwrap(),
+        app.screen()
+            .input_text("id:wfo-run-input-reviewer")
+            .unwrap(),
+        Some("the team")
+    );
+    assert!(app.screen().shows("Give it note to start."));
+    assert!(!app.screen().enabled("id:wfo-run-start").unwrap());
+    app.type_text("id:wfo-run-input-note", "   ").unwrap();
+    assert!(!app.screen().enabled("id:wfo-run-start").unwrap());
+    assert_eq!(
+        app.screen().input_text("id:wfo-run-input-note").unwrap(),
         Some("   ")
     );
 
-    // A task starts the run, whose view replaces the page.
-    app.clear("id:wfo-adhoc-input").unwrap();
-    app.type_text("id:wfo-adhoc-input", "From the page")
-        .unwrap();
-    app.press("id:wfo-adhoc-start").unwrap();
+    // A note starts the run, whose view replaces the page.
+    app.clear("id:wfo-run-input-note").unwrap();
+    app.type_text("id:wfo-run-input-note", "the page").unwrap();
+    app.press("id:wfo-run-start").unwrap();
     app.wait_for("id:wf-approve-gate-btn").unwrap();
-    assert!(!app.screen().matches("id:wfo-adhoc-input").unwrap());
+    assert!(!app.screen().matches("id:wfo-run-input-note").unwrap());
+    // The run is titled after its workflow, and its gate reads what it was given.
+    app.wait_for("the team: approve the page").unwrap();
     assert_eq!(panics.all(), Vec::<String>::new());
 
-    // From the workflow editor, whose box goes the same way.
+    // From the workflow editor, whose form goes the same way.
     app.press("id:sidebar-workflows-1").unwrap();
     app.wait_for("id:wfo-row-gate").unwrap();
     app.press("id:wfo-row-gate").unwrap();
     app.press("id:wfo-inspector-edit").unwrap();
-    app.wait_for("id:wfe-header-adhoc").unwrap();
-    app.press("id:wfe-header-adhoc").unwrap();
-    app.wait_for("id:wfe-adhoc-input").unwrap();
-    app.type_text("id:wfe-adhoc-input", "From the editor")
+    app.wait_for("id:wfe-header-run").unwrap();
+    app.press("id:wfe-header-run").unwrap();
+    app.wait_for("id:wfe-run-input-note").unwrap();
+    assert!(!app.screen().enabled("id:wfe-run-start").unwrap());
+    app.type_text("id:wfe-run-input-note", "the editor")
         .unwrap();
-    app.press("id:wfe-adhoc-start").unwrap();
-    app.wait_for_gone("id:wfe-adhoc-input", std::time::Duration::from_secs(10))
+    app.press("id:wfe-run-start").unwrap();
+    app.wait_for_gone("id:wfe-run-input-note", std::time::Duration::from_secs(10))
         .unwrap();
     app.wait_for("id:wf-approve-gate-btn").unwrap();
     assert!(app.screen().shows("Run #2"));
@@ -1918,7 +2125,7 @@ fn approving_a_gate_from_the_run_header_answers_its_inbox_item() {
     std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
     std::fs::write(
         repo_dir.join(".agents/bruk/workflows/two-gates.yaml"),
-        "id: two-gates\nname: Two Gates\ndescription: Runs a shell command then waits at two gates\ntriggers:\n  work_queue: false\n  ad_hoc: true\nnodes:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: echo built\n  - kind: approval_gate\n    id: first\n    name: First approval\n    prompt: Approve the build\n  - kind: approval_gate\n    id: second\n    name: Second approval\n    prompt: Approve the release\n",
+        "id: two-gates\nname: Two Gates\ndescription: Runs a shell command then waits at two gates\nnodes:\n  - kind: shell_command\n    id: build\n    name: Build\n    command: echo built\n  - kind: approval_gate\n    id: first\n    name: First approval\n    prompt: Approve the build\n  - kind: approval_gate\n    id: second\n    name: Second approval\n    prompt: Approve the release\n",
     )
     .unwrap();
 
@@ -1935,10 +2142,9 @@ fn approving_a_gate_from_the_run_header_answers_its_inbox_item() {
     app.press("id:sidebar-workflows-1").unwrap();
     app.wait_for("Two Gates").unwrap();
     app.press("id:wfo-row-two-gates").unwrap();
-    app.press("id:wfo-inspector-adhoc").unwrap();
-    app.wait_for("id:wfo-adhoc-input").unwrap();
-    app.type_text("id:wfo-adhoc-input", "Ship it").unwrap();
-    app.press("id:wfo-adhoc-start").unwrap();
+    app.press("id:wfo-inspector-run").unwrap();
+    app.wait_for("id:wfo-run-start").unwrap();
+    app.press("id:wfo-run-start").unwrap();
 
     // Approve the first gate from the run view.
     app.wait_for("id:wf-approve-gate-btn").unwrap();
@@ -1962,7 +2168,7 @@ fn two_runs_of_one_workflow_at_once_keep_their_own_gates_numbers_and_records() {
     std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
     std::fs::write(
         repo_dir.join(".agents/bruk/workflows/shell-and-approve.yaml"),
-        "id: shell-and-approve\nname: Shell And Approve\ndescription: Runs a real shell command then waits in Inbox\ntriggers:\n  work_queue: false\n  ad_hoc: true\nnodes:\n  - kind: shell_command\n    id: hello\n    name: Run check\n    command: echo 'hello from real runner'\n  - kind: approval_gate\n    id: gate\n    name: Final approval\n    prompt: Please approve the real run\n",
+        "id: shell-and-approve\nname: Shell And Approve\ndescription: Runs a real shell command then waits in Inbox\nnodes:\n  - kind: shell_command\n    id: hello\n    name: Run check\n    command: echo 'hello from real runner'\n  - kind: approval_gate\n    id: gate\n    name: Final approval\n    prompt: Please approve the real run\n",
     )
     .unwrap();
 
@@ -1977,14 +2183,13 @@ fn two_runs_of_one_workflow_at_once_keep_their_own_gates_numbers_and_records() {
     app.wait_for("Registered project 'runner-repo'").unwrap();
 
     // Start the same workflow twice; both pause at their approval gate.
-    for summary in ["First run", "Second run"] {
+    for _ in 0..2 {
         app.press("id:sidebar-workflows-1").unwrap();
         app.wait_for("Shell And Approve").unwrap();
         app.press("id:wfo-row-shell-and-approve").unwrap();
-        app.press("id:wfo-inspector-adhoc").unwrap();
-        app.wait_for("id:wfo-adhoc-input").unwrap();
-        app.type_text("id:wfo-adhoc-input", summary).unwrap();
-        app.press("id:wfo-adhoc-start").unwrap();
+        app.press("id:wfo-inspector-run").unwrap();
+        app.wait_for("id:wfo-run-start").unwrap();
+        app.press("id:wfo-run-start").unwrap();
         app.wait_for("Review required").unwrap();
     }
 
@@ -2032,7 +2237,7 @@ fn a_runs_worktree_goes_after_it_succeeds_and_stays_after_it_fails_by_default() 
         std::fs::write(
             repo_dir.join(format!(".agents/bruk/workflows/{id}.yaml")),
             format!(
-                "id: {id}\nname: {name}\ndescription: Runs one shell step\ntriggers:\n  work_queue: false\n  ad_hoc: true\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: {command}\n"
+                "id: {id}\nname: {name}\ndescription: Runs one shell step\nnodes:\n  - kind: shell_command\n    id: check\n    name: Check\n    command: {command}\n"
             ),
         )
         .unwrap();
@@ -2078,11 +2283,9 @@ fn a_runs_worktree_goes_after_it_succeeds_and_stays_after_it_fails_by_default() 
         app.press("id:sidebar-workflows-1").unwrap();
         app.wait_for(name).unwrap();
         app.press(&format!("id:wfo-row-{id}")).unwrap();
-        app.press("id:wfo-inspector-adhoc").unwrap();
-        app.wait_for("id:wfo-adhoc-input").unwrap();
-        app.type_text("id:wfo-adhoc-input", "Check the worktree")
-            .unwrap();
-        app.press("id:wfo-adhoc-start").unwrap();
+        app.press("id:wfo-inspector-run").unwrap();
+        app.wait_for("id:wfo-run-start").unwrap();
+        app.press("id:wfo-run-start").unwrap();
         app.wait_for(finished).unwrap();
     }
 

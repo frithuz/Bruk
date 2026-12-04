@@ -1,6 +1,8 @@
 //! Workflows held back from new runs (BRUK-106): a workflow with a step it could reach whose
 //! agent or model can't be reached, or whose agent needs signing in again, as a run is held for
-//! ([`crate::runs::hold`]), doesn't start new runs.
+//! ([`crate::runs::hold`]), doesn't start new runs. Nor does a workflow switched off in Project
+//! Settings › Workflows, and intake's issues don't start one an issue can't run: their issues
+//! wait in Ready for agents the same way, saying why ([`QueueWait`]).
 //!
 //! Every step counts, those behind conditions and in loops included, each with its agent and
 //! model as the step, its agent definition and the project's settings resolve them. No new run of
@@ -25,6 +27,7 @@ use nsh_core::prelude::*;
 
 use crate::chats::access::{ChatLock, ChatLockAction, FrozenChat, SignInNeeded};
 use crate::project_settings::{ProjectSettingsState, project_settings};
+use crate::runs::spawn::{not_for_issues_message, switched_off_message, workflow_switched_off};
 use crate::state::{Core, core};
 use crate::work_queue::{Queues, queues, start_queue_item_run};
 use crate::workflow_editor::workflow_editors;
@@ -110,6 +113,47 @@ impl WorkflowHold {
     }
 }
 
+/// Why an issue waiting in Ready for agents doesn't start: its workflow is switched off, an issue
+/// can't run its workflow, or its workflow is held back (BRUK-106).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueueWait {
+    /// Its workflow is switched off in Project Settings › Workflows.
+    SwitchedOff { workflow: String },
+    /// An issue can't run its workflow, for `reason` (it has no input of type issue, say).
+    NotForIssues { workflow: String, reason: String },
+    /// Its workflow is held back.
+    HeldBack(WorkflowHold),
+}
+
+impl QueueWait {
+    /// The state its issue shows: `"Off"`, `"Can't take issues"`, or the held-back workflow's
+    /// (`"Frozen"`, `"Needs sign-in"`).
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::SwitchedOff { .. } => "Off",
+            Self::NotForIssues { .. } => "Can't take issues",
+            Self::HeldBack(hold) => hold.label(),
+        }
+    }
+
+    /// Why its issue waits, as its inspector and the status line say it.
+    pub fn message(&self) -> String {
+        match self {
+            Self::SwitchedOff { workflow } => switched_off_message(workflow),
+            Self::NotForIssues { workflow, reason } => not_for_issues_message(workflow, reason),
+            Self::HeldBack(hold) => hold.refusal(),
+        }
+    }
+
+    /// Why its workflow is held back, when that's why.
+    pub fn hold(&self) -> Option<&WorkflowHold> {
+        match self {
+            Self::HeldBack(hold) => Some(hold),
+            _ => None,
+        }
+    }
+}
+
 impl Core {
     /// Why new runs of `workflow` from `catalog` are held back, if they are, with the project's
     /// `settings` (its default agent and model override) as they are now.
@@ -159,25 +203,58 @@ pub(crate) fn project_workflow_hold(
     )
 }
 
-/// Why new runs of the workflow `workflow` (its id or its name) in project `project_name` are
-/// held back, if they are, read untracked: for what starts runs.
-pub(crate) fn workflow_hold_untracked(project_name: &str, workflow: &str) -> Option<WorkflowHold> {
+/// Why an issue of project `project_name` waiting for the workflow `workflow` (its id or its
+/// name) doesn't start, if it doesn't: the workflow is switched off, an issue can't run it, or
+/// it's held back, in that order. `None` too while the project's workflows aren't loaded, or it
+/// has no such workflow (starting it says so), and in demo mode, which starts no real runs.
+pub(crate) fn project_queue_wait(
+    core: &Core,
+    settings: &ProjectSettingsState,
+    workflows: &Workflows,
+    project_name: &str,
+    workflow: &str,
+) -> Option<QueueWait> {
+    if core.demo_mode {
+        return None;
+    }
+    let catalog = workflows.catalogs.get(project_name)?;
+    let workflow = catalog.resolve_workflow_by_id_or_name(workflow)?;
+    let project_settings = settings.project_settings.get(project_name);
+    if workflow_switched_off(project_settings, workflow) {
+        return Some(QueueWait::SwitchedOff {
+            workflow: workflow.name.clone(),
+        });
+    }
+    if let Some(reason) = workflow.issue_problem() {
+        return Some(QueueWait::NotForIssues {
+            workflow: workflow.name.clone(),
+            reason,
+        });
+    }
+    core.workflow_hold(project_settings, catalog, workflow)
+        .map(QueueWait::HeldBack)
+}
+
+/// Why an issue of project `project_name` waiting for the workflow `workflow` doesn't start, if
+/// it doesn't, read untracked: for what starts runs.
+pub(crate) fn queue_wait_untracked(project_name: &str, workflow: &str) -> Option<QueueWait> {
     core().with_untracked(|core| {
         project_settings().with_untracked(|settings| {
             workflows().with_untracked(|workflows| {
-                project_workflow_hold(core, settings, workflows, project_name, workflow)
+                project_queue_wait(core, settings, workflows, project_name, workflow)
             })
         })
     })
 }
 
-/// The workflows of `queue`'s items waiting in Ready for agents that are held back, by name.
-pub(crate) fn held_back_queue_workflows(
+/// The workflows of `queue`'s items waiting in Ready for agents that their issues can't start,
+/// by name, with why.
+pub(crate) fn waiting_queue_workflows(
     core: &Core,
     settings: &ProjectSettingsState,
     workflows: &Workflows,
     queue: &ProjectWorkQueue,
-) -> BTreeMap<String, WorkflowHold> {
+) -> BTreeMap<String, QueueWait> {
     let names: BTreeSet<&str> = queue
         .items_in_stage(WorkQueueStage::ReadyForAgents)
         .into_iter()
@@ -186,8 +263,8 @@ pub(crate) fn held_back_queue_workflows(
     names
         .into_iter()
         .filter_map(|name| {
-            let hold = project_workflow_hold(core, settings, workflows, &queue.project_name, name)?;
-            Some((name.to_owned(), hold))
+            let wait = project_queue_wait(core, settings, workflows, &queue.project_name, name)?;
+            Some((name.to_owned(), wait))
         })
         .collect()
 }
@@ -219,9 +296,9 @@ pub fn active_workflow_editor_hold() -> Option<WorkflowHold> {
     })
 }
 
-/// Why the selected project's work queue item `issue_number` is held back, if it waits in Ready
-/// for agents for a workflow that is.
-pub fn work_queue_item_hold(issue_number: u32) -> Option<WorkflowHold> {
+/// Why the selected project's work queue item `issue_number` doesn't start, if it waits in Ready
+/// for agents for a workflow that's switched off, that an issue can't run, or that's held back.
+pub fn work_queue_item_wait(issue_number: u32) -> Option<QueueWait> {
     core().with(|core| {
         project_settings().with(|settings| {
             workflows().with(|workflows| {
@@ -231,7 +308,7 @@ pub fn work_queue_item_hold(issue_number: u32) -> Option<WorkflowHold> {
                     if item.stage != WorkQueueStage::ReadyForAgents {
                         return None;
                     }
-                    project_workflow_hold(core, settings, workflows, &project, &item.workflow_name)
+                    project_queue_wait(core, settings, workflows, &project, &item.workflow_name)
                 })
             })
         })
@@ -250,8 +327,8 @@ pub fn project_auto_starts_work(project_id: ProjectId) -> bool {
     })
 }
 
-/// The workflows held back with work queue items waiting for them, by project, in the projects
-/// that start matching work by themselves.
+/// The workflows whose work queue items wait for them (switched off, not for issues or held
+/// back), by project, in the projects that start matching work by themselves.
 fn held_back_auto_started_work(
     core: &Core,
     settings: &ProjectSettingsState,
@@ -271,18 +348,18 @@ fn held_back_auto_started_work(
                 .is_some_and(|ps| ps.auto_start_matching_work && !ps.archived)
         })
         .filter_map(|(name, queue)| {
-            let held: BTreeSet<String> =
-                held_back_queue_workflows(core, settings, workflows, queue)
-                    .into_keys()
-                    .collect();
+            let held: BTreeSet<String> = waiting_queue_workflows(core, settings, workflows, queue)
+                .into_keys()
+                .collect();
             (!held.is_empty()).then(|| (name.clone(), held))
         })
         .collect()
 }
 
-/// Starts work queue issues held back for a workflow once everything it needs is reachable again,
-/// in the projects that start matching work by themselves, as many as the project runs at once.
-/// Call it once, from inside the window.
+/// Starts work queue issues waiting for a workflow once it can take them (everything it needs is
+/// reachable again, it's switched back on, or an issue can run it again), in the projects that
+/// start matching work by themselves, as many as the project runs at once. Call it once, from
+/// inside the window.
 pub fn watch_held_back_work() {
     let held: RefCell<BTreeMap<String, BTreeSet<String>>> = RefCell::default();
     effect(move || {
@@ -336,7 +413,7 @@ fn start_freed_work(project_name: &str, workflow_name: &str) {
                         if core.demo_mode || !ps.auto_start_matching_work || ps.archived {
                             return;
                         }
-                        if project_workflow_hold(
+                        if project_queue_wait(
                             core,
                             settings,
                             workflows,
