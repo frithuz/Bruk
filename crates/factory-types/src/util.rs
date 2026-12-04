@@ -72,8 +72,8 @@ pub fn format_dollars_cents(cents: u64) -> String {
     format!("${}.{:02}", cents / 100, cents % 100)
 }
 
-/// Formats a cost in cents as `$0.84`, or `~$0.84` when it was worked out from list prices
-/// rather than billed (a subscription's usage at API rates, or Bruk's own price list).
+/// Formats a cost in cents as `$0.84`, or `~$0.84` when it is an agent's own figure at list
+/// prices rather than what was billed (Claude's on a subscription, at API rates).
 pub fn format_cost_cents(cents: u64, is_estimate: bool) -> String {
     let amount = format_dollars_cents(cents);
     if is_estimate {

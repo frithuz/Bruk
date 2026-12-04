@@ -54,7 +54,6 @@ impl RunViews {
         run_key: &(String, String),
         run_id: &str,
         event: &RunnerEvent,
-        budget_limit_cents: u64,
     ) -> &mut WorkflowRunViewData {
         let shown = self.workflow_run_slots.get(run_key).map(String::as_str) == Some(run_id);
         let (project, workflow) = run_key;
@@ -67,7 +66,7 @@ impl RunViews {
                 .entry(run_id.to_owned())
                 .or_insert_with(|| WorkflowRunViewData::empty(project, workflow))
         };
-        apply_runner_event_to_view_data(view, event, budget_limit_cents);
+        apply_runner_event_to_view_data(view, event);
         if shown && self.active_workflow_run_key == *run_key {
             self.workflow_run_selected_step = view.active_step_index;
         }
@@ -394,29 +393,6 @@ pub fn steer_workflow_run_step(instruction: &str) -> bool {
         handle.push_steering(instruction.to_owned());
     }
     sent
-}
-
-/// Turns the shown run's Budget Guard checkbox over, and tells the run if it's still going: it
-/// then waits at its budget, or doesn't, whatever the project's setting.
-pub fn toggle_workflow_run_budget_pause() {
-    let mut change = None;
-    core().with_untracked(|core| run_views().update(|run_views| {
-        let control = run_views.active_run_control();
-        let (project, workflow) = run_views.active_workflow_run_key.clone();
-        let run = run_views.ensure_workflow_run_mut(core, &project, &workflow);
-        run.toggle_budget_pause();
-        let pause = run.budget_guard.pause_when_reached;
-        log::info!(
-            target: "bruk::workflow",
-            "workflow.run.budget_pause project={project:?} workflow={workflow:?} run_number={} pause={pause} live={}",
-            run.run_number,
-            control.is_some()
-        );
-        change = control.map(|control| (control, pause));
-    }));
-    if let Some((control, pause)) = change {
-        control.set_budget_pause(pause);
-    }
 }
 
 pub fn approve_workflow_run_review_gate() {

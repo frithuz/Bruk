@@ -7,9 +7,7 @@ use std::sync::{Arc, Mutex};
 use factory_config::{
     AttentionRequest, AttentionRequestBody, AttentionRequestKind, ReviewDetail, ReviewFileStat,
 };
-use factory_runner::{
-    RunAccess, RunControlHandle, RunnerEvent, apply_runner_event_to_view_data, budget_reached_title,
-};
+use factory_runner::{RunAccess, RunControlHandle, RunnerEvent, apply_runner_event_to_view_data};
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
 use factory_types::{ProjectId, default_provider};
 use factory_workflows::{RunExecutionState, StepAgent, WorkflowRunViewData};
@@ -97,7 +95,7 @@ impl ActiveRunRecord {
             self.workflow_name
         );
         view.stop();
-        let spent = view.budget_guard.clone();
+        let spent = view.usage.clone();
         apply_runner_event_to_view_data(
             &mut view,
             &RunnerEvent::RunFinished {
@@ -107,10 +105,10 @@ impl ActiveRunRecord {
                 total_cost_micros: spent.spent_micros,
                 cost_is_estimate: spent.cost_is_estimate,
                 estimated_cost_micros: spent.estimated_micros,
+                cost_unreported: spent.cost_unreported,
                 summary: summary.clone(),
                 error: None,
             },
-            spent.limit_cents,
         );
         let provider = if view.active_provider_name.trim().is_empty() {
             self.default_provider.clone()
@@ -169,23 +167,20 @@ pub(crate) struct PendingGate {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GateKind {
-    /// An approval gate step, or the run's budget, which also has an item in the Inbox.
+    /// An approval gate step, which also has an item in the Inbox.
     Review,
     /// A step waiting before its session opens: its agent couldn't start MCP servers the step
     /// needs, or didn't open the session in time.
     StepStart,
 }
 
-/// What the Inbox item of a gate a run waits at for approval says: an approval gate step's, or
-/// the run's budget's. Approving it there, or from the run's view, lets the run carry on.
+/// What the Inbox item of an approval gate step a run waits at says. Approving it there, or from
+/// the run's view, lets the run carry on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReviewGate {
     pub(crate) gate_id: String,
     title: String,
     prompt: String,
-    status_pill: &'static str,
-    /// Why the run waits, beside its branch.
-    paused_at: &'static str,
     branch_name: String,
     base_branch: String,
     files: Vec<ReviewFileStat>,
@@ -207,30 +202,6 @@ impl ReviewGate {
                 gate_id: gate_id.clone(),
                 title: step_title.clone(),
                 prompt: prompt.clone(),
-                status_pill: "Waiting for review",
-                paused_at: "Workflow paused at approval gate",
-                branch_name: branch_name.clone(),
-                base_branch: base_branch.clone(),
-                files: diff_summary.clone(),
-            }),
-            RunnerEvent::BudgetReached {
-                gate_id,
-                step_title,
-                spent_micros,
-                limit_cents,
-                cost_is_estimate,
-                branch_name,
-                base_branch,
-                diff_summary,
-                ..
-            } => Some(Self {
-                gate_id: gate_id.clone(),
-                title: budget_reached_title(*spent_micros, *limit_cents, *cost_is_estimate),
-                prompt: format!(
-                    "Step '{step_title}' brought the run's cost to the project's per-run budget. Approve to let the run carry on without asking again, or stop it."
-                ),
-                status_pill: "Waiting at the budget",
-                paused_at: "Run paused at its per-run budget",
                 branch_name: branch_name.clone(),
                 base_branch: base_branch.clone(),
                 files: diff_summary.clone(),
@@ -261,7 +232,7 @@ impl ReviewGate {
             menubar_subtitle: format!("{workflow_name} #{run_number}"),
             waiting_minutes: 0,
             past_reminder_threshold: false,
-            status_pill: self.status_pill.to_owned(),
+            status_pill: "Waiting for review".to_owned(),
             why_text: self.prompt.clone(),
             deadline_badge: None,
             timeout_footer: "Waiting for operator decision".to_owned(),
@@ -270,7 +241,7 @@ impl ReviewGate {
                 summary: self.prompt,
                 branch: self.branch_name,
                 base_branch: self.base_branch,
-                tests_summary: self.paused_at.to_owned(),
+                tests_summary: "Workflow paused at approval gate".to_owned(),
                 files: self.files,
             }),
         }

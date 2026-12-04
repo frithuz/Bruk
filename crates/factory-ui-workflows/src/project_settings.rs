@@ -3058,8 +3058,7 @@ fn agents_and_limits_tab() -> impl IntoElement {
                     ));
                 }
 
-                // Saved, but runs neither bound loops by them, keep to a monthly budget nor ask
-                // before CI changes yet.
+                // Saved, but runs neither bound loops by them nor ask before CI changes yet.
                 let pending_settings = factory_flags::pending_settings();
 
                 let mut concurrency_card = grouped_card("Concurrency & timeouts")
@@ -3119,46 +3118,14 @@ fn agents_and_limits_tab() -> impl IntoElement {
                     ));
                 }
 
-                let mut budget_card = grouped_card("Budget & guardrails")
-                    .child(card_divider())
-                    .child(setting_row(
-                        "Per-run budget limit",
-                        "Budget Guard threshold for one workflow run. It counts the cost each agent reports, or an estimate from list prices (shown with ~) for agents that report only tokens. Models Bruk has no price for aren't counted.",
-                        stepper_control(
-                            settings.formatted_per_run_budget(),
-                            "Decrease per-run budget",
-                            "Increase per-run budget",
-                            || store::step_project_per_run_budget(-100),
-                            || store::step_project_per_run_budget(100),
-                        ),
-                    ));
-                if pending_settings {
-                    budget_card = budget_card.child(card_divider()).child(setting_row(
-                        "Monthly project budget",
-                        "Soft spending target tracked across all runs in this repository.",
-                        stepper_control(
-                            settings.formatted_monthly_budget(),
-                            "Decrease monthly budget",
-                            "Increase monthly budget",
-                            || store::step_project_monthly_budget(-1_000),
-                            || store::step_project_monthly_budget(1_000),
-                        ),
-                    ));
-                }
-                budget_card = budget_card.child(card_divider()).child(toggle_row(
-                    "Pause run when per-run budget reaches 100%",
-                    "Once an agent step brings a run's cost to the per-run cap, the run waits for approval in the Inbox before it goes on. A run's Budget Guard can change this for that run.",
-                    settings.pause_on_budget_limit,
-                    store::toggle_project_pause_on_budget,
-                ));
-                if pending_settings {
-                    budget_card = budget_card.child(card_divider()).child(toggle_row(
+                let guardrails_card = pending_settings.then(|| {
+                    grouped_card("Guardrails").child(card_divider()).child(toggle_row(
                         "Require approval before editing CI or deploy config",
                         "Prompt before agents change workflow pipelines or deployment manifests.",
                         settings.require_approval_for_ci,
                         store::toggle_project_require_approval_for_ci,
-                    ));
-                }
+                    ))
+                });
 
                 // The runners on offer stand in for machines, which aren't ready yet.
                 let machines = factory_flags::machines();
@@ -3194,18 +3161,21 @@ fn agents_and_limits_tab() -> impl IntoElement {
                     ));
                 }
 
-                view()
+                let mut section = view()
                     .gap(px(18.0))
                     .child(section_heading(
                         "Agents & limits",
                         if pending_settings {
-                            "Concurrency caps, retry bounds, budget guardrails, and sandbox permissions for this project."
+                            "Concurrency caps, timeouts, retry bounds, guardrails, and sandbox permissions for this project."
                         } else {
-                            "Concurrency caps, budget guardrails, and sandbox permissions for this project."
+                            "Concurrency caps, timeouts, and sandbox permissions for this project."
                         },
                     ))
-                    .child(concurrency_card)
-                    .child(budget_card)
+                    .child(concurrency_card);
+                if let Some(guardrails_card) = guardrails_card {
+                    section = section.child(guardrails_card);
+                }
+                section
                     .child(sandbox_card)
                     .child(network_card)
                     .child(settings_messages_strip())

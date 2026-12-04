@@ -2458,8 +2458,8 @@ fn context_group(group: &factory_chat::ChatContextGroup) -> impl IntoElement {
         .child(list)
 }
 
-/// "Implementer · Claude · 3 messages · 12.4K tokens · $0.08", with `~$0.08` for a cost worked
-/// out from list prices.
+/// "Implementer · Claude · 3 messages · 12.4K tokens · $0.08", with `~$0.08` for a cost the
+/// agent worked out at API rates itself.
 fn chat_meta_line(meta: &ActiveChatMeta) -> String {
     let mut parts = Vec::new();
     let provider = meta.provider.label();
@@ -2483,13 +2483,27 @@ fn chat_meta_line(meta: &ActiveChatMeta) -> String {
     if meta.total_tokens > 0 {
         parts.push(format!("{} tokens", format_tokens(meta.total_tokens)));
     }
-    if meta.total_cost_cents > 0 {
-        parts.push(format_cost_cents(
-            meta.total_cost_cents,
-            meta.cost_is_estimate,
-        ));
-    }
+    parts.extend(chat_cost_text(
+        meta.total_cost_cents,
+        meta.cost_is_estimate,
+        meta.cost_unreported,
+    ));
     parts.join(" · ")
+}
+
+/// What a chat's meta line says of its cost: what its agents reported (`$0.08`), saying so when
+/// some replies reported no cost for their tokens, which Bruk can't price itself. Nothing for a
+/// chat that hasn't cost anything yet.
+fn chat_cost_text(cents: u64, cost_is_estimate: bool, cost_unreported: bool) -> Option<String> {
+    match (cents, cost_unreported) {
+        (0, false) => None,
+        (0, true) => Some("no cost reported".to_owned()),
+        (_, false) => Some(format_cost_cents(cents, cost_is_estimate)),
+        (_, true) => Some(format!(
+            "{} for the replies that reported a cost",
+            format_cost_cents(cents, cost_is_estimate)
+        )),
+    }
 }
 
 fn chat_entry_view(row: ReadSignal<ChatEntryRow>) -> AnyElement {
@@ -4876,6 +4890,22 @@ fn chat_diff_file_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chat_cost_says_when_it_covers_only_some_replies() {
+        assert_eq!(chat_cost_text(0, false, false), None);
+        assert_eq!(chat_cost_text(8, false, false).as_deref(), Some("$0.08"));
+        assert_eq!(chat_cost_text(8, true, false).as_deref(), Some("~$0.08"));
+        // Codex reports no cost: its replies' tokens count, and the cost says what it covers.
+        assert_eq!(
+            chat_cost_text(8, false, true).as_deref(),
+            Some("$0.08 for the replies that reported a cost")
+        );
+        assert_eq!(
+            chat_cost_text(0, false, true).as_deref(),
+            Some("no cost reported")
+        );
+    }
 
     #[test]
     fn the_archived_chats_fold_and_unfold_while_one_is_open() {

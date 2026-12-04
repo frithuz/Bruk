@@ -26,8 +26,9 @@
 //!   requests and sandbox escapes that policy leaves to them ([`PermissionPrompter`],
 //!   [`ModuleHost::answer_permission`]), prompts again after a refusal ends a turn, runs read-only
 //!   sessions of agents that don't enforce read-only themselves in a throwaway copy of the working
-//!   directory, or checks their turns in a worktree of their own, and estimates the cost of turns
-//!   the agent reports only tokens for from Bruk's price list ([`pricing`]).
+//!   directory, or checks their turns in a worktree of their own. It passes on what turns used as
+//!   the agent reports it: tokens always, and a cost only when the agent reports one, since Bruk
+//!   keeps no price list.
 //! - **Bruk's own tools.** A session can be given tools of Bruk's
 //!   ([`SessionRequest::with_bruk_tools`]), which its agent calls through Bruk's own MCP server: a
 //!   relay the agent starts ([`McpRelay`]) and a private socket for the session, with a token
@@ -84,7 +85,6 @@ mod issues_tests;
 mod log;
 mod notification;
 pub mod policy;
-pub mod pricing;
 mod process;
 mod redaction;
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Project Settings: the issue source, intake rules, branches, agent, environment, budgets and
+//! Project Settings: the issue source, intake rules, branches, agent, environment, limits and
 //! sandbox of the active project.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -957,38 +957,6 @@ pub fn step_project_step_timeout(delta: i32) {
                 MIN_STEP_TIMEOUT_MINUTES as i32,
                 MAX_STEP_TIMEOUT_MINUTES as i32,
             ) as u32;
-            settings_state.persist_active_project_settings(core);
-        })
-    });
-}
-
-pub fn step_project_per_run_budget(delta_cents: i64) {
-    core().with_untracked(|core| {
-        project_settings().update(|settings_state| {
-            let settings = settings_state.ensure_project_settings_mut(core);
-            let next = (settings.per_run_budget_cents as i64 + delta_cents).clamp(100, 10_000);
-            settings.per_run_budget_cents = next as u64;
-            settings_state.persist_active_project_settings(core);
-        })
-    });
-}
-
-pub fn step_project_monthly_budget(delta_cents: i64) {
-    core().with_untracked(|core| {
-        project_settings().update(|settings_state| {
-            let settings = settings_state.ensure_project_settings_mut(core);
-            let next = (settings.monthly_budget_cents as i64 + delta_cents).clamp(1_000, 500_000);
-            settings.monthly_budget_cents = next as u64;
-            settings_state.persist_active_project_settings(core);
-        })
-    });
-}
-
-pub fn toggle_project_pause_on_budget() {
-    core().with_untracked(|core| {
-        project_settings().update(|settings_state| {
-            let settings = settings_state.ensure_project_settings_mut(core);
-            settings.pause_on_budget_limit = !settings.pause_on_budget_limit;
             settings_state.persist_active_project_settings(core);
         })
     });

@@ -46,7 +46,7 @@ What does is that a socket serves one connection with its token at a time, and t
 as soon as the agent starts it, so a process that reads the token after that is refused while the
 relay runs. Before the relay connects, or after its connection drops and before the agent starts
 it again, a process with the token could get in, and start subagents in that session, in its mode
-and on its budget. A socket keeps a few connections at most waiting for the token, 10 s each, and
+and at its cost. A socket keeps a few connections at most waiting for the token, 10 s each, and
 closes the rest as they come.
 
 The relay is the app's own binary in helper mode, `<binary> --bruk-mcp-relay <socket>`, so nothing

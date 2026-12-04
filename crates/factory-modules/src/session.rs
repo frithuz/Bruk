@@ -45,7 +45,6 @@ use crate::{
     lock,
     log::RedactorLease,
     policy::{self, PolicyContext, Ruling},
-    pricing,
     process::ProcessTracker,
     redaction::EventRedactor,
     subagents::is_subagent_tool_call,
@@ -454,9 +453,8 @@ pub struct TurnOutcome {
     pub stop_reason: StopReason,
     /// What the turn used, follow-up prompts after a refusal included: the agent's own report
     /// at the end of each prompt, or else the last [`UsageScope::Turn`] report it sent during
-    /// it, added up. A prompt the agent reported tokens but no cost for is priced from Bruk's
-    /// price list ([`pricing`]) as an estimate; one on a model with no price keeps no cost. A
-    /// turn that fails keeps what it used in [`TurnError::usage`].
+    /// it, added up. A prompt the agent reported tokens but no cost for keeps no cost: Bruk has
+    /// no price list. A turn that fails keeps what it used in [`TurnError::usage`].
     pub usage: Option<UsageReport>,
     /// The agent's reply in this turn, redacted: what Bruk stores, rather than the chunks joined
     /// together. Text the agent sent outside the turn, like a reopened session's replayed
@@ -509,8 +507,8 @@ impl TurnOutcome {
 }
 
 /// A turn that failed, with what it used until it did: the prompts before it (follow-ups after
-/// a refusal) and the last [`UsageScope::Turn`] report the failing one sent, priced as
-/// [`TurnOutcome::usage`] is, for the step or chat to count.
+/// a refusal) and the last [`UsageScope::Turn`] report the failing one sent, as
+/// [`TurnOutcome::usage`] has them, for the step or chat to count.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct TurnError {
@@ -556,10 +554,6 @@ struct CallbackState {
     refusals: Vec<Refusal>,
     /// The latest [`UsageScope::Turn`] report of the prompt that is running.
     turn_usage: Option<UsageReport>,
-    /// The model the session was opened with, for pricing usage reports that don't name theirs.
-    model: Option<String>,
-    /// Models this session has used that Bruk has no price for, each logged once.
-    unpriced: BTreeSet<String>,
 }
 
 /// What the module's session reports to: redacts events before they reach the sink, and answers
@@ -579,9 +573,6 @@ pub(crate) struct HostCallbacks {
     closing: AtomicBool,
     /// Set by Stop until the next turn: no new questions for a turn that is stopping.
     stopping: AtomicBool,
-    /// The agent reports costs itself ([`supports_cost_reporting`](factory_module_api::agent::AgentCapabilities::supports_cost_reporting)),
-    /// so a turn without one isn't for want of a price.
-    reports_cost: bool,
     /// The agent runs commands in a sandbox of its own
     /// ([`supports_command_sandbox`](factory_module_api::agent::AgentCapabilities::supports_command_sandbox)).
     /// Without one, every command it asks to run is a sandbox escape, whatever its module says.
@@ -654,7 +645,6 @@ impl HostCallbacks {
         let mut state = lock(&self.state);
         let event = match event {
             AgentEvent::Usage(report) => {
-                let report = self.price_locked(&mut state, report);
                 if report.scope == UsageScope::Turn {
                     state.turn_usage = Some(report.clone());
                 }
@@ -663,50 +653,6 @@ impl HostCallbacks {
             event => event,
         };
         self.emit_locked(&mut state, event);
-    }
-
-    /// Fills in the cost of usage the agent reported tokens but no cost for, from Bruk's price
-    /// list for its model (or the session's), and marks it an estimate. A cost the agent
-    /// reported is kept as it is, estimate or not.
-    fn price(&self, usage: UsageReport) -> UsageReport {
-        let mut state = lock(&self.state);
-        self.price_locked(&mut state, usage)
-    }
-
-    fn price_locked(&self, state: &mut CallbackState, mut usage: UsageReport) -> UsageReport {
-        if usage.cost_micros.is_some() || usage.total_tokens() == 0 {
-            return usage;
-        }
-        if usage.model.is_none() {
-            usage.model = state.model.clone();
-        }
-        let estimate = usage
-            .model
-            .as_deref()
-            .and_then(|model| pricing::estimate_cost_micros(model, &usage));
-        if let Some(cost) = estimate {
-            usage.cost_micros = Some(cost);
-            usage.cost_is_estimate = true;
-            return usage;
-        }
-        let model = usage.model.as_deref().unwrap_or("unknown");
-        if state.unpriced.insert(model.to_owned()) {
-            let tokens = usage.total_tokens();
-            if self.reports_cost {
-                log::info!(
-                    target: "bruk::modules",
-                    "{} usage.cost_unknown model={model} tokens={tokens}",
-                    self.label
-                );
-            } else {
-                log::warn!(
-                    target: "bruk::modules",
-                    "{} usage.unpriced model={model} tokens={tokens} reason=no_price_entry",
-                    self.label
-                );
-            }
-        }
-        usage
     }
 
     /// Starts a turn: closes off whatever arrived since the last one, so the turn's reply text
@@ -1410,11 +1356,7 @@ impl HostSession {
                 }
             };
             outcome.stop_reason = turn.stop_reason;
-            // The reports sent during the prompt were priced as they came.
-            let usage = turn
-                .usage
-                .map(|usage| inner.callbacks.price(usage))
-                .or(reported_usage);
+            let usage = turn.usage.or(reported_usage);
             outcome.usage = add_prompt_usage(outcome.usage.take(), usage);
             let stopped_by_user =
                 cancel.is_cancelled() || inner.stop_requested.load(Ordering::SeqCst);
@@ -1566,8 +1508,8 @@ impl HostSession {
         *lock(&self.inner.went_quiet)
     }
 
-    /// What the running turn has reported using so far: its latest turn usage report, priced as
-    /// it came; `None` when it has reported nothing, or no turn runs. For a turn that never ends,
+    /// What the running turn has reported using so far: its latest turn usage report; `None`
+    /// when it has reported nothing, or no turn runs. For a turn that never ends,
     /// such as a subagent's given up on once its session was closed under it.
     pub(crate) fn turn_usage(&self) -> Option<UsageReport> {
         lock(&self.inner.callbacks.state).turn_usage.clone()
@@ -1877,7 +1819,6 @@ impl ModuleHost {
             permission_timeout: request.permission_timeout,
             closing: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
-            reports_cost: capabilities.supports_cost_reporting,
             command_sandbox: capabilities.supports_command_sandbox,
             activity: request.activity.clone(),
             bruk_calls: Mutex::new(BTreeSet::new()),
@@ -1896,8 +1837,6 @@ impl ModuleHost {
                 redactor: EventRedactor::new(redactor),
                 refusals: Vec::new(),
                 turn_usage: None,
-                model: None,
-                unpriced: BTreeSet::new(),
             }),
         });
 
@@ -1932,7 +1871,6 @@ impl ModuleHost {
         for warning in self.apply_settings_defaults(&agent, request.project_id, &mut start) {
             callbacks.emit(AgentEvent::warning(warning));
         }
-        lock(&callbacks.state).model = start.model.clone();
 
         let opened = guard("starting a session", || {
             agent.provider.open_session(

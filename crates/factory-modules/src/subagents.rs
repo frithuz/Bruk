@@ -374,7 +374,7 @@ pub struct ChildReport {
     pub outcome: ChildOutcome,
     /// What the parent's agent is told: the child's final reply, redacted, or why it has none.
     pub text: String,
-    /// What its turn used, priced as a step's is; `None` when the agent reported nothing.
+    /// What its turn used, as a step's is counted; `None` when the agent reported nothing.
     pub usage: Option<UsageReport>,
     /// How long it ran, from its session starting to open until it ended; `None` for one that
     /// never started.

@@ -592,7 +592,7 @@ fn replies_read_whole_or_streamed_and_costs_with_your_own_provider_key() {
     assert_eq!(outcome.usage.as_ref().unwrap().cost_micros, Some(2_100));
     assert_eq!(outcome.outputs[outputs::COST], "0.0021");
 
-    // OpenRouter didn't say what the call cost: Bruk is left to price the tokens.
+    // OpenRouter didn't say what the call cost: its tokens count, with no cost.
     f.reply(stream(&[
         text("Hi"),
         finish("length"),

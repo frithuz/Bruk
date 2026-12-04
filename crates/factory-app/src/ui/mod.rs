@@ -1656,7 +1656,7 @@ fn run_footer_summary() -> impl IntoElement {
                     .text_color(palette::text_muted()),
             )
             .child(
-                text(format!("Est. cost {}", run.budget_guard.formatted_spent()))
+                text(run.usage.cost_label())
                     .text_size(px(11.0))
                     .tabular_nums()
                     .text_color(palette::text_muted()),

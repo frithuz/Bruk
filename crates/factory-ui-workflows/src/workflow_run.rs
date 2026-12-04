@@ -1895,8 +1895,8 @@ fn step_inspector_panel() -> impl IntoElement {
                             .child(inspector_inputs_section(step))
                             // Outputs section
                             .child(inspector_outputs_section(step))
-                            // Bruk's Budget Guard card
-                            .child(budget_guard_card(&run))
+                            // What the run has used and cost
+                            .child(run_usage_card(&run))
                             .into_element()
                     }))
                     // The modules' panels for the step's kind (`inspector.panel`)
@@ -2209,113 +2209,55 @@ fn inspector_outputs_section(step: &RunStepDetail) -> impl IntoElement {
         .child(chips)
 }
 
-fn budget_guard_card(run: &WorkflowRunViewData) -> impl IntoElement {
-    let guard = &run.budget_guard;
-    let fill_fraction = guard.ratio().clamp(0.04, 1.0);
-    // A run that doesn't wait at its budget goes on past it, and the bar says it's over.
-    let fill_color = if guard.is_reached() {
-        palette::review_amber()
-    } else {
-        palette::nav_active_bg()
-    };
-    let checked = guard.pause_when_reached;
-
+/// What the run has used: its tokens, its steps' subagents' included, and what its steps' agents
+/// and services reported it cost. Bruk keeps no price list, so the card says when some of that
+/// cost is an agent's own estimate and when it covers only the steps that reported one.
+fn run_usage_card(run: &WorkflowRunViewData) -> impl IntoElement {
+    let usage = &run.usage;
     let mut card = view()
         .p(px(12.0))
         .rounded(px(9.0))
         .border_1()
         .border_color(palette::border_color())
         .bg(palette::card_inset_bg())
-        .gap(px(9.0))
+        .gap(px(7.0))
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    view().flex_row().items_center().gap(px(5.5)).child(
-                        text("Budget Guard")
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::text_primary()),
-                    ),
-                )
-                .child(
-                    text(format!(
-                        "{} / {}",
-                        guard.formatted_spent(),
-                        guard.formatted_limit()
-                    ))
-                    .text_size(px(11.5))
-                    .tabular_nums()
-                    .text_color(palette::text_muted()),
-                ),
+            text("Run usage")
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_primary()),
         )
-        .child(
-            view()
-                .h(px(4.5))
-                .w_full()
-                .rounded_full()
-                .bg(palette::segmented_track_bg())
-                .overflow_hidden()
-                .child(
-                    view()
-                        .h_full()
-                        .w(relative(fill_fraction))
-                        .rounded_full()
-                        .bg(fill_color),
-                ),
-        );
-    if let Some(note) = guard.estimate_note() {
+        .child(inspector_kv_row(
+            "Tokens",
+            format!("{} tok", usage.tokens),
+            false,
+        ))
+        .child(inspector_kv_row(
+            "Cost",
+            if usage.cost_not_reported() {
+                "Not reported".to_owned()
+            } else {
+                usage.formatted_spent()
+            },
+            false,
+        ));
+    if let Some(note) = usage.estimate_note() {
         card = card.child(
             text(note)
-                .test_id("wf-run-budget-estimate")
+                .test_id("wf-run-usage-estimate")
                 .text_size(px(11.0))
                 .text_color(palette::text_muted()),
         );
     }
-    card.child(
-        button()
-            .test_id("wf-run-budget-pause")
-            .accessibility_label("Pause the run if the budget is reached")
-            .on_press(store::toggle_workflow_run_budget_pause)
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .active(|s| s.opacity(0.8))
-            .child(
-                view()
-                    .w(px(15.0))
-                    .h(px(15.0))
-                    .flex_shrink_0()
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(if checked {
-                        palette::nav_active_bg()
-                    } else {
-                        palette::border_color()
-                    })
-                    .bg(if checked {
-                        palette::nav_active_bg()
-                    } else {
-                        palette::control_bg()
-                    })
-                    .items_center()
-                    .justify_center()
-                    .child(if checked {
-                        icons::check(palette::nav_active_fg()).into_element()
-                    } else {
-                        view().into_element()
-                    }),
-            )
-            .child(
-                text("Pause the run if the budget is reached")
-                    .flex_1()
-                    .text_size(px(11.5))
-                    .text_color(palette::text_secondary()),
-            ),
-    )
+    if let Some(note) = usage.coverage_note() {
+        card = card.child(
+            text(note)
+                .test_id("wf-run-usage-coverage")
+                .text_size(px(11.0))
+                .text_color(palette::text_muted()),
+        );
+    }
+    card
 }
 
 fn next_callout_card(title: &str, body: &str) -> impl IntoElement {

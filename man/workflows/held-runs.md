@@ -56,11 +56,10 @@ Workflows page and the sidebar count it.
 
 It doesn't go on by itself. **Retry Step** runs the step again, as the same step of the run view
 and with what the steps before it gave, and the run carries on from there. What the step used
-before it timed out counts toward the run's per-run budget, so when that brought the run to its
-budget, Retry Step waits at the budget first, as a run does after a step that reaches it: approving
-there runs the step again, and anything else stops the run (see
-[Costs and budgets](../costs/README.md#per-run-budget)). **Stop Run** ends it, as it would any run. Restart Fresh isn't offered. While the step's agent or model can't be reached, the
-run shows as Frozen or Needs sign-in instead, and offers what gives it back before Retry Step.
+before it timed out still counts toward the run's tokens and cost (see [Costs](../costs/README.md)).
+**Stop Run** ends it, as it would any run. Restart Fresh isn't offered. While the step's agent or
+model can't be reached, the run shows as Frozen or Needs sign-in instead, and offers what gives it
+back before Retry Step.
 
 ## Runs whose agent turns out to be signed out
 
@@ -100,8 +99,7 @@ it. Checking again from the agent's page says so, rather than that it's signed i
 While the agent is signed out, the run offers only its page in Settings › Providers and **Stop
 Run**. Once it's signed in again (or its check no longer finds it signed out), **Retry Step** runs
 the whole step again, its subagents included, as the same step of the run view and with what the
-steps before it gave, waiting at the run's budget first, as a timed-out run does, if what the step
-used brought the run to it. Restart Fresh isn't offered.
+steps before it gave. Restart Fresh isn't offered.
 
 Only the agent's own sign-in error counts (ACP's authentication error, or what its module knows to
 be one), never wording: an MCP server's error that says "please sign in", or that carries the
@@ -132,8 +130,7 @@ moved, and so does its Inbox item ("Run #12's checkout moved"), which opens it.
 
 Put the checkout back as it was (check out the branch it was on, or move the branch back to where
 it was), then **Retry Step** runs the step again, as the same step of the run view and with what
-the steps before it gave, waiting at the run's budget first, as a timed-out run does, if what the
-step used brought the run to it; Bruk doesn't check that you put the checkout back. **Stop Run** ends it, as it would any
+the steps before it gave; Bruk doesn't check that you put the checkout back. **Stop Run** ends it, as it would any
 run. Restart Fresh isn't offered.
 
 ## Agent settings changes

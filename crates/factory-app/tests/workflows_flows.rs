@@ -196,7 +196,7 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
             .shows("Codex running in worktree run-42 on release/2.8 · attempt 2 of 5")
     );
     assert!(app.screen().shows("Elapsed 4:02"));
-    assert!(app.screen().shows("Est. cost $0.84"));
+    assert!(app.screen().shows("Cost $0.84"));
     assert!(app.screen().shows("4 modules active"));
 
     // Verify run header and all 5 step pipeline cards.
@@ -235,8 +235,9 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
     assert!(app.screen().shows("48.2k in · 6.1k out"));
     assert!(app.screen().shows("Step 2 output"));
     assert!(app.screen().shows("test-report · pending"));
-    assert!(app.screen().shows("Budget Guard"));
-    assert!(app.screen().shows("$0.84 / $5.00"));
+    assert!(app.screen().shows("Run usage"));
+    assert!(app.screen().shows("101400 tok"));
+    assert!(!app.screen().shows("Budget Guard"));
     assert!(app.screen().shows("Next: approval gate"));
 
     // Switch between Output and Diff; with no module adding one, there is no other tab.
@@ -447,9 +448,9 @@ fn project_settings_view_renders_issues_intake_and_interactive_tabs() {
     app.wait_for("API_TIMEOUT_MS").unwrap();
 
     app.press("id:ps-tab-agents-limits").unwrap();
-    app.wait_for("Budget & guardrails").unwrap();
+    app.wait_for("Concurrency & timeouts").unwrap();
     assert!(app.screen().shows("api-gateway · Agents & limits"));
-    assert!(app.screen().shows("$5.00"));
+    assert!(!app.screen().shows("Per-run budget limit"));
     assert!(app.window_state("project-settings").unwrap().is_none());
 
     // Navigate back to Dashboard inside the main window cleanly.
@@ -704,21 +705,20 @@ fn pending_settings_stay_hidden_without_the_pending_settings_build_flag() {
     assert!(!app.screen().shows("Load .env.local from repository root"));
     assert!(!app.screen().shows("Inherit host PATH and toolchain shims"));
 
-    // Agents & limits: no loop, monthly budget or CI approval rows (the step timeout is real, so
-    // it shows; see `the_step_timeout_shows_and_steps_in_every_build`).
+    // Agents & limits: no loop or CI approval rows (the step timeout is real, so it shows; see
+    // `the_step_timeout_shows_and_steps_in_every_build`), and no spending limits at all.
     app.press("id:ps-tab-agents-limits").unwrap();
-    app.wait_for("Budget & guardrails").unwrap();
-    assert!(app.screen().shows("Concurrency & timeouts"));
+    app.wait_for("Concurrency & timeouts").unwrap();
     assert!(app.screen().shows("Runs at once for this project"));
     assert!(app.screen().shows("Step timeout"));
-    assert!(app.screen().shows("Per-run budget limit"));
+    assert!(!app.screen().shows("Guardrails"));
+    assert!(!app.screen().shows("Per-run budget limit"));
     assert!(
-        app.screen()
+        !app.screen()
             .shows("Pause run when per-run budget reaches 100%")
     );
     assert!(!app.screen().shows("Max loop attempts per step"));
     assert!(!app.screen().shows("Monthly project budget"));
-    assert!(!app.screen().shows("$120.00"));
     assert!(
         !app.screen()
             .shows("Require approval before editing CI or deploy config")

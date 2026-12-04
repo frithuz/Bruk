@@ -111,11 +111,11 @@ the file. An agent that takes extra folders also gets the attachments folder as 
 
 ## Context window
 
-The agent's **context window**, and each turn's tokens, cost, and whether that cost is an
-estimate, come from the agent's own usage reports (or, for an agent that reports only tokens,
-Bruk's price list), live while a reply runs. A turn on a model the price list doesn't have says
-so at the end of the reply ("Codex reported no cost for this reply and Bruk has no price for …,
-so the chat's cost leaves it out"): its tokens count, and its cost stays out of the chat's. A
+The agent's **context window**, and each turn's tokens, cost, and whether that cost is the agent's
+own estimate at API rates, come from the agent's own usage reports, live while a reply runs. An
+agent that reports only tokens (Codex, Antigravity) gives its turns tokens and no cost: Bruk keeps
+no price list to work one out. The chat's cost then covers only the replies that reported one, and
+its header says so ("$0.08 for the replies that reported a cost", or "no cost reported"). A
 turn's tokens and cost include what its subagents used, a stopped subagent's too, and what Claude
 reported spending after the reply, before its session closed (its own work once the reply was
 over, such as a background command finishing); the context window is the chat agent's own. The
@@ -124,7 +124,7 @@ shows the window with what fills it when the agent says, and what the chat has u
 (input, output, cache reads and cache writes).
 
 Every token and cent a chat uses is recorded per turn and counted on the Dashboard (see
-[Costs and budgets](../costs/README.md)).
+[Costs](../costs/README.md)).
 
 ## Frozen chats
 

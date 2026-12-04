@@ -261,8 +261,9 @@ fn run_snapshot(run: &WorkflowRunViewData) -> RunSnapshot {
         run_state(run.execution_state),
     )
     .with_elapsed(run.total_elapsed.clone())
-    .with_cost_micros(run.budget_guard.spent_micros)
-    .with_cost_is_estimate(run.budget_guard.cost_is_estimate);
+    .with_cost_micros(run.usage.spent_micros)
+    .with_cost_is_estimate(run.usage.cost_is_estimate)
+    .with_cost_unreported(run.usage.cost_unreported);
     if let Some(branch) = non_empty(&run.branch_name) {
         snapshot = snapshot.with_branch(branch);
     }
@@ -459,7 +460,7 @@ mod tests {
         run.branch_name = "bruk/release-prep".into();
         run.total_elapsed = "4:02".into();
         run.active_step_index = 1;
-        run.budget_guard.spent_micros = 840_000;
+        run.usage.spent_micros = 840_000;
         run.steps = vec![
             RunStepDetail {
                 title: "Plan".into(),

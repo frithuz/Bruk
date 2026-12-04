@@ -688,8 +688,8 @@ pub fn inbox_stop_exhausted_run() {
         })
     });
     if let Some(id) = closed_id {
-        // Stop Run on a gate's item (an approval gate's, or the run's budget's) stops the run
-        // waiting there, rather than leaving it waiting with nothing in the Inbox to decide it.
+        // Stop Run on an approval gate's item stops the run waiting there, rather than leaving
+        // it waiting with nothing in the Inbox to decide it.
         resolve_runner_gate_by_id(&id, GateDecision::Stop);
         nsh_core::element::close_notification(id);
     }

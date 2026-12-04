@@ -32,7 +32,7 @@ use factory_types::{
     AgentProviderId, Project, ProjectId, current_unix_seconds, default_provider, micros_to_cents,
 };
 use factory_workflows::run_hold::HeldRunRecord;
-use factory_workflows::workflow_run::{BudgetGuardState, RunExecutionState, WorkflowRunViewData};
+use factory_workflows::workflow_run::{RunExecutionState, RunUsage, WorkflowRunViewData};
 
 /// Persisted record of a real workflow run stored in SQLite.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +60,7 @@ pub struct PersistedWorkflowRun {
 impl PersistedWorkflowRun {
     /// The run without its view.
     pub fn to_summary(&self) -> WorkflowRunSummary {
-        let guard = &self.view.budget_guard;
+        let usage = &self.view.usage;
         WorkflowRunSummary {
             id: self.id.clone(),
             project_id: self.project_id,
@@ -74,8 +74,9 @@ impl PersistedWorkflowRun {
             branch_name: self.branch_name.clone(),
             total_tokens: self.total_tokens,
             total_cost_micros: self.total_cost_micros,
-            estimated_cost_micros: guard.estimated_micros,
-            cost_is_estimate: guard.cost_is_estimate,
+            estimated_cost_micros: usage.estimated_micros,
+            cost_is_estimate: usage.cost_is_estimate,
+            cost_unreported: usage.cost_unreported,
             duration_ms: self.duration_ms,
             summary: self.summary.clone(),
             started_at: self.started_at,
@@ -100,14 +101,16 @@ pub struct WorkflowRunSummary {
     pub issue_number: Option<u32>,
     pub branch_name: String,
     pub total_tokens: u64,
-    /// What the run cost, in millionths of a dollar.
+    /// What the run's steps reported it cost, in millionths of a dollar.
     pub total_cost_micros: u64,
-    /// How much of `total_cost_micros` was worked out from list prices rather than billed (its
-    /// Budget Guard's `estimated_micros`).
+    /// How much of `total_cost_micros` is an agent's own figure at list prices rather than what
+    /// was billed (its view's `usage.estimated_micros`).
     pub estimated_cost_micros: u64,
-    /// Some of the run's cost was worked out from list prices (its Budget Guard's
-    /// `cost_is_estimate`).
+    /// Some of the run's cost is such an estimate (its view's `usage.cost_is_estimate`).
     pub cost_is_estimate: bool,
+    /// Some of the run's steps used tokens without reporting a cost, so `total_cost_micros`
+    /// covers only the others (its view's `usage.cost_unreported`).
+    pub cost_unreported: bool,
     pub duration_ms: u64,
     pub summary: String,
     pub started_at: i64,
@@ -133,6 +136,7 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     ProjectDatabase::keep_workflow_run_cost_estimates_in_columns,
     ProjectDatabase::keep_chat_list_details_in_columns,
     ProjectDatabase::keep_held_runs_where_they_stopped,
+    ProjectDatabase::keep_unreported_costs_in_columns,
 ];
 
 /// Errors returned when opening or mutating the local SQLite project database.
@@ -580,8 +584,8 @@ impl ProjectDatabase {
     /// Schema version 4: how much of a run's cost was worked out from list prices, in columns of
     /// its own (`estimated_cost_micros`, `cost_is_estimate`), so that run history loads for the
     /// Dashboard without `view_json` (`list_workflow_run_summaries`). Runs saved before then get
-    /// them from their view's Budget Guard. An older Bruk that saves a run leaves them as they
-    /// were.
+    /// them from their view's Budget Guard (`budget_guard`, now `usage`). An older Bruk that
+    /// saves a run leaves them as they were.
     fn keep_workflow_run_cost_estimates_in_columns(&self) -> Result<(), StorageError> {
         self.add_column_if_missing(
             "workflow_runs",
@@ -593,11 +597,13 @@ impl ProjectDatabase {
             "cost_is_estimate",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
-        /// Just the Budget Guard of a saved view: the rest is skipped, not parsed.
+        /// Just what a saved view says its run used, which views saved then called its Budget
+        /// Guard: the rest is skipped, not parsed.
         #[derive(Default, Deserialize)]
         #[serde(default)]
         struct SavedView {
-            budget_guard: BudgetGuardState,
+            #[serde(alias = "usage")]
+            budget_guard: RunUsage,
         }
         let estimated = {
             let mut stmt = self
@@ -675,6 +681,24 @@ impl ProjectDatabase {
     /// stopped, and leaves the column as it was.
     fn keep_held_runs_where_they_stopped(&self) -> Result<(), StorageError> {
         self.add_column_if_missing("workflow_runs", "hold_json", "TEXT")
+    }
+
+    /// Schema version 7: whether a run's cost, or a chat turn's, covers only some of what it used
+    /// (`cost_unreported`): Bruk keeps no price list (BRUK-159), so tokens an agent reports no
+    /// cost for add none, and the Dashboard says its totals cover only what reported a cost. Runs
+    /// and turns saved before then read as having had every cost reported. An older Bruk that
+    /// saves a run or records a turn leaves it `0`.
+    fn keep_unreported_costs_in_columns(&self) -> Result<(), StorageError> {
+        self.add_column_if_missing(
+            "workflow_runs",
+            "cost_unreported",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.add_column_if_missing(
+            "chat_usage",
+            "cost_unreported",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
     }
 
     /// Adds `column` to `table` in databases created before it existed.
@@ -1111,9 +1135,9 @@ impl ProjectDatabase {
                  id, project_id, project_name, workflow_id, workflow_name, run_number,
                  status, provider, issue_number, branch_name, total_tokens, total_cost_micros,
                  total_cost_cents, duration_ms, summary, view_json, started_at, finished_at,
-                 estimated_cost_micros, cost_is_estimate
+                 estimated_cost_micros, cost_is_estimate, cost_unreported
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                       ?18, ?19, ?20)
+                       ?18, ?19, ?20, ?21)
              ON CONFLICT(id) DO UPDATE SET
                  status = excluded.status,
                  provider = excluded.provider,
@@ -1123,11 +1147,12 @@ impl ProjectDatabase {
                  total_cost_cents = excluded.total_cost_cents,
                  estimated_cost_micros = excluded.estimated_cost_micros,
                  cost_is_estimate = excluded.cost_is_estimate,
+                 cost_unreported = excluded.cost_unreported,
                  duration_ms = excluded.duration_ms,
                  summary = excluded.summary,
                  view_json = excluded.view_json,
                  finished_at = excluded.finished_at,
-                 hold_json = CASE WHEN excluded.status IN (?21, ?22, ?23, ?24)
+                 hold_json = CASE WHEN excluded.status IN (?22, ?23, ?24, ?25)
                      THEN workflow_runs.hold_json ELSE NULL END",
             params![
                 run.id,
@@ -1149,8 +1174,9 @@ impl ProjectDatabase {
                 view_json,
                 run.started_at,
                 run.finished_at,
-                run.view.budget_guard.estimated_micros as i64,
-                run.view.budget_guard.cost_is_estimate,
+                run.view.usage.estimated_micros as i64,
+                run.view.usage.cost_is_estimate,
+                run.view.usage.cost_unreported,
                 // A run that goes on, or ends, no longer keeps where it was held.
                 serde_json::to_string(&RunExecutionState::Frozen)?,
                 serde_json::to_string(&RunExecutionState::NeedsSignIn)?,
@@ -1235,7 +1261,7 @@ impl ProjectDatabase {
             "SELECT id, project_id, project_name, workflow_id, workflow_name, run_number,
                     status, provider, issue_number, branch_name, total_tokens, total_cost_micros,
                     estimated_cost_micros, cost_is_estimate, duration_ms, summary, started_at,
-                    finished_at
+                    finished_at, cost_unreported
              FROM workflow_runs
              ORDER BY started_at DESC, run_number DESC",
         )?;
@@ -1261,6 +1287,7 @@ impl ProjectDatabase {
                 summary: row.get(15)?,
                 started_at: row.get(16)?,
                 finished_at: row.get(17)?,
+                cost_unreported: row.get(18)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1436,8 +1463,8 @@ impl ProjectDatabase {
         self.conn.execute(
             "INSERT INTO chat_usage (
                  chat_id, project_id, project_name, chat_title, provider, tokens, cost_micros,
-                 cost_is_estimate, recorded_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 cost_is_estimate, recorded_at, cost_unreported
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 session.id,
                 session.project_id as i64,
@@ -1448,6 +1475,7 @@ impl ProjectDatabase {
                 usage.cost_micros as i64,
                 usage.cost_is_estimate,
                 recorded_at,
+                usage.cost_unreported,
             ],
         )?;
         Ok(())
@@ -1460,14 +1488,15 @@ impl ProjectDatabase {
             "SELECT t.chat_id, l.project_name, l.chat_title, l.provider, t.tokens, t.cost_micros,
                     t.turns, t.last_recorded_at,
                     EXISTS (SELECT 1 FROM chat_sessions s WHERE s.id = t.chat_id),
-                    t.cost_is_estimate, t.estimated_cost_micros
+                    t.cost_is_estimate, t.estimated_cost_micros, t.cost_unreported
              FROM (
                  SELECT chat_id, MAX(id) AS last_id, SUM(tokens) AS tokens,
                         SUM(cost_micros) AS cost_micros, COUNT(*) AS turns,
                         MAX(recorded_at) AS last_recorded_at,
                         MAX(cost_is_estimate) AS cost_is_estimate,
                         SUM(CASE WHEN cost_is_estimate THEN cost_micros ELSE 0 END)
-                            AS estimated_cost_micros
+                            AS estimated_cost_micros,
+                        MAX(cost_unreported) AS cost_unreported
                  FROM chat_usage
                  GROUP BY chat_id
              ) t
@@ -1489,6 +1518,7 @@ impl ProjectDatabase {
                 deleted: !row.get::<_, bool>(8)?,
                 cost_is_estimate: row.get::<_, bool>(9)?,
                 estimated_cost_micros: row.get::<_, i64>(10)?.max(0) as u64,
+                cost_unreported: row.get::<_, bool>(11)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1505,7 +1535,8 @@ impl ProjectDatabase {
         let mut stmt = self.conn.prepare(
             "SELECT u.chat_id, l.project_name, l.chat_title, u.provider, u.tokens, u.cost_micros,
                     u.cost_is_estimate, u.recorded_at,
-                    EXISTS (SELECT 1 FROM chat_sessions s WHERE s.id = u.chat_id)
+                    EXISTS (SELECT 1 FROM chat_sessions s WHERE s.id = u.chat_id),
+                    u.cost_unreported
              FROM chat_usage u
              JOIN (SELECT chat_id, MAX(id) AS last_id FROM chat_usage GROUP BY chat_id) t
                  ON t.chat_id = u.chat_id
@@ -1525,6 +1556,7 @@ impl ProjectDatabase {
                 cost_is_estimate: row.get::<_, bool>(6)?,
                 recorded_at: row.get(7)?,
                 deleted: !row.get::<_, bool>(8)?,
+                cost_unreported: row.get::<_, bool>(9)?,
             })
         })?;
         let mut out = Vec::new();
@@ -2539,10 +2571,13 @@ pub struct PersistedChatUsage {
     pub last_recorded_at: i64,
     /// The chat itself was deleted; its usage still counts.
     pub deleted: bool,
-    /// Some of `cost_micros` was worked out from list prices rather than billed.
+    /// Some of `cost_micros` is an agent's own figure at list prices rather than billed.
     pub cost_is_estimate: bool,
-    /// How much of `cost_micros` was worked out from list prices.
+    /// How much of `cost_micros` is such an estimate.
     pub estimated_cost_micros: u64,
+    /// Some of the chat's turns used tokens their agent reported no cost for, so `cost_micros`
+    /// covers only the others.
+    pub cost_unreported: bool,
 }
 
 /// What one turn of a chat used, and when it was recorded.
@@ -2556,11 +2591,14 @@ pub struct ChatUsageRecord {
     pub provider: AgentProviderId,
     pub tokens: u64,
     pub cost_micros: u64,
-    /// `cost_micros` was worked out from list prices rather than billed.
+    /// `cost_micros` is the agent's own figure at list prices rather than billed.
     pub cost_is_estimate: bool,
     pub recorded_at: i64,
     /// The chat itself was deleted; its usage still counts.
     pub deleted: bool,
+    /// Some of the turn's tokens came without a cost from their agent, so `cost_micros` covers
+    /// only the rest.
+    pub cost_unreported: bool,
 }
 
 /// A run whose status or view no longer parses still lists, as stopped or with an empty view,
@@ -2674,6 +2712,7 @@ mod tests {
             tokens,
             cost_micros,
             cost_is_estimate: false,
+            cost_unreported: false,
         };
         reopened
             .record_chat_usage(
@@ -2688,8 +2727,16 @@ mod tests {
         reopened
             .record_chat_usage(&older, turn(500, 5_000), 32)
             .unwrap();
+        // Codex reports no cost for its tokens.
         reopened
-            .record_chat_usage(&newer, turn(4_000, 0), 33)
+            .record_chat_usage(
+                &newer,
+                ChatUsageDelta {
+                    cost_unreported: true,
+                    ..turn(4_000, 0)
+                },
+                33,
+            )
             .unwrap();
         assert!(reopened.delete_chat_session("chat-2").unwrap());
         assert!(!reopened.delete_chat_session("chat-2").unwrap());
@@ -2709,6 +2756,7 @@ mod tests {
                     deleted: true,
                     cost_is_estimate: false,
                     estimated_cost_micros: 0,
+                    cost_unreported: true,
                 },
                 PersistedChatUsage {
                     chat_id: "chat-1".to_owned(),
@@ -2722,6 +2770,7 @@ mod tests {
                     deleted: false,
                     cost_is_estimate: true,
                     estimated_cost_micros: 20_000,
+                    cost_unreported: false,
                 },
             ]
         );
@@ -2776,6 +2825,13 @@ mod tests {
                     true
                 ),
             ]
+        );
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| r.cost_unreported)
+                .collect::<Vec<_>>(),
+            [false, false, true]
         );
 
         assert!(reopened.delete_project(project.id).unwrap());
@@ -3666,12 +3722,12 @@ mod tests {
         assert_eq!(db.schema_version().unwrap(), SCHEMA_MIGRATIONS.len() as i64);
         let runs = db.list_all_workflow_runs().unwrap();
         assert_eq!(runs[0].total_cost_micros, 120_000);
-        let guard = &runs[0].view.budget_guard;
+        let usage = &runs[0].view.usage;
         assert_eq!(
-            (guard.spent_micros, guard.estimated_micros),
+            (usage.spent_micros, usage.estimated_micros),
             (120_000, 50_000)
         );
-        assert_eq!(guard.formatted_spent(), "~$0.12");
+        assert_eq!(usage.formatted_spent(), "~$0.12");
     }
 
     #[test]
@@ -3679,9 +3735,10 @@ mod tests {
         let db = ProjectDatabase::open_in_memory().unwrap();
         let project = db.register_project("api", "/work/api", "main", "").unwrap();
         let mut view = WorkflowRunViewData::empty("api", "Fix issue");
-        view.budget_guard.spent_micros = 400_000;
-        view.budget_guard.cost_is_estimate = true;
-        view.budget_guard.estimated_micros = 300_000;
+        view.usage.spent_micros = 400_000;
+        view.usage.cost_is_estimate = true;
+        view.usage.estimated_micros = 300_000;
+        view.usage.cost_unreported = true;
         let estimated = PersistedWorkflowRun {
             id: "run-2".to_owned(),
             project_id: project.id,
@@ -3726,10 +3783,11 @@ mod tests {
                 .map(|run| (
                     run.id.as_str(),
                     run.estimated_cost_micros,
-                    run.cost_is_estimate
+                    run.cost_is_estimate,
+                    run.cost_unreported
                 ))
                 .collect::<Vec<_>>(),
-            [("run-2", 300_000, true), ("run-1", 0, false)]
+            [("run-2", 300_000, true, true), ("run-1", 0, false, false)]
         );
 
         // The views aren't read at all: one that no longer parses changes nothing.
@@ -3827,6 +3885,84 @@ mod tests {
         };
         db.save_workflow_run(&succeeded).unwrap();
         assert!(db.list_held_workflow_runs().unwrap().is_empty());
+    }
+
+    /// Runs and chat turns saved before Bruk kept whether their cost covers only some of what they
+    /// used (BRUK-159) read as fully reported, and a run saved while Bruk had spending limits
+    /// loads with what it spent and without its budget.
+    #[test]
+    fn runs_and_chat_turns_saved_before_unreported_costs_were_kept_read_as_reported() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("bruk.db");
+        {
+            // What a Bruk at schema version 6 left.
+            let db = ProjectDatabase::open(&db_path).unwrap();
+            let project = db.register_project("api", "/work/api", "main", "").unwrap();
+            db.conn
+                .execute_batch(
+                    "ALTER TABLE workflow_runs DROP COLUMN cost_unreported;
+                     ALTER TABLE chat_usage DROP COLUMN cost_unreported;
+                     PRAGMA user_version = 6;",
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO workflow_runs (id, project_id, project_name, workflow_id,
+                         workflow_name, run_number, status, provider, total_tokens,
+                         total_cost_micros, view_json)
+                     VALUES ('run-1', ?1, 'api', 'fix', 'Fix issue', 1, '\"succeeded\"',
+                         'Codex', 2000, 90000, ?2)",
+                    params![
+                        project.id as i64,
+                        r#"{"budget_guard":{"spent_micros":90000,"limit_cents":500,"pause_when_reached":true,"cost_is_estimate":true,"estimated_micros":90000}}"#
+                    ],
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO chat_usage (chat_id, project_id, project_name, chat_title,
+                         provider, tokens, cost_micros, recorded_at)
+                     VALUES ('chat-1', ?1, 'api', 'Ask', '\"codex\"', 300, 4000, 10)",
+                    params![project.id as i64],
+                )
+                .unwrap();
+        }
+
+        let db = ProjectDatabase::open(&db_path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_MIGRATIONS.len() as i64);
+        let summaries = db.list_workflow_run_summaries().unwrap();
+        assert_eq!(
+            (summaries[0].total_cost_micros, summaries[0].cost_unreported),
+            (90_000, false)
+        );
+        let runs = db.list_all_workflow_runs().unwrap();
+        assert_eq!(
+            runs[0].view.usage,
+            RunUsage {
+                spent_micros: 90_000,
+                cost_is_estimate: true,
+                estimated_micros: 90_000,
+                ..RunUsage::default()
+            }
+        );
+        // Saved again, it keeps no budget.
+        db.save_workflow_run(&runs[0]).unwrap();
+        let view_json: String = db
+            .conn
+            .query_row(
+                "SELECT view_json FROM workflow_runs WHERE id = 'run-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!view_json.contains("limit_cents"), "{view_json}");
+        assert!(!view_json.contains("budget_guard"), "{view_json}");
+        let usage = db.list_chat_usage().unwrap();
+        assert_eq!(
+            (usage[0].cost_micros, usage[0].cost_unreported),
+            (4_000, false)
+        );
+        assert!(!db.list_chat_usage_records().unwrap()[0].cost_unreported);
     }
 
     #[test]
@@ -4212,7 +4348,7 @@ mod tests {
         assert_eq!(runs[0].status, RunExecutionState::Succeeded);
         assert_eq!(runs[0].view.run_number, 2);
         assert_eq!(runs[0].view.steps[0].title, "Fix");
-        assert_eq!(runs[0].view.budget_guard.limit_cents, 500);
+        assert_eq!(runs[0].view.usage, RunUsage::default());
         // Unreadable: stopped, with an empty view.
         assert_eq!(runs[1].status, RunExecutionState::Stopped);
         assert_eq!(runs[1].view, WorkflowRunViewData::default());

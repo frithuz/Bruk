@@ -11,8 +11,8 @@
 //! - **The *Model call* step type** (`uses: bruk.openrouter/model_call`): one prompt, with an
 //!   optional system prompt, to one model, answered as text or as JSON (any JSON object, or one
 //!   that matches a JSON Schema). The reply is the step's output, and its tokens and cost, as
-//!   OpenRouter reports them, count toward the run's cost and the project's per-run budget. A step
-//!   can name its own model and pick its own key.
+//!   OpenRouter reports them, count toward the run's tokens and cost. A step can name its own
+//!   model and pick its own key.
 //!
 //! A key OpenRouter refuses, an account out of credits, and a picked key that was deleted from
 //! Bruk's secrets each leave an Inbox › Setup item, until a call with that key works again. A step
@@ -141,7 +141,7 @@ impl Module for OpenRouterModule {
             env!("CARGO_PKG_VERSION"),
         )
         .with_description(
-            "One prompt to a model as a workflow step, through OpenRouter, with your OpenRouter key picked from Bruk's secrets and each call's cost counted toward the run's budget.",
+            "One prompt to a model as a workflow step, through OpenRouter, with your OpenRouter key picked from Bruk's secrets and each call's cost counted toward the run's cost.",
         )
         .with_homepage_url("https://openrouter.ai")
         .with_capability(Capability::network([API_HOST]))

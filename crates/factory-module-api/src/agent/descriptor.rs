@@ -62,10 +62,10 @@ pub struct AgentCapabilities {
     /// to refuse but cancelling (Codex). The host then tells a turn its policy ended from one the
     /// user stopped, and prompts again so the agent carries on without what was refused.
     pub refusal_cancels_turn: bool,
-    /// [`UsageReport::cost_micros`](super::UsageReport::cost_micros) is filled in, so budgets
-    /// can be shown in money. Costs worked out from list prices are marked with
-    /// [`UsageReport::cost_is_estimate`](super::UsageReport::cost_is_estimate). Without it, the
-    /// host estimates each turn's cost from its own price list when it knows the model's prices.
+    /// [`UsageReport::cost_micros`](super::UsageReport::cost_micros) is filled in, so what a
+    /// turn cost can be shown in money. Costs the agent works out at list prices rather than bills
+    /// are marked with [`UsageReport::cost_is_estimate`](super::UsageReport::cost_is_estimate).
+    /// Without it, the host shows the agent's tokens and no cost: it has no price list of its own.
     pub supports_cost_reporting: bool,
     /// [`UsageReport`](super::UsageReport)s carry the context window's size and use.
     pub supports_context_window: bool,

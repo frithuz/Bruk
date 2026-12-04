@@ -7,9 +7,7 @@ use thiserror::Error;
 
 use factory_github::github::{DetectedGitRemote, current_unix_seconds, format_synced_relative};
 use factory_module_api::issues::{IssueFilterClause, IssueFilterQualifier, effective_clauses};
-use factory_types::{
-    AgentProviderId, SecretId, default_provider, format_dollars_cents, is_retired_provider,
-};
+use factory_types::{AgentProviderId, SecretId, default_provider, is_retired_provider};
 
 use crate::{
     bruk_home::validate_branch_name, mcp::McpServerDef, sandbox_policy::SandboxNetworkPolicy,
@@ -276,9 +274,9 @@ pub struct ProjectSettings {
     // Agents & limits
     pub max_loop_attempts: u32,
     pub step_timeout_minutes: u32,
-    pub per_run_budget_cents: u64,
-    pub monthly_budget_cents: u64,
-    pub pause_on_budget_limit: bool,
+    // Settings saved before Bruk dropped spending limits (BRUK-159) can also hold
+    // `per_run_budget_cents`, `monthly_budget_cents` and `pause_on_budget_limit`, which are
+    // ignored.
     pub require_approval_for_ci: bool,
     pub sandbox_mode: ProjectSandboxMode,
     /// How workspace-write steps and chats answer network requests and sandbox escapes.
@@ -478,9 +476,6 @@ impl ProjectSettings {
 
             max_loop_attempts: 5,
             step_timeout_minutes: DEFAULT_STEP_TIMEOUT_MINUTES,
-            per_run_budget_cents: 500,
-            monthly_budget_cents: 12_000,
-            pause_on_budget_limit: true,
             require_approval_for_ci: true,
             sandbox_mode: ProjectSandboxMode::WorkspaceWrite,
             sandbox_network: SandboxNetworkPolicy::default(),
@@ -643,9 +638,6 @@ impl ProjectSettings {
 
             max_loop_attempts: 5,
             step_timeout_minutes: 15,
-            per_run_budget_cents: 500,
-            monthly_budget_cents: 12_000,
-            pause_on_budget_limit: true,
             require_approval_for_ci: true,
             sandbox_mode: ProjectSandboxMode::WorkspaceWrite,
             sandbox_network: SandboxNetworkPolicy::default(),
@@ -664,7 +656,6 @@ impl ProjectSettings {
         settings.github_repo = "acme/marketing-site".to_owned();
         settings.open_issues_count = 6;
         settings.last_synced_label = "synced 3 min ago".to_owned();
-        settings.monthly_budget_cents = 6_000;
         settings
     }
 
@@ -676,7 +667,6 @@ impl ProjectSettings {
         settings.open_issues_count = 9;
         settings.last_synced_label = "synced 2 min ago".to_owned();
         settings.default_provider = AgentProviderId::from_static("codex");
-        settings.monthly_budget_cents = 8_500;
         settings
     }
 
@@ -899,16 +889,6 @@ impl ProjectSettings {
             "Signed in as {} via workspace token",
             self.itsaplan_agent_member
         )
-    }
-
-    /// Formatted per-run budget cap (e.g. `$5.00`).
-    pub fn formatted_per_run_budget(&self) -> String {
-        format_dollars_cents(self.per_run_budget_cents)
-    }
-
-    /// Formatted monthly project budget cap (e.g. `$120.00`).
-    pub fn formatted_monthly_budget(&self) -> String {
-        format_dollars_cents(self.monthly_budget_cents)
     }
 
     /// Selects the project's issue source. Switching to another one leaves it unverified until
@@ -1203,6 +1183,28 @@ mod tests {
         let saved = serde_json::to_value(&loaded).unwrap();
         assert!(saved.get("mcp_servers").is_none());
         assert!(saved.get("approved_mcp_fingerprint").is_none());
+    }
+
+    #[test]
+    fn settings_saved_with_a_budget_load_and_save_without_it() {
+        let empty = ProjectSettings::empty("api", "/tmp/api", "main");
+        let mut json = serde_json::to_value(&empty).unwrap();
+        let object = json.as_object_mut().unwrap();
+        // What Bruk saved while it had spending limits.
+        object.insert("per_run_budget_cents".to_owned(), serde_json::json!(750));
+        object.insert("monthly_budget_cents".to_owned(), serde_json::json!(6_000));
+        object.insert("pause_on_budget_limit".to_owned(), serde_json::json!(false));
+
+        let loaded: ProjectSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded, empty);
+        let saved = serde_json::to_value(&loaded).unwrap();
+        for key in [
+            "per_run_budget_cents",
+            "monthly_budget_cents",
+            "pause_on_budget_limit",
+        ] {
+            assert!(saved.get(key).is_none(), "{key}");
+        }
     }
 
     #[test]

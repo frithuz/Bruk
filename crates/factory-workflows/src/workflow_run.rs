@@ -243,9 +243,10 @@ pub struct StepProgressInfo {
     /// The tokens the step has used, its subagents' included: what its subagents used so far
     /// while it runs, and everything once it ends.
     pub tokens_used: u64,
-    /// What the step has cost, in millionths of a dollar, counted as `tokens_used` is.
+    /// What the step's agent or service reported it cost, in millionths of a dollar, counted as
+    /// `tokens_used` is. `0` for a step whose agent reports only tokens.
     pub cost_micros: u64,
-    /// Some of `cost_micros` was worked out from list prices rather than billed.
+    /// Some of `cost_micros` is the agent's own figure at list prices rather than billed.
     pub cost_is_estimate: bool,
 }
 
@@ -329,108 +330,102 @@ impl RunStepDetail {
 
 pub use factory_types::{DiffFileChange, DiffLine, DiffLineKind};
 
-/// Budget Guard state in the step inspector. A field missing from a saved run takes its value
-/// from [`BudgetGuardState::default`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "SavedBudgetGuard")]
-pub struct BudgetGuardState {
-    /// What the run has spent, in millionths of a dollar, so that steps costing a fraction of
-    /// a cent each still add up.
+/// What a run has used: its tokens, and what its steps' agents and services reported it cost, for
+/// the run's Run usage card and footer. Bruk keeps no price list, so a step whose agent reports only
+/// tokens (Codex, Antigravity) adds its tokens and nothing to the cost, and the cost then covers
+/// only the steps that reported one ([`Self::cost_unreported`]).
+///
+/// A field missing from a saved run takes its default. Runs saved while Bruk had spending limits
+/// keep this as their `budget_guard`, whose budget (`limit_cents`, `pause_when_reached`) is
+/// read and ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SavedRunUsage")]
+pub struct RunUsage {
+    /// The tokens the run's steps have used, their subagents' included. Runs saved before it was
+    /// kept have `0`.
+    pub tokens: u64,
+    /// What the run's steps reported spending, in millionths of a dollar, so that steps costing a
+    /// fraction of a cent each still add up.
     pub spent_micros: u64,
-    pub limit_cents: u64,
-    pub pause_when_reached: bool,
-    /// Some of `spent_micros` was worked out from list prices rather than billed: an agent
-    /// module marked its usage `cost_is_estimate`, as Claude's does on a subscription, or Bruk
-    /// estimated it from its price list for an agent that reports only tokens.
+    /// Some of `spent_micros` is an agent's own figure at list prices rather than what was
+    /// billed: an agent module marked its usage `cost_is_estimate`, as Claude's is on a
+    /// subscription, Amazon Bedrock or Google Vertex AI.
     pub cost_is_estimate: bool,
-    /// How much of `spent_micros` was worked out from list prices.
+    /// How much of `spent_micros` is such an estimate.
     pub estimated_micros: u64,
+    /// A step, or one of its subagents, used tokens without reporting what they cost, so
+    /// `spent_micros` covers only the steps that reported a cost.
+    pub cost_unreported: bool,
 }
 
-impl Default for BudgetGuardState {
-    /// Nothing spent against the default per-run budget of $5.00, pausing when it's reached.
-    fn default() -> Self {
-        Self {
-            spent_micros: 0,
-            limit_cents: 500,
-            pause_when_reached: true,
-            cost_is_estimate: false,
-            estimated_micros: 0,
-        }
-    }
-}
-
-/// [`BudgetGuardState`] as a saved run has it. Runs saved before costs were kept in millionths
-/// of a dollar have whole cents instead, in `spent_cents` and `estimated_cents`.
-#[derive(Deserialize)]
+/// [`RunUsage`] as a saved run has it. Runs saved before costs were kept in millionths of a
+/// dollar have whole cents instead, in `spent_cents` and `estimated_cents`.
+#[derive(Default, Deserialize)]
 #[serde(default)]
-struct SavedBudgetGuard {
+struct SavedRunUsage {
+    tokens: u64,
     spent_micros: Option<u64>,
     spent_cents: Option<u64>,
-    limit_cents: u64,
-    pause_when_reached: bool,
     cost_is_estimate: bool,
     estimated_micros: Option<u64>,
     estimated_cents: Option<u64>,
+    cost_unreported: bool,
 }
 
-impl Default for SavedBudgetGuard {
-    fn default() -> Self {
-        let guard = BudgetGuardState::default();
-        Self {
-            spent_micros: None,
-            spent_cents: None,
-            limit_cents: guard.limit_cents,
-            pause_when_reached: guard.pause_when_reached,
-            cost_is_estimate: guard.cost_is_estimate,
-            estimated_micros: None,
-            estimated_cents: None,
-        }
-    }
-}
-
-impl From<SavedBudgetGuard> for BudgetGuardState {
-    fn from(saved: SavedBudgetGuard) -> Self {
+impl From<SavedRunUsage> for RunUsage {
+    fn from(saved: SavedRunUsage) -> Self {
         let micros = |micros: Option<u64>, cents: Option<u64>| {
             micros.or(cents.map(cents_to_micros)).unwrap_or(0)
         };
         Self {
+            tokens: saved.tokens,
             spent_micros: micros(saved.spent_micros, saved.spent_cents),
-            limit_cents: saved.limit_cents,
-            pause_when_reached: saved.pause_when_reached,
             cost_is_estimate: saved.cost_is_estimate,
             estimated_micros: micros(saved.estimated_micros, saved.estimated_cents),
+            cost_unreported: saved.cost_unreported,
         }
     }
 }
 
-impl BudgetGuardState {
-    pub fn ratio(&self) -> f32 {
-        if self.limit_cents == 0 {
-            return 0.0;
-        }
-        (self.spent_micros as f32 / cents_to_micros(self.limit_cents) as f32).clamp(0.0, 1.0)
-    }
-
+impl RunUsage {
     /// `$0.84`, or `~$0.84` when some of it is an estimate.
     pub fn formatted_spent(&self) -> String {
         format_cost_micros(self.spent_micros, self.cost_is_estimate)
     }
 
-    /// What the guard says about its total when some of it is an estimate.
+    /// No step has reported a cost, though some used tokens: there's no cost to show.
+    pub fn cost_not_reported(&self) -> bool {
+        self.cost_unreported && self.spent_micros == 0
+    }
+
+    /// What the run's footer says of its cost: `Cost $0.84`, `Reported cost $0.84` when it covers
+    /// only some steps, or `No cost reported` when none reported one.
+    pub fn cost_label(&self) -> String {
+        if self.cost_not_reported() {
+            "No cost reported".to_owned()
+        } else if self.cost_unreported {
+            format!("Reported cost {}", self.formatted_spent())
+        } else {
+            format!("Cost {}", self.formatted_spent())
+        }
+    }
+
+    /// What the Usage card says about the cost when some of it is an estimate.
     pub fn estimate_note(&self) -> Option<&'static str> {
-        self.cost_is_estimate
-            .then_some("~ Includes costs worked out from list prices rather than billed.")
+        self.cost_is_estimate.then_some(
+            "~ Includes an agent's own figures at API rates rather than what was billed.",
+        )
     }
 
-    pub fn formatted_limit(&self) -> String {
-        format_cents(self.limit_cents)
-    }
-
-    /// The run has spent its whole budget, or more: a run that doesn't wait at its budget goes
-    /// on past it.
-    pub fn is_reached(&self) -> bool {
-        self.limit_cents > 0 && self.spent_micros >= cents_to_micros(self.limit_cents)
+    /// What the Usage card says about the cost when it covers only some of the run's steps.
+    pub fn coverage_note(&self) -> Option<&'static str> {
+        if self.cost_not_reported() {
+            Some("No step's agent or service reported a cost, so only tokens are counted.")
+        } else if self.cost_unreported {
+            Some("Covers only the steps whose agent or service reported a cost.")
+        } else {
+            None
+        }
     }
 }
 
@@ -471,7 +466,9 @@ pub struct WorkflowRunViewData {
     pub active_modules_count: usize,
     pub steps: Vec<RunStepDetail>,
     pub diffs: Vec<DiffFileChange>,
-    pub budget_guard: BudgetGuardState,
+    /// Saved as `budget_guard` while Bruk had spending limits.
+    #[serde(alias = "budget_guard")]
+    pub usage: RunUsage,
 }
 
 impl Default for WorkflowRunViewData {
@@ -500,7 +497,7 @@ impl WorkflowRunViewData {
             active_modules_count: 0,
             steps: Vec::new(),
             diffs: Vec::new(),
-            budget_guard: BudgetGuardState::default(),
+            usage: RunUsage::default(),
         }
     }
 
@@ -1018,12 +1015,10 @@ impl WorkflowRunViewData {
             active_modules_count: 4,
             steps,
             diffs,
-            budget_guard: BudgetGuardState {
+            usage: RunUsage {
+                tokens: 101_400,
                 spent_micros: 840_000,
-                limit_cents: 500,
-                pause_when_reached: true,
-                cost_is_estimate: false,
-                estimated_micros: 0,
+                ..RunUsage::default()
             },
         }
     }
@@ -1040,7 +1035,7 @@ impl WorkflowRunViewData {
         run.active_provider_name = "Claude".to_owned();
         run.attempt_summary = Some("review gate".to_owned());
         run.total_elapsed = "5:18".to_owned();
-        run.budget_guard.spent_micros = 1_120_000;
+        run.usage.spent_micros = 1_120_000;
         if let Some(step3) = run.steps.get_mut(2) {
             step3.status = RunStepStatus::Done;
             step3.duration = Some("2:44".to_owned());
@@ -1060,7 +1055,7 @@ impl WorkflowRunViewData {
         run.active_provider_name = "Claude".to_owned();
         run.attempt_summary = Some("step 2 of 5".to_owned());
         run.total_elapsed = "1:54".to_owned();
-        run.budget_guard.spent_micros = 460_000;
+        run.usage.spent_micros = 460_000;
         if let Some(step2) = run.steps.get_mut(1) {
             step2.status = RunStepStatus::Running;
         }
@@ -1084,7 +1079,7 @@ impl WorkflowRunViewData {
         run.active_provider_name = "Codex".to_owned();
         run.attempt_summary = Some("attempt 1 of 3".to_owned());
         run.total_elapsed = "3:19".to_owned();
-        run.budget_guard.spent_micros = 680_000;
+        run.usage.spent_micros = 680_000;
         run
     }
 
@@ -1101,7 +1096,7 @@ impl WorkflowRunViewData {
         run.active_provider_name = "Codex".to_owned();
         run.attempt_summary = Some("failed on step 3".to_owned());
         run.total_elapsed = "3:07".to_owned();
-        run.budget_guard.spent_micros = 950_000;
+        run.usage.spent_micros = 950_000;
         if let Some(step3) = run.steps.get_mut(2) {
             step3.status = RunStepStatus::Failed;
             step3.loop_badge = Some("Failed · 2 broken links".to_owned());
@@ -1324,15 +1319,6 @@ impl WorkflowRunViewData {
         self.attempt_summary = None;
         true
     }
-
-    /// Toggles the Budget Guard auto-pause checkbox.
-    pub fn toggle_budget_pause(&mut self) {
-        self.budget_guard.pause_when_reached = !self.budget_guard.pause_when_reached;
-    }
-}
-
-fn format_cents(cents: u64) -> String {
-    format!("${}.{:02}", cents / 100, cents % 100)
 }
 
 #[cfg(test)]
@@ -1503,10 +1489,10 @@ mod tests {
             ]
         );
         assert_eq!(run.steps[3].step_id, "review-gate");
-        assert_eq!(run.budget_guard.formatted_spent(), "$0.84");
-        assert_eq!(run.budget_guard.formatted_limit(), "$5.00");
-        assert_eq!(run.budget_guard.estimate_note(), None);
-        assert!(run.budget_guard.pause_when_reached);
+        assert_eq!(run.usage.formatted_spent(), "$0.84");
+        assert_eq!(run.usage.cost_label(), "Cost $0.84");
+        assert_eq!(run.usage.estimate_note(), None);
+        assert_eq!(run.usage.coverage_note(), None);
         assert_eq!(
             run.footer_summary(),
             "Codex running in worktree run-42 on release/2.8 · attempt 2 of 5"
@@ -1514,21 +1500,20 @@ mod tests {
     }
 
     #[test]
-    fn estimated_costs_are_marked_and_kept_apart_from_billed_ones() {
-        let guard = BudgetGuardState {
+    fn an_agents_estimates_are_marked_and_kept_apart_from_billed_costs() {
+        let usage = RunUsage {
             spent_micros: 1_200_000,
-            limit_cents: 500,
-            pause_when_reached: true,
             cost_is_estimate: true,
             estimated_micros: 700_000,
+            ..RunUsage::default()
         };
-        assert_eq!(guard.formatted_spent(), "~$1.20");
-        assert_eq!(guard.formatted_limit(), "$5.00");
-        assert!(guard.estimate_note().unwrap().contains("list prices"));
-        assert!(!guard.is_reached());
+        assert_eq!(usage.formatted_spent(), "~$1.20");
+        assert_eq!(usage.cost_label(), "Cost ~$1.20");
+        assert!(usage.estimate_note().unwrap().contains("API rates"));
+        assert_eq!(usage.coverage_note(), None);
 
         // Runs saved before estimates were kept read as billed.
-        let saved: BudgetGuardState = serde_json::from_value(serde_json::json!({
+        let saved: RunUsage = serde_json::from_value(serde_json::json!({
             "spent_cents": 84, "limit_cents": 500, "pause_when_reached": true
         }))
         .unwrap();
@@ -1540,52 +1525,72 @@ mod tests {
     }
 
     #[test]
-    fn the_guard_keeps_fractions_of_a_cent_and_reads_runs_saved_in_cents() {
+    fn a_cost_that_covers_only_some_steps_says_so() {
+        // A Claude step reported its cost, and a Codex step only its tokens.
+        let partial = RunUsage {
+            tokens: 30_000,
+            spent_micros: 410_000,
+            cost_unreported: true,
+            ..RunUsage::default()
+        };
+        assert_eq!(partial.cost_label(), "Reported cost $0.41");
+        assert!(
+            partial
+                .coverage_note()
+                .unwrap()
+                .contains("only the steps whose agent or service reported a cost")
+        );
+
+        // Only Codex steps: tokens, and no cost at all.
+        let tokens_only = RunUsage {
+            tokens: 20_000,
+            cost_unreported: true,
+            ..RunUsage::default()
+        };
+        assert!(tokens_only.cost_not_reported());
+        assert_eq!(tokens_only.cost_label(), "No cost reported");
+        assert!(tokens_only.coverage_note().unwrap().contains("only tokens"));
+
+        // Nothing used yet.
+        assert_eq!(RunUsage::default().cost_label(), "Cost $0.00");
+        assert_eq!(RunUsage::default().coverage_note(), None);
+    }
+
+    #[test]
+    fn the_run_usage_keeps_fractions_of_a_cent_and_reads_runs_saved_in_cents() {
         // A tenth of a cent: shown rounded, but kept whole so that many such steps add up.
-        let guard = BudgetGuardState {
+        let usage = RunUsage {
+            tokens: 1_200,
             spent_micros: 1_000,
             cost_is_estimate: true,
             estimated_micros: 1_000,
-            ..BudgetGuardState::default()
+            cost_unreported: true,
         };
-        assert_eq!(guard.formatted_spent(), "~$0.00");
-        let saved: BudgetGuardState =
-            serde_json::from_value(serde_json::to_value(&guard).unwrap()).unwrap();
-        assert_eq!(saved, guard);
+        assert_eq!(usage.formatted_spent(), "~$0.00");
+        let saved: RunUsage =
+            serde_json::from_value(serde_json::to_value(&usage).unwrap()).unwrap();
+        assert_eq!(saved, usage);
 
-        // Runs saved when costs were kept in whole cents.
-        let saved: BudgetGuardState = serde_json::from_value(serde_json::json!({
+        // Runs saved when costs were kept in whole cents, with the budget they had then, which
+        // is ignored.
+        let saved: RunUsage = serde_json::from_value(serde_json::json!({
             "spent_cents": 120, "limit_cents": 700, "pause_when_reached": false,
             "cost_is_estimate": true, "estimated_cents": 70
         }))
         .unwrap();
         assert_eq!(
             saved,
-            BudgetGuardState {
+            RunUsage {
                 spent_micros: 1_200_000,
-                limit_cents: 700,
-                pause_when_reached: false,
                 cost_is_estimate: true,
                 estimated_micros: 700_000,
+                ..RunUsage::default()
             }
         );
-    }
-
-    #[test]
-    fn the_budget_is_reached_once_the_run_has_spent_all_of_it() {
-        let guard = |spent_micros, limit_cents| BudgetGuardState {
-            spent_micros,
-            limit_cents,
-            ..BudgetGuardState::default()
-        };
-        assert!(!guard(4_999_999, 500).is_reached());
-        assert!(guard(5_000_000, 500).is_reached());
-        assert!(guard(6_120_000, 500).is_reached());
-        assert_eq!(guard(6_120_000, 500).ratio(), 1.0);
-        assert_eq!(guard(1_250_000, 500).ratio(), 0.25);
         assert!(
-            !guard(6_120_000, 0).is_reached(),
-            "no budget is never reached"
+            !serde_json::to_string(&saved)
+                .unwrap()
+                .contains("limit_cents")
         );
     }
 
@@ -1606,7 +1611,7 @@ mod tests {
             }],
             "diffs": [{ "path": "src/lib.rs", "additions": 3 }],
             "coverage": [{ "path": "src/lib.rs", "statements_tenths_pct": 942 }],
-            "budget_guard": { "spent_cents": 84 }
+            "budget_guard": { "spent_cents": 84, "limit_cents": 500, "pause_when_reached": true }
         }))
         .unwrap();
 
@@ -1633,14 +1638,14 @@ mod tests {
         // Saved before steps knew their id and kind, and with the Coverage table runs used to
         // keep, which is left behind.
         assert_eq!((step.step_id.as_str(), step.kind()), ("", None));
+        // Saved while Bruk had spending limits: what the run spent is kept, its budget isn't.
         assert_eq!(
-            saved.budget_guard,
-            BudgetGuardState {
+            saved.usage,
+            RunUsage {
                 spent_micros: 840_000,
-                ..BudgetGuardState::default()
+                ..RunUsage::default()
             }
         );
-        assert_eq!(saved.budget_guard.formatted_limit(), "$5.00");
 
         // A step saved without its status reads as not run.
         let step: RunStepDetail =
@@ -1659,7 +1664,7 @@ mod tests {
     }
 
     #[test]
-    fn pause_resume_steer_budget_and_stop_update_run_state() {
+    fn pause_resume_steer_and_stop_update_run_state() {
         let mut run = WorkflowRunViewData::for_workflow("api-gateway", "Release prep");
 
         assert!(run.toggle_pause());
@@ -1674,9 +1679,6 @@ mod tests {
         let before = run.steps[2].transcript.len();
         run.steer_step(2, "skip the e2e suite").unwrap();
         assert_eq!(run.steps[2].transcript.len(), before + 2);
-
-        run.toggle_budget_pause();
-        assert!(!run.budget_guard.pause_when_reached);
 
         assert!(run.stop());
         assert_eq!(run.execution_state, RunExecutionState::Stopped);

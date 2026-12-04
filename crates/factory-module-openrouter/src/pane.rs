@@ -164,7 +164,7 @@ fn pane_schema(checked: Option<&KeyInfo>) -> SettingsSchema {
                 "spend_counted",
                 NoticeTone::Info,
                 "Each call's cost counts toward its run",
-                "A run adds what each model call cost, as OpenRouter reports it, to its total, and waits at the project's per-run budget as it does after an agent step. The key's own limit on OpenRouter still applies.",
+                "A run adds what each model call cost, as OpenRouter reports it, to its total. Bruk sets no spending limit of its own: the key's limit on OpenRouter is the one that applies.",
             )
             .with_link(Link::new("Credits on OpenRouter", CREDITS_URL)),
         )

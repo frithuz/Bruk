@@ -32,13 +32,15 @@ use factory_workflows::{
         BrukCatalog, DefinitionOrigin, LoopExitConditionDef, LoopNodeDef, ModuleStepDef,
         ShellCommandStepDef, WorkflowDef, WorkflowNodeDef,
     },
-    workflow_run::{RunExecutionState, RunStepStatus, StepTranscriptEntry, ToolStatusTone},
+    workflow_run::{
+        RunExecutionState, RunStepStatus, StepTranscriptEntry, ToolStatusTone, WorkflowRunViewData,
+    },
 };
 use serde_json::json;
 
 use crate::{
-    AgentModules, GateDecision, RunAccess, RunControlHandle, RunnerEvent, WorkflowRunRequest,
-    spawn_workflow_run,
+    AgentModules, RunAccess, RunControlHandle, RunnerEvent, WorkflowRunRequest,
+    apply_runner_event_to_view_data, spawn_workflow_run,
 };
 
 const API_KEY: &str = "sk_live_module_step_0123456789";
@@ -57,8 +59,8 @@ enum Behaviour {
     WaitForStop,
     /// Answers having used 1,100 tokens of `acme/swift-1`, billed at $3.00.
     Paid,
-    /// Answers having used 1,100 tokens of a model Bruk has no price for, without a cost.
-    PaidUnpriced,
+    /// Answers having used 1,100 tokens of `acme/swift-1` without saying what they cost.
+    TokensOnly,
 }
 
 struct FakePost {
@@ -117,11 +119,11 @@ impl WorkflowStepHandler for FakePost {
                     .with_cost_micros(3_000_000)
                     .with_model("acme/swift-1"),
             )),
-            Behaviour::PaidUnpriced => Ok(StepExecOutcome::succeeded("Answered").with_usage(
+            Behaviour::TokensOnly => Ok(StepExecOutcome::succeeded("Answered").with_usage(
                 UsageReport::default()
                     .with_input_tokens(1_000)
                     .with_output_tokens(100)
-                    .with_model("acme/unknown-model"),
+                    .with_model("acme/swift-1"),
             )),
         }
     }
@@ -255,8 +257,6 @@ fn request(
         path_env: None,
         ssh_auth_sock: None,
         runtime_root: Some(runtime_root),
-        budget_limit_cents: 0,
-        pause_on_budget_limit: false,
         // A step type needs no agent added.
         agent_modules: AgentModules::new(ModuleHostSlot::running(Arc::clone(host)), []),
         sandbox_network: SandboxNetworkPolicy::default(),
@@ -626,27 +626,45 @@ fn step_usage(events: &[RunnerEvent]) -> Vec<(usize, u64, u64, bool)> {
         .collect()
 }
 
-fn run_totals(events: &[RunnerEvent]) -> (u64, u64) {
+/// What the run used, as its end says: its tokens, what its steps reported costing, and whether
+/// that covers only some of them.
+fn run_totals(events: &[RunnerEvent]) -> (u64, u64, bool) {
     events
         .iter()
         .find_map(|event| match event {
             RunnerEvent::RunFinished {
                 total_tokens,
                 total_cost_micros,
+                cost_unreported,
                 ..
-            } => Some((*total_tokens, *total_cost_micros)),
+            } => Some((*total_tokens, *total_cost_micros, *cost_unreported)),
             _ => None,
         })
         .unwrap()
 }
 
+/// Whether each finished step used tokens it reported no cost for.
+fn steps_cost_unreported(events: &[RunnerEvent]) -> Vec<bool> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RunnerEvent::StepFinished {
+                cost_unreported, ..
+            } => Some(*cost_unreported),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A module step that reports what it cost, as OpenRouter's does, adds that to the run's cost,
+/// and the run carries on whatever it comes to.
 #[test]
-fn what_a_module_step_used_counts_toward_the_run_and_its_budget() {
+fn what_a_module_step_reported_costing_counts_toward_the_run() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     init_repo(&repo);
     let (host, _post) = chat_host(temp.path(), Behaviour::Paid);
-    let mut req = request(
+    let req = request(
         &repo,
         vec![
             post_step("one", json!({ "channel": "#a" })),
@@ -656,21 +674,10 @@ fn what_a_module_step_used_counts_toward_the_run_and_its_budget() {
         temp.path().join("rt"),
         &host,
     );
-    req.budget_limit_cents = 500;
-    req.pause_on_budget_limit = true;
 
-    let mut gates = Vec::new();
-    let events = run_with(req, |control, event| {
-        if let RunnerEvent::BudgetReached {
-            gate_id,
-            step_index,
-            spent_micros,
-            ..
-        } = event
-        {
-            gates.push((*step_index, *spent_micros));
-            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
-        }
+    let mut view = WorkflowRunViewData::empty("repo", "Work");
+    let events = run_with(req, |_, event| {
+        apply_runner_event_to_view_data(&mut view, event);
     });
 
     assert_eq!(finished(&events).0, RunExecutionState::Succeeded);
@@ -682,37 +689,37 @@ fn what_a_module_step_used_counts_toward_the_run_and_its_budget() {
             (2, 1_100, 3_000_000, false),
         ]
     );
-    assert_eq!(run_totals(&events), (3_300, 9_000_000));
-    // $3.00, then $6.00 of $5.00: the run waits once, and not again at $9.00.
-    assert_eq!(gates, [(1, 6_000_000)]);
+    assert_eq!(steps_cost_unreported(&events), [false, false, false]);
+    assert_eq!(run_totals(&events), (3_300, 9_000_000, false));
+    assert_eq!(view.usage.cost_label(), "Cost $9.00");
 }
 
+/// Bruk keeps no price list: a module step that reports tokens without what they cost adds its
+/// tokens and nothing to the run's cost, which then says it covers only the steps that reported
+/// one.
 #[test]
-fn a_module_step_whose_tokens_have_no_cost_says_the_run_leaves_them_out() {
+fn a_module_step_reported_only_in_tokens_counts_them_and_no_cost() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     init_repo(&repo);
-    let (host, _post) = chat_host(temp.path(), Behaviour::PaidUnpriced);
-    let mut req = request(
+    let (host, _post) = chat_host(temp.path(), Behaviour::TokensOnly);
+    let req = request(
         &repo,
         vec![post_step("ask", json!({ "channel": "#a" }))],
         temp.path().join("rt"),
         &host,
     );
-    // Nothing it cost is known, so the budget is never reached.
-    req.budget_limit_cents = 1;
-    req.pause_on_budget_limit = true;
 
-    let events = run_with(req, |_, _| {});
+    let mut view = WorkflowRunViewData::empty("repo", "Work");
+    let events = run_with(req, |_, event| {
+        apply_runner_event_to_view_data(&mut view, event);
+    });
 
     assert_eq!(finished(&events).0, RunExecutionState::Succeeded);
     assert_eq!(step_usage(&events), [(0, 1_100, 0, false)]);
-    assert_eq!(run_totals(&events), (1_100, 0));
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, RunnerEvent::BudgetReached { .. }))
-    );
+    assert_eq!(steps_cost_unreported(&events), [true]);
+    assert_eq!(run_totals(&events), (1_100, 0, true));
+    assert_eq!(view.usage.cost_label(), "No cost reported");
     let notices: Vec<&str> = events
         .iter()
         .filter_map(|event| match event {
@@ -724,9 +731,7 @@ fn a_module_step_whose_tokens_have_no_cost_says_the_run_leaves_them_out() {
         })
         .collect();
     assert!(
-        notices.contains(
-            &"Chat reported no cost for this step and Bruk has no price for acme/unknown-model, so the run's cost leaves it out."
-        ),
+        !notices.iter().any(|notice| notice.contains("cost")),
         "{notices:?}"
     );
 }

@@ -177,9 +177,13 @@ pub struct ActiveChatMeta {
     pub takes_messages: bool,
     pub message_count: usize,
     pub total_tokens: u64,
+    /// What the chat's agents reported its turns cost.
     pub total_cost_cents: u64,
-    /// Some of `total_cost_cents` was worked out from list prices rather than billed.
+    /// Some of `total_cost_cents` is an agent's own figure at list prices rather than billed.
     pub cost_is_estimate: bool,
+    /// Some of the chat's turns used tokens their agent reported no cost for, so
+    /// `total_cost_cents` covers only the others.
+    pub cost_unreported: bool,
     pub workspace: ChatWorkspace,
     pub worktree: Option<ChatWorktree>,
     /// Tokens in the context window and its size, after the latest turn.
@@ -827,6 +831,7 @@ pub fn active_chat_meta() -> Option<ActiveChatMeta> {
                 total_tokens: chat.total_tokens,
                 total_cost_cents: chat.total_cost_cents(),
                 cost_is_estimate: chat.cost_is_estimate,
+                cost_unreported: chat.cost_unreported,
                 workspace: chat.workspace,
                 worktree: chat.worktree.clone(),
                 context: chat

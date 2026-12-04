@@ -154,12 +154,12 @@ let usage = UsageReport::default()
 Ok(StepExecOutcome::succeeded(reply.text).with_usage(usage))
 ```
 
-Bruk adds the tokens and the cost to the run's, shows them on the step, and once a step that cost
-something brings the run to the project's per-run budget, waits there as it does after an agent
-step. Count each token once (cached tokens apart from the input, reasoning apart from the output),
-and leave `cost_micros` unset when the service doesn't say what the call cost: Bruk works it out
-from its price list for the model and marks it an estimate, and for a model the list doesn't have,
-or a report that names no model, says in the step's transcript that the run's cost leaves the step
-out. A failed outcome can carry usage too, since the tokens were spent; an `Err` can't. A report's
+Bruk adds the tokens and the cost to the run's and shows them on the step; it sets no spending
+limit. Count each token once (cached tokens apart from the input, reasoning apart from the output),
+and leave `cost_micros` unset when the service doesn't say what the call cost: Bruk keeps no price
+list, so the step counts its tokens and no cost, and the run's cost says it covers only the steps
+that reported one. Set `cost_is_estimate` when the cost the service reports is its own figure at
+list prices rather than what it billed. A failed outcome can carry usage too, since the tokens were
+spent; an `Err` can't. A report's
 `scope` and context window mean nothing for a step. The OpenRouter module reports each model call's
 tokens and the cost OpenRouter billed this way.

@@ -77,8 +77,9 @@ pub struct ProjectActivityRow {
     pub runs: u32,
     pub succeeded: u32,
     pub failed: u32,
+    /// What the project's runs and chats reported costing.
     pub est_cost_cents: u64,
-    /// Some of `est_cost_cents` was worked out from list prices rather than billed.
+    /// Some of `est_cost_cents` is an agent's own figure at list prices rather than billed.
     #[serde(default)]
     pub cost_is_estimate: bool,
     /// Chats with recorded usage (their tokens and cost are in the project's totals).
@@ -104,8 +105,9 @@ pub struct HighTokenRun {
     pub project_name: String,
     pub subtitle: String,
     pub tokens: u64,
+    /// What the run or chat reported costing.
     pub est_cost_cents: u64,
-    /// `est_cost_cents` was worked out from list prices rather than billed.
+    /// Some of `est_cost_cents` is an agent's own figure at list prices rather than billed.
     #[serde(default)]
     pub cost_is_estimate: bool,
     pub duration_minutes: u32,
@@ -214,6 +216,13 @@ pub struct MachineNode {
     pub last_seen: String,
 }
 
+/// What the Dashboard's footnote says of what was billed when costs are shown.
+const BILLED_NOTE: &str =
+    "Billed leaves out the costs agents worked out at API rates themselves, which are marked ~.";
+
+/// What the Dashboard says when some runs or chats reported no cost for their tokens.
+pub const COVERAGE_NOTE: &str = "Costs cover only the runs and chats whose agents reported one.";
+
 /// Complete, view-ready snapshot of the Dashboard for a given query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DashboardSnapshot {
@@ -231,8 +240,13 @@ pub struct DashboardSnapshot {
     pub failed_runs: u32,
     pub total_tokens: u64,
     pub tokens_delta_text: String,
+    /// What the period's runs and chats reported costing, agents' own estimates included.
     pub est_cost_cents: u64,
+    /// The part of `est_cost_cents` that was billed, without agents' own estimates.
     pub billed_cost_cents: u64,
+    /// Some of the period's runs or chat turns used tokens without reporting a cost, so the
+    /// costs cover only the others: Bruk keeps no price list to fill them in.
+    pub cost_unreported: bool,
     pub working_time_tenths_hours: u32,
     pub chart_max_tokens: u64,
     pub buckets: Vec<TokenBucket>,
@@ -271,6 +285,8 @@ struct PeriodData {
     /// `None` when the period before used no tokens but this one did.
     tokens_delta_pct: Option<i32>,
     billed_cost_cents: u64,
+    /// Some of the period's runs or chat turns reported no cost for their tokens.
+    cost_unreported: bool,
     working_time_tenths_hours: u32,
     chart_max_tokens: u64,
     buckets: Vec<(String, Vec<(String, u64)>)>,
@@ -290,6 +306,8 @@ struct PeriodData {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct ProjectUsage {
     billed_cost_micros: u64,
+    /// Some of the project's runs or chat turns reported no cost for their tokens.
+    cost_unreported: bool,
     duration_ms: u64,
     /// Tokens by provider.
     providers: BTreeMap<String, u64>,
@@ -323,6 +341,7 @@ impl DashboardDataset {
                 prs_delta_prev: 0,
                 tokens_delta_pct: Some(0),
                 billed_cost_cents: 0,
+                cost_unreported: false,
                 working_time_tenths_hours: 0,
                 chart_max_tokens: 0,
                 buckets: Vec::new(),
@@ -341,6 +360,7 @@ impl DashboardDataset {
                 prs_delta_prev: 0,
                 tokens_delta_pct: Some(0),
                 billed_cost_cents: 0,
+                cost_unreported: false,
                 working_time_tenths_hours: 0,
                 chart_max_tokens: 0,
                 buckets: Vec::new(),
@@ -729,6 +749,9 @@ impl DashboardDataset {
             ),
             None => (period.billed_cost_cents, period.working_time_tenths_hours),
         };
+        let cost_unreported = project_usage
+            .as_ref()
+            .map_or(period.cost_unreported, |usage| usage.cost_unreported);
 
         let period_unit = match query.granularity {
             DashboardGranularity::Week => "week",
@@ -765,8 +788,10 @@ impl DashboardDataset {
 
         let provider_footnote = if providers.is_empty() && billed_cost_cents == 0 {
             "No provider usage recorded yet.".to_owned()
+        } else if cost_unreported {
+            format!("{BILLED_NOTE} {COVERAGE_NOTE}")
         } else {
-            "Billed leaves out costs worked out from list prices, which are marked ~.".to_owned()
+            BILLED_NOTE.to_owned()
         };
 
         let highest_token_runs: Vec<HighTokenRun> = period
@@ -842,6 +867,7 @@ impl DashboardDataset {
             tokens_delta_text,
             est_cost_cents,
             billed_cost_cents,
+            cost_unreported,
             working_time_tenths_hours,
             chart_max_tokens,
             buckets,
@@ -866,6 +892,7 @@ impl DashboardDataset {
             prs_delta_prev: 2,
             tokens_delta_pct: Some(12),
             billed_cost_cents: 890,
+            cost_unreported: false,
             working_time_tenths_hours: 315,
             chart_max_tokens: 5_000_000,
             buckets: vec![
@@ -1059,6 +1086,7 @@ impl DashboardDataset {
             prs_delta_prev: 1,
             tokens_delta_pct: Some(6),
             billed_cost_cents: 740,
+            cost_unreported: false,
             working_time_tenths_hours: 274,
             chart_max_tokens: 5_000_000,
             buckets: vec![
@@ -1249,6 +1277,7 @@ impl DashboardDataset {
             prs_delta_prev: 0,
             tokens_delta_pct: Some(-4),
             billed_cost_cents: 680,
+            cost_unreported: false,
             working_time_tenths_hours: 252,
             chart_max_tokens: 5_000_000,
             buckets: vec![
@@ -1404,6 +1433,7 @@ impl DashboardDataset {
             prs_delta_prev: -4,
             tokens_delta_pct: Some(-28),
             billed_cost_cents: 590,
+            cost_unreported: false,
             working_time_tenths_hours: 218,
             chart_max_tokens: 5_000_000,
             buckets: vec![
@@ -1573,6 +1603,7 @@ impl DashboardDataset {
             prs_delta_prev: 7,
             tokens_delta_pct: Some(18),
             billed_cost_cents: 2910,
+            cost_unreported: false,
             working_time_tenths_hours: 1059,
             chart_max_tokens: 20_000_000,
             buckets: vec![
@@ -1744,6 +1775,7 @@ impl DashboardDataset {
             prs_delta_prev: 4,
             tokens_delta_pct: Some(9),
             billed_cost_cents: 2420,
+            cost_unreported: false,
             working_time_tenths_hours: 894,
             chart_max_tokens: 20_000_000,
             buckets: vec![
@@ -2029,29 +2061,43 @@ struct ProjectTally {
     // Costs add up in millionths of a dollar, as runs and chats keep them, and are rounded to
     // cents only once they're totalled.
     cost_micros: u64,
-    /// The part of `cost_micros` worked out from list prices: the rest was billed.
+    /// The part of `cost_micros` that is agents' own figures at list prices: the rest was billed.
     estimated_micros: u64,
     cost_is_estimate: bool,
+    /// Some of the runs or chat turns reported no cost for their tokens.
+    cost_unreported: bool,
     duration_ms: u64,
     /// Tokens by provider.
     providers: BTreeMap<String, u64>,
 }
 
+/// What one run or chat turn used, as the Dashboard adds it up.
+struct UsageAdded<'a> {
+    provider: &'a str,
+    tokens: u64,
+    cost_micros: u64,
+    estimated_micros: u64,
+    cost_is_estimate: bool,
+    cost_unreported: bool,
+}
+
 impl ProjectTally {
-    fn add_usage(
-        &mut self,
-        provider: &str,
-        tokens: u64,
-        cost_micros: u64,
-        estimated_micros: u64,
-        cost_is_estimate: bool,
-    ) {
+    fn add_usage(&mut self, used: UsageAdded<'_>) {
+        let UsageAdded {
+            provider,
+            tokens,
+            cost_micros,
+            estimated_micros,
+            cost_is_estimate,
+            cost_unreported,
+        } = used;
         self.tokens = self.tokens.saturating_add(tokens);
         self.cost_micros = self.cost_micros.saturating_add(cost_micros);
         self.estimated_micros = self
             .estimated_micros
             .saturating_add(estimated_micros.min(cost_micros));
         self.cost_is_estimate |= cost_is_estimate;
+        self.cost_unreported |= cost_unreported;
         let used = self.providers.entry(provider.to_owned()).or_insert(0);
         *used = used.saturating_add(tokens);
     }
@@ -2123,13 +2169,14 @@ impl PeriodTally {
             RunExecutionState::Failed | RunExecutionState::Stopped => project.failed += 1,
             _ => {}
         }
-        project.add_usage(
+        project.add_usage(UsageAdded {
             provider,
-            run.total_tokens,
-            run.total_cost_micros,
-            run.estimated_cost_micros,
-            run.cost_is_estimate,
-        );
+            tokens: run.total_tokens,
+            cost_micros: run.total_cost_micros,
+            estimated_micros: run.estimated_cost_micros,
+            cost_is_estimate: run.cost_is_estimate,
+            cost_unreported: run.cost_unreported,
+        });
         project.duration_ms = project.duration_ms.saturating_add(run.duration_ms);
         self.add_tokens(bucket, &run.project_name, run.total_tokens);
         self.runs.push(HighTokenRun {
@@ -2155,13 +2202,14 @@ impl PeriodTally {
         self.projects
             .entry(turn.project_name.clone())
             .or_default()
-            .add_usage(
-                &turn.provider.label(),
-                turn.tokens,
-                turn.cost_micros,
+            .add_usage(UsageAdded {
+                provider: &turn.provider.label(),
+                tokens: turn.tokens,
+                cost_micros: turn.cost_micros,
                 estimated_micros,
-                turn.cost_is_estimate,
-            );
+                cost_is_estimate: turn.cost_is_estimate,
+                cost_unreported: turn.cost_unreported,
+            });
         self.add_tokens(bucket, &turn.project_name, turn.tokens);
         let chat = self
             .chats
@@ -2229,6 +2277,7 @@ impl PeriodTally {
         let mut providers: BTreeMap<String, u64> = BTreeMap::new();
         let (mut tokens, mut cost_micros, mut estimated_micros, mut duration_ms) =
             (0u64, 0u64, 0u64, 0u64);
+        let cost_unreported = projects.values().any(|project| project.cost_unreported);
         for project in projects.values() {
             for (name, used) in &project.providers {
                 let total = providers.entry(name.clone()).or_insert(0);
@@ -2261,6 +2310,7 @@ impl PeriodTally {
             .map(|(name, tally)| {
                 let usage = ProjectUsage {
                     billed_cost_micros: tally.cost_micros.saturating_sub(tally.estimated_micros),
+                    cost_unreported: tally.cost_unreported,
                     duration_ms: tally.duration_ms,
                     providers: tally.providers,
                 };
@@ -2287,6 +2337,7 @@ impl PeriodTally {
             prs_delta_prev: 0,
             tokens_delta_pct,
             billed_cost_cents: micros_to_cents(cost_micros.saturating_sub(estimated_micros)),
+            cost_unreported,
             working_time_tenths_hours: tenths_of_hours(duration_ms),
             chart_max_tokens: 0,
             buckets,
@@ -2455,6 +2506,7 @@ mod tests {
             total_cost_micros: cost_micros,
             estimated_cost_micros: 0,
             cost_is_estimate: false,
+            cost_unreported: false,
             duration_ms: 120_000,
             summary: "Done".to_owned(),
             started_at,
@@ -2481,6 +2533,7 @@ mod tests {
             cost_is_estimate: false,
             recorded_at,
             deleted: false,
+            cost_unreported: false,
         }
     }
 
@@ -2518,7 +2571,8 @@ mod tests {
 
     #[test]
     fn estimated_costs_are_marked_and_left_out_of_what_was_billed() {
-        // A run with a billed Claude step (10 cents) and an estimated Codex step (30 cents).
+        // A run with a billed Claude step (10 cents) and a step of Claude on a subscription, whose
+        // cost is Claude's own figure at API rates (30 cents).
         let estimated = WorkflowRunSummary {
             cost_is_estimate: true,
             estimated_cost_micros: 300_000,
@@ -2546,10 +2600,8 @@ mod tests {
 
         assert_eq!(snap.est_cost_cents, 92);
         assert_eq!(snap.billed_cost_cents, 92 - 30 - 12);
-        assert_eq!(
-            snap.provider_footnote,
-            "Billed leaves out costs worked out from list prices, which are marked ~."
-        );
+        assert_eq!(snap.provider_footnote, BILLED_NOTE);
+        assert!(!snap.cost_unreported);
         let rows: Vec<(&str, u64, bool)> = snap
             .project_rows
             .iter()
@@ -2575,6 +2627,50 @@ mod tests {
                 ("Fix issue #1", false)
             ]
         );
+    }
+
+    /// Bruk keeps no price list: a run or chat whose agent reported only tokens adds them and no
+    /// cost, and the Dashboard says its costs cover only the runs and chats that reported one.
+    #[test]
+    fn costs_that_cover_only_what_reported_one_say_so() {
+        // A Claude run that reported its cost, and a Codex chat that reported only its tokens.
+        let claude = run("api", noon(12, 1), 10_000, 400_000);
+        let codex = ChatUsageRecord {
+            cost_unreported: true,
+            ..turn(
+                "a",
+                "web",
+                AgentProviderId::from_static("codex"),
+                20_000,
+                0,
+                noon(12, 2),
+            )
+        };
+        let dataset =
+            DashboardDataset::from_usage_at(std::slice::from_ref(&claude), &[codex], &now());
+        let snap = dataset.snapshot(&DashboardQuery::default(), &[]);
+        assert_eq!(snap.total_tokens, 30_000);
+        assert_eq!((snap.est_cost_cents, snap.billed_cost_cents), (40, 40));
+        assert!(snap.cost_unreported);
+        assert_eq!(
+            snap.provider_footnote,
+            format!("{BILLED_NOTE} {COVERAGE_NOTE}")
+        );
+        // Filtered to the project whose run reported its cost, the note isn't needed.
+        assert!(!filtered(&dataset, "api").cost_unreported);
+        assert!(filtered(&dataset, "web").cost_unreported);
+
+        // A Codex run, the same.
+        let codex_run = WorkflowRunSummary {
+            provider: "Codex".to_owned(),
+            total_cost_micros: 0,
+            cost_unreported: true,
+            ..run("api", noon(12, 1), 20_000, 0)
+        };
+        let dataset = DashboardDataset::from_usage_at(&[claude, codex_run], &[], &now());
+        let snap = dataset.snapshot(&DashboardQuery::default(), &[]);
+        assert_eq!((snap.total_tokens, snap.est_cost_cents), (30_000, 40));
+        assert!(snap.cost_unreported);
     }
 
     #[test]
@@ -2937,14 +3033,15 @@ mod tests {
 
     #[test]
     fn a_filtered_view_counts_the_projects_own_cost_time_and_providers() {
-        // api's Claude run was billed; web's Codex chat was priced from the list.
+        // api's Claude run was billed; web's chat is Claude on a subscription, whose cost is
+        // Claude's own figure at API rates.
         let runs = [run("api", noon(12, 1), 10_000, 400_000)];
         let turns = [ChatUsageRecord {
             cost_is_estimate: true,
             ..turn(
                 "a",
                 "web",
-                AgentProviderId::from_static("codex"),
+                AgentProviderId::from_static("claude"),
                 30_000,
                 900_000,
                 noon(12, 2),
@@ -2965,7 +3062,7 @@ mod tests {
         let web = filtered(&dataset, "web");
         assert_eq!(web.billed_cost_cents, 0);
         assert_eq!(web.working_time_tenths_hours, 0);
-        assert_eq!(providers(&web), vec![("Codex".to_owned(), 30_000)]);
+        assert_eq!(providers(&web), vec![("Claude".to_owned(), 30_000)]);
 
         let api = filtered(&dataset, "api");
         assert_eq!(api.billed_cost_cents, 40);

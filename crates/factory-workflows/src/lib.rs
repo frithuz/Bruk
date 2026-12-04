@@ -49,8 +49,8 @@ pub use workflow_editor::{
     ValidationReport, WorkflowEditorDocument, inputs_summary,
 };
 pub use workflow_run::{
-    AttemptBanner, BudgetGuardState, DiffFileChange, DiffLine, DiffLineKind, RunDetailTab,
-    RunExecutionState, RunStepDetail, RunStepStatus, StepAgentInfo, StepGitInfo, StepIoBinding,
+    AttemptBanner, DiffFileChange, DiffLine, DiffLineKind, RunDetailTab, RunExecutionState,
+    RunStepDetail, RunStepStatus, RunUsage, StepAgentInfo, StepGitInfo, StepIoBinding,
     StepOutputChip, StepProgressInfo, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
     ToolStatusTone, WorkflowRunError, WorkflowRunViewData,
 };

@@ -118,5 +118,5 @@ Claude can be steered: a message sent while it replies reaches the running turn.
 Each turn's cost is the change in Claude's running total, kept per session so a reopened session's
 first turn counts too. What Claude spends after a chat's reply, from its own work once the reply is
 over (a background command finishing, say), counts toward that reply when it comes before the
-reply's session closes. It's shown as an estimate unless the login is an Anthropic Console one or an
-API key (see [Costs and budgets](../costs/README.md)).
+reply's session closes. It's Claude's own figure at API rates, marked `~`, unless the login is an
+Anthropic Console one or an API key (see [Costs](../costs/README.md)).

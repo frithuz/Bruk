@@ -40,8 +40,7 @@ use factory_secrets::{
 use factory_types::{
     AgentProviderId, ChildCommand, ChildError, ChildOutput, DiffFileChange, ExitField,
     ExitOperator, IssueSourceAuthMode, LoopExhaustedAction, LoopRepeatMode, ProjectId,
-    ProjectSandboxMode, ProviderLabel, SubagentEnd, SubagentStatus, cents_to_micros,
-    format_cost_micros, format_dollars_cents,
+    ProjectSandboxMode, ProviderLabel, SubagentEnd, SubagentStatus,
 };
 use factory_workflows::{
     definitions::{
@@ -59,9 +58,9 @@ use factory_workflows::{
         default_step_runtime_dir,
     },
     workflow_run::{
-        BudgetGuardState, RunExecutionState, RunStepDetail, RunStepStatus, StepAgentInfo,
-        StepGitInfo, StepOutputChip, StepProgressInfo, StepTranscriptEntry, TerminalBadgeTone,
-        TerminalLine, ToolStatusTone, WorkflowRunViewData,
+        RunExecutionState, RunStepDetail, RunStepStatus, RunUsage, StepAgentInfo, StepGitInfo,
+        StepOutputChip, StepProgressInfo, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
+        ToolStatusTone, WorkflowRunViewData,
     },
     workflows_overview::module_step_actor,
 };
@@ -341,14 +340,6 @@ pub struct WorkflowRunRequest {
     /// `SSH_AUTH_SOCK` for pushing the run's branch (Preferences › Advanced), when configured.
     pub ssh_auth_sock: Option<String>,
     pub runtime_root: Option<PathBuf>,
-    /// The project's per-run budget. Once an agent step, or a module step that reports a cost,
-    /// brings the run's cost to it, the run waits at a budget gate when `pause_on_budget_limit`
-    /// says so. `0` is no budget.
-    pub budget_limit_cents: u64,
-    /// Whether the run waits for approval once its cost reaches `budget_limit_cents`: the
-    /// project's "Pause run when per-run budget reaches 100%". The run's Budget Guard can change
-    /// it for the run through [`RunControlHandle::set_budget_pause`].
-    pub pause_on_budget_limit: bool,
     /// The module host that runs every agent step.
     pub agent_modules: AgentModules,
     /// How workspace-write steps answer network requests and sandbox escapes: the project's
@@ -419,9 +410,6 @@ struct ControlShared {
     gate: Mutex<GateSlot>,
     gate_cv: Condvar,
     steering_queue: Mutex<Vec<String>>,
-    /// Whether the run waits at its budget, when the run's Budget Guard has said so; `None`
-    /// leaves it to the run's request (`WorkflowRunRequest::pause_on_budget_limit`).
-    budget_pause: Mutex<Option<bool>>,
 }
 
 /// Thread-safe handle used by the UI or tests to stop, steer, or unblock approval gates.
@@ -446,7 +434,6 @@ impl RunControlHandle {
                 gate: Mutex::new(GateSlot::default()),
                 gate_cv: Condvar::new(),
                 steering_queue: Mutex::new(Vec::new()),
-                budget_pause: Mutex::new(None),
             }),
         }
     }
@@ -506,27 +493,6 @@ impl RunControlHandle {
                 .expect("steering mutex poisoned");
             q.push(trimmed.to_owned());
         }
-    }
-
-    /// Turns waiting at the run's budget on or off for this run, whatever the project's setting
-    /// it started with. The run looks at it after each agent step and each module step that
-    /// reports a cost, so a run already over its budget stops at the next one once it's turned on.
-    pub fn set_budget_pause(&self, pause: bool) {
-        *self
-            .shared
-            .budget_pause
-            .lock()
-            .expect("budget pause mutex poisoned") = Some(pause);
-    }
-
-    /// Whether the run waits at its budget: what [`Self::set_budget_pause`] last said, or
-    /// `requested` (the project's setting) when it hasn't been called.
-    fn budget_pause_or(&self, requested: bool) -> bool {
-        self.shared
-            .budget_pause
-            .lock()
-            .expect("budget pause mutex poisoned")
-            .unwrap_or(requested)
     }
 
     fn drain_steering(&self) -> Vec<String> {
@@ -763,10 +729,13 @@ pub enum RunnerEvent {
         duration_ms: u64,
         output_preview: String,
         tokens_used: u64,
-        /// What the step cost, in millionths of a dollar.
+        /// What the step's agent or service reported it cost, in millionths of a dollar.
         cost_micros: u64,
-        /// `cost_micros` was worked out from list prices rather than billed.
+        /// `cost_micros` is an agent's own figure at list prices rather than billed.
         cost_is_estimate: bool,
+        /// The step, or one of its subagents, used tokens without reporting a cost, so
+        /// `cost_micros` covers only the rest.
+        cost_unreported: bool,
     },
     DiffUpdated {
         diffs: Vec<DiffFileChange>,
@@ -779,30 +748,6 @@ pub enum RunnerEvent {
         branch_name: String,
         base_branch: String,
         diff_summary: Vec<ReviewFileStat>,
-    },
-    /// The step `step_index` (an agent step, or a module step that reported a cost) brought the
-    /// run's cost to its per-run budget, and the run waits for the user before it goes on:
-    /// [`RunControlHandle::resolve_gate`] with `gate_id` and `GateDecision::Approve` lets it
-    /// carry on without asking again, and anything else stops it.
-    BudgetReached {
-        gate_id: String,
-        step_index: usize,
-        step_title: String,
-        /// What the run has spent, in millionths of a dollar.
-        spent_micros: u64,
-        limit_cents: u64,
-        /// Some of `spent_micros` was worked out from list prices rather than billed.
-        cost_is_estimate: bool,
-        branch_name: String,
-        base_branch: String,
-        diff_summary: Vec<ReviewFileStat>,
-    },
-    /// The run no longer waits at its budget: it carries on (`approved`) or stops. The step
-    /// that brought it there shows how it finished (`status`) again.
-    BudgetDecided {
-        step_index: usize,
-        status: RunStepStatus,
-        approved: bool,
     },
     /// The run stopped before a step, as a step it could still reach uses an agent or model that
     /// can't be reached, or at an agent step that went quiet for the project's step timeout or
@@ -820,12 +765,16 @@ pub enum RunnerEvent {
         status: RunExecutionState,
         total_duration_ms: u64,
         total_tokens: u64,
-        /// What the run cost, in millionths of a dollar.
+        /// What the run's steps reported it cost, in millionths of a dollar.
         total_cost_micros: u64,
-        /// Some of `total_cost_micros` was worked out from list prices rather than billed.
+        /// Some of `total_cost_micros` is an agent's own figure at list prices rather than
+        /// billed.
         cost_is_estimate: bool,
-        /// How much of `total_cost_micros` was worked out from list prices.
+        /// How much of `total_cost_micros` is such an estimate.
         estimated_cost_micros: u64,
+        /// Some of the run's steps used tokens without reporting a cost, so
+        /// `total_cost_micros` covers only the others.
+        cost_unreported: bool,
         summary: String,
         error: Option<String>,
     },
@@ -1006,8 +955,7 @@ pub fn execute_workflow_blocking(
         total_cost_micros: resume.as_ref().map_or(0, |r| r.total_cost_micros),
         cost_is_estimate: resume.as_ref().is_some_and(|r| r.cost_is_estimate),
         estimated_cost_micros: resume.as_ref().map_or(0, |r| r.estimated_cost_micros),
-        went_past_budget: resume.as_ref().is_some_and(|r| r.went_past_budget),
-        retried_step: resume.as_ref().and_then(|r| r.held_at_step),
+        cost_unreported: resume.as_ref().is_some_and(|r| r.cost_unreported),
         pending_settings: resume.as_ref().and_then(|r| r.pending_settings.clone()),
         secrets_cache: RunSecretsCache::new(),
         redactor: SecretRedactor::empty(),
@@ -1036,6 +984,7 @@ pub fn execute_workflow_blocking(
     let total_cost_micros = state.total_cost_micros;
     let cost_is_estimate = state.cost_is_estimate;
     let estimated_cost_micros = state.estimated_cost_micros;
+    let cost_unreported = state.cost_unreported;
 
     let earlier_ms = resume.as_ref().map_or(0, |r| r.elapsed_ms);
     let total_duration_ms = earlier_ms + started_at.elapsed().as_millis() as u64;
@@ -1129,7 +1078,7 @@ pub fn execute_workflow_blocking(
             total_cost_micros,
             cost_is_estimate,
             estimated_cost_micros,
-            went_past_budget: state.went_past_budget,
+            cost_unreported,
             elapsed_ms: total_duration_ms,
             held_at_step,
             pending_settings: state.pending_settings.clone(),
@@ -1157,6 +1106,7 @@ pub fn execute_workflow_blocking(
         total_cost_micros,
         cost_is_estimate,
         estimated_cost_micros,
+        cost_unreported,
         summary: summary.clone(),
         error: error.clone(),
     });
@@ -1252,6 +1202,7 @@ fn finish_held_before_start(
         total_cost_micros: 0,
         cost_is_estimate: false,
         estimated_cost_micros: 0,
+        cost_unreported: false,
         summary: summary.clone(),
         error: None,
     });
@@ -1344,18 +1295,16 @@ struct ExecutionCursor<'a> {
     diff_base: RunDiffBase,
     next_step_index: usize,
     total_tokens: u64,
-    /// What the run's steps have cost so far, in millionths of a dollar, so that steps costing
-    /// a fraction of a cent each still add up.
+    /// What the run's steps have reported costing so far, in millionths of a dollar, so that
+    /// steps costing a fraction of a cent each still add up.
     total_cost_micros: u64,
-    /// Some of `total_cost_micros` was worked out from list prices rather than billed.
+    /// Some of `total_cost_micros` is an agent's own figure at list prices rather than billed.
     cost_is_estimate: bool,
-    /// How much of `total_cost_micros` was worked out from list prices.
+    /// How much of `total_cost_micros` is such an estimate.
     estimated_cost_micros: u64,
-    /// The user let the run go past its budget, so it doesn't wait there again.
-    went_past_budget: bool,
-    /// For a run going on at the step it was held at (Retry Step): how that step ended, until the
-    /// run is back at it and has checked its budget (BRUK-128).
-    retried_step: Option<RunStepStatus>,
+    /// Some of the run's steps used tokens without reporting a cost: Bruk keeps no price list,
+    /// so `total_cost_micros` covers only the steps that reported one.
+    cost_unreported: bool,
     /// What an agent step changed in the agents' settings that nobody has kept or put back yet
     /// (BRUK-154): the run stops before its next agent step while there is one.
     pending_settings: Option<StepSettingsChange>,
@@ -1698,13 +1647,6 @@ fn execute_node(
                 &format!("the step '{}'", node.name()),
             ));
         }
-        // The step a run was held at counted what it used, but nothing checked the budget then,
-        // so a run that has reached its budget waits there before Retry Step runs the step again
-        // (BRUK-128).
-        if let Some(status) = cursor.retried_step.take() {
-            let step_index = cursor.next_step_index;
-            wait_at_budget(cursor, node.name(), step_index, status)?;
-        }
         cursor.hold_before_step(node)?;
         cursor.hold_for_settings(node)?;
     }
@@ -1808,7 +1750,7 @@ fn execute_agent_step(
             sandbox: None,
         },
     )?;
-    let capture = agent_module::execute_module_step(
+    agent_module::execute_module_step(
         cursor,
         step,
         ctx,
@@ -1819,114 +1761,7 @@ fn execute_agent_step(
         started,
         attempt,
         max_attempts,
-    )?;
-    // A finished agent step knows what it cost, so this is where the budget is checked (module
-    // steps that report a cost check it as they finish too).
-    let status = if capture.exit_code == 0 {
-        RunStepStatus::Done
-    } else {
-        RunStepStatus::Failed
-    };
-    wait_at_budget(cursor, &step.name, step_index, status)?;
-    Ok(capture)
-}
-
-/// "Budget reached ($5.12 of $5.00)", with a `~` on a total that's partly an estimate.
-///
-/// `spent_micros` is what the run has spent, in millionths of a dollar.
-pub fn budget_reached_title(spent_micros: u64, limit_cents: u64, cost_is_estimate: bool) -> String {
-    format!(
-        "Budget reached ({} of {})",
-        format_cost_micros(spent_micros, cost_is_estimate),
-        format_dollars_cents(limit_cents)
     )
-}
-
-/// After an agent step, or a module step that reported a cost, and before Retry Step runs a step
-/// the run was held at again: once the run's cost has reached its budget, waits for the user when
-/// the run is to wait there (the project's setting, or what the run's Budget Guard changed it to)
-/// and the user hasn't let it go past its budget already. Approve carries on, and the run doesn't
-/// ask again; anything else stops the run. `step_status` is how the step finished.
-fn wait_at_budget(
-    cursor: &mut ExecutionCursor<'_>,
-    step_title: &str,
-    step_index: usize,
-    step_status: RunStepStatus,
-) -> Result<(), RunnerError> {
-    let limit_cents = cursor.request.budget_limit_cents;
-    let spent_micros = cursor.total_cost_micros;
-    if cursor.went_past_budget
-        || limit_cents == 0
-        || spent_micros < cents_to_micros(limit_cents)
-        || !cursor
-            .control
-            .budget_pause_or(cursor.request.pause_on_budget_limit)
-    {
-        return Ok(());
-    }
-    let title = budget_reached_title(spent_micros, limit_cents, cursor.cost_is_estimate);
-    let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
-        step_index,
-        entry: StepTranscriptEntry::Notice {
-            message: format!("{title}. The run waits for your approval before it goes on."),
-        },
-    });
-
-    let (_, diff_summary) = gate_diffs(cursor);
-    let gate_id = format!("budget-{}-{step_index}", cursor.request.run_id);
-    // Open the gate before announcing it: listeners may resolve it as soon as they hear of it.
-    cursor.control.open_gate(&gate_id);
-    let _ = cursor.tx.send(RunnerEvent::BudgetReached {
-        gate_id: gate_id.clone(),
-        step_index,
-        step_title: step_title.to_owned(),
-        spent_micros,
-        limit_cents,
-        cost_is_estimate: cursor.cost_is_estimate,
-        branch_name: cursor.branch_name.to_owned(),
-        base_branch: cursor.request.default_branch.clone(),
-        diff_summary,
-    });
-    // As at an approval gate, no decrypted secret waits in memory for the user.
-    cursor.secrets_cache.clear_and_zeroize();
-    log::info!(
-        "workflow.budget.reached run_id={} gate_id={gate_id} spent_micros={spent_micros} limit_cents={limit_cents} estimate={}",
-        cursor.request.run_id,
-        cursor.cost_is_estimate,
-    );
-
-    let waited = Instant::now();
-    let decision = cursor.control.wait_for_gate();
-    let approved = matches!(decision, GateDecision::Approve { .. }) && !cursor.control.is_stopped();
-    log::info!(
-        "workflow.budget.decided run_id={} gate_id={gate_id} approved={approved} wait_ms={}",
-        cursor.request.run_id,
-        waited.elapsed().as_millis(),
-    );
-    let entry = match decision {
-        GateDecision::Approve { note } if approved => StepTranscriptEntry::UserSteering {
-            message: match note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-                Some(note) => format!("Approved going past the budget: {note}"),
-                None => "Approved going past the budget.".to_owned(),
-            },
-        },
-        _ => StepTranscriptEntry::Notice {
-            message: "The run stopped at its budget.".to_owned(),
-        },
-    };
-    let _ = cursor
-        .tx
-        .send(RunnerEvent::TranscriptAppended { step_index, entry });
-    let _ = cursor.tx.send(RunnerEvent::BudgetDecided {
-        step_index,
-        status: step_status,
-        approved,
-    });
-    if !approved {
-        return Err(RunnerError::Stopped);
-    }
-    cursor.went_past_budget = true;
-    Ok(())
 }
 
 /// What the run has changed so far, redacted: the files' diffs, and their summary for a gate's
@@ -2066,6 +1901,7 @@ fn begin_agent_step(
             tokens_used: 0,
             cost_micros: 0,
             cost_is_estimate: false,
+            cost_unreported: false,
         });
         return Err(RunnerError::Secret(format!(
             "step '{}' cannot run due to secret failure: {summary}",
@@ -2085,6 +1921,7 @@ fn begin_agent_step(
             tokens_used: 0,
             cost_micros: 0,
             cost_is_estimate: false,
+            cost_unreported: false,
         });
         return Err(RunnerError::Mcp(format!(
             "step '{}' can't run without its MCP servers: {summary}",
@@ -2215,6 +2052,7 @@ fn execute_shell_step(
                     tokens_used: 0,
                     cost_micros: 0,
                     cost_is_estimate: false,
+                    cost_unreported: false,
                 });
                 return Err(RunnerError::Secret(format!(
                     "shell step '{}' cannot run due to secret failure: {summary}",
@@ -2346,6 +2184,7 @@ fn execute_shell_step(
         tokens_used: 0,
         cost_micros: 0,
         cost_is_estimate: false,
+        cost_unreported: false,
     });
     log::info!(
         "workflow.step.shell_finished run_id={} step_index={} step={:?} status={step_status:?} exit_code={exit_code} duration_ms={duration_ms}",
@@ -2463,6 +2302,7 @@ fn execute_approval_gate(
                 tokens_used: 0,
                 cost_micros: 0,
                 cost_is_estimate: false,
+                cost_unreported: false,
             });
             Ok(StepOutputCapture {
                 exit_code: 0,
@@ -2484,6 +2324,7 @@ fn execute_approval_gate(
                 tokens_used: 0,
                 cost_micros: 0,
                 cost_is_estimate: false,
+                cost_unreported: false,
             });
             Err(RunnerError::Process(reason.to_owned()))
         }
@@ -2497,6 +2338,7 @@ fn execute_approval_gate(
                 tokens_used: 0,
                 cost_micros: 0,
                 cost_is_estimate: false,
+                cost_unreported: false,
             });
             Err(RunnerError::Stopped)
         }
@@ -2804,6 +2646,7 @@ fn finish_issue_step(
         tokens_used: 0,
         cost_micros: 0,
         cost_is_estimate: false,
+        cost_unreported: false,
     });
     outcome
 }
@@ -2875,16 +2718,16 @@ struct ModuleStepUsage {
     /// In millionths of a dollar.
     cost_micros: u64,
     cost_is_estimate: bool,
+    /// It reported tokens but no cost.
+    cost_unreported: bool,
 }
 
-/// Counts the usage a module step reported toward the run's tokens and cost, and says in the
-/// step's transcript when its tokens have no cost Bruk can count (`module` names who didn't
-/// say).
+/// Counts the usage a module step reported toward the run's tokens and cost. Tokens it reported
+/// no cost for count with none: Bruk keeps no price list, so the run's cost then covers only the
+/// steps that reported one.
 fn count_module_step_usage(
     cursor: &mut ExecutionCursor<'_>,
-    step_index: usize,
     usage: Option<&UsageReport>,
-    module: &str,
 ) -> ModuleStepUsage {
     let Some(usage) = usage else {
         return ModuleStepUsage::default();
@@ -2898,25 +2741,20 @@ fn count_module_step_usage(
     if cost_is_estimate {
         cursor.estimated_cost_micros = cursor.estimated_cost_micros.saturating_add(cost_micros);
     }
-    if tokens > 0 && usage.cost_micros.is_none() {
-        let _ = cursor.tx.send(RunnerEvent::TranscriptAppended {
-            step_index,
-            entry: StepTranscriptEntry::Notice {
-                message: agent_module::uncounted_cost_notice(module, usage.model.as_deref()),
-            },
-        });
-    }
+    let cost_unreported = tokens > 0 && usage.cost_micros.is_none();
+    cursor.cost_unreported |= cost_unreported;
     ModuleStepUsage {
         tokens,
         cost_micros,
         cost_is_estimate,
+        cost_unreported,
     }
 }
 
 /// Runs a step of a type a module contributes (`step.type`) through the module host, which
 /// prepares and checks its inputs and removes the run's secrets from what it reports; its
 /// summary and outputs become `steps.<id>.*` for the steps after it, and the usage it reports
-/// counts toward the run's tokens, cost and budget.
+/// counts toward the run's tokens and cost.
 fn execute_module_step(
     cursor: &mut ExecutionCursor<'_>,
     step: &ModuleStepDef,
@@ -2952,6 +2790,7 @@ fn execute_module_step(
             tokens_used: 0,
             cost_micros: 0,
             cost_is_estimate: false,
+            cost_unreported: false,
         });
         RunnerError::ModuleStep(format!("step '{}' failed: {message}", step.name))
     };
@@ -3079,6 +2918,7 @@ fn execute_module_step(
                 tokens_used: 0,
                 cost_micros: 0,
                 cost_is_estimate: false,
+                cost_unreported: false,
             });
             return Err(RunnerError::Stopped);
         }
@@ -3110,10 +2950,7 @@ fn execute_module_step(
         succeeded,
         lines,
     );
-    let module_name = step_type
-        .as_ref()
-        .map_or_else(|| uses.clone(), |info| info.module_name.clone());
-    let used = count_module_step_usage(cursor, step_index, outcome.usage.as_ref(), &module_name);
+    let used = count_module_step_usage(cursor, outcome.usage.as_ref());
     record_step_outputs(ctx, &step.id, exit_code, &summary, "", &summary);
     for (name, value) in &outcome.outputs {
         ctx.step_outputs
@@ -3136,15 +2973,17 @@ fn execute_module_step(
         tokens_used: used.tokens,
         cost_micros: used.cost_micros,
         cost_is_estimate: used.cost_is_estimate,
+        cost_unreported: used.cost_unreported,
     });
     log::info!(
-        "workflow.step.module_finished run_id={} step_index={step_index} step={:?} uses={uses} status={status:?} outputs={} duration_ms={duration_ms} tokens={} cost_micros={} estimate={}",
+        "workflow.step.module_finished run_id={} step_index={step_index} step={:?} uses={uses} status={status:?} outputs={} duration_ms={duration_ms} tokens={} cost_micros={} estimate={} cost_unreported={}",
         cursor.request.run_id,
         step.name,
         outcome.outputs.len(),
         used.tokens,
         used.cost_micros,
         used.cost_is_estimate,
+        used.cost_unreported,
     );
     if cursor.control.is_stopped() {
         return Err(RunnerError::Stopped);
@@ -3155,11 +2994,6 @@ fn execute_module_step(
             "step '{}' failed: {summary}",
             step.name
         )));
-    }
-    // A step that cost something may have brought the run to its budget; one that didn't
-    // (posting to a channel, say) leaves the budget to the next step that does.
-    if used.cost_micros > 0 {
-        wait_at_budget(cursor, &step.name, step_index, status)?;
     }
     Ok(StepOutputCapture {
         exit_code,
@@ -3354,6 +3188,7 @@ fn execute_open_pr(
             tokens_used: 0,
             cost_micros: 0,
             cost_is_estimate: false,
+            cost_unreported: false,
         });
         return Err(RunnerError::Stopped);
     }
@@ -3369,6 +3204,7 @@ fn execute_open_pr(
                 tokens_used: 0,
                 cost_micros: 0,
                 cost_is_estimate: false,
+                cost_unreported: false,
             });
             Ok(StepOutputCapture {
                 stdout: url.clone(),
@@ -3385,6 +3221,7 @@ fn execute_open_pr(
                 tokens_used: 0,
                 cost_micros: 0,
                 cost_is_estimate: false,
+                cost_unreported: false,
             });
             Err(err)
         }
@@ -4107,9 +3944,6 @@ fn find_composite_cycle(
 /// The step callout shown while the step's agent waits for a permission answer.
 const PERMISSION_CALLOUT: &str = "Waiting for your answer";
 
-/// The callout of the step that brought the run to its budget, while the run waits there.
-const BUDGET_CALLOUT: &str = "Budget reached";
-
 /// The callout of the step a run is at while its loop waits before the next attempt (BRUK-144).
 const LOOP_WAIT_CALLOUT: &str = "Waiting between attempts";
 
@@ -4139,11 +3973,7 @@ fn end_loop_wait(view: &mut WorkflowRunViewData) {
 }
 
 /// Applies a [`RunnerEvent`] directly onto a [`WorkflowRunViewData`] model for live UI rendering.
-pub fn apply_runner_event_to_view_data(
-    view: &mut WorkflowRunViewData,
-    event: &RunnerEvent,
-    budget_limit_cents: u64,
-) {
+pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &RunnerEvent) {
     match event {
         RunnerEvent::RunStarted {
             run_number,
@@ -4162,15 +3992,7 @@ pub fn apply_runner_event_to_view_data(
                 .unwrap_or("worktree")
                 .to_owned();
             view.subtitle = format!("Running on {branch_name}");
-            // Whether the run waits at its budget stays as the view has it: the project's
-            // setting when the run's view was made, or what its Budget Guard changed it to.
-            view.budget_guard = BudgetGuardState {
-                spent_micros: 0,
-                limit_cents: budget_limit_cents,
-                pause_when_reached: view.budget_guard.pause_when_reached,
-                cost_is_estimate: false,
-                estimated_micros: 0,
-            };
+            view.usage = RunUsage::default();
             view.steps = steps
                 .iter()
                 .enumerate()
@@ -4343,6 +4165,7 @@ pub fn apply_runner_event_to_view_data(
             tokens_used,
             cost_micros,
             cost_is_estimate,
+            cost_unreported,
         } => {
             if let Some(step) = view.steps.get_mut(*step_index) {
                 step.status = *status;
@@ -4364,12 +4187,14 @@ pub fn apply_runner_event_to_view_data(
                     });
                 }
             }
-            let guard = &mut view.budget_guard;
-            guard.spent_micros = guard.spent_micros.saturating_add(*cost_micros);
-            guard.cost_is_estimate |= *cost_is_estimate;
+            let usage = &mut view.usage;
+            usage.tokens = usage.tokens.saturating_add(*tokens_used);
+            usage.spent_micros = usage.spent_micros.saturating_add(*cost_micros);
+            usage.cost_is_estimate |= *cost_is_estimate;
             if *cost_is_estimate {
-                guard.estimated_micros = guard.estimated_micros.saturating_add(*cost_micros);
+                usage.estimated_micros = usage.estimated_micros.saturating_add(*cost_micros);
             }
+            usage.cost_unreported |= *cost_unreported;
         }
         // The transcript entry sent alongside it carries the problem into the view.
         RunnerEvent::McpProblem { .. }
@@ -4439,45 +4264,6 @@ pub fn apply_runner_event_to_view_data(
                 step.next_callout = Some(("Review required".to_owned(), prompt.clone()));
             }
         }
-        RunnerEvent::BudgetReached {
-            step_index,
-            spent_micros,
-            limit_cents,
-            cost_is_estimate,
-            ..
-        } => {
-            view.execution_state = RunExecutionState::NeedsApproval;
-            if let Some(step) = view.steps.get_mut(*step_index) {
-                step.status = RunStepStatus::NeedsApproval;
-                step.next_callout = Some((
-                    BUDGET_CALLOUT.to_owned(),
-                    format!(
-                        "The run has spent {} of its {} budget. Approve to let it carry on without asking again, or stop it.",
-                        format_cost_micros(*spent_micros, *cost_is_estimate),
-                        format_dollars_cents(*limit_cents)
-                    ),
-                ));
-            }
-        }
-        RunnerEvent::BudgetDecided {
-            step_index,
-            status,
-            approved,
-        } => {
-            if *approved {
-                view.execution_state = RunExecutionState::Running;
-            }
-            if let Some(step) = view.steps.get_mut(*step_index) {
-                step.status = *status;
-                if step
-                    .next_callout
-                    .as_ref()
-                    .is_some_and(|(title, _)| title == BUDGET_CALLOUT)
-                {
-                    step.next_callout = None;
-                }
-            }
-        }
         RunnerEvent::RunHeld { report } => {
             if let Some(step) = view.steps.get_mut(report.before.index) {
                 view.active_step_index = report.before.index;
@@ -4508,18 +4294,24 @@ pub fn apply_runner_event_to_view_data(
         RunnerEvent::RunFinished {
             status,
             total_duration_ms,
+            total_tokens,
             total_cost_micros,
             cost_is_estimate,
             estimated_cost_micros,
+            cost_unreported,
             summary,
             ..
         } => {
             end_loop_wait(view);
             view.execution_state = *status;
             view.total_elapsed = format_duration_ms(*total_duration_ms);
-            view.budget_guard.spent_micros = *total_cost_micros;
-            view.budget_guard.cost_is_estimate = *cost_is_estimate;
-            view.budget_guard.estimated_micros = *estimated_cost_micros;
+            view.usage = RunUsage {
+                tokens: *total_tokens,
+                spent_micros: *total_cost_micros,
+                cost_is_estimate: *cost_is_estimate,
+                estimated_micros: *estimated_cost_micros,
+                cost_unreported: *cost_unreported,
+            };
             view.subtitle = summary.clone();
         }
     }
@@ -4592,7 +4384,7 @@ mod tests {
         use factory_types::SubagentRun;
         let mut view = WorkflowRunViewData::empty("api", "Delegate");
         let apply = |view: &mut WorkflowRunViewData, event: RunnerEvent| {
-            apply_runner_event_to_view_data(view, &event, 0);
+            apply_runner_event_to_view_data(view, &event);
         };
         apply(
             &mut view,
@@ -4679,6 +4471,7 @@ mod tests {
                 tokens_used: 1_160,
                 cost_micros: 40_000,
                 cost_is_estimate: false,
+                cost_unreported: false,
             },
         );
         let step = &view.steps[0];
@@ -4753,24 +4546,10 @@ mod tests {
     }
 
     #[test]
-    fn the_budget_title_says_what_the_run_spent_of_its_budget() {
-        assert_eq!(
-            budget_reached_title(6_120_000, 500, false),
-            "Budget reached ($6.12 of $5.00)"
-        );
-        assert_eq!(
-            budget_reached_title(5_002_000, 500, true),
-            "Budget reached (~$5.00 of $5.00)"
-        );
-    }
-
-    #[test]
-    fn a_run_starting_keeps_whether_its_budget_guard_waits_at_the_budget() {
-        // The store makes the run's view with the project's setting, and the user may have
-        // changed the checkbox before the run's first event arrives.
+    fn a_run_starting_counts_its_usage_from_nothing() {
         let mut view = WorkflowRunViewData::empty("repo", "Fix");
-        view.budget_guard.pause_when_reached = false;
-        view.budget_guard.spent_micros = 400_000;
+        view.usage.spent_micros = 400_000;
+        view.usage.cost_unreported = true;
         let started = RunnerEvent::RunStarted {
             run_id: "run-1".to_owned(),
             run_number: 1,
@@ -4779,17 +4558,8 @@ mod tests {
             is_isolated_worktree: true,
             steps: Vec::new(),
         };
-        apply_runner_event_to_view_data(&mut view, &started, 700);
-        assert_eq!(
-            view.budget_guard,
-            BudgetGuardState {
-                spent_micros: 0,
-                limit_cents: 700,
-                pause_when_reached: false,
-                cost_is_estimate: false,
-                estimated_micros: 0,
-            }
-        );
+        apply_runner_event_to_view_data(&mut view, &started);
+        assert_eq!(view.usage, RunUsage::default());
     }
 
     #[test]
@@ -4812,7 +4582,7 @@ mod tests {
                 planned("test", "shell_command"),
             ],
         };
-        apply_runner_event_to_view_data(&mut view, &started, 500);
+        apply_runner_event_to_view_data(&mut view, &started);
         let kinds: Vec<(&str, Option<StepKind>)> = view
             .steps
             .iter()
@@ -4949,8 +4719,6 @@ mod tests {
             path_env: None,
             ssh_auth_sock: None,
             runtime_root: Some(runtime_root),
-            budget_limit_cents: 500,
-            pause_on_budget_limit: true,
             agent_modules: AgentModules::none(),
             sandbox_network: SandboxNetworkPolicy::default(),
             access: RunAccess::new(),
@@ -5813,7 +5581,7 @@ mod tests {
         // Its view no longer says it waits.
         let mut view = WorkflowRunViewData::empty("repo", "Fix");
         for event in &events {
-            apply_runner_event_to_view_data(&mut view, event, 500);
+            apply_runner_event_to_view_data(&mut view, event);
         }
         assert_eq!(view.loop_wait, None);
         assert!(view.steps.iter().all(|step| step.next_callout.is_none()));
@@ -5825,7 +5593,7 @@ mod tests {
     fn the_run_view_says_a_loop_waits_until_the_wait_is_over_or_the_run_stops() {
         let mut view = WorkflowRunViewData::empty("repo", "Deploy");
         let apply = |view: &mut WorkflowRunViewData, event: RunnerEvent| {
-            apply_runner_event_to_view_data(view, &event, 0);
+            apply_runner_event_to_view_data(view, &event);
         };
         apply(
             &mut view,
@@ -5850,6 +5618,7 @@ mod tests {
                 tokens_used: 0,
                 cost_micros: 0,
                 cost_is_estimate: false,
+                cost_unreported: false,
             },
         );
 
@@ -5906,6 +5675,7 @@ mod tests {
                 total_cost_micros: 0,
                 cost_is_estimate: false,
                 estimated_cost_micros: 0,
+                cost_unreported: false,
                 summary: "Stopped 'Deploy' by operator".to_owned(),
                 error: None,
             },

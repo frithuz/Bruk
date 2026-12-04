@@ -277,14 +277,16 @@ pub struct RunResume {
     pub total_cost_micros: u64,
     pub cost_is_estimate: bool,
     pub estimated_cost_micros: u64,
-    /// The user let the run go past its budget, so it doesn't wait there again.
-    pub went_past_budget: bool,
+    /// Some of the run's steps used tokens without reporting a cost, so `total_cost_micros`
+    /// covers only the others. Records saved while Bruk had spending limits can also hold
+    /// `went_past_budget`, which is ignored.
+    #[serde(default)]
+    pub cost_unreported: bool,
     /// How long the run had run, in milliseconds.
     pub elapsed_ms: u64,
     /// For a run held at its step rather than before it (timed out, found signed out, or with its
-    /// checkout moved): how that step ended. What it used counts toward the run's budget, which
-    /// nothing checked when it was held, so going on runs the step again (Retry Step) only once
-    /// the budget lets the run go on (BRUK-128).
+    /// checkout moved): how that step ended, so going on runs the step again (Retry Step). What
+    /// it used already counts toward the run's tokens and cost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_at_step: Option<RunStepStatus>,
     /// What an agent step changed in the agents' settings that nobody has kept or put back yet
@@ -479,7 +481,7 @@ nodes:
                 total_cost_micros: 5_000,
                 cost_is_estimate: true,
                 estimated_cost_micros: 5_000,
-                went_past_budget: false,
+                cost_unreported: true,
                 elapsed_ms: 900,
                 held_at_step: Some(RunStepStatus::TimedOut),
                 pending_settings: Some(StepSettingsChange {
@@ -546,6 +548,16 @@ nodes:
                 .held_at_step,
             None
         );
+        // And one saved while Bruk had spending limits, with whether the run went past its
+        // budget, which is ignored, and from before costs that went unreported were kept.
+        let mut older: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        let resume = older["resume"].as_object_mut().unwrap();
+        resume.remove("cost_unreported");
+        resume.insert("went_past_budget".to_owned(), serde_json::json!(true));
+        let older = serde_json::from_value::<HeldRunRecord>(older).unwrap();
+        let resume = older.resume.unwrap();
+        assert!(!resume.cost_unreported);
+        assert_eq!(resume.total_cost_micros, 5_000);
         // Where the workflow's file is isn't saved with it.
         let mut expected = record;
         expected.workflow.origin = read.workflow.origin.clone();

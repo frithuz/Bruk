@@ -322,10 +322,14 @@ impl UsageCount {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ChatUsageDelta {
     pub tokens: u64,
+    /// What the agent reported the tokens cost, in millionths of a dollar.
     pub cost_micros: u64,
-    /// `cost_micros` was worked out from list prices rather than billed (an agent module said so,
-    /// as Claude's does on a subscription).
+    /// `cost_micros` is the agent's own figure at list prices rather than what was billed (an
+    /// agent module said so, as Claude's does on a subscription).
     pub cost_is_estimate: bool,
+    /// Some of the tokens came without a cost from their agent (Codex reports none), so
+    /// `cost_micros` covers only the rest: Bruk keeps no price list to fill it in.
+    pub cost_unreported: bool,
 }
 
 impl ChatUsageDelta {
@@ -333,12 +337,14 @@ impl ChatUsageDelta {
         self.tokens == 0 && self.cost_micros == 0
     }
 
-    /// Both together: tokens and costs added up, an estimate if either cost is one.
+    /// Both together: tokens and costs added up, an estimate if either cost is one, and covering
+    /// only some of the tokens if either does.
     pub fn plus(self, other: Self) -> Self {
         Self {
             tokens: self.tokens.saturating_add(other.tokens),
             cost_micros: self.cost_micros.saturating_add(other.cost_micros),
             cost_is_estimate: self.cost_is_estimate || other.cost_is_estimate,
+            cost_unreported: self.cost_unreported || other.cost_unreported,
         }
     }
 }
@@ -526,12 +532,16 @@ pub struct ChatSession {
     /// Every token the chat's turns used (input, cache reads and writes, output).
     #[serde(default)]
     pub total_tokens: u64,
-    /// What the chat's turns cost, in millionths of a dollar.
+    /// What the chat's agents reported its turns cost, in millionths of a dollar.
     #[serde(default)]
     pub total_cost_micros: u64,
-    /// Some of `total_cost_micros` was worked out from list prices rather than billed.
+    /// Some of `total_cost_micros` is an agent's own figure at list prices rather than billed.
     #[serde(default)]
     pub cost_is_estimate: bool,
+    /// Some of the chat's turns used tokens their agent reported no cost for, so
+    /// `total_cost_micros` covers only the others. Chats saved before it was kept don't have it.
+    #[serde(default)]
+    pub cost_unreported: bool,
     #[serde(default)]
     pub provider_totals: ChatProviderTotals,
     #[serde(default)]
@@ -635,6 +645,7 @@ impl ChatSession {
             total_tokens: 0,
             total_cost_micros: 0,
             cost_is_estimate: false,
+            cost_unreported: false,
             provider_totals: ChatProviderTotals::default(),
             workspace: ChatWorkspace::Checkout,
             worktree: None,
@@ -1132,16 +1143,19 @@ impl ChatSession {
                 tokens,
                 cost_micros,
                 cost_is_estimate,
+                cost_unreported,
             } => {
                 let cost_micros = cost_micros.turn_share(&mut self.provider_totals.cost_micros);
                 delta = ChatUsageDelta {
                     tokens: tokens.turn_share(&mut self.provider_totals.tokens),
                     cost_micros,
                     cost_is_estimate: *cost_is_estimate && cost_micros > 0,
+                    cost_unreported: *cost_unreported,
                 };
                 self.total_tokens = self.total_tokens.saturating_add(delta.tokens);
                 self.total_cost_micros = self.total_cost_micros.saturating_add(delta.cost_micros);
                 self.cost_is_estimate |= delta.cost_is_estimate;
+                self.cost_unreported |= delta.cost_unreported;
             }
             ChatEvent::TurnFinished { status, error } => {
                 self.finish_streaming();
@@ -1359,8 +1373,11 @@ pub enum ChatEvent {
     Usage {
         tokens: UsageCount,
         cost_micros: UsageCount,
-        /// The cost was worked out from list prices rather than billed.
+        /// The cost is the agent's own figure at list prices rather than what was billed.
         cost_is_estimate: bool,
+        /// Some of the tokens came without a cost from their agent, so `cost_micros` covers
+        /// only the rest.
+        cost_unreported: bool,
     },
     /// The chat's worktree exists (it was just created, maybe on another branch name).
     WorktreeReady {
@@ -2417,6 +2434,7 @@ mod tests {
                 tokens: UsageCount::Turn(500),
                 cost_micros: UsageCount::Turn(30_000),
                 cost_is_estimate: false,
+                cost_unreported: false,
             },
             107,
         );
@@ -2426,6 +2444,7 @@ mod tests {
                 tokens: 500,
                 cost_micros: 30_000,
                 cost_is_estimate: false,
+                cost_unreported: false,
             }
         );
         chat.apply_event(
@@ -2657,6 +2676,41 @@ mod tests {
         assert_eq!(back, chat);
     }
 
+    /// Bruk keeps no price list: a turn whose agent reported only tokens adds them and no cost,
+    /// and the chat's cost then says it covers only the turns that reported one.
+    #[test]
+    fn a_turn_reported_only_in_tokens_leaves_the_chat_cost_covering_the_others() {
+        let mut chat = session();
+        let usage = |tokens: u64, cost_micros: u64, cost_unreported: bool| ChatEvent::Usage {
+            tokens: UsageCount::Turn(tokens),
+            cost_micros: UsageCount::Turn(cost_micros),
+            cost_is_estimate: false,
+            cost_unreported,
+        };
+        let first = chat.apply_event(&usage(1_000, 30_000, false), 1);
+        assert!(!first.cost_unreported);
+        assert!(!chat.cost_unreported);
+        let second = chat.apply_event(&usage(2_000, 0, true), 2);
+        assert_eq!(
+            second,
+            ChatUsageDelta {
+                tokens: 2_000,
+                cost_micros: 0,
+                cost_is_estimate: false,
+                cost_unreported: true,
+            }
+        );
+        assert_eq!((chat.total_tokens, chat.total_cost_micros), (3_000, 30_000));
+        assert!(chat.cost_unreported);
+        assert!(first.plus(second).cost_unreported);
+
+        // A chat saved before it was kept reads as one whose turns all reported a cost.
+        let mut saved = serde_json::to_value(&chat).unwrap();
+        saved.as_object_mut().unwrap().remove("cost_unreported");
+        let back: ChatSession = serde_json::from_value(saved).unwrap();
+        assert!(!back.cost_unreported);
+    }
+
     #[test]
     fn session_totals_count_each_turn_once() {
         let mut chat = session();
@@ -2664,6 +2718,7 @@ mod tests {
             tokens: UsageCount::SessionTotal(tokens),
             cost_micros: UsageCount::SessionTotal(cost_micros),
             cost_is_estimate: false,
+            cost_unreported: false,
         };
         chat.apply_event(
             &ChatEvent::ProviderSessionStarted {
@@ -2681,6 +2736,7 @@ mod tests {
                 tokens: 1_500,
                 cost_micros: 2_000,
                 cost_is_estimate: false,
+                cost_unreported: false,
             }
         );
         // Resuming the same session keeps counting from its totals.

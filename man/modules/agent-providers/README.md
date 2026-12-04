@@ -60,14 +60,13 @@ A few capabilities change what Bruk does:
   a turn its policy ended from one the user stopped, and prompts again so the agent carries on
   without what was refused.
 - `supports_cost_reporting` and `supports_context_window`: whether `UsageReport`s carry a cost
-  and the context window's size, which decide what the budget and context displays show. Set
-  `UsageReport::cost_is_estimate` when the cost is worked out from list prices rather than billed
-  (Claude's totals for subscription logins), so Bruk shows it as an estimate. When the agent
-  reports no cost, leave `cost_micros` as `None` (never a zero) and name the `model`: the host
-  works the cost out from Bruk's price list (`factory_modules::pricing`) and marks it an
-  estimate, or leaves it unknown for a model the list doesn't have, which the step or chat says
-  its cost leaves out. Count each token once, so they can be priced: `input_tokens` without the
-  cached tokens, and `output_tokens` without the reasoning ones. A turn that fails still counts:
+  and the context window's size, which decide what the cost and context displays show. Set
+  `UsageReport::cost_is_estimate` when the cost is the agent's own figure at list prices rather
+  than billed (Claude's totals for subscription logins), so Bruk marks it as an estimate. When the
+  agent reports no cost, leave `cost_micros` as `None` (never a zero): Bruk keeps no price list,
+  so the step or turn counts its tokens and no cost, and the run's or chat's cost says it covers
+  only what reported one. Count each token once: `input_tokens` without the cached tokens, and
+  `output_tokens` without the reasoning ones. A turn that fails still counts:
   send what it used as a `UsageScope::Turn` report before `prompt` returns the error, and the
   step or chat adds it to its total. What the agent uses after a turn has ended, by its own work,
   goes in a `UsageScope::AfterTurn` report as it comes (since API 0.3), and not in the next

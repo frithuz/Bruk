@@ -536,7 +536,7 @@ fn a_module_cannot_be_turned_off_while_one_of_its_steps_runs() {
 }
 
 #[test]
-fn usage_a_step_reports_without_a_cost_is_priced_from_the_price_list() {
+fn usage_a_step_reports_is_passed_on_with_only_the_cost_it_reported() {
     let chat = Arc::new(ChatModule::new("acme.chat"));
     let (_home, host) = host(Arc::new(MemorySettings::new()), vec![chat.clone()]);
     let run = |behaviour| {
@@ -560,24 +560,14 @@ fn usage_a_step_reports_without_a_cost_is_priced_from_the_price_list() {
     assert_eq!(billed.cost_micros, Some(1_234));
     assert!(!billed.cost_is_estimate);
 
-    // Tokens alone are priced from Bruk's list for the model, as an estimate.
-    let priced = run(Behaviour::Paid {
-        model: "gpt-5.4",
-        cost: None,
-    });
-    let expected = crate::pricing::estimate_cost_micros("gpt-5.4", &priced).unwrap();
-    assert!(expected > 0);
-    assert_eq!(priced.cost_micros, Some(expected));
-    assert!(priced.cost_is_estimate);
-    assert_eq!(priced.total_tokens(), 1_100);
-
-    // A model the list doesn't have stays without a cost, never a made-up zero.
-    let unpriced = run(Behaviour::Paid {
-        model: "acme/unknown-model",
-        cost: None,
-    });
-    assert_eq!(unpriced.cost_micros, None);
-    assert!(!unpriced.cost_is_estimate);
+    // Tokens alone keep no cost, whatever the model, never a made-up zero or an estimate: Bruk
+    // has no price list.
+    for model in ["gpt-5.4", "acme/unknown-model"] {
+        let tokens_only = run(Behaviour::Paid { model, cost: None });
+        assert_eq!(tokens_only.cost_micros, None, "{model}");
+        assert!(!tokens_only.cost_is_estimate, "{model}");
+        assert_eq!(tokens_only.total_tokens(), 1_100, "{model}");
+    }
 }
 
 #[test]

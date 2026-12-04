@@ -391,8 +391,6 @@ impl Fixture {
             path_env: None,
             ssh_auth_sock: None,
             runtime_root: Some(self.repo.parent().unwrap().join("rt")),
-            budget_limit_cents: 0,
-            pause_on_budget_limit: false,
             agent_modules: AgentModules::new(
                 ModuleHostSlot::running(Arc::clone(&self.host)),
                 [provider],
@@ -474,7 +472,7 @@ fn step_finished(events: &[RunnerEvent]) -> (RunStepStatus, String, u64) {
 fn shown_step(events: &[RunnerEvent]) -> RunStepDetail {
     let mut view = WorkflowRunViewData::empty("repo", "Lead");
     for event in events {
-        apply_runner_event_to_view_data(&mut view, event, 0);
+        apply_runner_event_to_view_data(&mut view, event);
     }
     view.steps[0].clone()
 }

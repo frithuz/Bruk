@@ -69,8 +69,8 @@ sandbox are denied unless the project says to ask.
 
 ### Costs you can see
 
-Every token and cent is counted per step and per chat, estimates marked as such. Runs can pause at
-a per-run budget, and the Dashboard shows what each project spent.
+Every token is counted per step and per chat, with the cost wherever the agent or service reports
+one, and its own estimates marked as such. The Dashboard shows what each project used.
 
 </td>
 </tr>
@@ -105,6 +105,6 @@ The [manual](man/README.md) covers each of these in depth.
 | [Agents](man/agents/README.md) | Installing and signing in to agents, MCP servers, network access and sandbox escapes |
 | [Chats](man/chats/README.md) | Conversations, attachments, worktrees and changes |
 | [Workflows](man/workflows/README.md) | Agent and module steps, held runs |
-| [Costs and budgets](man/costs/README.md) | Tokens, estimates, budgets and the Dashboard |
+| [Costs](man/costs/README.md) | Tokens, the costs agents report, and the Dashboard |
 | [Modules](man/modules/README.md) | Managing modules, and writing your own |
 | [Working on Bruk](docs/README.md) | Architecture and building from source |

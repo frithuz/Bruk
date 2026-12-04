@@ -254,9 +254,8 @@ pub enum UsageScope {
 /// Tokens and money used, and how full the context window is.
 ///
 /// Each token is counted in one field only, so they add up to
-/// [`total_tokens`](Self::total_tokens) and can be priced one by one: whatever the agent's own
-/// counts include, take the cached tokens out of `input_tokens` and the reasoning tokens out of
-/// `output_tokens`.
+/// [`total_tokens`](Self::total_tokens): whatever the agent's own counts include, take the cached
+/// tokens out of `input_tokens` and the reasoning tokens out of `output_tokens`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -276,16 +275,17 @@ pub struct UsageReport {
     pub context_window_tokens: Option<u64>,
     /// Cost in millionths of a US dollar. Reported when
     /// [`AgentCapabilities::supports_cost_reporting`](super::AgentCapabilities::supports_cost_reporting)
-    /// is set. Leave it `None` when the agent doesn't say (never a made-up zero): the host
-    /// works the cost out from its price list for [`model`](Self::model) and marks it an
-    /// estimate, or leaves it unknown for a model it has no price for.
+    /// is set. Leave it `None` when the agent doesn't say (never a made-up zero, and never a
+    /// figure the module works out itself): the host has no price list, so the tokens count and
+    /// the cost stays unknown, and a total that includes them says it covers only what reported a
+    /// cost.
     pub cost_micros: Option<u64>,
-    /// [`cost_micros`](Self::cost_micros) was worked out from list prices rather than billed:
-    /// Claude reports list-price totals for subscription logins, and Codex and Antigravity costs
-    /// come from a price table. The host shows such costs as estimates.
+    /// [`cost_micros`](Self::cost_micros) is the agent's own figure at list prices rather than
+    /// what was billed: Claude reports API-rate totals for subscription, Amazon Bedrock and Google
+    /// Vertex AI logins. The host shows such costs as estimates.
     pub cost_is_estimate: bool,
     /// The model the tokens were used with, as the agent names it (`gpt-6.2-sol`,
-    /// `gemini-4-neon-high`). The host prices tokens by it when there's no cost.
+    /// `gemini-4-neon-high`).
     pub model: Option<String>,
 }
 

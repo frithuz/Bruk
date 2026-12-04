@@ -488,7 +488,7 @@ fn check_range<T: PartialOrd + fmt::Display>(
 pub struct SelectChoice {
     pub value: String,
     pub label: String,
-    /// Shown beside the label: what the option does, or what it costs (`"$5 / $25 per Mtok"`).
+    /// Shown beside the label: what the option does (`"Fastest for everyday tasks"`).
     #[serde(default)]
     pub description: Option<String>,
     /// The heading the option is listed under. Options with the same group are listed together,

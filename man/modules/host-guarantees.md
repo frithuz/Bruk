@@ -132,9 +132,10 @@ agent's tool allow list doesn't mention and nothing names. It cancels the turn o
 steering notes with `AgentSession::steer` when `supports_steering` is set (and into the next step's
 prompt otherwise), shows `Warning` events, finished tool calls and their diffs in the step's
 transcript, and counts the turn's `UsageReport`, follow-up prompts after a refusal included, as the
-step's tokens and cost, keeping `cost_is_estimate` (a cost the host estimated from its price list is
-one too). When the step's agent declares subagents, each runs in a child session of its own on the
-same agent, never in a wider mode than the step's, and Stop ends them before the step's own turn.
+step's tokens and cost, keeping `cost_is_estimate`; a report with no cost counts its tokens and no
+cost, since the host keeps no price list. When the step's agent declares subagents, each runs in a
+child session of its own on the same agent, never in a wider mode than the step's, and Stop ends
+them before the step's own turn.
 Report a server that fails to start with `McpServerStatus` (or `AgentError::McpServerFailed`): a
 server the step names, or one with `blocks_session`, stops the step's turn (or keeps it from being
 prompted), and the step waits for the user, who can start it again in a new session without that
@@ -163,8 +164,8 @@ The chat's context window comes from your `UsageReport`s (`context_used_tokens` 
 `context_window_tokens`, during the turn or at its end), and its tokens, cost and `cost_is_estimate`
 from the turn's usage, with what a `UsageScope::AfterTurn` report sent before the session closes
 adds, so report them when `supports_context_window` and `supports_cost_reporting` say you do. A
-turn with tokens but no cost, on a model Bruk has no price for, says in the chat that the chat's
-cost leaves it out. Message and thought boundaries decide where the chat's transcript starts a new
+turn with tokens but no cost counts its tokens, and the chat's cost then says it covers only the
+replies that reported one. Message and thought boundaries decide where the chat's transcript starts a new
 reply or reasoning block. Tool call ids need only be unique within a turn: the chat matches a call's updates
 within the turn that started it. An MCP server that stops a chat's turn fails it with a banner
 offering Start Without It, which leaves the server out of that chat's later sessions and sends the

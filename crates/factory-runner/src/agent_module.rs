@@ -30,8 +30,7 @@
 //! thinks and plans (BRUK-152), so a step whose agent only waits for subagents that have gone quiet
 //! times out too, whatever it says between waits, naming them. The step shows as timed out, with
 //! what it used, and the run is held at it ([`RunnerError::Held`]), to run it again (Retry Step)
-//! or stop. A run held at its step checks its budget before Retry Step runs the step again
-//! (BRUK-128).
+//! or stop.
 //!
 //! A step whose session won't open, or whose turn fails, because its agent is signed out
 //! ([`AgentError::AuthRequired`]: ACP's auth error, or the module's own judgment) holds the run
@@ -984,17 +983,15 @@ struct StepUsage {
     /// In millionths of a dollar, as agents report it, so that cheap turns still add up.
     cost_micros: u64,
     cost_is_estimate: bool,
+    /// A turn, its own or a subagent's, used tokens without reporting what they cost.
+    cost_unreported: bool,
 }
 
 impl StepUsage {
-    /// Counts one session's turn toward the step and the run, and says in the transcript when
-    /// its cost can't be counted.
-    fn add(
-        &mut self,
-        cursor: &mut ExecutionCursor<'_>,
-        transcript: &StepTranscript<'_>,
-        usage: Option<&UsageReport>,
-    ) {
+    /// Counts one session's turn, or one subagent's, toward the step and the run. Tokens its
+    /// agent reported no cost for count with none: Bruk keeps no price list, so the step's and
+    /// the run's cost then cover only the turns that reported one.
+    fn add(&mut self, cursor: &mut ExecutionCursor<'_>, usage: Option<&UsageReport>) {
         let tokens = usage.map_or(0, UsageReport::total_tokens);
         let reported = usage.and_then(|usage| usage.cost_micros);
         let cost_micros = reported.unwrap_or(0);
@@ -1008,13 +1005,9 @@ impl StepUsage {
         self.tokens = self.tokens.saturating_add(tokens);
         self.cost_micros = self.cost_micros.saturating_add(cost_micros);
         self.cost_is_estimate |= cost_is_estimate;
-        if tokens > 0 && reported.is_none() {
-            let model = usage.and_then(|usage| usage.model.as_deref());
-            transcript.notice(
-                cursor,
-                uncounted_cost_notice(&transcript.provider.label(), model),
-            );
-        }
+        let cost_unreported = tokens > 0 && reported.is_none();
+        self.cost_unreported |= cost_unreported;
+        cursor.cost_unreported |= cost_unreported;
     }
 }
 
@@ -1041,6 +1034,7 @@ fn stop_before_turn(
         tokens_used: 0,
         cost_micros: 0,
         cost_is_estimate: false,
+        cost_unreported: false,
     });
     RunnerError::Stopped
 }
@@ -1062,6 +1056,7 @@ fn fail_before_turn(
         tokens_used: used.tokens,
         cost_micros: used.cost_micros,
         cost_is_estimate: used.cost_is_estimate,
+        cost_unreported: used.cost_unreported,
     });
     RunnerError::AgentModule(reason)
 }
@@ -1643,7 +1638,7 @@ pub(crate) fn execute_module_step(
             // became of them.
             if let Some(children) = &children {
                 for (_, report) in children.subagents.finished() {
-                    used.add(cursor, &transcript, report.usage.as_ref());
+                    used.add(cursor, report.usage.as_ref());
                 }
             }
             end
@@ -1652,10 +1647,10 @@ pub(crate) fn execute_module_step(
         };
         match &end {
             SessionEnd::Turn(Some(Ok(outcome))) => {
-                used.add(cursor, &transcript, outcome.usage.as_ref());
+                used.add(cursor, outcome.usage.as_ref());
             }
             // A turn that failed still used what the agent reported until then.
-            SessionEnd::Turn(Some(Err(err))) => used.add(cursor, &transcript, err.usage.as_deref()),
+            SessionEnd::Turn(Some(Err(err))) => used.add(cursor, err.usage.as_deref()),
             _ => {}
         }
         if cursor.control.is_stopped() {
@@ -1840,6 +1835,7 @@ pub(crate) fn execute_module_step(
         tokens: tokens_used,
         cost_micros,
         cost_is_estimate,
+        cost_unreported,
     } = used;
 
     let mcp_blocking = std::mem::take(&mut transcript.mcp_blocking);
@@ -1862,6 +1858,7 @@ pub(crate) fn execute_module_step(
             tokens_used,
             cost_micros,
             cost_is_estimate,
+            cost_unreported,
         });
         return Err(RunnerError::Mcp(format!(
             "step '{}' lost MCP servers it needs: {summary}",
@@ -1901,9 +1898,10 @@ pub(crate) fn execute_module_step(
         tokens_used,
         cost_micros,
         cost_is_estimate,
+        cost_unreported,
     });
     log::info!(
-        "workflow.step.agent_finished run_id={} step_index={step_index} step={:?} via=module status={step_status:?} duration_ms={duration_ms} tokens={tokens_used} cost_micros={cost_micros} estimate={cost_is_estimate}",
+        "workflow.step.agent_finished run_id={} step_index={step_index} step={:?} via=module status={step_status:?} duration_ms={duration_ms} tokens={tokens_used} cost_micros={cost_micros} estimate={cost_is_estimate} cost_unreported={cost_unreported}",
         cursor.request.run_id,
         step.name,
     );
@@ -1966,7 +1964,7 @@ fn note_settings_change(
 /// (BRUK-116), its agent's waits for them aside (BRUK-123): it shows as timed out, with what it
 /// used, and the run is held at it, to run it again under the same number (Retry Step) or stop.
 /// Its transcript, the run's banner and its Inbox item name the subagents that went quiet.
-/// Nothing it said becomes its output, and the budget is checked before Retry Step runs it again.
+/// Nothing it said becomes its output.
 #[allow(clippy::too_many_arguments)]
 fn time_out_step(
     cursor: &mut ExecutionCursor<'_>,
@@ -1998,6 +1996,7 @@ fn time_out_step(
         tokens_used: used.tokens,
         cost_micros: used.cost_micros,
         cost_is_estimate: used.cost_is_estimate,
+        cost_unreported: used.cost_unreported,
     });
     emit_live_diffs(cursor);
     log::info!(
@@ -2141,6 +2140,7 @@ fn hold_moved_step(
         tokens_used: used.tokens,
         cost_micros: used.cost_micros,
         cost_is_estimate: used.cost_is_estimate,
+        cost_unreported: used.cost_unreported,
     });
     emit_live_diffs(cursor);
     log::info!(
@@ -2238,6 +2238,7 @@ fn sign_in_step(
         tokens_used: used.tokens,
         cost_micros: used.cost_micros,
         cost_is_estimate: used.cost_is_estimate,
+        cost_unreported: used.cost_unreported,
     });
     emit_live_diffs(cursor);
     log::info!(
@@ -2277,19 +2278,6 @@ fn sign_in_step(
         settings_changed: false,
         frames: Vec::new(),
     }))
-}
-
-/// Says why a step that used tokens adds nothing to the run's cost: the agent reported none,
-/// and Bruk has no price for the model to estimate it from.
-pub(crate) fn uncounted_cost_notice(agent: &str, model: Option<&str>) -> String {
-    match model {
-        Some(model) => format!(
-            "{agent} reported no cost for this step and Bruk has no price for {model}, so the run's cost leaves it out."
-        ),
-        None => format!(
-            "{agent} reported no cost for this step or which model it used, so the run's cost leaves it out."
-        ),
-    }
 }
 
 #[cfg(test)]

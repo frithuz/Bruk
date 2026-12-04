@@ -40,8 +40,9 @@
 //!
 //! A step that pays for what it does, such as a model call, says what it used with
 //! [`StepExecOutcome::with_usage`]: tokens by kind and, when the service reports it, the cost.
-//! Bruk adds it to the run's tokens and cost, shows it on the step, and checks the project's
-//! per-run budget once the step is done, as it does after an agent step.
+//! Bruk adds it to the run's tokens and cost and shows it on the step, as it does for an agent
+//! step. Bruk keeps no price list, so a cost the service doesn't report stays unknown: the tokens
+//! count, and the run's cost says it covers only the steps that reported one.
 //!
 //! # Running
 //!
@@ -758,13 +759,13 @@ pub struct StepExecOutcome {
     #[serde(default)]
     pub outputs: BTreeMap<String, String>,
     /// What the step used of a paid service, such as a model call's tokens and cost. Bruk adds
-    /// it to the run's tokens and cost, shows it on the step, and checks the project's per-run
-    /// budget after the step. Count each token once, as an agent's
-    /// [`UsageReport`] does (cached tokens apart from the input, reasoning apart from the
-    /// output), and leave [`UsageReport::cost_micros`] `None` when the service doesn't say what
-    /// it cost: Bruk then works it out from its price list for [`UsageReport::model`] and marks
-    /// it an estimate, or leaves it out of the run's cost for a model it has no price for. The
-    /// report's `scope` and context window mean nothing here. Since API 0.2.
+    /// it to the run's tokens and cost and shows it on the step. Count each token once, as an
+    /// agent's [`UsageReport`] does (cached tokens apart from the input, reasoning apart from the
+    /// output), and fill in [`UsageReport::cost_micros`] only with what the service reports it
+    /// cost. Leave it `None` when the service doesn't say: Bruk has no price list to work it
+    /// out from, so the step's tokens count, its cost stays unknown, and the run's cost says it
+    /// covers only the steps that reported one. The report's `scope` and context window mean
+    /// nothing here. Since API 0.2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageReport>,
 }

@@ -146,5 +146,5 @@ that server out.
 
 ## Cost
 
-Codex reports tokens but no cost, so Bruk works the cost out from its price list and marks it an
-estimate (see [Costs and budgets](../costs/README.md)).
+Codex reports tokens but no cost, so its steps and chat replies show their tokens and no cost, and
+a run's or chat's cost covers only what reported one (see [Costs](../costs/README.md)).

@@ -7,14 +7,13 @@
 //! inputs. Each step runs while the module counts as busy (so it can't be turned off under a
 //! run), with inputs prepared and checked before the module sees them, the step's environment
 //! behind a token that is good only for the call, and the run's secrets removed from every log
-//! line, the outcome and the error. Usage a step reports without a cost is priced from Bruk's
-//! price list, as an agent's is.
+//! line, the outcome and the error. Usage a step reports is passed on as it is: a step that
+//! reports tokens but no cost keeps no cost, as an agent's turn does.
 
 use std::{path::PathBuf, sync::Arc};
 
 use factory_module_api::{
     CancelToken, ModuleContext, ModuleError, ModuleId, StepTypeId,
-    agent::UsageReport,
     settings::{SettingsMap, SettingsSchema},
     steps::{
         StepExecOutcome, StepExecRequest, StepLogEntry, StepLogSink, StepTypeDescriptor,
@@ -27,7 +26,6 @@ use crate::{
     HostError, ModuleHost, SessionEnvironment,
     host::{Busy, ModuleActivity, guard},
     log::ActiveRedactors,
-    pricing,
 };
 
 /// A step type a module that is on contributes, as the Workflow Editor offers it.
@@ -233,8 +231,8 @@ impl ModuleHost {
     /// its environment token resolves for it alone, and the run's redactor is live, so whatever
     /// the module logs through Bruk is redacted too. Each log line reaches `log` with every live
     /// secret removed, as do the outcome and the error; outputs the step type doesn't declare
-    /// are left out, with a warning in the log. Usage the step reports tokens but no cost for is
-    /// priced from Bruk's price list for its model and marked an estimate.
+    /// are left out, with a warning in the log. Usage the step reports tokens but no cost for
+    /// keeps no cost: Bruk has no price list.
     pub fn run_step(
         &self,
         uses: &str,
@@ -318,9 +316,6 @@ impl ModuleHost {
                 loaded.descriptor.title
             ));
         }
-        if let Some(usage) = outcome.usage.as_mut() {
-            price_step_usage(usage);
-        }
         let (tokens, cost_micros) = outcome
             .usage
             .as_ref()
@@ -337,23 +332,6 @@ impl ModuleHost {
         );
         drop(env_lease);
         Ok(outcome)
-    }
-}
-
-/// Fills in the cost of usage a step reported tokens but no cost for, from Bruk's price list for
-/// its model, and marks it an estimate, as for an agent's turns. A cost the step reported is kept
-/// as it is, and usage on a model the list doesn't have stays without one.
-fn price_step_usage(usage: &mut UsageReport) {
-    if usage.cost_micros.is_some() || usage.total_tokens() == 0 {
-        return;
-    }
-    let estimate = usage
-        .model
-        .as_deref()
-        .and_then(|model| pricing::estimate_cost_micros(model, usage));
-    if let Some(cost) = estimate {
-        usage.cost_micros = Some(cost);
-        usage.cost_is_estimate = true;
     }
 }
 

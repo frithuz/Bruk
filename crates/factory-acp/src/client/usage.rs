@@ -3,7 +3,8 @@
 //! `usage_update` reports (Claude's cost is the session's total so far, and carries on across
 //! `session/load` and `session/resume`). What the total goes up by between turns, from the
 //! agent's own work after a turn, is reported on its own ([`UsageScope::AfterTurn`]). Agents that
-//! report no cost (Codex, Antigravity) get none here: the host estimates it from its price list.
+//! report no cost (Codex, Antigravity) get none here, and the host keeps no price list to work
+//! one out: their tokens count, and their cost stays unknown.
 
 use factory_module_api::agent::{UsageReport, UsageScope};
 use serde_json::Value;

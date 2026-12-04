@@ -417,7 +417,7 @@ impl AgentProvider for FakeAgent {
                             FieldKind::Choice {
                                 options: vec![
                                     SelectChoice::new("opus", "Opus")
-                                        .with_description("$5 / $25 per Mtok"),
+                                        .with_description("Most capable for complex work"),
                                     SelectChoice::new("sonnet", "Sonnet"),
                                     SelectChoice::new("haiku", "Haiku").with_group("Older models"),
                                 ],
@@ -965,7 +965,7 @@ fn done() -> PromptOutcome {
     PromptOutcome::new(StopReason::EndTurn)
 }
 
-/// A turn's tokens, without a cost (Bruk has no price for the fake's models).
+/// A turn's tokens, without a cost, as Codex reports them.
 fn used(input: u64, output: u64) -> UsageReport {
     UsageReport::new(UsageScope::Turn)
         .with_input_tokens(input)
@@ -1190,14 +1190,14 @@ fn a_module_backed_agent_gets_its_page_from_its_module() {
     assert_no_cli_wording(&app);
     assert!(!app.shows("Gateway URL"), "hidden until the gateway is on");
 
-    // A choice, grouped and with what each option costs.
+    // A choice, grouped and with what each option is for.
     press_until(
         &mut app,
         "id:prefs-claude-setting-model",
         "id:prefs-claude-setting-model-option-haiku",
     );
     assert!(app.shows("Older models"));
-    assert!(app.shows("$5 / $25 per Mtok"));
+    assert!(app.shows("Most capable for complex work"));
     app.press("id:prefs-claude-setting-model-option-haiku")
         .unwrap();
     wait_for_saved(&mut app, &fake, "model", json!("haiku"));
@@ -2773,7 +2773,8 @@ fn project_page_prunes_merged_chat_worktrees_and_archives_their_chats() {
         app.press("role:option[New worktree]").unwrap();
         app.type_text("id:chat-composer-input", message).unwrap();
         app.press("id:chat-send-btn").unwrap();
-        app.wait_for_within("Claude · 1 message · 12 tokens", WAIT)
+        // The fake reports tokens and no cost, so the chat counts them and says it has no cost.
+        app.wait_for_within("Claude · 1 message · 12 tokens · no cost reported", WAIT)
             .unwrap();
         assert!(app.screen().shows("Committed the work"));
     }

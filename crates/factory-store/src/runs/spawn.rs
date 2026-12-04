@@ -592,8 +592,6 @@ fn run_request(
             .filter(|sock| !sock.is_empty()),
         secret_resolver,
         runtime_root,
-        budget_limit_cents: settings.per_run_budget_cents,
-        pause_on_budget_limit: settings.pause_on_budget_limit,
         agent_modules: core.agent_modules(),
         sandbox_network: settings.sandbox_network.clone(),
         access: RunAccess::new(),
@@ -749,8 +747,6 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
     let wf_id = request.workflow.id.clone();
     let wf_name = request.workflow.name.clone();
     let default_provider_label = request.default_provider.label();
-    let budget_limit_cents = request.budget_limit_cents;
-    let pause_on_budget_limit = request.pause_on_budget_limit;
     let run_key = (proj_name.clone(), wf_name.clone());
     let project_root = request.project_root.clone();
     let default_branch = request.default_branch.clone();
@@ -799,10 +795,6 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                             initial_view.run_number = run_number;
                             initial_view.execution_state = RunExecutionState::Running;
                             initial_view.subtitle = format!("Starting run #{run_number}…");
-                            // The Budget Guard starts with the project's budget and whether the
-                            // run waits there.
-                            initial_view.budget_guard.limit_cents = budget_limit_cents;
-                            initial_view.budget_guard.pause_when_reached = pause_on_budget_limit;
                             initial_view
                         });
                         let selected_step = initial_view.active_step_index;
@@ -1074,7 +1066,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                     // A run's end changes many domains at once: its record, the work queue, the
                     // Dashboard, the Inbox.
                     update_app_state(|s| {
-                    let view = s.run_views.apply_run_event(&run_key, &run_id, &event, budget_limit_cents);
+                    let view = s.run_views.apply_run_event(&run_key, &run_id, &event);
 
                     if let RunnerEvent::RunFinished {
                         status,
@@ -1282,7 +1274,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                 } else {
                     // Every other event changes the run's view alone.
                     run_views().update(|s| {
-                        s.apply_run_event(&run_key, &run_id, &event, budget_limit_cents);
+                        s.apply_run_event(&run_key, &run_id, &event);
                     });
                 }
 

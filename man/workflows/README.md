@@ -30,7 +30,7 @@ why (see [Definitions](../projects/definitions.md)).
 - [Subagents](../agents/subagents.md): the agents a step's agent can hand work to.
 - [Held runs](held-runs.md): runs that stop before a step whose agent or model can't be reached, or
   at a step that went quiet or moved its checkout, and workflows held back from new runs.
-- [Costs and budgets](../costs/README.md): what a run spends, and its per-run budget.
+- [Costs](../costs/README.md): what a run uses, and the costs its agents and services report.
 
 ## Agent steps
 
@@ -70,8 +70,8 @@ own tool calls and questions: a step whose agent only waits for subagents that h
 is stopped too, however often it waits and whatever it writes between waits ("Still waiting on the
 reviewer…"), and says which of them went quiet. The step shows as **Timed out**, with what it used
 counted, and the run waits at that step as **Timed out**, keeping the earlier steps' work: **Retry
-Step** runs the step again, after waiting at the run's budget if what the step used brought the run
-to it, and **Stop Run** ends the run (see [Held runs](held-runs.md#timed-out-runs)).
+Step** runs the step again, and **Stop Run** ends the run (see
+[Held runs](held-runs.md#timed-out-runs)).
 
 An agent step's `output` and `stdout` are the agent's reply text, its `stderr` says why it failed,
 and its `exit_code` is 0, or 1 when the step failed. A failed step fails the run, except in a loop,

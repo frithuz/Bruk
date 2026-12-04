@@ -190,12 +190,18 @@ pub struct RunSnapshot {
     /// How long it has run (`"4:02"`).
     #[serde(default)]
     pub elapsed: String,
-    /// What it has spent, in millionths of a dollar.
+    /// What its steps' agents and services reported spending, in millionths of a dollar. Steps
+    /// whose agent reports only tokens (Codex, Antigravity) add nothing: Bruk keeps no prices.
     #[serde(default)]
     pub cost_micros: u64,
-    /// Some of `cost_micros` was worked out from list prices rather than billed.
+    /// Some of `cost_micros` is an agent's own figure at list prices rather than billed, such as
+    /// Claude's on a subscription.
     #[serde(default, skip_serializing_if = "is_false")]
     pub cost_is_estimate: bool,
+    /// Some of its steps used tokens without reporting what they cost, so `cost_micros` covers
+    /// only the others.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cost_unreported: bool,
     /// The number of the step it is on, or stopped at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_step: Option<usize>,
@@ -224,6 +230,7 @@ impl RunSnapshot {
             elapsed: String::new(),
             cost_micros: 0,
             cost_is_estimate: false,
+            cost_unreported: false,
             current_step: None,
             steps: Vec::new(),
         }
@@ -241,6 +248,7 @@ setters!(RunSnapshot {
     with_elapsed(elapsed): into String;
     with_cost_micros(cost_micros): exact u64;
     with_cost_is_estimate(cost_is_estimate): exact bool;
+    with_cost_unreported(cost_unreported): exact bool;
     with_current_step(current_step): some_exact usize;
     with_step(steps): push StepSnapshot;
 });

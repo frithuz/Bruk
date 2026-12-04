@@ -166,8 +166,8 @@ nodes:
   The project's network policy decides first, as it does for steps and chats (see
   [Network access and sandbox escapes](network-and-sandbox.md)). Bruk answers the agent's own
   questions about its start and wait tools itself, so they never reach you.
-- **Costs.** What a subagent uses counts toward its step, the run's cost and the per-run budget,
-  or toward its chat turn and the chat's totals (see [Costs and budgets](../costs/README.md)).
+- **Costs.** What a subagent uses counts toward its step and the run's tokens and cost, or toward
+  its chat turn and the chat's totals (see [Costs](../costs/README.md)).
 - **Stop** ends the subagents first, then the step's or chat's own turn. A subagent still running
   when the step's agent finishes, or when the chat's reply ends, is stopped. One that still hasn't
   ended some seconds later has its session closed, and if even that doesn't end it, Bruk gives up

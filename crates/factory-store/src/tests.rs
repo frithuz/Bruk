@@ -302,7 +302,7 @@ fn a_run_bruk_quits_during_is_recorded_as_stopped_with_what_it_had_done() {
     assert_eq!(run.view.steps[0].status, RunStepStatus::Done);
     assert_eq!(run.view.subtitle, run.summary);
     assert_eq!(run.view.total_elapsed, "4:02");
-    assert_eq!(run.view.budget_guard.spent_micros, 840_000);
+    assert_eq!(run.view.usage.spent_micros, 840_000);
 
     // A run whose view names no provider yet is recorded with the project's default.
     let mut starting = WorkflowRunViewData::empty("api-gateway", "Release prep");
@@ -440,44 +440,7 @@ fn a_subagents_question_names_it_and_the_agent_that_started_it() {
 }
 
 #[test]
-fn a_run_at_its_budget_waits_in_the_inbox_like_a_review_gate() {
-    let event = RunnerEvent::BudgetReached {
-        gate_id: "budget-run-1-2".to_owned(),
-        step_index: 2,
-        step_title: "Implement".to_owned(),
-        spent_micros: 6_120_000,
-        limit_cents: 500,
-        cost_is_estimate: true,
-        branch_name: "agent/fix".to_owned(),
-        base_branch: "main".to_owned(),
-        diff_summary: vec![ReviewFileStat {
-            path: "src/lib.rs".to_owned(),
-            additions: 3,
-            deletions: 1,
-        }],
-    };
-    let req = ReviewGate::from_event(&event)
-        .expect("a budget gate")
-        .attention_request("api", "Fix issue", 4);
-    assert_eq!(req.id, "budget-run-1-2", "decided through its own gate id");
-    assert_eq!(req.kind, AttentionRequestKind::Review);
-    assert_eq!(req.inbox_title, "Budget reached (~$6.12 of $5.00)");
-    assert!(
-        req.why_text.contains("Step 'Implement'"),
-        "{}",
-        req.why_text
-    );
-    assert_eq!(req.status_pill, "Waiting at the budget");
-    let AttentionRequestBody::Review(detail) = &req.body else {
-        panic!("{:?}", req.body);
-    };
-    assert_eq!(
-        (detail.branch.as_str(), detail.base_branch.as_str()),
-        ("agent/fix", "main")
-    );
-    assert_eq!(detail.files.len(), 1);
-
-    // An approval gate step's item is as it was.
+fn an_approval_gate_waits_in_the_inbox_as_a_review() {
     let gate = ReviewGate::from_event(&RunnerEvent::ApprovalRequested {
         gate_id: "gate-run-1-3".to_owned(),
         step_index: 3,
@@ -485,15 +448,29 @@ fn a_run_at_its_budget_waits_in_the_inbox_like_a_review_gate() {
         prompt: "Ship it?".to_owned(),
         branch_name: "agent/fix".to_owned(),
         base_branch: "main".to_owned(),
-        diff_summary: Vec::new(),
+        diff_summary: vec![ReviewFileStat {
+            path: "src/lib.rs".to_owned(),
+            additions: 3,
+            deletions: 1,
+        }],
     })
     .unwrap()
     .attention_request("api", "Fix issue", 4);
+    assert_eq!(gate.id, "gate-run-1-3", "decided through its own gate id");
+    assert_eq!(gate.kind, AttentionRequestKind::Review);
     assert_eq!(
         (gate.inbox_title.as_str(), gate.why_text.as_str()),
         ("Review", "Ship it?")
     );
     assert_eq!(gate.status_pill, "Waiting for review");
+    let AttentionRequestBody::Review(detail) = &gate.body else {
+        panic!("{:?}", gate.body);
+    };
+    assert_eq!(
+        (detail.branch.as_str(), detail.base_branch.as_str()),
+        ("agent/fix", "main")
+    );
+    assert_eq!(detail.files.len(), 1);
     assert!(ReviewGate::from_event(&RunnerEvent::StepResumed { step_index: 0 }).is_none());
 }
 
@@ -2216,7 +2193,7 @@ fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
                 total_cost_micros: 30_000,
                 cost_is_estimate: false,
                 estimated_cost_micros: 0,
-                went_past_budget: false,
+                cost_unreported: false,
                 elapsed_ms: 60_000,
                 held_at_step: None,
                 pending_settings: Some(StepSettingsChange {
@@ -2932,6 +2909,7 @@ fn a_chat_deleted_while_replying_still_counts_what_its_turn_uses() {
         tokens: factory_chat::UsageCount::SessionTotal(tokens),
         cost_micros: factory_chat::UsageCount::SessionTotal(0),
         cost_is_estimate: false,
+        cost_unreported: false,
     };
     s.chats
         .apply_chat_turn_events(&s.core, id, &[ChatEvent::TurnStarted, used(100)], true, 2);

@@ -276,12 +276,12 @@ fn inspector_panels_show_for_the_kinds_of_step_they_name_in_the_run_and_the_edit
     let mut app = start_with_demo_db(temp.path().join("demo.db"));
     open_release_prep_run(&mut app);
 
-    // Step 3 is an agent task: the Agent cost panel shows beside Budget Guard, not Gate notes.
+    // Step 3 is an agent task: the Agent cost panel shows beside Run usage, not Gate notes.
     app.wait_for("Cost of Fix until tests pass").unwrap();
     assert!(app.screen().matches(COST_CARD).unwrap());
     assert!(app.screen().matches(&format!("{COST_CARD}-badge")).unwrap());
     assert!(app.screen().shows("A step of kind agent_task"));
-    assert!(app.screen().shows("Budget Guard"));
+    assert!(app.screen().shows("Run usage"));
     assert!(!app.screen().matches(GATE_CARD).unwrap());
 
     // A panel's controls call the module back with the step they're for.
@@ -326,8 +326,8 @@ fn a_panel_that_fails_shows_its_error_in_its_card_and_the_inspector_carries_on()
     assert!(app.screen().shows("the billing API is down"));
     assert!(app.screen().matches(&format!("{COST_CARD}-badge")).unwrap());
     // The rest of the inspector and the window carry on.
-    assert!(app.screen().shows("Budget Guard"));
-    assert!(app.screen().shows("$0.84 / $5.00"));
+    assert!(app.screen().shows("Run usage"));
+    assert!(app.screen().shows("Cost $0.84"));
     assert!(app.screen().shows("Deploys for api-gateway"));
 
     state(|s| s.cost_failing = false);

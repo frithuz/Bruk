@@ -293,7 +293,7 @@ fn the_descriptor_says_what_antigravity_does_and_doesnt() {
     assert!(caps.supports_sign_out && caps.supports_version_pinning && caps.supports_rollback);
     // Signing out signs out every app that runs the server, whatever the status can tell.
     assert!(caps.machine_wide_login);
-    // No steering, and no cost: the host prices its tokens.
+    // No steering, and no cost: its tokens count, with no cost.
     assert!(!caps.supports_steering && !caps.supports_cost_reporting);
     // No command sandbox and no read-only mode: the host runs read-only sessions in a throwaway
     // copy, or checks them itself.
@@ -645,7 +645,7 @@ fn turns_report_their_tokens_with_each_counted_once() {
         (600, 200, 0, 100, 200)
     );
     assert_eq!(usage.total_tokens(), 1100);
-    // The host prices it by the model.
+    // No cost: Antigravity doesn't say, and the host keeps no price list.
     assert_eq!(usage.cost_micros, None);
     assert_eq!(usage.model.as_deref(), Some("gemini-3.8-flash"));
     assert_eq!(usage.context_window_tokens, Some(1_048_576));

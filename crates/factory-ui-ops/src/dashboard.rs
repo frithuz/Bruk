@@ -232,10 +232,14 @@ fn kpi_row(snap: &DashboardSnapshot) -> impl IntoElement {
         "{} succeeded · {} failed",
         snap.succeeded_runs, snap.failed_runs
     );
-    let cost_sub = format!(
-        "At API rates · {} billed",
-        format_currency(snap.billed_cost_cents)
-    );
+    let cost_sub = if snap.cost_unreported {
+        format!(
+            "Only what reported one · {} billed",
+            format_currency(snap.billed_cost_cents)
+        )
+    } else {
+        format!("{} billed", format_currency(snap.billed_cost_cents))
+    };
 
     view()
         .flex_row()
@@ -258,7 +262,7 @@ fn kpi_row(snap: &DashboardSnapshot) -> impl IntoElement {
             snap.tokens_delta_text.clone(),
         ))
         .child(kpi_card(
-            "Estimated cost",
+            "Reported cost",
             format_currency(snap.est_cost_cents),
             cost_sub,
         ))
@@ -852,7 +856,7 @@ fn projects_worked_on_card(snap: &DashboardSnapshot) -> impl IntoElement {
                 .child(table_num_header("Runs", 56.0))
                 .child(table_num_header("Chats", 56.0))
                 .child(table_num_header("Succeeded", 92.0))
-                .child(table_num_header("Est. cost", 76.0)),
+                .child(table_num_header("Cost", 76.0)),
         )
         .child(rows)
 }

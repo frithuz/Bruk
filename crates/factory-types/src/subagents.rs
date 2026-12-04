@@ -66,7 +66,7 @@ pub struct SubagentRun<E> {
     pub tokens: u64,
     /// In millionths of a dollar.
     pub cost_micros: u64,
-    /// `cost_micros` was worked out from list prices rather than billed.
+    /// `cost_micros` is the agent's own figure at list prices rather than billed.
     pub cost_is_estimate: bool,
 }
 
