@@ -28,7 +28,7 @@ pub use definitions::{
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
 pub use run_hold::{
     AgentStepRef, HeldRunRecord, HeldStep, LoopStepCapture, ResumeFrame, RunResume, StepAgent,
-    StepAgentDefaults, agent_steps, loop_fallback,
+    StepAgentDefaults, StepSettingsChange, agent_steps, loop_fallback,
 };
 pub use shell_safety::{
     ShellStepProblem, shell_step_problems, shell_step_problems_with_catalog,

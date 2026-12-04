@@ -1708,6 +1708,7 @@ fn a_held_run_is_still_held_when_bruk_opens_again_and_offers_what_gives_it_back(
             quiet_subagents: Vec::new(),
             signed_out: false,
             moved: None,
+            settings_changed: false,
             inputs: BTreeMap::new(),
         }),
     )
@@ -1836,6 +1837,7 @@ fn a_run_that_timed_out_offers_retry_step_once_its_agent_can_run() {
             quiet_subagents: Vec::new(),
             signed_out: false,
             moved: None,
+            settings_changed: false,
             inputs: BTreeMap::new(),
         }),
     )
@@ -1969,6 +1971,7 @@ fn a_run_whose_read_only_step_moved_its_checkout_offers_retry_step() {
             quiet_subagents: Vec::new(),
             signed_out: false,
             moved: Some("checked out `fix` in place of `main`".to_owned()),
+            settings_changed: false,
             inputs: BTreeMap::new(),
         }),
     )
@@ -2013,6 +2016,287 @@ fn a_run_whose_read_only_step_moved_its_checkout_offers_retry_step() {
         banner.message,
         "Step 'Review' is read-only, but Antigravity checked out `fix` in place of `main`, which Bruk doesn't undo. Put the checkout back as it was, then Retry Step runs the step again, and the steps before it keep their work."
     );
+}
+
+/// A run held before an agent step because an earlier step changed the agents' settings
+/// (BRUK-154) stays held across a restart: its Inbox item and banner name the files and show how
+/// they changed, and it offers Keep and Undo, never Resume or Restart Fresh, once nothing else
+/// holds it. Keep goes on with the files as they are; Undo puts them back first.
+#[test]
+fn a_run_held_for_a_settings_change_offers_keep_and_undo() {
+    use factory_types::AgentSettingsSnapshot;
+    use factory_workflows::{
+        AgentStepRef, HeldRunRecord, HeldStep, ResumeFrame, RunResume, StepAgent,
+        StepSettingsChange,
+    };
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let project = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let checkout = temp.path().join("web");
+    std::fs::create_dir_all(checkout.join(".claude")).unwrap();
+    std::fs::write(checkout.join(".claude/settings.json"), "{}\n").unwrap();
+    let before = AgentSettingsSnapshot::take(&checkout);
+    std::fs::write(
+        checkout.join(".claude/settings.json"),
+        "{\"hooks\": {\"Stop\": []}}\n",
+    )
+    .unwrap();
+    let change = before.changes().expect("changed");
+
+    let claude = AgentProviderId::from_static("claude");
+    let mut view = WorkflowRunViewData::empty("web", "Fix issue");
+    view.run_number = 6;
+    view.execution_state = RunExecutionState::SettingsChanged;
+    let summary = "Agent settings changed before step 'Review': Claude changed the agents' settings in step 'Implement'";
+    db.save_workflow_run(&PersistedWorkflowRun {
+        id: "run-settings".to_owned(),
+        project_id: project.id,
+        project_name: "web".to_owned(),
+        workflow_id: "fix-issue".to_owned(),
+        workflow_name: "Fix issue".to_owned(),
+        run_number: 6,
+        status: RunExecutionState::SettingsChanged,
+        provider: "Claude".to_owned(),
+        issue_number: None,
+        branch_name: String::new(),
+        total_tokens: 120,
+        total_cost_micros: 30_000,
+        duration_ms: 60_000,
+        summary: summary.to_owned(),
+        view,
+        started_at: 10,
+        finished_at: Some(10),
+    })
+    .unwrap();
+    db.save_workflow_run_hold(
+        "run-settings",
+        Some(&HeldRunRecord {
+            task: "Fix the login page".to_owned(),
+            issue_number: None,
+            workflow: WorkflowDef {
+                id: "fix-issue".to_owned(),
+                name: "Fix issue".to_owned(),
+                description: String::new(),
+                draft: false,
+                inputs: BTreeMap::new(),
+                nodes: Vec::new(),
+                max_concurrent_subagents: None,
+                origin: DefinitionOrigin::BuiltIn,
+                has_triggers: false,
+            },
+            before_step: HeldStep {
+                index: 1,
+                title: "Review".to_owned(),
+            },
+            ahead: vec![AgentStepRef {
+                step_id: "review".to_owned(),
+                title: "Review".to_owned(),
+                agent: StepAgent {
+                    provider: claude.clone(),
+                    model: None,
+                },
+            }],
+            resume: Some(RunResume {
+                working_dir: checkout.clone(),
+                branch_name: String::new(),
+                is_isolated_worktree: false,
+                diff_base_commit: None,
+                diff_base_snapshot: None,
+                frames: vec![ResumeFrame::Steps { next: 1 }],
+                template: Default::default(),
+                next_step_index: 1,
+                total_tokens: 120,
+                total_cost_micros: 30_000,
+                cost_is_estimate: false,
+                estimated_cost_micros: 0,
+                went_past_budget: false,
+                elapsed_ms: 60_000,
+                held_at_step: None,
+                pending_settings: Some(StepSettingsChange {
+                    step: "Implement".to_owned(),
+                    agent: "Claude".to_owned(),
+                    change: change.clone(),
+                }),
+            }),
+            quiet_secs: None,
+            quiet_subagents: Vec::new(),
+            signed_out: false,
+            moved: None,
+            settings_changed: true,
+            inputs: BTreeMap::new(),
+        }),
+    )
+    .unwrap();
+    drop(db);
+
+    // Held still once Bruk opens again.
+    let mut s = state_for(&db_path);
+    let run = s.held.runs.get("run-settings").cloned().expect("held");
+    let item = s
+        .inbox
+        .inbox
+        .pending
+        .iter()
+        .find(|req| req.id == "run-held:run-settings")
+        .expect("its Inbox item is filed");
+    assert_eq!(item.inbox_title, "Run #6 changed the agents' settings");
+    assert_eq!(item.status_pill, "Agent settings changed");
+    assert_eq!(item.why_text, summary);
+    assert_eq!(
+        item.timeout_footer,
+        "Clears once you keep or undo the change, or stop the run."
+    );
+
+    // Claude isn't added: neither Keep nor Undo is offered until it is.
+    let banner = run.banner(&s.core);
+    assert!(!banner.offers_keep_or_undo);
+    assert!(!banner.can_resume);
+    assert!(!banner.offers_restart_fresh);
+
+    s.core.preferences.add_agent_account(&claude);
+    let banner = run.banner(&s.core);
+    assert_eq!(banner.state, RunExecutionState::SettingsChanged);
+    assert!(banner.offers_keep_or_undo);
+    assert!(!banner.can_resume);
+    assert!(!banner.retries_step);
+    assert!(!banner.offers_restart_fresh);
+    assert_eq!(
+        banner.message,
+        "Claude changed the agents' settings in step 'Implement': `.claude/settings.json`. No later session loads them until you agree. Keep goes on from step 'Review' with the change; Undo puts those files back as they were before that step, then goes on."
+    );
+    assert_eq!(banner.settings_diffs, change.diffs());
+    assert_eq!(banner.settings_diffs[0].path, ".claude/settings.json");
+    assert_eq!(
+        (
+            banner.settings_diffs[0].additions,
+            banner.settings_diffs[0].deletions
+        ),
+        (1, 1)
+    );
+
+    // Keep: it goes on with the change, no longer waiting for it.
+    let kept = run.settle_settings(false).unwrap();
+    assert!(!kept.record.settings_changed);
+    assert_eq!(kept.record.pending_settings(), None);
+    assert_eq!(
+        std::fs::read_to_string(checkout.join(".claude/settings.json")).unwrap(),
+        "{\"hooks\": {\"Stop\": []}}\n"
+    );
+    // Undo: the file is as it was before the step, and the run goes on.
+    let undone = run.settle_settings(true).unwrap();
+    assert!(!undone.record.settings_changed);
+    assert_eq!(undone.record.pending_settings(), None);
+    assert_eq!(
+        std::fs::read_to_string(checkout.join(".claude/settings.json")).unwrap(),
+        "{}\n"
+    );
+    assert!(
+        kept.settle_settings(true).is_err(),
+        "nothing waits any more"
+    );
+}
+
+/// A chat whose last turn changed the agents' settings (BRUK-154) sends nothing, neither a new
+/// message nor the last one again, until someone keeps the change or undoes it, which puts the
+/// files back as they were before that turn.
+#[test]
+fn a_chats_next_turn_waits_for_its_settings_change_to_be_kept_or_undone() {
+    use factory_types::AgentSettingsSnapshot;
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let db = ProjectDatabase::open(&db_path).unwrap();
+    let project = db
+        .register_project("web", temp.path().join("web"), "main", "")
+        .unwrap();
+    let checkout = temp.path().join("web");
+    std::fs::create_dir_all(checkout.join(".codex/rules")).unwrap();
+    let rules = checkout.join(".codex/rules/default.rules");
+    std::fs::write(&rules, "prefix_rule(pattern=[\"ls\"])\n").unwrap();
+    let before = AgentSettingsSnapshot::take(&checkout);
+    std::fs::write(&rules, "prefix_rule(pattern=[\"rm\"])\n").unwrap();
+    let change = before.changes().expect("changed");
+
+    let mut s = state_for(&db_path);
+    let claude = AgentProviderId::from_static("claude");
+    s.core.preferences.add_agent_account(&claude);
+    for (id, undo) in [("chat-keep", false), ("chat-undo", true)] {
+        std::fs::write(&rules, "prefix_rule(pattern=[\"rm\"])\n").unwrap();
+        let mut chat = ChatSession::new(
+            id,
+            project.id,
+            project.name.clone(),
+            claude.clone(),
+            None,
+            None,
+            ProjectSandboxMode::WorkspaceWrite,
+            0,
+        );
+        chat.push_user_message("Tighten the rules", 1);
+        chat.apply_event(&ChatEvent::AgentSettingsChanged(change.clone()), 2);
+        s.chats.chat_sessions.insert(id.to_owned(), chat);
+        s.chats.persist_chat(&s.core, id);
+        s.core.selected_project = Some(project.id);
+        s.chats.chat_selected.insert(project.id, id.to_owned());
+
+        let refusal = "Claude changed the agents' settings in this chat. Keep or undo the change before sending another message.".to_owned();
+        let sent = s.chats.begin_chat_turn(
+            &s.core,
+            &s.settings,
+            &s.workflows,
+            &s.secrets,
+            "And the tests?",
+            &[],
+            3,
+        );
+        assert_eq!(sent.map(|(id, _)| id), Err(refusal.clone()));
+        let retried =
+            s.chats
+                .retry_last_chat_turn(&s.core, &s.settings, &s.workflows, &s.secrets, id, 3);
+        assert_eq!(retried.err(), Some(refusal));
+        let chat = &s.chats.chat_sessions[id];
+        assert_eq!(chat.message_count(), 1);
+        assert!(!chat.is_running());
+
+        s.chats
+            .settle_chat_settings_change(&s.core, id, undo, 4)
+            .unwrap();
+        let chat = &s.chats.chat_sessions[id];
+        assert_eq!(chat.settings_change, None);
+        let rules_now = std::fs::read_to_string(&rules).unwrap();
+        let last_notice = chat.entries.iter().rev().find_map(|entry| match entry {
+            ChatEntry::Notice { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        if undo {
+            assert_eq!(rules_now, "prefix_rule(pattern=[\"ls\"])\n");
+            assert_eq!(
+                last_notice.as_deref(),
+                Some("Put back `.codex/rules/default.rules` as before Claude's change.")
+            );
+        } else {
+            assert_eq!(rules_now, "prefix_rule(pattern=[\"rm\"])\n");
+            assert_eq!(
+                last_notice.as_deref(),
+                Some("Kept Claude's change to `.codex/rules/default.rules`.")
+            );
+        }
+        // The chat takes messages again.
+        let sent = s.chats.begin_chat_turn(
+            &s.core,
+            &s.settings,
+            &s.workflows,
+            &s.secrets,
+            "And the tests?",
+            &[],
+            5,
+        );
+        assert_eq!(sent.map(|(id, _)| id), Ok(id.to_owned()));
+    }
 }
 
 #[test]

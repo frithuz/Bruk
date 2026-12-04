@@ -31,6 +31,8 @@ pub fn workflow_run_view() -> impl IntoElement {
     let attempt_details_open = signal(false);
     let toggled_tool_cards = signal(BTreeSet::<CardKey>::new());
     let collapsed_diff_files = signal(BTreeSet::<String>::new());
+    // The files of a held run's settings change people folded away (BRUK-154).
+    let collapsed_settings_files = signal(BTreeSet::<String>::new());
     // The module tab people chose, while it is in the tab bar. Its view is drawn outside the run's
     // canvas, which is built again on every event of the run, so it stays on screen meanwhile.
     let module_tab = computed(|| match store::workflow_run_tab() {
@@ -73,7 +75,8 @@ pub fn workflow_run_view() -> impl IntoElement {
                                     .gap(px(14.0))
                                     .child(run_header(&run));
                                 if let Some(banner) = store::active_held_run_banner() {
-                                    canvas = canvas.child(held_run_banner(banner));
+                                    canvas = canvas
+                                        .child(held_run_banner(banner, collapsed_settings_files));
                                 }
                                 canvas = canvas
                                     .child(step_pipeline_strip(&run, selected_idx))
@@ -208,10 +211,14 @@ fn run_header(run: &WorkflowRunViewData) -> impl IntoElement {
         RunExecutionState::Failed | RunExecutionState::Stopped => {
             (palette::status_error_bg(), palette::destructive_text())
         }
-        // Held before a step (BRUK-105) or at one that timed out (BRUK-116), as visibly either way.
+        // Held before a step (BRUK-105, BRUK-154) or at one that timed out (BRUK-116), as
+        // visibly either way.
         RunExecutionState::Frozen
         | RunExecutionState::NeedsSignIn
-        | RunExecutionState::TimedOut => (palette::pill_warning_bg(), palette::pill_warning_text()),
+        | RunExecutionState::TimedOut
+        | RunExecutionState::SettingsChanged => {
+            (palette::pill_warning_bg(), palette::pill_warning_text())
+        }
     };
 
     let pill_icon = match run.execution_state {
@@ -222,7 +229,8 @@ fn run_header(run: &WorkflowRunViewData) -> impl IntoElement {
         RunExecutionState::Failed
         | RunExecutionState::Frozen
         | RunExecutionState::NeedsSignIn
-        | RunExecutionState::TimedOut => icons::alert_circle(pill_fg).into_element(),
+        | RunExecutionState::TimedOut
+        | RunExecutionState::SettingsChanged => icons::alert_circle(pill_fg).into_element(),
         RunExecutionState::Stopped => icons::stop_square(pill_fg).into_element(),
     };
 
@@ -272,9 +280,39 @@ fn run_header(run: &WorkflowRunViewData) -> impl IntoElement {
 /// quiet, and for how long (BRUK-116). It offers what gives the run back (adding the agent,
 /// Preferences › Modules, or the agent's page), Resume once everything it needs is reachable (Retry
 /// Step for a run that timed out), Restart Fresh unless an agent needs signing in or the run timed
-/// out, and Stop Run.
-fn held_run_banner(banner: store::HeldRunBanner) -> impl IntoElement {
+/// out, and Stop Run. A run held for a change to the agents' settings (BRUK-154) shows how each file
+/// changed and offers Keep and Undo in place of Resume.
+fn held_run_banner(
+    banner: store::HeldRunBanner,
+    collapsed_settings_files: Signal<BTreeSet<String>>,
+) -> impl IntoElement {
     let mut actions = view().flex_row().items_center().gap(px(8.0));
+    if banner.offers_keep_or_undo {
+        let run_id = banner.run_id.clone();
+        actions = actions.child(
+            button()
+                .test_id("wf-held-keep-settings")
+                .accessibility_label("Keep")
+                .on_press(move || store::keep_held_run_settings(&run_id))
+                .px(px(14.0))
+                .py(px(7.0))
+                .rounded(px(7.5))
+                .bg(palette::nav_active_bg())
+                .active(|s| s.opacity(0.85))
+                .child(
+                    text("Keep")
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::nav_active_fg()),
+                ),
+        );
+        let run_id = banner.run_id.clone();
+        actions = actions.child(held_banner_button(
+            "wf-held-undo-settings",
+            "Undo".to_owned(),
+            move || store::undo_held_run_settings(&run_id),
+        ));
+    }
     if banner.can_resume {
         let run_id = banner.run_id.clone();
         let (test_id, label) = if banner.retries_step {
@@ -355,7 +393,28 @@ fn held_run_banner(banner: store::HeldRunBanner) -> impl IntoElement {
                 .text_size(px(12.5))
                 .text_color(palette::text_primary()),
         )
+        .child(settings_diff_cards(
+            &banner.settings_diffs,
+            collapsed_settings_files,
+        ))
         .child(actions)
+}
+
+/// How each file of a held run's settings change changed, as the Diff tab shows a file.
+fn settings_diff_cards(
+    diffs: &[DiffFileChange],
+    collapsed_files: Signal<BTreeSet<String>>,
+) -> impl IntoElement {
+    let collapsed = collapsed_files.get();
+    let mut cards = view().test_id("wf-held-settings-diffs").gap(px(8.0));
+    for file in diffs {
+        cards = cards.child(diff_file_card(
+            file,
+            collapsed.contains(&file.path),
+            collapsed_files,
+        ));
+    }
+    cards
 }
 
 fn held_banner_button(

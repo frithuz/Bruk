@@ -1665,9 +1665,10 @@ fn recent_run_row(workflow_name: &str, run: &WorkflowRecentRun) -> impl IntoElem
         RecentRunStatus::NeedsYou => palette::workflow_now_amber(),
         RecentRunStatus::Done => palette::success_text(),
         RecentRunStatus::Failed => palette::destructive_text(),
-        RecentRunStatus::Frozen | RecentRunStatus::NeedsSignIn | RecentRunStatus::TimedOut => {
-            palette::pill_warning_text()
-        }
+        RecentRunStatus::Frozen
+        | RecentRunStatus::NeedsSignIn
+        | RecentRunStatus::TimedOut
+        | RecentRunStatus::SettingsChanged => palette::pill_warning_text(),
     };
 
     button()

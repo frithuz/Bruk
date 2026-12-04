@@ -1025,6 +1025,27 @@ fn the_settings_page_says_a_login_in_the_keychain_isnt_used() {
     );
 }
 
+/// Codex's sandbox protects its own folders and the repository's, and asks before changing them,
+/// so the host asks or refuses rather than approving those edits as any other (BRUK-154).
+#[test]
+fn codex_declares_the_folders_its_sandbox_protects() {
+    let descriptor = Fixture::new().agent.descriptor();
+    assert_eq!(
+        descriptor.capabilities.protected_folders,
+        [".codex", ".agents", ".git"]
+    );
+    let caveat = descriptor
+        .caveats
+        .iter()
+        .find(|caveat| caveat.id == "protected-folders")
+        .expect("a caveat about Codex's protected folders");
+    assert!(
+        caveat
+            .body
+            .contains("Commands outside the sandbox setting is Ask me")
+    );
+}
+
 #[test]
 fn the_settings_page_says_workspace_write_commands_cant_reach_the_network() {
     let descriptor = Fixture::new().agent.descriptor();

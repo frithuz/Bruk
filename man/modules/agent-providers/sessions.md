@@ -340,7 +340,8 @@ policy sees what it has to decide, and the agent's own sandbox stops the rest:
   approval is an MCP call instead, never an escape: it names its server and, from the `tool_call`
   announced before it with the same id, its tool. The approval Codex sends when several calls to a
   server are waiting names only the server. Declare `refusal_cancels_turn`, since refusing ends
-  the whole turn.
+  the whole turn, and `protected_folders` (`.codex`, `.agents`, `.git`), so Bruk asks or refuses
+  rather than approving the edits Codex's sandbox protects.
 - **Antigravity.** It has no read-only mode or command sandbox, and not every write asks, so leave
   `enforces_read_only` off and let Bruk run read-only sessions in a throwaway copy or check them.
   A session in a copy (`SessionStartRequest::is_throwaway_copy`) removes the copy's entry from

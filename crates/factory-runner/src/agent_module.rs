@@ -62,7 +62,7 @@ use factory_module_api::{
     AgentProviderId, CancelToken,
     agent::{
         AgentDescriptor, AgentError, AgentEvent, FileDiff, McpServerState, PromptRequest,
-        StopReason, ToolCallStatus, ToolKind, ToolPolicy, UsageReport,
+        SandboxMode, StopReason, ToolCallStatus, ToolKind, ToolPolicy, UsageReport,
     },
 };
 use factory_modules::{
@@ -75,10 +75,12 @@ use factory_modules::{
     unreachable_mcp_servers,
 };
 use factory_secrets::{ResolvedSecrets, SecretsCache};
-use factory_types::{ProviderLabel, SubagentRun, SubagentWait};
+use factory_types::{
+    AgentSettingsChange, AgentSettingsSnapshot, ProviderLabel, SubagentRun, SubagentWait,
+};
 use factory_workflows::{
     definitions::{AgentTaskStepDef, WorkflowNodeDef},
-    run_hold::{AgentStepRef, HeldStep, StepAgent},
+    run_hold::{AgentStepRef, HeldStep, StepAgent, StepSettingsChange},
     step_context::{StepContextBundle, SubagentContextSpec, TemplateContext},
     workflow_run::{
         AttemptBanner, RunStepStatus, StepTranscriptEntry, TerminalBadgeTone, TerminalLine,
@@ -1598,6 +1600,12 @@ pub(crate) fn execute_module_step(
         }
     }
 
+    // A turn that can write may change the agents' settings, hooks or rules, which no later agent
+    // step loads before someone keeps the change or puts those files back (BRUK-154). Its
+    // subagents never run in a wider mode than it, and what they change counts as its own.
+    let settings_before = (sandbox_mode(bundle.sandbox) != SandboxMode::ReadOnly)
+        .then(|| AgentSettingsSnapshot::take(cursor.working_dir));
+
     let mut resolved = resolved;
     let mut used = StepUsage::default();
     let mut waits = 0;
@@ -1687,6 +1695,14 @@ pub(crate) fn execute_module_step(
         });
     };
     let stopped = cursor.control.is_stopped();
+    // Its session and its subagents' are closed by now, so what they changed in the agents'
+    // settings is all there, however the turn ended.
+    if let Some(change) = settings_before
+        .as_ref()
+        .and_then(AgentSettingsSnapshot::changes)
+    {
+        note_settings_change(cursor, step, &transcript, change);
+    }
     // What the read-only check after the turn found and put back reaches the transcript however
     // the turn ended (BRUK-131): in a turn that finishes, as the step's failure.
     let checked = read_only_check(&end).filter(|check| !check.is_clean());
@@ -1910,6 +1926,42 @@ pub(crate) fn execute_module_step(
     })
 }
 
+/// Keeps what an agent step's turn changed in the agents' settings, hooks or rules for someone to
+/// keep or put back (BRUK-154), and says so in its transcript: the run stops before its next agent
+/// step until someone does.
+fn note_settings_change(
+    cursor: &mut ExecutionCursor<'_>,
+    step: &AgentTaskStepDef,
+    transcript: &StepTranscript<'_>,
+    change: AgentSettingsChange,
+) {
+    let label = transcript.provider.label();
+    transcript.notice(
+        cursor,
+        cursor.redactor.redact(&format!(
+            "{label} changed the agents' settings, hooks or rules: {}. No later agent step of this run starts until you keep the change or undo it.",
+            change.listed()
+        )),
+    );
+    log::info!(
+        "workflow.step.settings_changed run_id={} step_index={} step={:?} files={}",
+        cursor.request.run_id,
+        transcript.step_index,
+        step.name,
+        change.files.len(),
+    );
+    match &mut cursor.pending_settings {
+        Some(pending) => pending.change.merge(change, cursor.working_dir),
+        None => {
+            cursor.pending_settings = Some(StepSettingsChange {
+                step: step.name.clone(),
+                agent: label,
+                change,
+            });
+        }
+    }
+}
+
 /// Ends an agent step whose agent, and subagents, sent nothing for the project's step timeout
 /// (BRUK-116), its agent's waits for them aside (BRUK-123): it shows as timed out, with what it
 /// used, and the run is held at it, to run it again under the same number (Retry Step) or stop.
@@ -1982,6 +2034,7 @@ fn time_out_step(
         quiet_subagents: transcript.quiet_subagents.clone(),
         signed_out: false,
         moved: None,
+        settings_changed: false,
         frames: Vec::new(),
     }))
 }
@@ -2037,6 +2090,7 @@ fn hold_before_session(
         quiet_subagents: Vec::new(),
         signed_out: false,
         moved: None,
+        settings_changed: false,
         frames: Vec::new(),
     }))
 }
@@ -2122,6 +2176,7 @@ fn hold_moved_step(
         quiet_subagents: Vec::new(),
         signed_out: false,
         moved: Some(moved),
+        settings_changed: false,
         frames: Vec::new(),
     }))
 }
@@ -2219,6 +2274,7 @@ fn sign_in_step(
         quiet_subagents: Vec::new(),
         signed_out: true,
         moved: None,
+        settings_changed: false,
         frames: Vec::new(),
     }))
 }

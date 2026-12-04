@@ -18,6 +18,7 @@ use crate::agent_pages::agent_found_signed_out;
 use crate::chats::access::new_chat_refusal;
 use crate::chats::attachments::{pasted_attachments_dir, remove_pasted_attachment};
 use crate::chats::git::refresh_chat_git_status;
+use crate::chats::settings_change::{chat_working_dir, settings_change_refusal};
 use crate::chats::{
     CHAT_PRUNING, CHAT_TRANSCRIPT_UNREADABLE, Chats, active_chat_id, chat_registry, chats,
 };
@@ -181,7 +182,8 @@ impl Chats {
     }
 
     /// Records the user's message in `chat_id` and resolves the turn to run. Fails, recording
-    /// nothing, while the chat is replying, archived, frozen, needs signing in or is being pruned.
+    /// nothing, while the chat is replying, archived, frozen, needs signing in, waits for a change
+    /// to the agents' settings to be kept or undone, or is being pruned.
     #[allow(clippy::too_many_arguments)]
     fn begin_turn_in_chat(
         &mut self,
@@ -225,6 +227,10 @@ impl Chats {
         }
         if let Some(lock) = core.chat_session_lock(session) {
             return Err(lock.message());
+        }
+        // What its last turn changed in the agents' settings waits for a person (BRUK-154).
+        if let Some(refusal) = settings_change_refusal(session) {
+            return Err(refusal);
         }
         if self.chats_pruning.contains(&chat_id) {
             return Err(CHAT_PRUNING.to_owned());
@@ -344,10 +350,7 @@ impl Chats {
             }),
             _ => None,
         };
-        let working_dir = worktree
-            .as_ref()
-            .map(|setup| setup.path.clone())
-            .unwrap_or_else(|| project.root_path.clone());
+        let working_dir = chat_working_dir(&session, &project.root_path);
 
         Ok(ChatTurnRequest {
             session_id: chat_id.to_owned(),
@@ -426,6 +429,9 @@ impl Chats {
         }
         if let Some(lock) = core.chat_session_lock(session) {
             return Err(lock.message());
+        }
+        if let Some(refusal) = settings_change_refusal(session) {
+            return Err(refusal);
         }
         let (text, attachments) = session
             .entries
@@ -794,6 +800,7 @@ fn send_messages_left_for_next_turn(chat_id: &str, messages: Vec<String>) {
             ChatSessionStatus::Stopped | ChatSessionStatus::Failed
         ) || chat.is_archived()
             || s.core.chat_session_lock(chat).is_some()
+            || chat.settings_change.is_some()
         {
             let quoted: Vec<String> = messages
                 .iter()

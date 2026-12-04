@@ -45,8 +45,8 @@ use factory_secrets::{
     SecretResolver,
 };
 use factory_types::{
-    AgentProviderId, ProjectId, ProjectSandboxMode, ProviderLabel, SubagentEnd, SubagentRun,
-    SubagentStatus, SubagentWait, micros_to_cents,
+    AgentProviderId, AgentSettingsChange, ProjectId, ProjectSandboxMode, ProviderLabel,
+    SubagentEnd, SubagentRun, SubagentStatus, SubagentWait, micros_to_cents,
 };
 use factory_workflows::{
     definitions::{AgentTaskStepDef, BrukCatalog},
@@ -566,6 +566,10 @@ pub struct ChatSession {
     /// even when its agent names them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_left_out: Vec<String>,
+    /// What a turn changed in the agents' settings, hooks or rules that nobody has kept or put
+    /// back yet (BRUK-154): the chat's next turn waits until someone does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_change: Option<AgentSettingsChange>,
     /// Questions the running turn waits on (a host to reach, a command to run outside the
     /// sandbox), oldest first. Never saved: a question doesn't outlive its turn.
     #[serde(skip)]
@@ -641,6 +645,7 @@ impl ChatSession {
             turn_start: 0,
             archived_at: None,
             mcp_left_out: Vec::new(),
+            settings_change: None,
             permission_prompts: Vec::new(),
             unreadable_provider: None,
             created_at: now,
@@ -958,6 +963,12 @@ impl ChatSession {
                 });
             }
             ChatEvent::McpServersReady(_) | ChatEvent::AgentSignedOut => return delta,
+            ChatEvent::AgentSettingsChanged(change) => match &mut self.settings_change {
+                // Nothing starts a turn while one waits, so this is only for a change that came
+                // in some other way.
+                Some(pending) => pending.absorb(change.clone()),
+                None => self.settings_change = Some(change.clone()),
+            },
             ChatEvent::SubagentStarted { run } => {
                 self.finish_streaming();
                 self.entries.push(ChatEntry::Subagent { run: run.clone() });
@@ -1403,6 +1414,10 @@ pub enum ChatEvent {
     /// freezes the chat as needing sign-in, with every other chat and workflow that needs the
     /// agent, until it is signed in again. Its [`ChatEvent::TurnFinished`] follows, failed.
     AgentSignedOut,
+    /// The turn, or one of its subagents, changed the agents' settings, hooks or rules (BRUK-154):
+    /// the chat's next turn waits until someone keeps the change or puts those files back
+    /// ([`ChatSession::settings_change`]). A notice saying so comes before it.
+    AgentSettingsChanged(AgentSettingsChange),
     /// The turn ended: `Idle` when it succeeded.
     TurnFinished {
         status: ChatSessionStatus,

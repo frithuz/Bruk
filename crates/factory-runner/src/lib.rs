@@ -51,7 +51,7 @@ use factory_workflows::{
     },
     run_hold::{
         AgentStepRef, HeldStep, LoopStepCapture, ResumeFrame, RunResume, StepAgent,
-        StepAgentDefaults, agent_steps, loop_fallback,
+        StepAgentDefaults, StepSettingsChange, agent_steps, loop_fallback,
     },
     shell_safety::workflow_shell_step_problems,
     step_context::{
@@ -124,7 +124,9 @@ pub enum RunnerError {
     /// The run stopped before a step: a step it could still reach uses an agent or model that
     /// can't be reached (BRUK-105). Or it stopped at an agent step whose agent went quiet for the
     /// project's step timeout (BRUK-116), turned out to be signed out (BRUK-117), or moved its
-    /// checkout in a read-only step in a way Bruk doesn't undo (BRUK-131).
+    /// checkout in a read-only step in a way Bruk doesn't undo (BRUK-131). Or it stopped before an
+    /// agent step because an earlier step changed the agents' settings, hooks or rules
+    /// (BRUK-154).
     #[error("held at step '{}': {}", .0.before.title, .0.hold.cause)]
     Held(Box<RunHeldAt>),
     /// A held run couldn't go on from where it stopped: its workflow no longer has the steps it
@@ -216,6 +218,10 @@ pub struct RunHeldAt {
     /// (BRUK-131): what its agent did, for people to read after its name ("checked out `fix` in
     /// place of `main`"). Going on runs it again.
     pub moved: Option<String>,
+    /// Set when the run stopped before the agent step `before` because an earlier step changed the
+    /// agents' settings, hooks or rules (BRUK-154), which the run's resume keeps
+    /// ([`RunResume::pending_settings`]) until someone keeps the change or puts those files back.
+    pub settings_changed: bool,
     /// Where the run is in its workflow, innermost first, filled in on the way up.
     frames: Vec<ResumeFrame>,
 }
@@ -223,7 +229,7 @@ pub struct RunHeldAt {
 impl RunHeldAt {
     /// The state a run held here takes.
     pub fn state(&self) -> RunExecutionState {
-        held_state(&self.hold, self.quiet)
+        held_state(&self.hold, self.quiet, self.settings_changed)
     }
 
     /// How the step `before` ended, when the run is held at it (it timed out, found its agent
@@ -266,6 +272,9 @@ pub struct RunHoldReport {
     /// Set when the step `before`, read-only, moved its checkout in a way Bruk doesn't undo
     /// (BRUK-131): what its agent did, for people to read after its name.
     pub moved: Option<String>,
+    /// Set when the run stopped before the agent step `before` because an earlier step changed the
+    /// agents' settings, hooks or rules (BRUK-154): `resume` has the change.
+    pub settings_changed: bool,
     /// Where it goes on from; `None` when it stopped before it started.
     pub resume: Option<RunResume>,
 }
@@ -273,14 +282,21 @@ pub struct RunHoldReport {
 impl RunHoldReport {
     /// The state the run is held in.
     pub fn state(&self) -> RunExecutionState {
-        held_state(&self.hold, self.quiet)
+        held_state(&self.hold, self.quiet, self.settings_changed)
     }
 }
 
-/// Timed out when the step went quiet, and otherwise as the agent hold says.
-fn held_state(hold: &AgentHold, quiet: Option<Duration>) -> RunExecutionState {
+/// Timed out when the step went quiet, waiting for its settings change to be kept or undone when
+/// an earlier step changed the agents' settings, and otherwise as the agent hold says.
+fn held_state(
+    hold: &AgentHold,
+    quiet: Option<Duration>,
+    settings_changed: bool,
+) -> RunExecutionState {
     if quiet.is_some() {
         RunExecutionState::TimedOut
+    } else if settings_changed {
+        RunExecutionState::SettingsChanged
     } else {
         hold.state()
     }
@@ -992,6 +1008,7 @@ pub fn execute_workflow_blocking(
         estimated_cost_micros: resume.as_ref().map_or(0, |r| r.estimated_cost_micros),
         went_past_budget: resume.as_ref().is_some_and(|r| r.went_past_budget),
         retried_step: resume.as_ref().and_then(|r| r.held_at_step),
+        pending_settings: resume.as_ref().and_then(|r| r.pending_settings.clone()),
         secrets_cache: RunSecretsCache::new(),
         redactor: SecretRedactor::empty(),
         run_secrets: Vec::new(),
@@ -1087,6 +1104,7 @@ pub fn execute_workflow_blocking(
             quiet_subagents,
             signed_out,
             moved,
+            settings_changed,
             mut frames,
         } = *at;
         frames.reverse();
@@ -1114,6 +1132,7 @@ pub fn execute_workflow_blocking(
             went_past_budget: state.went_past_budget,
             elapsed_ms: total_duration_ms,
             held_at_step,
+            pending_settings: state.pending_settings.clone(),
         };
         let _ = tx.send(RunnerEvent::RunHeld {
             report: Box::new(RunHoldReport {
@@ -1125,6 +1144,7 @@ pub fn execute_workflow_blocking(
                 quiet_subagents,
                 signed_out,
                 moved,
+                settings_changed,
                 resume: Some(resume),
             }),
         });
@@ -1179,6 +1199,7 @@ fn hold_before_start(
         quiet_subagents: Vec::new(),
         signed_out: false,
         moved: None,
+        settings_changed: false,
         frames: Vec::new(),
     }))
 }
@@ -1220,6 +1241,7 @@ fn finish_held_before_start(
             quiet_subagents: Vec::new(),
             signed_out: false,
             moved: None,
+            settings_changed: false,
             resume: None,
         }),
     });
@@ -1334,6 +1356,9 @@ struct ExecutionCursor<'a> {
     /// For a run going on at the step it was held at (Retry Step): how that step ended, until the
     /// run is back at it and has checked its budget (BRUK-128).
     retried_step: Option<RunStepStatus>,
+    /// What an agent step changed in the agents' settings that nobody has kept or put back yet
+    /// (BRUK-154): the run stops before its next agent step while there is one.
+    pending_settings: Option<StepSettingsChange>,
     /// Per-run secret cache; cleared and zeroized on ApprovalGate suspension.
     secrets_cache: RunSecretsCache,
     /// Structured redactor built from all resolved secrets used in this run (`run_secrets`). It
@@ -1409,6 +1434,46 @@ impl ExecutionCursor<'_> {
             quiet_subagents: Vec::new(),
             signed_out: false,
             moved: None,
+            settings_changed: false,
+            frames: Vec::new(),
+        })))
+    }
+
+    /// Stops the run before agent step `node` while what an earlier step changed in the agents'
+    /// settings, hooks or rules waits for someone to keep it or put those files back (BRUK-154),
+    /// so no later session loads it before a person has agreed to it. Steps of other kinds run.
+    fn hold_for_settings(&self, node: &WorkflowNodeDef) -> Result<(), RunnerError> {
+        let (WorkflowNodeDef::AgentTask(step), Some(pending)) = (node, &self.pending_settings)
+        else {
+            return Ok(());
+        };
+        // A step whose agent definition isn't in the catalog fails saying so once it runs.
+        let blocked = agent_defaults(self.request)
+            .agent_step(step)
+            .unwrap_or_else(|| AgentStepRef {
+                step_id: step.id.clone(),
+                title: step.name.clone(),
+                agent: StepAgent {
+                    provider: self.request.default_provider.clone(),
+                    model: None,
+                },
+            });
+        Err(RunnerError::Held(Box::new(RunHeldAt {
+            before: HeldStep {
+                index: self.next_step_index,
+                title: step.name.clone(),
+            },
+            blocked,
+            hold: AgentHold {
+                needs_sign_in: false,
+                cause: pending.cause(),
+            },
+            ahead: self.agent_steps_from(node),
+            quiet: None,
+            quiet_subagents: Vec::new(),
+            signed_out: false,
+            moved: None,
+            settings_changed: true,
             frames: Vec::new(),
         })))
     }
@@ -1641,6 +1706,7 @@ fn execute_node(
             wait_at_budget(cursor, node.name(), step_index, status)?;
         }
         cursor.hold_before_step(node)?;
+        cursor.hold_for_settings(node)?;
     }
 
     match node {

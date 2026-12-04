@@ -86,6 +86,16 @@ to leave the sandbox like any other. See [Network access and sandbox escapes](ne
 Workspace-write sessions can also write to `/tmp` and `$TMPDIR`, and sandboxed commands can read
 `$CODEX_HOME/auth.json`, your own Codex credentials included when the login is linked.
 
+Codex's sandbox protects `.codex`, `.agents` and `.git` at the top of the working directory, and
+Codex asks before changing anything there. What it would write there loads in later sessions (its
+config, hooks and rules) or rewrites the repository itself, so Bruk doesn't approve those edits as
+it would any other in the working directory: in workspace write and full access alike, it asks you
+when the project's **Commands outside the sandbox** setting is **Ask me**, and refuses them
+otherwise. Whatever a step
+or reply does change there anyway waits for you to keep or undo it (see
+[Agent settings changes](../workflows/held-runs.md#agent-settings-changes)). The agent's page says
+so under **Good to know**.
+
 ## Tool lists
 
 Codex says which tool it uses only for MCP tools (below). It runs commands in its sandbox without

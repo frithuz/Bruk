@@ -143,6 +143,8 @@ impl AgentProvider for CodexAgent {
             .with_mcp_http(true)
             .with_command_sandbox(true)
             .with_enforced_read_only(true)
+            // Its sandbox keeps these from being written, and asks first (BRUK-154).
+            .with_protected_folders([".codex", ".agents", ".git"])
             .with_refusal_cancels_turn(true)
             .with_sign_out(true)
             .with_version_pinning(true)
@@ -162,6 +164,8 @@ impl AgentProvider for CodexAgent {
                 "Bruk links your Codex login only when Codex keeps it in a file, auth.json in $CODEX_HOME or ~/.codex. A login your Codex keeps in the Keychain (cli_auth_credentials_store set to keyring or auto) isn't used: sign in here instead."))
             .with_caveat(Notice::new("login-file", NoticeTone::Warning, "Shell access to credentials",
                 "Sandboxed commands can read $CODEX_HOME/auth.json, including your Codex credentials when you use a linked login."))
+            .with_caveat(Notice::new("protected-folders", NoticeTone::Info, "Protected folders",
+                "Codex asks before changing .codex, .agents or .git. Bruk doesn't approve that on its own in any mode: it asks you when the project's Commands outside the sandbox setting is Ask me, and refuses otherwise."))
             .with_caveat(Notice::new("escalation", NoticeTone::Warning, "Approving an escalation",
                 "Approving a command that requests access outside the sandbox lets it run with the sandbox fully disabled."))
             .with_caveat(Notice::new("network", NoticeTone::Info, "No network access in Workspace write",

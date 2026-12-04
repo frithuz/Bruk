@@ -201,6 +201,7 @@ fn run_state(state: RunExecutionState) -> RunState {
         RunExecutionState::Frozen => RunState::Frozen,
         RunExecutionState::NeedsSignIn => RunState::NeedsSignIn,
         RunExecutionState::TimedOut => RunState::TimedOut,
+        RunExecutionState::SettingsChanged => RunState::SettingsChanged,
     }
 }
 

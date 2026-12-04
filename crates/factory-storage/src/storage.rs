@@ -1127,7 +1127,7 @@ impl ProjectDatabase {
                  summary = excluded.summary,
                  view_json = excluded.view_json,
                  finished_at = excluded.finished_at,
-                 hold_json = CASE WHEN excluded.status IN (?21, ?22, ?23)
+                 hold_json = CASE WHEN excluded.status IN (?21, ?22, ?23, ?24)
                      THEN workflow_runs.hold_json ELSE NULL END",
             params![
                 run.id,
@@ -1155,6 +1155,7 @@ impl ProjectDatabase {
                 serde_json::to_string(&RunExecutionState::Frozen)?,
                 serde_json::to_string(&RunExecutionState::NeedsSignIn)?,
                 serde_json::to_string(&RunExecutionState::TimedOut)?,
+                serde_json::to_string(&RunExecutionState::SettingsChanged)?,
             ],
         )?;
         Ok(())
@@ -3797,6 +3798,7 @@ mod tests {
             quiet_subagents: Vec::new(),
             signed_out: false,
             moved: None,
+            settings_changed: false,
             inputs: BTreeMap::new(),
         };
         let finished = PersistedWorkflowRun {

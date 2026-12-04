@@ -8,6 +8,14 @@
 //! | Workspace write | the above, edits inside the working directory, sandboxed commands, the project's trusted hosts | other hosts and sandbox escapes, when the project's policy says to ask | edits elsewhere or to unnamed files, other hosts and sandbox escapes when it doesn't, the tools of MCP servers the session didn't start |
 //! | Full access | everything but the tools of MCP servers the session didn't start | — | the tools of MCP servers the session didn't start |
 //!
+//! An edit, delete or move inside a folder the agent's own sandbox protects
+//! ([`protected_folders`](factory_module_api::agent::AgentCapabilities::protected_folders), Codex's
+//! `.codex`, `.agents` and `.git`, BRUK-154) isn't approved as any other in the working directory
+//! would be: the agent asks only because its sandbox stops it, and what it writes there (its
+//! config, hooks and rules, or the repository itself) loads in later sessions. In every mode but
+//! read-only, which refuses every edit anyway, it is asked about when the project's Commands outside
+//! the sandbox setting is Ask me, and refused otherwise.
+//!
 //! A request the policy leaves to people ([`Ruling::Ask`]) is put to them by the host
 //! ([`PermissionPrompter`](crate::PermissionPrompter)): allowed once, or refused when they deny
 //! it, nobody answers in time, or there is nobody to ask. A read-only session never asks.
@@ -83,6 +91,8 @@ pub struct PolicyContext {
     mcp_servers: Vec<String>,
     /// The host serves the session Bruk's own MCP server.
     bruk_server: bool,
+    /// Folders at the top of the working directory the agent's own sandbox protects, by name.
+    protected_folders: Vec<String>,
 }
 
 impl PolicyContext {
@@ -98,7 +108,25 @@ impl PolicyContext {
             tools: ToolPolicy::default(),
             mcp_servers: Vec::new(),
             bruk_server: false,
+            protected_folders: Vec::new(),
         }
+    }
+
+    /// Folders at the top of the working directory that the agent's own sandbox protects
+    /// ([`AgentCapabilities::protected_folders`](factory_module_api::agent::AgentCapabilities::protected_folders)),
+    /// where an edit is asked about or refused rather than allowed.
+    #[must_use]
+    pub fn with_protected_folders<I, S>(mut self, folders: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.protected_folders = folders.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn protected_folders(&self) -> &[String] {
+        &self.protected_folders
     }
 
     /// Whether the host serves the session Bruk's own MCP server, whose calls are always allowed.
@@ -204,6 +232,11 @@ pub fn evaluate(request: &PermissionRequest, ctx: &PolicyContext) -> Verdict {
         return Verdict::Refuse(reason);
     }
     let mode = ctx.sandbox_mode;
+    if mode != SandboxMode::ReadOnly
+        && let Some(verdict) = protected_change(request, ctx)
+    {
+        return verdict;
+    }
     match mode {
         SandboxMode::FullAccess => Verdict::Allow,
         SandboxMode::ReadOnly => {
@@ -223,12 +256,7 @@ pub fn evaluate(request: &PermissionRequest, ctx: &PolicyContext) -> Verdict {
                 request.kind,
                 ToolKind::Edit | ToolKind::Delete | ToolKind::Move
             ) {
-                let paths: Vec<&Path> = request
-                    .locations
-                    .iter()
-                    .map(|location| location.path.as_path())
-                    .chain(request.diffs.iter().map(|diff| diff.path.as_path()))
-                    .collect();
+                let paths = changed_paths(request);
                 if paths.is_empty() {
                     return Verdict::Refuse(format!(
                         "{} without saying which files isn't allowed in a workspace-write step",
@@ -246,6 +274,68 @@ pub fn evaluate(request: &PermissionRequest, ctx: &PolicyContext) -> Verdict {
             Verdict::Allow
         }
     }
+}
+
+/// The paths an edit, delete or move says it changes.
+fn changed_paths(request: &PermissionRequest) -> Vec<&Path> {
+    request
+        .locations
+        .iter()
+        .map(|location| location.path.as_path())
+        .chain(request.diffs.iter().map(|diff| diff.path.as_path()))
+        .collect()
+}
+
+/// An edit, delete or move inside a folder the agent's sandbox protects, in every mode: asked
+/// about when the project's Commands outside the sandbox setting is Ask me, and refused otherwise.
+/// `None` when `request` changes nothing there.
+fn protected_change(request: &PermissionRequest, ctx: &PolicyContext) -> Option<Verdict> {
+    if ctx.protected_folders.is_empty()
+        || !matches!(
+            request.kind,
+            ToolKind::Edit | ToolKind::Delete | ToolKind::Move
+        )
+    {
+        return None;
+    }
+    let (path, folder) = changed_paths(request).into_iter().find_map(|path| {
+        protected_folder_of(&ctx.working_dir, path, &ctx.protected_folders)
+            .map(|folder| (path, folder))
+    })?;
+    let path = path.strip_prefix(&ctx.working_dir).unwrap_or(path);
+    Some(match ctx.network.sandbox_escapes {
+        SandboxRequestAnswer::Ask => Verdict::Ask(format!(
+            "{} `{}`, in `{folder}`, which the agent's own sandbox protects",
+            kind_label(request.kind),
+            path.display()
+        )),
+        SandboxRequestAnswer::Deny => Verdict::Refuse(format!(
+            "`{}` is in `{folder}`, which the agent's own sandbox protects: Bruk only lets an agent change files there when the project's Commands outside the sandbox setting is Ask me, and someone allows it",
+            path.display()
+        )),
+    })
+}
+
+/// The folder of `folders`, at the top of `root` (canonical), that `path` is inside, if any: as
+/// it's written, or as it resolves through symbolic links as far as it exists.
+fn protected_folder_of<'a>(root: &Path, path: &Path, folders: &'a [String]) -> Option<&'a str> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let normalized = normalize(&joined)?;
+    let resolved = canonicalize_existing(&normalized).ok();
+    folders
+        .iter()
+        .find(|folder| {
+            let protected = root.join(folder.as_str());
+            normalized.starts_with(&protected)
+                || resolved
+                    .as_ref()
+                    .is_some_and(|resolved| resolved.starts_with(&protected))
+        })
+        .map(String::as_str)
 }
 
 /// Why the agent's tool lists rule `request` out, if they do: by the tool's name when the request
@@ -743,6 +833,78 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
         let ctx = ctx(SandboxMode::WorkspaceWrite, dir.path());
         let edit = request(ToolKind::Edit).with_location(FileLocation::new("link/file"));
+        assert!(refused(&decide(&edit, &ctx).0));
+    }
+
+    /// Codex protects its own folders and the repository's (BRUK-154): Bruk doesn't approve a
+    /// change there as it would any other in the working directory, in any mode. It asks when the
+    /// project's Commands outside the sandbox setting is Ask me, and refuses otherwise.
+    #[test]
+    fn changes_in_a_folder_the_agents_sandbox_protects_are_asked_about_or_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".codex")).unwrap();
+        let protected = [".codex", ".agents", ".git"];
+        let patches = [
+            request(ToolKind::Edit).with_diff(FileDiff::new(".codex/config.toml", "x = 1")),
+            request(ToolKind::Edit)
+                .with_location(FileLocation::new(dir.path().join(".codex/rules/a.rules"))),
+            request(ToolKind::Edit).with_diff(FileDiff::new(".agents/hooks.json", "{}")),
+            request(ToolKind::Delete).with_location(FileLocation::new(".git/hooks/pre-commit")),
+            request(ToolKind::Move).with_location(FileLocation::new("src/../.agents/skills/a.md")),
+        ];
+        for mode in [SandboxMode::WorkspaceWrite, SandboxMode::FullAccess] {
+            for escapes in [SandboxRequestAnswer::Ask, SandboxRequestAnswer::Deny] {
+                let ctx = ctx(mode, dir.path())
+                    .with_network_policy(asking(SandboxRequestAnswer::Deny, escapes, &[]))
+                    .with_protected_folders(protected);
+                for patch in &patches {
+                    let ruling = rule(patch, &ctx);
+                    match escapes {
+                        SandboxRequestAnswer::Ask => assert!(
+                            matches!(&ruling, Ruling::Ask { subject } if subject.contains("which the agent's own sandbox protects")),
+                            "{mode:?} {patch:?}: {ruling:?}"
+                        ),
+                        SandboxRequestAnswer::Deny => {
+                            let (decision, reason) = decide(patch, &ctx);
+                            assert!(refused(&decision), "{mode:?} {patch:?}");
+                            assert!(
+                                reason
+                                    .unwrap()
+                                    .contains("Commands outside the sandbox setting is Ask me"),
+                                "{mode:?} {patch:?}"
+                            );
+                        }
+                    }
+                }
+                // Other files in the working directory are what they were.
+                let elsewhere =
+                    request(ToolKind::Edit).with_diff(FileDiff::new("src/.codex.rs", "x"));
+                assert!(allowed(&decide(&elsewhere, &ctx).0), "{mode:?}");
+                let lookalike = request(ToolKind::Edit).with_diff(FileDiff::new(".codexrc", "x"));
+                assert!(allowed(&decide(&lookalike, &ctx).0), "{mode:?}");
+            }
+        }
+        let ask = asking(SandboxRequestAnswer::Ask, SandboxRequestAnswer::Ask, &[]);
+        // An agent that protects nothing has its edits there allowed as any other.
+        let plain = ctx(SandboxMode::WorkspaceWrite, dir.path()).with_network_policy(ask.clone());
+        assert!(allowed(&decide(&patches[0], &plain).0));
+        // A read-only session refuses them as every edit, without asking.
+        let read_only = ctx(SandboxMode::ReadOnly, dir.path())
+            .with_network_policy(ask)
+            .with_protected_folders(protected);
+        let (decision, reason) = decide(&patches[0], &read_only);
+        assert!(refused(&decision));
+        assert!(reason.unwrap().contains("read-only step"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_into_a_protected_folder_counts_as_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".codex")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join(".codex"), dir.path().join("config")).unwrap();
+        let ctx = ctx(SandboxMode::WorkspaceWrite, dir.path()).with_protected_folders([".codex"]);
+        let edit = request(ToolKind::Edit).with_location(FileLocation::new("config/config.toml"));
         assert!(refused(&decide(&edit, &ctx).0));
     }
 

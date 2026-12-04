@@ -35,6 +35,12 @@
 //! another branch checked out, or the branch's history rewritten. It's frozen at that step, its
 //! banner and Inbox item say what moved, and it offers Retry Step, for once people have put the
 //! checkout back, and Stop Run.
+//!
+//! And a run whose agent step changed the agents' settings, hooks or rules (BRUK-154), before its
+//! next agent step: its banner names the step and the files and shows how they changed, its Inbox
+//! item says so, and it offers Keep, which goes on with the change, Undo, which puts those files
+//! back as they were before that step and then goes on, and Stop Run, which leaves them as they
+//! are. Keep and Undo are offered once nothing else holds it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -44,7 +50,9 @@ use factory_github::QueueRunOutcome;
 use factory_modules::subagents::quiet_cause;
 use factory_runner::AgentHold;
 use factory_storage::{PersistedWorkflowRun, ProjectDatabase};
-use factory_types::{ProjectId, ProviderLabel, current_unix_seconds, default_provider};
+use factory_types::{
+    DiffFileChange, ProjectId, ProviderLabel, current_unix_seconds, default_provider,
+};
 use factory_workflows::{
     AgentStepRef, HeldRunRecord, RecentRunStatus, RunExecutionState, StepAgent, WorkflowRecentRun,
 };
@@ -101,9 +109,39 @@ impl HeldRun {
             HeldAt::SignedOut
         } else if self.record.moved.is_some() {
             HeldAt::Moved
+        } else if self.record.settings_changed {
+            HeldAt::SettingsChanged
         } else {
             HeldAt::Before
         }
+    }
+
+    /// The run as it goes on once someone keeps what its step changed in the agents' settings
+    /// (Keep), or puts those files back as they were before that step (Undo): no longer waiting
+    /// for the change (BRUK-154). An error says what couldn't be put back, and the run waits as
+    /// it was.
+    pub(crate) fn settle_settings(&self, undo: bool) -> Result<HeldRun, String> {
+        let mut run = self.clone();
+        let resume = run.record.resume.as_mut();
+        let Some((pending, working_dir)) = resume.and_then(|resume| {
+            let pending = resume.pending_settings.take()?;
+            Some((pending, resume.working_dir.clone()))
+        }) else {
+            return Err(format!(
+                "Run #{} has no change to the agents' settings to keep or undo",
+                self.saved.run_number
+            ));
+        };
+        if undo {
+            pending.change.undo(&working_dir).map_err(|problems| {
+                format!(
+                    "Run #{} couldn't undo the change: {problems}",
+                    self.saved.run_number
+                )
+            })?;
+        }
+        run.record.settings_changed = false;
+        Ok(run)
     }
 
     /// The agent of the step it is held at or before, as people read it.
@@ -136,6 +174,8 @@ impl HeldRun {
                 can_resume: true,
                 offers_restart_fresh: false,
                 retries_step: true,
+                settings_diffs: Vec::new(),
+                offers_keep_or_undo: false,
             },
             None if let Some(moved) = &self.record.moved => HeldRunBanner {
                 run_id: self.saved.id.clone(),
@@ -148,6 +188,8 @@ impl HeldRun {
                 can_resume: true,
                 offers_restart_fresh: false,
                 retries_step: true,
+                settings_diffs: Vec::new(),
+                offers_keep_or_undo: false,
             },
             None if held_at == HeldAt::SignedOut => HeldRunBanner {
                 run_id: self.saved.id.clone(),
@@ -159,6 +201,24 @@ impl HeldRun {
                 can_resume: true,
                 offers_restart_fresh: false,
                 retries_step: true,
+                settings_diffs: Vec::new(),
+                offers_keep_or_undo: false,
+            },
+            None if held_at == HeldAt::SettingsChanged => HeldRunBanner {
+                run_id: self.saved.id.clone(),
+                state: self.saved.status,
+                message: settings_message(before, self.record.pending_settings()),
+                action: None,
+                can_resume: false,
+                // A fresh run in the same checkout would load the change too.
+                offers_restart_fresh: false,
+                retries_step: false,
+                settings_diffs: self
+                    .record
+                    .pending_settings()
+                    .map(|pending| pending.change.diffs())
+                    .unwrap_or_default(),
+                offers_keep_or_undo: true,
             },
             None => HeldRunBanner {
                 run_id: self.saved.id.clone(),
@@ -175,6 +235,8 @@ impl HeldRun {
                 can_resume: true,
                 offers_restart_fresh: true,
                 retries_step: false,
+                settings_diffs: Vec::new(),
+                offers_keep_or_undo: false,
             },
             Some((step, lock)) => HeldRunBanner {
                 run_id: self.saved.id.clone(),
@@ -182,9 +244,14 @@ impl HeldRun {
                 message: held_message(before, &step.title, &lock, held_at),
                 action: lock.action(),
                 can_resume: false,
-                // A run held at its step offers Retry Step and Stop Run only.
-                offers_restart_fresh: !retries_step && lock.offers_start_fresh(),
+                // A run held at its step offers Retry Step and Stop Run only, and one held for a
+                // change to the agents' settings doesn't start fresh in the same checkout either.
+                offers_restart_fresh: !retries_step
+                    && held_at != HeldAt::SettingsChanged
+                    && lock.offers_start_fresh(),
                 retries_step,
+                settings_diffs: Vec::new(),
+                offers_keep_or_undo: false,
             },
         }
     }
@@ -204,6 +271,9 @@ impl HeldRun {
             HeldAt::TimedOut => format!("Run #{} timed out", run.run_number),
             HeldAt::SignedOut => format!("Run #{} needs sign-in", run.run_number),
             HeldAt::Moved => format!("Run #{}'s checkout moved", run.run_number),
+            HeldAt::SettingsChanged => {
+                format!("Run #{} changed the agents' settings", run.run_number)
+            }
             HeldAt::Before => format!("Run #{} is {}", run.run_number, state.to_lowercase()),
         };
         let why = run.summary.clone();
@@ -229,10 +299,14 @@ impl HeldRun {
             status_pill: state.to_owned(),
             why_text: why.clone(),
             deadline_badge: None,
-            timeout_footer: if self.held_at().retries_step() {
-                "Clears once the step is retried or the run is stopped.".to_owned()
-            } else {
-                "Clears once the run is resumed, restarted or stopped.".to_owned()
+            timeout_footer: match self.held_at() {
+                HeldAt::SettingsChanged => {
+                    "Clears once you keep or undo the change, or stop the run.".to_owned()
+                }
+                held_at if held_at.retries_step() => {
+                    "Clears once the step is retried or the run is stopped.".to_owned()
+                }
+                _ => "Clears once the run is resumed, restarted or stopped.".to_owned(),
             },
             note_placeholder: String::new(),
             body: AttentionRequestBody::RunHeld(RunHeldDetail {
@@ -255,13 +329,31 @@ enum HeldAt {
     SignedOut,
     /// At its step, read-only, which moved its checkout in a way Bruk doesn't undo (BRUK-131).
     Moved,
+    /// Before its step, an agent step, as an earlier step changed the agents' settings, hooks or
+    /// rules (BRUK-154).
+    SettingsChanged,
 }
 
 impl HeldAt {
     /// Whether going on runs its step again (Retry Step), rather than going on before it.
     fn retries_step(self) -> bool {
-        self != Self::Before
+        !matches!(self, Self::Before | Self::SettingsChanged)
     }
+}
+
+/// What a run held before step `before` for a change to the agents' settings says, naming the
+/// step that changed them and the files, and what Keep and Undo do.
+fn settings_message(
+    before: &str,
+    pending: Option<&factory_workflows::StepSettingsChange>,
+) -> String {
+    let changed = pending.map_or_else(
+        || "An earlier step changed the agents' settings".to_owned(),
+        |pending| format!("{}: {}", pending.cause(), pending.change.listed()),
+    );
+    format!(
+        "{changed}. No later session loads them until you agree. Keep goes on from step '{before}' with the change; Undo puts those files back as they were before that step, then goes on."
+    )
 }
 
 /// The state a run held for `lock` is in.
@@ -371,6 +463,12 @@ pub struct HeldRunBanner {
     /// The run is held at its step, which timed out (BRUK-116) or found its agent signed out
     /// (BRUK-117), so Resume runs that step again: Retry Step.
     pub retries_step: bool,
+    /// For a run held for a change to the agents' settings (BRUK-154): how each file changed, as
+    /// the Diff tab shows a file.
+    pub settings_diffs: Vec<DiffFileChange>,
+    /// Keep and Undo are offered in place of Resume: the run waits for a change to the agents'
+    /// settings, and nothing else holds it.
+    pub offers_keep_or_undo: bool,
 }
 
 /// The runs held before a step, by run id.
@@ -731,6 +829,10 @@ pub fn resume_held_run(run_id: &str) {
         return;
     };
     let held_at = run.held_at();
+    // A run held for a change to the agents' settings goes on through Keep or Undo (BRUK-154).
+    if held_at == HeldAt::SettingsChanged {
+        return;
+    }
     let locked = core().with_untracked(|core| run.locked_step(core));
     if let Some((step, lock)) = locked {
         let message = held_message(&run.record.before_step.title, &step.title, &lock, held_at);
@@ -751,6 +853,79 @@ pub fn resume_held_run(run_id: &str) {
         ("Resumed", format!("Resumed run #{run_number}"))
     };
     match resume_run(run) {
+        Ok(()) => {
+            let mut closed = None;
+            batch(|| {
+                held_runs().update(|held| {
+                    held.runs.remove(run_id);
+                });
+                inbox().update(|inbox| closed = inbox.settle_held_run(run_id, outcome));
+                shell().update(|shell| {
+                    shell.status_message = Some(status);
+                });
+            });
+            close_notifications(closed.into_iter().collect());
+        }
+        Err(err) => {
+            shell().update(|shell| shell.status_message = Some(err));
+        }
+    }
+}
+
+/// Goes on with held run `run_id`, held for what a step changed in the agents' settings, hooks or
+/// rules (BRUK-154), with the change: Keep.
+pub fn keep_held_run_settings(run_id: &str) {
+    settle_held_run_settings(run_id, false);
+}
+
+/// Puts back the files a step of held run `run_id` changed in the agents' settings, hooks or rules
+/// as they were before that step, then goes on with the run (BRUK-154): Undo.
+pub fn undo_held_run_settings(run_id: &str) {
+    settle_held_run_settings(run_id, true);
+}
+
+fn settle_held_run_settings(run_id: &str, undo: bool) {
+    let Some(run) = held_runs().with_untracked(|held| held.runs.get(run_id).cloned()) else {
+        return;
+    };
+    if run.held_at() != HeldAt::SettingsChanged {
+        return;
+    }
+    let held_at = run.held_at();
+    let locked = core().with_untracked(|core| run.locked_step(core));
+    if let Some((step, lock)) = locked {
+        let message = held_message(&run.record.before_step.title, &step.title, &lock, held_at);
+        shell().update(|shell| shell.status_message = Some(message));
+        return;
+    }
+    let run_number = run.saved.run_number;
+    let settled = match run.settle_settings(undo) {
+        Ok(settled) => settled,
+        Err(err) => {
+            log::warn!(
+                target: "bruk::workflow",
+                "workflow.run.settings_undo_failed run_id={run_id} err={err}"
+            );
+            shell().update(|shell| shell.status_message = Some(err));
+            return;
+        }
+    };
+    log::info!(
+        target: "bruk::workflow",
+        "workflow.run.settings_settled run_id={run_id} run_number={run_number} undo={undo}"
+    );
+    let (outcome, status) = if undo {
+        (
+            "Undid the change",
+            format!("Put the agents' settings back and resumed run #{run_number}"),
+        )
+    } else {
+        (
+            "Kept the change",
+            format!("Kept the agents' settings change and resumed run #{run_number}"),
+        )
+    };
+    match resume_run(settled) {
         Ok(()) => {
             let mut closed = None;
             batch(|| {

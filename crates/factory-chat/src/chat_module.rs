@@ -44,6 +44,12 @@
 //! Claude's own work after the turn, such as a background command finishing) counts toward the
 //! turn.
 //!
+//! A turn that can write (workspace write or full access) may change the agents' settings, hooks
+//! or rules in the chat's working directory (BRUK-154), which its next turn's session would load.
+//! What it, or one of its subagents, changed there comes once its session has closed
+//! ([`ChatEvent::AgentSettingsChanged`]), after a notice saying so, and the chat's next turn waits
+//! until someone keeps the change or puts those files back.
+//!
 //! [`ModuleHost::open_session`]: factory_modules::ModuleHost::open_session
 
 use std::{
@@ -60,8 +66,8 @@ use factory_module_api::{
     CancelToken,
     agent::{
         AgentDescriptor, AgentError, AgentEvent, FileDiff, McpServerState, PromptCapabilities,
-        PromptContent, PromptRequest, StopReason, ToolCallStatus, ToolKind, ToolPolicy,
-        UsageReport, UsageScope,
+        PromptContent, PromptRequest, SandboxMode, StopReason, ToolCallStatus, ToolKind,
+        ToolPolicy, UsageReport, UsageScope,
     },
 };
 use factory_modules::{
@@ -75,7 +81,8 @@ use factory_modules::{
 };
 use factory_secrets::{ResolvedSecrets, SecretRedactor};
 use factory_types::{
-    ProviderLabel, SSH_AUTH_SOCK_ENV, SubagentEnd, SubagentRun, SubagentWait, current_unix_seconds,
+    AgentSettingsSnapshot, ProviderLabel, SSH_AUTH_SOCK_ENV, SubagentEnd, SubagentRun,
+    SubagentWait, current_unix_seconds,
 };
 use factory_workflows::step_context::{StepContextBundle, SubagentContextSpec};
 use serde_json::Value;
@@ -1163,6 +1170,28 @@ fn steer_running_turn(
     true
 }
 
+/// Says what a chat turn changed in the agents' settings, hooks or rules since `before` was taken,
+/// if anything (BRUK-154): a notice, then the change, which the chat's next turn waits on.
+fn report_settings_change(
+    before: Option<&AgentSettingsSnapshot>,
+    transcript: &mut TurnTranscript<'_>,
+    label: &str,
+    redactor: &SecretRedactor,
+) {
+    let Some(change) = before.and_then(AgentSettingsSnapshot::changes) else {
+        return;
+    };
+    log::info!("chat.turn.settings_changed files={}", change.files.len());
+    transcript.close_blocks();
+    transcript.send(ChatEvent::Notice {
+        text: redactor.redact(&format!(
+            "{label} changed the agents' settings, hooks or rules: {}. Your next message waits until you keep the change or undo it.",
+            change.listed()
+        )),
+    });
+    transcript.send(ChatEvent::AgentSettingsChanged(change));
+}
+
 /// Runs one chat turn through the agent's module: opens the chat's session, sends the message
 /// (and the host's follow-ups after a refusal), takes the user's messages into the running turn
 /// when the agent can be steered, and closes the session when the reply ends.
@@ -1314,6 +1343,13 @@ pub(crate) fn run_module_turn(
         request.attachments.len(),
         bundle.subagents.len(),
     );
+    // A turn that can write may change the agents' settings, hooks or rules (BRUK-154). Its
+    // subagents never have wider access than it, and what they change counts as its own.
+    let settings_before = (sandbox_mode(request.sandbox) != SandboxMode::ReadOnly)
+        .then(|| AgentSettingsSnapshot::take(&request.working_dir));
+    let settings_changed = |transcript: &mut TurnTranscript<'_>| {
+        report_settings_change(settings_before.as_ref(), transcript, &label, &redactor);
+    };
     let opened = host.open_session(session_request, sink, control.agent_cancel());
     drain(&rx, &mut transcript);
     let session = match opened {
@@ -1368,6 +1404,7 @@ pub(crate) fn run_module_turn(
         transcript.close_blocks();
         close_children();
         session.close();
+        settings_changed(&mut transcript);
         return Ok(failed(&reason));
     }
     // A child runs on the model its subagent asks for only when the chat's agent offers it: one its
@@ -1410,6 +1447,7 @@ pub(crate) fn run_module_turn(
     if let Err(err) = spawned {
         close_children();
         session.close();
+        settings_changed(&mut transcript);
         return Ok(failed(&format!("Couldn't run the turn: {err}")));
     }
 
@@ -1507,6 +1545,9 @@ pub(crate) fn run_module_turn(
     // answer, such as Claude's own work once the turn was over.
     drain(&rx, &mut transcript);
     transcript.close_blocks();
+    // The session and its subagents' have closed, so what they changed is all there, however the
+    // turn ended.
+    settings_changed(&mut transcript);
 
     // What the read-only check after the turn found and put back, however the turn ended
     // (BRUK-131): a reply that finishes fails with it, and otherwise the chat shows it.

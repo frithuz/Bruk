@@ -12,11 +12,16 @@
 //! way, at that step rather than before it: its record says how long the step was quiet, and
 //! going on runs the step again (Retry Step). So is one whose agent step found its agent signed
 //! out (BRUK-117), which its record says, and which goes on once the agent is signed in again.
+//!
+//! An agent step that can write and changes the agents' settings, hooks or rules (BRUK-154) leaves
+//! the run a [`StepSettingsChange`] to settle: the run holds before its next agent step until
+//! someone keeps the change or puts those files back. It's carried in [`RunResume`] while
+//! nobody has, so a run held for another reason meanwhile holds for it too once it goes on.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use factory_types::{AgentProviderId, LoopExhaustedAction};
+use factory_types::{AgentProviderId, AgentSettingsChange, LoopExhaustedAction};
 use serde::{Deserialize, Serialize};
 
 use crate::definitions::{
@@ -199,6 +204,40 @@ pub struct HeldRunRecord {
     /// place of `main`"). Going on runs that step again (Retry Step).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved: Option<String>,
+    /// For a run held before the agent step `before_step` because an earlier step changed the
+    /// agents' settings, hooks or rules (BRUK-154): the change is its resume's
+    /// [`RunResume::pending_settings`], and going on keeps it or puts those files back first (Keep
+    /// or Undo).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settings_changed: bool,
+}
+
+impl HeldRunRecord {
+    /// The change to the agents' settings nobody has kept or put back yet, when there is one.
+    pub fn pending_settings(&self) -> Option<&StepSettingsChange> {
+        self.resume.as_ref()?.pending_settings.as_ref()
+    }
+}
+
+/// What an agent step changed in the agents' settings, hooks or rules (BRUK-154), which no later
+/// agent step of its run loads before someone keeps it or puts those files back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepSettingsChange {
+    /// The step that changed them, as its run view titles it.
+    pub step: String,
+    /// Its agent, as people read it (`Claude`).
+    pub agent: String,
+    pub change: AgentSettingsChange,
+}
+
+impl StepSettingsChange {
+    /// What holds the run for it: `"Claude changed the agents' settings in step 'Implement'"`.
+    pub fn cause(&self) -> String {
+        format!(
+            "{} changed the agents' settings in step '{}'",
+            self.agent, self.step
+        )
+    }
 }
 
 /// Where a run that stopped before a step goes on from: its checkout, its place in its workflow,
@@ -236,6 +275,10 @@ pub struct RunResume {
     /// the budget lets the run go on (BRUK-128).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_at_step: Option<RunStepStatus>,
+    /// What an agent step changed in the agents' settings that nobody has kept or put back yet
+    /// (BRUK-154): the run holds before its next agent step until someone does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_settings: Option<StepSettingsChange>,
 }
 
 /// One level of where a run stopped in its workflow.
@@ -427,11 +470,26 @@ nodes:
                 went_past_budget: false,
                 elapsed_ms: 900,
                 held_at_step: Some(RunStepStatus::TimedOut),
+                pending_settings: Some(StepSettingsChange {
+                    step: "Implement".to_owned(),
+                    agent: "Claude".to_owned(),
+                    change: AgentSettingsChange {
+                        files: vec![factory_types::ChangedSettingsFile {
+                            path: ".claude/settings.json".to_owned(),
+                            before: Some(factory_types::SettingsFileContent::Text {
+                                text: "{}\n".to_owned(),
+                                executable: false,
+                            }),
+                            diff: factory_types::DiffFileChange::default(),
+                        }],
+                    },
+                }),
             }),
             quiet_secs: Some(1_800),
             quiet_subagents: vec!["Reviewer (reviewer-1)".to_owned()],
             signed_out: true,
             moved: Some("checked out `fix` in place of `main`".to_owned()),
+            settings_changed: true,
         };
         let saved = serde_json::to_string(&record).unwrap();
         let read: HeldRunRecord = serde_json::from_str(&saved).unwrap();
@@ -452,6 +510,16 @@ nodes:
                 .moved,
             None
         );
+        // And one saved before BRUK-154 as one held for something else, with no change pending.
+        let mut older: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        older.as_object_mut().unwrap().remove("settings_changed");
+        older["resume"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pending_settings");
+        let older = serde_json::from_value::<HeldRunRecord>(older).unwrap();
+        assert!(!older.settings_changed);
+        assert_eq!(older.pending_settings(), None);
         // And one saved before BRUK-128 reads without it, so Retry Step runs its step as it did.
         let mut older: serde_json::Value = serde_json::from_str(&saved).unwrap();
         older["resume"]

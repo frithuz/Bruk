@@ -46,6 +46,11 @@ A few capabilities change what Bruk does:
   directory when people or other sessions may work there meanwhile (a chat in the checkout, a step
   of a run without worktrees, a subagent), saying so in `SessionStartRequest::is_throwaway_copy`,
   and checks a read-only step in a worktree of its own afterwards and reverts what changed.
+- `protected_folders` (since API 0.3): folders at the top of the working directory the agent's own
+  sandbox keeps it from writing, asking first instead (Codex's `.codex`, `.agents` and `.git`).
+  Bruk doesn't approve an edit, delete or move there as it would any other in the working
+  directory: in workspace write and full access alike, it asks people when the project's
+  sandbox-escape setting asks, and refuses it otherwise.
 - `supports_command_sandbox`: set it only when the agent runs commands in a sandbox of its own.
   When it's off, Bruk counts every command the agent asks to run as a sandbox escape, which the
   project's policy denies in workspace-write sessions unless it asks.

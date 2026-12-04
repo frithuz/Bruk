@@ -53,6 +53,10 @@ pub enum RunExecutionState {
     /// (BRUK-116), held as [`Self::Frozen`] is: its earlier steps' work stays, and Retry Step
     /// runs that step again.
     TimedOut,
+    /// Stopped before its next agent step, as [`Self::Frozen`] is, because an earlier step changed
+    /// the agents' settings, hooks or rules (BRUK-154): it goes on once someone keeps the change or
+    /// puts those files back (Keep or Undo).
+    SettingsChanged,
 }
 
 impl RunExecutionState {
@@ -63,7 +67,10 @@ impl RunExecutionState {
     /// Whether the run stopped before a step it can go on from once access is back: frozen, or
     /// waiting for its agent to be signed in. Nothing runs, but the run isn't over.
     pub fn is_held(self) -> bool {
-        matches!(self, Self::Frozen | Self::NeedsSignIn | Self::TimedOut)
+        matches!(
+            self,
+            Self::Frozen | Self::NeedsSignIn | Self::TimedOut | Self::SettingsChanged
+        )
     }
 
     /// The state's name, as the run view, its history and the sidebar say it.
@@ -78,6 +85,7 @@ impl RunExecutionState {
             Self::Frozen => "Frozen",
             Self::NeedsSignIn => "Needs sign-in",
             Self::TimedOut => "Timed out",
+            Self::SettingsChanged => "Agent settings changed",
         }
     }
 }
@@ -1157,6 +1165,9 @@ impl WorkflowRunViewData {
                 format!("Needs sign-in · before step {step_num} of {total}")
             }
             RunExecutionState::TimedOut => format!("Timed out · step {step_num} of {total}"),
+            RunExecutionState::SettingsChanged => {
+                format!("Agent settings changed · before step {step_num} of {total}")
+            }
         }
     }
 
@@ -1195,10 +1206,14 @@ impl WorkflowRunViewData {
             ),
             RunExecutionState::Frozen
             | RunExecutionState::NeedsSignIn
-            | RunExecutionState::TimedOut => {
+            | RunExecutionState::TimedOut
+            | RunExecutionState::SettingsChanged => {
                 let state = match self.execution_state {
                     RunExecutionState::Frozen => "frozen",
                     RunExecutionState::TimedOut => "timed out",
+                    RunExecutionState::SettingsChanged => {
+                        "waits for you to keep or undo a settings change"
+                    }
                     _ => "needs sign-in",
                 };
                 // A run held before it started has no worktree or branch yet.
@@ -1437,6 +1452,26 @@ mod tests {
         run.execution_state = RunExecutionState::Frozen;
         run.steps[run.active_step_index].status = RunStepStatus::Failed;
         assert_eq!(run.status_pill_label(), "Frozen · step 3 of 5");
+
+        // Held before its next agent step for a change to the agents' settings (BRUK-154).
+        run.execution_state = RunExecutionState::SettingsChanged;
+        run.steps[run.active_step_index].status = RunStepStatus::Queued;
+        assert!(run.execution_state.is_held());
+        assert_eq!(
+            run.status_pill_label(),
+            "Agent settings changed · before step 3 of 5"
+        );
+        assert_eq!(
+            run.footer_summary(),
+            format!(
+                "Run #42 waits for you to keep or undo a settings change in worktree {} on agent/fix",
+                run.worktree_name
+            )
+        );
+        assert_eq!(
+            RunExecutionState::SettingsChanged.label(),
+            "Agent settings changed"
+        );
         assert!(run.stop());
         assert_eq!(run.execution_state, RunExecutionState::Stopped);
     }

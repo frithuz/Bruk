@@ -1864,7 +1864,8 @@ impl ModuleHost {
                 .with_network_policy(request.network_policy.clone())
                 .with_tool_policy(tool_policy.clone())
                 .with_mcp_servers(servers.iter().map(|server| server.name.clone()))
-                .with_bruk_server(bruk_mcp.is_some()),
+                .with_bruk_server(bruk_mcp.is_some())
+                .with_protected_folders(capabilities.protected_folders.iter().cloned()),
             label: label.clone(),
             agent_name: descriptor.name.clone(),
             session_key: NEXT_SESSION_KEY.fetch_add(1, Ordering::SeqCst),

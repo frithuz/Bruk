@@ -1146,6 +1146,7 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                                     quiet_subagents: report.quiet_subagents,
                                     signed_out: report.signed_out,
                                     moved: report.moved,
+                                    settings_changed: report.settings_changed,
                                 },
                             });
                         if record_is_ours

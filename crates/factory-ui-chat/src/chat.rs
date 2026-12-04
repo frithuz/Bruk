@@ -1090,6 +1090,10 @@ fn chat_conversation(draft: Signal<String>) -> impl IntoElement {
     // Why the chat can't be sent to, if it can't (BRUK-104): its banner stands in for the
     // composer until access is back.
     let lock = computed(store::active_chat_lock);
+    // What its last turn changed in the agents' settings (BRUK-154): its banner stands in for the
+    // composer until someone keeps the change or undoes it.
+    let settings_change = computed(store::active_chat_settings_change);
+    let collapsed_settings_files = signal(BTreeSet::<String>::new());
     let scroller = element_ref();
     let following = signal(true);
 
@@ -1129,8 +1133,19 @@ fn chat_conversation(draft: Signal<String>) -> impl IntoElement {
                                 store::selected_project_id().is_some()
                                     && meta.get().is_some_and(|m| m.archived_at.is_none())
                                     && lock.with(Option::is_none)
+                                    && settings_change.with(Option::is_none)
                             },
                             move || chat_composer(draft),
+                        ))
+                        .child(when(
+                            move || {
+                                meta.get().is_some_and(|m| m.archived_at.is_none())
+                                    && lock.with(Option::is_none)
+                                    && settings_change.with(Option::is_some)
+                            },
+                            move || {
+                                settings_change_banner(settings_change, collapsed_settings_files)
+                            },
                         ))
                         .child(when(
                             move || {
@@ -1524,6 +1539,77 @@ fn locked_chat_banner(
                     actions.into_element()
                 }))
                 .child(when(running, stop_button)),
+        )
+}
+
+/// Stands in for the composer of a chat whose last turn changed the agents' settings, hooks or
+/// rules (BRUK-154): which agent changed which files and how, with Keep, which lets the chat go on
+/// with the change, and Undo, which puts those files back as they were before that turn.
+fn settings_change_banner(
+    change: Memo<Option<store::ChatSettingsChange>>,
+    collapsed_files: Signal<BTreeSet<String>>,
+) -> impl IntoElement {
+    view()
+        .items_center()
+        .px(px(24.0))
+        .pt(px(6.0))
+        .pb(px(14.0))
+        .child(
+            view()
+                .test_id("chat-settings-banner")
+                .w_full()
+                .max_w(px(TRANSCRIPT_MAX_WIDTH))
+                .gap(px(10.0))
+                .px(px(14.0))
+                .py(px(11.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(palette::pill_warning_border())
+                .bg(palette::pill_warning_bg())
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(icons::alert_circle(palette::pill_warning_text()))
+                        .child(
+                            text(move || change.get().map(|c| c.message).unwrap_or_default())
+                                .test_id("chat-settings-message")
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .selectable(true)
+                                .text_size(px(12.0))
+                                .text_color(palette::text_primary()),
+                        )
+                        .child(banner_button(
+                            "chat-settings-keep",
+                            "Keep".to_owned(),
+                            move || {
+                                if let Some(change) = change.get_untracked() {
+                                    store::keep_chat_settings_change(&change.chat_id);
+                                }
+                            },
+                        ))
+                        .child(banner_button(
+                            "chat-settings-undo",
+                            "Undo".to_owned(),
+                            move || {
+                                if let Some(change) = change.get_untracked() {
+                                    store::undo_chat_settings_change(&change.chat_id);
+                                }
+                            },
+                        )),
+                )
+                .child(dynamic(move || {
+                    let collapsed = collapsed_files.get();
+                    let mut cards = view().gap(px(8.0));
+                    for file in change.get().map(|c| c.diffs).unwrap_or_default() {
+                        let folded = collapsed.contains(&file.path);
+                        cards =
+                            cards.child(chat_diff_file_card(&file, false, folded, collapsed_files));
+                    }
+                    cards.into_element()
+                })),
         )
 }
 

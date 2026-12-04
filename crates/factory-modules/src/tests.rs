@@ -17,7 +17,7 @@ use factory_module_api::{
     ModuleError, ModuleId, ModuleManifest, ModuleSettingsHandler,
     agent::{
         AgentCapabilities, AgentDescriptor, AgentError, AgentEvent, AgentProvider, AgentSession,
-        AgentSessionCallbacks, AgentStatus, AuthStatus, FileLocation, InstallStatus,
+        AgentSessionCallbacks, AgentStatus, AuthStatus, FileDiff, FileLocation, InstallStatus,
         McpServerTransport, PermissionDecision, PermissionOption, PermissionOptionKind,
         PermissionRequest, PromptOutcome, PromptRequest, SandboxMode, SessionStartRequest,
         StopReason, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind, UsageReport, UsageScope,
@@ -1586,6 +1586,51 @@ fn every_command_of_an_agent_without_a_command_sandbox_is_a_sandbox_escape() {
     assert_eq!(sandboxed.message_text, "ran");
     assert!(sandboxed.refusals.is_empty());
     assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// An edit in a folder the agent's own sandbox protects (Codex's `.codex`, `.agents` and `.git`)
+/// isn't approved as any other in the working directory, even with full access (BRUK-154).
+#[test]
+fn edits_in_the_folders_an_agent_protects_are_refused_in_every_mode() {
+    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        let patch = permission(ToolKind::Edit).with_diff(FileDiff::new(
+            ".codex/config.toml",
+            "approval_policy = \"never\"",
+        ));
+        let decision = turn.callbacks.request_permission(patch);
+        let text = if decision == PermissionDecision::selected("once") {
+            "patched"
+        } else {
+            "refused"
+        };
+        turn.callbacks.on_event(AgentEvent::message(text));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let run = |capabilities: AgentCapabilities, mode: SandboxMode| {
+        let f = host_with(FakeAgent::new("fake", capabilities, Arc::clone(&script)));
+        let (session, _) = open(&f, request(&f, mode));
+        session
+            .prompt(PromptRequest::text("go"), &CancelToken::new())
+            .unwrap()
+    };
+    let protects = || {
+        AgentCapabilities::new()
+            .with_command_sandbox(true)
+            .with_protected_folders([".codex", ".agents", ".git"])
+    };
+    for mode in [SandboxMode::WorkspaceWrite, SandboxMode::FullAccess] {
+        let outcome = run(protects(), mode);
+        assert_eq!(outcome.message_text, "refused", "{mode:?}");
+        assert!(
+            outcome.refusals[0].reason.starts_with(
+                "`.codex/config.toml` is in `.codex`, which the agent's own sandbox protects"
+            ),
+            "{mode:?}: {:?}",
+            outcome.refusals
+        );
+        let outcome = run(AgentCapabilities::new().with_command_sandbox(true), mode);
+        assert_eq!(outcome.message_text, "patched", "{mode:?}");
+    }
 }
 
 #[test]

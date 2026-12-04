@@ -353,10 +353,14 @@ pub enum RunState {
     /// Stopped at an agent step whose agent sent nothing for the project's step timeout; Retry
     /// Step runs that step again. Since API 0.3.
     TimedOut,
+    /// Stopped before its next agent step because an earlier step changed the agents' settings,
+    /// hooks or rules; it goes on once someone keeps the change or puts those files back. Since
+    /// API 0.3.
+    SettingsChanged,
 }
 
 impl RunState {
-    pub const ALL: [RunState; 9] = [
+    pub const ALL: [RunState; 10] = [
         RunState::Running,
         RunState::Paused,
         RunState::NeedsApproval,
@@ -366,6 +370,7 @@ impl RunState {
         RunState::Frozen,
         RunState::NeedsSignIn,
         RunState::TimedOut,
+        RunState::SettingsChanged,
     ];
 
     /// The state's name in a [`When`] (`"needs_approval"`).
@@ -380,6 +385,7 @@ impl RunState {
             RunState::Frozen => "frozen",
             RunState::NeedsSignIn => "needs_sign_in",
             RunState::TimedOut => "timed_out",
+            RunState::SettingsChanged => "settings_changed",
         }
     }
 }

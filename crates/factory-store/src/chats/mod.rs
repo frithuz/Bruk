@@ -7,6 +7,7 @@ pub(crate) mod composer;
 pub(crate) mod git;
 pub(crate) mod prune;
 pub(crate) mod saves;
+pub(crate) mod settings_change;
 pub(crate) mod turns;
 
 use std::collections::{BTreeMap, BTreeSet};

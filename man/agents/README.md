@@ -118,6 +118,20 @@ session keeps the agent's own.
   outside the agent's sandbox and Bruk's permission questions, and can do whatever your account
   can. Leave the repository out (`include_repo_instructions: false`) for an agent that mustn't run
   them.
+- **Changes to them wait for you.** After every step or chat reply that can write (Workspace write
+  or Full access), however it ended, Bruk checks whether anything changed in the agents' settings
+  at the top of its working directory (`.claude/`, `.codex/`, `.agents/`, `.agent/`, `_agents/`,
+  `_agent/`, `.gemini/` and `.mcp.json`), whether git tracks the files or not, with what its
+  subagents changed counting as its own. When anything did, no later session loads it until you
+  agree: the run is held before its next agent step (see
+  [Agent settings changes](../workflows/held-runs.md#agent-settings-changes)) and the chat's next
+  message waits (see [Chats](../chats/README.md#agent-settings-changes)), each showing how the
+  files changed, with **Keep** and **Undo**, which puts them back as they were.
+- **Codex's protected folders.** Codex asks before changing `.codex`, `.agents` or `.git`, which its
+  sandbox protects. Bruk doesn't approve those edits as it would any other in the working
+  directory: in workspace write and full access alike, it asks you when the project's **Commands
+  outside the sandbox** setting is **Ask me**, and refuses them otherwise (see
+  [Codex](openai-codex.md#sandbox)).
 - **MCP servers** come only from the repository's MCP file, as the agent's tool lists and `mcp:`
   lists allow, and every agent gets them in its session the same way (see
   [MCP servers](mcp-servers.md)): Bruk passes them itself, so no agent starts one from the

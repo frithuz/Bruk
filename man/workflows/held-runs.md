@@ -5,7 +5,9 @@ timeout (see [Timed out runs](#timed-out-runs)), as **Needs sign-in** at an agen
 found its agent signed out (see
 [Runs whose agent turns out to be signed out](#runs-whose-agent-turns-out-to-be-signed-out)), and
 as **Frozen** at a read-only step that moved its checkout (see
-[Read-only steps that move their checkout](#read-only-steps-that-move-their-checkout)).
+[Read-only steps that move their checkout](#read-only-steps-that-move-their-checkout)). It waits
+as **Agent settings changed** before an agent step when an earlier step changed the agents'
+settings, hooks or rules (see [Agent settings changes](#agent-settings-changes)).
 
 A workflow run stops before its next step, rather than failing when it gets there, as soon as a
 step it could still reach uses an agent or model that can't be reached: every step ahead counts,
@@ -122,6 +124,48 @@ it was), then **Retry Step** runs the step again, as the same step of the run vi
 the steps before it gave, waiting at the run's budget first, as a timed-out run does, if what the
 step used brought the run to it; Bruk doesn't check that you put the checkout back. **Stop Run** ends it, as it would any
 run. Restart Fresh isn't offered.
+
+## Agent settings changes
+
+Every session treats its project as trusted, so the agent loads the repository's own settings,
+hooks, rules, skills and MCP servers (see
+[What an agent sees](../agents/README.md#what-an-agent-sees)), and some of them, hooks above all,
+act outside the agent's sandbox and Bruk's permission questions. A step that can write (Workspace
+write or Full access) could change them for every step after it. So after each such step, however
+its turn ended, Bruk compares the agents' settings at the top of the step's working directory with
+what they were when the step started: `.claude/`, `.codex/`, `.agents/`, `.agent/`, `_agents/`,
+`_agent/`, `.gemini/` and `.mcp.json`, whether git tracks the files or not, ignored ones
+included. What the step's subagents changed counts as the step's own. Read-only steps aren't
+checked.
+
+When anything there changed, the step's transcript names the files ("Claude changed the agents'
+settings, hooks or rules: `.claude/settings.json`. No later agent step of this run starts until
+you keep the change or undo it."), and the run is held before its next agent step as **Agent
+settings changed**. Steps of other kinds before that one, such as shell commands, still run. The
+run keeps its finished steps, their outputs, its worktree and what it has spent, saved with its
+record, so it is still there after Bruk restarts, and its work queue item stays in progress. The
+run view names the step that changed the settings and the files, and shows how each one changed,
+as the Diff tab does. Its Inbox item ("Run #12 changed the agents' settings") opens it, and the
+Workflows page and the sidebar count it.
+
+It doesn't go on by itself:
+
+- **Keep** goes on from the step it stopped before, with the files as they are.
+- **Undo** puts those files back as they were before the step that changed them, then goes on: it
+  removes the files the step added, writes back the ones it changed or removed (a hook script's
+  executable bit and symbolic links included), and replaces a link the step put in place of a
+  folder. A file too large for Bruk to keep a copy of (over 4 MB) can't be put back: Undo says so,
+  and the run keeps waiting.
+- **Stop Run** ends it, leaving the files as they are.
+
+Keep and Undo are offered once nothing else holds the run: while the next step's agent or model
+can't be reached, the run shows as Frozen or Needs sign-in and offers what gives it back first.
+Restart Fresh isn't offered, since a new run in the same checkout would load the change too. A step
+that timed out, found its agent signed out or moved its checkout after it changed the agents'
+settings holds the run at that step as usual, and Retry Step holds it again for the change before
+it runs the step again. A run whose last agent step changed the settings finishes as usual: no
+later step of it loads them, and that step's transcript names the files. So does a run that fails
+or is stopped after a step changed them.
 
 ## Held-back workflows
 

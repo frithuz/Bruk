@@ -106,7 +106,8 @@ impl RunOutcomeDot {
             | State::NeedsApproval
             | State::Frozen
             | State::NeedsSignIn
-            | State::TimedOut => Self::RunningOrWaiting,
+            | State::TimedOut
+            | State::SettingsChanged => Self::RunningOrWaiting,
         }
     }
 }
@@ -134,6 +135,8 @@ pub enum RecentRunStatus {
     NeedsSignIn,
     /// Stopped at an agent step that went quiet for the project's step timeout (BRUK-116).
     TimedOut,
+    /// Stopped before an agent step, as an earlier step changed the agents' settings (BRUK-154).
+    SettingsChanged,
 }
 
 impl RecentRunStatus {
@@ -146,6 +149,7 @@ impl RecentRunStatus {
             Self::Frozen => "Frozen",
             Self::NeedsSignIn => "Needs sign-in",
             Self::TimedOut => "Timed out",
+            Self::SettingsChanged => "Agent settings changed",
         }
     }
 
@@ -160,6 +164,7 @@ impl RecentRunStatus {
             State::Frozen => Self::Frozen,
             State::NeedsSignIn => Self::NeedsSignIn,
             State::TimedOut => Self::TimedOut,
+            State::SettingsChanged => Self::SettingsChanged,
         }
     }
 }

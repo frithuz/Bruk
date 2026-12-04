@@ -1629,7 +1629,8 @@ fn run_footer_summary() -> impl IntoElement {
             | RunExecutionState::NeedsApproval
             | RunExecutionState::Frozen
             | RunExecutionState::NeedsSignIn
-            | RunExecutionState::TimedOut => palette::review_amber(),
+            | RunExecutionState::TimedOut
+            | RunExecutionState::SettingsChanged => palette::review_amber(),
             RunExecutionState::Failed | RunExecutionState::Stopped => palette::destructive_text(),
         };
         view()

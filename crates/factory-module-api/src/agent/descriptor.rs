@@ -82,6 +82,12 @@ pub struct AgentCapabilities {
     /// changing files. When it doesn't, the host checks the workspace after a read-only step and
     /// reverts what changed.
     pub enforces_read_only: bool,
+    /// Folders at the top of the working directory that the agent's own sandbox keeps it from
+    /// writing, asking first instead (Codex's `.codex`, `.agents` and `.git`). The host doesn't
+    /// approve an edit there as it would any other in the working directory: in every mode it asks
+    /// when the project's Commands outside the sandbox setting is Ask me, and refuses otherwise.
+    /// Since API 0.3.
+    pub protected_folders: Vec<String>,
     pub supports_sign_out: bool,
     /// The agent keeps its login machine-wide (in the user's keychain or home folder), shared with
     /// other apps that run it, whatever its status says: signing out here signs them out too. The
@@ -122,6 +128,7 @@ setters!(AgentCapabilities {
     with_mcp_sse(supports_mcp_sse): exact bool;
     with_command_sandbox(supports_command_sandbox): exact bool;
     with_enforced_read_only(enforces_read_only): exact bool;
+    with_protected_folders(protected_folders): extend String;
     with_sign_out(supports_sign_out): exact bool;
     with_machine_wide_login(machine_wide_login): exact bool;
     with_version_pinning(supports_version_pinning): exact bool;

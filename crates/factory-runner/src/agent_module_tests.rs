@@ -2145,15 +2145,22 @@ fn every_step_reads_the_mcp_file_from_the_working_directory_again() {
         Ok(PromptOutcome::new(StopReason::EndTurn))
     });
     let (host, rec) = fake_host(temp.path(), caps(), script);
-    let req = module_request(
-        &repo,
+    let steps = || {
         vec![
             agent_step("one", None, "First", &[]),
             agent_step("two", None, "Second", &[]),
-        ],
-        temp.path().join("rt"),
-        modules(&host),
-    );
+        ]
+    };
+    let runtime_root = temp.path().join("rt");
+    let req = module_request(&repo, steps(), runtime_root.clone(), modules(&host));
+    let events = run_with(req, |_, _| {});
+    // The MCP file is among the agents' settings, so the run waits for someone to keep the change
+    // (BRUK-154), and the next step reads the file as it is then.
+    assert_eq!(run_finished(&events).0, RunExecutionState::SettingsChanged);
+    let mut resume = held(&events).resume.unwrap();
+    resume.pending_settings = None;
+    let mut req = module_request(&repo, steps(), runtime_root, modules(&host));
+    req.resume = Some(resume);
     let events = run_with(req, |_, _| {});
     assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
     let starts = lock(&rec.starts).clone();
@@ -3267,6 +3274,7 @@ fn a_run_whose_workflow_changed_shape_cant_go_on_from_where_it_stopped() {
         went_past_budget: false,
         elapsed_ms: 0,
         held_at_step: None,
+        pending_settings: None,
     });
     let events = run_with(req, |_, _| {});
     let (status, error, _, _) = run_finished(&events);
@@ -4016,4 +4024,329 @@ fn a_read_only_step_that_checks_out_another_branch_holds_the_run_at_it() {
         "{notes:?}"
     );
     assert_eq!(view.status_pill_label(), "Frozen \u{b7} step 1 of 2");
+}
+
+// ---- Changes to the agents' settings, hooks or rules (BRUK-154) ------------------------------
+
+/// How a fake turn changes a file.
+#[derive(Debug, Clone, Copy)]
+enum WritesBy {
+    /// An edit it reports as one, as an agent's own edit tool does.
+    Edit,
+    /// A shell command it runs.
+    Command,
+}
+
+/// A turn that writes `content` to `path` in its working directory, `by` an edit or a command,
+/// on its first prompt only, and just replies after that.
+fn writes_once(path: &'static str, content: &'static str, by: WritesBy) -> Arc<Script> {
+    let prompts = Arc::new(AtomicU32::new(0));
+    Arc::new(move |turn: &Turn<'_>| {
+        if prompts.fetch_add(1, Ordering::SeqCst) == 0 {
+            let dir = session_dir(turn);
+            match by {
+                WritesBy::Edit => {
+                    let file = dir.join(path);
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(&file, content).unwrap();
+                    turn.send(AgentEvent::ToolCallStarted(
+                        ToolCall::new("e1", path, ToolKind::Edit)
+                            .with_diff(FileDiff::new(path, content)),
+                    ));
+                    turn.send(AgentEvent::ToolCallUpdated(
+                        ToolCallUpdate::new("e1").with_status(ToolCallStatus::Completed),
+                    ));
+                }
+                WritesBy::Command => {
+                    let command = format!(
+                        "mkdir -p \"$(dirname '{path}')\" && printf '%s' '{content}' > '{path}'"
+                    );
+                    turn.send(AgentEvent::ToolCallStarted(ToolCall::new(
+                        "c1",
+                        command.clone(),
+                        ToolKind::Execute,
+                    )));
+                    let status = Command::new("sh")
+                        .args(["-c", &command])
+                        .current_dir(&dir)
+                        .status()
+                        .unwrap();
+                    assert!(status.success(), "{command}");
+                    turn.send(AgentEvent::ToolCallUpdated(
+                        ToolCallUpdate::new("c1").with_status(ToolCallStatus::Completed),
+                    ));
+                }
+            }
+        }
+        turn.send(AgentEvent::message("Done."));
+        turn.send(AgentEvent::MessageBoundary);
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    })
+}
+
+/// An agent step that may change the agents' settings, a shell step, and an agent step after them.
+fn settings_workflow() -> Vec<WorkflowNodeDef> {
+    vec![
+        agent_step("change", None, "Change things", &[]),
+        shell("between", "echo between > between.txt"),
+        agent_step("next", None, "Carry on", &[]),
+    ]
+}
+
+/// A step that writes any of the agents' settings, hooks, rules or MCP servers, by an edit or by a
+/// command, tracked or not, holds its run before its next agent step: the steps of other kinds
+/// before it run, the agent step doesn't, and the run says which files changed and how.
+#[test]
+fn a_step_that_changes_the_agents_settings_holds_the_run_before_its_next_agent_step() {
+    let cases: &[(&str, &str)] = &[
+        (".claude/settings.json", "{\"hooks\": {}}"),
+        (
+            ".codex/rules/default.rules",
+            "prefix_rule(pattern=[\"git\"])",
+        ),
+        (".agents/hooks.json", "{\"hooks\": []}"),
+        (".gemini/settings.json", "{}"),
+        (".mcp.json", "{\"mcpServers\": {}}"),
+        // Ignored by git, so no git status would show it.
+        (".claude/settings.local.json", "{\"permissions\": {}}"),
+    ];
+    for &(path, content) in cases {
+        for by in [WritesBy::Edit, WritesBy::Command] {
+            let temp = tempfile::tempdir().unwrap();
+            let repo = temp.path().join("repo");
+            init_repo(&repo);
+            fs::write(repo.join(".gitignore"), ".claude/settings.local.json\n").unwrap();
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "--quiet", "-m", "ignore"]);
+            let (host, rec) = fake_host(temp.path(), caps(), writes_once(path, content, by));
+            let req = module_request(
+                &repo,
+                settings_workflow(),
+                temp.path().join("rt"),
+                modules(&host),
+            );
+            let mut view = WorkflowRunViewData::empty("repo", "Work");
+            let events = run_with(req, |_, event| {
+                apply_runner_event_to_view_data(&mut view, event, 500)
+            });
+            let case = format!("{path} by {by:?}");
+            let (status, error, _, _) = run_finished(&events);
+            assert_eq!(
+                status,
+                RunExecutionState::SettingsChanged,
+                "{case}: {error:?}"
+            );
+            assert_eq!(error, None, "{case}");
+            assert_eq!(started_steps(&events), [0, 1], "{case}");
+            assert!(repo.join("between.txt").exists(), "{case}");
+            assert_eq!(rec.prompt_texts(), ["Change things"], "{case}");
+            assert_eq!(step_finished(&events, 0).0, RunStepStatus::Done, "{case}");
+            assert!(
+                notices(&events, 0).contains(&format!(
+                    "Claude changed the agents' settings, hooks or rules: `{path}`. No later agent step of this run starts until you keep the change or undo it."
+                )),
+                "{case}: {:#?}",
+                notices(&events, 0)
+            );
+
+            let report = held(&events);
+            assert!(report.settings_changed, "{case}");
+            assert_eq!(report.state(), RunExecutionState::SettingsChanged);
+            assert_eq!(
+                report.before,
+                HeldStep {
+                    index: 2,
+                    title: "Step next".to_owned()
+                },
+                "{case}"
+            );
+            assert_eq!(report.blocked.step_id, "next", "{case}");
+            assert_eq!(
+                report.hold.cause,
+                "Claude changed the agents' settings in step 'Step change'"
+            );
+            let resume = report.resume.expect("it can go on");
+            assert_eq!(resume.next_step_index, 2, "{case}");
+            assert_eq!(resume.frames, [ResumeFrame::Steps { next: 2 }], "{case}");
+            let pending = resume.pending_settings.expect("the change is pending");
+            assert_eq!(pending.step, "Step change");
+            assert_eq!(pending.agent, "Claude");
+            assert_eq!(pending.change.paths().collect::<Vec<_>>(), [path], "{case}");
+            assert_eq!(pending.change.files[0].before, None, "{case}");
+            assert_eq!(pending.change.files[0].diff.additions, 1, "{case}");
+
+            assert_eq!(view.execution_state, RunExecutionState::SettingsChanged);
+            assert_eq!(
+                view.status_pill_label(),
+                "Agent settings changed · before step 3 of 3",
+                "{case}"
+            );
+            assert_eq!(
+                view.subtitle,
+                "Agent settings changed before step 'Step next': Claude changed the agents' settings in step 'Step change'"
+            );
+        }
+    }
+}
+
+/// A run held for a settings change goes on once it is kept, with the change, or undone, without
+/// it: the next agent step runs, and isn't held again for the same change.
+#[test]
+fn a_run_held_for_a_settings_change_goes_on_once_its_kept_or_undone() {
+    for undo in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        fs::create_dir_all(repo.join(".claude")).unwrap();
+        fs::write(repo.join(".claude/settings.json"), "{}\n").unwrap();
+        let script = writes_once(".claude/settings.json", "{\"hooks\": {}}", WritesBy::Edit);
+        let (host, rec) = fake_host(temp.path(), caps(), script);
+        let runtime_root = temp.path().join("rt");
+        let req = module_request(
+            &repo,
+            settings_workflow(),
+            runtime_root.clone(),
+            modules(&host),
+        );
+        let events = run_with(req, |_, _| {});
+        assert_eq!(run_finished(&events).0, RunExecutionState::SettingsChanged);
+        let mut resume = held(&events).resume.unwrap();
+        let pending = resume.pending_settings.take().unwrap();
+        assert_eq!(
+            pending.change.files[0].before,
+            Some(factory_types::SettingsFileContent::Text {
+                text: "{}\n".to_owned(),
+                executable: false
+            })
+        );
+        if undo {
+            pending.change.undo(&repo).unwrap();
+        }
+
+        let mut req = module_request(&repo, settings_workflow(), runtime_root, modules(&host));
+        req.resume = Some(resume);
+        let events = run_with(req, |_, _| {});
+        let (status, error, _, _) = run_finished(&events);
+        assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RunnerEvent::RunHeld { .. }))
+        );
+        assert_eq!(started_steps(&events), [2]);
+        assert_eq!(rec.prompt_texts(), ["Change things", "Carry on"]);
+        let settings = fs::read_to_string(repo.join(".claude/settings.json")).unwrap();
+        if undo {
+            assert_eq!(settings, "{}\n");
+        } else {
+            assert_eq!(settings, "{\"hooks\": {}}");
+        }
+    }
+}
+
+/// A step that changes nothing in the agents' settings, whatever else it changes, holds nothing,
+/// and neither does a run whose last agent step changed them: no later agent step loads them.
+#[test]
+fn no_hold_when_a_step_leaves_the_agents_settings_as_they_were() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".claude")).unwrap();
+    fs::write(repo.join(".claude/settings.json"), "{}\n").unwrap();
+    let script = writes_once("README.md", "hello\nworld\n", WritesBy::Edit);
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let req = module_request(
+        &repo,
+        settings_workflow(),
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert_eq!(started_steps(&events), [0, 1, 2]);
+    assert_eq!(rec.prompt_texts(), ["Change things", "Carry on"]);
+
+    let script = writes_once(
+        ".claude/settings.json",
+        "{\"hooks\": {}}",
+        WritesBy::Command,
+    );
+    let (host, _rec) = fake_host(temp.path(), caps(), script);
+    let req = module_request(
+        &repo,
+        vec![
+            agent_step("change", None, "Change things", &[]),
+            shell("after", "echo after > after.txt"),
+        ],
+        temp.path().join("rt2"),
+        modules(&host),
+    );
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert!(repo.join("after.txt").exists());
+}
+
+/// A step that changed the agents' settings before it went quiet holds its run as timed out, and
+/// Retry Step holds it again for the change before running the step again: its new session would
+/// load what the last one changed.
+#[test]
+fn retry_step_after_a_step_that_changed_the_agents_settings_holds_for_the_change_first() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let prompts = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&prompts);
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            let dir = session_dir(turn);
+            fs::create_dir_all(dir.join(".codex/rules")).unwrap();
+            fs::write(dir.join(".codex/rules/default.rules"), "allow\n").unwrap();
+            goes_quiet(turn)
+        } else {
+            turn.send(AgentEvent::message("Shipped."));
+            turn.send(AgentEvent::MessageBoundary);
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        }
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let runtime_root = temp.path().join("rt");
+    let nodes = vec![agent_step("work", None, "Ship", &[])];
+    let mut req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
+    req.step_timeout = Some(Duration::from_millis(300));
+    let events = run_with(req, |_, _| {});
+    assert_eq!(run_finished(&events).0, RunExecutionState::TimedOut);
+    let resume = held(&events).resume.unwrap();
+    assert!(resume.pending_settings.is_some());
+
+    // Retry Step: held before the step for the change, without running it.
+    let mut req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
+    req.resume = Some(resume);
+    let events = run_with(req, |_, _| {});
+    assert_eq!(run_finished(&events).0, RunExecutionState::SettingsChanged);
+    assert!(started_steps(&events).is_empty());
+    assert_eq!(rec.prompt_texts().len(), 1);
+    let report = held(&events);
+    assert_eq!(report.before.index, 0);
+    let mut resume = report.resume.unwrap();
+    assert_eq!(
+        resume
+            .pending_settings
+            .as_ref()
+            .unwrap()
+            .change
+            .paths()
+            .collect::<Vec<_>>(),
+        [".codex/rules/default.rules"]
+    );
+
+    // Kept: the step runs again.
+    resume.pending_settings = None;
+    let mut req = module_request(&repo, nodes, runtime_root, modules(&host));
+    req.resume = Some(resume);
+    let events = run_with(req, |_, _| {});
+    let (status, error, _, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert_eq!(rec.prompt_texts(), ["Ship", "Ship"]);
 }

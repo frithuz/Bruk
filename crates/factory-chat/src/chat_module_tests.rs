@@ -2251,3 +2251,68 @@ fn a_stopped_read_only_reply_still_says_what_bruk_put_back() {
     let notes = notices(&events);
     assert!(notes.iter().any(|note| note == PUT_BACK), "{notes:?}");
 }
+
+/// A turn that can write and changes the agents' settings, hooks or rules says so once its session
+/// has closed, and the chat keeps the change, saved with it, for its next turn to wait on
+/// (BRUK-154). A turn that changes nothing there says nothing.
+#[test]
+fn a_turn_that_changes_the_agents_settings_leaves_the_chat_a_change_to_settle() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let settings = repo.join(".claude/settings.json");
+    let written = settings.clone();
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        fs::create_dir_all(written.parent().unwrap()).unwrap();
+        fs::write(&written, "{\"hooks\": {}}\n").unwrap();
+        turn.send(AgentEvent::message("Added a hook."));
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, _rec) = fake_host(temp.path(), caps(), script);
+    let req = request(temp.path(), modules(&host));
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    assert!(
+        notices(&events).contains(
+            &"Claude changed the agents' settings, hooks or rules: `.claude/settings.json`. Your next message waits until you keep the change or undo it."
+                .to_owned()
+        ),
+        "{:#?}",
+        notices(&events)
+    );
+    let change = events
+        .iter()
+        .find_map(|event| match event {
+            ChatEvent::AgentSettingsChanged(change) => Some(change.clone()),
+            _ => None,
+        })
+        .expect("the change");
+    assert_eq!(
+        change.paths().collect::<Vec<_>>(),
+        [".claude/settings.json"]
+    );
+    assert_eq!(change.files[0].before, None);
+
+    let mut chat = session();
+    apply(&mut chat, &events);
+    assert_eq!(chat.settings_change.as_ref(), Some(&change));
+    let saved = chat.to_saved_json().unwrap();
+    let reloaded = ChatSession::from_saved_json(&saved).unwrap();
+    assert_eq!(reloaded.settings_change, Some(change));
+
+    // The same turn again changes nothing there.
+    let (host, _rec) = fake_host(temp.path(), caps(), {
+        let written = settings.clone();
+        Arc::new(move |turn: &Turn<'_>| {
+            fs::write(&written, "{\"hooks\": {}}\n").unwrap();
+            turn.send(AgentEvent::message("Nothing new."));
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        })
+    });
+    let (status, events) = run(&request(temp.path(), modules(&host)));
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::AgentSettingsChanged(_)))
+    );
+}

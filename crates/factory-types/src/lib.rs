@@ -5,6 +5,7 @@
 //! Keeping these types in a small, dependency-light leaf crate breaks inter-module
 //! cycles and lets downstream domain and UI crates compile and cache independently.
 
+pub mod agent_settings;
 pub mod appearance;
 pub mod child_process;
 pub mod model;
@@ -14,6 +15,10 @@ pub mod subagents;
 pub mod util;
 pub mod workflow;
 
+pub use agent_settings::{
+    AGENT_SETTINGS_PATHS, AgentSettingsChange, AgentSettingsSnapshot, ChangedSettingsFile,
+    SettingsFileContent, is_agent_settings_path,
+};
 pub use appearance::{
     AppearanceMode, AppearanceSettings, DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY,
     FontPreference, ProjectColor,

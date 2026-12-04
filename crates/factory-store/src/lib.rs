@@ -75,6 +75,10 @@ pub use chats::git::{
 pub use chats::prune::{
     can_prune_merged_worktrees, prune_merged_worktrees, pruning_merged_worktrees,
 };
+pub use chats::settings_change::{
+    ChatSettingsChange, active_chat_settings_change, keep_chat_settings_change,
+    undo_chat_settings_change,
+};
 pub use chats::turns::{send_chat_message, stop_active_chat};
 pub use chats::{
     ActiveChatContext, ActiveChatMeta, ChatEntryRow, ChatMcpOffer, active_chat_context,
@@ -228,7 +232,8 @@ pub use runs::held_back::{
 };
 pub use runs::hold::{
     HeldRunBanner, active_held_run_banner, held_runs_for_project, held_runs_for_workflow,
-    open_held_run, restart_held_run_fresh, resume_held_run, stop_held_run, watch_run_access,
+    keep_held_run_settings, open_held_run, restart_held_run_fresh, resume_held_run, stop_held_run,
+    undo_held_run_settings, watch_run_access,
 };
 pub use runs::view::{
     RunStartGate, StartGateReason, active_run_start_gate, active_workflow_run,

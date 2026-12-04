@@ -17,7 +17,9 @@ decides what Bruk does:
   project's **trusted hosts** (a name like `registry.npmjs.org`, or `*.example.com` for every
   name under one but not `example.com` itself); only Claude's sandbox names the host it wants. Any
   other host is denied (**Deny**, the default) or asked about (**Ask me**).
-- **Commands outside the sandbox**: **Deny** (the default) or **Ask me**.
+- **Commands outside the sandbox**: **Deny** (the default) or **Ask me**. The same setting decides
+  Codex's edits to the folders its sandbox protects (`.codex`, `.agents` and `.git`), in every
+  mode but read-only, full access included (see [Codex](openai-codex.md#sandbox)).
 - **Answer within**: how long a question waits (10 minutes unless changed, from 1 minute to 2
   hours) before it's denied.
 

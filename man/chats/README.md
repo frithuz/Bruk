@@ -82,6 +82,23 @@ A chat from before agents ran through their modules starts a new conversation wi
 message, and says so: a module can't reopen a session its agent's CLI started. So does every
 message to an agent whose module can't reopen conversations.
 
+## Agent settings changes
+
+A reply that can write (Workspace write or Full access) may change the agents' settings, hooks or
+rules in the chat's working directory, which the chat's next message, and every other session
+there, would load (see [What an agent sees](../agents/README.md#what-an-agent-sees)). So after each
+such reply, however it ended, Bruk compares `.claude/`, `.codex/`, `.agents/`, `.agent/`,
+`_agents/`, `_agent/`, `.gemini/` and `.mcp.json` at the top of the working directory with what
+they were before it, whether git tracks the files or not, with what the reply's subagents changed
+counting as its own. Read-only replies aren't checked.
+
+When anything there changed, the reply ends naming the files, and a banner takes the composer's
+place, showing how each file changed, until you choose: **Keep** goes on with the change, and
+**Undo** puts the files back as they were before that reply (a file over 4 MB, which Bruk keeps no
+copy of, can't be put back, and Undo says so). Until then the chat sends nothing, neither a new
+message nor the last one again, and messages you sent while the reply ran aren't sent after it: the
+chat lists them. The banner is still there after Bruk restarts.
+
 ## Attachments
 
 Drop files on the chat, paste them into the composer (a screenshot, or files
