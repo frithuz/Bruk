@@ -8,11 +8,7 @@
 //! the same settings form as a module's pane, and saved through the host, which checks it against
 //! the schema and the source. Every call that reaches a module runs on a worker thread.
 
-use std::{
-    collections::BTreeMap,
-    sync::{Mutex, PoisonError},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use factory_config::ProjectSettings;
 use factory_module_api::{
@@ -26,7 +22,7 @@ use nsh_core::prelude::*;
 use serde_json::Value;
 
 use crate::{
-    host::module_host_slot,
+    host::{SettingsSaves, module_host_slot},
     jobs::run_in_background,
     project_settings::project_settings,
     state::{Core, core},
@@ -387,27 +383,14 @@ fn sentence(text: String) -> String {
     }
 }
 
-/// Saves of each project's source settings not yet written, newest only, by project and source.
-static PENDING_SAVES: Mutex<BTreeMap<(String, String), SettingsMap>> = Mutex::new(BTreeMap::new());
-/// One save at a time, so they land in the order they were made.
-static SAVING: Mutex<()> = Mutex::new(());
+/// This Bruk's saves of each project's source settings, by project and source.
+#[derive(Clone, Default)]
+struct SourceSaves(Arc<SettingsSaves<(String, String)>>);
 
-/// Waits for the settings saves of `source` for `project` that are queued or being written, so a
-/// sync started right after a change uses it. Gives up after a few seconds.
-pub(crate) fn wait_for_pending_saves(project: &str, source: &str) {
-    let key = (project.to_owned(), source.to_owned());
-    for _ in 0..100 {
-        let pending = PENDING_SAVES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(&key);
-        if !pending {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    // A save taken off the queue is written while this is held.
-    drop(SAVING.lock().unwrap_or_else(PoisonError::into_inner));
+/// This Bruk's saves of source settings: a sync started right after a change waits for the
+/// change's save ([`SettingsSaves::wait_for`]), on its worker thread. Call it on the UI thread.
+pub(crate) fn source_saves() -> Arc<SettingsSaves<(String, String)>> {
+    global::<SourceSaves>().with_untracked(|saves| Arc::clone(&saves.0))
 }
 
 /// Sets one field on the settings page of the active project's issue source, or clears it back
@@ -454,19 +437,12 @@ pub fn set_issue_source_setting(field_id: &str, value: Option<Value>) {
         page.error = None;
     });
     let key = (project.clone(), source.clone());
-    PENDING_SAVES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(key.clone(), values);
+    let saves = source_saves();
+    saves.queue(key.clone(), values);
     run_in_background(
         move || {
-            let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
-            let newest = PENDING_SAVES
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&key);
-            newest.map_or(Ok(()), |values| {
-                host.save_issue_source_settings(&key.1, &issue_project, &values)
+            saves.save_newest(&key, |values| {
+                host.save_issue_source_settings(&key.1, &issue_project, values)
             })
         },
         move |saved| {

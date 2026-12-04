@@ -1,7 +1,7 @@
 //! The socket of Bruk's own MCP server, spoken to directly as the relay would.
 
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::Path,
     sync::{Arc, Mutex, mpsc},
@@ -66,7 +66,9 @@ impl Client {
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        stream.write_all(format!("{token}\n").as_bytes()).unwrap();
+        // The server closes a connection as it comes while too many wait for the token, perhaps
+        // before the token is written: the connection then reads as closed.
+        write_unless_closed(&mut stream, format!("{token}\n").as_bytes());
         let lines = BufReader::new(stream.try_clone().unwrap());
         Self { stream, lines }
     }
@@ -75,6 +77,13 @@ impl Client {
         self.stream
             .write_all(format!("{message}\n").as_bytes())
             .unwrap();
+    }
+
+    /// Sends `message` on a connection the server may have refused: it closes one as soon as it
+    /// has read a wrong token, so the write fails if it comes after, and lands if it comes before.
+    /// Either way, what tells is that no answer comes back ([`Client::next`]).
+    fn send_unless_closed(&mut self, message: &Value) {
+        write_unless_closed(&mut self.stream, format!("{message}\n").as_bytes());
     }
 
     /// The next line, or `None` when the connection closed.
@@ -89,6 +98,20 @@ impl Client {
     fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
         self.next().expect("an answer")
+    }
+}
+
+/// Writes `bytes` to `stream`, unless the server has closed the connection already: the write
+/// then fails with a broken pipe, or a reset on a platform that says so.
+fn write_unless_closed(stream: &mut UnixStream, bytes: &[u8]) {
+    if let Err(err) = stream.write_all(bytes) {
+        assert!(
+            matches!(
+                err.kind(),
+                ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+            ),
+            "{err}"
+        );
     }
 }
 
@@ -154,14 +177,14 @@ fn a_connection_without_the_token_is_refused() {
         &format!("{}x", endpoint.token()),
     ] {
         let mut client = Client::connect(endpoint.socket(), token);
-        client.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
+        client.send_unless_closed(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
         assert_eq!(client.next(), None, "{token:?} got an answer");
     }
     // Another session's token doesn't open this one.
     let (_, other_tools, _) = self::host();
     let other = host.open(other_tools, "other").unwrap();
     let mut client = Client::connect(endpoint.socket(), other.token());
-    client.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
+    client.send_unless_closed(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
     assert_eq!(client.next(), None);
     // The right one does.
     let mut client = Client::connect(endpoint.socket(), endpoint.token());

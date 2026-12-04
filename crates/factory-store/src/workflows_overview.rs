@@ -432,9 +432,10 @@ pub(crate) fn reload_catalogs_for_modules() {
     if projects.is_empty() {
         return;
     }
+    let slot = module_host_slot();
     run_in_background(
         move || {
-            let modules = crate::host::module_definitions();
+            let modules = crate::host::module_definitions_in(&slot);
             projects
                 .into_iter()
                 .map(|(name, root)| {

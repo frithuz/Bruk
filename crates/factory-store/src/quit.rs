@@ -4,7 +4,7 @@ use factory_storage::PersistedWorkflowRun;
 use factory_types::current_unix_seconds;
 use factory_workflows::WorkflowRunViewData;
 
-use crate::host::MODULE_HOST;
+use crate::host::module_host_slot;
 use crate::runs::registry::{ActiveRun, runner_registry};
 use crate::runs::view::run_views;
 use crate::state::core;
@@ -50,13 +50,14 @@ impl Drop for OpenBruk {
 /// and this one's runs have already been stopped.
 pub fn shut_down_for_quit() {
     let saved = stop_runs_for_quit();
-    let cancelled = MODULE_HOST.cancel_all_sessions();
+    let host = module_host_slot();
+    let cancelled = host.cancel_all_sessions();
     let killed = if OPEN_BRUKS.load(std::sync::atomic::Ordering::SeqCst) > 1 {
         0
     } else {
         factory_types::terminate_all_children(QUIT_GRACE)
     };
-    MODULE_HOST.shutdown();
+    host.shutdown();
     // Chats are written on a thread of their own, which doesn't outlive the app.
     crate::chats::saves::flush();
     log::info!(

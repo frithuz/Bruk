@@ -3,7 +3,7 @@
 
 use factory_github::AGENT_WORKING_LABEL;
 use factory_module_api::{CancelToken, issues::IssueFilterClause};
-use factory_modules::{HOST_START_LIMIT, HostError};
+use factory_modules::{HOST_START_LIMIT, HostError, ModuleHostSlot};
 use factory_types::{IssueSourceKind, current_unix_seconds};
 use nsh_core::prelude::*;
 
@@ -17,11 +17,13 @@ use crate::state::core;
 use crate::work_queue::{queues, start_queue_item_run};
 use crate::workflows_overview::workflows;
 
-/// Waits for the module host, then runs `work` with it: the answer, or why there is no host.
+/// Waits for the module host in `slot`, then runs `work` with it: the answer, or why there is no
+/// host. For a worker thread, which takes this Bruk's slot from the UI thread.
 fn with_host<T>(
+    slot: &ModuleHostSlot,
     work: impl FnOnce(&factory_modules::ModuleHost) -> Result<T, HostError>,
 ) -> Result<T, String> {
-    let host = module_host_slot()
+    let host = slot
         .wait(HOST_START_LIMIT, &|| false)
         .map_err(|err| err.to_string())?;
     work(&host).map_err(|err| host_error(&err))
@@ -48,6 +50,7 @@ pub(crate) fn spawn_working_label_update(project_name: &str, issue_number: u32, 
     let Some((source, project)) = job else {
         return;
     };
+    let slot = module_host_slot();
     run_in_background(
         move || {
             let label = vec![AGENT_WORKING_LABEL.to_owned()];
@@ -56,7 +59,7 @@ pub(crate) fn spawn_working_label_update(project_name: &str, issue_number: u32, 
             } else {
                 (Vec::new(), label)
             };
-            with_host(|host| {
+            with_host(&slot, |host| {
                 host.update_issue_labels(
                     &source,
                     &project,
@@ -210,13 +213,14 @@ pub(crate) fn sync_issues_for_active_project(from_settings: bool) {
     else {
         return;
     };
-    let source_for_sync = source.clone();
-    let project_for_sync = project_name.clone();
+    let saves_key = (project_name.clone(), source.clone());
+    let saves = crate::issue_sources::source_saves();
+    let slot = module_host_slot();
     run_in_background(
         move || {
-            let source = source_for_sync;
-            crate::issue_sources::wait_for_pending_saves(&project_for_sync, &source);
-            with_host(|host| {
+            saves.wait_for(&saves_key);
+            let source = saves_key.1;
+            with_host(&slot, |host| {
                 let cancel = CancelToken::new();
                 if from_settings {
                     host.test_and_sync_issues(&source, &project, &filters, &cancel)

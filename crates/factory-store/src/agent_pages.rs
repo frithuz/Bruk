@@ -45,7 +45,7 @@ use nsh_core::prelude::*;
 use serde_json::Value;
 
 use crate::{
-    host::module_host_slot,
+    host::{SettingsSaves, module_host_slot},
     jobs::{WorkerPanicked, catch_worker_panic, run_in_background},
     preferences::preferences_window,
     secrets::secrets,
@@ -709,10 +709,13 @@ fn reload_schema(provider: &AgentProviderId) {
     );
 }
 
-/// The newest values waiting to be saved, per agent, so saves that overtake each other still
-/// leave the newest values stored.
-static PENDING_SAVES: Mutex<BTreeMap<String, SettingsMap>> = Mutex::new(BTreeMap::new());
-static SAVING: Mutex<()> = Mutex::new(());
+/// This Bruk's saves of agents' settings pages, by agent.
+#[derive(Clone, Default)]
+struct PageSaves(Arc<SettingsSaves<String>>);
+
+fn page_saves() -> Arc<SettingsSaves<String>> {
+    global::<PageSaves>().with_untracked(|saves| Arc::clone(&saves.0))
+}
 
 /// Sets one field on `provider`'s page, or clears it back to its default with `None`, and saves
 /// the page. A value that doesn't fit its field isn't saved; the page lists the problem instead.
@@ -749,21 +752,14 @@ pub fn set_agent_module_setting(provider: &AgentProviderId, field_id: &str, valu
         page.values = values.clone();
         page.error = None;
     });
-    PENDING_SAVES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(provider.as_str().to_owned(), values);
-    let id = provider.clone();
+    let saves = page_saves();
+    let key = provider.as_str().to_owned();
+    saves.queue(key.clone(), values);
     let provider = provider.clone();
     run_in_background(
         move || {
-            let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
-            let newest = PENDING_SAVES
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(id.as_str());
-            newest.map_or(Ok(()), |values| {
-                host.save_settings(id.as_str(), SettingsScope::Global, &values)
+            saves.save_newest(&key, |values| {
+                host.save_settings(&key, SettingsScope::Global, values)
             })
         },
         move |saved| {

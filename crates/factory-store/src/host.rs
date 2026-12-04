@@ -1,21 +1,28 @@
-//! The module host that runs the agent modules, and the checks of the agents added in Preferences
-//! when Bruk starts.
+//! The module host that runs the agent modules, the settings saved through it, and the checks of
+//! the agents added in Preferences when Bruk starts.
 
 use std::{
+    collections::BTreeMap,
     path::Path,
-    sync::{Arc, LazyLock},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
-use factory_modules::HostState;
+use factory_module_api::settings::SettingsMap;
+use factory_modules::{HostState, ModuleHostSlot};
 use factory_types::AgentProviderId;
 use factory_workflows::{BrukCatalog, ModuleDefinitions};
+use nsh_core::prelude::*;
 
 use crate::secrets::secrets;
 use crate::state::core;
 
-/// Where the module host for the active Bruk folder is kept, from the moment it starts loading.
-pub(crate) static MODULE_HOST: LazyLock<factory_modules::ModuleHostSlot> =
-    LazyLock::new(factory_modules::ModuleHostSlot::new);
+/// Where the module host for this Bruk's active Bruk folder is kept, from the moment it starts
+/// loading. Each Bruk keeps its own, as it keeps the rest of its state: the app opens one, and
+/// tests open several side by side in one process, each with its own database, settings and
+/// `PATH`.
+#[derive(Clone, Default)]
+struct HostSlot(ModuleHostSlot);
 
 /// Starts the module host for the active Bruk folder, loading Bruk's built-in modules on a worker
 /// thread. Work that needs the host waits for it from now on (BRUK-91). A host already running
@@ -51,6 +58,8 @@ pub(crate) fn start_module_host() {
     let starting = slot.clone();
     // Modules' requests to draw a view again come to this window's UI thread.
     let view_refreshes = crate::module_views::start_view_refreshes();
+    // What modules with `workspace_read` read is this window's copy of what it shows.
+    let window = crate::workspace_read::window();
     let spawned = std::thread::Builder::new()
         .name("bruk-module-host".to_owned())
         .spawn(move || {
@@ -100,7 +109,7 @@ pub(crate) fn start_module_host() {
             host.set_browser_opener(Some(crate::agent_pages::browser_opener()));
             // Modules' views, and what modules with `workspace_read` read of the window.
             host.set_view_refresh_sink(Some(view_refreshes));
-            host.set_workspace(Some(crate::workspace_read::WINDOW.clone()));
+            host.set_workspace(Some(window));
             // GitHub Issues was Bruk's own before it was a module: what each project set for it
             // becomes the module's settings for the project, once.
             crate::issue_sources::move_github_settings(&host, github_settings);
@@ -140,7 +149,13 @@ pub(crate) fn start_module_host() {
 /// without waiting: none while it starts. Every catalog is read again once it has started
 /// ([`crate::workflows_overview::reload_catalogs_once_modules_start`]).
 pub(crate) fn module_definitions() -> Vec<ModuleDefinitions> {
-    match MODULE_HOST.state() {
+    module_definitions_in(&module_host_slot())
+}
+
+/// [`module_definitions`] from the host in `slot`, for a worker thread, which has to take the
+/// slot from the UI thread ([`module_host_slot`]).
+pub(crate) fn module_definitions_in(slot: &ModuleHostSlot) -> Vec<ModuleDefinitions> {
+    match slot.state() {
         HostState::Ready(host) => host
             .definitions()
             .into_iter()
@@ -162,17 +177,21 @@ pub(crate) fn builtin_catalog() -> BrukCatalog {
     BrukCatalog::builtin_with_modules(&module_definitions())
 }
 
-/// Where the module host is kept. The runner, chats and agent settings pages take the host from
-/// it when they reach an agent, waiting while it starts.
-pub fn module_host_slot() -> factory_modules::ModuleHostSlot {
-    MODULE_HOST.clone()
+/// Where this Bruk's module host is kept. The runner, chats and agent settings pages take the host
+/// from it when they reach an agent, waiting while it starts. Read on the UI thread: work on a
+/// worker thread takes the slot with it. Outside the UI (a unit test of the state), no host is
+/// kept, so the slot is an empty one.
+pub fn module_host_slot() -> ModuleHostSlot {
+    try_global::<HostSlot>().map_or_else(ModuleHostSlot::new, |slot| {
+        slot.with_untracked(|slot| slot.0.clone())
+    })
 }
 
 /// The module host that is up, without waiting. While a host for another Bruk folder starts, it
 /// is the old one: only for reaching sessions already open on it, such as to answer their
 /// permission prompts.
 pub fn module_host() -> Option<Arc<factory_modules::ModuleHost>> {
-    MODULE_HOST.current()
+    module_host_slot().current()
 }
 
 /// Checks each added agent through its module on a background thread once the module host has
@@ -190,5 +209,68 @@ pub(crate) fn check_agents_async() {
     });
     for provider in &added {
         crate::agent_pages::check_agent_module_on_launch(provider);
+    }
+}
+
+/// Settings saved through the module host on worker threads: one at a time, so they land in the
+/// order they were made, and only the newest values of each `K` waiting, so saves that overtake
+/// each other still leave the newest values stored. Each Bruk keeps its own, as it keeps its own
+/// host: the values one Bruk waits to save are never another's to save through its host.
+pub(crate) struct SettingsSaves<K> {
+    pending: Mutex<BTreeMap<K, SettingsMap>>,
+    saving: Mutex<()>,
+}
+
+impl<K> Default for SettingsSaves<K> {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::new(BTreeMap::new()),
+            saving: Mutex::new(()),
+        }
+    }
+}
+
+impl<K: Ord> SettingsSaves<K> {
+    /// Keeps `values` as the newest to save for `key`, in place of any still waiting. Then
+    /// [`save_newest`](Self::save_newest) on a worker thread saves them.
+    pub(crate) fn queue(&self, key: K, values: SettingsMap) {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, values);
+    }
+
+    /// Saves the newest values waiting for `key` with `save`, once the saves before it have
+    /// landed: none, when a save queued after them took them first. On a worker thread.
+    pub(crate) fn save_newest<E>(
+        &self,
+        key: &K,
+        save: impl FnOnce(&SettingsMap) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        let newest = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+        newest.map_or(Ok(()), |values| save(&values))
+    }
+
+    /// Waits for the saves of `key` that are queued or being written, so work started right after
+    /// a change uses it. Gives up after a few seconds. On a worker thread.
+    pub(crate) fn wait_for(&self, key: &K) {
+        for _ in 0..100 {
+            let pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(key);
+            if !pending {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // A save taken off the queue is written while this is held.
+        drop(self.saving.lock().unwrap_or_else(PoisonError::into_inner));
     }
 }

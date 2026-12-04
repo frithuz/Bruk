@@ -2,14 +2,14 @@
 //! project, the run open in the run view, its selected step, a step's output and the run's changes.
 //!
 //! Modules read it from worker threads, so the window keeps a copy of what it shows where they can
-//! reach it ([`WINDOW`]), taken on the UI thread: right before Bruk calls a module (to draw a view,
+//! reach it ([`window`]), taken on the UI thread: right before Bruk calls a module (to draw a view,
 //! handle one of its controls or run a command), and shortly after what the window shows changes
 //! ([`watch_window_for_module_views`]). The copy keeps the run view's own data; turning it into
 //! the snapshots modules get happens on their thread, when they ask.
 
 use std::{
     cell::Cell,
-    sync::{Arc, LazyLock, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -53,8 +53,15 @@ pub(crate) struct WindowSnapshot {
     shown: Mutex<Shown>,
 }
 
-/// The one copy, for every module host this process starts.
-pub(crate) static WINDOW: LazyLock<Arc<WindowSnapshot>> = LazyLock::new(Arc::default);
+/// This Bruk's copy, which its module host reads: each Bruk open in the process (tests open
+/// several) has its own window.
+#[derive(Clone, Default)]
+struct Window(Arc<WindowSnapshot>);
+
+/// This Bruk's copy of what its window shows, for its module host. Call it on the UI thread.
+pub(crate) fn window() -> Arc<WindowSnapshot> {
+    global::<Window>().with_untracked(|window| Arc::clone(&window.0))
+}
 
 impl WindowSnapshot {
     fn with<T>(&self, f: impl FnOnce(&Shown) -> T) -> T {
@@ -66,7 +73,7 @@ impl WindowSnapshot {
     }
 }
 
-/// Copies what the window shows now into [`WINDOW`]. Call it on the UI thread.
+/// Copies what the window shows now into [`window`]. Call it on the UI thread.
 pub(crate) fn capture_window() {
     let project = core().with_untracked(|core| {
         core.selected_project
@@ -91,7 +98,7 @@ pub(crate) fn capture_window() {
             (Some(Arc::new(run)), selected)
         })
     });
-    WINDOW.set(Shown {
+    window().set(Shown {
         project,
         run,
         selected_step,

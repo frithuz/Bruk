@@ -11,11 +11,7 @@
 //! Every call that reaches a module runs on a worker thread and its answer is applied on the UI
 //! thread. Reading the list doesn't reach a module, so it is read where it is shown.
 
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, PoisonError},
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use factory_module_api::settings::{
     FieldProblem, SelectChoice, SettingActionOutcome, SettingsMap, SettingsSchema,
@@ -28,7 +24,7 @@ use nsh_core::prelude::*;
 use serde_json::Value;
 
 use crate::{
-    host::module_host_slot,
+    host::{SettingsSaves, module_host_slot},
     jobs::{WorkerPanicked, run_in_background},
     secrets::secrets,
 };
@@ -380,10 +376,13 @@ pub fn set_module_enabled(module: &str, enabled: bool) {
     });
 }
 
-/// The newest values waiting to be saved, per module, so saves that overtake each other still
-/// leave the newest values stored.
-static PENDING_SAVES: Mutex<BTreeMap<String, SettingsMap>> = Mutex::new(BTreeMap::new());
-static SAVING: Mutex<()> = Mutex::new(());
+/// This Bruk's saves of modules' settings panes, by module.
+#[derive(Clone, Default)]
+struct PaneSaves(Arc<SettingsSaves<String>>);
+
+fn pane_saves() -> Arc<SettingsSaves<String>> {
+    global::<PaneSaves>().with_untracked(|saves| Arc::clone(&saves.0))
+}
 
 /// Sets one field on `module`'s settings pane, or clears it back to its default with `None`,
 /// and saves the pane. A value that doesn't fit its field isn't saved; the pane lists the problem
@@ -423,21 +422,12 @@ pub fn set_module_setting(module: &str, field_id: &str, value: Option<Value>) {
         pane.error = None;
         pane.feedback = None;
     });
-    PENDING_SAVES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(module.to_owned(), values);
+    let saves = pane_saves();
+    saves.queue(module.to_owned(), values);
     let id = module.to_owned();
     let module = module.to_owned();
     run_in_background(
-        move || {
-            let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
-            let newest = PENDING_SAVES
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&id);
-            newest.map_or(Ok(()), |values| host.save_module_settings(&id, &values))
-        },
+        move || saves.save_newest(&id, |values| host.save_module_settings(&id, values)),
         move |saved| {
             let saved = match saved {
                 Ok(saved) => saved.map_err(|err| match err {
