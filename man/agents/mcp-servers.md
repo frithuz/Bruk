@@ -72,6 +72,18 @@ the MCP file does; Bruk reads anything in the name but letters, digits, `-` and 
 Claude does in its tool names, so `mcp__my.db__query` is the rule `mcp__my_db__query`. Rules
 about Bruk's own server don't apply to its tools (see [Subagents](subagents.md)).
 
+**Calling a server's tools.** All three agents ask before calling an MCP tool in read-only and
+workspace-write steps and chats, and Bruk answers for you, without asking anyone: the call goes
+ahead when the session started its server and the agent's tool lists allow that tool, and is
+refused otherwise. It isn't a command, so a tool list without `Bash` (as the built-in planner's
+and reviewer's) doesn't stop it, and it never counts as running something outside the sandbox, so
+the project's network and sandbox-escape settings don't apply. When several of Codex's calls to
+one server are waiting, it asks about them without saying which tool each is: Bruk then allows the
+call when the tool lists allow every tool of that server, and refuses it, saying why, when they
+allow or deny only some of them. In full access Codex and Antigravity call MCP tools without
+asking, so rules about some of a server's tools can't hold them there, and the session says so
+when it starts; a server the lists rule out entirely still doesn't start.
+
 **Read-only steps and chats** only get the servers their agent or step names, and none without
 an `mcp:` list: MCP tools can change things, and not every agent asks before calling one. The
 session says which servers it started without. To use a server in a read-only step, name it in

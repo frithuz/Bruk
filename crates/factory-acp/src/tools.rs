@@ -8,10 +8,10 @@
 //!
 //! | | Claude | Codex | Antigravity |
 //! |---|---|---|---|
-//! | Names its tools in permission requests | yes (`_meta.claudeCode.toolName`) | no | no |
-//! | Asks first about | MCP tools, and the rest as the lists need ([`claude::denied_tools`], [`claude::commands_must_ask`]) | edits in read-only steps, and commands that leave its sandbox ([`codex_asks_first`]) | edits and commands, except in full access ([`antigravity_asks_first`]) |
+//! | Names its tools in permission requests | yes (`_meta.claudeCode.toolName`) | MCP tools only, from the tool call before the request; its rarer approval names only the server ([`codex::refine_permission`](crate::sandbox::codex::refine_permission)) | MCP tools only (`_meta.mcp`, [`antigravity::refine_permission`](crate::sandbox::antigravity::refine_permission)) |
+//! | Asks first about | MCP tools, and the rest as the lists need ([`claude::denied_tools`], [`claude::commands_must_ask`]) | edits in read-only steps, commands that leave its sandbox ([`codex_asks_first`]), and MCP tools, except in full access | edits, commands and MCP tools, except in full access ([`antigravity_asks_first`]) |
 //! | Takes the lists itself | `permissions.deny`: the deny rules, and the built-in tools the allow list leaves out | no | no |
-//! | Can't be held to | allow rules whose brackets Bruk can't check | whatever it does without asking, and rules about some of an MCP server's tools | the same |
+//! | Can't be held to | allow rules whose brackets Bruk can't check | whatever it does without asking, rules about some of an MCP server's tools included in full access ([`mcp_servers_used_unasked`]) | the same |
 //!
 //! Every agent is kept from the MCP servers the lists rule out entirely
 //! ([`ToolPolicy::excludes_mcp_server`]): the step's context leaves them out, so they never start.
@@ -19,7 +19,9 @@
 //! out, and the lists a session gets already allow its tools
 //! ([`ToolPolicy::allowing_mcp_servers`], BRUK-108).
 
-use factory_module_api::agent::{SandboxMode, ToolKind, ToolPolicy, ToolRule, claude_tools_for};
+use factory_module_api::agent::{
+    SandboxMode, SessionStartRequest, ToolKind, ToolPolicy, ToolRule, claude_tools_for,
+};
 
 /// Each kind of call the tool lists can tell apart, with the kinds that count as it.
 const KIND_GROUPS: &[&[ToolKind]] = &[
@@ -37,6 +39,21 @@ pub fn codex_asks_first(mode: SandboxMode) -> &'static [ToolKind] {
         SandboxMode::ReadOnly => &[ToolKind::Edit, ToolKind::Delete, ToolKind::Move],
         _ => &[],
     }
+}
+
+/// The session's MCP servers whose tools Codex or Antigravity uses without asking first, so the
+/// rules about some of their tools can't be applied: every one in full access, where neither asks
+/// about anything, and none in the other modes. There both ask before each MCP tool call and say
+/// which tool it is, or at least which server, which the host then decides by server (BRUK-121).
+pub fn mcp_servers_used_unasked(request: &SessionStartRequest) -> Vec<String> {
+    if request.sandbox_mode != SandboxMode::FullAccess {
+        return Vec::new();
+    }
+    request
+        .mcp_servers
+        .iter()
+        .map(|server| server.name.clone())
+        .collect()
 }
 
 /// What Antigravity asks about before doing it, in `mode`: edits and commands in `default`,
@@ -66,7 +83,7 @@ pub struct ToolGaps {
     pub loose_allows: Vec<String>,
     /// Deny rules whose brackets Bruk can't check, so the agent isn't held to them.
     pub unchecked_denies: Vec<String>,
-    /// Rules about some of an MCP server's tools, for an agent that doesn't name them.
+    /// Rules about some of an MCP server's tools, for an agent that uses them without asking.
     pub mcp: Vec<String>,
 }
 
@@ -113,7 +130,7 @@ impl ToolGaps {
         }
         if !self.mcp.is_empty() {
             parts.push(format!(
-                "{agent} doesn't name its MCP tools, so Bruk can't apply {}.",
+                "{agent} doesn't ask before using MCP tools, so Bruk can't apply {}.",
                 listed(&self.mcp)
             ));
         }
@@ -140,7 +157,8 @@ fn listed(items: &[String]) -> String {
 }
 
 /// What an agent that doesn't name its tools can't be held to, when it asks first about calls of
-/// the kinds in `asks_first` and its session has the MCP servers `mcp_servers`.
+/// the kinds in `asks_first`, and uses the tools of the MCP servers `mcp_servers` without asking
+/// ([`mcp_servers_used_unasked`]).
 ///
 /// For a kind it asks about, the host checks each call by kind: a deny rule about any tool of the
 /// kind refuses the call, and so does an allow list with none of them; but an allow list with one
@@ -460,14 +478,45 @@ mod tests {
     }
 
     #[test]
-    fn rules_about_some_of_a_servers_tools_cant_be_applied_to_agents_that_dont_name_them() {
+    fn rules_about_some_of_a_servers_tools_cant_be_applied_to_agents_that_use_them_unasked() {
         let lists = policy(&["mcp__linear__get_issue", "mcp__web"], &["mcp__web__post"]);
         let gaps = gaps_by_kind(&lists, &[], &servers(&["linear", "web", "other"]));
         assert_eq!(gaps.mcp, ["mcp__linear__get_issue", "mcp__web__post"]);
         assert!(
-            gaps.warning("Codex")
-                .unwrap()
-                .contains("doesn't name its MCP tools")
+            gaps.warning("Codex").unwrap().contains(
+                "Codex doesn't ask before using MCP tools, so Bruk can't apply `mcp__linear__get_issue` and `mcp__web__post`."
+            )
+        );
+    }
+
+    #[test]
+    fn codex_and_antigravity_use_mcp_tools_unasked_only_in_full_access() {
+        use factory_module_api::{
+            agent::{McpServerConfig, McpServerTransport},
+            services::SessionEnvToken,
+        };
+
+        let request = |mode| {
+            SessionStartRequest::new("/w", mode, SessionEnvToken::new("t")).with_mcp_server(
+                McpServerConfig::new(
+                    "linear",
+                    McpServerTransport::Stdio {
+                        command: "linear-mcp".into(),
+                        args: vec![],
+                        env: Default::default(),
+                    },
+                ),
+            )
+        };
+        for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite] {
+            assert!(
+                mcp_servers_used_unasked(&request(mode)).is_empty(),
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            mcp_servers_used_unasked(&request(SandboxMode::FullAccess)),
+            ["linear"]
         );
     }
 }

@@ -143,22 +143,18 @@ impl AcpAdapter for Adapter {
     }
 
     fn tool_policy_warning(&self, request: &SessionStartRequest) -> Option<String> {
-        let servers: Vec<String> = request
-            .mcp_servers
-            .iter()
-            .map(|server| server.name.clone())
-            .collect();
+        let unasked = tools::mcp_servers_used_unasked(request);
         let gaps = match self.0 {
             Agent::Claude => tools::claude::gaps(&request.tool_policy),
             Agent::Codex => tools::gaps_by_kind(
                 &request.tool_policy,
                 tools::codex_asks_first(request.sandbox_mode),
-                &servers,
+                &unasked,
             ),
             Agent::Antigravity => tools::gaps_by_kind(
                 &request.tool_policy,
                 tools::antigravity_asks_first(request.sandbox_mode),
-                &servers,
+                &unasked,
             ),
         };
         gaps.warning(self.0.name())
@@ -1374,8 +1370,13 @@ fn claude_requests_the_agents_tool_lists_rule_out_are_refused_by_name_in_every_m
         ["Read", "Grep", "Bash(git:*)", "mcp__linear"],
         ["Bash(git push:*)"],
     );
+    // The session starts both servers; the lists allow only `linear`'s tools.
     let prompt = |mode: SandboxMode| {
-        let (session, events) = f.open(f.request(mode).with_tool_policy(lists.clone()));
+        let (session, events) = f.open(
+            f.request(mode)
+                .with_tool_policy(lists.clone())
+                .with_mcp_servers(mcp_set(&[("linear", false), ("github", false)])),
+        );
         let outcome = session
             .prompt(PromptRequest::text("go"), &CancelToken::new())
             .unwrap();
@@ -1755,36 +1756,207 @@ fn claude_calls_to_an_mcp_server_the_agent_or_step_names_are_allowed_whatever_th
 }
 
 #[test]
-fn agents_that_dont_name_their_mcp_tools_get_lists_that_allow_the_named_servers() {
-    // Codex can't be held to rules about some of a server's tools; once a named server counts as
-    // allowed, a deny rule about one of its tools is one of those.
-    let f = fixture(Agent::Codex, |_turn| FakeTurnEnd::end_turn());
-    let (_session, events) = f.open(
-        f.request(SandboxMode::WorkspaceWrite)
-            .with_mcp_servers(mcp_set(&[("linear", true)]))
-            .with_tool_policy(ToolPolicy::new(
-                [
-                    "Read",
-                    "Glob",
-                    "Grep",
-                    "Bash",
-                    "Edit",
-                    "Write",
-                    "NotebookEdit",
-                    "WebFetch",
-                    "WebSearch",
-                ],
-                ["mcp__linear__delete_issue"],
-            )),
+fn agents_that_use_mcp_tools_without_asking_say_which_rules_they_cant_be_held_to() {
+    // In full access Codex and Antigravity call MCP tools without asking, so they can't be held to
+    // rules about some of a server's tools; once a named server counts as allowed, a deny rule
+    // about one of its tools is one of those. In the other modes they ask, and Bruk applies it.
+    let lists = ToolPolicy::new(
+        [
+            "Read",
+            "Glob",
+            "Grep",
+            "Bash",
+            "Edit",
+            "Write",
+            "NotebookEdit",
+            "WebFetch",
+            "WebSearch",
+        ],
+        ["mcp__linear__delete_issue"],
     );
-    let warned = warnings(&lock(&events));
+    for agent in [Agent::Codex, Agent::Antigravity] {
+        let f = fixture(agent, |_turn| FakeTurnEnd::end_turn());
+        let mcp_warnings = |mode: SandboxMode| {
+            let (_session, events) = f.open(
+                f.request(mode)
+                    .with_mcp_servers(mcp_set(&[("linear", true)]))
+                    .with_tool_policy(lists.clone()),
+            );
+            warnings(&lock(&events))
+                .into_iter()
+                .filter(|w| w.contains("MCP tools"))
+                .collect::<Vec<_>>()
+        };
+        let full = mcp_warnings(SandboxMode::FullAccess);
+        assert!(
+            matches!(
+                &full[..],
+                [w] if w.contains(&format!("{} doesn't ask before using MCP tools, so Bruk can't apply `mcp__linear__delete_issue`", agent.name()))
+            ),
+            "{agent:?}: {full:?}"
+        );
+        for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite] {
+            let warned = mcp_warnings(mode);
+            assert!(warned.is_empty(), "{agent:?} {mode:?}: {warned:?}");
+        }
+    }
+}
+
+// --- Codex's MCP tool approvals (BRUK-121) ----------------------------------------------------
+
+/// Codex asking before calling `server`'s tool `tool`, as codex-acp 2.13.0 does: the call is
+/// announced first, and the request that follows with the same id carries only the flag. Returns
+/// the option the host chose.
+fn codex_mcp_call(turn: &FakeTurn, id: &str, server: &str, tool: &str) -> String {
+    turn.tool_call(json!({
+        "toolCallId": id, "title": format!("mcp.{server}.{tool}"), "kind": "execute",
+        "rawInput": { "server": server, "tool": tool, "arguments": {} },
+        "_meta": { "is_mcp_tool_call": true },
+    }));
+    ask(
+        turn,
+        json!({ "toolCallId": id, "kind": "execute", "_meta": { "is_mcp_tool_approval": true } }),
+        &CODEX_OPTIONS,
+    )
+}
+
+/// Codex's rarer approval, when more than one call to `server` is waiting: an MCP elicitation
+/// that names the tool only in its message.
+fn codex_mcp_elicitation(turn: &FakeTurn, id: &str, server: &str) -> String {
+    ask(
+        turn,
+        json!({
+            "toolCallId": id, "title": "MCP tool call approval", "kind": "execute",
+            "rawInput": { "serverName": server, "description": "Allow get_issue to run?" },
+        }),
+        &CODEX_OPTIONS,
+    )
+}
+
+const CODEX_OPTIONS: [(&str, &str); 3] = [
+    ("allow_once", "allow_once"),
+    ("allow_for_session", "allow_once"),
+    ("cancel", "reject_once"),
+];
+
+#[test]
+fn codex_calls_the_tools_of_the_mcp_servers_its_session_started_as_the_tool_lists_allow() {
+    let f = fixture(Agent::Codex, |turn| {
+        if turn.prompt_text().contains("Bruk refused") {
+            turn.message("Carrying on without it.");
+            return FakeTurnEnd::end_turn();
+        }
+        let answers = [
+            ("get", codex_mcp_call(turn, "c1", "linear", "get_issue")),
+            (
+                "delete",
+                codex_mcp_call(turn, "c2", "linear", "delete_issue"),
+            ),
+            ("asked", codex_mcp_elicitation(turn, "e1", "linear")),
+            ("github", codex_mcp_call(turn, "c3", "github", "create_pr")),
+            ("notion", codex_mcp_call(turn, "c4", "notion", "search")),
+        ];
+        let text: Vec<String> = answers
+            .iter()
+            .map(|(what, answer)| format!("{what}={answer}"))
+            .collect();
+        turn.message(&text.join(" "));
+        FakeTurnEnd::end_turn()
+    });
+    // `linear` is named and `github` isn't, so only a workspace-write session starts `github`;
+    // `notion` isn't in the project's file. Under the project's default policy, which refuses
+    // sandbox escapes, and with nobody to ask.
+    let servers = mcp_set(&[("linear", true), ("github", false)]);
+    let prompt = |mode: SandboxMode, lists: &ToolPolicy| {
+        let (session, events) = f.open(
+            f.request(mode)
+                .with_mcp_servers(servers.clone())
+                .with_tool_policy(lists.clone()),
+        );
+        let outcome = session
+            .prompt(PromptRequest::text("go"), &CancelToken::new())
+            .unwrap();
+        (outcome, warnings(&lock(&events)))
+    };
+
+    // Without tool lists, a started server's tools are allowed, by name or by server.
+    let (read_only, _) = prompt(SandboxMode::ReadOnly, &ToolPolicy::default());
+    assert_eq!(
+        answers(&read_only),
+        [
+            "get=allow_once",
+            "delete=allow_once",
+            "asked=allow_once",
+            "github=cancel",
+            "notion=cancel"
+        ]
+    );
+    let reasons: Vec<&str> = read_only
+        .refusals
+        .iter()
+        .map(|r| r.reason.as_str())
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            "`mcp__github__create_pr` belongs to an MCP server this read-only step didn't start: read-only steps and chats only use the servers their agent or step names under `mcp:`",
+            "`mcp__notion__search` belongs to an MCP server this read-only step didn't start: read-only steps and chats only use the servers their agent or step names under `mcp:`",
+        ]
+    );
+    // None is a command or a sandbox escape.
     assert!(
-        matches!(
-            &warned[..],
-            [w] if w.contains("doesn't name its MCP tools, so Bruk can't apply `mcp__linear__delete_issue`")
-        ),
-        "{warned:?}"
+        read_only
+            .refusals
+            .iter()
+            .all(|r| !r.reason.contains("sandbox"))
     );
+    let (write, _) = prompt(SandboxMode::WorkspaceWrite, &ToolPolicy::default());
+    assert_eq!(
+        answers(&write),
+        [
+            "get=allow_once",
+            "delete=allow_once",
+            "asked=allow_once",
+            "github=allow_once",
+            "notion=cancel"
+        ]
+    );
+    assert_eq!(
+        write.refusals[0].reason,
+        "`mcp__notion__search` belongs to an MCP server this step didn't start"
+    );
+
+    // With the built-in planner's allow list, which has no `Bash`, and a deny rule about one of
+    // the named server's tools: that tool is refused, and so is the approval that doesn't say
+    // which tool it's for.
+    let planner = ToolPolicy::new(["Read", "Glob", "Grep"], ["mcp__linear__delete_issue"]);
+    for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite] {
+        let (outcome, warned) = prompt(mode, &planner);
+        assert_eq!(
+            answers(&outcome),
+            [
+                "get=allow_once",
+                "delete=cancel",
+                "asked=cancel",
+                "github=cancel",
+                "notion=cancel"
+            ],
+            "{mode:?}"
+        );
+        assert_eq!(
+            outcome.refusals[0].reason,
+            "the agent's tool list denies `mcp__linear__delete_issue`"
+        );
+        assert_eq!(
+            outcome.refusals[1].reason,
+            "the agent's tool list only allows some of the tools of the MCP server `linear` (`mcp__linear__delete_issue`), and the agent didn't say which one it's calling"
+        );
+        // Codex is held to the rule, so the session doesn't warn about it.
+        assert!(
+            !warned.iter().any(|w| w.contains("MCP tools")),
+            "{mode:?}: {warned:?}"
+        );
+    }
 }
 
 #[test]

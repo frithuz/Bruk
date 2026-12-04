@@ -8,8 +8,10 @@ Antigravity has no command sandbox, so every command it asks to run counts as on
 sandbox, and one you allow runs with your full access to this Mac: under the default policy it
 can't run commands in a workspace-write step, and its session says so when it starts. Codex's own
 `network_access` and `writable_roots` settings no longer apply: a Codex command that needs the
-network asks to leave the sandbox like any other. **Project Settings › Agents & limits › Network &
-sandbox escapes** decides what Bruk does:
+network asks to leave the sandbox like any other. A call to an MCP server's tool is never a command
+outside the sandbox, though Codex asks about it the same way: the agent's tool lists decide it (see
+[MCP servers](mcp-servers.md)). **Project Settings › Agents & limits › Network & sandbox escapes**
+decides what Bruk does:
 
 - **Other hosts**: a host the sandbox asks to reach is reached without asking when it's one of the
   project's **trusted hosts** (a name like `registry.npmjs.org`, or `*.example.com` for every

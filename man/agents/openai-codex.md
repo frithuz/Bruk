@@ -52,8 +52,16 @@ Workspace-write sessions can also write to `/tmp` and `$TMPDIR`, and sandboxed c
 
 ## MCP servers
 
+In read-only and workspace-write sessions Codex asks before each call to an MCP server's tool, and
+Bruk answers: the call goes ahead when the session started that server and the agent's tool lists
+allow the tool, and is refused otherwise. Bruk doesn't treat it as a command, so neither a tool
+list without `Bash` nor the project's sandbox-escape setting stops it, and nobody is asked. When
+several calls to one server are waiting, Codex asks without naming the tool, and Bruk allows the
+call only when the tool lists allow every tool of that server. In full access Codex doesn't ask, so
+rules about some of a server's tools don't hold it there (see [MCP servers](mcp-servers.md)).
+
 Codex can't reach SSE servers. Bruk reports such a server before the session starts and leaves only
-that server out (see [MCP servers](mcp-servers.md)).
+that server out.
 
 ## Cost
 

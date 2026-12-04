@@ -44,8 +44,9 @@ impl AcpAdapter for CodexAdapter {
         }
     }
 
-    // Commands escape its sandbox, and an MCP tool approval names its server, so the host allows
-    // calls to Bruk's own.
+    // Commands escape its sandbox. An MCP tool approval is an MCP call instead: it names its server
+    // and, when it can tell, its tool, so the host checks it against the session's servers and
+    // tool lists, and allows calls to Bruk's own.
     fn refine_permission(&self, raw: &Value, request: PermissionRequest) -> PermissionRequest {
         codex::refine_permission(raw, request)
     }
@@ -55,18 +56,13 @@ impl AcpAdapter for CodexAdapter {
         false
     }
 
-    // Codex doesn't name its tools, and runs commands in its sandbox (and in workspace-write steps
-    // edits files in the workspace) without asking.
+    // Codex names only its MCP tools, and runs commands in its sandbox (and in workspace-write
+    // steps edits files in the workspace) without asking. In full access it asks about nothing.
     fn tool_policy_warning(&self, request: &SessionStartRequest) -> Option<String> {
-        let servers: Vec<String> = request
-            .mcp_servers
-            .iter()
-            .map(|server| server.name.clone())
-            .collect();
         tools::gaps_by_kind(
             &request.tool_policy,
             tools::codex_asks_first(request.sandbox_mode),
-            &servers,
+            &tools::mcp_servers_used_unasked(request),
         )
         .warning(self.label())
     }

@@ -146,7 +146,8 @@ impl AcpAdapter for AntigravityAdapter {
 
     // It has no command sandbox, so every command it asks to run is a sandbox escape, which the
     // project's sandbox-escape policy decides in workspace-write steps. An MCP tool call names its
-    // server, so the host allows calls to Bruk's own.
+    // server and tool, so the host checks it against the tool lists, and allows calls to Bruk's
+    // own.
     fn refine_permission(&self, raw: &Value, request: PermissionRequest) -> PermissionRequest {
         sandbox::refine_permission(raw, request)
     }
@@ -161,17 +162,13 @@ impl AcpAdapter for AntigravityAdapter {
         }
     }
 
-    // Antigravity doesn't name its tools, and in `default` only edits and commands ask first.
+    // Antigravity names only its MCP tools, and in `default` only edits, commands and MCP tools
+    // ask first.
     fn tool_policy_warning(&self, request: &SessionStartRequest) -> Option<String> {
-        let servers: Vec<String> = request
-            .mcp_servers
-            .iter()
-            .map(|server| server.name.clone())
-            .collect();
         tools::gaps_by_kind(
             &request.tool_policy,
             tools::antigravity_asks_first(request.sandbox_mode),
-            &servers,
+            &tools::mcp_servers_used_unasked(request),
         )
         .warning(self.label())
     }

@@ -488,7 +488,7 @@ fn session_mcp(
         mcp.keep_named_only();
     }
     // A server whose every tool the agent's tool lists rule out doesn't start, whatever the agent:
-    // that's how agents that don't name their MCP tools are kept from them (BRUK-92). A server the
+    // that's how agents that call MCP tools without asking are kept from them (BRUK-92). A server the
     // agent or step names counts as allowed, so only a deny rule keeps it out (BRUK-108). The
     // servers the allow list leaves out, and the named ones a deny rule keeps out, are noted for
     // the session to say so.

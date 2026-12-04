@@ -584,19 +584,24 @@ fn a_new_session_says_which_of_the_agents_tool_lists_antigravity_cant_be_held_to
             })
             .collect::<Vec<_>>()
     };
-    // Edits and commands ask first in `default`, so the host refuses those by kind; web tools and
-    // the server's other tools are out of its reach.
+    // Edits and commands ask first in `default`, so the host refuses those by kind, and MCP tools
+    // ask naming the tool, so the host applies rules about some of a server's tools; web tools are
+    // out of its reach.
     let [write] = &warnings(SandboxMode::WorkspaceWrite)[..] else {
         panic!("one warning");
     };
     assert!(write.contains("`WebFetch` and `WebSearch`"), "{write}");
     assert!(!write.contains("`Bash`"), "{write}");
-    assert!(write.contains("`mcp__broken__read`"), "{write}");
-    // In `yolo` nothing asks.
+    assert!(!write.contains("`mcp__broken__read`"), "{write}");
+    // In `yolo` nothing asks, MCP tools included.
     let [full] = &warnings(SandboxMode::FullAccess)[..] else {
         panic!("one warning");
     };
     assert!(full.contains("`Bash`, `Edit`"), "{full}");
+    assert!(
+        full.contains("Antigravity doesn't ask before using MCP tools, so Bruk can't apply `mcp__broken__read`."),
+        "{full}"
+    );
 }
 
 #[test]

@@ -678,7 +678,11 @@ impl AgentSessionCallbacks for HostCallbacks {
             lock(named).note_request(&request);
         }
         // An agent without a command sandbox runs every approved command with no sandbox at all.
-        let request = if !self.command_sandbox && request.kind == ToolKind::Execute {
+        // A call to an MCP server's tool isn't a command, whatever its kind.
+        let request = if !self.command_sandbox
+            && request.kind == ToolKind::Execute
+            && !policy::is_mcp_call(&request)
+        {
             request.with_escapes_sandbox(true)
         } else {
             request
@@ -1356,7 +1360,7 @@ impl HostSession {
 }
 
 /// The names, each in backticks, joined as `x`, `x and y` or `x, y and z`.
-fn listed(names: &[String]) -> String {
+pub(crate) fn listed(names: &[String]) -> String {
     let quoted: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
     match quoted.split_last() {
         None => String::new(),

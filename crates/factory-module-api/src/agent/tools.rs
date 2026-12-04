@@ -60,6 +60,13 @@ fn claude_mcp_rule_tool(tool: &str) -> String {
     format!("{MCP_PREFIX}{}{after}", server.join("*"))
 }
 
+/// The Claude name of the MCP server `server`'s tool `tool`: `mcp__<server>__<tool>`, with the
+/// server's name as Claude spells it in tool names ([`claude_mcp_server_name`]), so the tool lists'
+/// rules apply to it. For agents that say which server and tool a call is in their own way.
+pub fn mcp_tool_name(server: &str, tool: &str) -> String {
+    format!("{MCP_PREFIX}{}__{tool}", claude_mcp_server_name(server))
+}
+
 /// Whether `tool` (a Claude tool name) is an MCP server's tool: `mcp__<server>__<tool>`.
 pub fn is_mcp_tool(tool: &str) -> bool {
     tool.starts_with(MCP_PREFIX)
@@ -490,9 +497,10 @@ impl ToolPolicy {
         lists
     }
 
-    /// The rules about only some tools of the MCP server `server`, for agents that don't name
-    /// their MCP tools: its deny rules short of the whole server, and its allow rules when none
-    /// takes in the whole server. Empty when the server is excluded altogether.
+    /// The rules about only some tools of the MCP server `server`, which can't be applied to a
+    /// call that doesn't say which of its tools it is: its deny rules short of the whole server,
+    /// and its allow rules when none takes in the whole server. Empty when the server is excluded
+    /// altogether.
     pub fn partial_mcp_rules(&self, server: &str) -> Vec<String> {
         if self.excludes_mcp_server(server) {
             return Vec::new();
@@ -550,6 +558,12 @@ mod tests {
         // As Claude writes the server's name.
         assert!(is_mcp_tool_of("mcp__my_db__query", "my.db"));
         assert!(is_mcp_tool_of("mcp__my-db__query", "my-db"));
+        assert_eq!(
+            mcp_tool_name("linear", "get_issue"),
+            "mcp__linear__get_issue"
+        );
+        assert_eq!(mcp_tool_name("my.db", "query"), "mcp__my_db__query");
+        assert!(is_mcp_tool_of(&mcp_tool_name("my.db", "query"), "my.db"));
     }
 
     #[test]

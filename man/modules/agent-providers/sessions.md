@@ -44,12 +44,19 @@ so fill in the ones that apply:
   workspace-write session when that policy denies them.
 - `tool_name` when the agent says which tool it's using, as Claude names it (`Bash`, `Edit`,
   `mcp__linear__create_issue`). Claude's adapter puts it in `toolCall._meta.claudeCode.toolName`.
-  Leave it out of network requests. In a read-only session Bruk refuses an MCP tool whose server
-  the session didn't start, which it can only tell when the tool is named.
+  Leave it out of network requests.
 - `mcp_server` when the agent says, in a way only it uses, which MCP server's tool it asks to call
-  (Codex's `_meta.is_mcp_tool_approval`, Antigravity's `_meta.mcp.server`). Bruk allows every
-  request for its own server (see below), which it tells by `mcp_server` or by a `tool_name` of
-  `mcp__bruk__<tool>`.
+  (Codex's `_meta.is_mcp_tool_approval`, Antigravity's `_meta.mcp.server`), and `tool_name` too
+  when it says which tool, built with `mcp_tool_name(server, tool)` so the tool lists' rules
+  apply. Bruk allows every request for its own server (see below), which it tells by
+  `mcp_server` when the request has it, and otherwise by a `tool_name` of `mcp__bruk__<tool>`.
+
+A request that names an MCP server or an MCP tool is an MCP call, whatever its `kind` (Codex asks
+about one with an `execute` request): Bruk never treats it as a command, an edit or a sandbox
+escape, so don't mark it `escapes_sandbox`. In every mode it's allowed when the session started
+the server and the tool lists allow the call, and refused otherwise. Without a `tool_name`, the
+lists decide it by server: allowed when they allow every tool of the server, refused when they
+allow or deny only some of them.
 
 ```rust
 // Claude's sandbox asking to reach a host.
@@ -70,7 +77,8 @@ Claude's tool names and rule syntax (`Bash`, `Bash(git log:*)`, `mcp__linear`). 
 module as `SessionStartRequest::tool_policy` (a `ToolPolicy`), whose rules (`ToolRule`) spell an
 MCP server's name as Claude does in tool names (`mcp__my.db__query` reads as
 `mcp__my_db__query`). Bruk refuses every permission request they rule out, in every mode: by
-`tool_name` when the request has one, and by its `ToolKind` otherwise (`ToolPolicy::check_kind`:
+`tool_name` when the request has one, by `mcp_server` when it names only that, and by its
+`ToolKind` otherwise (`ToolPolicy::check_kind`:
 an edit is refused when a deny rule names `Edit`, `Write` or `NotebookEdit`, or when the allow
 list names none of them). The step's context already
 leaves out the MCP servers the lists rule out entirely. A server the agent's or step's `mcp:` list
@@ -85,7 +93,9 @@ That only covers what the agent asks about first. So a module also:
 - says, when a session starts, what its agent still can't be held to: what it does without asking,
   and rules Bruk can't check for it. The ACP client sends the adapter's `tool_policy_warning` as a
   `Warning` on `session/new`; `factory_acp::tools::gaps_by_kind` works it out for an agent that
-  doesn't name its tools, from the kinds it asks about first in the session's mode.
+  doesn't name its tools, from the kinds it asks about first in the session's mode and the MCP
+  servers whose tools it uses without asking (`factory_acp::tools::mcp_servers_used_unasked`:
+  Codex's and Antigravity's, in full access).
 
 ## Bruk's own MCP server
 
@@ -111,12 +121,12 @@ should be asked about them:
 |---|---|---|---|
 | Where it goes | ACP `mcpServers` | `mcp_servers.bruk` in `CODEX_CONFIG` (`factory_acp::bruk_mcp::codex_mcp_servers`, part of `factory_acp::sandbox::codex::session_config`), with its calls approved, run side by side and allowed 600 s | ACP `mcpServers`, with `bruk` in `_meta.antigravity.eagerMcpServers` (`factory_acp::bruk_mcp::antigravity_meta`, part of `factory_acp::sandbox::antigravity::session_meta`) |
 | Not asking | `permissions.allow: ["mcp__bruk"]` in its settings, without the tool lists' deny rules that could be about it, which would win (`ClaudeSandbox::session_meta` does both) | `default_tools_approval_mode = "approve"` in the entry | Can't be told: Bruk allows each request |
-| How a request names it | `tool_name` from `toolCall._meta.claudeCode.toolName` | `mcp_server`, from `sandbox::codex::refine_permission` | `mcp_server`, from `sandbox::antigravity::refine_permission` |
+| How a request names it | `tool_name` from `toolCall._meta.claudeCode.toolName` | `mcp_server` and `tool_name`, from `sandbox::codex::refine_permission` | `mcp_server` and `tool_name`, from `sandbox::antigravity::refine_permission` |
 
 The ACP client puts the server in `mcpServers` with the others unless the adapter's
 `bruk_mcp_server_over_acp` says not to (Codex's does). Bruk allows every permission request for the
 server, in every mode, whatever the tool lists and the step's `mcp:` list say, so a request that
-names it never reaches a person; a Codex MCP approval for it isn't a sandbox escape. Its tools ask
+names it never reaches a person. Its tools ask
 Claude to run them side by side (`readOnlyHint`) and to load them up front
 (`anthropic/alwaysLoad`), and its `instructions` describe them. Antigravity ends every MCP call at
 3 minutes whatever it's told, so Bruk's tools answer well within that.
@@ -301,12 +311,15 @@ policy sees what it has to decide, and the agent's own sandbox stops the rest:
   so no session ever starts in `agent`, where a reviewer model approves writes outside the
   workspace. `codex::refine_permission` marks every `execute` request `escapes_sandbox`: Codex
   only asks to run a command outside its sandbox, with none at all once approved. An MCP tool
-  approval names its server instead, and one for Bruk's own server isn't an escape. Declare
-  `refusal_cancels_turn`, since refusing ends the whole turn.
+  approval is an MCP call instead, never an escape: it names its server and, from the `tool_call`
+  announced before it with the same id, its tool. The approval Codex sends when several calls to a
+  server are waiting names only the server. Declare `refusal_cancels_turn`, since refusing ends
+  the whole turn.
 - **Antigravity.** It has no read-only mode or command sandbox, and not every write asks, so leave
   `enforces_read_only` off and let Bruk check read-only steps. `antigravity::refine_permission`
-  names the MCP server of a tool call and marks every `execute` request `escapes_sandbox`, so the project's sandbox-escape policy decides
-  each command: denied unless the project asks.
+  names the MCP server and tool of a tool call and marks every `execute` request
+  `escapes_sandbox`, so the project's sandbox-escape policy decides each command: denied unless
+  the project asks.
 
 ## Repository instructions
 

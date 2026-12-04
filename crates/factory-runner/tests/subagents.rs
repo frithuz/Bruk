@@ -1640,3 +1640,141 @@ fn a_read_only_childs_writes_never_reach_the_working_directory_and_its_copy_goes
     assert!(shown.contains(&written), "{shown}");
     assert!(!shown.contains(&copy.display().to_string()), "{shown}");
 }
+
+// --- Codex calling the tools of the project's MCP servers (BRUK-121) -------------------------
+
+/// The project's MCP file, with `linear` and `github`: stdio servers the fake agent can't start,
+/// which the permission requests about their tools don't need.
+fn write_mcp_file(repo: &Path) {
+    let dir = repo.join(".agents");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("mcp_config.json"),
+        r#"{ "mcpServers": { "linear": { "command": "linear-mcp" }, "github": { "command": "github-mcp" } } }"#,
+    )
+    .unwrap();
+}
+
+/// Reader works read-only with an allow list that has no `Bash`, and names `linear`.
+const READER: &str = "---\nname: Reader\ndescription: Reads.\nsandbox: read_only\nmcp: [linear]\ntools:\n  allow: [Read, Grep]\n---\nYou read.\n";
+
+/// Codex asking before calling `server`'s tool `tool` as codex-acp 2.13.0 does, and the option
+/// the host chose: the call announced first and a request carrying only the flag, or, without a
+/// tool, the MCP elicitation it sends when more than one call to the server is waiting.
+fn codex_asks_to_call(turn: &FakeTurn, id: &str, server: &str, tool: Option<&str>) -> String {
+    let request = match tool {
+        Some(tool) => {
+            turn.tool_call(json!({
+                "toolCallId": id, "title": format!("mcp.{server}.{tool}"), "kind": "execute",
+                "rawInput": { "server": server, "tool": tool, "arguments": {} },
+                "_meta": { "is_mcp_tool_call": true },
+            }));
+            json!({ "toolCallId": id, "kind": "execute",
+                "_meta": { "is_mcp_tool_approval": true } })
+        }
+        None => json!({
+            "toolCallId": id, "title": "MCP tool call approval", "kind": "execute",
+            "rawInput": { "serverName": server, "description": "Allow get_issue to run?" },
+        }),
+    };
+    turn.request_permission(
+        request,
+        json!([
+            { "optionId": "allow_once", "name": "Yes", "kind": "allow_once" },
+            { "optionId": "allow_for_session", "name": "Always", "kind": "allow_once" },
+            { "optionId": "cancel", "name": "No", "kind": "reject_once" },
+        ]),
+    )
+    .unwrap_or_else(|| "-".to_owned())
+}
+
+/// A Codex turn that asks to call `linear`'s `get_issue`, then asks about `linear` without
+/// naming the tool, then asks to call `github`'s `create_pr`, and reports the answers.
+fn calling_mcp_tools(turn: &mut FakeTurn) -> FakeTurnEnd {
+    let answers = [
+        (
+            "get",
+            codex_asks_to_call(turn, "c1", "linear", Some("get_issue")),
+        ),
+        ("asked", codex_asks_to_call(turn, "e1", "linear", None)),
+        (
+            "github",
+            codex_asks_to_call(turn, "c2", "github", Some("create_pr")),
+        ),
+    ];
+    let text: Vec<String> = answers
+        .iter()
+        .map(|(what, answer)| format!("{what}={answer}"))
+        .collect();
+    turn.message(&text.join(" "));
+    FakeTurnEnd::end_turn()
+}
+
+#[test]
+fn a_codex_step_calls_the_tools_of_the_mcp_server_it_or_its_agent_names() {
+    let f = fixture(Agent::Codex, calling_mcp_tools);
+    write_mcp_file(&f.repo);
+    fs::write(
+        f.repo
+            .join(BRUK_CONFIG_DIR)
+            .join("agents")
+            .join("reader.md"),
+        READER,
+    )
+    .unwrap();
+    // Lead works in workspace-write, in a step that names `linear`.
+    let mut lead = f.request(Duration::from_secs(10));
+    lead.run_id = "run-lead".to_owned();
+    if let WorkflowNodeDef::AgentTask(step) = &mut lead.workflow.nodes[0] {
+        step.mcp = vec!["linear".to_owned()];
+    }
+    // Reader names `linear` itself, and its step is read-only.
+    let mut reader = f.request(Duration::from_secs(10));
+    reader.run_id = "run-reader".to_owned();
+    if let WorkflowNodeDef::AgentTask(step) = &mut reader.workflow.nodes[0] {
+        step.agent = Some("reader".to_owned());
+    }
+    for (req, mode, github) in [
+        (
+            lead,
+            SandboxMode::WorkspaceWrite,
+            "`mcp__github__create_pr` belongs to an MCP server this step didn't start",
+        ),
+        (
+            reader,
+            SandboxMode::ReadOnly,
+            "the agent's tool list doesn't allow `mcp__github__create_pr`",
+        ),
+    ] {
+        let events = run(req);
+        let (status, error) = run_status(&events);
+        assert_eq!(status, RunExecutionState::Succeeded, "{mode:?} {error:?}");
+        let start = f.starts().pop().unwrap();
+        assert_eq!(start.sandbox_mode, mode);
+        let servers: Vec<&str> = start.mcp_servers.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(servers, ["linear"], "{mode:?}");
+        // The named server's tool is allowed, by name or by server, and neither is a command or a
+        // sandbox escape; the other server's is refused.
+        assert_eq!(
+            reply(&events),
+            "get=allow_once asked=allow_once github=cancel",
+            "{mode:?}"
+        );
+        let notices: Vec<String> = shown_step(&events)
+            .transcript
+            .iter()
+            .filter_map(|entry| match entry {
+                StepTranscriptEntry::Notice { message } => Some(message.clone()),
+                _ => None,
+            })
+            .filter(|message| message.starts_with("Bruk refused"))
+            .collect();
+        assert_eq!(
+            notices,
+            [format!(
+                "Bruk refused \u{201c}mcp.github.create_pr\u{201d}: {github}."
+            )],
+            "{mode:?}"
+        );
+    }
+}

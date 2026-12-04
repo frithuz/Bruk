@@ -78,6 +78,11 @@ in full access, runs with your full access to this Mac. Its settings page says a
 
 ## MCP servers
 
+Antigravity asks before each call to an MCP server's tool, except in full access, and says which
+tool it is, so Bruk holds it to the agent's tool lists the same way as Claude (see
+[MCP servers](mcp-servers.md)). In full access it doesn't ask, so rules about some of a server's
+tools don't hold it there.
+
 An MCP server that fails to start fails the whole turn, naming the server, so Bruk offers to start
 without it.
 

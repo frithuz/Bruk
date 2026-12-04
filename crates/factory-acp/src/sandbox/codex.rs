@@ -11,17 +11,22 @@
 //! - Approving an edit in `read-only` writes the file; the host refuses every edit in a read-only
 //!   step.
 //! - It asks before calling an MCP tool too, in `read-only` and `workspace-write`, as an `execute`
-//!   request with `_meta.is_mcp_tool_approval` (or, from the real model, as an MCP elicitation
-//!   whose input names `serverName`). [`refine_permission`] names the server
-//!   ([`PermissionRequest::mcp_server`]); a call to Bruk's own server isn't a sandbox escape, and
-//!   the host allows it (BRUK-110).
+//!   request with `_meta.is_mcp_tool_approval` that follows the `tool_call` with the same id,
+//!   whose `rawInput` has `server` and `tool`. When more than one call to a server is waiting,
+//!   it asks with an MCP elicitation instead ([`MCP_APPROVAL_TITLE`]), whose input names only
+//!   `serverName`, and the tool only in its message. Neither is a command or a sandbox escape:
+//!   [`refine_permission`] names the server ([`PermissionRequest::mcp_server`]) and, when it can
+//!   tell, the tool ([`PermissionRequest::tool_name`], `mcp__<server>__<tool>`), and the host
+//!   checks the call against the session's MCP servers and tool lists (BRUK-121), or allows it
+//!   when it's for Bruk's own server (BRUK-110). Approving a project server's tools in
+//!   `CODEX_CONFIG` instead, as Bruk's own are, would skip the tool lists.
 //! - Refusing (`cancel`, its only refuse option) ends the whole turn as cancelled. The module
 //!   declares `refusal_cancels_turn`, so the host prompts the agent to carry on without it.
 //! - Its own subagents (agent roles and the `collaboration` tools) are off in every session, so
 //!   its agent hands work only to the subagents Bruk runs (BRUK-111): see [`session_config`].
 
 use factory_module_api::agent::{
-    BRUK_MCP_SERVER, PermissionRequest, SandboxMode, SessionStartRequest, ToolKind,
+    PermissionRequest, SandboxMode, SessionStartRequest, ToolKind, mcp_tool_name,
 };
 use serde_json::{Map, Value, json};
 
@@ -72,13 +77,26 @@ pub fn session_config(request: &SessionStartRequest) -> Map<String, Value> {
 /// The title of the MCP elicitation Codex asks with before calling an MCP tool, from a real model.
 pub const MCP_APPROVAL_TITLE: &str = "MCP tool call approval";
 
-/// The MCP server a Codex permission request asks to call a tool of, if it is one: a request with
-/// `_meta.is_mcp_tool_approval` (on the tool call or the request), naming the server in the
-/// call's input as `server` (`{server, tool, arguments}`, from the tool call announced before it)
-/// or `serverName`, or the MCP elicitation ([`MCP_APPROVAL_TITLE`]) with `serverName` in its
-/// input. `raw` is the `session/request_permission` params.
-pub fn mcp_server(raw: &Value, request: &PermissionRequest) -> Option<String> {
-    let approval = [
+/// The MCP tool call a Codex permission request asks about, if it is one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpApproval {
+    pub server: String,
+    /// The tool as Codex names it (`get_issue`), when the request says which.
+    pub tool: Option<String>,
+}
+
+/// The MCP tool call a Codex permission request asks about, if it is one:
+///
+/// - a request with `_meta.is_mcp_tool_approval` (on the tool call or the request), naming the
+///   server in the call's input as `server` or `serverName`, and the tool as `tool`. Codex's
+///   usual approval carries only the flag, and the client fills its input in from the tool call
+///   announced before it with the same id (`{server, tool, arguments}`);
+/// - the MCP elicitation ([`MCP_APPROVAL_TITLE`]), with `serverName` in its input. It names the
+///   tool only in its message, which isn't read.
+///
+/// `raw` is the `session/request_permission` params.
+pub fn mcp_approval(raw: &Value, request: &PermissionRequest) -> Option<McpApproval> {
+    let flagged = [
         "/toolCall/_meta/is_mcp_tool_approval",
         "/_meta/is_mcp_tool_approval",
     ]
@@ -93,34 +111,48 @@ pub fn mcp_server(raw: &Value, request: &PermissionRequest) -> Option<String> {
             .filter(|name| !name.is_empty())
             .map(str::to_owned)
     };
-    if approval {
-        named("server").or_else(|| named("serverName"))
+    if flagged {
+        Some(McpApproval {
+            server: named("server").or_else(|| named("serverName"))?,
+            tool: named("tool"),
+        })
     } else if request.title == MCP_APPROVAL_TITLE {
-        named("serverName")
+        Some(McpApproval {
+            server: named("serverName")?,
+            tool: None,
+        })
     } else {
         None
     }
+}
+
+/// The MCP server a Codex permission request asks to call a tool of, if it is one
+/// ([`mcp_approval`]).
+pub fn mcp_server(raw: &Value, request: &PermissionRequest) -> Option<String> {
+    mcp_approval(raw, request).map(|approval| approval.server)
 }
 
 /// Fits a Codex permission request to the host's policy, for
 /// [`AcpAdapter::refine_permission`](crate::client::AcpAdapter::refine_permission). `raw` is the
 /// `session/request_permission` params.
 ///
-/// - A request to call an MCP tool names its server ([`mcp_server`]).
+/// - A request to call an MCP tool ([`mcp_approval`]) is an MCP call, not a command: it names its
+///   server, and its tool when it says which (`mcp__<server>__<tool>`, as Claude would name it,
+///   so the tool lists' rules apply). The host decides it from the session's MCP servers and tool
+///   lists, by server alone when the tool isn't named.
 /// - Every other command request escapes the sandbox: Codex only asks about a command to run it
-///   outside its sandbox. So does an MCP call's `execute` request, unless it's for Bruk's own
-///   server, which the host allows rather than treat as one.
+///   outside its sandbox.
 pub fn refine_permission(raw: &Value, request: PermissionRequest) -> PermissionRequest {
-    let server = mcp_server(raw, &request);
-    let bruk = server.as_deref() == Some(BRUK_MCP_SERVER);
-    let request = match server {
-        Some(server) => request.with_mcp_server(server),
+    match mcp_approval(raw, &request) {
+        Some(McpApproval { server, tool }) => {
+            let request = match tool {
+                Some(tool) => request.with_tool_name(mcp_tool_name(&server, &tool)),
+                None => request,
+            };
+            request.with_mcp_server(server)
+        }
+        None if request.kind == ToolKind::Execute => request.with_escapes_sandbox(true),
         None => request,
-    };
-    if request.kind == ToolKind::Execute && !bruk {
-        request.with_escapes_sandbox(true)
-    } else {
-        request
     }
 }
 
@@ -146,7 +178,7 @@ mod tests {
     #[test]
     fn every_session_turns_codexs_own_subagents_off_and_gets_bruks_server_when_it_has_it() {
         use factory_module_api::{
-            agent::{McpServerConfig, McpServerTransport},
+            agent::{BRUK_MCP_SERVER, McpServerConfig, McpServerTransport},
             services::SessionEnvToken,
         };
 
@@ -180,33 +212,54 @@ mod tests {
     }
 
     #[test]
-    fn mcp_tool_approvals_name_their_server_and_bruks_own_isnt_an_escape() {
-        // The call announced before the request carries the server; the request only the flag.
+    fn mcp_tool_approvals_name_their_server_and_tool_and_none_is_an_escape() {
+        // The call announced before the request carries the server and tool; the request only the
+        // flag.
         let approval = json!({ "toolCall": { "toolCallId": "c1", "kind": "execute",
             "_meta": { "is_mcp_tool_approval": true } } });
-        let call = |server: &str| {
-            PermissionRequest::new("c1", format!("mcp.{server}.wait"), ToolKind::Execute)
-                .with_raw_input(json!({ "server": server, "tool": "wait", "arguments": {} }))
+        let call = |server: &str, tool: &str| {
+            PermissionRequest::new("c1", format!("mcp.{server}.{tool}"), ToolKind::Execute)
+                .with_raw_input(json!({ "server": server, "tool": tool, "arguments": {} }))
         };
-        let bruk = refine_permission(&approval, call("bruk"));
-        assert_eq!(bruk.mcp_server.as_deref(), Some("bruk"));
-        assert!(!bruk.escapes_sandbox);
-        let linear = refine_permission(&approval, call("linear"));
-        assert_eq!(linear.mcp_server.as_deref(), Some("linear"));
-        assert!(linear.escapes_sandbox);
-
-        // The real model's elicitation.
-        let elicitation = PermissionRequest::new("e1", MCP_APPROVAL_TITLE, ToolKind::Execute)
-            .with_raw_input(json!({ "serverName": "bruk", "description": "wait" }));
-        let refined = refine_permission(&json!({}), elicitation);
-        assert_eq!(refined.mcp_server.as_deref(), Some("bruk"));
+        for (server, tool, name) in [
+            ("bruk", "wait", "mcp__bruk__wait"),
+            ("linear", "get_issue", "mcp__linear__get_issue"),
+            ("my.db", "query", "mcp__my_db__query"),
+        ] {
+            let refined = refine_permission(&approval, call(server, tool));
+            assert_eq!(refined.mcp_server.as_deref(), Some(server));
+            assert_eq!(refined.tool_name.as_deref(), Some(name));
+            assert!(!refined.escapes_sandbox, "{server}");
+        }
+        // The flag on the request itself, with the server as `serverName`.
+        let flagged = PermissionRequest::new("c2", "Call linear", ToolKind::Execute)
+            .with_raw_input(json!({ "serverName": "linear", "tool": "get_issue" }));
+        let raw = json!({ "_meta": { "is_mcp_tool_approval": true } });
+        let refined = refine_permission(&raw, flagged);
+        assert_eq!(refined.mcp_server.as_deref(), Some("linear"));
+        assert_eq!(refined.tool_name.as_deref(), Some("mcp__linear__get_issue"));
         assert!(!refined.escapes_sandbox);
+
+        // The real model's elicitation names only the server, Bruk's or another.
+        for server in ["bruk", "linear"] {
+            let elicitation = PermissionRequest::new("e1", MCP_APPROVAL_TITLE, ToolKind::Execute)
+                .with_raw_input(json!({ "serverName": server, "description": "Run get_issue?" }));
+            let refined = refine_permission(&json!({}), elicitation);
+            assert_eq!(refined.mcp_server.as_deref(), Some(server));
+            assert_eq!(refined.tool_name, None);
+            assert!(!refined.escapes_sandbox, "{server}");
+        }
 
         // A command whose input happens to name a server is still a command.
         let command = PermissionRequest::new("x", "Run ssh", ToolKind::Execute)
-            .with_raw_input(json!({ "command": "ssh", "server": "bruk" }));
+            .with_raw_input(json!({ "command": "ssh", "server": "bruk", "tool": "x" }));
         let refined = refine_permission(&json!({}), command);
         assert_eq!(refined.mcp_server, None);
+        assert_eq!(refined.tool_name, None);
         assert!(refined.escapes_sandbox);
+        // So is a flagged request that names no server.
+        let unnamed = PermissionRequest::new("y", "Call", ToolKind::Execute)
+            .with_raw_input(json!({ "tool": "x" }));
+        assert!(refine_permission(&raw, unnamed).escapes_sandbox);
     }
 }

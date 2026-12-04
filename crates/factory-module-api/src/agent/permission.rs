@@ -82,9 +82,13 @@ pub struct PermissionRequest {
     pub tool_name: Option<String>,
     /// The MCP server whose tool the call is, when the agent says so in a way only its module
     /// can read (Codex's MCP tool approvals, Antigravity's `_meta.mcp.server`). A Claude request
-    /// says it in [`tool_name`](Self::tool_name) (`mcp__<server>__<tool>`) instead. The host
-    /// answers requests for Bruk's own server ([`BRUK_MCP_SERVER`](super::BRUK_MCP_SERVER))
-    /// itself; see [`PermissionRequest::is_for_mcp_server`].
+    /// says it in [`tool_name`](Self::tool_name) (`mcp__<server>__<tool>`) instead. Fill in
+    /// [`tool_name`](Self::tool_name) too when the agent says which tool
+    /// ([`mcp_tool_name`](super::mcp_tool_name)): the host checks a call that names only its
+    /// server against the tool lists by server, and refuses it when they allow only some of the
+    /// server's tools. The host answers requests for Bruk's own server
+    /// ([`BRUK_MCP_SERVER`](super::BRUK_MCP_SERVER)) itself; see
+    /// [`PermissionRequest::is_for_mcp_server`].
     #[serde(default)]
     pub mcp_server: Option<String>,
     pub options: Vec<PermissionOption>,
@@ -109,14 +113,17 @@ impl PermissionRequest {
     }
 
     /// Whether the request is about a tool of the MCP server `server`: by
-    /// [`mcp_server`](Self::mcp_server), or by a [`tool_name`](Self::tool_name) of
-    /// `mcp__<server>__<tool>`.
+    /// [`mcp_server`](Self::mcp_server) when it has one, and otherwise by a
+    /// [`tool_name`](Self::tool_name) of `mcp__<server>__<tool>`. A server named `bruk__x` has
+    /// tools Claude would name `mcp__bruk__x__<tool>`, so its name decides.
     pub fn is_for_mcp_server(&self, server: &str) -> bool {
-        self.mcp_server.as_deref() == Some(server)
-            || self
+        match self.mcp_server.as_deref() {
+            Some(named) => named == server,
+            None => self
                 .tool_name
                 .as_deref()
-                .is_some_and(|tool| is_mcp_tool_of(tool, server))
+                .is_some_and(|tool| is_mcp_tool_of(tool, server)),
+        }
     }
 
     /// The first option of `kind`.
@@ -259,6 +266,16 @@ mod tests {
         let lookalike = PermissionRequest::new("t3", "Bash", ToolKind::Execute)
             .with_tool_name("mcp__brukish__x");
         assert!(!lookalike.is_for_mcp_server("bruk"));
+        // Codex names both: the server's name decides.
+        let named = PermissionRequest::new("t5", "mcp.bruk.wait", ToolKind::Execute)
+            .with_mcp_server("bruk")
+            .with_tool_name("mcp__bruk__wait");
+        assert!(named.is_for_mcp_server("bruk"));
+        let spelled_alike = PermissionRequest::new("t6", "mcp.bruk__x.y", ToolKind::Execute)
+            .with_mcp_server("bruk__x")
+            .with_tool_name("mcp__bruk__x__y");
+        assert!(!spelled_alike.is_for_mcp_server("bruk"));
+        assert!(spelled_alike.is_for_mcp_server("bruk__x"));
         assert!(!PermissionRequest::new("t4", "Edit", ToolKind::Edit).is_for_mcp_server("bruk"));
     }
 

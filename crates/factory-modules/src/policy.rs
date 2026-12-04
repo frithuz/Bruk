@@ -5,8 +5,8 @@
 //! | Mode | Allowed | Asked about | Refused |
 //! |---|---|---|---|
 //! | Read-only | reads, searches, fetches, other tools, the tools of the MCP servers the session started | — | edits, deletes, moves, commands, network access (`network_host`), sandbox escapes, the tools of other MCP servers |
-//! | Workspace write | the above, edits inside the working directory, sandboxed commands, the project's trusted hosts | other hosts and sandbox escapes, when the project's policy says to ask | edits elsewhere or to unnamed files, other hosts and sandbox escapes when it doesn't |
-//! | Full access | everything | — | — |
+//! | Workspace write | the above, edits inside the working directory, sandboxed commands, the project's trusted hosts | other hosts and sandbox escapes, when the project's policy says to ask | edits elsewhere or to unnamed files, other hosts and sandbox escapes when it doesn't, the tools of MCP servers the session didn't start |
+//! | Full access | everything but the tools of MCP servers the session didn't start | — | the tools of MCP servers the session didn't start |
 //!
 //! A request the policy leaves to people ([`Ruling::Ask`]) is put to them by the host
 //! ([`PermissionPrompter`](crate::PermissionPrompter)): allowed once, or refused when they deny
@@ -22,18 +22,27 @@
 //! [`PermissionRequest::is_for_mcp_server`].
 //!
 //! A read-only session only starts the MCP servers its agent or step names (BRUK-93), since not
-//! every agent asks before calling an MCP tool. When the agent does ask, and names the tool
-//! ([`PermissionRequest::tool_name`], as Claude does), a read-only session also refuses the tools
-//! of any server it didn't start, in case the agent reached one some other way.
+//! every agent asks before calling an MCP tool.
+//!
+//! A request that names an MCP server ([`PermissionRequest::mcp_server`]) or an MCP tool
+//! ([`PermissionRequest::tool_name`], `mcp__<server>__<tool>`) is an MCP call, whatever kind the
+//! agent gives it (Codex asks about one with an `execute` request): never a command, an edit or a
+//! sandbox escape, so neither the mode's rules for those nor the network policy apply (BRUK-121).
+//! In every mode it's allowed when the session started the server and the agent's tool lists
+//! allow the call, and refused otherwise, in case the agent reached a server some other way. The
+//! lists check it by its tool when the request names one, and by its server when it doesn't
+//! (Codex's approval when several calls to a server are waiting): allowed when the lists allow
+//! every tool of the server, and refused when they allow only some of them, since Bruk can't
+//! tell which one it is.
 //!
 //! Every mode, full access included, also refuses what the agent's tool lists rule out
 //! ([`ToolPolicy`]): a tool a deny rule names, or one the allow list leaves out. A request is
-//! matched by [`PermissionRequest::tool_name`] when the module fills it in, and by its kind
-//! otherwise. Network requests ([`PermissionRequest::network_host`]) are left to the network
-//! policy. The tools of an MCP server the agent or step names count as allowed even when the
-//! allow list doesn't mention the server, unless a deny rule rules them out: the host widens the
-//! lists with those servers before they get here ([`ToolPolicy::allowing_mcp_servers`],
-//! BRUK-108).
+//! matched by [`PermissionRequest::tool_name`] when the module fills it in, by its MCP server
+//! when it names only that, and by its kind otherwise. Network requests
+//! ([`PermissionRequest::network_host`]) are left to the network policy. The tools of an MCP
+//! server the agent or step names count as allowed even when the allow list doesn't mention the
+//! server, unless a deny rule rules them out: the host widens the lists with those servers before
+//! they get here ([`ToolPolicy::allowing_mcp_servers`], BRUK-108).
 //!
 //! The policy is the same for every agent. Each agent module runs its agent in the mode that
 //! asks about what the policy decides, and fills in [`PermissionRequest::network_host`] and
@@ -59,6 +68,8 @@ use factory_module_api::agent::{
     BRUK_MCP_SERVER, PermissionDecision, PermissionOptionKind, PermissionRequest, SandboxMode,
     ToolCheck, ToolKind, ToolPolicy, is_mcp_tool, is_mcp_tool_of,
 };
+
+use crate::session::listed;
 
 /// What the policy needs to know about the session.
 #[derive(Debug, Clone)]
@@ -186,6 +197,9 @@ pub fn evaluate(request: &PermissionRequest, ctx: &PolicyContext) -> Verdict {
                 .to_owned(),
         );
     }
+    if let Some(call) = McpCall::of(request) {
+        return mcp_call(call, ctx);
+    }
     if let Some(reason) = tool_list_refusal(request, &ctx.tools) {
         return Verdict::Refuse(reason);
     }
@@ -193,9 +207,6 @@ pub fn evaluate(request: &PermissionRequest, ctx: &PolicyContext) -> Verdict {
     match mode {
         SandboxMode::FullAccess => Verdict::Allow,
         SandboxMode::ReadOnly => {
-            if let Some(reason) = unstarted_mcp_server(request, &ctx.mcp_servers) {
-                return Verdict::Refuse(reason);
-            }
             if request.kind.changes_things() {
                 return Verdict::Refuse(format!(
                     "{} isn't allowed in a read-only step",
@@ -244,13 +255,17 @@ fn tool_list_refusal(request: &PermissionRequest, tools: &ToolPolicy) -> Option<
         return None;
     }
     let command = request.command.as_deref();
-    let (check, what) = match request.tool_name.as_deref() {
-        Some(name) => (tools.check(name, command), format!("`{name}`")),
-        None => (
+    match request.tool_name.as_deref() {
+        Some(name) => check_refusal(tools.check(name, command), &format!("`{name}`")),
+        None => check_refusal(
             tools.check_kind(request.kind, command),
-            kind_label(request.kind).to_owned(),
+            kind_label(request.kind),
         ),
-    };
+    }
+}
+
+/// The reason for a refusal when `check` rules `what` out.
+fn check_refusal(check: ToolCheck, what: &str) -> Option<String> {
     match check {
         ToolCheck::Allowed => None,
         ToolCheck::Denied(rule) => Some(format!("the agent's tool list denies `{rule}`")),
@@ -258,19 +273,111 @@ fn tool_list_refusal(request: &PermissionRequest, tools: &ToolPolicy) -> Option<
     }
 }
 
-/// Why a read-only session refuses `request`, when it calls a tool of an MCP server the session
-/// didn't start. Only requests that name their tool can be told apart.
-fn unstarted_mcp_server(request: &PermissionRequest, started: &[String]) -> Option<String> {
-    let tool = request
-        .tool_name
-        .as_deref()
-        .filter(|tool| is_mcp_tool(tool))?;
-    if started.iter().any(|server| is_mcp_tool_of(tool, server)) {
+/// What a request says about the MCP tool it calls.
+#[derive(Debug, Clone, Copy)]
+enum McpCall<'a> {
+    /// Its tool's Claude name (`mcp__<server>__<tool>`), with the server when the module names it
+    /// ([`PermissionRequest::mcp_server`]).
+    Tool {
+        tool: &'a str,
+        server: Option<&'a str>,
+    },
+    /// Only its server.
+    Server(&'a str),
+}
+
+impl<'a> McpCall<'a> {
+    /// The MCP call `request` is, if it names an MCP server or an MCP tool.
+    fn of(request: &'a PermissionRequest) -> Option<Self> {
+        let server = request.mcp_server.as_deref();
+        match request
+            .tool_name
+            .as_deref()
+            .filter(|tool| is_mcp_tool(tool))
+        {
+            Some(tool) => Some(Self::Tool { tool, server }),
+            None => server.map(Self::Server),
+        }
+    }
+
+    /// Whether its server is one of `started`: by the server's name when the request has it, and
+    /// by the tool's name otherwise.
+    fn is_to_one_of(self, started: &[String]) -> bool {
+        match self {
+            Self::Tool { server: None, tool } => {
+                started.iter().any(|name| is_mcp_tool_of(tool, name))
+            }
+            Self::Tool {
+                server: Some(server),
+                ..
+            }
+            | Self::Server(server) => started.iter().any(|name| name == server),
+        }
+    }
+}
+
+/// Whether `request` is a call to an MCP server's tool, which is never a command or a sandbox
+/// escape, whatever its kind.
+pub(crate) fn is_mcp_call(request: &PermissionRequest) -> bool {
+    McpCall::of(request).is_some()
+}
+
+/// An MCP call, in every mode: refused when the agent's tool lists rule it out or the session
+/// didn't start its server, and allowed otherwise.
+fn mcp_call(call: McpCall<'_>, ctx: &PolicyContext) -> Verdict {
+    if let Some(reason) = mcp_tool_list_refusal(call, &ctx.tools) {
+        return Verdict::Refuse(reason);
+    }
+    if call.is_to_one_of(&ctx.mcp_servers) {
+        return Verdict::Allow;
+    }
+    let read_only = ctx.sandbox_mode == SandboxMode::ReadOnly;
+    let step = if read_only { "read-only step" } else { "step" };
+    let unstarted = match call {
+        McpCall::Tool { tool, .. } => {
+            format!("`{tool}` belongs to an MCP server this {step} didn't start")
+        }
+        McpCall::Server(server) => {
+            format!("the MCP server `{server}` isn't one this {step} started")
+        }
+    };
+    Verdict::Refuse(if read_only {
+        format!(
+            "{unstarted}: read-only steps and chats only use the servers their agent or step names under `mcp:`"
+        )
+    } else {
+        unstarted
+    })
+}
+
+/// Why the agent's tool lists rule out an MCP call, if they do: by its tool when the request names
+/// one, and by its server when it doesn't. Known only by its server, a call is allowed when the
+/// lists allow every tool of the server, and refused when they allow only some of them.
+fn mcp_tool_list_refusal(call: McpCall<'_>, tools: &ToolPolicy) -> Option<String> {
+    if tools.is_empty() {
         return None;
     }
-    Some(format!(
-        "`{tool}` belongs to an MCP server this read-only step didn't start: read-only steps and chats only use the servers their agent or step names under `mcp:`"
-    ))
+    let server = match call {
+        McpCall::Tool { tool, .. } => {
+            return check_refusal(tools.check(tool, None), &format!("`{tool}`"));
+        }
+        McpCall::Server(server) => server,
+    };
+    if let Some(rule) = tools.mcp_server_deny_rule(server) {
+        return Some(format!("the agent's tool list denies `{rule}`"));
+    }
+    if tools.excludes_mcp_server(server) {
+        return Some(format!(
+            "the agent's tool list doesn't allow the MCP server `{server}`"
+        ));
+    }
+    let partial = tools.partial_mcp_rules(server);
+    (!partial.is_empty()).then(|| {
+        format!(
+            "the agent's tool list only allows some of the tools of the MCP server `{server}` ({}), and the agent didn't say which one it's calling",
+            listed(&partial)
+        )
+    })
 }
 
 /// Network requests and sandbox escapes in a read-only session: refused, never asked about.
@@ -860,7 +967,7 @@ mod tests {
     }
 
     #[test]
-    fn read_only_refuses_the_tools_of_mcp_servers_the_session_didnt_start() {
+    fn every_mode_refuses_the_tools_of_mcp_servers_the_session_didnt_start() {
         let dir = tempfile::tempdir().unwrap();
         let read_only =
             ctx(SandboxMode::ReadOnly, dir.path()).with_mcp_servers(["linear", "my.db"]);
@@ -877,17 +984,160 @@ mod tests {
                 "`mcp__github__create_pr` belongs to an MCP server this read-only step didn't start: read-only steps and chats only use the servers their agent or step names under `mcp:`"
             )
         );
-        // Tools that aren't MCP tools, and calls that don't name their tool, aren't affected.
+        // Tools that aren't MCP tools, and calls that name neither a tool nor a server, aren't
+        // affected.
         assert!(allowed(&decide(&call("Read"), &read_only).0));
         assert!(allowed(&decide(&request(ToolKind::Other), &read_only).0));
 
-        // Workspace write and full access leave MCP tools to the tool lists.
+        // The other modes refuse them too, in case the agent reached the server some other way.
         for mode in [SandboxMode::WorkspaceWrite, SandboxMode::FullAccess] {
-            let ctx = ctx(mode, dir.path());
+            let ctx = ctx(mode, dir.path()).with_mcp_servers(["linear"]);
             assert!(
-                allowed(&decide(&call("mcp__github__create_pr"), &ctx).0),
+                allowed(&decide(&call("mcp__linear__get_issue"), &ctx).0),
                 "{mode:?}"
             );
+            let (decision, reason) = decide(&call("mcp__github__create_pr"), &ctx);
+            assert!(refused(&decision), "{mode:?}");
+            assert_eq!(
+                reason.as_deref(),
+                Some("`mcp__github__create_pr` belongs to an MCP server this step didn't start")
+            );
+            let by_server = request(ToolKind::Other).with_mcp_server("github");
+            let (decision, reason) = decide(&by_server, &ctx);
+            assert!(refused(&decision), "{mode:?}");
+            assert_eq!(
+                reason.as_deref(),
+                Some("the MCP server `github` isn't one this step started")
+            );
+        }
+    }
+
+    /// Codex's MCP tool approval, as `factory_acp::sandbox::codex::refine_permission` leaves it: an
+    /// `execute` request naming the server and, unless it's the rarer shape, the tool.
+    fn codex_mcp(server: &str, tool: Option<&str>) -> PermissionRequest {
+        let request = request(ToolKind::Execute).with_mcp_server(server);
+        match tool {
+            Some(tool) => request.with_tool_name(format!("mcp__{server}__{tool}")),
+            None => request,
+        }
+    }
+
+    #[test]
+    fn codex_mcp_approvals_are_mcp_calls_not_commands_or_sandbox_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        // The project's default policy, which refuses sandbox escapes, and an allow list without
+        // `Bash`, as the built-in planner's.
+        let planner = ToolPolicy::new(["Read", "Grep"], ["mcp__linear__delete_issue"])
+            .allowing_mcp_servers(["linear"]);
+        let sessions = [
+            (SandboxMode::ReadOnly, vec!["linear"]),
+            (SandboxMode::WorkspaceWrite, vec!["linear", "github"]),
+        ];
+        for (mode, started) in sessions {
+            let open = ctx(mode, dir.path()).with_mcp_servers(started.clone());
+            let lists = open.clone().with_tool_policy(planner.clone());
+
+            // A started server's tool is allowed, by name or by server.
+            for call in [
+                codex_mcp("linear", Some("get_issue")),
+                codex_mcp("linear", None),
+            ] {
+                assert_eq!(
+                    rule(&call, &open),
+                    Ruling::Answer(PermissionDecision::selected("once"), None),
+                    "{mode:?} {call:?}"
+                );
+            }
+            assert!(
+                allowed(&decide(&codex_mcp("linear", Some("get_issue")), &lists).0),
+                "{mode:?}"
+            );
+            // An unstarted one is refused.
+            let (decision, reason) = decide(&codex_mcp("notion", Some("search")), &open);
+            assert!(refused(&decision), "{mode:?}");
+            assert!(
+                reason
+                    .unwrap()
+                    .starts_with("`mcp__notion__search` belongs to an MCP server this"),
+                "{mode:?}"
+            );
+            let github = decide(&codex_mcp("github", Some("create_pr")), &open).0;
+            assert_eq!(allowed(&github), started.contains(&"github"), "{mode:?}");
+            // A denied tool is refused, and so is a tool of a server the allow list leaves out.
+            let (decision, reason) = decide(&codex_mcp("linear", Some("delete_issue")), &lists);
+            assert!(refused(&decision), "{mode:?}");
+            assert_eq!(
+                reason.as_deref(),
+                Some("the agent's tool list denies `mcp__linear__delete_issue`")
+            );
+            if mode == SandboxMode::WorkspaceWrite {
+                let (decision, reason) = decide(&codex_mcp("github", Some("create_pr")), &lists);
+                assert!(refused(&decision));
+                assert_eq!(
+                    reason.as_deref(),
+                    Some("the agent's tool list doesn't allow `mcp__github__create_pr`")
+                );
+                let (decision, reason) = decide(&codex_mcp("github", None), &lists);
+                assert!(refused(&decision));
+                assert_eq!(
+                    reason.as_deref(),
+                    Some("the agent's tool list doesn't allow the MCP server `github`")
+                );
+            }
+            // Known only by its server, a call is refused when the lists allow only some of the
+            // server's tools, since Bruk can't tell which one it is.
+            let (decision, reason) = decide(&codex_mcp("linear", None), &lists);
+            assert!(refused(&decision), "{mode:?}");
+            assert_eq!(
+                reason.as_deref(),
+                Some(
+                    "the agent's tool list only allows some of the tools of the MCP server `linear` (`mcp__linear__delete_issue`), and the agent didn't say which one it's calling"
+                )
+            );
+            let some = open.clone().with_tool_policy(ToolPolicy::new(
+                ["mcp__linear__get_issue"],
+                Vec::<String>::new(),
+            ));
+            assert!(
+                refused(&decide(&codex_mcp("linear", None), &some).0),
+                "{mode:?}"
+            );
+            assert!(
+                allowed(&decide(&codex_mcp("linear", Some("get_issue")), &some).0),
+                "{mode:?}"
+            );
+            let denied = open
+                .clone()
+                .with_tool_policy(ToolPolicy::new(Vec::<String>::new(), ["mcp__linear"]));
+            assert_eq!(
+                decide(&codex_mcp("linear", None), &denied).1.as_deref(),
+                Some("the agent's tool list denies `mcp__linear`")
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_known_only_by_its_server_is_allowed_when_the_lists_allow_the_whole_server() {
+        let dir = tempfile::tempdir().unwrap();
+        for lists in [
+            ToolPolicy::default(),
+            ToolPolicy::new(["Read", "mcp__linear"], Vec::<String>::new()),
+            ToolPolicy::new(["Read"], ["mcp__github"]).allowing_mcp_servers(["linear"]),
+            ToolPolicy::new(["mcp__*"], ["Bash"]),
+        ] {
+            for mode in [
+                SandboxMode::ReadOnly,
+                SandboxMode::WorkspaceWrite,
+                SandboxMode::FullAccess,
+            ] {
+                let ctx = ctx(mode, dir.path())
+                    .with_mcp_servers(["linear"])
+                    .with_tool_policy(lists.clone());
+                assert!(
+                    allowed(&decide(&codex_mcp("linear", None), &ctx).0),
+                    "{mode:?} {lists:?}"
+                );
+            }
         }
     }
 

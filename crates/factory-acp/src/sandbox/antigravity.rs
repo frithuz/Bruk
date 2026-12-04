@@ -16,14 +16,18 @@
 //! (BRUK-93). The settings page says so.
 //!
 //! It asks before every MCP tool call in `default`, and nothing turns that off for one server. The
-//! request carries the server in `_meta.mcp.server`, which [`refine_permission`] passes on
-//! ([`PermissionRequest::mcp_server`]), so the host can allow calls to Bruk's own server
+//! request carries the server in `_meta.mcp.server` and the tool in `_meta.mcp.tool`, which
+//! [`refine_permission`] passes on ([`PermissionRequest::mcp_server`], and
+//! [`PermissionRequest::tool_name`] as `mcp__<server>__<tool>`), so the host checks the call
+//! against the tool lists' rules about that tool (BRUK-121) and allows calls to Bruk's own server
 //! (BRUK-110).
 //!
 //! Its own subagents and workflows are off in every session ([`DISABLED_TOOLS`]), so its agent
 //! hands work only to the subagents Bruk runs (BRUK-111).
 
-use factory_module_api::agent::{PermissionRequest, SandboxMode, SessionStartRequest, ToolKind};
+use factory_module_api::agent::{
+    PermissionRequest, SandboxMode, SessionStartRequest, ToolKind, mcp_tool_name,
+};
 use serde_json::{Map, Value, json};
 
 use crate::{bruk_mcp, client::merge_json};
@@ -64,23 +68,39 @@ pub fn session_mode(mode: SandboxMode) -> &'static str {
     }
 }
 
+/// `_meta.mcp.<field>` of an Antigravity permission request, on the tool call or the request.
+fn mcp_field(raw: &Value, field: &str) -> Option<String> {
+    ["/toolCall/_meta/mcp", "/_meta/mcp"]
+        .iter()
+        .find_map(|pointer| raw.pointer(pointer)?.get(field)?.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
 /// The MCP server an Antigravity permission request asks to call a tool of: `_meta.mcp.server`,
 /// on the tool call or the request. `raw` is the `session/request_permission` params.
 pub fn mcp_server(raw: &Value) -> Option<String> {
-    ["/toolCall/_meta/mcp/server", "/_meta/mcp/server"]
-        .iter()
-        .find_map(|pointer| raw.pointer(pointer).and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|server| !server.is_empty())
-        .map(str::to_owned)
+    mcp_field(raw, "server")
+}
+
+/// The MCP tool an Antigravity permission request asks to call, as Claude would name it
+/// (`mcp__<server>__<tool>`): `_meta.mcp.tool` of the server [`mcp_server`] names.
+pub fn mcp_tool(raw: &Value) -> Option<String> {
+    let server = mcp_server(raw)?;
+    mcp_field(raw, "tool").map(|tool| mcp_tool_name(&server, &tool))
 }
 
 /// Fits an Antigravity permission request to the host's policy, for
 /// [`AcpAdapter::refine_permission`](crate::client::AcpAdapter::refine_permission): names the MCP
-/// server of a tool call ([`mcp_server`]), and marks every command request as escaping the
-/// sandbox, since Antigravity has no command sandbox and an approved command runs with no sandbox
-/// at all. `raw` is the `session/request_permission` params.
+/// server and tool of a tool call ([`mcp_server`], [`mcp_tool`]), and marks every command
+/// request as escaping the sandbox, since Antigravity has no command sandbox and an approved
+/// command runs with no sandbox at all. `raw` is the `session/request_permission` params.
 pub fn refine_permission(raw: &Value, request: PermissionRequest) -> PermissionRequest {
+    let request = match mcp_tool(raw) {
+        Some(tool) => request.with_tool_name(tool),
+        None => request,
+    };
     let request = match mcp_server(raw) {
         Some(server) => request.with_mcp_server(server),
         None => request,
@@ -148,15 +168,31 @@ mod tests {
     }
 
     #[test]
-    fn mcp_tool_calls_name_their_server() {
+    fn mcp_tool_calls_name_their_server_and_tool() {
         let raw = serde_json::json!({ "toolCall": { "toolCallId": "m1", "title": "bruk_wait",
             "kind": "other", "_meta": { "mcp": { "server": "bruk", "tool": "wait" } } } });
         let request = PermissionRequest::new("m1", "bruk_wait", ToolKind::Other);
         let refined = refine_permission(&raw, request);
         assert_eq!(refined.mcp_server.as_deref(), Some("bruk"));
+        assert_eq!(refined.tool_name.as_deref(), Some("mcp__bruk__wait"));
         assert!(!refined.escapes_sandbox);
+        let project =
+            serde_json::json!({ "_meta": { "mcp": { "server": "my.db", "tool": "query" } } });
+        assert_eq!(mcp_tool(&project).as_deref(), Some("mcp__my_db__query"));
+        // Without the tool, only the server is named.
+        let server_only = serde_json::json!({ "_meta": { "mcp": { "server": "linear" } } });
+        let refined = refine_permission(
+            &server_only,
+            PermissionRequest::new("m2", "x", ToolKind::Other),
+        );
+        assert_eq!(refined.mcp_server.as_deref(), Some("linear"));
+        assert_eq!(refined.tool_name, None);
         assert_eq!(
             mcp_server(&serde_json::json!({ "_meta": { "mcp": {} } })),
+            None
+        );
+        assert_eq!(
+            mcp_tool(&serde_json::json!({ "_meta": { "mcp": { "tool": "x" } } })),
             None
         );
     }
