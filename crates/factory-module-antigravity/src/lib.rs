@@ -39,8 +39,15 @@
 //!   another app that runs the server can sign it out. The server has no `auth/status` and nothing
 //!   short of a prompt proves the login, so while `settings.json` names a method the status is
 //!   signed in once a turn has worked since launch or the last sign-in, and unknown before; a
-//!   session that finds the login gone (ACP's `-32000`, never an error's wording) forgets the
-//!   method and says where to sign in again ([`login`]).
+//!   session that finds the login gone (ACP's `-32000` for a reason signing in fixes, never an
+//!   error's wording; a reply saying its model calls lost the login; or a Google sign-in the server
+//!   starts by itself) forgets the method, unless it was signed in or out since the session opened,
+//!   and says where to sign in again ([`login`]). Its other `-32000`s (a Gemini Enterprise
+//!   licence, a settings problem) fail as errors.
+//! - **No browser from a session.** A login the server can't refresh makes it start a Google
+//!   sign-in by itself, in the browser, and wait 300 s. A session's server runs with `BROWSER` set
+//!   to `/usr/bin/true`, which Python's `webbrowser` runs instead, and is stopped as soon as it
+//!   prints its sign-in prompt ([`adapter`]), so the session finds the login gone at once.
 //! - **Logs.** Its Python `SyntaxWarning`s at every start are left out.
 
 mod adapter;

@@ -14,12 +14,26 @@ sign-in method in the server's settings, with the project and location.
 The server can't report whether it's signed in, and nothing short of a prompt proves its login (a
 later server that can report it is believed). So while a sign-in method is kept, its status is
 **Ready** once a run or chat has used the login since Bruk launched or it was signed in, and
-**Sign-in unknown** before that, which holds back no run or chat. A session or turn that finds the
-login gone (signed out in another app, revoked or deleted) forgets the method, so the status says
-it isn't signed in, and fails saying where to sign in again: its run waits at that step and its
-chats freeze until it's signed in (see [Held runs](../workflows/held-runs.md#runs-whose-agent-turns-out-to-be-signed-out)).
-Only the server's own sign-in error counts: an MCP server's error passed on in the reply, however
-it's worded, forgets nothing.
+**Sign-in unknown** before that, which holds back no run or chat. **Sign Out** warns that it signs
+the other apps out too, whichever of the two it shows. A session or turn that finds the login gone
+(signed out in another app, revoked or deleted) forgets the method, so the status says it isn't
+signed in, and fails saying where to sign in again: its run waits at that step and its chats freeze
+until it's signed in (see [Held runs](../workflows/held-runs.md#runs-whose-agent-turns-out-to-be-signed-out)).
+A login revoked during a turn counts too: the server ends the turn as if it had worked, saying in
+the reply that it couldn't get a token, and that turn doesn't count as using the login. A sign-in
+or sign-out made while a session was open is kept: only the login that session had is forgotten.
+
+Only what signing in fixes counts as signed out: the server's sign-in error for a login that's gone,
+onboarding that failed, or no sign-in method chosen. A Gemini Enterprise licence that can't be had
+(the network failing included) or a problem with the server's settings fails the step or reply
+with the server's message instead, and forgets nothing. Nor does an MCP server's error passed on in
+the reply, however it's worded.
+
+A session never opens your browser. When the server can't refresh its login, it starts a Google
+sign-in by itself and waits up to five minutes for it, so Bruk runs sessions with `BROWSER` set to
+`/usr/bin/true` (which commands Antigravity runs see too), stops the server as soon as it starts
+one, and the step or reply waits as Needs sign-in, as for a login that's gone. Sign in again on
+Antigravity's page in Settings › Providers.
 
 ## Sessions
 

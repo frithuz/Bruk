@@ -16,6 +16,7 @@
 //! | Cancel | stops the command | `$/cancel_request` (frees port 1455), or declines the elicitation | `$/cancel_request` |
 //! | Where the login lives | a keychain item named from Bruk's private config folder: Bruk's own; an API key in a Keychain item of Bruk's, cloud logins with the AWS or Google CLI | Bruk's private `CODEX_HOME`, or the user's `~/.codex/auth.json` linked into it | the login keychain, machine-wide, shared with every app that runs the server |
 //! | Signing out | ACP `logout`, and Bruk forgets its own method and key | a linked login only loses its link; Bruk's own gets ACP `logout` | ACP `logout` |
+//! | Sign-in errors (`classify_error`) | `-32000` for a session refused for its organization isn't a sign-out; Bedrock or Vertex credentials failing (`-32603`) are | `-32000` from `authenticate` is a failed sign-in; a session codex-acp logged out of (`-32603`) is a sign-out | only `logged_out`, `onboarding_failed` and no method chosen are sign-outs; a sign-in it starts by itself, or a reply saying the login is lost, are too |
 //!
 //! When a new version of an agent changes how it signs in, re-check its module here against the
 //! spike notes ("Claude ACP adapter", "Codex ACP adapter" and "Antigravity ACP server: observed

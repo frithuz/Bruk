@@ -131,15 +131,23 @@ pub(crate) fn mentions(text: &str, name: &str) -> bool {
     })
 }
 
+/// The MCP TypeScript SDK's wording for an error of its own (`MCP error -32000: Connection
+/// closed`), lower-cased: an agent that passes one on passes on an MCP server's failure.
+const MCP_SDK_ERROR: &str = "mcp error ";
+
 /// The structured error for one the agent answered with: the adapter's opinion first, then
-/// `-32000` as [`AgentError::AuthRequired`], quota wording as
-/// [`AgentError::QuotaExceeded`], an MCP failure naming one of the session's servers as
-/// [`AgentError::McpServerFailed`] (blocking the session when it came while opening),
+/// `-32000` as [`AgentError::AuthRequired`] unless it's about one of the session's MCP servers,
+/// quota wording as [`AgentError::QuotaExceeded`], an MCP failure naming one of the session's
+/// servers as [`AgentError::McpServerFailed`] (blocking the session when it came while opening),
 /// cancellation, and an unknown method as [`AgentError::Unsupported`].
 ///
 /// Only the code says the agent is signed out, never the wording: an MCP server's error the agent
 /// passes on can say "not logged in" just as well, and Bruk holds runs and freezes chats for a
-/// signed-out agent. An adapter that knows its agent's own sign-in errors says so itself.
+/// signed-out agent. The code itself can come from an MCP server too (the MCP TypeScript SDK uses
+/// `-32000` for a closed connection), so a `-32000` that names one of the session's servers, or
+/// passes on the SDK's own error while the session has servers, isn't a sign-in. Each module
+/// corrects the rest for its agent, both ways, in [`AcpAdapter::classify_error`]: errors with
+/// `-32000` that signing in won't fix, and sign-outs that come another way.
 pub fn classify(
     error: &RpcError,
     context: &ErrorContext<'_>,
@@ -153,7 +161,17 @@ pub fn classify(
     if error.code == RpcError::REQUEST_CANCELLED {
         return AgentError::Cancelled;
     }
-    if error.code == RpcError::AUTH_REQUIRED {
+    let mcp_server = text
+        .contains("mcp")
+        .then(|| {
+            context
+                .mcp_servers
+                .iter()
+                .find(|server| mentions(&text, server))
+        })
+        .flatten();
+    let passes_on_mcp_error = !context.mcp_servers.is_empty() && text.contains(MCP_SDK_ERROR);
+    if error.code == RpcError::AUTH_REQUIRED && mcp_server.is_none() && !passes_on_mcp_error {
         return AgentError::AuthRequired { message };
     }
     if QUOTA_PHRASES.iter().any(|p| text.contains(p)) {
@@ -162,12 +180,7 @@ pub fn classify(
             resets_at: resets_at(error.data.as_ref()),
         };
     }
-    if text.contains("mcp")
-        && let Some(server) = context
-            .mcp_servers
-            .iter()
-            .find(|server| mentions(&text, server))
-    {
+    if let Some(server) = mcp_server {
         return AgentError::McpServerFailed {
             server_name: server.clone(),
             message,
@@ -249,6 +262,51 @@ mod tests {
                 &context(&servers, false)
             ),
             AgentError::McpServerFailed { .. }
+        ));
+    }
+
+    #[test]
+    fn an_mcp_servers_auth_code_isnt_the_agents_sign_in() {
+        let servers = ["linear".to_owned()];
+        // The MCP TypeScript SDK's closed connection, passed on with the server's name.
+        assert_eq!(
+            classify_std(
+                &RpcError::new(
+                    -32000,
+                    "MCP server linear: MCP error -32000: Connection closed"
+                ),
+                &context(&servers, true)
+            ),
+            AgentError::McpServerFailed {
+                server_name: "linear".into(),
+                message: "MCP server linear: MCP error -32000: Connection closed".into(),
+                blocks_session: true,
+            }
+        );
+        // Or without it: still an MCP server's failure, though Bruk can't tell which.
+        assert!(matches!(
+            classify_std(
+                &RpcError::new(-32000, "MCP error -32000: Connection closed"),
+                &context(&servers, false)
+            ),
+            AgentError::Other { .. }
+        ));
+        // The agent's own `-32000` is a sign-in, whatever servers the session has.
+        assert!(matches!(
+            classify_std(
+                &RpcError::new(-32000, "Authentication required"),
+                &context(&servers, false)
+            ),
+            AgentError::AuthRequired { .. }
+        ));
+        // A session without MCP servers has none to pass errors on from.
+        let none = [];
+        assert!(matches!(
+            classify_std(
+                &RpcError::new(-32000, "MCP error -32000: Connection closed"),
+                &context(&none, false)
+            ),
+            AgentError::AuthRequired { .. }
         ));
     }
 

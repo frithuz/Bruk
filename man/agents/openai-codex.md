@@ -18,6 +18,12 @@ refresh has replaced it with a file: Codex's own logout would revoke your tokens
 in to Codex everywhere else. Once you've signed out of it, Bruk links your login again only when you
 choose **Use your Codex login**.
 
+A sign-in that doesn't finish (a device code left unentered, say) says that Codex didn't finish
+signing in, and nothing waits for it. When a step or chat reply finds Codex's tokens revoked or
+expired, Codex signs itself out, which also removes the link to your login from Bruk's folder, and
+the run waits at that step, or the chat freezes, as Needs sign-in until Codex is signed in again
+(see [Held runs](../workflows/held-runs.md#runs-whose-agent-turns-out-to-be-signed-out)).
+
 ## Settings
 
 Its settings page has the session defaults (model, reasoning effort and fast mode) and **Hide from

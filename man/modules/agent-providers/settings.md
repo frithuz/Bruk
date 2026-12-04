@@ -50,7 +50,7 @@ error, the version that still works and, when it's `retryable`, *Try Again*; the
 with each `AuthMethod` (a browser login's page, which Bruk opens unless the agent already did, a
 device code to copy, a masked box for an API key), the time left and Cancel; Sign Out when
 `supports_sign_out` is set, saying what it does to a `linked_login` or a `shared_machine_wide`
-one; the status's `warnings` at the top and the descriptor's `caveats` at the bottom, under
+one (and, while the status is `Unknown`, to an agent whose capabilities say `machine_wide_login`); the status's `warnings` at the top and the descriptor's `caveats` at the bottom, under
 *Good to know*. Switches and choices save when changed, typed values when people press Return or
 Save, each checked against its field first; a `destructive` action asks before it runs. None of
 it needs UI code in the module: a new agent module gets its page from its schema alone.

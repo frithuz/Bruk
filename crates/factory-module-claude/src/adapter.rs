@@ -1,13 +1,14 @@
 //! What Claude does differently from the protocol, for the shared ACP client.
 
 use factory_acp::{
-    client::{AcpAdapter, EventFilter, SessionOpen, merge_json},
+    client::{AcpAdapter, ErrorContext, EventFilter, RpcError, SessionOpen, merge_json},
     instructions::{self, RepoInstructions},
     sandbox::claude::ClaudeSandbox,
+    sign_in::claude as sign_in,
     tools,
 };
 use factory_module_api::agent::{
-    AgentEvent, McpServerState, PermissionRequest, SessionStartRequest,
+    AgentError, AgentEvent, McpServerState, PermissionRequest, SessionStartRequest,
 };
 use serde_json::{Map, Value, json};
 
@@ -116,6 +117,12 @@ impl AcpAdapter for ClaudeAdapter {
             .and_then(Value::as_str)
             .filter(|model| !model.is_empty())
             .map(str::to_owned)
+    }
+
+    // Claude's `-32000` for a session it won't start for its organisation isn't a sign-out, and its
+    // cloud credentials failing (`-32603`) is.
+    fn classify_error(&self, error: &RpcError, context: &ErrorContext<'_>) -> Option<AgentError> {
+        sign_in::classify_error(error, context)
     }
 }
 

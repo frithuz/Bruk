@@ -8,13 +8,13 @@ use std::{
 use factory_acp::{
     install::{InstalledVersion, VersionStore},
     sign_in::codex as login,
-    testing::{FakeAcpAgent, FakeTurnEnd},
+    testing::{AuthBehavior, FakeAcpAgent, FakeTurnEnd},
     toolchain::Tool,
 };
 use factory_module_api::{
-    CancelToken, HostInfo, ModuleContext,
+    CancelToken, HostInfo, ModuleContext, ModuleError,
     agent::{
-        AgentEvent, AgentProvider, McpServerConfig, McpServerState, McpServerTransport,
+        AgentError, AgentEvent, AgentProvider, McpServerConfig, McpServerState, McpServerTransport,
         PromptRequest, SandboxMode, SessionStartRequest, SignInRequest, ToolPolicy,
     },
     services::{ProcessEnvMode, SessionEnvToken},
@@ -49,6 +49,11 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with(|fake| fake)
+    }
+
+    /// A fixture whose fake Codex `configure` changes.
+    fn with(configure: impl FnOnce(FakeAcpAgent) -> FakeAcpAgent) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let host = TestHost::for_module(&CodexModule::new(), dir.path())
             .with_host_info(HostInfo::new("test").with_os("macos"));
@@ -72,6 +77,7 @@ impl Fixture {
             turn.update(json!({"sessionUpdate":"usage_update","used":800,"size":4096}));
             FakeTurnEnd::end_turn().with_usage(json!({"inputTokens":600,"cachedReadTokens":400,"outputTokens":30,"totalTokens":1030}))
         });
+        let fake = configure(fake);
         let ctx = ModuleContext::new(
             ctx.module_id().clone(),
             ctx.host().clone(),
@@ -510,6 +516,71 @@ fn signing_out_after_codex_replaces_the_link_never_revokes_the_users_tokens() {
     assert!(fs::symlink_metadata(&private).is_err());
     connect();
     assert!(fs::symlink_metadata(&private).is_err());
+}
+
+#[test]
+fn a_sign_in_that_doesnt_complete_reads_as_a_failed_sign_in() {
+    // codex-acp 2.13.0 answers an `authenticate` that didn't sign in with ACP's auth error.
+    let f = Fixture::with(|fake| {
+        fake.with_auth(
+            login::DEVICE_CODE,
+            AuthBehavior::Fails {
+                code: -32000,
+                message: format!(
+                    "Authentication required: {}",
+                    login::SIGN_IN_DID_NOT_COMPLETE
+                ),
+            },
+        )
+    });
+    let failed = f.agent.sign_in(
+        &f.ctx,
+        SignInRequest::new(login::DEVICE_CODE),
+        &|_| {},
+        &CancelToken::new(),
+    );
+    match failed {
+        Err(ModuleError::Agent {
+            error: AgentError::Other { message },
+        }) => assert_eq!(
+            message,
+            "Codex didn't finish signing in. Try again, or sign in another way."
+        ),
+        other => panic!("expected a failed sign-in, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_session_whose_tokens_codex_acp_logged_out_needs_signing_in() {
+    // With revoked or expired tokens, codex-acp 2.13.0 logs Codex out and answers `session/new`
+    // with an internal error that says so.
+    let f = Fixture::with(|fake| {
+        fake.failing_opens(
+            -32603,
+            "Internal error",
+            Some(json!(format!(
+                "Your access token could not be refreshed. Please log out and sign in again.\n\n{}",
+                login::LOGGED_OUT
+            ))),
+        )
+    });
+    let opened = f.agent.open_session(
+        &f.ctx,
+        f.request(),
+        Arc::new(RecordingSessionCallbacks::new()),
+        &CancelToken::new(),
+    );
+    match opened {
+        Err(AgentError::AuthRequired { message }) => assert_eq!(
+            message,
+            format!(
+                "Your access token could not be refreshed. Please log out and sign in again. {}",
+                login::LOGGED_OUT
+            )
+        ),
+        Err(other) => panic!("expected a sign-in error, got {other:?}"),
+        Ok(_) => panic!("the session opened"),
+    }
 }
 
 #[test]

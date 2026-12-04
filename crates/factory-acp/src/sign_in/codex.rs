@@ -25,6 +25,11 @@
 //!   ([`prepare_private_sign_in`]): a new login would otherwise be written through it into the
 //!   user's file. Codex reads the login when it starts, so start a new connection after linking
 //!   or unlinking.
+//! - **Sign-in errors** ([`classify_error`]): a sign-in that fails answers `authenticate` with
+//!   `-32000` ("Sign-in did not complete"), which is a failed sign-in, not a sign-out. With revoked
+//!   or expired tokens, opening a session answers `-32603`: codex-acp logs Codex out (which
+//!   removes a linked login from the private home) and says so ([`LOGGED_OUT`]), which is a
+//!   sign-out.
 
 use std::{
     fs, io,
@@ -145,12 +150,37 @@ pub fn sign_in_status(method_id: &str) -> Option<AuthEvent> {
     })
 }
 
-/// Turns an `authenticate` error that needs explaining into a clearer [`AgentError`], for
-/// [`AcpAdapter::classify_error`](crate::client::AcpAdapter::classify_error): the browser login
-/// couldn't listen on [`BROWSER_LOGIN_PORT`] because another sign-in holds it.
+/// What codex-acp adds to Codex's error when it has logged Codex out because its tokens no longer
+/// work (Codex's own says "…Please log out and sign in again."), as codex-acp 2.13.0 words it
+/// (2.12.1 the same). It comes as the `data` of a `-32603` "Internal error".
+pub const LOGGED_OUT: &str = "You have been logged out. Please try again.";
+
+/// The `message` an `authenticate` that didn't sign in ends with (`-32000`), after ACP's
+/// "Authentication required: ".
+pub const SIGN_IN_DID_NOT_COMPLETE: &str = "Sign-in did not complete";
+
+/// Corrects what Bruk makes of Codex's errors, for
+/// [`AcpAdapter::classify_error`](crate::client::AcpAdapter::classify_error):
+///
+/// - a failed sign-in: `authenticate` answers `-32000` when the sign-in didn't complete, which
+///   is a failed sign-in rather than a sign-out, and its browser login couldn't listen on
+///   [`BROWSER_LOGIN_PORT`] because another sign-in holds it;
+/// - a sign-out despite another code: a session codex-acp answers with [`LOGGED_OUT`] found the
+///   tokens revoked or expired and has logged Codex out, so it is
+///   [`AgentError::AuthRequired`].
 pub fn classify_error(error: &RpcError, context: &ErrorContext<'_>) -> Option<AgentError> {
     if context.method != "authenticate" {
-        return None;
+        let detail = error.detail();
+        return detail
+            .contains(LOGGED_OUT)
+            .then(|| AgentError::AuthRequired {
+                message: one_line(detail.strip_prefix("Internal error: ").unwrap_or(&detail)),
+            });
+    }
+    if error.code == RpcError::AUTH_REQUIRED {
+        return Some(AgentError::other(
+            "Codex didn't finish signing in. Try again, or sign in another way.",
+        ));
     }
     let text = error.detail().to_lowercase();
     let port = BROWSER_LOGIN_PORT.to_string();
@@ -163,6 +193,11 @@ pub fn classify_error(error: &RpcError, context: &ErrorContext<'_>) -> Option<Ag
             "Codex couldn't start its browser sign-in: port {port} is in use, probably by another Codex sign-in (the Codex CLI's own, say). Finish or cancel that one and try again, or sign in with a code instead."
         ))
     })
+}
+
+/// `text` on one line: Codex's messages and codex-acp's addition come a blank line apart.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Where the user's own Codex keeps its login when it uses a file: `~/.codex/auth.json`.
@@ -736,12 +771,72 @@ mod tests {
         );
         let err = classify_error(&taken, &context).unwrap();
         assert!(err.to_string().contains("port 1455 is in use"), "{err}");
-        let other = RpcError::new(RpcError::INTERNAL_ERROR, "Sign-in did not complete");
+        let other = RpcError::new(RpcError::INTERNAL_ERROR, "Something else broke");
         assert_eq!(classify_error(&other, &context), None);
         let session = ErrorContext {
             method: "session/new",
             ..context
         };
         assert_eq!(classify_error(&taken, &session), None);
+    }
+
+    #[test]
+    fn a_sign_in_that_didnt_complete_is_a_failed_sign_in_not_a_sign_out() {
+        let context = ErrorContext {
+            method: "authenticate",
+            mcp_servers: &[],
+            opening: false,
+        };
+        // How codex-acp 2.13.0 answers an `authenticate` that didn't sign in.
+        let failed = RpcError::new(
+            RpcError::AUTH_REQUIRED,
+            format!("Authentication required: {SIGN_IN_DID_NOT_COMPLETE}"),
+        )
+        .with_data(json!({ "methodId": DEVICE_CODE }));
+        match classify_error(&failed, &context) {
+            Some(AgentError::Other { message }) => {
+                assert_eq!(
+                    message,
+                    "Codex didn't finish signing in. Try again, or sign in another way."
+                );
+            }
+            other => panic!("expected a failed sign-in, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_session_codex_acp_logged_out_of_is_signed_out() {
+        // How codex-acp 2.13.0 (and 2.12.1) answers `session/new` with revoked or expired tokens:
+        // Codex's error and its own addition, as the data of an internal error.
+        let logged_out = RpcError::new(RpcError::INTERNAL_ERROR, "Internal error").with_data(json!(
+            format!("Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.\n\n{LOGGED_OUT}")
+        ));
+        for method in ["session/new", "session/load", "session/prompt"] {
+            let context = ErrorContext {
+                method,
+                mcp_servers: &[],
+                opening: method != "session/prompt",
+            };
+            assert_eq!(
+                classify_error(&logged_out, &context),
+                Some(AgentError::AuthRequired {
+                    message: format!(
+                        "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again. {LOGGED_OUT}"
+                    )
+                }),
+                "{method}"
+            );
+        }
+        // Codex's own words alone, or anything else, are left to the usual rules.
+        let context = ErrorContext {
+            method: "session/new",
+            mcp_servers: &[],
+            opening: true,
+        };
+        let unwrapped = RpcError::new(
+            RpcError::INTERNAL_ERROR,
+            "linear: Please log out and sign in again.",
+        );
+        assert_eq!(classify_error(&unwrapped, &context), None);
     }
 }

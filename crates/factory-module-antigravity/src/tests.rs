@@ -278,6 +278,8 @@ fn the_descriptor_says_what_antigravity_does_and_doesnt() {
     assert!(caps.supports_session_load && caps.supports_cancel && caps.supports_context_window);
     assert!(caps.supports_mcp_stdio && caps.supports_mcp_http && caps.supports_mcp_sse);
     assert!(caps.supports_sign_out && caps.supports_version_pinning && caps.supports_rollback);
+    // Signing out signs out every app that runs the server, whatever the status can tell.
+    assert!(caps.machine_wide_login);
     // No steering, and no cost: the host prices its tokens.
     assert!(!caps.supports_steering && !caps.supports_cost_reporting);
     // No command sandbox and no read-only mode: the host checks read-only steps itself.
@@ -408,6 +410,9 @@ fn sessions_run_in_a_private_home_with_bruks_instructions_in_the_meta() {
         assert!(spec.removes_var(name), "{name}");
     }
     assert!(!spec.env.contains_key("HOME"), "HOME stays the user's");
+    // No browser to open, should a login it can't refresh make it start a Google sign-in.
+    assert_eq!(spec.env["BROWSER"], "/usr/bin/true");
+    assert!(spec.required_env.iter().any(|name| name == "BROWSER"));
 
     // `session/new`: Bruk's instructions where the server reads them, not ACP's `systemPrompt`,
     // and not the repository's GEMINI.md, which the server loads itself; and the session's MCP
@@ -811,6 +816,8 @@ fn signing_in_opens_the_google_page_and_sessions_then_start_with_that_method() {
     assert_eq!(probe.env_mode, ProcessEnvMode::Minimal);
     assert_eq!(probe.current_dir.as_deref(), Some(f.home().as_path()));
     assert_eq!(probe.env["GEMINI_HOME"], f.home().display().to_string());
+    // Only sessions are kept from a browser: signing in is what one is for.
+    assert!(!probe.env.contains_key("BROWSER"));
 
     let events = RecordingAuthEvents::new();
     let status = f
@@ -1078,6 +1085,204 @@ fn a_turn_that_fails_otherwise_neither_proves_nor_forgets_the_login() {
     assert_eq!(read_json(f.settings_file())["auth"]["type"], GOOGLE_LOGIN);
     let status = f.agent.status(&f.ctx()).unwrap().auth;
     assert!(matches!(status, AuthStatus::Unknown { .. }), "{status:?}");
+}
+
+/// What `antigravity-acp` 1.5.2 prints on stderr as it starts a Google sign-in.
+const SIGN_IN_PROMPT_LINE: &str = "Open the following link to authenticate the ACP server: https://accounts.google.com/o/oauth2/v2/auth?client_id=agy&state=2";
+
+#[test]
+fn a_session_whose_server_starts_a_google_sign_in_is_stopped_and_needs_signing_in() {
+    // A login it can't refresh: opening a session starts a Google sign-in, which waits up to
+    // 300 s for the browser.
+    let fake = FakeAcpAgent::new()
+        .with_stderr_on_open(SIGN_IN_PROMPT_LINE)
+        .with_hanging_opens();
+    let f = Fixture::with(fake);
+    f.install(VERSION);
+    f.sign_in_with_google();
+    let started = Instant::now();
+    let opened = f.agent.open_session(
+        &f.ctx(),
+        f.request(SandboxMode::WorkspaceWrite),
+        Arc::new(RecordingSessionCallbacks::new()),
+        &CancelToken::new(),
+    );
+    match opened {
+        Err(AgentError::AuthRequired { message }) => {
+            assert!(
+                message.starts_with("Antigravity is no longer signed in"),
+                "{message}"
+            );
+            assert!(message.contains("Google sign-in"), "{message}");
+            assert!(
+                message.contains("Sign in again in Settings › Providers › Antigravity."),
+                "{message}"
+            );
+        }
+        Err(other) => panic!("expected a sign-in error, got {other:?}"),
+        Ok(_) => panic!("the session opened"),
+    }
+    // Bruk stopped the server rather than wait for it, which had no browser to open.
+    assert!(started.elapsed() < WAIT, "{:?}", started.elapsed());
+    assert_eq!(f.server_spec(1).env["BROWSER"], "/usr/bin/true");
+    assert_eq!(read_json(f.settings_file()).get("auth"), None);
+    let status = f.agent.status(&f.ctx()).unwrap().auth;
+    assert!(matches!(status, AuthStatus::SignedOut { .. }), "{status:?}");
+}
+
+#[test]
+fn a_turn_whose_server_starts_a_google_sign_in_is_stopped_and_needs_signing_in() {
+    let fake = FakeAcpAgent::new().on_prompt(|turn| {
+        turn.stderr(SIGN_IN_PROMPT_LINE);
+        turn.wait_for_cancel(WAIT);
+        FakeTurnEnd::end_turn()
+    });
+    let f = Fixture::with(fake);
+    f.install(VERSION);
+    f.sign_in_with_google();
+    let session = f.open(
+        f.request(SandboxMode::WorkspaceWrite),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    let started = Instant::now();
+    match session.prompt(PromptRequest::text("go"), &CancelToken::new()) {
+        Err(AgentError::AuthRequired { message }) => {
+            assert!(message.contains("Google sign-in"), "{message}");
+        }
+        other => panic!("expected a sign-in error, got {other:?}"),
+    }
+    assert!(started.elapsed() < WAIT, "{:?}", started.elapsed());
+    assert_eq!(read_json(f.settings_file()).get("auth"), None);
+    let _ = session.close();
+}
+
+#[test]
+fn a_turn_whose_reply_says_the_login_is_gone_needs_signing_in_and_proves_nothing() {
+    // A login revoked mid-session: the turn ends normally, with the server's words for it.
+    let fake = FakeAcpAgent::new().on_prompt(|turn| {
+        if turn.prompt_text().contains("revoked") {
+            turn.message("Agent execution error: rpc error: 500 Internal Server Error: Failed to acquire OAuth token");
+        } else {
+            turn.message("Hello");
+        }
+        FakeTurnEnd::end_turn()
+    });
+    let f = Fixture::with(fake);
+    f.install(VERSION);
+    f.sign_in_with_google();
+    let callbacks = Arc::new(RecordingSessionCallbacks::new());
+    let session = f.open(f.request(SandboxMode::WorkspaceWrite), &callbacks);
+    match session.prompt(PromptRequest::text("revoked"), &CancelToken::new()) {
+        Err(AgentError::AuthRequired { message }) => {
+            assert!(
+                message.starts_with("Antigravity is no longer signed in"),
+                "{message}"
+            );
+            assert!(
+                message.contains("Failed to acquire OAuth token"),
+                "{message}"
+            );
+        }
+        other => panic!("expected a sign-in error, got {other:?}"),
+    }
+    // What the server said stays in the reply.
+    assert!(
+        callbacks
+            .message_text()
+            .contains("Failed to acquire OAuth token")
+    );
+    assert_eq!(read_json(f.settings_file()).get("auth"), None);
+    let status = f.agent.status(&f.ctx()).unwrap().auth;
+    assert!(matches!(status, AuthStatus::SignedOut { .. }), "{status:?}");
+    session.close().unwrap();
+}
+
+#[test]
+fn errors_signing_in_wont_fix_neither_hold_for_sign_in_nor_forget_the_login() {
+    // A Gemini Enterprise licence that couldn't be had (a network failure, here), as
+    // antigravity-acp 1.5.2 answers it.
+    let fake = FakeAcpAgent::new().failing_opens(
+        -32000,
+        "Gemini Enterprise license resolution failed to reach the backend: timed out",
+        Some(json!({ "reason": "ge_license_failed" })),
+    );
+    let f = Fixture::with(fake);
+    f.install(VERSION);
+    f.sign_in_with_google();
+    let opened = f.agent.open_session(
+        &f.ctx(),
+        f.request(SandboxMode::WorkspaceWrite),
+        Arc::new(RecordingSessionCallbacks::new()),
+        &CancelToken::new(),
+    );
+    match opened {
+        Err(AgentError::Other { message }) => assert_eq!(
+            message,
+            "Gemini Enterprise license resolution failed to reach the backend: timed out"
+        ),
+        Err(other) => panic!("expected an error, got {other:?}"),
+        Ok(_) => panic!("the session opened"),
+    }
+    assert_eq!(read_json(f.settings_file())["auth"]["type"], GOOGLE_LOGIN);
+
+    // A login that's gone is a sign-in, with its reason.
+    let fake = FakeAcpAgent::new().failing_opens(
+        -32000,
+        "Logged out. Sign in again to continue; the previous session's credentials were cleared.",
+        Some(json!({ "reason": "logged_out" })),
+    );
+    let f = Fixture::with(fake);
+    f.install(VERSION);
+    f.sign_in_with_google();
+    let opened = f.agent.open_session(
+        &f.ctx(),
+        f.request(SandboxMode::WorkspaceWrite),
+        Arc::new(RecordingSessionCallbacks::new()),
+        &CancelToken::new(),
+    );
+    assert!(
+        matches!(&opened, Err(AgentError::AuthRequired { .. })),
+        "{:?}",
+        opened.err()
+    );
+    assert_eq!(read_json(f.settings_file()).get("auth"), None);
+}
+
+#[test]
+fn a_turn_that_finds_the_login_gone_keeps_a_sign_in_made_since_the_session_opened() {
+    let f = Fixture::with(FakeAcpAgent::new().requiring_auth());
+    f.install(VERSION);
+    f.sign_in_with_google();
+    let session = f.open(
+        f.request(SandboxMode::WorkspaceWrite),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    // Signed in again while the session was open; then the session's old login fails.
+    f.sign_in_with_google();
+    f.fake.set_signed_in(false);
+    let failed = session.prompt(PromptRequest::text("go"), &CancelToken::new());
+    assert!(
+        matches!(failed, Err(AgentError::AuthRequired { .. })),
+        "{failed:?}"
+    );
+    session.close().unwrap();
+    // The new sign-in stays.
+    assert_eq!(read_json(f.settings_file())["auth"]["type"], GOOGLE_LOGIN);
+
+    // A session opened since forgets it as usual.
+    f.fake.set_signed_in(true);
+    let session = f.open(
+        f.request(SandboxMode::WorkspaceWrite),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    f.fake.set_signed_in(false);
+    let failed = session.prompt(PromptRequest::text("go"), &CancelToken::new());
+    assert!(
+        matches!(failed, Err(AgentError::AuthRequired { .. })),
+        "{failed:?}"
+    );
+    session.close().unwrap();
+    assert_eq!(read_json(f.settings_file()).get("auth"), None);
 }
 
 #[test]

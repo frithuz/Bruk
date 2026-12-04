@@ -272,9 +272,10 @@ fn lock_state(lock: &ChatLock) -> RunExecutionState {
 }
 
 /// Why a run held before step `before` (or at it, as `held_at` says) can't go on, as step
-/// `step` can't run for `lock`, and what gives it back.
+/// `step` can't run for `lock` (with why its agent needs signing in, when its module says), and
+/// what gives it back.
 fn held_message(before: &str, step: &str, lock: &ChatLock, held_at: HeldAt) -> String {
-    let cause = lock.cause();
+    let cause = lock.explained_cause();
     if held_at.retries_step() {
         let fix = match lock {
             ChatLock::Frozen(FrozenChat::NotAdded(_)) => "Add it to retry the step.",
@@ -974,4 +975,40 @@ pub fn watch_run_access() {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use factory_types::AgentProviderId;
+
+    use super::*;
+
+    #[test]
+    fn a_run_held_for_a_sign_in_that_cant_work_says_why() {
+        let lock = ChatLock::NeedsSignIn {
+            provider: AgentProviderId::from_static("claude"),
+            reason: SignInNeeded::SignedOut,
+            why: Some(
+                "Claude signs in with Amazon Bedrock, but its AWS region isn't set: set it under Amazon Bedrock on Claude's settings page.".to_owned(),
+            ),
+        };
+        assert_eq!(
+            held_message("Review", "Review", &lock, HeldAt::Before),
+            "Stopped before step 'Review': Claude isn't signed in. Claude signs in with Amazon Bedrock, but its AWS region isn't set: set it under Amazon Bedrock on Claude's settings page. Sign in on its page in Settings \u{203a} Providers to resume."
+        );
+        assert_eq!(
+            held_message("Review", "Review", &lock, HeldAt::SignedOut),
+            "Step 'Review' stopped: Claude isn't signed in. Claude signs in with Amazon Bedrock, but its AWS region isn't set: set it under Amazon Bedrock on Claude's settings page. Sign in on its page in Settings \u{203a} Providers to retry the step."
+        );
+        // Without a reason from the module, it says only that.
+        let bare = ChatLock::NeedsSignIn {
+            provider: AgentProviderId::from_static("claude"),
+            reason: SignInNeeded::SignedOut,
+            why: None,
+        };
+        assert_eq!(
+            held_message("Review", "Review", &bare, HeldAt::Before),
+            "Stopped before step 'Review': Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to resume."
+        );
+    }
 }

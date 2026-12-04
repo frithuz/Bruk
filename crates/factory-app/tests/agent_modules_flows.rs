@@ -83,6 +83,9 @@ struct FakeState {
     shared_machine_wide: bool,
     /// Signed in, but the agent can't say so (Antigravity's `antigravity-acp` 1.5.2).
     unverified: bool,
+    /// The module judges that the sign-in can't work, and says why (Claude through Amazon Bedrock
+    /// with no region, say).
+    sign_in_problem: Option<String>,
     /// The login went somewhere else (signed out in another app, say) without Bruk knowing:
     /// turns fail with the agent's auth error, and the status says signed out once it's asked.
     /// Signing in again brings it back.
@@ -293,6 +296,9 @@ impl FakeAgent {
         if state.login_gone {
             return AuthStatus::signed_out(methods());
         }
+        if let Some(problem) = &state.sign_in_problem {
+            return AuthStatus::needs_sign_in(problem.clone(), methods());
+        }
         match &state.account {
             Some(_) if state.unverified => AuthStatus::Unknown {
                 reason: "The agent can't say whether it is still signed in.".to_owned(),
@@ -313,11 +319,14 @@ impl FakeAgent {
 impl AgentProvider for FakeAgent {
     fn descriptor(&self) -> AgentDescriptor {
         let (id, name) = self.0.agent();
+        let shared_machine_wide = self.0.state().shared_machine_wide;
         AgentDescriptor::new(AgentProviderId::from_static(id), name, &name[..2])
             .with_description(format!("A fake {name} for UI tests."))
             .with_capabilities(
                 AgentCapabilities::new()
                     .with_sign_out(true)
+                    // Antigravity's login is shared machine-wide, whatever its status can tell.
+                    .with_machine_wide_login(shared_machine_wide)
                     .with_version_pinning(true)
                     .with_rollback(true)
                     .with_mcp_stdio(true)
@@ -1278,7 +1287,7 @@ fn a_shared_login_says_who_shares_it_and_one_the_agent_cant_vouch_for_can_still_
     app.press("role:button[Cancel]").unwrap();
 
     // The agent can't say whether it is still signed in: the page says so and why, and offers
-    // signing in again as well as signing out.
+    // signing in again as well as signing out, which still signs the other apps out too.
     fake.state().unverified = true;
     press_until(
         &mut app,
@@ -1293,7 +1302,10 @@ fn a_shared_login_says_who_shares_it_and_one_the_agent_cant_vouch_for_can_still_
         "id:prefs-claude-module-sign-out",
         "id:prefs-claude-module-sign-out-confirm",
     );
-    assert!(app.shows("Bruk\u{2019}s Claude will need to sign in again before it can run."));
+    assert!(app.shows(
+        "Other apps on this Mac that run the same Claude server share its login, so signing out here signs them out too."
+    ));
+    assert!(!app.shows("Bruk\u{2019}s Claude will need to sign in again before it can run."));
     app.press("id:prefs-claude-module-sign-out-confirm")
         .unwrap();
     app.wait_for_within("Signed out of Claude.", WAIT).unwrap();
@@ -1502,6 +1514,7 @@ fn installing_and_signing_in_and_out_check_the_agent_again_and_save_it() {
     });
     let signed_out = AgentModuleCheck::SignedOut {
         version: "1.2.0".to_owned(),
+        reason: None,
     };
 
     let calls = fake.state().status_calls;
@@ -3702,6 +3715,28 @@ fn a_chat_needs_sign_in_while_its_agent_is_signed_out_and_goes_on_once_its_signe
     });
     wait_unlocked(&mut app, &chat_id);
 
+    // A sign-in that can't work: the banner says why, as Claude's page does.
+    let problem = "Claude signs in with Amazon Bedrock, but its AWS region isn't set: set it under Amazon Bedrock on Claude's settings page.";
+    fake.state().sign_in_problem = Some(problem.to_owned());
+    check_claude_again(
+        &mut app,
+        &format!("Found Claude 1.2.0, but it needs signing in. {problem}"),
+    );
+    wait_locked(
+        &mut app,
+        &chat_id,
+        "Needs sign-in",
+        &format!(
+            "Claude isn't signed in. {problem} Sign in on its page in Settings \u{203a} Providers to keep chatting."
+        ),
+    );
+    fake.state().sign_in_problem = None;
+    check_claude_again(
+        &mut app,
+        "Verified Claude 1.2.0, signed in as me@example.com.",
+    );
+    wait_unlocked(&mut app, &chat_id);
+
     // Not installed, it needs sign-in too, offering to install it.
     fake.state().installed = None;
     check_claude_again(&mut app, "Claude isn\u{2019}t installed.");
@@ -3764,7 +3799,7 @@ fn a_chat_turn_that_finds_its_agent_signed_out_freezes_it_and_holds_back_its_wor
     assert!(fake.state().holding, "the check hasn't answered yet");
     assert!(matches!(
         saved_check(&db_path),
-        Some(AgentModuleCheck::SignedOut { version }) if version == "1.2.0"
+        Some(AgentModuleCheck::SignedOut { version, .. }) if version == "1.2.0"
     ));
     // A workflow with a Claude step is held back too.
     app.press("id:sidebar-workflows-1").unwrap();

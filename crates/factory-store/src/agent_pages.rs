@@ -369,9 +369,10 @@ pub(crate) fn agent_found_signed_out(provider: &AgentProviderId) {
 
 impl Core {
     /// Keeps that a session or turn found `provider` signed out (BRUK-117), before any check says
-    /// so: its last check says signed out, with the version the one before found. Unless that one
-    /// said signed out already, runs already going don't count it until a check confirms it
-    /// (BRUK-125). Says whether its last check changed, so it is saved.
+    /// so: its last check says signed out, with the version the one before found (and why it needs
+    /// signing in, when that one said so). Unless that one said signed out already, runs already
+    /// going don't count it until a check confirms it (BRUK-125). Says whether its last check
+    /// changed, so it is saved.
     pub(crate) fn note_found_signed_out(&mut self, provider: &AgentProviderId) -> bool {
         let slug = provider.as_str();
         let last = self.preferences.agent_modules.last_check(slug);
@@ -381,12 +382,16 @@ impl Core {
             .and_then(AgentModuleCheck::version)
             .map(str::to_owned)
             .unwrap_or_default();
+        let reason = match last {
+            Some(AgentModuleCheck::SignedOut { reason, .. }) => reason.clone(),
+            _ => None,
+        };
         if !confirmed {
             self.unchecked_sign_outs.insert(provider.clone());
         }
         self.preferences
             .agent_modules
-            .record_check(slug, AgentModuleCheck::SignedOut { version })
+            .record_check(slug, AgentModuleCheck::SignedOut { version, reason })
     }
 
     /// Keeps what a check of `provider`'s found as its last check, which settles a sign-out a
@@ -603,7 +608,10 @@ fn module_check(status: &Result<AgentStatus, HostError>) -> AgentModuleCheck {
             account: account_label.clone(),
             plan: plan.clone(),
         },
-        AuthStatus::SignedOut { .. } => AgentModuleCheck::SignedOut { version },
+        AuthStatus::SignedOut { reason, .. } => AgentModuleCheck::SignedOut {
+            version,
+            reason: reason.clone(),
+        },
         _ => AgentModuleCheck::SignInUnknown { version },
     }
 }

@@ -278,8 +278,10 @@ What the client does:
   session whose agent doesn't report it while reopening.
 - **Steering** sends `_session/steering` with the adapter's `steering_meta`; **cancel** sends
   `session/cancel`; **close** sends `session/close` and, by default, stops the agent.
-- **Errors** become structured `AgentError`s: `-32000` is `AuthRequired` (sign-in wording alone isn't,
-  since an MCP server's error can carry it too), quota wording is `QuotaExceeded`, an error naming one of the session's MCP servers while opening is
+- **Errors** become structured `AgentError`s: `-32000` is `AuthRequired` unless it names one of the
+  session's MCP servers or passes on the MCP SDK's own error (sign-in wording alone isn't, since an
+  MCP server's error can carry it too; see [Signing in](signing-in.md#sign-in-errors)), quota
+  wording is `QuotaExceeded`, an error naming one of the session's MCP servers while opening is
   `McpServerFailed` with `blocks_session`, an open the agent doesn't answer within
   `ClientOptions::open_timeout` is `McpServersStalled` with the session's servers it hadn't reported
   ready or failed, Bruk's own aside (a plain `Timeout` when every server had reported), and an agent

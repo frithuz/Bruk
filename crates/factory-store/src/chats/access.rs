@@ -31,6 +31,9 @@ pub enum ChatLock {
     NeedsSignIn {
         provider: AgentProviderId,
         reason: SignInNeeded,
+        /// Why it needs signing in, when its module said more than that it isn't signed in (a
+        /// Claude sign-in missing a setting, say), as its page says it.
+        why: Option<String>,
     },
 }
 
@@ -135,7 +138,9 @@ impl ChatLock {
             Self::Frozen(FrozenChat::ModelGone { provider, model }) => {
                 format!("{} no longer offers the model {model}", provider.label())
             }
-            Self::NeedsSignIn { provider, reason } => {
+            Self::NeedsSignIn {
+                provider, reason, ..
+            } => {
                 let name = provider.label();
                 match reason {
                     SignInNeeded::SignedOut => format!("{name} isn't signed in"),
@@ -147,11 +152,34 @@ impl ChatLock {
         }
     }
 
+    /// Why the agent needs signing in, when its module said: as its page says it, for the banners.
+    fn why(&self) -> Option<&str> {
+        match self {
+            Self::NeedsSignIn {
+                reason: SignInNeeded::SignedOut,
+                why: Some(why),
+                ..
+            } => Some(why.trim()).filter(|why| !why.is_empty()),
+            _ => None,
+        }
+    }
+
+    /// What can't be reached, and why when the agent's module says, as the banners say it:
+    /// `"Claude isn't signed in. Claude signs in with Amazon Bedrock, but its AWS region isn't
+    /// set: …"`, with no full stop at the end, for what to do to follow.
+    pub(crate) fn explained_cause(&self) -> String {
+        let cause = self.cause();
+        match self.why() {
+            Some(why) => format!("{cause}. {}", why.trim_end_matches('.')),
+            None => cause,
+        }
+    }
+
     /// Why the chat can't be sent to and what gives it back, as its banner and the status line
     /// say it: `"Claude isn't signed in. Sign in on its page in Settings › Providers to keep
-    /// chatting."`
+    /// chatting."`, with why it needs signing in between when its module says.
     pub fn message(&self) -> String {
-        let cause = self.cause();
+        let cause = self.explained_cause();
         match self {
             Self::Frozen(FrozenChat::NotAdded(_)) => {
                 format!("{cause}, so this chat is frozen. Add it to keep chatting, or start fresh.")
@@ -181,7 +209,7 @@ impl ChatLock {
 
     /// Why a new chat with this agent and model can't start, as the status line says it.
     fn new_chat_message(&self) -> String {
-        let cause = self.cause();
+        let cause = self.explained_cause();
         match self {
             // The model may have been picked for another agent before this one took over.
             Self::Frozen(FrozenChat::ModelGone { provider, model }) => format!(
@@ -212,9 +240,9 @@ impl ChatLock {
                 Some(ChatLockAction::OpenModules)
             }
             Self::Frozen(FrozenChat::ModelGone { .. }) => None,
-            Self::NeedsSignIn { provider, reason } => {
-                Some(ChatLockAction::OpenAgentPage(provider.clone(), *reason))
-            }
+            Self::NeedsSignIn {
+                provider, reason, ..
+            } => Some(ChatLockAction::OpenAgentPage(provider.clone(), *reason)),
         }
     }
 
@@ -278,6 +306,14 @@ impl Core {
             .and_then(SignInNeeded::from_check)
     }
 
+    /// Why `provider` needs signing in, as its last check found, when its module said.
+    pub(crate) fn sign_in_reason(&self, provider: &AgentProviderId) -> Option<String> {
+        match self.preferences.agent_modules.last_check(provider.as_str()) {
+            Some(AgentModuleCheck::SignedOut { reason, .. }) => reason.clone(),
+            _ => None,
+        }
+    }
+
     /// [`Core::chat_lock`], or [`Core::step_lock`] without `with_findings`.
     fn agent_lock(
         &self,
@@ -308,6 +344,7 @@ impl Core {
             return Some(ChatLock::NeedsSignIn {
                 provider: provider.clone(),
                 reason,
+                why: self.sign_in_reason(provider),
             });
         }
         let model = model.map(str::trim).filter(|model| !model.is_empty())?;
@@ -466,7 +503,10 @@ mod tests {
         let version = || "1.2.0".to_owned();
         let found = |check: AgentModuleCheck| SignInNeeded::from_check(&check);
         assert_eq!(
-            found(AgentModuleCheck::SignedOut { version: version() }),
+            found(AgentModuleCheck::SignedOut {
+                version: version(),
+                reason: None,
+            }),
             Some(SignInNeeded::SignedOut)
         );
         assert_eq!(
@@ -510,6 +550,7 @@ mod tests {
         let signed_out = ChatLock::NeedsSignIn {
             provider: claude(),
             reason: SignInNeeded::SignedOut,
+            why: None,
         };
         assert_eq!(signed_out.label(), "Needs sign-in");
         assert_eq!(
@@ -523,6 +564,7 @@ mod tests {
         let not_installed = ChatLock::NeedsSignIn {
             provider: claude(),
             reason: SignInNeeded::NotInstalled,
+            why: None,
         };
         assert_eq!(
             not_installed.message(),
@@ -533,6 +575,23 @@ mod tests {
             not_installed.new_chat_message(),
             "Claude isn't installed. Install it on its page in Settings \u{203a} Providers to chat with it."
         );
+
+        // A sign-in that can't work says why, as the agent's page does.
+        let broken = ChatLock::NeedsSignIn {
+            provider: claude(),
+            reason: SignInNeeded::SignedOut,
+            why: Some("Claude signs in with Amazon Bedrock, but its AWS region isn't set: set it under Amazon Bedrock on Claude's settings page.".to_owned()),
+        };
+        assert_eq!(
+            broken.message(),
+            "Claude isn't signed in. Claude signs in with Amazon Bedrock, but its AWS region isn't set: set it under Amazon Bedrock on Claude's settings page. Sign in on its page in Settings \u{203a} Providers to keep chatting."
+        );
+        assert_eq!(
+            broken.new_chat_message(),
+            "Claude isn't signed in. Claude signs in with Amazon Bedrock, but its AWS region isn't set: set it under Amazon Bedrock on Claude's settings page. Sign in on its page in Settings \u{203a} Providers to chat with it."
+        );
+        // The short cause, for the status line and a run's summary, leaves it out.
+        assert_eq!(broken.cause(), "Claude isn't signed in");
 
         let module_off = ChatLock::Frozen(FrozenChat::ModuleOff {
             provider: claude(),

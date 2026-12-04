@@ -688,11 +688,18 @@ fn account_card(
         AuthStatus::Unknown { reason, methods } => {
             let mut card = card.child(muted_row(reason));
             // It may still be signed in (Antigravity can't say), so signing out stays on offer
-            // beside signing in.
+            // beside signing in, saying who else it signs out.
             if capabilities.supports_sign_out && status.install.usable_version().is_some() {
+                let warning = if capabilities.machine_wide_login {
+                    format!(
+                        "Other apps on this Mac that run the same {name} server share its login, so signing out here signs them out too."
+                    )
+                } else {
+                    format!("Bruk\u{2019}s {name} will need to sign in again before it can run.")
+                };
                 card = card.child(card_divider()).child(sign_out_control(
                     provider,
-                    format!("Bruk\u{2019}s {name} will need to sign in again before it can run."),
+                    warning,
                     page.signing_out,
                     ui,
                 ));

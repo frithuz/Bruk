@@ -127,6 +127,8 @@ pub struct FakeTurnEnd {
     pub meta: Option<Value>,
     /// Answer `session/prompt` with this JSON-RPC error (code and message) instead.
     pub error: Option<(i32, String)>,
+    /// The error's `data`, when there is one.
+    pub error_data: Option<Value>,
     /// Dollars added to the session's running cost after the answer, with the context window's
     /// use and size, reported in a `usage_update` that follows the answer.
     pub cost_after_answer: Option<(f64, u64, u64)>,
@@ -139,6 +141,7 @@ impl FakeTurnEnd {
             usage: None,
             meta: None,
             error: None,
+            error_data: None,
             cost_after_answer: None,
         }
     }
@@ -175,6 +178,13 @@ impl FakeTurnEnd {
         self
     }
 
+    /// The `data` of the error a [`FakeTurnEnd::failing`] turn answers with.
+    #[must_use]
+    pub fn with_error_data(mut self, data: Value) -> Self {
+        self.error_data = Some(data);
+        self
+    }
+
     /// Adds `amount` dollars to the session's running cost only after answering, and reports the
     /// new total in a `usage_update` that follows the answer.
     #[must_use]
@@ -206,6 +216,9 @@ struct Config {
     hanging_mcp_server: Option<String>,
     ready_mcp_servers: Vec<String>,
     open_delay: Option<Duration>,
+    open_error: Option<(i32, String, Option<Value>)>,
+    stderr_on_open: Vec<String>,
+    hang_opens: bool,
     terminal_login: Option<TerminalLogin>,
     stderr_on_start: Vec<String>,
     refused_options: Vec<String>,
@@ -327,6 +340,9 @@ impl FakeAcpAgent {
                     hanging_mcp_server: None,
                     ready_mcp_servers: Vec::new(),
                     open_delay: None,
+                    open_error: None,
+                    stderr_on_open: Vec::new(),
+                    hang_opens: false,
                     terminal_login: None,
                     stderr_on_start: Vec::new(),
                     refused_options: Vec::new(),
@@ -464,6 +480,26 @@ impl FakeAcpAgent {
     #[must_use]
     pub fn with_stderr_on_start(self, line: impl Into<String>) -> Self {
         self.configure(|config| config.stderr_on_start.push(line.into()))
+    }
+
+    /// `session/new` fails with this JSON-RPC error (and `data`, when there is one), as an agent
+    /// that refuses to start a session for a reason of its own does.
+    #[must_use]
+    pub fn failing_opens(self, code: i32, message: impl Into<String>, data: Option<Value>) -> Self {
+        self.configure(|config| config.open_error = Some((code, message.into(), data)))
+    }
+
+    /// Lines the agent prints on stderr when it gets `session/new`, before it answers.
+    #[must_use]
+    pub fn with_stderr_on_open(self, line: impl Into<String>) -> Self {
+        self.configure(|config| config.stderr_on_open.push(line.into()))
+    }
+
+    /// `session/new` never answers, as an agent waiting for someone to finish a sign-in in the
+    /// browser.
+    #[must_use]
+    pub fn with_hanging_opens(self) -> Self {
+        self.configure(|config| config.hang_opens = true)
     }
 
     /// Starts the stdio MCP servers a session is opened with, as a real agent does: each entry of
@@ -996,9 +1032,16 @@ impl Proc {
     }
 
     fn fail(&self, id: &Value, code: i32, message: &str) {
-        self.out.json(&json!({
-            "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message }
-        }));
+        self.fail_with(id, code, message, None);
+    }
+
+    fn fail_with(&self, id: &Value, code: i32, message: &str, data: Option<Value>) {
+        let mut error = json!({ "code": code, "message": message });
+        if let Some(data) = data {
+            error["data"] = data;
+        }
+        self.out
+            .json(&json!({ "jsonrpc": "2.0", "id": id, "error": error }));
     }
 
     fn notify(&self, method: &str, params: Value) {
@@ -1208,6 +1251,7 @@ impl Proc {
             .unwrap_or(AuthBehavior::Immediate);
         let process = self.clone();
         let id = id.clone();
+        let method_id = method_id.to_owned();
         thread::spawn(move || match behavior {
             AuthBehavior::Immediate => {
                 process.agent.set_signed_in(true);
@@ -1278,7 +1322,13 @@ impl Proc {
                     process.respond(&id, json!({}));
                     process.push_status();
                 } else {
-                    process.fail(&id, -32603, "Sign-in did not complete");
+                    // As codex-acp 2.13.0 answers it.
+                    process.fail_with(
+                        &id,
+                        -32000,
+                        "Authentication required: Sign-in did not complete",
+                        Some(json!({ "methodId": method_id })),
+                    );
                 }
             }
         });
@@ -1314,6 +1364,15 @@ impl Proc {
     fn new_session(&self, config: &Config, id: &Value, params: &Value) {
         if config.require_auth && !self.world().authenticated {
             return self.fail(id, -32000, "Authentication required");
+        }
+        for line in &config.stderr_on_open {
+            self.err.text(line);
+        }
+        if config.hang_opens {
+            return;
+        }
+        if let Some((code, message, data)) = &config.open_error {
+            return self.fail_with(id, *code, message, data.clone());
         }
         let servers = Self::server_names(params);
         if let Some(failing) = &config.failing_mcp_server
@@ -1557,7 +1616,7 @@ impl Proc {
                 }
             }
             match end.error {
-                Some((code, message)) => process.fail(&id, code, &message),
+                Some((code, message)) => process.fail_with(&id, code, &message, end.error_data),
                 None => {
                     let mut answer = json!({ "stopReason": end.stop_reason });
                     if let Some(usage) = end.usage {

@@ -1161,6 +1161,84 @@ fn claude_reporting_another_login_than_the_one_chosen_needs_signing_in_again() {
     );
 }
 
+/// A session Claude won't start, as claude-agent-acp 0.114.0 answers it.
+fn refusing_to_start(reason: &str, message: &str) -> FakeAcpAgent {
+    FakeAcpAgent::new().failing_opens(
+        -32000,
+        format!("Authentication required: {message}"),
+        Some(json!({ "startupFailureReason": reason })),
+    )
+}
+
+#[test]
+fn a_session_refused_for_its_organisation_fails_with_claudes_message_not_as_a_sign_in() {
+    for reason in ["org_pin_mismatch", "org_config_refused"] {
+        let f = Fixture::on(
+            "macos",
+            refusing_to_start(reason, "This Mac is pinned to the Acme organization."),
+        );
+        f.install(VERSION);
+        let opened = f.agent.open_session(
+            &f.ctx(),
+            f.request(SandboxMode::WorkspaceWrite),
+            Arc::new(RecordingSessionCallbacks::new()),
+            &CancelToken::new(),
+        );
+        match opened {
+            Err(AgentError::Other { message }) => {
+                assert_eq!(message, "This Mac is pinned to the Acme organization.");
+            }
+            Err(other) => panic!("{reason}: expected an error, got {other:?}"),
+            Ok(_) => panic!("{reason}: the session opened"),
+        }
+    }
+
+    // A gateway that wants signing in is a sign-in.
+    let f = Fixture::on(
+        "macos",
+        refusing_to_start("gateway_signin_required", "Sign in to your gateway."),
+    );
+    f.install(VERSION);
+    let opened = f.agent.open_session(
+        &f.ctx(),
+        f.request(SandboxMode::WorkspaceWrite),
+        Arc::new(RecordingSessionCallbacks::new()),
+        &CancelToken::new(),
+    );
+    assert!(
+        matches!(&opened, Err(AgentError::AuthRequired { .. })),
+        "{:?}",
+        opened.err()
+    );
+}
+
+#[test]
+fn cloud_credentials_that_fail_mid_turn_need_signing_in() {
+    // Claude ends the turn as claude-agent-acp 0.114.0 does when Bedrock or Vertex refuses the
+    // credentials: an internal error, not ACP's auth error.
+    let fake = FakeAcpAgent::new().on_prompt(|_| {
+        FakeTurnEnd::failing(
+            -32603,
+            "Internal error: Could not load credentials from any providers",
+        )
+        .with_error_data(json!({ "errorKind": "cloud_credential_error" }))
+    });
+    let f = Fixture::on("macos", fake);
+    f.install(VERSION);
+    let session = f.open(
+        f.request(SandboxMode::WorkspaceWrite),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    let failed = session.prompt(PromptRequest::text("go"), &CancelToken::new());
+    assert_eq!(
+        failed.err(),
+        Some(AgentError::AuthRequired {
+            message: "Could not load credentials from any providers".into()
+        })
+    );
+    session.close().unwrap();
+}
+
 #[test]
 fn network_requests_name_their_host() {
     let fake = FakeAcpAgent::new().on_prompt(|turn| {

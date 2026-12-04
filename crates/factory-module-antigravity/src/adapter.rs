@@ -1,11 +1,14 @@
 //! What Antigravity does differently from the protocol, for the shared ACP client.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::{
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    thread,
+};
 
 use factory_acp::{
     client::{
-        AcpAdapter, ConfigSetting, ConfigValue, ErrorContext, EventFilter, InputTokens, RpcError,
-        SessionOpen, default_config_settings, merge_json,
+        AcpAdapter, AcpConnection, ConfigSetting, ConfigValue, ErrorContext, EventFilter,
+        InputTokens, RpcError, SessionOpen, default_config_settings, merge_json,
     },
     instructions::{ANTIGRAVITY_FILES, RepoInstructions},
     sandbox::antigravity as sandbox,
@@ -47,24 +50,33 @@ impl McpFailure {
     }
 }
 
-/// Where a session's event filter leaves an MCP failure for the session to fail its turn with.
-/// Only a failure reported during a turn counts: a reopened session's replayed history can hold
-/// an old one.
+/// Where a session's event filter leaves what a turn's reply reported for the session to fail the
+/// turn with: an MCP server's failure, or the login it used no longer working. Only a report made
+/// during a turn counts: a reopened session's replayed history can hold an old one.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct McpFailures(Arc<Mutex<TurnFailures>>);
+pub(crate) struct TurnFailures(Arc<Mutex<TurnState>>);
 
 #[derive(Debug, Default)]
-struct TurnFailures {
+struct TurnState {
     in_turn: bool,
-    failure: Option<McpFailure>,
+    reported: TurnReport,
 }
 
-impl McpFailures {
-    /// Keeps `failure` for the turn running now. False outside a turn.
-    fn record(&self, failure: McpFailure) -> bool {
+/// What a turn's reply reported, besides its answer.
+#[derive(Debug, Default)]
+pub(crate) struct TurnReport {
+    /// An MCP server that failed to start.
+    pub mcp_failure: Option<McpFailure>,
+    /// The server's words for a login that no longer works.
+    pub lost_login: Option<String>,
+}
+
+impl TurnFailures {
+    /// Keeps what `report` notes for the turn running now. False outside a turn.
+    fn record(&self, report: impl FnOnce(&mut TurnReport)) -> bool {
         let mut state = lock(&self.0);
         if state.in_turn {
-            state.failure = Some(failure);
+            report(&mut state.reported);
         }
         state.in_turn
     }
@@ -72,28 +84,69 @@ impl McpFailures {
     pub(crate) fn start_turn(&self) {
         let mut state = lock(&self.0);
         state.in_turn = true;
-        state.failure = None;
+        state.reported = TurnReport::default();
     }
 
-    /// The failure the turn reported, if any.
-    pub(crate) fn end_turn(&self) -> Option<McpFailure> {
+    /// What the turn reported.
+    pub(crate) fn end_turn(&self) -> TurnReport {
         let mut state = lock(&self.0);
         state.in_turn = false;
-        state.failure.take()
+        std::mem::take(&mut state.reported)
+    }
+}
+
+/// Watches a session's server for the Google sign-in it starts by itself when it can't refresh
+/// its login ([`sign_in::SIGN_IN_PROMPT`] on stderr). The server is given no browser to open
+/// ([`sign_in::NO_BROWSER`]), but it would wait up to 300 s for one, so the server is stopped at
+/// once and the session finds the login gone. A server for a sign-in or a status check has no
+/// connection attached, so its own prompt stops nothing.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SignInPrompts(Arc<Mutex<PromptWatch>>);
+
+#[derive(Debug, Default)]
+struct PromptWatch {
+    connection: Option<Weak<AcpConnection>>,
+    seen: bool,
+}
+
+impl SignInPrompts {
+    /// Stops `connection`'s server should it start a sign-in.
+    pub(crate) fn attach(&self, connection: &Arc<AcpConnection>) {
+        lock(&self.0).connection = Some(Arc::downgrade(connection));
+    }
+
+    /// Whether the server started a sign-in.
+    pub(crate) fn seen(&self) -> bool {
+        lock(&self.0).seen
+    }
+
+    /// The server started a sign-in: stop it, on a thread of its own, since this runs on the
+    /// thread that reads its output.
+    fn note(&self) {
+        let connection = {
+            let mut watch = lock(&self.0);
+            watch.seen = true;
+            watch.connection.as_ref().and_then(Weak::upgrade)
+        };
+        if let Some(connection) = connection {
+            thread::spawn(move || connection.shutdown());
+        }
     }
 }
 
 /// Antigravity's quirks.
 pub(crate) struct AntigravityAdapter {
-    failures: McpFailures,
+    failures: TurnFailures,
+    prompts: SignInPrompts,
     /// The last stderr line was a Python warning, whose source line comes next.
     after_warning: Mutex<bool>,
 }
 
 impl AntigravityAdapter {
-    pub(crate) fn new(failures: McpFailures) -> Self {
+    pub(crate) fn new(failures: TurnFailures, prompts: SignInPrompts) -> Self {
         Self {
             failures,
+            prompts,
             after_warning: Mutex::new(false),
         }
     }
@@ -106,7 +159,11 @@ impl AcpAdapter for AntigravityAdapter {
 
     // Python prints every `SyntaxWarning` at start-up as two lines: `<file>:<line>: SyntaxWarning:
     // <message>`, then the source line, indented. Neither is worth logging.
+    // It also prints the Google sign-in it starts by itself there.
     fn stray_line_level(&self, line: &str, from_stderr: bool) -> Option<LogLevel> {
+        if from_stderr && sign_in::starts_sign_in(line) {
+            self.prompts.note();
+        }
         let mut after_warning = lock(&self.after_warning);
         if from_stderr && line.contains("SyntaxWarning") {
             *after_warning = true;
@@ -193,7 +250,7 @@ impl AcpAdapter for AntigravityAdapter {
     }
 
     fn event_filter(&self, request: &SessionStartRequest) -> Option<Box<dyn EventFilter>> {
-        Some(Box::new(McpLoadFailures {
+        Some(Box::new(ReplyReports {
             servers: request
                 .mcp_servers
                 .iter()
@@ -210,7 +267,8 @@ impl AcpAdapter for AntigravityAdapter {
         InputTokens::ExcludesCached
     }
 
-    // The SDK's own wording, should it ever come as an error rather than in the reply.
+    // The SDK's own wording for an MCP server that failed, should it ever come as an error rather
+    // than in the reply; then the server's `-32000`s that signing in doesn't fix.
     fn classify_error(&self, error: &RpcError, context: &ErrorContext<'_>) -> Option<AgentError> {
         let detail = error.detail();
         let mut text = detail.clone();
@@ -218,15 +276,16 @@ impl AcpAdapter for AntigravityAdapter {
             text.push(' ');
             text.push_str(&data.to_string());
         }
-        let server =
-            failed_server(&text).and_then(|name| session_server(name, context.mcp_servers))?;
-        Some(
-            McpFailure {
-                server_name: server,
-                message: detail,
-            }
-            .into_error(),
-        )
+        match failed_server(&text).and_then(|name| session_server(name, context.mcp_servers)) {
+            Some(server) => Some(
+                McpFailure {
+                    server_name: server,
+                    message: detail,
+                }
+                .into_error(),
+            ),
+            None => sign_in::classify_error(error, context),
+        }
     }
 
     fn sign_in_output_events(&self, _method_id: &str, line: &str, _: bool) -> Vec<AuthEvent> {
@@ -264,17 +323,21 @@ fn session_server(name: &str, servers: &[String]) -> Option<String> {
         .cloned()
 }
 
-/// One MCP server that fails to start fails every prompt of the session. The server says so in
-/// the reply, as a message of its own (`The MCP server '<name>' failed to initialize: ... Fix the
-/// MCP server, or remove it ...`), and ends the turn as if it had worked. The message becomes
-/// the server's status instead, and is left for the session to fail the turn with. Outside a
-/// turn (a reopened session's replayed history), it stays a message.
-struct McpLoadFailures {
+/// What the server reports in the reply and ends the turn as if it had worked, left for the session
+/// to fail the turn with. Outside a turn (a reopened session's replayed history), it stays a
+/// message.
+///
+/// - One MCP server that fails to start fails every prompt of the session. The server says so as
+///   a message of its own (`The MCP server '<name>' failed to initialize: ... Fix the MCP server,
+///   or remove it ...`), which becomes the server's status instead.
+/// - A login revoked mid-session fails the turn's model calls, which the server reports as a
+///   message of its own ([`sign_in::reply_reports_lost_login`]). It stays in the reply.
+struct ReplyReports {
     servers: Vec<String>,
-    failures: McpFailures,
+    failures: TurnFailures,
 }
 
-impl EventFilter for McpLoadFailures {
+impl EventFilter for ReplyReports {
     fn filter(&mut self, update: &Value, events: Vec<AgentEvent>) -> Vec<AgentEvent> {
         if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
             return events;
@@ -286,6 +349,12 @@ impl EventFilter for McpLoadFailures {
         else {
             return events;
         };
+        if sign_in::reply_reports_lost_login(text) {
+            let message = text.trim().to_owned();
+            self.failures
+                .record(|report| report.lost_login = Some(message));
+            return events;
+        }
         let Some(server) = failed_server(text).and_then(|name| session_server(name, &self.servers))
         else {
             return events;
@@ -295,7 +364,10 @@ impl EventFilter for McpLoadFailures {
             server_name: server.clone(),
             message: message.clone(),
         };
-        if !self.failures.record(failure) {
+        if !self
+            .failures
+            .record(|report| report.mcp_failure = Some(failure))
+        {
             return events;
         }
         events
@@ -347,7 +419,7 @@ mod tests {
 
     #[test]
     fn python_warnings_and_their_source_lines_are_left_out_of_the_log() {
-        let adapter = AntigravityAdapter::new(McpFailures::default());
+        let adapter = AntigravityAdapter::new(TurnFailures::default(), SignInPrompts::default());
         assert_eq!(
             adapter.stray_line_level(
                 "/tmp/agy_acp_server.par/x.py:12: SyntaxWarning: invalid escape sequence '\\d'",

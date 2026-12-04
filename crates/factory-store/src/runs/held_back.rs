@@ -61,7 +61,8 @@ impl WorkflowHold {
     }
 
     /// Why the workflow can't run and what lets it: `"Step 'Review' can't run: Claude isn't signed
-    /// in. Sign in on its page in Settings › Providers to run this workflow."`
+    /// in. Sign in on its page in Settings › Providers to run this workflow."`, with why it needs
+    /// signing in between when its module says.
     pub fn message(&self) -> String {
         let fix = match &self.lock {
             ChatLock::Frozen(FrozenChat::NotAdded(_)) => "Add it to run this workflow.",
@@ -84,7 +85,11 @@ impl WorkflowHold {
                 SignInNeeded::Installing => "This workflow can run once it's installed.",
             },
         };
-        format!("Step '{}' can't run: {}. {fix}", self.step, self.cause())
+        format!(
+            "Step '{}' can't run: {}. {fix}",
+            self.step,
+            self.lock.explained_cause()
+        )
     }
 
     /// Why a run of the workflow wasn't started, as the status line says it: `"'Fix issue' is

@@ -34,6 +34,10 @@ signing out does:
 - `linked_login`: the login is the user's own, linked into the agent's private folder (Codex's
   `~/.codex/auth.json`). Signing out here only removes the link and leaves them signed in.
 
+An agent whose login is always kept machine-wide also sets `AgentCapabilities::machine_wide_login`
+(since API 0.3), so Sign Out warns that it signs the other apps out too while the status is
+`Unknown`, which has no `shared_machine_wide` to say it.
+
 Say `AuthStatus::SignedIn` only when something proves the login. When nothing can (the agent has
 no `auth/status` and keeps its login where others can sign it out), say `AuthStatus::Unknown`
 with a reason and the methods: the page shows "Sign-in unknown", offers signing in again, and keeps
@@ -59,12 +63,20 @@ A session that won't open, or a turn that fails, with `AgentError::AuthRequired`
 run at that step as needing sign-in (Retry Step runs the step again once the agent is signed in), or
 locks its chat as needing sign-in, and Bruk checks the agent again at once, counting it as signed
 out until the check answers, so its other chats, runs and held-back workflows follow straight away.
-So return `AuthRequired` only when the agent really isn't signed in: ACP's authentication error
-(`-32000`), which `factory_acp`'s client turns into it, or what the module itself knows means it (a
-cloud sign-in missing a setting, say). Never decide it from an error's wording: an MCP server's
+So return `AuthRequired` only when signing in would help: ACP's authentication error (`-32000`),
+which `factory_acp`'s client turns into it, or what the module itself knows means it (a cloud
+sign-in missing a setting, say). Never decide it from an error's wording alone: an MCP server's
 error the agent passes on can say "not logged in" or "please sign in" too, and `factory_acp`
-doesn't. An adapter that knows its agent's own sign-in errors can classify them in
-`AcpAdapter::classify_error`.
+doesn't. Nor is every `-32000` the agent's: the MCP TypeScript SDK uses it for a closed
+connection, so the client takes a `-32000` that names one of the session's MCP servers (or passes
+on the SDK's own `MCP error`) as that server's failure.
+
+`-32000` is only the general sign. Agents send it for things signing in won't fix, and report some
+sign-outs another way, so each module corrects it in `AcpAdapter::classify_error`, both ways: with
+the fields its agent sends where it sends any (Claude's `data.startupFailureReason` and
+`data.errorKind`, Antigravity's `data.reason`), and otherwise by matching the agent's exact text,
+with a test that names the adapter version it was checked against. Return an error signing in won't
+fix as `AgentError::Other` with the agent's own message, so the step or reply fails saying why.
 
 ## Signing in over ACP
 
@@ -98,7 +110,8 @@ no methods without it) and `with_elicitation_url` (Codex's device code).
 | | Claude (`sign_in::claude`) | Codex (`sign_in::codex`) | Antigravity (`sign_in::antigravity`) |
 |---|---|---|---|
 | `methods` offers | the subscription and Console logins that have a terminal command, then Bruk's own (`own_methods`): an Anthropic API key, which the module keeps in the Keychain, Amazon Bedrock and Google Vertex AI | the user's own login when there's one to link (`USER_LOGIN`), then the device code, the browser and an API key | Google login, Gemini Enterprise and Agent Platform; not the API key |
-| Signing in | `sign_in_options`: the command's URLs are only shown; Bruk's own methods start the adapter with the key or the cloud settings instead | `prepare_private_sign_in` first, `sign_in_status` while the browser login waits, `sign_in_options` (the key in `_meta`); the adapter's `sign_in_output_events` and `classify_error` (port 1455 taken) come from here | the client's default: the URL on stderr is opened by Bruk |
+| Signing in | `sign_in_options`: the command's URLs are only shown; Bruk's own methods start the adapter with the key or the cloud settings instead | `prepare_private_sign_in` first, `sign_in_status` while the browser login waits, `sign_in_options` (the key in `_meta`); the adapter's `sign_in_output_events` come from here | the client's default: the URL on stderr is opened by Bruk |
+| `classify_error` | a session refused for its organization (`org_pin_mismatch`, `org_config_refused`) isn't a sign-in; cloud credentials that fail (`cloud_credential_error`) are | a sign-in that didn't complete (`-32000` from `authenticate`) is a failed sign-in, and port 1455 taken says so; a session codex-acp logged out of (`LOGGED_OUT`) is a sign-out | only `logged_out`, `onboarding_failed` and no method chosen (`NO_METHOD`) are sign-outs. A session's server gets `NO_BROWSER`, and `starts_sign_in` and `reply_reports_lost_login` find the sign-in it starts by itself and a login lost mid-turn |
 | `auth_status` | Bruk's own login | `linked_login` for a linked login | `shared_machine_wide`; the server has no `auth/status`, so its module says signed out when its `settings.json` names no method (`auth.type`, which both the server and the module write after signing in), signed in when it names one and a turn has worked since launch or the last sign-in, and unknown before that, and forgets the method when a session finds the login gone (`-32000`) |
 | Signing out | `logout` | `sign_out`: the user's own login is only removed from the private home, never `logout` (it revokes the user's tokens with OpenAI), even after a token refresh replaced the link with a file; Bruk's own gets `logout` | `logout` |
 

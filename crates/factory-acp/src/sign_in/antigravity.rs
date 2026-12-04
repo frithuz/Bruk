@@ -12,10 +12,23 @@
 //!   whatever `GEMINI_HOME` says: it is shared machine-wide with every app that runs this server,
 //!   so the status says so ([`auth_status`]).
 //! - `gemini-api-key` is left out until it's known how the key reaches the server.
+//! - **Sign-in errors** ([`classify_error`], checked against 1.5.2): the server answers `-32000`
+//!   for every failure to authenticate, with what went wrong in `data.reason`, and for settings
+//!   problems with only a message. Only a login that's gone (`logged_out`), onboarding that failed
+//!   (`onboarding_failed`) and no sign-in method chosen ([`NO_METHOD`]) are fixed by signing in;
+//!   a Gemini Enterprise licence failure (`ge_license_failed`, a network failure included) or a
+//!   settings problem isn't.
+//! - **A login it can't refresh**: opening a session (or a turn) with an expired or revoked
+//!   refresh token starts a Google sign-in by itself, opening the browser with Python's
+//!   `webbrowser` and waiting up to 300 s, and prints [`SIGN_IN_PROMPT`] on stderr. A session's
+//!   server gets [`NO_BROWSER`], which `webbrowser` runs instead of a browser, so the module
+//!   only has to notice the prompt ([`starts_sign_in`]). A login revoked mid-session ends the
+//!   turn normally instead, saying so in the reply ([`reply_reports_lost_login`]).
 
-use factory_module_api::agent::{AuthEvent, AuthMethod, AuthMethodKind, AuthStatus};
+use factory_module_api::agent::{AgentError, AuthEvent, AuthMethod, AuthMethodKind, AuthStatus};
+use serde_json::Value;
 
-use crate::client::{AcpAuthStatus, AgentInfo, UrlOpening, url_events};
+use crate::client::{AcpAuthStatus, AgentInfo, ErrorContext, RpcError, UrlOpening, url_events};
 
 /// Google login: the URL is printed on stderr for Bruk to open.
 pub const GOOGLE_LOGIN: &str = "oauth-personal";
@@ -55,6 +68,92 @@ pub fn auth_status(status: &AcpAuthStatus, methods: Vec<AuthMethod>) -> AuthStat
     super::stored(status.to_auth_status(methods), true, false)
 }
 
+/// The `data.reason`s of a `-32000` that signing in fixes: the login was cleared
+/// (`logged_out`), or onboarding after the Google login failed (`onboarding_failed`, which
+/// clears it). Every other reason (`ge_license_failed` and the other Gemini Enterprise ones)
+/// isn't fixed by signing in.
+pub const SIGN_IN_REASONS: &[&str] = &["logged_out", "onboarding_failed"];
+
+/// How antigravity-acp 1.5.2's message for a `-32000` without a reason begins when no sign-in
+/// method is chosen, which signing in fixes. Its other messages without a reason are settings
+/// problems (`settings.json` that can't be read, an unknown or unusable `auth.type`, a gateway
+/// that can't be used), which signing in doesn't fix.
+pub const NO_METHOD: &str = "No authentication method selected.";
+
+/// ACP's own wording for `-32000`, with nothing of the server's added.
+const BARE_AUTH_REQUIRED: &str = "Authentication required";
+
+/// What the server prints on stderr when it starts a Google sign-in (antigravity-acp 1.5.2), in
+/// `authenticate` or by itself, with a login it can't refresh, while opening a session or during
+/// a turn.
+pub const SIGN_IN_PROMPT: &str = "Open the following link to authenticate the ACP server:";
+
+/// The variable a session's server gets so that the sign-in it may start by itself never opens a
+/// browser: Python's `webbrowser`, which it opens the page with, runs `BROWSER` instead, and
+/// `true` does nothing.
+pub const NO_BROWSER: (&str, &str) = ("BROWSER", "/usr/bin/true");
+
+/// How antigravity-acp 1.5.2 words a turn's failure in the reply when it isn't an API error it can
+/// read (`Agent execution error: …`).
+const EXECUTION_ERROR: &str = "Agent execution error:";
+
+/// What a turn's reply says when the login it used was revoked mid-session (antigravity-acp
+/// 1.5.2): its model proxy's answer when it can't get a token, or Google's 401, as the server
+/// words them.
+pub const LOST_LOGIN_REPLIES: &[&str] = &[
+    "Failed to acquire OAuth token",
+    "Request had invalid authentication credentials.",
+];
+
+/// Whether a line the server printed on stderr is the start of a Google sign-in
+/// ([`SIGN_IN_PROMPT`]).
+pub fn starts_sign_in(line: &str) -> bool {
+    line.contains(SIGN_IN_PROMPT)
+}
+
+/// Whether a message in a turn's reply is the server saying that the login the turn used no longer
+/// works ([`LOST_LOGIN_REPLIES`]): the whole message, as the server words a turn's failure, not
+/// the model quoting it.
+pub fn reply_reports_lost_login(text: &str) -> bool {
+    let text = text.trim_start();
+    match text.strip_prefix(EXECUTION_ERROR) {
+        Some(raw) => LOST_LOGIN_REPLIES.iter().any(|reply| raw.contains(reply)),
+        None => LOST_LOGIN_REPLIES
+            .iter()
+            .any(|reply| text.starts_with(reply)),
+    }
+}
+
+/// Corrects what Bruk makes of the server's `-32000`, for
+/// [`AcpAdapter::classify_error`](crate::client::AcpAdapter::classify_error): only
+/// [`SIGN_IN_REASONS`] and no sign-in method chosen ([`NO_METHOD`]) mean it isn't signed in.
+/// The rest fail as errors, with the server's message. `None` leaves the error to the usual
+/// rules.
+pub fn classify_error(error: &RpcError, _context: &ErrorContext<'_>) -> Option<AgentError> {
+    if error.code != RpcError::AUTH_REQUIRED {
+        return None;
+    }
+    let data = error.data.as_ref();
+    let field = |key: &str| data.and_then(|data| data.get(key)).and_then(Value::as_str);
+    let signed_out = match (field("reason"), field("message")) {
+        (Some(reason), _) => SIGN_IN_REASONS.contains(&reason),
+        (None, Some(message)) => message.trim_start().starts_with(NO_METHOD),
+        // ACP's bare wording is the general sign of a sign-out; a message of the server's own
+        // without data is a settings problem's (a missing `GEMINI_API_KEY`).
+        (None, None) => {
+            let message = error.message.trim();
+            message == BARE_AUTH_REQUIRED || message.starts_with(NO_METHOD)
+        }
+    };
+    if signed_out {
+        return None;
+    }
+    let message = field("message")
+        .filter(|message| !message.trim().is_empty())
+        .unwrap_or(&error.message);
+    Some(AgentError::other(message.trim()))
+}
+
 #[cfg(test)]
 mod tests {
     use factory_module_api::agent::AuthEvent;
@@ -79,6 +178,102 @@ mod tests {
         assert_eq!(ids, [GOOGLE_LOGIN, ENTERPRISE_LOGIN, AGENT_PLATFORM]);
         assert_eq!(methods[0].kind, AuthMethodKind::BrowserOAuth);
         assert_eq!(methods[1].kind, AuthMethodKind::EnterpriseOAuth);
+    }
+
+    fn context() -> ErrorContext<'static> {
+        ErrorContext {
+            method: "session/new",
+            mcp_servers: &[],
+            opening: true,
+        }
+    }
+
+    #[test]
+    fn only_a_login_thats_gone_counts_as_signed_out() {
+        // How antigravity-acp 1.5.2 answers a session it can't start for want of a login.
+        let reason = |reason: &str, message: &str| {
+            RpcError::new(RpcError::AUTH_REQUIRED, message).with_data(json!({ "reason": reason }))
+        };
+        for signed_out in [
+            reason(
+                "logged_out",
+                "Logged out. Sign in again to continue; the previous session's credentials were cleared.",
+            ),
+            reason("onboarding_failed", "Onboarding failed: ineligible account"),
+            RpcError::new(RpcError::AUTH_REQUIRED, "Authentication required").with_data(json!({
+                "message": "No authentication method selected. Either call the `authenticate` method (supports oauth-personal, gemini-api-key, agent-platform), or set `auth.type` in settings.json."
+            })),
+        ] {
+            assert_eq!(classify_error(&signed_out, &context()), None, "{signed_out}");
+        }
+
+        // Signing in again doesn't fix a licence that can't be had, or the network.
+        let licence = reason(
+            "ge_license_failed",
+            "Gemini Enterprise license resolution failed to reach the backend: timed out",
+        );
+        assert_eq!(
+            classify_error(&licence, &context()),
+            Some(AgentError::other(
+                "Gemini Enterprise license resolution failed to reach the backend: timed out"
+            ))
+        );
+        // Nor a settings problem, which comes with only a message.
+        let settings = RpcError::new(RpcError::AUTH_REQUIRED, "Authentication required").with_data(
+            json!({ "message": "settings.json (/x/settings.json) could not be read, so no auth method was selected: bad JSON. Fix the file and start a new session." }),
+        );
+        assert_eq!(
+            classify_error(&settings, &context()),
+            Some(AgentError::other(
+                "settings.json (/x/settings.json) could not be read, so no auth method was selected: bad JSON. Fix the file and start a new session."
+            ))
+        );
+        let api_key = RpcError::new(
+            RpcError::AUTH_REQUIRED,
+            "auth.type is set to 'gemini-api-key' in settings.json (/x) but the GEMINI_API_KEY environment variable is not set.",
+        );
+        assert!(matches!(
+            classify_error(&api_key, &context()),
+            Some(AgentError::Other { .. })
+        ));
+        // A bare `-32000` is the general sign of a sign-out.
+        assert_eq!(
+            classify_error(
+                &RpcError::new(RpcError::AUTH_REQUIRED, "Authentication required"),
+                &context()
+            ),
+            None
+        );
+        // Other codes are left to the usual rules.
+        assert_eq!(
+            classify_error(&RpcError::new(RpcError::INTERNAL_ERROR, "boom"), &context()),
+            None
+        );
+    }
+
+    #[test]
+    fn the_sign_in_it_starts_and_a_login_lost_mid_turn_are_recognised() {
+        assert!(starts_sign_in(
+            "Open the following link to authenticate the ACP server: https://accounts.google.com/o/oauth2/v2/auth?x=1"
+        ));
+        assert!(!starts_sign_in("listening on stdio"));
+
+        // The proxy's answer, as the server words a failure it can't read, or the API message.
+        assert!(reply_reports_lost_login(
+            "Agent execution error: rpc error: code = Unknown desc = 500 Internal Server Error: Failed to acquire OAuth token"
+        ));
+        assert!(reply_reports_lost_login("Failed to acquire OAuth token"));
+        // Google's 401, as the server reads it out of the API error.
+        assert!(reply_reports_lost_login(
+            "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential."
+        ));
+        // The model quoting it, or another failure, isn't.
+        assert!(!reply_reports_lost_login(
+            "The log says \"Failed to acquire OAuth token\" when the proxy can't refresh."
+        ));
+        assert!(!reply_reports_lost_login(
+            "Agent execution error: model overloaded"
+        ));
     }
 
     #[test]

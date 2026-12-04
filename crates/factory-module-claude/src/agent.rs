@@ -281,7 +281,9 @@ fn own_signed_in(method_id: &str, credentials: &Credentials) -> AuthStatus {
 /// The status for one of Bruk's own sign-ins: signed in when Claude reports using it. When Claude
 /// reports that it isn't signed in, or another login than the one chosen, the sign-in doesn't work,
 /// so it needs signing in again; when Claude says nothing of its login, it is unknown. Either way
-/// it says what Claude reports, so it can be signed in again or out.
+/// it says what Claude reports, so it can be signed in again or out. The reason a sign-in that
+/// doesn't work gives is shown as why Claude isn't signed in, on its page and in the banners of
+/// the runs and chats waiting for it, beside what to do, so it says only what's wrong.
 fn own_status(
     method_id: &str,
     credentials: &Credentials,
@@ -292,12 +294,15 @@ fn own_status(
         return own_signed_in(method_id, credentials);
     }
     let reason = format!(
-        "Bruk signed Claude in with the {}, but Claude reports {}. Sign in again.",
+        "Bruk signed Claude in with the {}, but Claude reports {}.",
         method_label(method_id),
         describe(Some(reported))
     );
     if reported.state == AcpAuthState::Unknown {
-        AuthStatus::Unknown { reason, methods }
+        AuthStatus::Unknown {
+            reason: format!("{reason} Sign in again."),
+            methods,
+        }
     } else {
         AuthStatus::needs_sign_in(reason, methods)
     }

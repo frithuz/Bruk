@@ -297,6 +297,11 @@ pub enum AgentModuleCheck {
     },
     SignedOut {
         version: String,
+        /// Why it needs signing in, when the module says more than that it isn't signed in
+        /// (`"Claude signs in with Amazon Bedrock, but its AWS region isn't set: …"`), for the
+        /// banners of the runs and chats it holds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// Installed, but the module couldn't tell whether the agent is signed in.
     SignInUnknown {
@@ -324,7 +329,7 @@ impl AgentModuleCheck {
     /// The version the check found installed, when it says.
     pub fn version(&self) -> Option<&str> {
         match self {
-            Self::SignedOut { version }
+            Self::SignedOut { version, .. }
             | Self::SignInUnknown { version }
             | Self::Ready { version, .. } => Some(version),
             Self::NotInstalled
@@ -867,10 +872,33 @@ mod tests {
         assert!(prefs.agent_modules.record_check(
             "claude",
             AgentModuleCheck::SignedOut {
-                version: "1.2.0".to_owned()
+                version: "1.2.0".to_owned(),
+                reason: None,
             }
         ));
         assert!(!prefs.agent_modules.last_check("claude").unwrap().is_ready());
+
+        // Why it needs signing in is kept with it, and an earlier check without one still reads.
+        let lacking = AgentModuleCheck::SignedOut {
+            version: "1.2.0".to_owned(),
+            reason: Some(
+                "Claude signs in with Amazon Bedrock, but its AWS region isn't set.".to_owned(),
+            ),
+        };
+        assert!(prefs.agent_modules.record_check("claude", lacking.clone()));
+        let saved: AppPreferences =
+            serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
+        assert_eq!(saved.agent_modules.last_check("claude"), Some(&lacking));
+        assert_eq!(
+            serde_json::from_value::<AgentModuleCheck>(
+                serde_json::json!({ "state": "signed_out", "version": "1.2.0" })
+            )
+            .unwrap(),
+            AgentModuleCheck::SignedOut {
+                version: "1.2.0".to_owned(),
+                reason: None,
+            }
+        );
     }
 
     #[test]
@@ -896,7 +924,8 @@ mod tests {
         );
         assert_eq!(
             AgentModuleCheck::SignedOut {
-                version: "1.2.0".to_owned()
+                version: "1.2.0".to_owned(),
+                reason: None,
             }
             .list_subtitle(),
             "Not signed in"

@@ -3262,6 +3262,7 @@ mod tests {
                 "claude",
                 factory_config::AgentModuleCheck::SignedOut {
                     version: "2.0.0".to_owned(),
+                    reason: Some("Its AWS region isn't set.".to_owned()),
                 },
             );
             db.save_preferences(&prefs).unwrap();
@@ -3273,7 +3274,8 @@ mod tests {
         assert_eq!(
             loaded.agent_modules.last_check("claude"),
             Some(&factory_config::AgentModuleCheck::SignedOut {
-                version: "2.0.0".to_owned()
+                version: "2.0.0".to_owned(),
+                reason: Some("Its AWS region isn't set.".to_owned()),
             })
         );
     }

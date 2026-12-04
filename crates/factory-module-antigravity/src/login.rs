@@ -10,14 +10,17 @@
 //!   ([`LoginProof`]), and unknown before that ([`unproven`]), which holds nothing back. A server
 //!   that answers `auth/status` is believed instead.
 //! - **A session that finds the login gone** (its opening or a turn fails with ACP's auth error,
-//!   `-32000`) forgets the method and what proved the login, so the status says signed out and
-//!   sessions ask for a sign-in until there is one again, and its error says where to sign in
-//!   again ([`Login`]). An error that only reads like a sign-in one (an MCP server's, passed on)
-//!   forgets nothing.
+//!   `-32000`, for a reason signing in fixes; the server starts a Google sign-in by itself; or a
+//!   turn's reply says its model calls lost the login) forgets the method and what proved the
+//!   login, so the status says signed out and sessions ask for a sign-in until there is one again,
+//!   and its error says where to sign in again ([`Login`]). An error that only reads like a
+//!   sign-in one (an MCP server's, passed on) forgets nothing, and nor does one from a session
+//!   opened before a sign-in or sign-out since: the login it found gone may not be the one there
+//!   now.
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use factory_module_api::{
@@ -29,6 +32,9 @@ use crate::home::GeminiHome;
 
 /// Where people sign in again.
 pub(crate) const SIGN_IN_PLACE: &str = "Settings › Providers › Antigravity";
+
+/// What a session that found the server starting a Google sign-in by itself says the server did.
+pub(crate) const BROWSER_SIGN_IN: &str = "it couldn't refresh its login and started a Google sign-in in the browser, which Bruk doesn't let a session do";
 
 /// The status when `settings.json` names a method and no turn has proved the login yet: nothing
 /// says whether it still works, so it is unknown, with the methods for signing in again.
@@ -51,24 +57,45 @@ pub(crate) fn proven(method: String) -> AuthStatus {
 }
 
 /// Whether a turn has worked since Bruk launched or the agent was last signed in or out, which
-/// proves the login. Shared by the agent and its sessions, and kept in memory only: after a
-/// launch, the first turn proves it again.
+/// proves the login, and which login that is: each sign-in started and each sign-out counts as
+/// another. Shared by the agent and its sessions, and kept in memory only: after a launch, the
+/// first turn proves it again.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct LoginProof(Arc<AtomicBool>);
+pub(crate) struct LoginProof(Arc<ProofState>);
+
+#[derive(Debug, Default)]
+struct ProofState {
+    proven: AtomicBool,
+    login: AtomicU64,
+}
 
 impl LoginProof {
     pub(crate) fn is_proven(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.proven.load(Ordering::SeqCst)
     }
 
-    /// A turn worked.
-    pub(crate) fn prove(&self) {
-        self.0.store(true, Ordering::SeqCst);
+    /// The login sessions opened now use.
+    fn login(&self) -> u64 {
+        self.0.login.load(Ordering::SeqCst)
     }
 
-    /// Signed in or out, or a session found the login gone: unproven until the next turn works.
+    /// A turn on `login` worked, which proves it while it's still the login.
+    fn prove(&self, login: u64) {
+        if self.login() == login {
+            self.0.proven.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A session found the login gone: unproven until the next turn works.
     pub(crate) fn clear(&self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.0.proven.store(false, Ordering::SeqCst);
+    }
+
+    /// A sign-in starts, or it signed out: another login from now, unproven until a turn works,
+    /// which sessions opened before can neither prove nor forget.
+    pub(crate) fn renew(&self) {
+        self.0.login.fetch_add(1, Ordering::SeqCst);
+        self.clear();
     }
 }
 
@@ -78,6 +105,8 @@ pub(crate) struct Login {
     ctx: ModuleContext,
     home: GeminiHome,
     proof: LoginProof,
+    /// The login the session was opened with ([`LoginProof::renew`]).
+    login: u64,
 }
 
 impl Login {
@@ -86,12 +115,14 @@ impl Login {
             ctx: ctx.clone(),
             home: home.clone(),
             proof: proof.clone(),
+            login: proof.login(),
         }
     }
 
-    /// A turn worked, which proves the login.
+    /// A turn worked, which proves the login, unless it has been signed in or out since the
+    /// session opened.
     pub(crate) fn proved(&self) {
-        self.proof.prove();
+        self.proof.prove(self.login);
     }
 
     /// `err` from opening a session, saying where to sign in when it is for lack of a login. One
@@ -112,18 +143,26 @@ impl Login {
     }
 
     /// The login a session had is gone (`message` is the server's): forgets the method and what
-    /// proved the login, so the status says signed out, and says where to sign in again.
+    /// proved the login, so the status says signed out, and says where to sign in again. A login
+    /// signed in or out since the session opened isn't the one it found gone, so it stays.
     pub(crate) fn lost(&self, message: &str) -> AgentError {
-        self.proof.clear();
-        // Even when the turn was cancelled meanwhile.
-        let forgotten = self
-            .home
-            .lock(&CancelToken::new())
-            .and_then(|home| home.forget_sign_in());
+        // Even when the turn was cancelled meanwhile. Checked under the lock signing in takes to
+        // note the method, so a sign-in made meanwhile is never forgotten.
+        let forgotten = self.home.lock(&CancelToken::new()).and_then(|home| {
+            if self.proof.login() != self.login {
+                return Ok(false);
+            }
+            self.proof.clear();
+            home.forget_sign_in().map(|()| true)
+        });
         match forgotten {
-            Ok(()) => self.ctx.log().info(
+            Ok(true) => self.ctx.log().info(
                 "sign-in",
                 "a session found Antigravity signed out, so Bruk forgot its sign-in method",
+            ),
+            Ok(false) => self.ctx.log().info(
+                "sign-in",
+                "a session found Antigravity signed out, but it was signed in or out since the session opened, so Bruk kept its sign-in method",
             ),
             Err(err) => self.ctx.log().warn(
                 "sign-in",

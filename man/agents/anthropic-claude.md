@@ -22,10 +22,18 @@ the like), so commands it runs may be able to read it, as they can a project's s
 The status says which sign-in is in use once Claude reports using it. A sign-in that can't work
 needs signing in: Amazon Bedrock without a region, Google Vertex AI without a project or region, or
 Claude reporting that it isn't signed in or uses another login than the one chosen. The agent's page
-says which; the run and chat banners only say that Claude isn't signed in. Until it's fixed, by
+says which, and so do the banners of the runs and chats waiting for it. Until it's fixed, by
 setting what's missing or signing in again, runs are held and chats freeze (see
 [Held runs](../workflows/held-runs.md)). An `apiKeyHelper` command, Microsoft Foundry, a custom
 gateway and the cloud credential refresh commands aren't offered, as its settings page says.
+
+A step or chat reply also waits for Claude to be signed in again when Amazon Bedrock or Google
+Vertex AI turns its credentials down mid-turn: sign in again with the AWS CLI or `gcloud`, then on
+Claude's page. A session Claude won't start for its organization (this Mac pinned to another
+organization, or the organization's settings refused) isn't something signing in fixes, so the step
+or reply fails with Claude's own message instead. An organization that isn't allowed to use Claude
+still reads as needing sign-in: the adapter (`claude-agent-acp` 0.114.0) reports it the same way as
+a missing login.
 
 ## Settings
 

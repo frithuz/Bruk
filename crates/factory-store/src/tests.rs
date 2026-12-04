@@ -1041,6 +1041,7 @@ fn a_chat_whose_agent_isnt_added_is_frozen_sends_nothing_and_starts_fresh_with_o
         "codex",
         AgentModuleCheck::SignedOut {
             version: "1.0.0".to_owned(),
+            reason: None,
         },
     );
     s.core.preferences.set_agent_module_models(
@@ -1186,6 +1187,7 @@ fn a_workflow_with_a_step_whose_agent_cant_run_is_held_back_and_says_why() {
     let signed_out = held_for(ChatLock::NeedsSignIn {
         provider: claude.clone(),
         reason: SignInNeeded::SignedOut,
+        why: None,
     });
     assert_eq!(signed_out.state(), RunExecutionState::NeedsSignIn);
     assert_eq!(
@@ -1193,6 +1195,16 @@ fn a_workflow_with_a_step_whose_agent_cant_run_is_held_back_and_says_why() {
         "'Review it' needs sign-in. Step 'Plan' can't run: Claude isn't signed in. Sign in on its page in Settings \u{203a} Providers to run this workflow."
     );
     assert_eq!(signed_out.action().unwrap().label(), "Sign In");
+    // A sign-in that can't work says why, as the agent's page does.
+    let broken = held_for(ChatLock::NeedsSignIn {
+        provider: claude.clone(),
+        reason: SignInNeeded::SignedOut,
+        why: Some("Bruk signed Claude in with the Amazon Bedrock sign-in, but Claude reports that it isn't signed in.".to_owned()),
+    });
+    assert_eq!(
+        broken.message(),
+        "Step 'Plan' can't run: Claude isn't signed in. Bruk signed Claude in with the Amazon Bedrock sign-in, but Claude reports that it isn't signed in. Sign in on its page in Settings \u{203a} Providers to run this workflow."
+    );
     let module_off = held_for(ChatLock::Frozen(FrozenChat::ModuleOff {
         provider: claude.clone(),
         module: "Claude".to_owned(),
@@ -1235,6 +1247,7 @@ fn a_sign_out_a_session_found_holds_runs_going_only_once_its_check_confirms_it()
     };
     let signed_out = || AgentModuleCheck::SignedOut {
         version: "1.2.0".to_owned(),
+        reason: None,
     };
     // What chats, held-back workflows and new runs read, then what runs already going read.
     let needs = |core: &Core| {
@@ -1275,6 +1288,67 @@ fn a_sign_out_a_session_found_holds_runs_going_only_once_its_check_confirms_it()
     // Signed in again, nothing counts it.
     s.core.note_agent_check(&claude, ready());
     assert_eq!(needs(&s.core), (None, None));
+}
+
+/// A sign-in the agent's module says can't work (Claude through Amazon Bedrock with no region,
+/// say) holds runs and freezes chats saying why, as the agent's page does, and a session that then
+/// finds the agent signed out keeps that until the check says otherwise.
+#[test]
+fn a_sign_in_that_cant_work_says_why_in_the_banners() {
+    use crate::chats::access::SignInNeeded;
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let mut s = state_for(&db_path);
+    let claude = AgentProviderId::from_static("claude");
+    s.core.preferences.add_agent_account(&claude);
+    let why = "Claude signs in with Amazon Bedrock, but its AWS region isn't set: set it under Amazon Bedrock on Claude's settings page.";
+    s.core.note_agent_check(
+        &claude,
+        AgentModuleCheck::SignedOut {
+            version: "1.2.0".to_owned(),
+            reason: Some(why.to_owned()),
+        },
+    );
+    assert_eq!(s.core.sign_in_reason(&claude).as_deref(), Some(why));
+    // What the banners of the chats and runs it holds say (the module host hasn't started in a
+    // unit test, so the locks themselves wait for it).
+    let lock = ChatLock::NeedsSignIn {
+        provider: claude.clone(),
+        reason: SignInNeeded::SignedOut,
+        why: s.core.sign_in_reason(&claude),
+    };
+    assert_eq!(
+        lock.message(),
+        format!(
+            "Claude isn't signed in. {why} Sign in on its page in Settings \u{203a} Providers to keep chatting."
+        )
+    );
+
+    // A session that finds it signed out keeps why.
+    s.core.note_found_signed_out(&claude);
+    assert_eq!(s.core.sign_in_reason(&claude).as_deref(), Some(why));
+
+    // A check that says only that it isn't signed in says no more.
+    s.core.note_agent_check(
+        &claude,
+        AgentModuleCheck::SignedOut {
+            version: "1.2.0".to_owned(),
+            reason: None,
+        },
+    );
+    assert_eq!(s.core.sign_in_reason(&claude), None);
+    // Nor does one that found it signed in, should a session find it signed out after.
+    s.core.note_agent_check(
+        &claude,
+        AgentModuleCheck::Ready {
+            version: "1.2.0".to_owned(),
+            account: None,
+            plan: None,
+        },
+    );
+    s.core.note_found_signed_out(&claude);
+    assert_eq!(s.core.sign_in_reason(&claude), None);
 }
 
 /// A run held before a step is still held when Bruk opens again (BRUK-105): it keeps its Inbox

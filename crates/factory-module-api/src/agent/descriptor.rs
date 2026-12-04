@@ -83,6 +83,13 @@ pub struct AgentCapabilities {
     /// reverts what changed.
     pub enforces_read_only: bool,
     pub supports_sign_out: bool,
+    /// The agent keeps its login machine-wide (in the user's keychain or home folder), shared with
+    /// other apps that run it, whatever its status says: signing out here signs them out too. The
+    /// settings page says so before signing out, also while the module can't tell whether the
+    /// agent is signed in ([`AuthStatus::Unknown`](super::AuthStatus::Unknown)), when there's no
+    /// `shared_machine_wide` on [`AuthStatus::SignedIn`](super::AuthStatus::SignedIn) to say it.
+    /// Since API 0.3.
+    pub machine_wide_login: bool,
     pub supports_version_pinning: bool,
     pub supports_rollback: bool,
     pub prompt: PromptCapabilities,
@@ -116,6 +123,7 @@ setters!(AgentCapabilities {
     with_command_sandbox(supports_command_sandbox): exact bool;
     with_enforced_read_only(enforces_read_only): exact bool;
     with_sign_out(supports_sign_out): exact bool;
+    with_machine_wide_login(machine_wide_login): exact bool;
     with_version_pinning(supports_version_pinning): exact bool;
     with_rollback(supports_rollback): exact bool;
     with_prompt(prompt): exact PromptCapabilities;

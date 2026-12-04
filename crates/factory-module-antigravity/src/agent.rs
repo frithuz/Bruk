@@ -22,9 +22,9 @@ use factory_module_api::{
 
 use crate::{
     PROVIDER_ID, REGISTRY_ID,
-    adapter::{AntigravityAdapter, McpFailures},
+    adapter::{AntigravityAdapter, SignInPrompts, TurnFailures},
     home::GeminiHome,
-    login::{self, Login, LoginProof},
+    login::{self, BROWSER_SIGN_IN, Login, LoginProof},
     session::AntigravitySession,
     settings,
 };
@@ -86,7 +86,10 @@ impl AntigravityAgent {
             .apply(launch.process_spec())
             .with_current_dir(home.path())
             .with_env_mode(ProcessEnvMode::Minimal);
-        let adapter = Arc::new(AntigravityAdapter::new(McpFailures::default()));
+        let adapter = Arc::new(AntigravityAdapter::new(
+            TurnFailures::default(),
+            SignInPrompts::default(),
+        ));
         let connection = AcpConnection::spawn(
             ctx,
             spec,
@@ -216,6 +219,9 @@ impl AgentProvider for AntigravityAgent {
             .with_command_sandbox(false)
             .with_enforced_read_only(false)
             .with_sign_out(true)
+            // Its login is in the login keychain, shared with every app that runs the server,
+            // whether or not Bruk can tell that it's signed in.
+            .with_machine_wide_login(true)
             .with_version_pinning(true)
             .with_rollback(true)
             .with_prompt(
@@ -294,7 +300,8 @@ impl AgentProvider for AntigravityAgent {
     }
 
     /// `authenticate`, which prints the Google sign-in URL on stderr for Bruk to open, then
-    /// records the method in `settings.json` so sessions start with it.
+    /// records the method in `settings.json` so sessions start with it. Sessions opened before
+    /// it started keep the login they had: one that finds that login gone doesn't forget this one.
     fn sign_in(
         &self,
         ctx: &ModuleContext,
@@ -311,6 +318,7 @@ impl AgentProvider for AntigravityAgent {
                 request.method_id
             )));
         }
+        self.proof.renew();
         let status = running.connection.sign_in(
             &request.method_id,
             SignInOptions::new(Some(request.timeout())),
@@ -319,7 +327,7 @@ impl AgentProvider for AntigravityAgent {
         )?;
         if status.is_signed_in() {
             // A login no turn has used yet: unknown again until one does.
-            self.proof.clear();
+            self.proof.renew();
             // Signed in: note it even if Cancel comes now.
             home.lock(&CancelToken::new())?
                 .remember_sign_in(&request.method_id)?;
@@ -337,7 +345,7 @@ impl AgentProvider for AntigravityAgent {
         let home = GeminiHome::prepare(ctx, &cancel)?;
         let running = self.connect(ctx, &home, &cancel)?;
         running.connection.logout(&cancel)?;
-        self.proof.clear();
+        self.proof.renew();
         home.lock(&cancel)?.forget_sign_in()?;
         Ok(AuthStatus::signed_out(sign_in::methods(
             running.connection.agent_info(),
@@ -354,12 +362,18 @@ impl AgentProvider for AntigravityAgent {
         let launch = self.installer.launch(ctx)?;
         let home = GeminiHome::prepare(ctx, cancel)?;
         home.lock(cancel)?.distrust(&request.working_dir)?;
+        // A login it can't refresh makes it start a Google sign-in by itself: it gets no browser to
+        // open, and is stopped once it says so.
+        let (browser, no_browser) = sign_in::NO_BROWSER;
         let spec = home
             .apply(launch.process_spec())
+            .with_required_env(browser, no_browser)
             .with_current_dir(&request.working_dir)
             .with_env_mode(ProcessEnvMode::Session(request.env_token.clone()));
-        let failures = McpFailures::default();
-        let adapter = Arc::new(AntigravityAdapter::new(failures.clone()));
+        let failures = TurnFailures::default();
+        let prompts = SignInPrompts::default();
+        let adapter = Arc::new(AntigravityAdapter::new(failures.clone(), prompts.clone()));
+        let login = Login::new(ctx, &home, &self.proof);
         let connection = AcpConnection::spawn(
             ctx,
             spec,
@@ -367,12 +381,18 @@ impl AgentProvider for AntigravityAgent {
             adapter,
             cancel,
         )?;
-        let login = Login::new(ctx, &home, &self.proof);
+        prompts.attach(&connection);
         let session = connection
             .open_session(&request, callbacks, SessionOptions::new(), cancel)
-            .map_err(|err| login.opening_failed(err))?;
+            .map_err(|err| {
+                if prompts.seen() {
+                    login.lost(BROWSER_SIGN_IN)
+                } else {
+                    login.opening_failed(err)
+                }
+            })?;
         Ok(Arc::new(AntigravitySession::new(
-            session, failures, login, launch,
+            session, failures, prompts, login, launch,
         )))
     }
 }

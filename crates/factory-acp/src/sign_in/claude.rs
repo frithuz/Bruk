@@ -25,12 +25,21 @@
 //!   `_meta.claudeCode.kind` is `api_key` (label "Anthropic API key") or `external` ("AWS
 //!   Bedrock", "Google Vertex AI"), which [`reports_login`] checks. A key helper (`apiKeyHelper`),
 //!   Microsoft Foundry and the cloud credential refresh commands aren't offered.
+//! - **Sign-in errors** ([`classify_error`], checked against 0.114.0): a session Claude refuses
+//!   to start answers `-32000` with `data.startupFailureReason`, which is a sign-in only for a
+//!   gateway (`gateway_signin_required`): an organisation pin that doesn't match
+//!   (`org_pin_mismatch`) or an organisation config refused (`org_config_refused`) isn't fixed by
+//!   signing in. A turn whose Bedrock or Vertex credentials fail answers `-32603` with
+//!   `data.errorKind: "cloud_credential_error"`, which is. An organisation that isn't allowed
+//!   (`oauth_org_not_allowed`) comes as a bare `-32000` in 0.114.0, which can't be told from a
+//!   sign-out; should a later adapter name it in `data.errorKind`, it isn't one.
 
 use std::time::Duration;
 
-use factory_module_api::agent::{AuthMethod, AuthMethodKind, AuthStatus};
+use factory_module_api::agent::{AgentError, AuthMethod, AuthMethodKind, AuthStatus};
+use serde_json::Value;
 
-use crate::client::{AcpAuthStatus, AgentInfo, SignInOptions, UrlOpening};
+use crate::client::{AcpAuthStatus, AgentInfo, ErrorContext, RpcError, SignInOptions, UrlOpening};
 
 /// A Claude subscription (Pro, Max, Team or Enterprise).
 pub const SUBSCRIPTION_LOGIN: &str = "claude-ai-login";
@@ -115,6 +124,56 @@ pub fn auth_status(status: &AcpAuthStatus, methods: Vec<AuthMethod>) -> AuthStat
     super::stored(status.to_auth_status(methods), false, false)
 }
 
+/// The `data.startupFailureReason`s of a session Claude refused to start that signing in doesn't
+/// fix: the organisation it's pinned to isn't the login's, or the organisation's config was
+/// refused. (`gateway_signin_required`, which comes the same way, is a sign-in.)
+pub const NOT_SIGN_IN_STARTUP_FAILURES: &[&str] = &["org_pin_mismatch", "org_config_refused"];
+
+/// The `data.errorKind` of a turn whose Amazon Bedrock or Google Vertex AI credentials failed:
+/// signing in again (with the AWS or Google CLI, then here) fixes it.
+pub const CLOUD_CREDENTIAL_ERROR: &str = "cloud_credential_error";
+
+/// The `data.errorKind` of an organisation that isn't allowed to use Claude here, which signing
+/// in again doesn't fix. claude-agent-acp 0.114.0 sends a bare `-32000` for it instead.
+pub const ORG_NOT_ALLOWED: &str = "oauth_org_not_allowed";
+
+/// Corrects what Bruk makes of Claude's errors, both ways, for
+/// [`AcpAdapter::classify_error`](crate::client::AcpAdapter::classify_error): a `-32000` that
+/// signing in won't fix ([`NOT_SIGN_IN_STARTUP_FAILURES`], [`ORG_NOT_ALLOWED`]) fails as an
+/// error with Claude's own message, and a cloud sign-in whose credentials fail
+/// ([`CLOUD_CREDENTIAL_ERROR`]) needs signing in, whatever its code. `None` leaves the rest to
+/// the usual rules.
+pub fn classify_error(error: &RpcError, _context: &ErrorContext<'_>) -> Option<AgentError> {
+    let field = |key: &str| {
+        error
+            .data
+            .as_ref()
+            .and_then(|data| data.get(key))
+            .and_then(Value::as_str)
+    };
+    if field("errorKind") == Some(CLOUD_CREDENTIAL_ERROR) {
+        return Some(AgentError::AuthRequired {
+            message: claudes_message(error),
+        });
+    }
+    let refused = field("startupFailureReason")
+        .is_some_and(|reason| NOT_SIGN_IN_STARTUP_FAILURES.contains(&reason))
+        || field("errorKind") == Some(ORG_NOT_ALLOWED);
+    (error.code == RpcError::AUTH_REQUIRED && refused)
+        .then(|| AgentError::other(claudes_message(error)))
+}
+
+/// What Claude itself said, without the JSON-RPC wording the adapter puts first.
+fn claudes_message(error: &RpcError) -> String {
+    let message = error.message.trim();
+    ["Authentication required: ", "Internal error: "]
+        .iter()
+        .find_map(|prefix| message.strip_prefix(prefix))
+        .filter(|rest| !rest.trim().is_empty())
+        .unwrap_or(message)
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -178,6 +237,113 @@ mod tests {
             "accounts": [{ "label": label, "active": true, "_meta": { "claudeCode": { "kind": kind } } }],
         }));
         status
+    }
+
+    #[test]
+    fn claudes_labels_for_cloud_and_gateway_logins_are_told_apart() {
+        // The labels claude-agent-acp 0.114.0 gives its external providers and a gateway.
+        let bedrock = reported("external", "AWS Bedrock");
+        let vertex = reported("external", "Google Vertex AI");
+        let anthropic_on_aws = reported("external", "Anthropic on AWS");
+        let gateway = reported("gateway", "Custom model gateway");
+        assert!(reports_login(BEDROCK_LOGIN, &bedrock));
+        assert!(reports_login(VERTEX_LOGIN, &vertex));
+        for other in [&anthropic_on_aws, &gateway] {
+            for own in [API_KEY_LOGIN, BEDROCK_LOGIN, VERTEX_LOGIN] {
+                assert!(!reports_login(own, other), "{own} {other:?}");
+            }
+        }
+    }
+
+    fn context() -> ErrorContext<'static> {
+        ErrorContext {
+            method: "session/new",
+            mcp_servers: &[],
+            opening: true,
+        }
+    }
+
+    #[test]
+    fn startup_failures_signing_in_wont_fix_are_errors_with_claudes_message() {
+        // How claude-agent-acp 0.114.0 answers a session Claude refused to start.
+        let refused = |reason: &str, message: &str| {
+            RpcError::new(
+                RpcError::AUTH_REQUIRED,
+                format!("Authentication required: {message}"),
+            )
+            .with_data(json!({ "startupFailureReason": reason }))
+        };
+        assert_eq!(
+            classify_error(
+                &refused(
+                    "org_pin_mismatch",
+                    "This machine is pinned to the Acme organization."
+                ),
+                &context()
+            ),
+            Some(AgentError::other(
+                "This machine is pinned to the Acme organization."
+            ))
+        );
+        assert_eq!(
+            classify_error(
+                &refused(
+                    "org_config_refused",
+                    "Your organization's settings were refused."
+                ),
+                &context()
+            ),
+            Some(AgentError::other(
+                "Your organization's settings were refused."
+            ))
+        );
+        // A gateway that needs signing in is a sign-in, left to the usual rules.
+        assert_eq!(
+            classify_error(
+                &refused("gateway_signin_required", "Sign in to the gateway."),
+                &context()
+            ),
+            None
+        );
+        // So is a bare `-32000`, which is how 0.114.0 reports an organisation that isn't allowed.
+        assert_eq!(
+            classify_error(
+                &RpcError::new(RpcError::AUTH_REQUIRED, "Authentication required"),
+                &context()
+            ),
+            None
+        );
+        // One that names it isn't.
+        let not_allowed = RpcError::new(
+            RpcError::AUTH_REQUIRED,
+            "Authentication required: Your organization doesn't allow Claude Code.",
+        )
+        .with_data(json!({ "errorKind": ORG_NOT_ALLOWED }));
+        assert_eq!(
+            classify_error(&not_allowed, &context()),
+            Some(AgentError::other(
+                "Your organization doesn't allow Claude Code."
+            ))
+        );
+    }
+
+    #[test]
+    fn cloud_credentials_that_fail_need_signing_in() {
+        // How claude-agent-acp 0.114.0 ends a turn whose Bedrock or Vertex credentials failed.
+        let failed = RpcError::new(
+            RpcError::INTERNAL_ERROR,
+            "Internal error: Could not load credentials from any providers",
+        )
+        .with_data(json!({ "errorKind": CLOUD_CREDENTIAL_ERROR }));
+        assert_eq!(
+            classify_error(&failed, &context()),
+            Some(AgentError::AuthRequired {
+                message: "Could not load credentials from any providers".into()
+            })
+        );
+        let other = RpcError::new(RpcError::INTERNAL_ERROR, "Internal error: overloaded")
+            .with_data(json!({ "errorKind": "overloaded" }));
+        assert_eq!(classify_error(&other, &context()), None);
     }
 
     #[test]
