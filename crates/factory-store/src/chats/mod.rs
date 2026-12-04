@@ -502,6 +502,78 @@ pub fn start_chat_without_mcp_servers(chat_id: &str, index: usize) {
     leave_out_mcp_servers(chat_id, index, true);
 }
 
+/// The MCP servers the open chat starts without, which its composer lists with Add Back
+/// (BRUK-160).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatLeftOutMcp {
+    pub chat_id: String,
+    /// In the order the chat left them out.
+    pub servers: Vec<String>,
+}
+
+/// The MCP servers the open chat starts without, left out with Start Without It or Leave It Out,
+/// unless it leaves none out or is archived.
+pub fn active_chat_left_out_mcp() -> Option<ChatLeftOutMcp> {
+    core().with(|core| {
+        chats().with(|chats| {
+            let chat_id = chats.active_chat_id(core)?;
+            let chat = chats.chat_sessions.get(chat_id)?;
+            if chat.mcp_left_out.is_empty() || chat.is_archived() {
+                return None;
+            }
+            Some(ChatLeftOutMcp {
+                chat_id: chat_id.clone(),
+                servers: chat.mcp_left_out.clone(),
+            })
+        })
+    })
+}
+
+/// Starts the MCP server `server` again in chat `chat_id`'s turns, from its next message: Add
+/// Back.
+pub fn add_back_chat_mcp_server(chat_id: &str, server: &str) {
+    update_app_state(|s| {
+        s.chats.load_chat_transcript(s.core, chat_id);
+        if let Err(err) = s.chats.add_back_mcp_server(s.core, chat_id, server) {
+            s.shell.status_message = Some(err);
+        }
+    });
+}
+
+impl Chats {
+    /// Takes `server` off the MCP servers chat `chat_id` starts without, so its next turn
+    /// starts it again, and says so in the chat. An error says why it can't yet.
+    pub(crate) fn add_back_mcp_server(
+        &mut self,
+        core: &Core,
+        chat_id: &str,
+        server: &str,
+    ) -> Result<(), String> {
+        let chat = self
+            .chat_sessions
+            .get_mut(chat_id)
+            .ok_or_else(|| "That chat no longer exists".to_owned())?;
+        if chat.is_running() {
+            return Err("Wait for the reply, or stop it, first".to_owned());
+        }
+        let Some(at) = chat.mcp_left_out.iter().position(|name| name == server) else {
+            return Ok(());
+        };
+        chat.mcp_left_out.remove(at);
+        chat.entries.push(ChatEntry::Notice {
+            text: format!("This chat starts with MCP server '{server}' again from now on."),
+            tone: ChatNoticeTone::Info,
+            try_again: false,
+        });
+        self.persist_chat(core, chat_id);
+        log::info!(
+            target: "bruk::chat",
+            "chat.mcp_added_back chat_id={chat_id} server={server}"
+        );
+        Ok(())
+    }
+}
+
 fn leave_out_mcp_servers(chat_id: &str, index: usize, with_others: bool) {
     let now = current_unix_seconds();
     let mut retry = None;

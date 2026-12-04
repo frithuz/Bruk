@@ -68,6 +68,9 @@ pub struct SubagentRun<E> {
     pub cost_micros: u64,
     /// `cost_micros` is the agent's own figure at list prices rather than billed.
     pub cost_is_estimate: bool,
+    /// It was stopped before its agent reported its tokens: Bruk gave up on it, and agents report
+    /// a turn's tokens only when the turn ends, so `tokens` counts none of what it used.
+    pub tokens_unreported: bool,
 }
 
 impl<E> Default for SubagentRun<E> {
@@ -84,9 +87,13 @@ impl<E> Default for SubagentRun<E> {
             tokens: 0,
             cost_micros: 0,
             cost_is_estimate: false,
+            tokens_unreported: false,
         }
     }
 }
+
+/// What a subagent run stopped before its agent reported its tokens says in place of them.
+pub const TOKENS_UNREPORTED: &str = "stopped before it reported its tokens";
 
 impl<E> SubagentRun<E> {
     /// A run that has just been started on `task`, running or `queued`.
@@ -124,10 +131,36 @@ impl<E> SubagentRun<E> {
         self.tokens = end.tokens;
         self.cost_micros = end.cost_micros;
         self.cost_is_estimate = end.cost_is_estimate;
+        self.tokens_unreported = end.tokens_unreported;
     }
 
     /// What it took, once it ended: `1:04 · 2310 tok · $0.03`, leaving out what it doesn't have.
+    /// One stopped before its agent reported its tokens says so in their place:
+    /// `1:04 · stopped before it reported its tokens`.
     pub fn usage_label(&self) -> String {
+        let mut parts = self.measured();
+        if self.tokens_unreported {
+            parts.push(TOKENS_UNREPORTED.to_owned());
+        }
+        parts.join(" \u{b7} ")
+    }
+
+    /// Its status, and what it took once it ended: `finished \u{b7} 1:04 \u{b7} 2310 tok`. One
+    /// stopped before its agent reported its tokens says so in place of its status:
+    /// `stopped before it reported its tokens \u{b7} 1:04`.
+    pub fn status_line(&self) -> String {
+        let status = if self.tokens_unreported {
+            TOKENS_UNREPORTED
+        } else {
+            self.status.label()
+        };
+        let mut parts = vec![status.to_owned()];
+        parts.extend(self.measured());
+        parts.join(" \u{b7} ")
+    }
+
+    /// How long it ran, and the tokens and cost its agent reported, as far as it has them.
+    fn measured(&self) -> Vec<String> {
         let mut parts = Vec::new();
         if let Some(ms) = self.duration_ms {
             parts.push(format_duration_ms(ms));
@@ -138,17 +171,7 @@ impl<E> SubagentRun<E> {
         if self.cost_micros > 0 {
             parts.push(format_cost_micros(self.cost_micros, self.cost_is_estimate));
         }
-        parts.join(" \u{b7} ")
-    }
-
-    /// Its status, and what it took once it ended: `finished \u{b7} 1:04 \u{b7} 2310 tok`.
-    pub fn status_line(&self) -> String {
-        let usage = self.usage_label();
-        if usage.is_empty() {
-            self.status.label().to_owned()
-        } else {
-            format!("{} \u{b7} {usage}", self.status.label())
-        }
+        parts
     }
 
     /// A child the parent's agent waits on, as a wait names it.
@@ -170,6 +193,8 @@ pub struct SubagentEnd {
     pub tokens: u64,
     pub cost_micros: u64,
     pub cost_is_estimate: bool,
+    /// See [`SubagentRun::tokens_unreported`].
+    pub tokens_unreported: bool,
 }
 
 /// A child, as a wait names it.
@@ -275,13 +300,48 @@ mod tests {
             tokens: 2310,
             cost_micros: 30_000,
             cost_is_estimate: true,
+            tokens_unreported: false,
         });
         assert_eq!(
             run.status_line(),
             "finished \u{b7} 1:04 \u{b7} 2310 tok \u{b7} ~$0.03"
         );
+        assert_eq!(run.usage_label(), "1:04 \u{b7} 2310 tok \u{b7} ~$0.03");
         assert_eq!(run.report, "Looks fine.");
         assert!(run.status.is_over());
+    }
+
+    /// Agents report a turn's tokens only when it ends, so a run Bruk gave up on has none: its line
+    /// in the transcript and the inspector says so rather than counting nothing without a word
+    /// (BRUK-160).
+    #[test]
+    fn a_run_stopped_before_it_reported_its_tokens_says_so() {
+        let mut run: SubagentRun<String> =
+            SubagentRun::started("reviewer-1", "reviewer", "Reviewer", "Check it.", false);
+        run.finish(&SubagentEnd {
+            status: SubagentStatus::Stopped,
+            report: "Reviewer was stopped before it finished.".to_owned(),
+            duration_ms: Some(12_000),
+            tokens_unreported: true,
+            ..SubagentEnd::default()
+        });
+        assert_eq!(
+            run.status_line(),
+            "stopped before it reported its tokens \u{b7} 0:12"
+        );
+        assert_eq!(
+            run.usage_label(),
+            "0:12 \u{b7} stopped before it reported its tokens"
+        );
+        // Saved with the transcript and read back as it was; one saved before reads as reported.
+        let saved = serde_json::to_string(&run).unwrap();
+        let loaded: SubagentRun<String> = serde_json::from_str(&saved).unwrap();
+        assert!(loaded.tokens_unreported);
+        let mut older = serde_json::to_value(&run).unwrap();
+        older.as_object_mut().unwrap().remove("tokens_unreported");
+        let older: SubagentRun<String> = serde_json::from_value(older).unwrap();
+        assert!(!older.tokens_unreported);
+        assert_eq!(older.status_line(), "stopped \u{b7} 0:12");
     }
 
     #[test]

@@ -1345,6 +1345,7 @@ mod tests {
             tokens: 110,
             cost_micros: 10_000,
             cost_is_estimate: false,
+            tokens_unreported: false,
         });
         let queued: StepSubagentRun =
             SubagentRun::started("helper-2", "helper", "Helper", "Count again.", true);

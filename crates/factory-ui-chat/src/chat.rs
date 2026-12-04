@@ -1094,6 +1094,8 @@ fn chat_conversation(draft: Signal<String>) -> impl IntoElement {
     // composer until someone keeps the change or undoes it.
     let settings_change = computed(store::active_chat_settings_change);
     let collapsed_settings_files = signal(BTreeSet::<String>::new());
+    // The MCP servers it starts without (BRUK-160), listed over the composer with Add Back.
+    let left_out_mcp = computed(store::active_chat_left_out_mcp);
     let scroller = element_ref();
     let following = signal(true);
 
@@ -1128,6 +1130,16 @@ fn chat_conversation(draft: Signal<String>) -> impl IntoElement {
                         .min_w(px(0.0))
                         .min_h(px(0.0))
                         .child(transcript(meta, rows, scroller, following))
+                        .child(when(
+                            move || {
+                                store::selected_project_id().is_some()
+                                    && meta.get().is_some_and(|m| m.archived_at.is_none())
+                                    && lock.with(Option::is_none)
+                                    && settings_change.with(Option::is_none)
+                                    && left_out_mcp.with(Option::is_some)
+                            },
+                            move || left_out_mcp_strip(left_out_mcp, meta),
+                        ))
                         .child(when(
                             move || {
                                 store::selected_project_id().is_some()
@@ -1541,6 +1553,67 @@ fn locked_chat_banner(
                 }))
                 .child(when(running, stop_button)),
         )
+}
+
+/// Over the composer of a chat that starts without some MCP servers, left out with Start Without
+/// It or Leave It Out (BRUK-160): each with Add Back, which starts it again from the chat's next
+/// message. Add Back waits while a reply runs.
+fn left_out_mcp_strip(
+    left_out: Memo<Option<store::ChatLeftOutMcp>>,
+    meta: Memo<Option<ActiveChatMeta>>,
+) -> impl IntoElement {
+    let running = move || meta.get().is_some_and(|m| m.status.is_running());
+    view().items_center().px(px(24.0)).pt(px(6.0)).child(
+        view()
+            .test_id("chat-left-out-mcp")
+            .w_full()
+            .max_w(px(TRANSCRIPT_MAX_WIDTH))
+            .gap(px(6.0))
+            .child(dynamic(move || {
+                let Some(left_out) = left_out.get() else {
+                    return view().into_element();
+                };
+                let mut rows = view().gap(px(6.0));
+                for server in left_out.servers {
+                    let chat_id = left_out.chat_id.clone();
+                    let name = server.clone();
+                    rows = rows.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(12.0))
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(palette::border_color())
+                            .bg(palette::subtle_surface_bg())
+                            .child(
+                                text(format!("This chat starts without MCP server '{server}'."))
+                                    .test_id(&format!("chat-left-out-mcp-{server}"))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .selectable(true)
+                                    .text_size(px(12.0))
+                                    .text_color(palette::text_secondary()),
+                            )
+                            .child(when(
+                                move || !running(),
+                                move || {
+                                    let chat_id = chat_id.clone();
+                                    let name = name.clone();
+                                    let test_id = format!("chat-add-back-mcp-{name}");
+                                    banner_button(&test_id, "Add Back".to_owned(), move || {
+                                        store::add_back_chat_mcp_server(&chat_id, &name);
+                                    })
+                                    .into_element()
+                                },
+                            )),
+                    );
+                }
+                rows.into_element()
+            })),
+    )
 }
 
 /// Stands in for the composer of a chat whose last turn changed the agents' settings, hooks or

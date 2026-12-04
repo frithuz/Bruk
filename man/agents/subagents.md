@@ -110,7 +110,8 @@ that can write, work in the working directory itself.
 - **In the transcript.** Each subagent shows in the step's transcript, or in the chat, where the
   agent started it: a folded line naming it, "Subagent Reviewer (reviewer-1)", with its task and
   how it stands (queued, running, finished, failed or stopped) and, once it has ended, how long it
-  ran, its tokens and its cost. Open it to see its whole task, what it said, the tool calls it made
+  ran, its tokens and its cost, or "stopped before it reported its tokens" for one Bruk gave up on
+  (see **Stop** below). Open it to see its whole task, what it said, the tool calls it made
   (each opens to its output in a step), anything Bruk noted about it, such as a question it asked,
   and its report. A queued subagent says it's waiting for another to finish.
 - **Waits.** Each time the agent waits for its subagents, the transcript says which reports it got
@@ -121,7 +122,7 @@ that can write, work in the working directory itself.
   summary its model wrote in place of a call's result. The agent's own lines for the start and wait
   calls are left out.
 - **The step inspector** lists the step's subagents, each with its status, how long it ran, its
-  tokens and its cost. The step's **Tokens** and **Cost** include them, counting each one as it
+  tokens and its cost, or that it stopped before it reported its tokens. The step's **Tokens** and **Cost** include them, counting each one as it
   ends.
 - **Kept with the run or chat.** A run's history keeps each subagent's run with its step's
   transcript, and a chat keeps them in its transcript, so opening the run or chat later shows them
@@ -171,7 +172,10 @@ nodes:
 - **Stop** ends the subagents first, then the step's or chat's own turn. A subagent still running
   when the step's agent finishes, or when the chat's reply ends, is stopped. One that still hasn't
   ended some seconds later has its session closed, and if even that doesn't end it, Bruk gives up
-  on it: it shows as stopped, and what it had used until then still counts. Quitting Bruk ends
+  on it, and it shows as stopped. Agents report a turn's tokens only once the turn ends, so a
+  subagent Bruk gave up on usually hasn't reported any: its line in the transcript and the step
+  inspector says "stopped before it reported its tokens", and its step's or chat's totals count
+  none of what it used. Whatever it had reported by then still counts. Quitting Bruk ends
   subagents before the agents that started them.
 - **Signed out.** A subagent runs on its step's or chat's agent, so one whose session won't open,
   or whose turn fails, because that agent isn't signed in stops its step or chat the way the

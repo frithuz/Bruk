@@ -2259,6 +2259,7 @@ mod tests {
                     tokens: 110,
                     cost_micros: 0,
                     cost_is_estimate: false,
+                    tokens_unreported: false,
                 },
             },
             104,

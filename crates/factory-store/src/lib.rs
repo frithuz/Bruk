@@ -81,8 +81,9 @@ pub use chats::settings_change::{
 };
 pub use chats::turns::{send_chat_message, stop_active_chat};
 pub use chats::{
-    ActiveChatContext, ActiveChatMeta, ChatEntryRow, ChatMcpOffer, active_chat_context,
-    active_chat_id, active_chat_meta, active_chat_permission_prompts, active_chat_rows,
+    ActiveChatContext, ActiveChatMeta, ChatEntryRow, ChatLeftOutMcp, ChatMcpOffer,
+    active_chat_context, active_chat_id, active_chat_left_out_mcp, active_chat_meta,
+    active_chat_permission_prompts, active_chat_rows, add_back_chat_mcp_server,
     allow_chat_permission_once, answer_chat_permission, archive_chat,
     archived_chat_summaries_for_project, chat_context_open, chat_counts_for_project,
     chat_mcp_offer, chat_summaries_for_project, chat_try_again_offer, delete_chat,

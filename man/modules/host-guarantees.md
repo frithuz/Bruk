@@ -43,7 +43,8 @@ modules from outside Bruk:
   only those. Each question has an id of its own, and an answer for one that no longer waits is
   ignored. A module's part is only to fill in `network_host`, `escapes_sandbox` and `tool_name`.
 
-  Every mode refuses `ToolKind::SwitchMode`, and whatever the tool lists rule out; the tools of an
+  Every mode refuses `ToolKind::SwitchMode`, an MCP call whose server the module couldn't tell
+  (`mcp_server_unknown`), and whatever the tool lists rule out; the tools of an
   MCP server the agent's or step's `mcp:` list names count as allowed, so only a deny rule keeps
   them out. A call to a tool of Bruk's own MCP server (`bruk`), in a session Bruk serves it to, is
   allowed in every mode before any of this, and nobody is asked. Every command of an agent whose

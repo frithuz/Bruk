@@ -50,6 +50,11 @@ so fill in the ones that apply:
   when it says which tool, built with `mcp_tool_name(server, tool)` so the tool lists' rules
   apply. Bruk allows every request for its own server (see below), which it tells by
   `mcp_server` when the request has it, and otherwise by a `tool_name` of `mcp__bruk__<tool>`.
+- `mcp_server_unknown` (since API 0.3) when the request is to call an MCP tool but says neither
+  which server's nor which tool, so you can't fill in `mcp_server` (a Codex approval whose tool
+  call wasn't announced). Bruk refuses it in every mode, saying so in the transcript, since it
+  can't check the call against the session's servers and tool lists. Don't mark it
+  `escapes_sandbox`.
 
 A request that names an MCP server or an MCP tool is an MCP call, whatever its `kind` (Codex asks
 about one with an `execute` request): Bruk never treats it as a command, an edit or a sandbox

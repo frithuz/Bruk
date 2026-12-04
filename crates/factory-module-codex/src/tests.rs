@@ -183,6 +183,36 @@ fn the_check_offers_the_models_and_efforts_a_session_offers() {
     assert_eq!(values(&status.available_efforts), ["low", "ultra"]);
 }
 
+/// The check lets go of Codex's private home before it opens the session it reads the models and
+/// efforts from, as opening a session does: a session or check waiting for the home doesn't wait
+/// for the check's session to open too (BRUK-160).
+#[test]
+fn the_check_lets_go_of_codexs_home_before_it_opens_its_session() {
+    use std::time::{Duration, Instant};
+
+    let f = Fixture::with(FakeAcpAgent::with_held_opens);
+    f.fake.set_signed_in(true);
+    let cancel = CancelToken::new();
+    thread::scope(|scope| {
+        let check = scope.spawn(|| f.agent.status(&f.ctx));
+        assert!(f.fake.wait_for("session/new", 1, Duration::from_secs(10)));
+        // While the check's session is opening, the home is free.
+        let opened = scope.spawn(|| LockedHome::open(&f.ctx, &cancel).map(drop));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !opened.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let free = opened.is_finished();
+        cancel.cancel();
+        f.fake.release_opens();
+        assert!(free, "the check kept Codex's home while its session opened");
+        opened.join().unwrap().unwrap();
+        let status = check.join().unwrap().unwrap();
+        assert!(status.auth.is_signed_in(), "{:?}", status.auth);
+        assert_eq!(values(&status.available_models), ["default", "small"]);
+    });
+}
+
 #[test]
 fn new_resume_and_load_apply_the_session_policy() {
     let f = Fixture::new();
@@ -398,11 +428,12 @@ fn a_new_session_says_which_of_the_agents_tool_lists_codex_cant_be_held_to() {
     let [warning] = &warnings(&callbacks)[..] else {
         panic!("{:?}", callbacks.events());
     };
-    // Only the rules the lists write: not the tools the allow list leaves out, such as Claude's
+    // The rules the lists write, and `Bash`, since the allow list takes in no command and Codex
+    // runs them all the same (BRUK-160); not the other tools it leaves out, such as Claude's
     // `WebFetch`, which Codex has no tool for (BRUK-132).
     assert_eq!(
         warning,
-        "Bruk can't hold Codex to all of the agent definition's tool list. Codex doesn't ask before using `Bash(rm:*)`, so the list can't stop it."
+        "Bruk can't hold Codex to all of the agent definition's tool list. Codex doesn't ask before using `Bash(rm:*)` and `Bash`, so the list can't stop it."
     );
 
     // The built-in implementer's lists write no rule Codex breaks, so it says nothing.

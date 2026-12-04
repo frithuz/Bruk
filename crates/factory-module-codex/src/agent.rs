@@ -150,6 +150,10 @@ impl CodexAgent {
     /// A linked login found dead isn't linked again, and its status says to run `codex login`
     /// (BRUK-157): codex-acp's own status, which goes over the network, might still call it signed
     /// in, or not answer in time.
+    ///
+    /// It lets go of Codex's private home once its process has started, before it reads the
+    /// session, as [`AgentProvider::open_session`] does: other checks and sessions waiting for the
+    /// home needn't wait for the check's session to open (BRUK-160).
     fn auth_status(&self, ctx: &ModuleContext) -> Result<AuthStatus, AgentError> {
         let cancel = CancelToken::new();
         let home = LockedHome::open(ctx, &cancel)?;
@@ -158,6 +162,7 @@ impl CodexAgent {
         let dead = self.dead_login(&home, user_file.as_deref())?;
         let offered = self.offered_user_file(&home, user_file.as_deref())?;
         let conn = self.connect(ctx, &home, None, &cancel)?;
+        drop(home);
         let status = self.read_status(&conn, &login, offered, &cancel)?;
         let status = match dead {
             Some(file) if !status.is_signed_in() => AuthStatus::needs_sign_in(

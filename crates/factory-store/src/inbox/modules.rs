@@ -4,7 +4,8 @@
 //! The module host keeps what each module posted, clears it when the module does or is turned
 //! off, and tells the window through [`NotificationsToWindow`]. The Inbox shows a copy of the
 //! host's Setup items, read again each time they change, and a macOS notification goes out the
-//! first time a module posts each key, unless the Inbox's notifications are snoozed.
+//! first time a module posts each key, unless the Inbox's notifications are snoozed. Its title
+//! starts with the module's name, so it can't read like Bruk's own (BRUK-160).
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -134,10 +135,12 @@ impl Inbox {
         gone.into_iter().map(|(id, _)| id).collect()
     }
 
-    /// The macOS notification for what `module_id` posted, unless the Inbox's notifications are
-    /// snoozed: then none, as for every other item.
+    /// The macOS notification for what `module_id`, named `module_name`, posted, unless the
+    /// Inbox's notifications are snoozed: then none, as for every other item. Its title starts with
+    /// the module's name ([`module_notification_title`]).
     pub(crate) fn module_notification(
         &self,
+        module_name: &str,
         module_id: &ModuleId,
         notification: &Notification,
     ) -> Option<nsh_core::notifications::Notification> {
@@ -146,9 +149,22 @@ impl Inbox {
         }
         Some(nsh_core::notifications::Notification::new(
             module_notice_id(module_id, &notification.dedupe_key),
-            notification.title.clone(),
+            module_notification_title(module_name, &notification.title),
             notification.body.clone(),
         ))
+    }
+}
+
+/// The title of the macOS notification for what the module `module_name` posted as `title`:
+/// `OpenRouter: OpenRouter needs an API key`. A macOS notification shows only its title and text,
+/// so without the module's name one could read exactly like Bruk's own permission or sign-in
+/// prompt (BRUK-160). A title that already starts that way is left as it is.
+pub(crate) fn module_notification_title(module_name: &str, title: &str) -> String {
+    let prefix = format!("{module_name}: ");
+    if title.starts_with(&prefix) {
+        title.to_owned()
+    } else {
+        format!("{prefix}{title}")
     }
 }
 
@@ -194,11 +210,15 @@ pub(crate) fn start_module_notifications() -> Arc<dyn NotificationSink> {
                 if changed {
                     refresh_module_notices();
                 }
+                let names = module_host()
+                    .map(|host| module_names(&host))
+                    .unwrap_or_default();
                 let notifications = inbox().with_untracked(|inbox| {
                     shown
                         .iter()
                         .filter_map(|(module_id, notification)| {
-                            inbox.module_notification(module_id, notification)
+                            let name = module_name(&names, module_id);
+                            inbox.module_notification(&name, module_id, notification)
                         })
                         .collect::<Vec<_>>()
                 });
@@ -209,20 +229,29 @@ pub(crate) fn start_module_notifications() -> Arc<dyn NotificationSink> {
     Arc::new(NotificationsToWindow(tx))
 }
 
-/// What the modules of `host` keep in Inbox › Setup, with each module's name.
-fn module_notices(host: &ModuleHost) -> Vec<ModuleNoticeDetail> {
-    let names: BTreeMap<ModuleId, String> = host
-        .modules()
+/// The name of each module of `host`.
+fn module_names(host: &ModuleHost) -> BTreeMap<ModuleId, String> {
+    host.modules()
         .into_iter()
         .map(|manifest| (manifest.id, manifest.name))
-        .collect();
+        .collect()
+}
+
+/// `module_id`'s name among `names`, or its id when it has none there.
+fn module_name(names: &BTreeMap<ModuleId, String>, module_id: &ModuleId) -> String {
+    names
+        .get(module_id)
+        .cloned()
+        .unwrap_or_else(|| module_id.to_string())
+}
+
+/// What the modules of `host` keep in Inbox › Setup, with each module's name.
+fn module_notices(host: &ModuleHost) -> Vec<ModuleNoticeDetail> {
+    let names = module_names(host);
     host.setup_items()
         .into_iter()
         .map(|item| ModuleNoticeDetail {
-            module_name: names
-                .get(&item.module_id)
-                .cloned()
-                .unwrap_or_else(|| item.module_id.to_string()),
+            module_name: module_name(&names, &item.module_id),
             module_id: item.module_id,
             notification: item.notification,
         })
@@ -382,23 +411,46 @@ mod tests {
     fn snoozing_the_inbox_holds_back_modules_macos_notifications() {
         let mut inbox = Inbox::default();
         let posted = no_key("Pick one.");
-        let shown = inbox
-            .module_notification(&posted.module_id, &posted.notification)
-            .unwrap();
-        assert_eq!(shown.id, "module:bruk.openrouter:no-key");
-        assert_eq!(shown.title, "OpenRouter needs an API key");
+        let shown = |inbox: &Inbox| {
+            inbox.module_notification(&posted.module_name, &posted.module_id, &posted.notification)
+        };
+        assert_eq!(shown(&inbox).unwrap().id, "module:bruk.openrouter:no-key");
 
         inbox.inbox.toggle_snooze_notifications();
-        assert!(
-            inbox
-                .module_notification(&posted.module_id, &posted.notification)
-                .is_none()
-        );
+        assert!(shown(&inbox).is_none());
         inbox.inbox.toggle_snooze_notifications();
-        assert!(
-            inbox
-                .module_notification(&posted.module_id, &posted.notification)
-                .is_some()
+        assert!(shown(&inbox).is_some());
+    }
+
+    /// A macOS notification shows only its title and text, so a module's starts with the
+    /// module's name: it can't read like Bruk's own permission or sign-in prompt (BRUK-160).
+    #[test]
+    fn a_modules_macos_notification_starts_with_the_modules_name() {
+        let inbox = Inbox::default();
+        let posted = no_key("Pick one.");
+        let shown = inbox
+            .module_notification(&posted.module_name, &posted.module_id, &posted.notification)
+            .unwrap();
+        assert_eq!(shown.title, "OpenRouter: OpenRouter needs an API key");
+        assert_eq!(shown.body, "Pick one.");
+
+        // Whatever the module says, its name comes first.
+        let mimic = Notification::new("ask", "web: Claude wants to run git push", "Allow it?");
+        let shown = inbox
+            .module_notification("Helper", &ModuleId::from_static("x.helper"), &mimic)
+            .unwrap();
+        assert_eq!(shown.title, "Helper: web: Claude wants to run git push");
+        // Once only, for a module that names itself that way already.
+        assert_eq!(
+            module_notification_title("Codex", "Codex: Node.js is missing"),
+            "Codex: Node.js is missing"
+        );
+        // The Inbox item keeps the module's own title, next to its badge.
+        let mut inbox = Inbox::default();
+        inbox.sync_module_notices(vec![posted], on);
+        assert_eq!(
+            inbox.inbox.pending[0].inbox_title,
+            "OpenRouter needs an API key"
         );
     }
 }

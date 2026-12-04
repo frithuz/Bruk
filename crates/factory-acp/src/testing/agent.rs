@@ -237,6 +237,8 @@ struct World {
     session_mcp: HashMap<String, Vec<FakeMcpServer>>,
     /// Every MCP server any process started, in order.
     mcp_started: Vec<FakeMcpServer>,
+    /// `session/new` waits for [`FakeAcpAgent::release_opens`] before it's answered.
+    opens_held: bool,
 }
 
 struct Inner {
@@ -479,6 +481,21 @@ impl FakeAcpAgent {
     #[must_use]
     pub fn with_hanging_opens(self) -> Self {
         self.configure(|config| config.hang_opens = true)
+    }
+
+    /// `session/new` isn't answered until [`FakeAcpAgent::release_opens`] (or for 30 seconds), as
+    /// an agent slow to open a session, so a test can look at what the client does meanwhile.
+    #[must_use]
+    pub fn with_held_opens(self) -> Self {
+        lock(&self.inner.world).opens_held = true;
+        self
+    }
+
+    /// Answers the `session/new` requests [`FakeAcpAgent::with_held_opens`] holds, and later ones
+    /// without waiting.
+    pub fn release_opens(&self) {
+        lock(&self.inner.world).opens_held = false;
+        self.inner.changed.notify_all();
     }
 
     /// Starts the stdio MCP servers a session is opened with, as a real agent does: each entry of
@@ -1369,6 +1386,19 @@ impl Proc {
         if config.hang_opens {
             return;
         }
+        let deadline = Instant::now() + PATIENCE;
+        let mut world = self.world();
+        while world.opens_held
+            && let Some(left) = deadline.checked_duration_since(Instant::now())
+        {
+            world = self
+                .agent
+                .inner
+                .changed
+                .wait_timeout(world, left)
+                .map_or_else(|poisoned| poisoned.into_inner().0, |(world, _)| world);
+        }
+        drop(world);
         if let Some((code, message, data)) = &config.open_error {
             return self.fail_with(id, *code, message, data.clone());
         }

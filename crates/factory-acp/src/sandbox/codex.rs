@@ -18,7 +18,9 @@
 //!   [`refine_permission`] names the server ([`PermissionRequest::mcp_server`]) and, when it can
 //!   tell, the tool ([`PermissionRequest::tool_name`], `mcp__<server>__<tool>`), and the host
 //!   checks the call against the session's MCP servers and tool lists (BRUK-121), or allows it
-//!   when it's for Bruk's own server (BRUK-110). Approving a project server's tools in
+//!   when it's for Bruk's own server (BRUK-110). One that names no server, in the request or in
+//!   its tool call, is marked [`PermissionRequest::mcp_server_unknown`], and the host refuses it
+//!   (BRUK-160). Approving a project server's tools in
 //!   `CODEX_CONFIG` instead, as Bruk's own are, would skip the tool lists.
 //! - Refusing (`cancel`, its only refuse option) ends the whole turn as cancelled. The module
 //!   declares `refusal_cancels_turn`, so the host prompts the agent to carry on without it.
@@ -129,7 +131,8 @@ pub const MCP_APPROVAL_TITLE: &str = "MCP tool call approval";
 /// The MCP tool call a Codex permission request asks about, if it is one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpApproval {
-    pub server: String,
+    /// The server, unless neither the request nor the tool call announced before it says which.
+    pub server: Option<String>,
     /// The tool as Codex names it (`get_issue`), when the request says which.
     pub tool: Option<String>,
 }
@@ -143,6 +146,9 @@ pub struct McpApproval {
 /// - the MCP elicitation ([`MCP_APPROVAL_TITLE`]), with `serverName` in its input. It names the
 ///   tool only in its message, which isn't read.
 ///
+/// Either is an MCP tool call even when its input names no server (a flagged request whose tool
+/// call wasn't announced has none at all): then its [`server`](McpApproval::server) is `None`.
+///
 /// `raw` is the `session/request_permission` params.
 pub fn mcp_approval(raw: &Value, request: &PermissionRequest) -> Option<McpApproval> {
     let flagged = [
@@ -151,9 +157,10 @@ pub fn mcp_approval(raw: &Value, request: &PermissionRequest) -> Option<McpAppro
     ]
     .iter()
     .any(|pointer| raw.pointer(pointer) == Some(&Value::Bool(true)));
-    let input = request.raw_input.as_ref()?;
     let named = |key: &str| {
-        input
+        request
+            .raw_input
+            .as_ref()?
             .get(key)
             .and_then(Value::as_str)
             .map(str::trim)
@@ -162,12 +169,12 @@ pub fn mcp_approval(raw: &Value, request: &PermissionRequest) -> Option<McpAppro
     };
     if flagged {
         Some(McpApproval {
-            server: named("server").or_else(|| named("serverName"))?,
+            server: named("server").or_else(|| named("serverName")),
             tool: named("tool"),
         })
     } else if request.title == MCP_APPROVAL_TITLE {
         Some(McpApproval {
-            server: named("serverName")?,
+            server: named("serverName"),
             tool: None,
         })
     } else {
@@ -175,10 +182,10 @@ pub fn mcp_approval(raw: &Value, request: &PermissionRequest) -> Option<McpAppro
     }
 }
 
-/// The MCP server a Codex permission request asks to call a tool of, if it is one
+/// The MCP server a Codex permission request asks to call a tool of, if it is one and says which
 /// ([`mcp_approval`]).
 pub fn mcp_server(raw: &Value, request: &PermissionRequest) -> Option<String> {
-    mcp_approval(raw, request).map(|approval| approval.server)
+    mcp_approval(raw, request).and_then(|approval| approval.server)
 }
 
 /// Fits a Codex permission request to the host's policy, for
@@ -189,17 +196,24 @@ pub fn mcp_server(raw: &Value, request: &PermissionRequest) -> Option<String> {
 ///   server, and its tool when it says which (`mcp__<server>__<tool>`, as Claude would name it,
 ///   so the tool lists' rules apply). The host decides it from the session's MCP servers and tool
 ///   lists, by server alone when the tool isn't named.
+/// - One that doesn't say which server's tool it calls is still an MCP call, not a sandbox
+///   escape: it's marked [`mcp_server_unknown`](PermissionRequest::mcp_server_unknown), and the
+///   host refuses it with a note in the transcript (BRUK-160).
 /// - Every other command request escapes the sandbox: Codex only asks about a command to run it
 ///   outside its sandbox.
 pub fn refine_permission(raw: &Value, request: PermissionRequest) -> PermissionRequest {
     match mcp_approval(raw, &request) {
-        Some(McpApproval { server, tool }) => {
+        Some(McpApproval {
+            server: Some(server),
+            tool,
+        }) => {
             let request = match tool {
                 Some(tool) => request.with_tool_name(mcp_tool_name(&server, &tool)),
                 None => request,
             };
             request.with_mcp_server(server)
         }
+        Some(McpApproval { server: None, .. }) => request.with_mcp_server_unknown(true),
         None if request.kind == ToolKind::Execute => request.with_escapes_sandbox(true),
         None => request,
     }
@@ -363,9 +377,36 @@ mod tests {
         assert_eq!(refined.mcp_server, None);
         assert_eq!(refined.tool_name, None);
         assert!(refined.escapes_sandbox);
-        // So is a flagged request that names no server.
-        let unnamed = PermissionRequest::new("y", "Call", ToolKind::Execute)
+    }
+
+    /// An MCP approval that says which server's tool it calls neither in the request nor in the
+    /// tool call before it is still an MCP call, not a sandbox escape: it's marked for the host to
+    /// refuse (BRUK-160).
+    #[test]
+    fn an_mcp_tool_approval_that_names_no_server_is_marked_for_refusal_not_an_escape() {
+        let flagged = json!({ "_meta": { "is_mcp_tool_approval": true } });
+        let named_tool = PermissionRequest::new("y", "Call", ToolKind::Execute)
             .with_raw_input(json!({ "tool": "x" }));
-        assert!(refine_permission(&raw, unnamed).escapes_sandbox);
+        // A flagged request whose tool call wasn't announced, so the client had no input for it.
+        let unannounced = PermissionRequest::new("z", "Call", ToolKind::Execute);
+        let elicitation = PermissionRequest::new("e2", MCP_APPROVAL_TITLE, ToolKind::Execute)
+            .with_raw_input(json!({ "description": "Run get_issue?" }));
+        for (raw, request) in [
+            (&flagged, named_tool),
+            (&flagged, unannounced),
+            (&json!({}), elicitation),
+        ] {
+            let refined = refine_permission(raw, request);
+            assert!(refined.mcp_server_unknown, "{refined:?}");
+            assert!(!refined.escapes_sandbox, "{refined:?}");
+            assert_eq!(refined.mcp_server, None);
+            assert_eq!(refined.tool_name, None);
+            assert_eq!(mcp_server(raw, &refined), None);
+        }
+        // A command is never one.
+        let command = PermissionRequest::new("x", "Run ssh", ToolKind::Execute);
+        let refined = refine_permission(&json!({}), command);
+        assert!(!refined.mcp_server_unknown);
+        assert!(refined.escapes_sandbox);
     }
 }

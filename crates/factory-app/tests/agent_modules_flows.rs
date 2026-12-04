@@ -2033,6 +2033,28 @@ fn a_chat_starts_without_a_server_that_keeps_its_session_from_starting() {
             vec!["ok".to_owned()]
         ]
     );
+
+    // Over the composer, the chat says which server it starts without, with Add Back
+    // (BRUK-160), which starts it again from the next message.
+    assert!(
+        app.screen()
+            .shows("This chat starts without MCP server 'broken'.")
+    );
+    press_until(
+        &mut app,
+        "id:chat-add-back-mcp-broken",
+        "This chat starts with MCP server 'broken' again from now on.",
+    );
+    assert!(!app.screen().matches("id:chat-left-out-mcp").unwrap());
+    app.type_text("id:chat-composer-input", "Try it again")
+        .unwrap();
+    app.press("id:chat-send-btn").unwrap();
+    app.wait_for_within("id:chat-mcp-start-without", WAIT)
+        .unwrap();
+    assert_eq!(
+        fake.state().session_servers.last(),
+        Some(&vec!["broken".to_owned(), "ok".to_owned()])
+    );
 }
 
 #[test]

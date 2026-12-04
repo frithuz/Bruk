@@ -379,6 +379,9 @@ pub struct ChildReport {
     /// How long it ran, from its session starting to open until it ended; `None` for one that
     /// never started.
     pub duration: Option<Duration>,
+    /// It was given up on ([`Subagents::close`]) before its agent reported what its turn used:
+    /// agents report a turn's tokens only when it ends, so `usage` has none of it (BRUK-160).
+    pub tokens_unreported: bool,
 }
 
 impl ChildReport {
@@ -388,6 +391,7 @@ impl ChildReport {
             text,
             usage,
             duration: None,
+            tokens_unreported: false,
         }
     }
 }
@@ -596,7 +600,9 @@ impl Subagents {
     /// end, closing the sessions of any that haven't by then and waiting up to `grace` more for
     /// those to end. One still running after that is given up on: it's reported stopped, with what
     /// its session reported using so far, so it shows as stopped and its usage counts
-    /// ([`Subagents::finished`]); its own end, should it come, changes nothing. Call it before
+    /// ([`Subagents::finished`]); its own end, should it come, changes nothing. Agents report a
+    /// turn's tokens only when it ends, so one usually has none, and its report says so
+    /// ([`ChildReport::tokens_unreported`]). Call it before
     /// stopping or closing the parent, so its children have ended first: on Stop, and once the
     /// parent's turn is over (when nobody waits for the children still running).
     pub fn close(&self, grace: Duration) {
@@ -636,6 +642,7 @@ impl Subagents {
                     return None;
                 };
                 let usage = session.as_ref().and_then(|session| session.turn_usage());
+                let tokens_unreported = usage.is_none();
                 let mut report = ChildReport::new(
                     ChildOutcome::Stopped,
                     format!(
@@ -645,6 +652,7 @@ impl Subagents {
                     usage,
                 );
                 report.duration = Some(began.elapsed());
+                report.tokens_unreported = tokens_unreported;
                 child.phase = Phase::Done(report.clone());
                 Some((child.info.clone(), report))
             })

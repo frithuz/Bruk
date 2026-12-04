@@ -14,9 +14,10 @@
 //! | Can't be held to | allow rules whose brackets Bruk can't check | whatever it does without asking, rules about some of an MCP server's tools included in full access ([`mcp_servers_used_unasked`]) | the same |
 //!
 //! The lists are written with Claude's tool names, so an allow list that says nothing about a tool
-//! (`WebFetch`, `NotebookEdit`, or `Bash` in the built-in planner's) isn't a rule Codex breaks by
-//! using it unasked: Codex's warning names only the rules the lists write that it can't be held to
-//! ([`codex_gaps`], BRUK-132), so the built-in agents run on it without one.
+//! (`WebFetch`, `NotebookEdit`) isn't a rule Codex breaks by using it unasked: Codex's warning
+//! names only the rules the lists write that it can't be held to ([`codex_gaps`], BRUK-132), and
+//! `Edit` and `Bash` when the allow list leaves out every tool that changes files or every command,
+//! since Codex changes files and runs commands all the same (BRUK-160).
 //!
 //! Every agent is kept from the MCP servers the lists rule out entirely
 //! ([`ToolPolicy::excludes_mcp_server`]): the step's context leaves them out, so they never start.
@@ -25,7 +26,8 @@
 //! ([`ToolPolicy::allowing_mcp_servers`], BRUK-108).
 
 use factory_module_api::agent::{
-    SandboxMode, SessionStartRequest, ToolKind, ToolPolicy, ToolRule, claude_tools_for,
+    COMMAND_TOOLS, EDIT_TOOLS, SandboxMode, SessionStartRequest, ToolKind, ToolPolicy, ToolRule,
+    claude_tools_for,
 };
 
 /// Each kind of call the tool lists can tell apart, with the kinds that count as it.
@@ -147,14 +149,22 @@ impl ToolGaps {
     /// takes in only in part (`Bash` for `Bash(git:*)`), and the rules with brackets or about an
     /// MCP server's tools all stay.
     #[must_use]
-    pub fn named_by(mut self, policy: &ToolPolicy) -> Self {
+    pub fn named_by(self, policy: &ToolPolicy) -> Self {
+        self.named_or_left_out(policy, &[])
+    }
+
+    /// [`ToolGaps::named_by`], keeping `left_out` too: tools the allow list leaves out that the
+    /// warning names all the same.
+    #[must_use]
+    pub fn named_or_left_out(mut self, policy: &ToolPolicy, left_out: &[&str]) -> Self {
         let deny: Vec<String> = policy
             .deny_rules()
             .iter()
             .map(|rule| rule.as_str().to_owned())
             .collect();
         let named = |item: &String| deny.contains(item) || policy.allow_mentions(item);
-        self.unasked.retain(named);
+        self.unasked
+            .retain(|item| named(item) || left_out.contains(&item.as_str()));
         self.same_kind.retain(named);
         self
     }
@@ -244,14 +254,29 @@ pub fn gaps_by_kind(
 /// lists leave them out on purpose, so warning about them on every built-in step said nothing
 /// useful. A rule the lists write that Codex can't be held to (a deny rule, or `Bash(git:*)`) is
 /// still named.
+///
+/// So are `Edit` and `Bash`, when the allow list takes in no tool of their kind
+/// ([`CODEX_LEFT_OUT_NAMED`]) and Codex uses that kind without asking: an agent allowed only
+/// `Read` and `Grep` would otherwise change files and run commands on Codex without a word
+/// (BRUK-160).
 pub fn codex_gaps(request: &SessionStartRequest) -> ToolGaps {
+    let policy = &request.tool_policy;
+    let left_out: Vec<&str> = CODEX_LEFT_OUT_NAMED
+        .iter()
+        .filter(|(_, kind)| !kind.iter().any(|tool| policy.allow_mentions(tool)))
+        .map(|(tool, _)| *tool)
+        .collect();
     gaps_by_kind(
-        &request.tool_policy,
+        policy,
         codex_asks_first(request.sandbox_mode),
         &mcp_servers_used_unasked(request),
     )
-    .named_by(&request.tool_policy)
+    .named_or_left_out(policy, &left_out)
 }
+
+/// The tools [`codex_gaps`] names whenever the allow list leaves out every tool of their kind,
+/// with that kind's tools: Codex's warning says it changes files and runs commands all the same.
+const CODEX_LEFT_OUT_NAMED: [(&str, &[&str]); 2] = [("Bash", COMMAND_TOOLS), ("Edit", EDIT_TOOLS)];
 
 /// Claude.
 pub mod claude {
@@ -546,22 +571,16 @@ mod tests {
             SessionStartRequest::new("/w", mode, SessionEnvToken::new("t"))
                 .with_tool_policy(lists.clone())
         };
-        // The built-in agents' lists leave out Claude's other tools, and the planner's and
-        // reviewer's leave out commands, on purpose: nothing to warn about, in any mode.
-        let built_in = [
-            policy(&["Read", "Glob", "Grep"], &[]),
-            policy(&["Read", "Edit", "Write", "Glob", "Grep", "Bash"], &[]),
-            policy(&["Read", "Glob", "Grep", "Bash"], &[]),
-        ];
+        // An allow list that leaves out Claude's other tools, as the built-in agents' do, says
+        // nothing Codex breaks: nothing to warn about, in any mode.
+        let implementer = policy(&["Read", "Edit", "Write", "Glob", "Grep", "Bash"], &[]);
         for mode in [
             SandboxMode::ReadOnly,
             SandboxMode::WorkspaceWrite,
             SandboxMode::FullAccess,
         ] {
-            for lists in &built_in {
-                let gaps = codex_gaps(&request(mode, lists));
-                assert_eq!(gaps.warning("Codex"), None, "{mode:?} {lists:?}");
-            }
+            let gaps = codex_gaps(&request(mode, &implementer));
+            assert_eq!(gaps.warning("Codex"), None, "{mode:?}");
         }
 
         // The rules the lists write that Codex can't be held to are still named.
@@ -575,12 +594,43 @@ mod tests {
             gaps.warning("Codex").unwrap(),
             "Bruk can't hold Codex to all of the agent definition's tool list. Codex doesn't ask before using `Bash(git push:*)`, `Bash` and `WebFetch`, so the list can't stop it."
         );
-        // A tool of a kind it asks about, which the allow list leaves out, isn't one.
-        let write_only = policy(&["Read", "Write"], &[]);
+        // An allow list that leaves out `Edit` or `Bash`, and every other tool of its kind, is
+        // named whenever Codex uses that kind without asking: it changes files and runs commands
+        // all the same (BRUK-160).
+        let read_and_grep = policy(&["Read", "Grep"], &[]);
+        let gaps = codex_gaps(&request(SandboxMode::WorkspaceWrite, &read_and_grep));
+        assert_eq!(gaps.unasked, ["Bash", "Edit"]);
+        assert_eq!(
+            gaps.warning("Codex").unwrap(),
+            "Bruk can't hold Codex to all of the agent definition's tool list. Codex doesn't ask before using `Bash` and `Edit`, so the list can't stop it."
+        );
+        assert_eq!(
+            codex_gaps(&request(SandboxMode::FullAccess, &read_and_grep)).unasked,
+            ["Bash", "Edit"]
+        );
+        // In read-only steps it asks before editing, and the host refuses the edit.
+        assert_eq!(
+            codex_gaps(&request(SandboxMode::ReadOnly, &read_and_grep)).unasked,
+            ["Bash"]
+        );
+        // Another tool of the kind in the list is one it allows.
+        let with_write_and_monitor = policy(&["Read", "Write", "Monitor"], &[]);
         assert!(
-            codex_gaps(&request(SandboxMode::ReadOnly, &write_only)).is_empty(),
-            "{:?}",
-            codex_gaps(&request(SandboxMode::ReadOnly, &write_only))
+            codex_gaps(&request(
+                SandboxMode::WorkspaceWrite,
+                &with_write_and_monitor
+            ))
+            .is_empty()
+        );
+        // A tool of a kind it asks about, which the allow list leaves out, isn't one: only the
+        // commands it leaves out are.
+        let write_only = policy(&["Read", "Write"], &[]);
+        assert_eq!(
+            codex_gaps(&request(SandboxMode::ReadOnly, &write_only)),
+            ToolGaps {
+                unasked: vec!["Bash".to_owned()],
+                ..ToolGaps::default()
+            }
         );
         // Rules about some of a server's tools stay named in full access, where it doesn't ask.
         let partial = request(

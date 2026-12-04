@@ -671,6 +671,7 @@ impl<'a> StepTranscript<'a> {
                     cost_micros: cost_micros.unwrap_or(0),
                     cost_is_estimate: cost_micros.is_some()
                         && usage.is_some_and(|usage| usage.cost_is_estimate),
+                    tokens_unreported: report.tokens_unreported,
                 });
             }
             ChildSignal::Waited(wait) => {

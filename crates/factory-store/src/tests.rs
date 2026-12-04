@@ -774,6 +774,63 @@ fn a_chat_stopped_by_servers_that_failed_offers_to_start_without_each_or_all_of_
     assert_eq!(offer(&s, 2).map(|offer| offer.others), Some(Vec::new()));
 }
 
+/// The servers a chat starts without stay left out until someone adds one back, which the chat
+/// says, and its next turn starts it again; not while a reply runs (BRUK-160).
+#[test]
+fn a_chat_adds_back_a_server_it_left_out() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let mut s = AppState::from_database_result_with_path(
+        ProjectDatabase::open(&db_path),
+        Some(BrukHome::with_database_path(&db_path)),
+        PathLookup::ExplicitPath(OsString::new()),
+        Arc::new(MemoryStore::new()),
+        Vec::new(),
+    );
+    let mut chat = ChatSession::new(
+        "chat-1",
+        1,
+        "web",
+        AgentProviderId::from_static("claude"),
+        None,
+        None,
+        ProjectSandboxMode::default(),
+        0,
+    );
+    chat.mcp_left_out = vec!["slow".to_owned(), "docs".to_owned()];
+    chat.status = ChatSessionStatus::Running;
+    s.chats.chat_sessions.insert("chat-1".to_owned(), chat);
+    let chat = |s: &AppState| s.chats.chat_sessions["chat-1"].clone();
+
+    // Not while a reply runs: it started without the server.
+    assert_eq!(
+        s.chats.add_back_mcp_server(&s.core, "chat-1", "docs"),
+        Err("Wait for the reply, or stop it, first".to_owned())
+    );
+    assert_eq!(chat(&s).mcp_left_out, ["slow", "docs"]);
+
+    s.chats.chat_sessions.get_mut("chat-1").unwrap().status = ChatSessionStatus::Idle;
+    s.chats
+        .add_back_mcp_server(&s.core, "chat-1", "docs")
+        .unwrap();
+    assert_eq!(chat(&s).mcp_left_out, ["slow"]);
+    assert!(matches!(
+        chat(&s).entries.last(),
+        Some(ChatEntry::Notice { text, tone: ChatNoticeTone::Info, try_again: false })
+            if text == "This chat starts with MCP server 'docs' again from now on."
+    ));
+    // Adding back one it doesn't leave out changes nothing.
+    let entries = chat(&s).entries.len();
+    s.chats
+        .add_back_mcp_server(&s.core, "chat-1", "docs")
+        .unwrap();
+    assert_eq!(chat(&s).entries.len(), entries);
+    assert_eq!(
+        s.chats.add_back_mcp_server(&s.core, "chat-2", "docs"),
+        Err("That chat no longer exists".to_owned())
+    );
+}
+
 #[test]
 fn a_chat_whose_agent_didnt_open_the_session_offers_to_try_again() {
     let temp = TempDir::new().unwrap();

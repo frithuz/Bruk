@@ -188,9 +188,11 @@ first, in every mode. What an agent does without asking depends on the agent:
 - **Antigravity** asks before edits and commands, except in full access, but not before reaching
   the web.
 
-A session starts with a warning naming the rules its agent can't be held to. On Codex it names
-only the rules the lists write, such as `Bash(git:*)` or a deny rule, not the tools an allow list
-leaves out, so the built-in agents run without one.
+A session starts with a warning naming the rules its agent can't be held to. On Codex it names the
+rules the lists write, such as `Bash(git:*)` or a deny rule, and `Bash` or `Edit` when the allow
+list leaves out every command, or every tool that changes files outside read-only, since Codex
+runs and changes them all the same; not the other tools an allow list leaves out, which Codex
+mostly has no tool for (see [Codex](openai-codex.md#tool-lists)).
 
 ## While Bruk starts
 

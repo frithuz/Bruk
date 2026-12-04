@@ -1,6 +1,7 @@
 //! The built-in agents' tool lists on each agent, as the agents' modules apply them (BRUK-132):
-//! Codex starts their sessions without a warning about the lists, Claude is held to all of them,
-//! and Claude's workspace-write sessions keep `acceptEdits` only for those that allow every command.
+//! Codex warns only when a list leaves out changing files or running commands, which it does all
+//! the same (BRUK-160), Claude is held to all of them, and Claude's workspace-write sessions keep
+//! `acceptEdits` only for those that allow every command.
 
 use factory_acp::{sandbox::claude::ClaudeSandbox, tools};
 use factory_module_api::{
@@ -25,21 +26,28 @@ fn built_in_agents() -> Vec<(String, ToolPolicy)> {
 }
 
 #[test]
-fn the_built_in_agents_run_on_codex_and_claude_without_warnings() {
+fn the_built_in_agents_warn_on_codex_only_about_the_edits_and_commands_their_lists_leave_out() {
     let agents = built_in_agents();
     let ids: Vec<&str> = agents.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(ids, ["implementer", "planner", "pr-author", "reviewer"]);
     for (id, lists) in &agents {
         assert!(!lists.allow.is_empty(), "{id} has an allow list");
-        // In their own mode, and in any a chat's access puts over it.
+        // In their own mode, and in any a chat's access puts over it. Codex runs commands without
+        // asking in every mode, and changes files without asking outside read-only steps.
         for mode in MODES {
             let request = SessionStartRequest::new("/w", mode, SessionEnvToken::new("t"))
                 .with_tool_policy(lists.clone());
-            assert_eq!(
-                tools::codex_gaps(&request).warning("Codex"),
-                None,
-                "{id} {mode:?}"
-            );
+            let named = tools::codex_gaps(&request).unasked;
+            let expected: &[&str] = match (id.as_str(), mode) {
+                ("implementer", _) | ("pr-author", SandboxMode::ReadOnly) => &[],
+                ("planner" | "reviewer", SandboxMode::ReadOnly) => &["Bash"],
+                ("planner" | "reviewer", _) => &["Bash", "Edit"],
+                ("pr-author", _) => &["Edit"],
+                _ => unreachable!("{id}"),
+            };
+            assert_eq!(named, expected, "{id} {mode:?}");
+            let warning = tools::codex_gaps(&request).warning("Codex");
+            assert_eq!(warning.is_some(), !expected.is_empty(), "{id} {mode:?}");
         }
         assert_eq!(tools::claude::gaps(lists).warning("Claude"), None, "{id}");
     }

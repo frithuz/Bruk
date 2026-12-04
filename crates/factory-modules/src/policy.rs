@@ -41,7 +41,10 @@
 //! lists check it by its tool when the request names one, and by its server when it doesn't
 //! (Codex's approval when several calls to a server are waiting): allowed when the lists allow
 //! every tool of the server, and refused when they allow only some of them, since Bruk can't
-//! tell which one it is.
+//! tell which one it is. A request the module marks as an MCP call whose server it can't tell
+//! ([`PermissionRequest::mcp_server_unknown`]) is refused in every mode, before anything else
+//! but Bruk's own server is looked at: it can't be checked against the session's servers or the
+//! tool lists, and it isn't a command to ask about (BRUK-160).
 //!
 //! Every mode, full access included, also refuses what the agent's tool lists rule out
 //! ([`ToolPolicy`]): a tool a deny rule names, or one the allow list leaves out. A request is
@@ -218,6 +221,9 @@ fn kind_label(kind: ToolKind) -> &'static str {
 pub fn evaluate(request: &PermissionRequest, ctx: &PolicyContext) -> Verdict {
     if ctx.bruk_server && request.is_for_mcp_server(BRUK_MCP_SERVER) {
         return Verdict::Allow;
+    }
+    if request.mcp_server_unknown {
+        return Verdict::Refuse(UNKNOWN_MCP_SERVER.to_owned());
     }
     if request.kind.always_refused() {
         return Verdict::Refuse(
@@ -407,10 +413,14 @@ impl<'a> McpCall<'a> {
 }
 
 /// Whether `request` is a call to an MCP server's tool, which is never a command or a sandbox
-/// escape, whatever its kind.
+/// escape, whatever its kind: one that names its server or tool, or one whose server the module
+/// couldn't tell.
 pub(crate) fn is_mcp_call(request: &PermissionRequest) -> bool {
-    McpCall::of(request).is_some()
+    McpCall::of(request).is_some() || request.mcp_server_unknown
 }
+
+/// Why an MCP call whose server the module couldn't tell is refused.
+const UNKNOWN_MCP_SERVER: &str = "the agent didn't say which MCP server's tool it's calling, so Bruk can't check the call against the servers this session started and the agent's tool list";
 
 /// An MCP call, in every mode: refused when the agent's tool lists rule it out or the session
 /// didn't start its server, and allowed otherwise.
@@ -1171,6 +1181,42 @@ mod tests {
                 reason.as_deref(),
                 Some("the MCP server `github` isn't one this step started")
             );
+        }
+    }
+
+    /// An MCP call whose server the module couldn't tell (a Codex approval that names it neither
+    /// in the request nor in its tool call) can't be checked against the session's servers or the
+    /// tool lists, and isn't a command: every mode refuses it, never asking, whatever the project's
+    /// policy and the lists say (BRUK-160).
+    #[test]
+    fn every_mode_refuses_an_mcp_call_whose_server_the_module_couldnt_tell() {
+        let dir = tempfile::tempdir().unwrap();
+        let unplaced = request(ToolKind::Execute)
+            .with_command("get_issue")
+            .with_mcp_server_unknown(true);
+        assert!(is_mcp_call(&unplaced));
+        for mode in [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::FullAccess,
+        ] {
+            let ctx = ctx(mode, dir.path())
+                .with_mcp_servers(["linear"])
+                .with_network_policy(asking(
+                    SandboxRequestAnswer::Ask,
+                    SandboxRequestAnswer::Ask,
+                    &[],
+                ));
+            match rule(&unplaced, &ctx) {
+                Ruling::Answer(decision, Some(reason)) => {
+                    assert!(refused(&decision), "{mode:?}");
+                    assert_eq!(reason, UNKNOWN_MCP_SERVER, "{mode:?}");
+                }
+                other => panic!("{mode:?}: {other:?}"),
+            }
+            // Even with no tool lists, and lists that allow everything.
+            let lists = ctx.with_tool_policy(ToolPolicy::new(["*"], Vec::<String>::new()));
+            assert!(refused(&decide(&unplaced, &lists).0), "{mode:?}");
         }
     }
 

@@ -42,7 +42,7 @@ struct Seen {
     signed_out_opens: AtomicBool,
     /// Lets a `sign out later` turn find the agent signed out.
     sign_out: AtomicBool,
-    /// A `stuck` turn has reported what it used so far.
+    /// A `stuck` turn is running, and has reported what it used so far unless it's stuck quietly.
     reported: AtomicBool,
     /// A `stuck` turn has ended.
     unstuck: AtomicBool,
@@ -88,7 +88,8 @@ impl AgentProvider for Agent {
 }
 
 /// A turn does what its task says: `hold` waits to be released or stopped, `stuck` reports what
-/// it used so far and waits to be released whatever happens, `fail` fails, `refuse` refuses,
+/// it used so far and waits to be released whatever happens (`stuck quietly` the same without
+/// reporting anything, as real agents, which report a turn's usage only when it ends), `fail` fails, `refuse` refuses,
 /// `sign out later` finds the agent signed out once told to, and anything else is answered
 /// `done: <task>` at a cost of 1¢.
 struct Session {
@@ -130,8 +131,10 @@ impl AgentSession for Session {
                 }
                 Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(usage))
             }
-            "stuck" => {
-                self.callbacks.on_event(AgentEvent::Usage(usage.clone()));
+            "stuck" | "stuck quietly" => {
+                if task == "stuck" {
+                    self.callbacks.on_event(AgentEvent::Usage(usage.clone()));
+                }
                 self.seen.reported.store(true, Ordering::SeqCst);
                 let deadline = Instant::now() + Duration::from_secs(20);
                 while !self.seen.release.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -812,6 +815,7 @@ fn a_child_that_doesnt_end_once_its_session_is_closed_is_stopped_and_what_it_use
         report.usage.as_ref().map(UsageReport::total_tokens),
         Some(110)
     );
+    assert!(!report.tokens_unreported);
     assert!(report.duration.is_some());
     let said = [
         format!("{id} delegated"),
@@ -829,6 +833,32 @@ fn a_child_that_doesnt_end_once_its_session_is_closed_is_stopped_and_what_it_use
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(f.changes(), said);
     assert_eq!(f.subagents.finished(), finished);
+}
+
+/// Agents report a turn's tokens only when it ends, so a child given up on before then has
+/// reported none: its report says so, rather than counting nothing without a word (BRUK-160).
+#[test]
+fn a_child_given_up_on_before_it_reported_its_tokens_says_so() {
+    let f = fixture(4, Duration::from_secs(10));
+    f.start("delegate_to_reviewer", "stuck quietly");
+    assert!(wait_until(Duration::from_secs(10), || f
+        .seen
+        .reported
+        .load(Ordering::SeqCst)));
+    f.subagents.close(Duration::from_millis(200));
+    let finished = f.subagents.finished();
+    let [(_, report)] = finished.as_slice() else {
+        panic!("{finished:?}");
+    };
+    assert_eq!(report.outcome, ChildOutcome::Stopped);
+    assert_eq!(report.usage, None);
+    assert!(report.tokens_unreported);
+
+    f.seen.release.store(true, Ordering::SeqCst);
+    assert!(wait_until(Duration::from_secs(10), || f
+        .seen
+        .unstuck
+        .load(Ordering::SeqCst)));
 }
 
 /// The parent's session options: a model option offering `big-model` (Big) and `fast-model`

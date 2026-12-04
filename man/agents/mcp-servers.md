@@ -82,7 +82,9 @@ and reviewer's) doesn't stop it, and it never counts as running something outsid
 the project's network and sandbox-escape settings don't apply. When several of Codex's calls to
 one server are waiting, it asks about them without saying which tool each is: Bruk then allows the
 call when the tool lists allow every tool of that server, and refuses it, saying why, when they
-allow or deny only some of them. In full access Codex and Antigravity call MCP tools without
+allow or deny only some of them. A Codex call that doesn't say which server it's for is refused,
+and the step's transcript or the chat says so: Bruk can't check it against the session's servers
+and the tool lists. In full access Codex and Antigravity call MCP tools without
 asking, so rules about some of a server's tools can't hold them there, and the session says so
 when it starts; a server the lists rule out entirely still doesn't start.
 
@@ -127,7 +129,8 @@ server again. A chat's red banner for each server has **Start Without It**, whic
 server out of the chat and its subagents from then on (a new chat gets it again) and sends the
 message again, and **Start Without All of Them** when other servers stopped the same message; when
 the agent went on without a server, **Leave It Out** keeps the chat's later turns from waiting for
-it. Codex can't reach SSE servers:
+it. Over its composer, the chat lists the servers it starts without, each with **Add Back**, which
+starts that server again from the chat's next message. Codex can't reach SSE servers:
 such a server is reported the same way before Codex starts, and only that server is left out.
 
 **A session that doesn't open in time** (a minute) blames no server, whatever its servers are

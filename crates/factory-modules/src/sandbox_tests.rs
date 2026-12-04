@@ -1568,7 +1568,8 @@ fn agents_that_dont_name_their_tools_are_held_to_the_lists_by_kind_and_say_what_
         "the agent's tool list doesn't allow running commands"
     );
 
-    // Codex runs commands in its sandbox without asking, so a rule about commands can't stop them.
+    // Codex runs commands in its sandbox without asking, so a rule about commands can't stop them,
+    // and changes files without asking outside read-only, which this list allows none of.
     let f = fixture(Agent::Codex, |_turn| FakeTurnEnd::end_turn());
     let some_commands = ToolPolicy::new(["Read", "Glob", "Grep", "Bash(git:*)"], ["Bash(rm:*)"]);
     let (_session, events) = f.open(
@@ -1577,15 +1578,29 @@ fn agents_that_dont_name_their_tools_are_held_to_the_lists_by_kind_and_say_what_
     );
     let warned = warnings(&lock(&events));
     assert!(
-        matches!(&warned[..], [w] if w.starts_with("Bruk can't hold Codex") && w.contains("`Bash(rm:*)` and `Bash`,")),
+        matches!(&warned[..], [w] if w.starts_with("Bruk can't hold Codex") && w.contains("`Bash(rm:*)`, `Bash` and `Edit`,")),
         "{warned:?}"
     );
     // An allow list that only leaves tools out, as the built-in planner's does, writes no rule
-    // Codex breaks, so there's nothing to say (BRUK-132).
+    // Codex breaks (BRUK-132), but leaving out every command and every tool that changes files
+    // doesn't stop Codex from running or changing them, so it says so (BRUK-160).
     let (_session, events) = f.open(
         f.request(SandboxMode::WorkspaceWrite)
             .with_tool_policy(planner),
     );
+    assert_eq!(
+        warnings(&lock(&events)),
+        [
+            "Bruk can't hold Codex to all of the agent definition's tool list. Codex doesn't ask before using `Bash` and `Edit`, so the list can't stop it."
+        ]
+    );
+    // One that allows them, as the built-in implementer's does, says nothing.
+    let (_session, events) = f.open(f.request(SandboxMode::WorkspaceWrite).with_tool_policy(
+        ToolPolicy::new(
+            ["Read", "Edit", "Write", "Glob", "Grep", "Bash"],
+            Vec::<String>::new(),
+        ),
+    ));
     assert!(warnings(&lock(&events)).is_empty());
     // Without tool lists there's nothing to say.
     let (_session, events) = f.open(f.request(SandboxMode::WorkspaceWrite));
@@ -2046,6 +2061,61 @@ fn codex_calls_the_tools_of_the_mcp_servers_its_session_started_as_the_tool_list
             !warned.iter().any(|w| w.contains("MCP tools")),
             "{mode:?}: {warned:?}"
         );
+    }
+}
+
+/// A Codex MCP approval that names its server neither in the request nor in a tool call announced
+/// before it can't be checked against the session's servers and tool lists, and isn't a command:
+/// it's refused in every mode, with a note in the transcript, rather than asked about as a sandbox
+/// escape, and Codex is told to carry on without it (BRUK-160).
+#[test]
+fn codex_mcp_approvals_bruk_cant_place_are_refused_with_a_note_not_asked_as_escapes() {
+    let f = fixture(Agent::Codex, |turn| {
+        if turn.prompt_text().contains("Bruk refused") {
+            turn.message("Carrying on without it.");
+            return FakeTurnEnd::end_turn();
+        }
+        let answer = ask(
+            turn,
+            json!({ "toolCallId": "u1", "title": "Call a tool", "kind": "execute",
+                "_meta": { "is_mcp_tool_approval": true } }),
+            &CODEX_OPTIONS,
+        );
+        if answer == "cancel" {
+            FakeTurnEnd::cancelled()
+        } else {
+            turn.message(&answer);
+            FakeTurnEnd::end_turn()
+        }
+    });
+    // Even under a policy that would ask about a sandbox escape, with someone to ask.
+    let policy = network_policy(SandboxRequestAnswer::Ask, SandboxRequestAnswer::Ask, &[]);
+    for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite] {
+        let request = f
+            .request(mode)
+            .with_mcp_servers(mcp_set(&[("linear", true)]))
+            .with_network_policy(policy.clone());
+        let (outcome, questions, events) =
+            f.turn_asking(request, "go", |_, _, _| Some(PermissionAnswer::AllowOnce));
+        assert!(questions.shown().is_empty(), "{mode:?}");
+        let [refusal] = &outcome.refusals[..] else {
+            panic!("{mode:?}: {:?}", outcome.refusals);
+        };
+        assert_eq!(
+            refusal.reason,
+            "the agent didn't say which MCP server's tool it's calling, so Bruk can't check the call against the servers this session started and the agent's tool list",
+            "{mode:?}"
+        );
+        assert!(
+            warnings(&events).contains(&format!(
+                "Bruk refused \u{201c}Call a tool\u{201d}: {}.",
+                refusal.reason
+            )),
+            "{mode:?}: {:?}",
+            warnings(&events)
+        );
+        assert_eq!(outcome.recovery_prompts, 1, "{mode:?}");
+        assert_eq!(outcome.message_text, "Carrying on without it.", "{mode:?}");
     }
 }
 

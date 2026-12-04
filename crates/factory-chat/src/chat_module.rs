@@ -822,6 +822,7 @@ impl<'a> TurnTranscript<'a> {
                     cost_micros,
                     cost_is_estimate: cost_micros > 0
                         && usage.is_some_and(|usage| usage.cost_is_estimate),
+                    tokens_unreported: report.tokens_unreported,
                 };
                 self.send(ChatEvent::SubagentFinished {
                     child_id: child.id.clone(),

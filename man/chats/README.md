@@ -44,7 +44,10 @@ allows: only those its `mcp:` list names when it names any, and not those its to
 (a server the list names counts as allowed, though a deny rule still keeps it out, and the chat
 says so). A Read-only chat gets only the servers its agent's `mcp:` list names, and none without
 one. See [MCP servers](../agents/mcp-servers.md), which also says what a chat shows when a server
-fails: the agent reports it once the session is open, usually as the reply starts.
+fails: the agent reports it once the session is open, usually as the reply starts. A server the
+chat left out with **Start Without It** or **Leave It Out** stays out of its later turns; the chat
+lists those servers over its composer, each with **Add Back**, which starts it again from the next
+message.
 
 The [subagents](../agents/subagents.md) the chat's agent declares don't enter its context: it gets
 a tool to start each, described by the subagent's `description`, and hands them work. Each runs in

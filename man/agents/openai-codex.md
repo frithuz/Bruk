@@ -123,10 +123,14 @@ asking in every mode, and edits files without asking outside read-only, so a Bru
 lists can't stop those: an allow list without `Bash` or `Edit` still lets Codex run commands, or
 edit in workspace write and full access.
 
-The lists use Claude's tool names, and Codex has no tool for many of them (`WebFetch`,
-`NotebookEdit`), so the warning a session starts with names only the rules the lists write that
-Codex can't be held to, such as a deny rule or `Bash(git:*)`, not the tools an allow list leaves
-out. The built-in agents run without one. See [Tool lists](README.md#tool-lists).
+The session starts with a warning saying what Codex can't be held to: `Bash` when the allow list
+takes in no command, `Edit` when it takes in no tool that changes files and the session isn't
+read-only, and the rules the lists write that Codex can't keep to, such as a deny rule or
+`Bash(git:*)`. The lists use Claude's tool names, and Codex has no tool for many of them
+(`WebFetch`, `NotebookEdit`), so the warning doesn't name the other tools an allow list leaves
+out. Among the built-in agents, the planner and reviewer warn about `Bash`, and about `Edit` too
+outside read-only, and the pr-author about `Edit` outside read-only. See
+[Tool lists](README.md#tool-lists).
 
 ## MCP servers
 
@@ -135,8 +139,10 @@ Bruk answers: the call goes ahead when the session started that server and the a
 allow the tool, and is refused otherwise. Bruk doesn't treat it as a command, so neither a tool
 list without `Bash` nor the project's sandbox-escape setting stops it, and nobody is asked. When
 several calls to one server are waiting, Codex asks without naming the tool, and Bruk allows the
-call only when the tool lists allow every tool of that server. In full access Codex doesn't ask, so
-rules about some of a server's tools don't hold it there (see [MCP servers](mcp-servers.md)).
+call only when the tool lists allow every tool of that server. When Codex asks without saying
+which server's tool it calls either, Bruk refuses the call, since it can't check it, and the step's
+transcript or the chat says so. In full access Codex doesn't ask, so rules about some of a
+server's tools don't hold it there (see [MCP servers](mcp-servers.md)).
 
 Codex starts the session's MCP servers once the session is open, giving each 30 seconds, and
 reports one that doesn't start as failed (see [MCP servers](mcp-servers.md)).

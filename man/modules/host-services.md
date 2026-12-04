@@ -127,7 +127,8 @@ ctx.notifications().clear("node-missing")?;
 ```
 
 Each notification also shows as a macOS notification, unless it's posted with
-`with_system_notification(false)`, once per key: posting the same key again, as each step that
+`with_system_notification(false)`, its title starting with your module's name ("Codex: Codex needs
+Node.js") so it can't be taken for one of Bruk's own, once per key: posting the same key again, as each step that
 fails for the same reason might, updates its item without notifying again, until the module clears
 the key, people dismiss its item or the module is turned off. While people have snoozed the
 Inbox's notifications, none shows, then or later. Pressing one opens the Inbox on its item. Say what

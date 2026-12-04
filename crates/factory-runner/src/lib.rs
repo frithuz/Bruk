@@ -722,6 +722,9 @@ pub enum RunnerEvent {
         /// In millionths of a dollar.
         cost_micros: u64,
         cost_is_estimate: bool,
+        /// Bruk gave up on it before its agent reported its tokens, so `tokens_used` counts none
+        /// of what it used (BRUK-160).
+        tokens_unreported: bool,
     },
     StepFinished {
         step_index: usize,
@@ -4133,6 +4136,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             tokens_used,
             cost_micros,
             cost_is_estimate,
+            tokens_unreported,
             ..
         } => {
             if let Some(step) = view.steps.get_mut(*step_index) {
@@ -4144,6 +4148,7 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
                         tokens: *tokens_used,
                         cost_micros: *cost_micros,
                         cost_is_estimate: *cost_is_estimate,
+                        tokens_unreported: *tokens_unreported,
                     });
                 }
                 // The step's totals count its subagents as they end; its own turn adds to them
@@ -4431,6 +4436,7 @@ mod tests {
             tokens_used: tokens,
             cost_micros: 10_000,
             cost_is_estimate: true,
+            tokens_unreported: false,
         };
         apply(&mut view, finished("helper-1", 110));
         apply(
@@ -4482,6 +4488,59 @@ mod tests {
             step.subagents().nth(1).unwrap().status,
             SubagentStatus::Stopped
         );
+    }
+
+    /// A subagent Bruk gave up on before its agent reported its tokens counts none, and its line
+    /// says so rather than nothing (BRUK-160).
+    #[test]
+    fn a_subagent_given_up_on_before_it_reported_its_tokens_says_so() {
+        use factory_types::SubagentRun;
+        let mut view = WorkflowRunViewData::empty("api", "Delegate");
+        for event in [
+            RunnerEvent::StepStarted {
+                step_index: 0,
+                step_id: "lead".to_owned(),
+                title: "Lead the work".to_owned(),
+                actor_badge: "Codex".to_owned(),
+                attempt: None,
+                max_attempts: None,
+                agent_info: Box::default(),
+                git_info: Box::default(),
+            },
+            RunnerEvent::TranscriptAppended {
+                step_index: 0,
+                entry: StepTranscriptEntry::Subagent {
+                    run: SubagentRun::started("helper-1", "helper", "Helper", "A part.", false),
+                },
+            },
+            RunnerEvent::SubagentFinished {
+                step_index: 0,
+                subagent_id: "helper".to_owned(),
+                subagent_name: "Helper".to_owned(),
+                child_id: "helper-1".to_owned(),
+                outcome: ChildOutcome::Stopped,
+                report: "Helper was stopped before it finished.".to_owned(),
+                duration_ms: Some(61_000),
+                tokens_used: 0,
+                cost_micros: 0,
+                cost_is_estimate: false,
+                tokens_unreported: true,
+            },
+        ] {
+            apply_runner_event_to_view_data(&mut view, &event);
+        }
+        let step = &view.steps[0];
+        let helper = step.subagents().next().unwrap();
+        assert_eq!(helper.status, SubagentStatus::Stopped);
+        assert_eq!(
+            helper.status_line(),
+            "stopped before it reported its tokens \u{b7} 1:01"
+        );
+        assert_eq!(
+            helper.usage_label(),
+            "1:01 \u{b7} stopped before it reported its tokens"
+        );
+        assert_eq!(step.progress.tokens_used, 0);
     }
 
     #[test]
