@@ -75,9 +75,10 @@ pub const APPROVALS_REVIEWER: &str = "user";
 ///
 /// - `agents.enabled = false`, which turns Codex's own subagents off: its `collaboration` tools
 ///   (`spawn_agent`, `wait_agent`, `send_message`, `followup_task`, `interrupt_agent`,
-///   `list_agents`) and the "team of agents" instructions go. `features.multi_agent = false`
-///   isn't enough, and the setting doesn't apply while `features.multi_agent_v2` is on, which Bruk
-///   leaves off (BRUK-109);
+///   `list_agents`) and the "team of agents" instructions go (BRUK-109). `features.multi_agent =
+///   false` isn't enough, and the setting only applies while `features.multi_agent_v2` is off, so
+///   that is set off too rather than left to Codex's default (Codex 0.172 has `agents.enabled` on
+///   and `multi_agent_v2` off unless told otherwise);
 /// - Bruk's own MCP server in `mcp_servers`, when the session has it
 ///   ([`bruk_mcp::codex_mcp_servers`]);
 /// - `approvals_reviewer = "user"` ([`APPROVALS_REVIEWER`]), so escalations still come to Bruk;
@@ -86,7 +87,7 @@ pub const APPROVALS_REVIEWER: &str = "user";
 ///   sandbox;
 /// - `features.hooks`: on when the session includes the repository's settings, hooks and
 ///   instructions ([`SessionStartRequest::include_repo_instructions`]), off otherwise, when
-///   `project_doc_max_bytes = 0` keeps `AGENTS.md` out too.
+///   `project_doc_max_bytes = 0` keeps `AGENTS.md` out too; and `features.multi_agent_v2` off.
 pub fn session_config(request: &SessionStartRequest) -> Map<String, Value> {
     let mut config = Map::new();
     config.insert("agents".to_owned(), json!({ "enabled": false }));
@@ -97,7 +98,7 @@ pub fn session_config(request: &SessionStartRequest) -> Map<String, Value> {
     );
     config.insert(
         "features".to_owned(),
-        json!({ "hooks": request.include_repo_instructions }),
+        json!({ "hooks": request.include_repo_instructions, "multi_agent_v2": false }),
     );
     if !request.include_repo_instructions {
         config.insert("project_doc_max_bytes".to_owned(), json!(0));
@@ -224,7 +225,7 @@ mod tests {
                 "agents": { "enabled": false },
                 "approvals_reviewer": "user",
                 "sandbox_workspace_write": { "network_access": false, "writable_roots": [] },
-                "features": { "hooks": true },
+                "features": { "hooks": true, "multi_agent_v2": false },
             })
         );
         let with_server = request.with_bruk_mcp_server(McpServerConfig::new(
@@ -238,8 +239,8 @@ mod tests {
         let config = session_config(&with_server);
         assert_eq!(config["agents"], json!({ "enabled": false }));
         assert_eq!(config["mcp_servers"]["bruk"]["command"], "/bin/bruk");
-        // `multi_agent_v2` stays off: only hooks are set among the features.
-        assert_eq!(config["features"], json!({ "hooks": true }));
+        // `agents.enabled` only applies while `multi_agent_v2` is off, which isn't left to Codex.
+        assert_eq!(config["features"]["multi_agent_v2"], false);
     }
 
     #[test]
@@ -249,12 +250,18 @@ mod tests {
         let included =
             SessionStartRequest::new("/w", SandboxMode::ReadOnly, SessionEnvToken::new("t"));
         let config = session_config(&included);
-        assert_eq!(config["features"], json!({ "hooks": true }));
+        assert_eq!(
+            config["features"],
+            json!({ "hooks": true, "multi_agent_v2": false })
+        );
         assert!(!config.contains_key("project_doc_max_bytes"));
 
         let isolated = included.with_repo_instructions(false);
         let config = session_config(&isolated);
-        assert_eq!(config["features"], json!({ "hooks": false }));
+        assert_eq!(
+            config["features"],
+            json!({ "hooks": false, "multi_agent_v2": false })
+        );
         assert_eq!(config["project_doc_max_bytes"], 0);
         // Bruk's rules hold either way.
         assert_eq!(config["approvals_reviewer"], "user");

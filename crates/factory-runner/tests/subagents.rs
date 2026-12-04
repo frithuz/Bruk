@@ -38,8 +38,8 @@ use factory_module_api::{
 use factory_modules::PromptSubagent;
 use factory_modules::{McpRelay, ModuleHost, ModuleHostConfig, ModuleHostSlot, PermissionAnswer};
 use factory_runner::{
-    AgentModules, RunAccess, RunControlHandle, RunnerEvent, SubagentSettings, WorkflowRunRequest,
-    apply_runner_event_to_view_data, spawn_workflow_run,
+    AgentModules, GateDecision, RunAccess, RunControlHandle, RunnerEvent, SubagentSettings,
+    WorkflowRunRequest, apply_runner_event_to_view_data, spawn_workflow_run,
 };
 use factory_types::{IssueSourceAuthMode, ProjectSandboxMode, SubagentStatus, SubagentWait};
 use factory_workflows::{
@@ -1217,7 +1217,7 @@ fn the_agents_own_subagents_are_off_in_every_session() {
                         new["_meta"]["claudeCode"]["options"]["settings"]["permissions"]["deny"]
                             .as_array()
                             .unwrap();
-                    for tool in ["Agent", "Workflow", "ListAgents", "SendMessage"] {
+                    for tool in ["Agent", "Task", "Workflow", "ListAgents", "SendMessage"] {
                         assert!(denied.contains(&json!(tool)), "{tool} {new}");
                     }
                 }
@@ -1233,7 +1233,7 @@ fn the_agents_own_subagents_are_off_in_every_session() {
                 assert_eq!(configs.len(), 2);
                 for config in &configs {
                     assert_eq!(config["agents"], json!({ "enabled": false }), "{config}");
-                    assert_eq!(config["features"].get("multi_agent_v2"), None);
+                    assert_eq!(config["features"]["multi_agent_v2"], false, "{config}");
                 }
             }
             Agent::Antigravity => {
@@ -1246,6 +1246,98 @@ fn the_agents_own_subagents_are_off_in_every_session() {
                 }
             }
         }
+    }
+}
+
+// ---- Start Without It (BRUK-129) ------------------------------------------------------------
+
+/// Gatherer names `stalled`, a server of the project's, and declares Fetcher, which names it too.
+const GATHERERS: [(&str, &str); 2] = [
+    (
+        "gatherer",
+        "---\nname: Gatherer\ndescription: Gathers.\nmcp: [stalled]\nsubagents: [fetcher]\n---\nYou gather.\n",
+    ),
+    (
+        "fetcher",
+        "---\nname: Fetcher\ndescription: Fetches.\nmcp: [stalled]\n---\nYou fetch.\n",
+    ),
+];
+
+#[test]
+fn a_steps_subagents_start_without_the_servers_the_step_started_without() {
+    for agent in AGENTS {
+        let step_turns = Arc::new(AtomicU32::new(0));
+        let f = fixture(agent, {
+            let step_turns = Arc::clone(&step_turns);
+            move |turn| {
+                if turn.prompt_text() != STEP_PROMPT {
+                    turn.message("fetched");
+                    return FakeTurnEnd::end_turn();
+                }
+                if step_turns.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // The server the step names failed to start, as Claude says on the first turn.
+                    turn.notice("warning", "MCP server \"stalled\" failed to start");
+                    turn.wait_for_cancel(Duration::from_secs(10));
+                    return FakeTurnEnd::cancelled();
+                }
+                let server = turn.mcp_server("bruk").unwrap();
+                let id = delegate(&server, "delegate_to_fetcher", "Fetch.");
+                let (answers, _) = collect(&server, vec![id]);
+                turn.message(&answers);
+                FakeTurnEnd::end_turn()
+            }
+        });
+        let dir = f.repo.join(".agents");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("mcp_config.json"),
+            r#"{ "mcpServers": { "stalled": { "command": "stalled-mcp" } } }"#,
+        )
+        .unwrap();
+        for (id, text) in GATHERERS {
+            fs::write(
+                f.repo
+                    .join(BRUK_CONFIG_DIR)
+                    .join("agents")
+                    .join(format!("{id}.md")),
+                text,
+            )
+            .unwrap();
+        }
+        let mut req = f.request(Duration::from_secs(10));
+        if let WorkflowNodeDef::AgentTask(step) = &mut req.workflow.nodes[0] {
+            step.agent = Some("gatherer".to_owned());
+        }
+        let events = run_with(req, |control, event| {
+            if let RunnerEvent::McpServersBlocked { gate_id, .. } = event {
+                assert!(control.resolve_gate(
+                    gate_id,
+                    GateDecision::StartWithout {
+                        servers: vec!["stalled".to_owned()]
+                    }
+                ));
+            }
+        });
+
+        let (status, error) = run_status(&events);
+        assert_eq!(status, RunExecutionState::Succeeded, "{agent:?} {error:?}");
+        let servers = |start: &SessionStartRequest| -> Vec<String> {
+            start.mcp_servers.iter().map(|s| s.name.clone()).collect()
+        };
+        let starts = f.starts();
+        let [first, again, child] = starts.as_slice() else {
+            panic!("{agent:?}: {} sessions", starts.len());
+        };
+        assert_eq!(servers(first), ["stalled"], "{agent:?}");
+        assert!(servers(again).is_empty(), "{agent:?}");
+        // The child names the server too, but would only try it again.
+        assert!(
+            child.bruk_mcp_server.is_none(),
+            "{agent:?}: the child's session"
+        );
+        assert!(servers(child).is_empty(), "{agent:?}");
+        let run = subagent_run(&shown_step(&events), "fetcher-1");
+        assert_eq!(run.status, SubagentStatus::Finished, "{agent:?}");
     }
 }
 

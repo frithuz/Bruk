@@ -1442,6 +1442,13 @@ impl HostSession {
         *lock(&self.inner.went_quiet)
     }
 
+    /// What the running turn has reported using so far: its latest turn usage report, priced as
+    /// it came; `None` when it has reported nothing, or no turn runs. For a turn that never ends,
+    /// such as a subagent's given up on once its session was closed under it.
+    pub(crate) fn turn_usage(&self) -> Option<UsageReport> {
+        lock(&self.inner.callbacks.state).turn_usage.clone()
+    }
+
     /// The socket of the session's own MCP server, when it was given tools of Bruk's.
     pub fn bruk_mcp_socket(&self) -> Option<&std::path::Path> {
         self.inner.bruk_mcp.as_ref().map(BrukMcpEndpoint::socket)

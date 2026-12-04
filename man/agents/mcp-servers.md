@@ -120,11 +120,12 @@ changed) and Codex after 30 seconds, and then report it like any other failure.
 step names, or one that keeps its whole session from starting, as with Antigravity) can be left
 out instead. A workflow step waits, paused, with **Start Without It** for one server, or a
 **Start Without '…'** button for each and **Start Without All of Them** when there are several,
-and **Stop Run**. It applies to that step only; the run's later steps get the server again. A
-chat's red banner for each server has **Start Without It**, which leaves that server out of the
-chat from then on (a new chat gets it again) and sends the message again, and **Start Without All
-of Them** when other servers stopped the same message; when the agent went on without a server,
-**Leave It Out** keeps the chat's later turns from waiting for it. Codex can't reach SSE servers:
+and **Stop Run**. It applies to that step and its subagents only; the run's later steps get the
+server again. A chat's red banner for each server has **Start Without It**, which leaves that
+server out of the chat and its subagents from then on (a new chat gets it again) and sends the
+message again, and **Start Without All of Them** when other servers stopped the same message; when
+the agent went on without a server, **Leave It Out** keeps the chat's later turns from waiting for
+it. Codex can't reach SSE servers:
 such a server is reported the same way before Codex starts, and only that server is left out.
 
 **A session that doesn't open in time** (a minute) blames no server, whatever its servers are

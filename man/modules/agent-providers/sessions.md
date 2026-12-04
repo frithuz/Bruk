@@ -144,7 +144,7 @@ children alike:
 
 | | Claude | Codex | Antigravity |
 |---|---|---|---|
-| Turned off by | `permissions.deny` for `Agent` (once `Task`), `Workflow`, `ListAgents` and `SendMessage` (`ClaudeSandbox::session_options` adds `sandbox::claude::OWN_SUBAGENT_TOOLS`) | `agents.enabled = false` in `CODEX_CONFIG` (`sandbox::codex::session_config`), with `features.multi_agent_v2` left off; `features.multi_agent = false` isn't enough | `_meta.antigravity.disabledTools: ["invoke_subagent", "run_workflow"]` on `session/new`, `session/load` and `session/resume` (`sandbox::antigravity::session_meta`) |
+| Turned off by | `permissions.deny` for `Agent`, `Task` (its name up to Claude Code 2.1.62, claude-agent-acp 0.19.x, which can still be pinned), `Workflow`, `ListAgents` and `SendMessage` (`ClaudeSandbox::session_options` adds `sandbox::claude::OWN_SUBAGENT_TOOLS`) | `agents.enabled = false` and `features.multi_agent_v2 = false` in `CODEX_CONFIG` (`sandbox::codex::session_config`): `agents.enabled` only applies while `multi_agent_v2` is off, so don't leave that to Codex's default; `features.multi_agent = false` isn't enough | `_meta.antigravity.disabledTools: ["invoke_subagent", "run_workflow"]` on `session/new`, `session/load` and `session/resume` (`sandbox::antigravity::session_meta`) |
 
 A child session never gets Bruk's own tools, so there's one level of subagents only.
 

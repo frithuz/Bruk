@@ -412,6 +412,7 @@ fn claude_sessions_carry_the_sandbox_and_tools_of_their_mode() {
             "Write",
             "NotebookEdit",
             "Agent",
+            "Task",
             "Workflow",
             "ListAgents",
             "SendMessage"
@@ -430,7 +431,7 @@ fn claude_sessions_carry_the_sandbox_and_tools_of_their_mode() {
         write["settings"]["sandbox"]["allowUnsandboxedCommands"],
         false
     );
-    let own = json!({ "deny": ["Agent", "Workflow", "ListAgents", "SendMessage"] });
+    let own = json!({ "deny": ["Agent", "Task", "Workflow", "ListAgents", "SendMessage"] });
     assert_eq!(write["settings"]["permissions"], own);
     assert_eq!(full["settings"]["permissions"], own);
     assert_eq!(full["settings"]["sandbox"]["enabled"], false);

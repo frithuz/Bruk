@@ -42,6 +42,10 @@ struct Seen {
     signed_out_opens: AtomicBool,
     /// Lets a `sign out later` turn find the agent signed out.
     sign_out: AtomicBool,
+    /// A `stuck` turn has reported what it used so far.
+    reported: AtomicBool,
+    /// A `stuck` turn has ended.
+    unstuck: AtomicBool,
 }
 
 struct Agent(Arc<Seen>);
@@ -66,7 +70,7 @@ impl AgentProvider for Agent {
         &self,
         _ctx: &ModuleContext,
         request: SessionStartRequest,
-        _callbacks: Arc<dyn AgentSessionCallbacks>,
+        callbacks: Arc<dyn AgentSessionCallbacks>,
         _cancel: &CancelToken,
     ) -> Result<Arc<dyn AgentSession>, AgentError> {
         lock(&self.0.starts).push(request);
@@ -78,16 +82,19 @@ impl AgentProvider for Agent {
         Ok(Arc::new(Session {
             seen: Arc::clone(&self.0),
             cancelled: CancelToken::new(),
+            callbacks,
         }))
     }
 }
 
-/// A turn does what its task says: `hold` waits to be released or stopped, `fail` fails,
-/// `refuse` refuses, `sign out later` finds the agent signed out once told to, and anything
-/// else is answered `done: <task>` at a cost of 1¢.
+/// A turn does what its task says: `hold` waits to be released or stopped, `stuck` reports what
+/// it used so far and waits to be released whatever happens, `fail` fails, `refuse` refuses,
+/// `sign out later` finds the agent signed out once told to, and anything else is answered
+/// `done: <task>` at a cost of 1¢.
 struct Session {
     seen: Arc<Seen>,
     cancelled: CancelToken,
+    callbacks: Arc<dyn AgentSessionCallbacks>,
 }
 
 impl AgentSession for Session {
@@ -121,6 +128,16 @@ impl AgentSession for Session {
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
+                Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(usage))
+            }
+            "stuck" => {
+                self.callbacks.on_event(AgentEvent::Usage(usage.clone()));
+                self.seen.reported.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !self.seen.release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                self.seen.unstuck.store(true, Ordering::SeqCst);
                 Ok(PromptOutcome::new(StopReason::EndTurn).with_usage(usage))
             }
             "fail" => Err(AgentError::other("the model went away")),
@@ -756,6 +773,56 @@ fn closing_after_the_parents_turn_stops_the_children_nobody_waited_for() {
     assert_eq!(finished.len(), 1);
     assert_eq!(finished[0].1.outcome, ChildOutcome::Stopped);
     assert!(*lock(&f.seen.closes) >= 1, "its session was closed");
+}
+
+#[test]
+fn a_child_that_doesnt_end_once_its_session_is_closed_is_stopped_and_what_it_used_counts() {
+    let f = fixture(4, Duration::from_secs(10));
+    let id = f.start("delegate_to_reviewer", "stuck");
+    assert!(wait_until(Duration::from_secs(10), || f
+        .seen
+        .reported
+        .load(Ordering::SeqCst)));
+    let began = Instant::now();
+    // Twice the grace for it to end, the grace again once its session is closed, then given up.
+    f.subagents.close(Duration::from_millis(200));
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(*lock(&f.seen.closes) >= 1, "its session was closed");
+    assert!(!f.seen.unstuck.load(Ordering::SeqCst));
+    assert!(f.subagents.running().is_empty());
+    let finished = f.subagents.finished();
+    let [(child, report)] = finished.as_slice() else {
+        panic!("{finished:?}");
+    };
+    assert_eq!(child.id, id);
+    assert_eq!(report.outcome, ChildOutcome::Stopped);
+    assert_eq!(report.text, "Reviewer was stopped before it finished.");
+    // What it had reported using counts.
+    assert_eq!(
+        report.usage.as_ref().map(UsageReport::total_tokens),
+        Some(110)
+    );
+    assert!(report.duration.is_some());
+    let said = [
+        format!("{id} delegated"),
+        format!("{id} started"),
+        format!("{id} stopped"),
+    ];
+    assert_eq!(f.changes(), said);
+
+    // Its turn ending after all changes nothing: it stays stopped, said once and counted once.
+    f.seen.release.store(true, Ordering::SeqCst);
+    assert!(wait_until(Duration::from_secs(10), || f
+        .seen
+        .unstuck
+        .load(Ordering::SeqCst)));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(f.changes(), said);
+    assert_eq!(f.subagents.finished(), finished);
 }
 
 /// The parent's session options: a model option offering `big-model` (Big) and `fast-model`

@@ -122,9 +122,10 @@ Report a server that fails to start with `McpServerStatus` (or `AgentError::McpS
 server the step names, or one with `blocks_session`, stops the step's turn (or keeps it from being
 prompted), and the step waits for the user, who can start it again in a new session without that
 server (Start Without It), or, when there are several, without one of them (Start Without '…', a
-button for each) or all of them (Start Without All of Them), or stop the run (Stop Run). A session
-that timed out while opening (`AgentError::Timeout`), whatever its MCP servers were doing, waits
-for the user to try again (Try Again). A step whose turn the host cancelled for going quiet shows
+button for each) or all of them (Start Without All of Them), or stop the run (Stop Run); the step's
+subagents leave out the servers it was started again without too. A session that timed out while
+opening (`AgentError::Timeout`), whatever its MCP servers were doing, waits for the user to try
+again (Try Again). A step whose turn the host cancelled for going quiet shows
 as timed out and holds its run at that step, to run it again in a new session (Retry Step) or stop.
 A step whose session or turn fails with `AgentError::AuthRequired` shows as needing sign-in and
 holds its run at that step the same way, and Bruk checks the agent again at once; so does a step

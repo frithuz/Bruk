@@ -43,8 +43,9 @@ aren't available.
   worktree or the project's checkout, with the project's variables and its "Agent and steps"
   secrets. A read-only subagent on Antigravity works in a throwaway copy of that working
   directory instead (see [Read-only subagents on Antigravity](#read-only-subagents-on-antigravity)).
-- **Its own definition:** its instructions and skills, its `mcp:` list (chosen as a step's are),
-  whether it loads the repository's own settings, hooks and `CLAUDE.md` or `AGENTS.md`
+- **Its own definition:** its instructions and skills, its `mcp:` list (chosen as a step's are,
+  less any server its step or chat left out with **Start Without It**, which it would only try
+  again), whether it loads the repository's own settings, hooks and `CLAUDE.md` or `AGENTS.md`
   (Antigravity reads `AGENTS.md` and `GEMINI.md` itself either way), and its effort.
 - **Its own tool lists,** `tools.allow` and `tools.deny`, not those of the agent that starts it.
   Bruk holds it to them as it holds a step's agent, whichever agent it runs on.
@@ -154,7 +155,9 @@ nodes:
 - **Costs.** What a subagent uses counts toward its step, the run's cost and the per-run budget,
   or toward its chat turn and the chat's totals (see [Costs and budgets](../costs/README.md)).
 - **Stop** ends the subagents first, then the step's or chat's own turn. A subagent still running
-  when the step's agent finishes, or when the chat's reply ends, is stopped. Quitting Bruk ends
+  when the step's agent finishes, or when the chat's reply ends, is stopped. One that still hasn't
+  ended some seconds later has its session closed, and if even that doesn't end it, Bruk gives up
+  on it: it shows as stopped, and what it had used until then still counts. Quitting Bruk ends
   subagents before the agents that started them.
 - **Signed out.** A subagent runs on its step's or chat's agent, so one whose session won't open,
   or whose turn fails, because that agent isn't signed in stops its step or chat the way the
@@ -184,6 +187,9 @@ agent that step runs on:
 
 - **A subagent Bruk can't find**, or whose definition doesn't load (a broken `extends`), is an
   issue: a step or chat whose agent declares it fails before the agent starts.
+- **A subagent whose `skills:` names a skill Bruk can't find** is an issue too, and a step or chat
+  whose agent declares it fails before the agent starts, as it does for a skill the step or its
+  agent names.
 - **A subagent that declares subagents of its own** gets a warning that they're ignored. There's
   one level only, so it never gets their tools; an agent's `subagents:` count only when it runs a
   step or chat itself.
@@ -202,6 +208,6 @@ A workflow file whose `max_concurrent_subagents` isn't a whole number of at leas
 
 Claude, Codex and Antigravity each have subagents of their own. Bruk turns them off in every step
 and chat, so an agent hands work only to the subagents its Bruk agent declares, held to their
-definitions: Claude's `Agent` tool (formerly `Task`, with `Workflow`, `ListAgents` and
-`SendMessage`), Codex's agent roles and collaboration tools, and Antigravity's subagents and
-workflows.
+definitions: Claude's `Agent` tool, and `Task`, its name up to Claude Code 2.1.62 in case an older
+version is pinned, with `Workflow`, `ListAgents` and `SendMessage`; Codex's agent roles and
+collaboration tools; and Antigravity's subagents and workflows.

@@ -1367,6 +1367,9 @@ pub enum SubagentProblem {
     Unknown { subagent: String },
     /// Its definition doesn't resolve (its `extends` is broken): the same.
     Unresolved { subagent: String, error: String },
+    /// Its `skills:` names a skill no definition has: a step or chat with the agent that declares
+    /// it fails, as it does for one of the agent's own skills.
+    UnknownSkill { subagent: String, skill: String },
     /// It declares subagents of its own, which it never gets: there's one level only.
     DeclaresSubagents { subagent: String, own: Vec<String> },
     /// It asks for a model the agent it runs on doesn't offer, so it runs on its parent's.
@@ -1385,7 +1388,9 @@ impl SubagentProblem {
     /// An error for a subagent that can't run, a warning for one that runs other than it says.
     pub fn severity(&self) -> DiagnosticSeverity {
         match self {
-            Self::Unknown { .. } | Self::Unresolved { .. } => DiagnosticSeverity::Error,
+            Self::Unknown { .. } | Self::Unresolved { .. } | Self::UnknownSkill { .. } => {
+                DiagnosticSeverity::Error
+            }
             Self::DeclaresSubagents { .. }
             | Self::ModelNotOffered { .. }
             | Self::DeniesBrukTools { .. } => DiagnosticSeverity::Warning,
@@ -1399,6 +1404,12 @@ impl fmt::Display for SubagentProblem {
             Self::Unknown { subagent } => write!(f, "references unknown subagent '{subagent}'"),
             Self::Unresolved { subagent, error } => {
                 write!(f, "subagent '{subagent}' can't be used: {error}")
+            }
+            Self::UnknownSkill { subagent, skill } => {
+                write!(
+                    f,
+                    "subagent '{subagent}' references unknown skill '{skill}'"
+                )
             }
             Self::DeclaresSubagents { subagent, own } => write!(
                 f,
@@ -2352,9 +2363,10 @@ impl BrukCatalog {
 
     /// What's wrong with the subagents `agent` declares, when it runs on `provider` (`None` when
     /// that isn't known, which leaves their models unchecked) and that agent offers `models`: one
-    /// no agent has the id of, or whose definition doesn't resolve; one that declares subagents of
-    /// its own, which it never gets; and one that asks for a model the agent doesn't offer. Also
-    /// deny rules of `agent`'s own that could be about the tools that start its subagents.
+    /// no agent has the id of, or whose definition doesn't resolve; one whose `skills:` names a
+    /// skill no definition has; one that declares subagents of its own, which it never gets; and
+    /// one that asks for a model the agent doesn't offer. Also deny rules of `agent`'s own that
+    /// could be about the tools that start its subagents.
     pub fn subagent_problems(
         &self,
         agent: &ResolvedAgent,
@@ -2384,6 +2396,14 @@ impl BrukCatalog {
                     continue;
                 }
             };
+            for skill in &resolved.skills {
+                if self.resolve_skill(skill).is_none() {
+                    problems.push(SubagentProblem::UnknownSkill {
+                        subagent: subagent.clone(),
+                        skill: skill.clone(),
+                    });
+                }
+            }
             if !resolved.subagents.is_empty() {
                 problems.push(SubagentProblem::DeclaresSubagents {
                     subagent: subagent.clone(),
@@ -4859,6 +4879,37 @@ mod tests {
         assert_eq!(
             diagnostics_of(&catalog.validate_with_models(&unlisted), "project/lead").len(),
             3
+        );
+    }
+
+    #[test]
+    fn a_subagents_unknown_skill_is_an_error_of_the_agent_that_declares_it() {
+        let temp = TempDir::new().unwrap();
+        let catalog = project_with_agents(
+            &temp,
+            &[
+                ("lead", "---\nname: Lead\nsubagents: [helper]\n---\nLead.\n"),
+                (
+                    "helper",
+                    "---\nname: Helper\nskills: [minimal-diffs, ghost]\n---\nHelp.\n",
+                ),
+            ],
+        );
+        let diagnostics = catalog.validate();
+        assert_eq!(
+            diagnostics_of(&diagnostics, "project/lead"),
+            [(
+                DiagnosticSeverity::Error,
+                "Subagent 'helper' references unknown skill 'ghost'".to_owned()
+            )]
+        );
+        // And of the subagent's own definition, as for any agent.
+        assert_eq!(
+            diagnostics_of(&diagnostics, "project/helper"),
+            [(
+                DiagnosticSeverity::Error,
+                "References unknown skill 'ghost'".to_owned()
+            )]
         );
     }
 

@@ -29,8 +29,9 @@
 //!   afterwards or put anything back. What it shows and reports names the working directory's
 //!   paths, not the copy's, and the paths in its task name the copy's.
 //! - **Stop and close.** [`Subagents::close`] stops every child and waits for them to end, so
-//!   their usage counts: call it before stopping or closing the parent, so children end first.
-//!   [`Subagents::stop`] only asks them to stop.
+//!   their usage counts: call it before stopping or closing the parent, so children end first. One
+//!   that hasn't ended even once its session has been closed under it is reported stopped, with
+//!   what it reported using so far. [`Subagents::stop`] only asks them to stop.
 //! - **Quiet children** (BRUK-123). What a child does counts toward its parent's quiet timeout,
 //!   through the clock their session requests share, and the parent's calls of these tools don't,
 //!   so a parent that only waits for children that have gone quiet times out with them. The
@@ -432,10 +433,12 @@ pub enum ChildSignal {
 
 enum Phase {
     Queued,
-    /// Its thread runs it; its session once open, for Stop.
+    /// Its thread runs it; its session once open, for Stop; and since when, for a child given up
+    /// on ([`Subagents::close`]).
     Running {
         cancel: CancelToken,
         session: Option<Arc<HostSession>>,
+        began: Instant,
     },
     Done(ChildReport),
 }
@@ -571,9 +574,12 @@ impl Subagents {
     }
 
     /// Stops every child, as [`Subagents::stop`] does, and waits up to `2 × grace` for them to
-    /// end, closing the sessions of any that haven't by then. Call it before stopping or closing
-    /// the parent, so its children have ended first: on Stop, and once the parent's turn is over
-    /// (when nobody waits for the children still running).
+    /// end, closing the sessions of any that haven't by then and waiting up to `grace` more for
+    /// those to end. One still running after that is given up on: it's reported stopped, with what
+    /// its session reported using so far, so it shows as stopped and its usage counts
+    /// ([`Subagents::finished`]); its own end, should it come, changes nothing. Call it before
+    /// stopping or closing the parent, so its children have ended first: on Stop, and once the
+    /// parent's turn is over (when nobody waits for the children still running).
     pub fn close(&self, grace: Duration) {
         let inner = &self.inner;
         let running = lock(&inner.state).running();
@@ -581,16 +587,9 @@ impl Subagents {
             log::info!(target: "bruk::modules", "subagents.closing running={running}");
         }
         inner.stop(grace);
-        let deadline = Instant::now() + grace * 2;
-        let mut state = lock(&inner.state);
-        while state.running() > 0 {
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            state = inner
-                .changed
-                .wait_timeout(state, left.min(POLL))
-                .map_or_else(|poisoned| poisoned.into_inner().0, |(state, _)| state);
+        let state = inner.wait_for_children(lock(&inner.state), grace * 2);
+        if state.running() == 0 {
+            return;
         }
         let stuck: Vec<Arc<HostSession>> = state
             .children
@@ -604,9 +603,40 @@ impl Subagents {
             })
             .collect();
         drop(state);
-        for session in stuck {
+        for session in &stuck {
             log::warn!(target: "bruk::modules", "subagents.force_close");
             session.close();
+        }
+        // Closing a session ends its turn, which usually ends the child with its own report.
+        let mut state = inner.wait_for_children(lock(&inner.state), grace);
+        let given_up: Vec<(SubagentChild, ChildReport)> = state
+            .children
+            .iter_mut()
+            .filter_map(|child| {
+                let Phase::Running { session, began, .. } = &child.phase else {
+                    return None;
+                };
+                let usage = session.as_ref().and_then(|session| session.turn_usage());
+                let mut report = ChildReport::new(
+                    ChildOutcome::Stopped,
+                    format!(
+                        "{} was stopped before it finished.",
+                        child.info.subagent.name
+                    ),
+                    usage,
+                );
+                report.duration = Some(began.elapsed());
+                child.phase = Phase::Done(report.clone());
+                Some((child.info.clone(), report))
+            })
+            .collect();
+        drop(state);
+        inner.changed.notify_all();
+        for (child, report) in &given_up {
+            log::warn!(target: "bruk::modules", "subagent.given_up id={}", child.id);
+            inner
+                .launcher
+                .on_change(child, ChildChange::Finished(report));
         }
     }
 
@@ -698,6 +728,7 @@ impl Inner {
                 Phase::Running {
                     cancel: CancelToken::new(),
                     session: None,
+                    began: Instant::now(),
                 }
             };
             state.children.push(Child {
@@ -950,13 +981,24 @@ impl Inner {
     }
 
     /// Records how `child` ended, tells its launcher, wakes the waits, and starts the next queued
-    /// child unless Bruk is stopping.
+    /// child unless Bruk is stopping. A child given up on when its parent closed
+    /// ([`Subagents::close`]) has been said to have stopped already, so its end comes too late to
+    /// change that.
     fn finish(this: &Arc<Self>, child: &SubagentChild, report: ChildReport) {
+        if lock(&this.state)
+            .child(&child.id)
+            .is_some_and(Child::is_done)
+        {
+            log::info!(target: "bruk::modules", "subagent.ended_after_close id={}", child.id);
+            return;
+        }
         this.launcher
             .on_change(child, ChildChange::Finished(&report));
         let next = {
             let mut state = lock(&this.state);
-            if let Some(done) = state.children.iter_mut().find(|c| c.info.id == child.id) {
+            if let Some(done) = state.children.iter_mut().find(|c| c.info.id == child.id)
+                && !done.is_done()
+            {
                 done.phase = Phase::Done(report);
             }
             let room = !state.stopping && state.running() < this.limit;
@@ -969,6 +1011,7 @@ impl Inner {
                         queued.phase = Phase::Running {
                             cancel: CancelToken::new(),
                             session: None,
+                            began: Instant::now(),
                         };
                         queued.info.clone()
                     })
@@ -980,6 +1023,25 @@ impl Inner {
             log::info!(target: "bruk::modules", "subagent.starting id={} from=queue", next.id);
             Self::spawn(this, next);
         }
+    }
+
+    /// Waits up to `limit` for every running child to end, with `state` locked, and gives it back.
+    fn wait_for_children<'a>(
+        &self,
+        mut state: std::sync::MutexGuard<'a, State>,
+        limit: Duration,
+    ) -> std::sync::MutexGuard<'a, State> {
+        let deadline = Instant::now() + limit;
+        while state.running() > 0 {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            state = self
+                .changed
+                .wait_timeout(state, left.min(POLL))
+                .map_or_else(|poisoned| poisoned.into_inner().0, |(state, _)| state);
+        }
+        state
     }
 
     fn stop(&self, grace: Duration) {
@@ -1002,7 +1064,9 @@ impl Inner {
                         child.phase = Phase::Done(report.clone());
                         queued.push((child.info.clone(), report));
                     }
-                    Phase::Running { cancel, session } => {
+                    Phase::Running {
+                        cancel, session, ..
+                    } => {
                         running.push((cancel.clone(), session.clone()));
                     }
                     Phase::Done(_) => {}

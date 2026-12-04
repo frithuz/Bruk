@@ -1793,8 +1793,9 @@ impl WorkflowEditorDocument {
 
     /// Runs structural editor validation plus catalog reference checks for agents, skills, and
     /// composites, and checks the subagents each step's agent declares (BRUK-114): one the catalog
-    /// doesn't have is an issue, and one that declares subagents of its own, or asks for a model
-    /// `models` says the step's agent doesn't offer, a warning.
+    /// doesn't have, or whose `skills:` names a skill it doesn't have, is an issue, and one that
+    /// declares subagents of its own, or asks for a model `models` says the step's agent doesn't
+    /// offer, a warning.
     pub fn validate_with_catalog(
         &self,
         catalog: &BrukCatalog,
@@ -3121,6 +3122,36 @@ mod tests {
             report.warnings,
             [nested("Lead on Codex"), nested("Lead by default")]
         );
+    }
+
+    #[test]
+    fn validation_reports_a_subagents_unknown_skill_as_an_issue_of_its_step() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let agents = temp
+            .path()
+            .join(crate::BRUK_CONFIG_DIR)
+            .join(crate::BRUK_AGENTS_SUBDIR);
+        std::fs::create_dir_all(&agents).unwrap();
+        for (id, raw) in [
+            ("lead", "---\nname: Lead\nsubagents: [helper]\n---\nLead.\n"),
+            (
+                "helper",
+                "---\nname: Helper\nskills: [minimal-diffs, ghost]\n---\nHelp.\n",
+            ),
+        ] {
+            std::fs::write(agents.join(format!("{id}.md")), raw).unwrap();
+        }
+        let catalog = BrukCatalog::load_for_project(temp.path());
+        let original = shell_workflow(vec![agent_step("lead", "Lead", Some("claude"))]);
+        let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+
+        let report = doc.validate_with_catalog(&catalog, &AgentModels::default());
+        assert!(!report.is_valid);
+        assert_eq!(
+            report.issues,
+            ["Step 'Lead': subagent 'helper' references unknown skill 'ghost'."]
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     }
 
     #[test]

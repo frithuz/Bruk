@@ -217,7 +217,7 @@ fn new_resume_and_load_apply_the_session_policy() {
         "shell_environment_policy":{"exclude":["HIDDEN_*","CODEX_CONFIG"]},
         "agents":{"enabled":false},"approvals_reviewer":"user",
         "sandbox_workspace_write":{"network_access":false,"writable_roots":[]},
-        "features":{"hooks":true}})
+        "features":{"hooks":true,"multi_agent_v2":false}})
     );
     // The last session there (`session/load`) left the repository out, so its folder is
     // untrusted now; one that includes it trusts it again.
@@ -227,7 +227,10 @@ fn new_resume_and_load_apply_the_session_policy() {
         Some("untrusted")
     );
     let load = last_codex_config(&f);
-    assert_eq!(load["features"], json!({ "hooks": false }));
+    assert_eq!(
+        load["features"],
+        json!({ "hooks": false, "multi_agent_v2": false })
+    );
     assert_eq!(load["project_doc_max_bytes"], 0);
     let events = callbacks.events();
     assert!(events.iter().any(|e| matches!(e, AgentEvent::McpServerStatus{server_name,state:McpServerState::Failed,message} if server_name=="docs" && message.as_deref()==Some("The docs server timed out"))));
@@ -468,7 +471,10 @@ fn a_session_that_leaves_the_repository_out_keeps_its_hooks_and_agents_md_out() 
 
     open(f.request().with_repo_instructions(false));
     let config = last_codex_config(&f);
-    assert_eq!(config["features"], json!({ "hooks": false }));
+    assert_eq!(
+        config["features"],
+        json!({ "hooks": false, "multi_agent_v2": false })
+    );
     assert_eq!(config["project_doc_max_bytes"], 0);
     assert_eq!(config["approvals_reviewer"], "user");
     assert_eq!(level(&f.workspace).as_deref(), Some("untrusted"));
@@ -484,7 +490,10 @@ fn a_session_that_leaves_the_repository_out_keeps_its_hooks_and_agents_md_out() 
     open(f.request());
     assert_eq!(level(&f.workspace).as_deref(), Some("trusted"));
     let config = last_codex_config(&f);
-    assert_eq!(config["features"], json!({ "hooks": true }));
+    assert_eq!(
+        config["features"],
+        json!({ "hooks": true, "multi_agent_v2": false })
+    );
     assert!(config.get("project_doc_max_bytes").is_none());
 }
 

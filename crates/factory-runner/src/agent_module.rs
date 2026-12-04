@@ -10,9 +10,10 @@
 //! A step whose agent declares subagents (BRUK-111) gives its session their start and wait tools
 //! ([`Subagents`]): each child runs in a session of its own on the step's agent, in the step's
 //! working directory with its environment and secrets, built from the subagent's definition
-//! ([`ChildLauncher`]), never in a wider mode than the step's. Its permission questions go to the
-//! Inbox naming it and its parent, what it used counts toward the step, and Stop ends the
-//! children before the step's own turn.
+//! ([`ChildLauncher`]), never in a wider mode than the step's, and without the MCP servers the step
+//! was started again without (Start Without It). Its permission questions go to the Inbox naming
+//! it and its parent, what it used counts toward the step, and Stop ends the children before the
+//! step's own turn.
 //!
 //! What the children do shows in the step's transcript (BRUK-113): each child's run where the
 //! start call that began it was ([`StepTranscriptEntry::Subagent`]), with its replies, tool calls
@@ -348,7 +349,8 @@ struct StepChildren {
     launcher: Arc<ChildLauncher>,
 }
 
-/// The subagents of the step's session about to open with `request`, when its agent declares any.
+/// The subagents of the step's session about to open with `request`, when its agent declares any,
+/// each without the servers the step started without.
 fn step_children(
     cursor: &ExecutionCursor<'_>,
     host: &Arc<ModuleHost>,
@@ -378,7 +380,17 @@ fn step_children(
         agent: host
             .agent(transcript.provider.as_str())
             .map(|info| info.descriptor),
-        specs: bundle.subagents.clone(),
+        // A server the user chose to start the step without would hold its children up the same
+        // way, so they go without it too, as a chat's do.
+        specs: bundle
+            .subagents
+            .iter()
+            .cloned()
+            .map(|mut spec| {
+                spec.mcp.leave_out(&transcript.started_without);
+                spec
+            })
+            .collect(),
         redactor: cursor.redactor.clone(),
     });
     let settings = cursor.request.subagents;
@@ -548,6 +560,9 @@ struct StepTranscript<'a> {
     provider: AgentProviderId,
     /// The servers the step's sessions get: the step's own, less any it started without.
     mcp: ResolvedMcpSet,
+    /// The servers the user chose to start the step without (Start Without It), which its
+    /// subagents start without too, as a chat's do.
+    started_without: Vec<String>,
     attempt_banner: Option<AttemptBanner>,
     message: String,
     tools: Vec<PendingTool>,
@@ -1395,6 +1410,11 @@ fn wait_to_start_without(
         return false;
     }
     transcript.mcp.leave_out(&left_out);
+    for server in &left_out {
+        if !transcript.started_without.contains(server) {
+            transcript.started_without.push(server.clone());
+        }
+    }
     transcript.mcp_blocking.clear();
     let _ = cursor.tx.send(RunnerEvent::StepResumed { step_index });
     let names = left_out
@@ -1542,6 +1562,7 @@ pub(crate) fn execute_module_step(
         step_name: &step.name,
         provider: provider.clone(),
         mcp: bundle.mcp.clone(),
+        started_without: Vec::new(),
         attempt_banner: attempt.filter(|&a| a > 1).map(|a| AttemptBanner {
             summary: format!("Attempt {a}"),
             details: "Re-running with previous attempt outputs".to_owned(),

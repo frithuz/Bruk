@@ -513,6 +513,7 @@ fn read_only_sessions_have_no_writing_tools() {
             "Write",
             "NotebookEdit",
             "Agent",
+            "Task",
             "Workflow",
             "ListAgents",
             "SendMessage"
@@ -1408,6 +1409,7 @@ fn the_agents_tool_lists_reach_claudes_settings_and_its_requests_name_their_tool
             "WebFetch",
             "WebSearch",
             "Agent",
+            "Task",
             "Workflow",
             "ListAgents",
             "SendMessage"
@@ -1445,7 +1447,7 @@ fn the_agents_tool_lists_reach_claudes_settings_and_its_requests_name_their_tool
     let new = &f.fake.received("session/new")[1];
     assert_eq!(
         new["_meta"]["claudeCode"]["options"]["settings"]["permissions"],
-        json!({ "deny": ["Agent", "Workflow", "ListAgents", "SendMessage"] })
+        json!({ "deny": ["Agent", "Task", "Workflow", "ListAgents", "SendMessage"] })
     );
     assert!(
         callbacks

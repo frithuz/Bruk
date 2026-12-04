@@ -37,6 +37,10 @@ pub enum StepContextError {
     SkillNotFound(String),
     #[error("referenced subagent '{0}' was not found in catalog")]
     SubagentNotFound(String),
+    /// A declared subagent's `skills:` names a skill the catalog doesn't have: it fails the step
+    /// or chat turn as one of the agent's or step's own would.
+    #[error("skill '{skill}' referenced by subagent '{subagent}' was not found in catalog")]
+    SubagentSkillNotFound { subagent: String, skill: String },
 }
 
 /// Template variable values available when rendering a workflow step prompt or command. A run
@@ -400,9 +404,13 @@ pub fn compile_step_context(
                 sub_sections.push(resolved_sub.instructions.trim().to_owned());
             }
             for sub_skill_ref in &resolved_sub.skills {
-                if let Some(sk) = catalog.resolve_skill(sub_skill_ref)
-                    && !sk.instructions.trim().is_empty()
-                {
+                let sk = catalog.resolve_skill(sub_skill_ref).ok_or_else(|| {
+                    StepContextError::SubagentSkillNotFound {
+                        subagent: sub_ref.clone(),
+                        skill: sub_skill_ref.clone(),
+                    }
+                })?;
+                if !sk.instructions.trim().is_empty() {
                     sub_sections.push(format!(
                         "## Skill: {}\n\n{}",
                         sk.name,
@@ -708,6 +716,59 @@ mod tests {
         assert_eq!(scout.sandbox, ProjectSandboxMode::WorkspaceWrite);
         assert_eq!(scout.description, "Scout");
         assert!(scout.include_repo_instructions);
+    }
+
+    #[test]
+    fn a_subagents_unknown_skill_fails_the_step_as_its_parents_own_does() {
+        let temp = TempDir::new().unwrap();
+        let agents = temp.path().join(BRUK_CONFIG_DIR).join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        for (id, raw) in [
+            ("lead", "---\nname: Lead\nsubagents: [helper]\n---\nLead.\n"),
+            (
+                "helper",
+                "---\nname: Helper\nskills: [minimal-diffs, ghost]\n---\nYou help.\n",
+            ),
+            (
+                "careless",
+                "---\nname: Careless\nskills: [ghost]\n---\nCareless.\n",
+            ),
+        ] {
+            fs::write(agents.join(format!("{id}.md")), raw).unwrap();
+        }
+        let catalog = BrukCatalog::load_for_project(temp.path());
+        let compile = |agent: &str| {
+            let mut step = agent_step(AgentProviderId::from_static("claude"));
+            step.agent = Some(agent.to_owned());
+            compile_step_context(
+                &catalog,
+                &step,
+                &TemplateContext::default(),
+                AgentProviderId::from_static("claude"),
+                ProjectSandboxMode::WorkspaceWrite,
+                None,
+                StepMcpScope::none(),
+            )
+        };
+
+        let err = compile("lead").unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                StepContextError::SubagentSkillNotFound { subagent, skill }
+                    if subagent == "helper" && skill == "ghost"
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "skill 'ghost' referenced by subagent 'helper' was not found in catalog"
+        );
+        // The same as the step's agent's own unknown skill.
+        assert!(matches!(
+            compile("careless").unwrap_err(),
+            StepContextError::SkillNotFound(skill) if skill == "ghost"
+        ));
     }
 
     fn scope<'a>(

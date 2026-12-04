@@ -49,11 +49,12 @@ pub const MODE_ACCEPT_EDITS: &str = "acceptEdits";
 pub const READ_ONLY_DENIED_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
 
 /// The tools that lead to Claude's own subagents, which no session has, so its agent hands work
-/// only to the subagents Bruk runs (BRUK-111): `Agent` (its subagents, once called `Task`),
-/// `Workflow` (scripts that orchestrate subagents), `ListAgents` (subagents, teammates and other
-/// sessions to message) and the deferred `SendMessage`. Denied, a tool isn't offered at all,
-/// deferred or not.
-pub const OWN_SUBAGENT_TOOLS: &[&str] = &["Agent", "Workflow", "ListAgents", "SendMessage"];
+/// only to the subagents Bruk runs (BRUK-111): `Agent` (its subagents) and `Task`, their tool's
+/// name up to Claude Code 2.1.62 (claude-agent-acp 0.19.x), which can still be pinned or rolled
+/// back to (later versions take `Task` in rules as `Agent`), `Workflow` (scripts that
+/// orchestrate subagents), `ListAgents` (subagents, teammates and other sessions to message) and
+/// the deferred `SendMessage`. Denied, a tool isn't offered at all, deferred or not.
+pub const OWN_SUBAGENT_TOOLS: &[&str] = &["Agent", "Task", "Workflow", "ListAgents", "SendMessage"];
 
 /// The file in Claude's config folder (`CLAUDE_CONFIG_DIR`) that [`config_settings`] goes in.
 pub const CONFIG_SETTINGS_FILE: &str = "settings.json";
@@ -559,7 +560,7 @@ mod tests {
                 "settings": {
                     "permissions": { "deny": [
                         "Edit", "Write", "NotebookEdit",
-                        "Agent", "Workflow", "ListAgents", "SendMessage",
+                        "Agent", "Task", "Workflow", "ListAgents", "SendMessage",
                     ] },
                     "sandbox": {
                         "enabled": true,
@@ -582,7 +583,7 @@ mod tests {
             json!({
                 "allowDangerouslySkipPermissions": false,
                 "settings": {
-                    "permissions": { "deny": ["Agent", "Workflow", "ListAgents", "SendMessage"] },
+                    "permissions": { "deny": ["Agent", "Task", "Workflow", "ListAgents", "SendMessage"] },
                     "sandbox": {
                         "enabled": true,
                         "allowUnsandboxedCommands": false,
@@ -614,6 +615,7 @@ mod tests {
                 "WebFetch",
                 "WebSearch",
                 "Agent",
+                "Task",
                 "Workflow",
                 "ListAgents",
                 "SendMessage"
@@ -685,6 +687,7 @@ mod tests {
                 "Write",
                 "NotebookEdit",
                 "Agent",
+                "Task",
                 "Workflow",
                 "ListAgents",
                 "SendMessage"
@@ -728,6 +731,7 @@ mod tests {
                 "Bash(rm:*)",
                 "Monitor(rm:*)",
                 "Agent",
+                "Task",
                 "Workflow",
                 "ListAgents",
                 "SendMessage"
@@ -746,6 +750,10 @@ mod tests {
 
     #[test]
     fn no_session_has_claudes_own_subagents_whatever_its_tool_lists_say() {
+        // Their tool under both its names: `Task` up to Claude Code 2.1.62, `Agent` after.
+        for tool in ["Agent", "Task", "Workflow", "ListAgents", "SendMessage"] {
+            assert!(OWN_SUBAGENT_TOOLS.contains(&tool), "{tool}");
+        }
         let allowing = ToolPolicy::new(["Read", "Agent", "Task"], Vec::<String>::new());
         for mode in [
             SandboxMode::ReadOnly,
@@ -771,7 +779,7 @@ mod tests {
 
     #[test]
     fn full_access_and_machines_without_the_sandbox_turn_it_off() {
-        let own = json!({ "deny": ["Agent", "Workflow", "ListAgents", "SendMessage"] });
+        let own = json!({ "deny": ["Agent", "Task", "Workflow", "ListAgents", "SendMessage"] });
         let full = ClaudeSandbox::new(true).session_options(&request(SandboxMode::FullAccess));
         assert_eq!(
             full["settings"],
@@ -794,6 +802,7 @@ mod tests {
                 "Write",
                 "NotebookEdit",
                 "Agent",
+                "Task",
                 "Workflow",
                 "ListAgents",
                 "SendMessage"

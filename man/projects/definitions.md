@@ -70,7 +70,8 @@ so a project's `reviewer` with `extends: reviewer` builds on Bruk's.
 A skill is instructions an agent or step gets on top of its own: a Markdown file with `id`, `name`
 and `description` in its frontmatter and the instructions after it. Only the skills an agent's or a
 step's `skills:` names reach it, after the agent's own instructions. A step whose agent or own
-`skills:` names a skill no definition has fails (Validate reports one the step names).
+`skills:` names a skill no definition has fails, and so does one whose agent declares a subagent
+whose `skills:` does (Validate reports one the step or one of its agent's subagents names).
 
 ## Workflows
 
