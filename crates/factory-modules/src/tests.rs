@@ -2912,6 +2912,222 @@ fn calls_of_bruks_own_tools_dont_keep_a_quiet_turn_going() {
     assert_eq!(cancels.load(Ordering::SeqCst), 1);
 }
 
+/// Usage reports aren't work (BRUK-152): agents send one with every model response, so a turn
+/// whose agent sends nothing else, in a session without subagents, goes quiet once the quiet
+/// timeout passes, and so does one whose subagent, sharing its clock, sends only usage reports.
+#[test]
+fn usage_reports_dont_keep_a_quiet_turn_going() {
+    let cancels = Arc::new(AtomicU32::new(0));
+    let seen = Arc::clone(&cancels);
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        let report = || {
+            turn.callbacks.on_event(AgentEvent::Usage(
+                UsageReport::new(UsageScope::SessionTotal)
+                    .with_context_used_tokens(1_000)
+                    .with_context_window_tokens(200_000)
+                    .with_cost_micros(50_000),
+            ));
+        };
+        // The other session reports usage for a second and a half, and nothing else.
+        if turn.working_dir.ends_with("child") {
+            for _ in 0..30 {
+                report();
+                thread::sleep(Duration::from_millis(50));
+            }
+            return Ok(PromptOutcome::new(StopReason::EndTurn));
+        }
+        // The first turn reports usage until the host cancels it; the second says nothing.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let before = seen.load(Ordering::SeqCst);
+        while seen.load(Ordering::SeqCst) == before
+            && !turn.cancel.is_cancelled()
+            && Instant::now() < deadline
+        {
+            if turn.number == 1 {
+                report();
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Ok(PromptOutcome::new(StopReason::Cancelled))
+    });
+    let mut agent = FakeAgent::new("fake", AgentCapabilities::new().with_cancel(true), script);
+    agent.cancels = Arc::clone(&cancels);
+    let f = host_with(agent);
+    let limit = Duration::from_millis(300);
+    let request = request(&f, SandboxMode::WorkspaceWrite).with_quiet_timeout(limit);
+    let (session, events) = open(&f, request.clone());
+
+    let started = Instant::now();
+    let outcome = session
+        .prompt(PromptRequest::text("go"), &CancelToken::new())
+        .unwrap();
+    let took = started.elapsed();
+    assert_eq!(outcome.stop_reason, StopReason::Cancelled);
+    assert_eq!(session.went_quiet(), Some(limit));
+    assert_eq!(cancels.load(Ordering::SeqCst), 1);
+    assert!(took >= limit && took < Duration::from_secs(5), "{took:?}");
+    // They still reach the sink.
+    assert!(
+        lock(&events)
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Usage(_)))
+    );
+
+    // A session opened from a clone of the request, as a subagent's is, that only reports usage
+    // doesn't keep the clock going either.
+    let mut child = request;
+    child.quiet_timeout = None;
+    child.working_dir = f.home.path().join("child");
+    std::fs::create_dir_all(&child.working_dir).unwrap();
+    let (child, _) = open(&f, child);
+    let reporting = thread::spawn(move || {
+        child
+            .prompt(PromptRequest::text("dig"), &CancelToken::new())
+            .unwrap();
+    });
+    let started = Instant::now();
+    session
+        .prompt(PromptRequest::text("go"), &CancelToken::new())
+        .unwrap();
+    let took = started.elapsed();
+    reporting.join().unwrap();
+    assert_eq!(session.went_quiet(), Some(limit));
+    assert_eq!(cancels.load(Ordering::SeqCst), 2);
+    assert!(
+        took >= limit && took < Duration::from_millis(1_200),
+        "{took:?}"
+    );
+}
+
+/// Answers a wait with "still running", and says whether the subagents it stands for are running.
+struct Waiting(Arc<AtomicBool>);
+
+impl crate::BrukToolHandler for Waiting {
+    fn call(&self, _: &BrukToolCall, _: &CancelToken) -> Result<String, String> {
+        Ok("Still running: `helper-1`.".to_owned())
+    }
+
+    fn work_running(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// While its subagents run, only an agent's own tool calls keep its turn going (BRUK-152): a turn
+/// whose agent writes, thinks, plans and reports usage between waits for subagents that have gone
+/// quiet is cancelled once the quiet timeout passes, as models write a line between waits. One
+/// that also calls another tool between waits keeps going, and so does one whose agent writes
+/// between waits once its subagents have ended.
+#[test]
+fn while_subagents_run_only_the_agents_tool_calls_keep_its_turn_going() {
+    let cancels = Arc::new(AtomicU32::new(0));
+    let seen = Arc::clone(&cancels);
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        let send = |event: AgentEvent| turn.callbacks.on_event(event);
+        // The first turn waits for up to 10 s; the others for 800 ms.
+        let until = if turn.number == 1 {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_millis(800)
+        };
+        let deadline = Instant::now() + until;
+        let before = seen.load(Ordering::SeqCst);
+        let mut waits = 0;
+        while Instant::now() < deadline
+            && seen.load(Ordering::SeqCst) == before
+            && !turn.cancel.is_cancelled()
+        {
+            waits += 1;
+            let id = format!("wait-{}-{waits}", turn.number);
+            send(AgentEvent::ToolCallStarted(ToolCall::new(
+                &id,
+                "bruk: wait_for_subagents",
+                ToolKind::Other,
+            )));
+            // Antigravity reports usage as each tool call starts.
+            send(AgentEvent::Usage(
+                UsageReport::new(UsageScope::SessionTotal).with_context_used_tokens(1_000),
+            ));
+            thread::sleep(Duration::from_millis(50));
+            send(AgentEvent::ToolCallUpdated(
+                ToolCallUpdate::new(&id)
+                    .with_status(ToolCallStatus::Completed)
+                    .with_output_text("Still running: `helper-1`."),
+            ));
+            // Claude reports usage as each model response starts and ends, Codex after each.
+            send(AgentEvent::Usage(
+                UsageReport::new(UsageScope::SessionTotal).with_cost_micros(1_000 * waits),
+            ));
+            send(AgentEvent::thought("It may be stuck."));
+            send(AgentEvent::ThoughtBoundary);
+            send(AgentEvent::PlanUpdated {
+                entries: Vec::new(),
+            });
+            send(AgentEvent::message("Still waiting on helper-1\u{2026}"));
+            send(AgentEvent::MessageBoundary);
+            if turn.number == 2 {
+                let read = format!("read-{waits}");
+                send(AgentEvent::ToolCallStarted(ToolCall::new(
+                    &read,
+                    "Read README.md",
+                    ToolKind::Read,
+                )));
+                send(AgentEvent::ToolCallUpdated(
+                    ToolCallUpdate::new(&read).with_status(ToolCallStatus::Completed),
+                ));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if seen.load(Ordering::SeqCst) == before && !turn.cancel.is_cancelled() {
+            return Ok(PromptOutcome::new(StopReason::EndTurn));
+        }
+        Ok(PromptOutcome::new(StopReason::Cancelled))
+    });
+    let mut agent = FakeAgent::new(
+        "fake",
+        AgentCapabilities::new()
+            .with_cancel(true)
+            .with_mcp_stdio(true),
+        script,
+    );
+    agent.cancels = Arc::clone(&cancels);
+    let f = host_configured(agent, |config| {
+        config.with_mcp_relay(McpRelay::new("/bin/relay", ["--relay"]))
+    });
+    let running = Arc::new(AtomicBool::new(true));
+    let tools = BrukTools::new(Arc::new(Waiting(Arc::clone(&running))))
+        .with_tool(BrukTool::new("wait_for_subagents", "Waits."));
+    let limit = Duration::from_millis(300);
+    let (session, _) = open(
+        &f,
+        request(&f, SandboxMode::WorkspaceWrite)
+            .with_bruk_tools(tools)
+            .with_quiet_timeout(limit),
+    );
+    assert!(session.bruk_mcp_socket().is_some());
+    let prompt = |text: &str| {
+        let started = Instant::now();
+        let outcome = session
+            .prompt(PromptRequest::text(text), &CancelToken::new())
+            .unwrap();
+        (outcome.stop_reason, session.went_quiet(), started.elapsed())
+    };
+
+    let (stop, quiet, took) = prompt("wait");
+    assert_eq!((stop, quiet), (StopReason::Cancelled, Some(limit)));
+    assert!(took >= limit && took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(cancels.load(Ordering::SeqCst), 1);
+
+    // Its other tool calls are work.
+    let (stop, quiet, _) = prompt("wait and read");
+    assert_eq!((stop, quiet), (StopReason::EndTurn, None));
+
+    // Once its subagents have ended, what it writes is work again.
+    running.store(false, Ordering::SeqCst);
+    let (stop, quiet, _) = prompt("wait for nothing");
+    assert_eq!((stop, quiet), (StopReason::EndTurn, None));
+    assert_eq!(cancels.load(Ordering::SeqCst), 1);
+}
+
 /// A tool call that is running holds the quiet timeout's clock, since Codex and Antigravity send
 /// nothing about a command until it ends (BRUK-128): a turn whose command runs past the timeout
 /// without a word isn't cancelled, and one whose command hangs is, once the command has run for

@@ -65,16 +65,16 @@ gets them in the running turn, and otherwise they're sent together as the next m
 reply ends (after Stop or a failed reply, or once the chat can't be sent to, the chat lists the
 ones the agent never got). Stop ends the turn's subagents, then cancels the turn, and the host
 stops the agent's processes if it hasn't ended a few seconds later; subagents still running when a
-reply ends are stopped with it. A reply whose agent sends nothing (no reply, thought, tool call,
-plan or usage report) for the project's **Step timeout** (Project Settings › Agents & limits, 30
+reply ends are stopped with it. A reply whose agent sends nothing (no reply, thought, tool call or
+plan: the usage reports agents send with every response don't count) for the project's **Step timeout** (Project Settings › Agents & limits, 30
 minutes unless changed) is stopped the same way, and the chat says so: "Claude sent nothing for 30
-minutes, so Bruk stopped this reply." Time a question waits for your answer doesn't count, nor,
-for up to twice the step timeout, time a command or other tool call runs, so a long test run that
-says nothing until it ends doesn't stop the reply, though one that hangs does. What the chat's
-subagents do counts as its own, but its agent's waits for them don't: a reply whose agent only
-waits for subagents that have gone quiet is stopped too, and the notice names them.
-What the reply used still counts, and your next message
-carries on the same conversation. A message whose session its agent doesn't open within a minute
+minutes, so Bruk stopped this reply." Time a question waits for your answer doesn't count, nor, for
+up to twice the step timeout, time a command or other tool call runs, so a long test run that says
+nothing until it ends doesn't stop the reply, though one that hangs does. What the chat's subagents
+do counts as its own, but its agent's waits for them don't, and while they run, nothing else it
+sends counts but its own tool calls and questions: a reply whose agent only waits for subagents that
+have gone quiet is stopped too, whatever it writes between waits, and the notice names them. What
+the reply used still counts, and your next message carries on the same conversation. A message whose session its agent doesn't open within a minute
 fails ("Claude didn't open the session within 60 s.") with **Try Again**, which sends it again;
 that's never put down to an MCP server, since no agent waits for its servers before it opens a
 session. A chat whose agent's module isn't loaded fails, naming the agent.

@@ -26,10 +26,12 @@
 //! a question waits for a person, nor time one of its tool calls runs for up to twice the timeout
 //! (BRUK-128), and with what its subagents do counting as its own, has its turn cancelled by the
 //! host ([`SessionRequest::with_quiet_timeout`]). Its agent's calls of Bruk's start and wait tools
-//! don't count (BRUK-123), so a step whose agent only waits for subagents that have gone quiet
-//! times out too, naming them. The step shows as timed out, with what it used, and the run is held
-//! at it ([`RunnerError::Held`]), to run it again (Retry Step) or stop. A run held at its step
-//! checks its budget before Retry Step runs the step again (BRUK-128).
+//! don't count (BRUK-123), nor usage reports, nor, while its subagents run, what its agent writes,
+//! thinks and plans (BRUK-152), so a step whose agent only waits for subagents that have gone quiet
+//! times out too, whatever it says between waits, naming them. The step shows as timed out, with
+//! what it used, and the run is held at it ([`RunnerError::Held`]), to run it again (Retry Step)
+//! or stop. A run held at its step checks its budget before Retry Step runs the step again
+//! (BRUK-128).
 //!
 //! A step whose session won't open, or whose turn fails, because its agent is signed out
 //! ([`AgentError::AuthRequired`]: ACP's auth error, or the module's own judgment) holds the run

@@ -178,12 +178,14 @@ nodes:
   subagent that's working doesn't time out (see [Workflows](../workflows/README.md#agent-steps)),
   and a command a subagent runs holds the clock, for up to twice the step timeout, as one of the
   step's own would.
-  Waiting isn't working, though: the parent's calls of the start and wait tools don't count,
-  however often it makes them. The subagent has no step timeout of its own: once it has sent
-  nothing for the project's step timeout, and its parent has done nothing but wait for it, the
-  step or reply is stopped, its subagents with it. The run's banner, its Inbox item and the chat's
-  notice name the subagents that went quiet ("Claude did nothing but wait for its subagent
-  Reviewer (reviewer-1), which sent nothing for 30 minutes").
+  Waiting isn't working, though: the parent's calls of the start and wait tools don't count, however
+  often it makes them, and while its subagents run, nothing else the parent sends counts but its own
+  tool calls and questions: not the lines it writes between waits ("Still waiting on Reviewer…"),
+  its reasoning or its plan, nor the usage reports agents send with every response. The subagent has
+  no step timeout of its own: once it has sent nothing for the project's step timeout, and its
+  parent has done nothing but wait for it, the step or reply is stopped, its subagents with it. The
+  run's banner, its Inbox item and the chat's notice name the subagents that went quiet ("Claude did
+  nothing but wait for its subagent Reviewer (reviewer-1), which sent nothing for 30 minutes").
 
 ## Checks
 

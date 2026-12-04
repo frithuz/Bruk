@@ -27,8 +27,9 @@
 //! A turn whose agent sends nothing for the project's step timeout (BRUK-116), not counting time
 //! a question waits for the user and with what its subagents do counting as its own, is cancelled
 //! by the host, and the chat says so. Its agent's calls of Bruk's start and wait tools don't count
-//! (BRUK-123), so a turn whose agent only waits for subagents that have gone quiet is cancelled
-//! too, and the chat names them.
+//! (BRUK-123), nor usage reports, nor, while its subagents run, what its agent writes, thinks and
+//! plans (BRUK-152), so a turn whose agent only waits for subagents that have gone quiet is
+//! cancelled too, whatever it says between waits, and the chat names them.
 //!
 //! A turn whose session won't open, or whose turn fails, because the chat's agent is signed out
 //! (BRUK-117: [`AgentError::AuthRequired`]) says so ([`ChatEvent::AgentSignedOut`]) before it

@@ -35,8 +35,11 @@
 //!   what it reported using so far. [`Subagents::stop`] only asks them to stop.
 //! - **Quiet children** (BRUK-123). What a child does counts toward its parent's quiet timeout,
 //!   through the clock their session requests share, and the parent's calls of these tools don't,
-//!   so a parent that only waits for children that have gone quiet times out with them. The
-//!   children still running then ([`Subagents::running`]) are the ones that went quiet, and
+//!   so a parent that only waits for children that have gone quiet times out with them. Nor do
+//!   usage reports, nor, while a child hasn't ended ([`BrukToolHandler::work_running`]), the
+//!   parent's messages, thoughts and plans (BRUK-152): agents report usage with every response, and
+//!   models write a line between waits.
+//!   The children still running then ([`Subagents::running`]) are the ones that went quiet, and
 //!   [`quiet_cause`] names them.
 //! - **What people see** (BRUK-113). The launcher hears each child as its start call starts it
 //!   ([`ChildChange::Delegated`], before any of the child's own events), what the child's session
@@ -713,6 +716,15 @@ impl BrukToolHandler for Handler {
                 )
             })?;
         Inner::start(&self.0, subagent.clone(), task.to_owned())
+    }
+
+    /// Children that haven't ended, queued ones included, keep only the parent's own tool calls
+    /// and questions counting toward its quiet timeout (BRUK-152).
+    fn work_running(&self) -> bool {
+        lock(&self.0.state)
+            .children
+            .iter()
+            .any(|child| !child.is_done())
     }
 }
 

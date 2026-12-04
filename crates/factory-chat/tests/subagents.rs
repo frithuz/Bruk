@@ -553,6 +553,15 @@ fn collect(server: &FakeMcpServer, ids: Vec<String>) -> (String, u32) {
     (answers, waits)
 }
 
+/// How the chat's agent, `agent`, names its call of Bruk's tool `tool`.
+fn shown_title(agent: Agent, tool: &str) -> String {
+    match agent {
+        Agent::Claude => format!("bruk: {tool}"),
+        Agent::Codex => format!("mcp.bruk.{tool}"),
+        Agent::Antigravity => format!("bruk_{tool}"),
+    }
+}
+
 /// Calls Bruk's tool `tool` as the chat's agent does, showing the call (`id`) as its agent names
 /// it before making it, and its end after, and returns the answer.
 fn call_shown(
@@ -563,23 +572,56 @@ fn call_shown(
     tool: &str,
     arguments: Value,
 ) -> String {
-    let title = match agent {
-        Agent::Claude => format!("bruk: {tool}"),
-        Agent::Codex => format!("mcp.bruk.{tool}"),
-        Agent::Antigravity => format!("bruk_{tool}"),
-    };
     turn.tool_call(json!({
-        "toolCallId": id, "title": title, "kind": "other", "status": "pending",
+        "toolCallId": id, "title": shown_title(agent, tool), "kind": "other", "status": "pending",
     }));
     let answer = text_of(&server.call(tool, arguments));
     turn.tool_call_update(json!({ "toolCallId": id, "status": "completed" }));
     answer
 }
 
-/// Waits for `ids` until every report is in, as [`collect`] does, showing each call of the wait
-/// tool as [`call_shown`] does: every answer together.
-fn collect_shown(
-    turn: &FakeTurn,
+/// Waits for `ids` once, showing the call (`wait-<n>`) as [`call_shown`] does, with what
+/// `agent` sends besides when its model talks between waits (BRUK-152): a thought and a line
+/// saying it's still waiting, and the usage reports that come with them, which Claude sends as
+/// each model response starts and ends, Codex after each response, and Antigravity as each tool
+/// call starts. Returns the answer.
+fn wait_talking(
+    turn: &mut FakeTurn,
+    agent: Agent,
+    server: &FakeMcpServer,
+    n: u32,
+    ids: &[String],
+) -> String {
+    let report = |turn: &FakeTurn| match agent {
+        Agent::Claude => turn.add_cost(0.001, 1_000, 200_000),
+        Agent::Codex | Agent::Antigravity => turn.context(1_000, 200_000),
+    };
+    if agent == Agent::Claude {
+        report(turn);
+    }
+    turn.thought("Nothing back yet.");
+    turn.message("Still waiting on it\u{2026}\n");
+    if agent != Agent::Antigravity {
+        report(turn);
+    }
+    let id = format!("wait-{n}");
+    turn.tool_call(json!({
+        "toolCallId": id, "title": shown_title(agent, "wait_for_subagents"), "kind": "other",
+        "status": "pending",
+    }));
+    if agent == Agent::Antigravity {
+        thread::sleep(Duration::from_millis(5));
+        report(turn);
+    }
+    let answer = text_of(&server.call("wait_for_subagents", json!({ "ids": ids })));
+    turn.tool_call_update(json!({ "toolCallId": id, "status": "completed" }));
+    answer
+}
+
+/// Waits for `ids` until every report is in, as [`collect`] does, talking between waits as
+/// [`wait_talking`] does: every answer together.
+fn collect_talking(
+    turn: &mut FakeTurn,
     agent: Agent,
     server: &FakeMcpServer,
     ids: Vec<String>,
@@ -589,14 +631,7 @@ fn collect_shown(
     let mut waits = 0;
     while !pending.is_empty() && waits < 100 {
         waits += 1;
-        let answer = call_shown(
-            turn,
-            agent,
-            server,
-            &format!("wait-{waits}"),
-            "wait_for_subagents",
-            json!({ "ids": pending }),
-        );
+        let answer = wait_talking(turn, agent, server, waits, &pending);
         answers.push_str(&answer);
         answers.push('\n');
         pending = still_running(&answer);
@@ -1191,8 +1226,9 @@ fn children_the_agent_never_waited_for_end_with_its_turn() {
 
 /// A chat turn whose agent sends nothing for the step timeout is cancelled through the agent's
 /// adapter and ends with a notice saying so, the same way for every agent, with what it used
-/// counted. A turn waiting on a subagent that works past the timeout isn't stopped, though its
-/// agent's calls of the wait tool don't count (BRUK-123).
+/// counted; usage reports don't count as sending something (BRUK-152). A turn waiting on a
+/// subagent that works past the timeout isn't stopped, though its agent's calls of the wait tool
+/// don't count (BRUK-123), nor what it writes and reports between them (BRUK-152).
 #[test]
 fn a_quiet_chat_turn_ends_the_same_way_for_every_agent_unless_its_subagent_works() {
     for agent in AGENTS {
@@ -1200,7 +1236,13 @@ fn a_quiet_chat_turn_ends_the_same_way_for_every_agent_unless_its_subagent_works
             match turn.prompt_text().as_str() {
                 "Go quiet." => {
                     turn.message("Thinking it over.");
-                    turn.wait_for_cancel(Duration::from_secs(20));
+                    // Then only usage reports, which aren't work (BRUK-152).
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while !turn.wait_for_cancel(Duration::from_millis(100))
+                        && Instant::now() < deadline
+                    {
+                        turn.context(1_000, 200_000);
+                    }
                     FakeTurnEnd::cancelled().with_usage(chat_usage())
                 }
                 // The subagent, busy for well past the step timeout.
@@ -1223,7 +1265,7 @@ fn a_quiet_chat_turn_ends_the_same_way_for_every_agent_unless_its_subagent_works
                         json!({ "task": "Dig." }),
                     );
                     let id = started.split('`').nth(1).unwrap_or_default().to_owned();
-                    let answers = collect_shown(turn, agent, &server, vec![id]);
+                    let answers = collect_talking(turn, agent, &server, vec![id]);
                     turn.message(&answers);
                     FakeTurnEnd::end_turn().with_usage(chat_usage())
                 }
@@ -1325,6 +1367,77 @@ fn a_chat_turn_waiting_on_a_quiet_subagent_ends_however_often_it_waits() {
                 ))
             ),
             "{agent:?}"
+        );
+        let chat = chat_after(&events);
+        assert!(chat_waits(&chat).len() > 1, "{agent:?}: it kept waiting");
+        assert_eq!(
+            chat_run(&chat, "helper-1").status,
+            SubagentStatus::Stopped,
+            "{agent:?}"
+        );
+    }
+}
+
+/// A chat turn whose agent talks between waits for a subagent that has gone quiet, writing a line
+/// and reporting usage as each agent does, is cancelled once the step timeout passes all the same,
+/// the same way for every agent (BRUK-152): while its subagents run, only its own tool calls are
+/// work, and usage reports never are. The chat's notice names the subagent that went quiet, and it
+/// is stopped with the turn.
+#[test]
+fn a_chat_turn_whose_agent_talks_between_waits_on_a_quiet_subagent_still_ends() {
+    for agent in AGENTS {
+        let f = fixture(agent, move |turn| {
+            if turn.prompt_text() != CHAT_PROMPT {
+                // Hung, without a word.
+                turn.wait_for_cancel(Duration::from_secs(20));
+                return FakeTurnEnd::cancelled().with_usage(child_usage());
+            }
+            let server = turn.mcp_server("bruk").unwrap();
+            let started = call_shown(
+                turn,
+                agent,
+                &server,
+                "start-1",
+                "delegate_to_helper",
+                json!({ "task": "Dig." }),
+            );
+            let id = started.split('`').nth(1).unwrap_or_default().to_owned();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut waits = 0;
+            while !turn.is_cancelled() && Instant::now() < deadline {
+                waits += 1;
+                wait_talking(turn, agent, &server, waits, std::slice::from_ref(&id));
+            }
+            if turn.is_cancelled() {
+                return FakeTurnEnd::cancelled().with_usage(chat_usage());
+            }
+            turn.message("Waited it out.");
+            FakeTurnEnd::end_turn().with_usage(chat_usage())
+        });
+        // Waits end every 100 ms, so the chat's agent talks and waits again and again.
+        let mut req = f.request(Duration::from_millis(100));
+        req.quiet_timeout = Some(Duration::from_millis(600));
+        let started = Instant::now();
+        let events = turn(req);
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(600) && took < Duration::from_secs(10),
+            "{agent:?} {took:?}"
+        );
+        assert_eq!(
+            finished(&events),
+            (
+                ChatSessionStatus::Failed,
+                Some(format!(
+                    "{} did nothing but wait for its subagent Helper (helper-1), which sent nothing for 600 ms, so Bruk stopped this reply.",
+                    agent.name()
+                ))
+            ),
+            "{agent:?}"
+        );
+        assert!(
+            reply(&events).contains("Still waiting on it"),
+            "{agent:?}: it talked between waits"
         );
         let chat = chat_after(&events);
         assert!(chat_waits(&chat).len() > 1, "{agent:?}: it kept waiting");

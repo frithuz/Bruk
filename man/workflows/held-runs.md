@@ -39,17 +39,18 @@ checks the agent again.
 
 ## Timed out runs
 
-A run whose agent step sent nothing for the project's **Step timeout** (Project Settings › Agents
-& limits), not counting time a question waited for you nor, for up to twice the step timeout, time
-a command or other tool call ran, and with its subagents' activity counting as
-the step's (but not its agent's waits for them), is held at that step as **Timed out**, the way a frozen run is held before one: Bruk
-cancels the step's turn, the step shows as Timed out with what it used, and the run keeps its
-finished steps, their outputs, its worktree and what it has spent, saved with its record, so it is
-still there after Bruk restarts, and its work queue item stays in progress. The run view says which
-step timed out and how long it was quiet ("Claude sent nothing for 30 minutes"), naming the
-subagents its agent was waiting for when they had gone quiet too ("Claude did nothing but wait for
-its subagent Reviewer (reviewer-1), which sent nothing for 30 minutes"), and so does its Inbox item
-("Run #12 timed out"), which opens it; the Workflows page and the sidebar count it.
+A run whose agent step sent nothing for the project's **Step timeout** (Project Settings › Agents &
+limits), not counting usage reports, time a question waited for you nor, for up to twice the step
+timeout, time a command or other tool call ran, and with its subagents' activity counting as the
+step's (but not its agent's waits for them, nor what it wrote between them), is held at that step as
+**Timed out**, the way a frozen run is held before one: Bruk cancels the step's turn, the step shows
+as Timed out with what it used, and the run keeps its finished steps, their outputs, its worktree
+and what it has spent, saved with its record, so it is still there after Bruk restarts, and its work
+queue item stays in progress. The run view says which step timed out and how long it was quiet
+("Claude sent nothing for 30 minutes"), naming the subagents its agent was waiting for when they had
+gone quiet too ("Claude did nothing but wait for its subagent Reviewer (reviewer-1), which sent
+nothing for 30 minutes"), and so does its Inbox item ("Run #12 timed out"), which opens it; the
+Workflows page and the sidebar count it.
 
 It doesn't go on by itself. **Retry Step** runs the step again, as the same step of the run view
 and with what the steps before it gave, and the run carries on from there. What the step used

@@ -348,8 +348,9 @@ pub struct WorkflowRunRequest {
     pub subagents: SubagentSettings,
     /// How long an agent step's agent may send nothing before Bruk stops the step and holds the
     /// run as timed out (BRUK-116): the project's step timeout. Time a question waits for a
-    /// person doesn't count, and what the step's subagents do counts as the step's. `None`
-    /// never times a step out.
+    /// person doesn't count, nor usage reports (BRUK-152), and what the step's subagents do counts
+    /// as the step's, though while they run, only the agent's own tool calls and questions do of
+    /// what it sends. `None` never times a step out.
     pub step_timeout: Option<Duration>,
 }
 

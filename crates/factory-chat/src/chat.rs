@@ -1508,8 +1508,10 @@ pub struct ChatTurnRequest {
     /// else Preferences'), and how long one wait for them lasts.
     pub subagents: SubagentSettings,
     /// How long the agent may send nothing before Bruk stops the turn (BRUK-116): the project's
-    /// step timeout. Time a question waits for the user doesn't count, and what the chat's
-    /// subagents do counts as the chat's. `None` never stops a turn for going quiet.
+    /// step timeout. Time a question waits for the user doesn't count, nor usage reports
+    /// (BRUK-152), and what the chat's subagents do counts as the chat's, though while they run,
+    /// only the agent's own tool calls and questions do of what it sends. `None` never stops a
+    /// turn for going quiet.
     pub quiet_timeout: Option<Duration>,
 }
 

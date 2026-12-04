@@ -99,6 +99,14 @@ pub struct BrukToolCall {
 /// closes: return soon after. What's returned then goes nowhere.
 pub trait BrukToolHandler: Send + Sync {
     fn call(&self, call: &BrukToolCall, cancel: &CancelToken) -> Result<String, String>;
+
+    /// Whether work the calls started still runs without the agent: subagents that haven't
+    /// ended. While it does, the agent's messages, thoughts and plans don't keep its turn from
+    /// going quiet, only its other tool calls and questions and what that work does (BRUK-152).
+    /// No work by default.
+    fn work_running(&self) -> bool {
+        false
+    }
 }
 
 impl<F> BrukToolHandler for F

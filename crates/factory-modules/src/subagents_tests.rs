@@ -460,6 +460,7 @@ fn a_wait_returns_when_another_child_finishes_or_at_its_limit_with_the_ids_still
 #[test]
 fn starts_beyond_the_limit_are_queued_and_listed_as_still_running() {
     let f = fixture(1, Duration::from_millis(200));
+    assert!(!f.tools.handler.work_running(), "nothing started yet");
     let first = f.start("delegate_to_reviewer", "hold");
     let answer = f
         .call("delegate_to_reviewer", json!({ "task": "hold" }))
@@ -482,6 +483,8 @@ fn starts_beyond_the_limit_are_queued_and_listed_as_still_running() {
         .map(SubagentChild::label)
         .collect();
     assert_eq!(running, ["Reviewer (reviewer-1)"]);
+    // While children haven't ended, only the parent's own tool calls are work (BRUK-152).
+    assert!(f.tools.handler.work_running());
     f.seen.release.store(true, Ordering::SeqCst);
     assert!(wait_until(Duration::from_secs(10), || f
         .subagents
@@ -489,6 +492,7 @@ fn starts_beyond_the_limit_are_queued_and_listed_as_still_running() {
         .len()
         == 2));
     assert!(f.subagents.running().is_empty());
+    assert!(!f.tools.handler.work_running());
     // The first starts on a thread of its own, so it may say so after the second is queued.
     let mut changes = f.changes();
     changes[1..3].sort();
@@ -794,6 +798,8 @@ fn a_child_that_doesnt_end_once_its_session_is_closed_is_stopped_and_what_it_use
     assert!(*lock(&f.seen.closes) >= 1, "its session was closed");
     assert!(!f.seen.unstuck.load(Ordering::SeqCst));
     assert!(f.subagents.running().is_empty());
+    // Given up on, it no longer keeps its parent's messages from counting (BRUK-152).
+    assert!(!f.tools.handler.work_running());
     let finished = f.subagents.finished();
     let [(child, report)] = finished.as_slice() else {
         panic!("{finished:?}");

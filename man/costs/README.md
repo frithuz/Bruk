@@ -42,11 +42,13 @@ prices rather than billed."
 The budget is checked when a step ends, not while it runs, so one long step can go past it by
 whatever that step spends. The step timeout (Project Settings › Agents & limits) stops only a step
 that goes quiet, not one that keeps working or runs a long command (for up to twice the timeout),
-though an agent that only waits for subagents that have gone quiet counts as quiet, however often
-it waits. A step a run is held at (Timed out, Needs sign-in, or Frozen because it moved its
-checkout; see [Held runs](../workflows/held-runs.md)) counts what it used, and the budget is
-checked before **Retry Step** runs it again: a run that has reached its budget waits at the budget
-gate first, and runs the step again only once you approve.
+though an agent that only waits for subagents that have gone quiet counts as quiet, however often it
+waits and whatever it writes between waits, so a subagent that hangs doesn't keep its step paying
+for a model call every wait. Usage reports don't count as activity either. A step a run is held at
+(Timed out, Needs sign-in, or Frozen because it moved its checkout; see
+[Held runs](../workflows/held-runs.md)) counts what it used, and the budget is checked before
+**Retry Step** runs it again: a run that has reached its budget waits at the budget gate first, and
+runs the step again only once you approve.
 
 ## The Dashboard
 

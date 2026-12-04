@@ -38,7 +38,7 @@ use crate::{
         PermissionAnswer, PermissionBroker, PermissionPrompt, PermissionPrompter, PromptSettled,
         wait_label,
     },
-    bruk_mcp::{BrukMcpEndpoint, BrukTools},
+    bruk_mcp::{BrukMcpEndpoint, BrukToolHandler, BrukTools},
     effort,
     environment::SessionEnvLease,
     host::{LoadedAgent, guard},
@@ -120,16 +120,18 @@ pub struct SessionRequest {
     pub resume_session_id: Option<String>,
     pub replay_history: bool,
     /// How long the agent may send nothing during a turn before the host cancels it (BRUK-116):
-    /// no message, thought, tool call, plan or usage report, from the agent or from a subagent
-    /// whose session was opened from a clone of this request. The agent's calls of Bruk's own
-    /// tools (starting subagents and waiting for them) and what it shows of them don't count
-    /// (BRUK-123), so an agent that only waits for subagents that have gone quiet goes quiet with
-    /// them. Time a question waits for a person doesn't count, nor time one of the turn's tool
-    /// calls runs, from `ToolCallStarted` to the update that says it completed or failed, for up
-    /// to twice the timeout (BRUK-128): an agent that runs a long command without a word isn't
-    /// cancelled, one whose command hangs is. Bruk's own tools' calls don't hold the clock.
-    /// [`HostSession::went_quiet`] says when a turn ended that way. `None` lets a turn go quiet
-    /// for as long as it likes.
+    /// no message, thought, tool call or plan, from the agent or from a subagent whose session was
+    /// opened from a clone of this request. Usage reports never count: agents send them with every
+    /// response (BRUK-152). The agent's calls of Bruk's own tools (starting subagents and waiting
+    /// for them) and what it shows of them don't count (BRUK-123), and while subagents it started
+    /// run, only its other tool calls and questions do, not its messages, thoughts and plans
+    /// (BRUK-152), so an agent that only waits for subagents that have gone quiet goes quiet with
+    /// them, whatever it says between waits. Time a question waits for a person doesn't count, nor
+    /// time one of the turn's tool calls runs, from `ToolCallStarted` to the update that says it
+    /// completed or failed, for up to twice the timeout (BRUK-128): an agent that runs a long
+    /// command without a word isn't cancelled, one whose command hangs is. Bruk's own tools' calls
+    /// don't hold the clock. [`HostSession::went_quiet`] says when a turn ended that way. `None`
+    /// lets a turn go quiet for as long as it likes.
     pub quiet_timeout: Option<Duration>,
     /// When the turn last heard from its agent. Shared by clones of the request, so what the
     /// subagents opened from them do counts toward the parent's quiet timeout.
@@ -404,8 +406,8 @@ impl SessionRequest {
 
     /// Cancels a turn once its agent, and the subagents opened from clones of this request, have
     /// sent nothing for `timeout`, not counting time a question waits for a person, time a tool
-    /// call runs (for up to twice `timeout`), nor the agent's calls of Bruk's own tools (see
-    /// [`SessionRequest::quiet_timeout`]).
+    /// call runs (for up to twice `timeout`), usage reports, the agent's calls of Bruk's own tools,
+    /// nor its messages while its subagents run (see [`SessionRequest::quiet_timeout`]).
     #[must_use]
     pub fn with_quiet_timeout(mut self, timeout: Duration) -> Self {
         self.quiet_timeout = Some(timeout);
@@ -590,6 +592,10 @@ pub(crate) struct HostCallbacks {
     /// The ids of the agent's calls of Bruk's own tools that haven't finished: their updates don't
     /// name the tool, and don't count toward the quiet timeout either (BRUK-123).
     bruk_calls: Mutex<BTreeSet<String>>,
+    /// What answers the calls of Bruk's own tools, when the session is served them: it says when
+    /// subagents they started are running, while only the agent's tool calls and questions count
+    /// toward the quiet timeout (BRUK-152).
+    bruk_handler: Option<Arc<dyn BrukToolHandler>>,
     /// For a read-only session the host checks after each turn: the files its tool calls named,
     /// as they were when first named, so the check covers those `git status` doesn't see
     /// (BRUK-131).
@@ -755,9 +761,12 @@ impl HostCallbacks {
 impl AgentSessionCallbacks for HostCallbacks {
     fn on_event(&self, event: AgentEvent) {
         // Starting subagents and waiting for them isn't work: an agent that only waits for
-        // subagents that have gone quiet goes quiet with them (BRUK-123).
+        // subagents that have gone quiet goes quiet with them (BRUK-123), whatever else it sends
+        // between waits (BRUK-152).
         if !self.about_bruk_call(&event) {
-            self.activity.touch();
+            if self.is_work(&event) {
+                self.activity.touch();
+            }
             self.note_tool_call(&event);
         }
         if let Some(named) = &self.named_files {
@@ -823,6 +832,26 @@ impl HostCallbacks {
             }
             _ => false,
         }
+    }
+
+    /// Whether `event`, which isn't about a call of Bruk's own tools, starts the quiet timeout's
+    /// clock again (BRUK-152). A usage report never does: Claude sends one as each model response
+    /// starts and ends, Codex after each, and Antigravity as each tool call starts, waits included.
+    /// While the agent's subagents run, only its tool calls do: a model often writes a line
+    /// between waits, and what the subagents do counts through the clock their sessions share.
+    fn is_work(&self, event: &AgentEvent) -> bool {
+        match event {
+            AgentEvent::Usage(_) => false,
+            AgentEvent::ToolCallStarted(_) | AgentEvent::ToolCallUpdated(_) => true,
+            _ => !self.subagents_running(),
+        }
+    }
+
+    /// Whether subagents the agent started through Bruk's tools are running (BRUK-152).
+    fn subagents_running(&self) -> bool {
+        self.bruk_handler
+            .as_ref()
+            .is_some_and(|handler| handler.work_running())
     }
 
     /// Keeps track of the agent's tool calls that are running, which hold the quiet timeout's
@@ -1224,10 +1253,10 @@ impl Drop for TurnCalls<'_> {
 
 /// Watches a running turn for its session's quiet timeout (BRUK-116): once the agent, and the
 /// subagents sharing its clock, have sent nothing for that long, not counting time a question
-/// waits for a person, a tool call runs (for up to twice the timeout, BRUK-128) nor the agent's
-/// calls of Bruk's own tools (BRUK-123), it cancels the turn, and stops the agent's processes if
-/// the turn is still running [`QUIET_STOP_GRACE`] later, as Stop does. Dropping it ends the
-/// watch.
+/// waits for a person, a tool call runs (for up to twice the timeout, BRUK-128), the agent's calls
+/// of Bruk's own tools (BRUK-123), usage reports nor the agent's messages while its subagents run
+/// (BRUK-152), it cancels the turn, and stops the agent's processes if the turn is still running
+/// [`QUIET_STOP_GRACE`] later, as Stop does. Dropping it ends the watch.
 struct QuietWatch(Arc<(Mutex<bool>, Condvar)>);
 
 impl QuietWatch {
@@ -1851,6 +1880,10 @@ impl ModuleHost {
             command_sandbox: capabilities.supports_command_sandbox,
             activity: request.activity.clone(),
             bruk_calls: Mutex::new(BTreeSet::new()),
+            bruk_handler: bruk_mcp
+                .as_ref()
+                .and(request.bruk_tools.as_ref())
+                .map(|tools| Arc::clone(&tools.handler)),
             named_files: baseline
                 .as_ref()
                 .map(|_| Mutex::new(NamedFiles::new(&request.working_dir))),
