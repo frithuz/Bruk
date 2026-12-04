@@ -225,6 +225,20 @@ impl RunHeldAt {
     pub fn state(&self) -> RunExecutionState {
         held_state(&self.hold, self.quiet)
     }
+
+    /// How the step `before` ended, when the run is held at it (it timed out, found its agent
+    /// signed out, or moved its checkout) rather than before it.
+    fn step_status(&self) -> Option<RunStepStatus> {
+        if self.quiet.is_some() {
+            Some(RunStepStatus::TimedOut)
+        } else if self.signed_out {
+            Some(RunStepStatus::NeedsSignIn)
+        } else if self.moved.is_some() {
+            Some(RunStepStatus::Failed)
+        } else {
+            None
+        }
+    }
 }
 
 /// What a run that stopped before a step, or was held at one, reports
@@ -949,6 +963,7 @@ pub fn execute_workflow_blocking(
         cost_is_estimate: resume.as_ref().is_some_and(|r| r.cost_is_estimate),
         estimated_cost_micros: resume.as_ref().map_or(0, |r| r.estimated_cost_micros),
         went_past_budget: resume.as_ref().is_some_and(|r| r.went_past_budget),
+        retried_step: resume.as_ref().and_then(|r| r.held_at_step),
         secrets_cache: RunSecretsCache::new(),
         redactor: SecretRedactor::empty(),
         run_secrets: Vec::new(),
@@ -1034,6 +1049,7 @@ pub fn execute_workflow_blocking(
     }
 
     if let Some(at) = held {
+        let held_at_step = at.step_status();
         let RunHeldAt {
             before,
             blocked,
@@ -1069,6 +1085,7 @@ pub fn execute_workflow_blocking(
             estimated_cost_micros,
             went_past_budget: state.went_past_budget,
             elapsed_ms: total_duration_ms,
+            held_at_step,
         };
         let _ = tx.send(RunnerEvent::RunHeld {
             report: Box::new(RunHoldReport {
@@ -1224,7 +1241,7 @@ fn resumed_checkout(resume: &RunResume) -> Result<(PathBuf, String, bool), Strin
 /// step 'Review': Antigravity checked out commit 1a2b3c4 in place of main in a read-only step"`
 /// (where the branch's name is in backticks).
 fn held_summary(held: &RunHeldAt) -> String {
-    let place = if held.quiet.is_some() || held.signed_out || held.moved.is_some() {
+    let place = if held.step_status().is_some() {
         "at"
     } else {
         "before"
@@ -1266,6 +1283,9 @@ struct ExecutionCursor<'a> {
     estimated_cost_micros: u64,
     /// The user let the run go past its budget, so it doesn't wait there again.
     went_past_budget: bool,
+    /// For a run going on at the step it was held at (Retry Step): how that step ended, until the
+    /// run is back at it and has checked its budget (BRUK-128).
+    retried_step: Option<RunStepStatus>,
     /// Per-run secret cache; cleared and zeroized on ApprovalGate suspension.
     secrets_cache: RunSecretsCache,
     /// Structured redactor built from all resolved secrets used in this run (`run_secrets`). It
@@ -1571,6 +1591,13 @@ fn execute_node(
                 &format!("the step '{}'", node.name()),
             ));
         }
+        // The step a run was held at counted what it used, but nothing checked the budget then,
+        // so a run that has reached its budget waits there before Retry Step runs the step again
+        // (BRUK-128).
+        if let Some(status) = cursor.retried_step.take() {
+            let step_index = cursor.next_step_index;
+            wait_at_budget(cursor, node.name(), step_index, status)?;
+        }
         cursor.hold_before_step(node)?;
     }
 
@@ -1707,11 +1734,11 @@ pub fn budget_reached_title(spent_micros: u64, limit_cents: u64, cost_is_estimat
     )
 }
 
-/// After an agent step, or a module step that reported a cost: once the run's cost has reached
-/// its budget, waits for the user when the run is to wait there (the project's setting, or what
-/// the run's Budget Guard changed it to) and the user hasn't let it go past its budget already.
-/// Approve carries on, and the run doesn't ask again; anything else stops the run.
-/// `step_status` is how the step finished.
+/// After an agent step, or a module step that reported a cost, and before Retry Step runs a step
+/// the run was held at again: once the run's cost has reached its budget, waits for the user when
+/// the run is to wait there (the project's setting, or what the run's Budget Guard changed it to)
+/// and the user hasn't let it go past its budget already. Approve carries on, and the run doesn't
+/// ask again; anything else stops the run. `step_status` is how the step finished.
 fn wait_at_budget(
     cursor: &mut ExecutionCursor<'_>,
     step_title: &str,

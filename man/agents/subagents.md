@@ -167,7 +167,9 @@ nodes:
   and its run shows as failed. Once the agent is signed in, **Retry Step** runs the whole step
   again, its subagents included. What the step or reply and its subagents used still counts.
 - **Step timeout.** What a subagent does counts as its step's or chat's own, so a step waiting on a
-  subagent that's working doesn't time out (see [Workflows](../workflows/README.md#agent-steps)).
+  subagent that's working doesn't time out (see [Workflows](../workflows/README.md#agent-steps)),
+  and a command a subagent runs holds the clock, for up to twice the step timeout, as one of the
+  step's own would.
   Waiting isn't working, though: the parent's calls of the start and wait tools don't count,
   however often it makes them. The subagent has no step timeout of its own: once it has sent
   nothing for the project's step timeout, and its parent has done nothing but wait for it, the

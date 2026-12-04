@@ -62,7 +62,7 @@ pub const MAX_REFUSAL_RECOVERIES: u32 = 3;
 
 /// How long a turn the host cancelled for going quiet has to end before the host stops its
 /// agent's processes (BRUK-116).
-const QUIET_STOP_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const QUIET_STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Receives a session's events, already redacted, in the order the agent sent them. Closures
 /// `Fn(AgentEvent)` are sinks too.
@@ -121,8 +121,12 @@ pub struct SessionRequest {
     /// whose session was opened from a clone of this request. The agent's calls of Bruk's own
     /// tools (starting subagents and waiting for them) and what it shows of them don't count
     /// (BRUK-123), so an agent that only waits for subagents that have gone quiet goes quiet with
-    /// them. Time a question waits for a person doesn't count. [`HostSession::went_quiet`] says
-    /// when a turn ended that way. `None` lets a turn go quiet for as long as it likes.
+    /// them. Time a question waits for a person doesn't count, nor time one of the turn's tool
+    /// calls runs, from `ToolCallStarted` to the update that says it completed or failed, for up
+    /// to twice the timeout (BRUK-128): an agent that runs a long command without a word isn't
+    /// cancelled, one whose command hangs is. Bruk's own tools' calls don't hold the clock.
+    /// [`HostSession::went_quiet`] says when a turn ended that way. `None` lets a turn go quiet
+    /// for as long as it likes.
     pub quiet_timeout: Option<Duration>,
     /// When the turn last heard from its agent. Shared by clones of the request, so what the
     /// subagents opened from them do counts toward the parent's quiet timeout.
@@ -148,8 +152,9 @@ pub struct SessionRequest {
     pub(crate) in_throwaway_copy: bool,
 }
 
-/// When a turn last heard from its agent, and whether a question of its waits for a person: the
-/// clock the host's quiet timeout reads (BRUK-116). Clones share it.
+/// When a turn last heard from its agent, whether a question of its waits for a person, and which
+/// of its tool calls are running: the clock the host's quiet timeout reads (BRUK-116). Clones
+/// share it.
 #[derive(Clone)]
 pub(crate) struct TurnActivity(Arc<Mutex<ActivityClock>>);
 
@@ -157,6 +162,11 @@ struct ActivityClock {
     last: Instant,
     /// Questions waiting for a person. The clock stands still while there are any.
     waiting: usize,
+    /// The tool calls that have started and not finished, by the key of the session whose agent
+    /// made them and their id, with when each started. The clock stands still while one of them
+    /// has run for less than twice the quiet timeout (BRUK-128). Calls of Bruk's own tools aren't
+    /// among them.
+    running: BTreeMap<(u64, String), Instant>,
 }
 
 impl Default for TurnActivity {
@@ -164,6 +174,7 @@ impl Default for TurnActivity {
         Self(Arc::new(Mutex::new(ActivityClock {
             last: Instant::now(),
             waiting: 0,
+            running: BTreeMap::new(),
         })))
     }
 }
@@ -187,10 +198,46 @@ impl TurnActivity {
         PersonWait(self)
     }
 
-    /// How long the agent has sent nothing, or `None` while a question waits for a person.
-    fn quiet_for(&self) -> Option<Duration> {
+    /// Tool call `id` of session `session` started running: the clock stands still until it
+    /// finishes, or has run for twice the quiet timeout (BRUK-128).
+    fn call_started(&self, session: u64, id: &str) {
+        lock(&self.0)
+            .running
+            .entry((session, id.to_owned()))
+            .or_insert_with(Instant::now);
+    }
+
+    /// Tool call `id` of session `session` completed or failed.
+    fn call_finished(&self, session: u64, id: &str) {
+        lock(&self.0).running.remove(&(session, id.to_owned()));
+    }
+
+    /// Forgets the calls of session `session` that never said they finished: its turn ended, or
+    /// a new one starts, and they run no more.
+    fn forget_calls(&self, session: u64) {
+        lock(&self.0)
+            .running
+            .retain(|(call_session, _), _| *call_session != session);
+    }
+
+    /// How many tool calls are running, for the log.
+    fn running_calls(&self) -> usize {
+        lock(&self.0).running.len()
+    }
+
+    /// How long the agent has sent nothing, or `None` while the clock stands still: while a
+    /// question waits for a person, or while one of the turn's tool calls has run for less than
+    /// twice `limit` (BRUK-128). Once every call still running has run that long, the turn goes
+    /// quiet as any other does.
+    fn quiet_for(&self, limit: Duration) -> Option<Duration> {
         let clock = lock(&self.0);
-        (clock.waiting == 0).then(|| clock.last.elapsed())
+        let longest = limit.saturating_mul(2);
+        let held = clock.waiting > 0
+            || clock
+                .running
+                .values()
+                .any(|started| started.elapsed() < longest);
+        (!held).then(|| clock.last.elapsed())
     }
 }
 
@@ -353,8 +400,9 @@ impl SessionRequest {
     }
 
     /// Cancels a turn once its agent, and the subagents opened from clones of this request, have
-    /// sent nothing for `timeout`, not counting time a question waits for a person, nor the
-    /// agent's calls of Bruk's own tools (see [`SessionRequest::quiet_timeout`]).
+    /// sent nothing for `timeout`, not counting time a question waits for a person, time a tool
+    /// call runs (for up to twice `timeout`), nor the agent's calls of Bruk's own tools (see
+    /// [`SessionRequest::quiet_timeout`]).
     #[must_use]
     pub fn with_quiet_timeout(mut self, timeout: Duration) -> Self {
         self.quiet_timeout = Some(timeout);
@@ -613,9 +661,10 @@ impl HostCallbacks {
     }
 
     /// Starts a turn: closes off whatever arrived since the last one, so the turn's reply text
-    /// is only its own.
+    /// is only its own, and forgets the tool calls the last one left running.
     fn begin_turn(&self) {
         self.stopping.store(false, Ordering::SeqCst);
+        self.activity.forget_calls(self.session_key);
         let mut state = lock(&self.state);
         state.refusals.clear();
         state.turn_usage = None;
@@ -661,6 +710,7 @@ impl AgentSessionCallbacks for HostCallbacks {
         // subagents that have gone quiet goes quiet with them (BRUK-123).
         if !self.about_bruk_call(&event) {
             self.activity.touch();
+            self.note_tool_call(&event);
         }
         if let Some(named) = &self.named_files {
             lock(named).note_event(&event);
@@ -724,6 +774,31 @@ impl HostCallbacks {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Keeps track of the agent's tool calls that are running, which hold the quiet timeout's
+    /// clock for up to twice the timeout (BRUK-128): a long command whose agent says nothing until
+    /// it ends (Codex and Antigravity) isn't taken for a turn gone quiet.
+    fn note_tool_call(&self, event: &AgentEvent) {
+        match event {
+            AgentEvent::ToolCallStarted(call)
+                if !matches!(
+                    call.status,
+                    ToolCallStatus::Completed | ToolCallStatus::Failed
+                ) =>
+            {
+                self.activity.call_started(self.session_key, &call.id);
+            }
+            AgentEvent::ToolCallUpdated(update)
+                if matches!(
+                    update.status,
+                    Some(ToolCallStatus::Completed | ToolCallStatus::Failed)
+                ) =>
+            {
+                self.activity.call_finished(self.session_key, &update.id);
+            }
+            _ => {}
         }
     }
 
@@ -988,14 +1063,16 @@ impl SessionInner {
         true
     }
 
-    /// Cancels the running turn because its agent sent nothing for `limit` (BRUK-116).
+    /// Cancels the running turn because its agent sent nothing for `limit` (BRUK-116), or ran a
+    /// tool call for twice that without a word (BRUK-128).
     fn end_quiet_turn(&self, limit: Duration) {
         *lock(&self.went_quiet) = Some(limit);
         log::warn!(
             target: "bruk::modules",
-            "{} turn.went_quiet after_ms={}",
+            "{} turn.went_quiet after_ms={} running_tool_calls={}",
             self.callbacks.label,
-            limit.as_millis()
+            limit.as_millis(),
+            self.callbacks.activity.running_calls()
         );
         self.cancel_unless_closed();
     }
@@ -1047,11 +1124,22 @@ impl Drop for TurnGuard<'_> {
     }
 }
 
+/// Forgets the session's tool calls that never said they finished once its turn ends, however it
+/// ends, so they don't hold the clock it shares with its parent or its subagents (BRUK-128).
+struct TurnCalls<'a>(&'a HostCallbacks);
+
+impl Drop for TurnCalls<'_> {
+    fn drop(&mut self) {
+        self.0.activity.forget_calls(self.0.session_key);
+    }
+}
+
 /// Watches a running turn for its session's quiet timeout (BRUK-116): once the agent, and the
 /// subagents sharing its clock, have sent nothing for that long, not counting time a question
-/// waits for a person nor the agent's calls of Bruk's own tools (BRUK-123), it cancels the turn,
-/// and stops the agent's processes if the turn is still running [`QUIET_STOP_GRACE`] later, as
-/// Stop does. Dropping it ends the watch.
+/// waits for a person, a tool call runs (for up to twice the timeout, BRUK-128) nor the agent's
+/// calls of Bruk's own tools (BRUK-123), it cancels the turn, and stops the agent's processes if
+/// the turn is still running [`QUIET_STOP_GRACE`] later, as Stop does. Dropping it ends the
+/// watch.
 struct QuietWatch(Arc<(Mutex<bool>, Condvar)>);
 
 impl QuietWatch {
@@ -1083,7 +1171,7 @@ impl QuietWatch {
                     if inner
                         .callbacks
                         .activity
-                        .quiet_for()
+                        .quiet_for(limit)
                         .is_some_and(|quiet| quiet >= limit)
                     {
                         inner.end_quiet_turn(limit);
@@ -1172,6 +1260,7 @@ impl HostSession {
         inner.stop_requested.store(false, Ordering::SeqCst);
         inner.in_turn.store(true, Ordering::SeqCst);
         let _turn = TurnGuard(&inner.in_turn);
+        let _calls = TurnCalls(&inner.callbacks);
         // The quiet timeout counts from the prompt, across the follow-ups after a refusal.
         *lock(&inner.went_quiet) = None;
         inner.callbacks.activity.touch();

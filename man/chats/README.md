@@ -63,9 +63,11 @@ stops the agent's processes if it hasn't ended a few seconds later; subagents st
 reply ends are stopped with it. A reply whose agent sends nothing (no reply, thought, tool call,
 plan or usage report) for the project's **Step timeout** (Project Settings › Agents & limits, 30
 minutes unless changed) is stopped the same way, and the chat says so: "Claude sent nothing for 30
-minutes, so Bruk stopped this reply." Time a question waits for your answer doesn't count, and what
-the chat's subagents do counts as its own, but its agent's waits for them don't: a reply whose
-agent only waits for subagents that have gone quiet is stopped too, and the notice names them.
+minutes, so Bruk stopped this reply." Time a question waits for your answer doesn't count, nor,
+for up to twice the step timeout, time a command or other tool call runs, so a long test run that
+says nothing until it ends doesn't stop the reply, though one that hangs does. What the chat's
+subagents do counts as its own, but its agent's waits for them don't: a reply whose agent only
+waits for subagents that have gone quiet is stopped too, and the notice names them.
 What the reply used still counts, and your next message
 carries on the same conversation. A chat whose agent's module isn't loaded fails, naming the agent.
 A chat from before agents ran through their modules starts a new conversation with its next

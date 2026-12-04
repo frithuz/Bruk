@@ -23,6 +23,7 @@ use crate::definitions::{
     AgentTaskStepDef, BrukCatalog, LoopNodeDef, WorkflowDef, WorkflowNodeDef,
 };
 use crate::step_context::{TemplateContext, step_provider_and_model};
+use crate::workflow_run::RunStepStatus;
 
 /// The agent and model an agent step runs with, as the step, its agent definition and the
 /// project's settings resolve them. `None` for the model leaves it to the agent.
@@ -229,6 +230,12 @@ pub struct RunResume {
     pub went_past_budget: bool,
     /// How long the run had run, in milliseconds.
     pub elapsed_ms: u64,
+    /// For a run held at its step rather than before it (timed out, found signed out, or with its
+    /// checkout moved): how that step ended. What it used counts toward the run's budget, which
+    /// nothing checked when it was held, so going on runs the step again (Retry Step) only once
+    /// the budget lets the run go on (BRUK-128).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_at_step: Option<RunStepStatus>,
 }
 
 /// One level of where a run stopped in its workflow.
@@ -419,6 +426,7 @@ nodes:
                 estimated_cost_micros: 5_000,
                 went_past_budget: false,
                 elapsed_ms: 900,
+                held_at_step: Some(RunStepStatus::TimedOut),
             }),
             quiet_secs: Some(1_800),
             quiet_subagents: vec!["Reviewer (reviewer-1)".to_owned()],
@@ -442,6 +450,20 @@ nodes:
             serde_json::from_value::<HeldRunRecord>(older)
                 .unwrap()
                 .moved,
+            None
+        );
+        // And one saved before BRUK-128 reads without it, so Retry Step runs its step as it did.
+        let mut older: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        older["resume"]
+            .as_object_mut()
+            .unwrap()
+            .remove("held_at_step");
+        assert_eq!(
+            serde_json::from_value::<HeldRunRecord>(older)
+                .unwrap()
+                .resume
+                .unwrap()
+                .held_at_step,
             None
         );
         // Where the workflow's file is isn't saved with it.

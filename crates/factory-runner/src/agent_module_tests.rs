@@ -3103,6 +3103,7 @@ fn a_run_whose_workflow_changed_shape_cant_go_on_from_where_it_stopped() {
         estimated_cost_micros: 0,
         went_past_budget: false,
         elapsed_ms: 0,
+        held_at_step: None,
     });
     let events = run_with(req, |_, _| {});
     let (status, error, _, _) = run_finished(&events);
@@ -3244,6 +3245,113 @@ fn a_quiet_step_holds_its_run_as_timed_out_and_retry_step_runs_it_again() {
     assert!(repo.join("after.txt").exists());
     assert_eq!(view.steps.len(), 3);
     assert_eq!(view.steps[1].status, RunStepStatus::Done);
+}
+
+/// A step held as timed out counted what it used without the budget being checked, so a run that
+/// has reached its budget waits there before Retry Step runs the step again (BRUK-128): stopped at
+/// the budget, the step doesn't run again; approved, it does, and the run doesn't ask again.
+#[test]
+fn retry_step_on_a_run_over_its_budget_waits_at_the_budget_first() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let prompts = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&prompts);
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            // $6.00 of the run's $5.00 budget, then nothing until it's stopped.
+            turn.send(AgentEvent::message("Looking around."));
+            let usage = UsageReport::new(UsageScope::Turn)
+                .with_input_tokens(1_000)
+                .with_cost_micros(6_000_000);
+            turn.wait_for_stop(Duration::from_secs(20));
+            Ok(PromptOutcome::new(StopReason::Cancelled).with_usage(usage))
+        } else {
+            turn.send(AgentEvent::message("Shipped."));
+            turn.send(AgentEvent::MessageBoundary);
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        }
+    });
+    let (host, rec) = fake_host(temp.path(), caps(), script);
+    let runtime_root = temp.path().join("rt");
+    let nodes = vec![
+        agent_step("work", None, "Ship it", &[]),
+        shell("after", "echo done > after.txt"),
+    ];
+    let request = || {
+        let mut req = module_request(&repo, nodes.clone(), runtime_root.clone(), modules(&host));
+        req.step_timeout = Some(Duration::from_millis(300));
+        req
+    };
+
+    let mut view = WorkflowRunViewData::empty("repo", "Work");
+    let events = run_with(request(), |_, event| {
+        apply_runner_event_to_view_data(&mut view, event, 500)
+    });
+    let (status, error, total_cost, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::TimedOut, "{error:?}");
+    assert_eq!(total_cost, 6_000_000);
+    assert_eq!(
+        budget_gates(&events),
+        [],
+        "held before the budget was checked"
+    );
+    let resume = held(&events).resume.expect("it can go on");
+    assert_eq!(resume.held_at_step, Some(RunStepStatus::TimedOut));
+
+    // Retry Step waits at the budget before the step runs again. Stopped there, nothing runs.
+    let mut req = request();
+    req.resume = Some(resume.clone());
+    let mut waiting = None;
+    let events = run_with(req, |control, event| {
+        apply_runner_event_to_view_data(&mut view, event, 500);
+        if let RunnerEvent::BudgetReached { gate_id, .. } = event {
+            waiting = Some((view.steps[0].status, lock(&rec.prompts).len()));
+            assert!(control.resolve_gate(gate_id, GateDecision::RequestChanges { note: None }));
+        }
+    });
+    assert_eq!(run_finished(&events).0, RunExecutionState::Stopped);
+    assert_eq!(budget_gates(&events), [(0, 6_000_000, 500)]);
+    assert_eq!(waiting, Some((RunStepStatus::NeedsApproval, 1)));
+    assert!(
+        notices(&events, 0).contains(
+            &"Budget reached ($6.00 of $5.00). The run waits for your approval before it goes on."
+                .to_owned()
+        ),
+        "{:#?}",
+        notices(&events, 0)
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RunnerEvent::BudgetDecided {
+            step_index: 0,
+            status: RunStepStatus::TimedOut,
+            approved: false,
+        }
+    )));
+    assert_eq!(started_steps(&events), Vec::<usize>::new());
+    assert_eq!(lock(&rec.prompts).len(), 1, "the step didn't run again");
+    assert_eq!(view.execution_state, RunExecutionState::Stopped);
+    assert_eq!(view.steps[0].status, RunStepStatus::TimedOut);
+    assert!(!repo.join("after.txt").exists());
+
+    // Approved there, the step runs again and the run carries on without asking again.
+    let mut req = request();
+    req.resume = Some(resume);
+    let events = run_with(req, |control, event| {
+        apply_runner_event_to_view_data(&mut view, event, 500);
+        if let RunnerEvent::BudgetReached { gate_id, .. } = event {
+            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+        }
+    });
+    let (status, error, total_cost, _) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert_eq!(budget_gates(&events), [(0, 6_000_000, 500)]);
+    assert_eq!(started_steps(&events), [0, 1]);
+    assert_eq!(rec.prompt_texts(), ["Ship it", "Ship it"]);
+    assert_eq!(total_cost, 6_000_000);
+    assert!(repo.join("after.txt").exists());
+    assert_eq!(view.steps[0].status, RunStepStatus::Done);
 }
 
 /// The step timeout counts only the time the agent sends nothing: a step that keeps working past
@@ -3431,6 +3539,7 @@ fn a_signed_out_turn_holds_its_run_as_needing_sign_in_and_retry_step_runs_it_aga
     assert_eq!(resume.frames, [ResumeFrame::Steps { next: 1 }]);
     assert_eq!(resume.next_step_index, 1);
     assert_eq!(resume.total_cost_micros, 10_000);
+    assert_eq!(resume.held_at_step, Some(RunStepStatus::NeedsSignIn));
     assert!(!resume.template.step_outputs.contains_key("work.output"));
     // The run view says so.
     assert_eq!(view.execution_state, RunExecutionState::NeedsSignIn);

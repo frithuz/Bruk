@@ -81,7 +81,9 @@ modules from outside Bruk:
   does, with a warning. Stop calls `AgentSession::cancel`, and if the turn hasn't ended after a
   grace period (5 s), the host stops every process the module started with the session's
   environment; closing a session stops them too. A turn that sends no event for the project's step
-  timeout, not counting the time a permission question waits for a person, with the events of
+  timeout, not counting the time a permission question waits for a person nor, for up to twice the
+  timeout, the time one of its tool calls runs (from `ToolCallStarted` to the `ToolCallUpdated`
+  that says it completed or failed), with the events of
   its subagents' sessions counting as its own, and without those about its calls of Bruk's own
   tools (an agent that only waits for its subagents isn't working), is cancelled the same way,
   grace period and all. Send

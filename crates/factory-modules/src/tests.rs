@@ -36,7 +36,7 @@ use serde_json::json;
 use crate::{
     BrukTool, BrukToolCall, BrukTools, HostError, HostSession, MAX_REFUSAL_RECOVERIES, McpRelay,
     MemorySettings, ModuleHost, ModuleHostConfig, ModuleHostSlot, SessionEnvironment,
-    SessionRequest, SettingsBackend, TurnError, lock,
+    SessionRequest, SettingsBackend, TurnError, lock, session::QUIET_STOP_GRACE,
 };
 
 const SECRET: &str = "lin_api_SECRET0123456789";
@@ -60,7 +60,8 @@ struct FakeAgent {
     spawn_on_open: bool,
     starts: Mutex<Vec<SessionStartRequest>>,
     prompts: Arc<Mutex<Vec<PromptRequest>>>,
-    children: Mutex<Vec<Box<dyn PipedProcess>>>,
+    /// The processes started when sessions opened, which a script can watch too.
+    children: Arc<Mutex<Vec<Box<dyn PipedProcess>>>>,
     status_calls: AtomicU32,
     /// How many times a session's turn was cancelled.
     cancels: Arc<AtomicU32>,
@@ -87,7 +88,7 @@ impl FakeAgent {
             spawn_on_open: false,
             starts: Mutex::new(Vec::new()),
             prompts: Arc::default(),
-            children: Mutex::new(Vec::new()),
+            children: Arc::default(),
             status_calls: AtomicU32::new(0),
             cancels: Arc::default(),
         }
@@ -2486,6 +2487,179 @@ fn calls_of_bruks_own_tools_dont_keep_a_quiet_turn_going() {
     assert_eq!(outcome.stop_reason, StopReason::EndTurn);
     assert_eq!(session.went_quiet(), None);
     assert_eq!(cancels.load(Ordering::SeqCst), 1);
+}
+
+/// A tool call that is running holds the quiet timeout's clock, since Codex and Antigravity send
+/// nothing about a command until it ends (BRUK-128): a turn whose command runs past the timeout
+/// without a word isn't cancelled, and one whose command hangs is, once the command has run for
+/// twice the timeout. A call of Bruk's own wait tool doesn't hold the clock, and nor does a call
+/// that a turn which has ended never said had finished.
+#[test]
+fn a_running_tool_call_holds_the_quiet_timeout_for_up_to_twice_as_long() {
+    let limit = Duration::from_millis(500);
+    let cancels = Arc::new(AtomicU32::new(0));
+    let seen = Arc::clone(&cancels);
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        let run = |id: &str, title: &str| {
+            turn.callbacks.on_event(AgentEvent::ToolCallStarted(
+                ToolCall::new(id, title, ToolKind::Execute).with_status(ToolCallStatus::InProgress),
+            ));
+        };
+        // Until the host cancels the turn, for up to 10 s.
+        let until_cancelled = || {
+            let before = seen.load(Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while seen.load(Ordering::SeqCst) == before && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(PromptOutcome::new(StopReason::Cancelled))
+        };
+        match turn.number {
+            // A test run that takes one and a half times the timeout, without a word until it ends.
+            1 => {
+                run("test", "cargo test");
+                thread::sleep(limit * 3 / 2);
+                turn.callbacks.on_event(AgentEvent::ToolCallUpdated(
+                    ToolCallUpdate::new("test")
+                        .with_status(ToolCallStatus::Completed)
+                        .with_output_text("test result: ok"),
+                ));
+                turn.callbacks
+                    .on_event(AgentEvent::message("The tests pass."));
+                Ok(PromptOutcome::new(StopReason::EndTurn))
+            }
+            // A call the turn ends without saying it finished.
+            2 => {
+                run("build", "cargo build");
+                Ok(PromptOutcome::new(StopReason::EndTurn))
+            }
+            // A wait, through Bruk's own tool, for a subagent that never answers.
+            3 => {
+                turn.callbacks
+                    .on_event(AgentEvent::ToolCallStarted(ToolCall::new(
+                        "wait",
+                        "bruk: wait_for_subagents",
+                        ToolKind::Other,
+                    )));
+                until_cancelled()
+            }
+            // A test run that hangs.
+            _ => {
+                run("hung", "cargo test");
+                until_cancelled()
+            }
+        }
+    });
+    let mut agent = FakeAgent::new(
+        "fake",
+        AgentCapabilities::new()
+            .with_cancel(true)
+            .with_mcp_stdio(true),
+        script,
+    );
+    agent.cancels = Arc::clone(&cancels);
+    let f = host_configured(agent, |config| {
+        config.with_mcp_relay(McpRelay::new("/bin/relay", ["--relay"]))
+    });
+    let handler = |_: &BrukToolCall, _: &CancelToken| Ok("Still running.".to_owned());
+    let tools =
+        BrukTools::new(Arc::new(handler)).with_tool(BrukTool::new("wait_for_subagents", "Waits."));
+    let (session, _) = open(
+        &f,
+        request(&f, SandboxMode::WorkspaceWrite)
+            .with_bruk_tools(tools)
+            .with_quiet_timeout(limit),
+    );
+    assert!(session.bruk_mcp_socket().is_some());
+    let prompt = |text: &str| {
+        let started = Instant::now();
+        let outcome = session
+            .prompt(PromptRequest::text(text), &CancelToken::new())
+            .unwrap();
+        (outcome.stop_reason, session.went_quiet(), started.elapsed())
+    };
+
+    let (stop, quiet, _) = prompt("test");
+    assert_eq!((stop, quiet), (StopReason::EndTurn, None));
+    assert_eq!(cancels.load(Ordering::SeqCst), 0);
+
+    // Neither the call the last turn left nor a wait through Bruk's tool holds the clock.
+    assert_eq!(prompt("build").0, StopReason::EndTurn);
+    let (stop, quiet, took) = prompt("wait");
+    assert_eq!((stop, quiet), (StopReason::Cancelled, Some(limit)));
+    assert!(took >= limit && took < limit * 2, "{took:?}");
+
+    // A hung command holds it for twice the timeout, then the turn goes quiet as any other does.
+    let (stop, quiet, took) = prompt("hang");
+    assert_eq!((stop, quiet), (StopReason::Cancelled, Some(limit)));
+    assert!(
+        took >= limit * 2 && took < Duration::from_secs(5),
+        "{took:?}"
+    );
+    assert_eq!(cancels.load(Ordering::SeqCst), 2);
+}
+
+/// A turn that goes quiet and whose agent ignores being cancelled, as one that doesn't honour
+/// `session/cancel` would, has its agent's processes stopped once Stop's grace period has passed
+/// (BRUK-116), and not before: that ends it.
+#[test]
+fn a_quiet_turn_whose_agent_ignores_the_cancel_has_its_processes_stopped() {
+    let children: Arc<Mutex<Vec<Box<dyn PipedProcess>>>> = Arc::default();
+    let watched = Arc::clone(&children);
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        turn.callbacks.on_event(AgentEvent::message("Working."));
+        // Deaf to the cancel, it goes on until its process is stopped.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            let gone = lock(&watched)
+                .iter()
+                .all(|child| matches!(child.try_wait(), Ok(Some(_))));
+            if gone {
+                return Err(AgentError::ProcessFailed {
+                    message: "The agent exited.".to_owned(),
+                    exit_code: None,
+                });
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let mut agent = FakeAgent::new("fake", AgentCapabilities::new().with_cancel(true), script);
+    agent.spawn_on_open = true;
+    agent.children = children;
+    let f = host_with(agent);
+    let limit = Duration::from_millis(200);
+    let (session, _) = open(
+        &f,
+        request(&f, SandboxMode::WorkspaceWrite).with_quiet_timeout(limit),
+    );
+    assert_eq!(lock(&f.agent.children).len(), 1);
+
+    let started = Instant::now();
+    let Err(err) = session.prompt(PromptRequest::text("go"), &CancelToken::new()) else {
+        panic!("the turn ended by itself");
+    };
+    let took = started.elapsed();
+    assert!(
+        matches!(
+            err.error,
+            HostError::Agent(AgentError::ProcessFailed { .. })
+        ),
+        "{:?}",
+        err.error
+    );
+    assert_eq!(session.went_quiet(), Some(limit));
+    assert_eq!(
+        f.agent.cancels.load(Ordering::SeqCst),
+        1,
+        "the host asked the agent to stop first"
+    );
+    assert!(
+        took >= limit + QUIET_STOP_GRACE && took < limit + QUIET_STOP_GRACE * 2,
+        "{took:?}"
+    );
+    let child = lock(&f.agent.children).pop().unwrap();
+    assert!(child.try_wait().unwrap().is_some());
 }
 
 /// A session given Bruk's tools that can't have them opens without them, saying subagents aren't

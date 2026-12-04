@@ -22,11 +22,13 @@
 //! is left out.
 //!
 //! A step whose agent sends nothing for the project's step timeout (BRUK-116), not counting time
-//! a question waits for a person and with what its subagents do counting as its own, has its turn
-//! cancelled by the host ([`SessionRequest::with_quiet_timeout`]). Its agent's calls of Bruk's
-//! start and wait tools don't count (BRUK-123), so a step whose agent only waits for subagents that
-//! have gone quiet times out too, naming them. The step shows as timed out, with what it used, and
-//! the run is held at it ([`RunnerError::Held`]), to run it again (Retry Step) or stop.
+//! a question waits for a person, nor time one of its tool calls runs for up to twice the timeout
+//! (BRUK-128), and with what its subagents do counting as its own, has its turn cancelled by the
+//! host ([`SessionRequest::with_quiet_timeout`]). Its agent's calls of Bruk's start and wait tools
+//! don't count (BRUK-123), so a step whose agent only waits for subagents that have gone quiet
+//! times out too, naming them. The step shows as timed out, with what it used, and the run is held
+//! at it ([`RunnerError::Held`]), to run it again (Retry Step) or stop. A run held at its step
+//! checks its budget before Retry Step runs the step again (BRUK-128).
 //!
 //! A step whose session won't open, or whose turn fails, because its agent is signed out
 //! ([`AgentError::AuthRequired`]: ACP's auth error, or the module's own judgment) holds the run
@@ -1916,7 +1918,7 @@ pub(crate) fn execute_module_step(
 /// (BRUK-116), its agent's waits for them aside (BRUK-123): it shows as timed out, with what it
 /// used, and the run is held at it, to run it again under the same number (Retry Step) or stop.
 /// Its transcript, the run's banner and its Inbox item name the subagents that went quiet.
-/// Nothing it said becomes its output, and the budget is checked once the step runs to its end.
+/// Nothing it said becomes its output, and the budget is checked before Retry Step runs it again.
 #[allow(clippy::too_many_arguments)]
 fn time_out_step(
     cursor: &mut ExecutionCursor<'_>,

@@ -57,11 +57,15 @@ A step whose agent sends nothing (no reply, thought, tool call, plan or usage re
 project's **Step timeout** (Project Settings › Agents & limits: 5 to 120 minutes, 30 unless
 changed) is stopped as Stop would stop it. Time a question waits for you in the Inbox doesn't
 count, and what the step's subagents do counts as the step's own, so a step waiting on a subagent
-that works isn't stopped. Its agent's calls to start subagents and wait for them don't count,
+that works isn't stopped. The time a command or other tool call runs doesn't count either, for up
+to twice the step timeout: Codex and Antigravity say nothing about a command until it ends, so an
+8-minute test run under a 5-minute timeout doesn't stop the step, but a command that hangs does,
+once it has run for 10 minutes. Its agent's calls to start subagents and wait for them don't count,
 though: a step whose agent only waits for subagents that have all gone quiet is stopped too,
 however often it waits, and says which of them went quiet. The step shows as **Timed out**, with what it used counted, and the run
 waits at that step as **Timed out**, keeping the earlier steps' work: **Retry Step** runs the step
-again, and **Stop Run** ends the run (see [Held runs](held-runs.md#timed-out-runs)).
+again, after waiting at the run's budget if what the step used brought the run to it, and **Stop
+Run** ends the run (see [Held runs](held-runs.md#timed-out-runs)).
 
 An agent step's `output` and `stdout` are the agent's reply text, its `stderr` says why it failed,
 and its `exit_code` is 0, or 1 when the step failed. A failed step fails the run, except in a loop,
