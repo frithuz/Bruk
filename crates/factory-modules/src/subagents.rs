@@ -22,12 +22,13 @@
 //!   same way, saying why.
 //! - **Cancelled waits** end the wait, not the children, and keep their reports for the next one.
 //! - **Read-only children in a throwaway copy** (BRUK-122). A read-only child on an agent that
-//!   doesn't enforce read-only (Antigravity) works in a throwaway copy of the working directory
-//!   ([`crate::workspace::throwaway_copy`]), made as it starts and removed once its session has
-//!   closed, rather than in the working directory, where the parent and its other children may be
-//!   working. Nothing it does reaches the working directory, so the host doesn't check it there
-//!   afterwards or put anything back. What it shows and reports names the working directory's
-//!   paths, not the copy's, and the paths in its task name the copy's.
+//!   doesn't enforce read-only (Antigravity) works in a throwaway copy of the working directory,
+//!   which the host makes as its session opens ([`SessionRequest::subagent_id`]) and removes once
+//!   it has closed, or as Bruk gives up on it, rather than in the working directory, where the
+//!   parent and its other children may be working. Nothing it does reaches the working directory,
+//!   so the host doesn't check it there afterwards or put anything back. What it shows and reports
+//!   names the working directory's paths, not the copy's, and the paths in its task name the
+//!   copy's.
 //! - **Stop and close.** [`Subagents::close`] stops every child and waits for them to end, so
 //!   their usage counts: call it before stopping or closing the parent, so children end first. One
 //!   that hasn't ended even once its session has been closed under it is reported stopped, with
@@ -73,7 +74,6 @@ use crate::{
     BrukTool, BrukToolCall, BrukToolHandler, BrukTools, HostError, HostSession,
     MAX_BRUK_TOOL_CALL_SECS, ModuleHost, SessionEventSink, SessionRequest, TurnError, TurnOutcome,
     lock,
-    workspace::{self, EventPaths, ThrowawayCopy},
 };
 
 /// The shared wait tool's name.
@@ -811,8 +811,11 @@ impl Inner {
     }
 
     /// Opens the child's session, runs its task as one turn, and closes it. A read-only child on
-    /// an agent that doesn't enforce read-only works in a throwaway copy of the working directory
-    /// ([`Inner::throwaway_copy`]), removed once its session has closed.
+    /// an agent that doesn't enforce read-only works in a throwaway copy of the working directory,
+    /// which the host makes as its session opens and removes once it has closed (BRUK-122): in
+    /// the working directory, where the parent and its other children may be working meanwhile,
+    /// the host would check the child's session afterwards and put back whatever had changed
+    /// since it opened, their work included.
     fn run(&self, child: &SubagentChild, cancel: &CancelToken) -> ChildReport {
         let name = &child.subagent.name;
         let mut request = match self.launcher.session_request(child) {
@@ -833,105 +836,33 @@ impl Inner {
         if cancel.is_cancelled() {
             return stopped(child);
         }
-        let copy = match self.throwaway_copy(child, &mut request) {
-            Ok(copy) => copy,
-            Err(why) => {
-                return ChildReport::new(
-                    ChildOutcome::Failed,
-                    format!("{name} couldn't start: {why}"),
-                    None,
-                );
-            }
-        };
-        // Stop may have come while the copy was made.
-        if cancel.is_cancelled() {
-            return stopped(child);
+        // Read-only on an agent that doesn't enforce it, it works in a throwaway copy named after
+        // it, which its session's events, task and reply see nothing of.
+        if request.sandbox_mode == SandboxMode::ReadOnly {
+            request.subagent_id = Some(child.id.clone());
         }
-        let mut report = self.run_session(child, request, copy.as_ref(), cancel);
-        if let Some(copy) = copy {
-            report.text = copy.shown().text(&report.text);
-            drop(copy);
-            log::info!(target: "bruk::modules", "subagent.copy_removed id={}", child.id);
-        }
-        report
+        self.run_session(child, request, cancel)
     }
 
-    /// The throwaway copy of the working directory that a read-only child works in when its agent
-    /// doesn't keep read-only sessions from changing files (Antigravity), with `request` moved
-    /// into it (BRUK-122). In the working directory, where the parent and its other children may
-    /// be working meanwhile, the host would check the child's session afterwards and put back
-    /// whatever had changed since it opened, their work included. In the copy, nothing the child
-    /// does reaches the working directory, and there's nothing to check or put back. `Err` says
-    /// why the child can't start.
-    fn throwaway_copy(
-        &self,
-        child: &SubagentChild,
-        request: &mut SessionRequest,
-    ) -> Result<Option<ThrowawayCopy>, String> {
-        if request.sandbox_mode != SandboxMode::ReadOnly {
-            return Ok(None);
-        }
-        // An agent the host doesn't have fails to open, saying so.
-        let Some(agent) = self.host.agent(request.provider.as_str()) else {
-            return Ok(None);
-        };
-        if agent.descriptor.capabilities.enforces_read_only {
-            return Ok(None);
-        }
-        let copy = workspace::throwaway_copy(&request.working_dir, &child.id).map_err(|err| {
-            format!(
-                "{} doesn't keep a read-only subagent from changing files, so it works in a throwaway copy of the working directory, which Bruk couldn't make: {err}",
-                agent.descriptor.name
-            )
-        })?;
-        log::info!(target: "bruk::modules", "subagent.copied id={}", child.id);
-        request.working_dir = copy.working_dir().to_path_buf();
-        request.in_throwaway_copy = true;
-        Ok(Some(copy))
-    }
-
-    /// [`Inner::run`]'s session, opened with `request`, in `copy` when it has one.
+    /// [`Inner::run`]'s session, opened with `request`.
     fn run_session(
         &self,
         child: &SubagentChild,
         request: SessionRequest,
-        copy: Option<&ThrowawayCopy>,
         cancel: &CancelToken,
     ) -> ChildReport {
         let name = &child.subagent.name;
         let launcher = Arc::clone(&self.launcher);
         let events_of = child.clone();
-        // What a child in a copy shows names the working directory's paths, not the copy's.
-        let paths = copy.map(|copy| Arc::new(Mutex::new(EventPaths::new(copy.shown().clone()))));
-        let sink: Arc<dyn SessionEventSink> = match &paths {
-            None => Arc::new(move |event: AgentEvent| {
-                launcher.on_event(&events_of, event);
-            }),
-            Some(paths) => {
-                let paths = Arc::clone(paths);
-                Arc::new(move |event: AgentEvent| {
-                    for event in lock(&paths).push(event) {
-                        launcher.on_event(&events_of, event);
-                    }
-                })
-            }
-        };
-        // The end of its reply that was held back in case a path started there.
-        let flush = || {
-            if let Some(paths) = &paths {
-                for event in lock(paths).flush() {
-                    self.launcher.on_event(child, event);
-                }
-            }
-        };
+        let sink: Arc<dyn SessionEventSink> = Arc::new(move |event: AgentEvent| {
+            launcher.on_event(&events_of, event);
+        });
         let session = match self.host.open_session(request, sink, cancel) {
             Ok(session) => Arc::new(session),
             Err(_) if cancel.is_cancelled() => {
-                flush();
                 return stopped(child);
             }
             Err(err) => {
-                flush();
                 self.found_signed_out(child, &err);
                 return ChildReport::new(
                     ChildOutcome::Failed,
@@ -958,16 +889,10 @@ impl Inner {
         };
         if !held {
             session.close();
-            flush();
             return stopped(child);
         }
-        let task = copy.map_or_else(
-            || child.task.clone(),
-            |copy| copy.copied().text(&child.task),
-        );
-        let result = session.prompt(PromptRequest::text(task), cancel);
+        let result = session.prompt(PromptRequest::text(child.task.clone()), cancel);
         session.close();
-        flush();
         if let Err(err) = &result
             && !cancel.is_cancelled()
         {

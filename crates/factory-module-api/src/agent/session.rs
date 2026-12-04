@@ -167,6 +167,12 @@ pub struct SessionStartRequest {
     /// the user's own checkout.
     #[serde(default)]
     pub is_isolated_worktree: bool,
+    /// [`SessionStartRequest::working_dir`] is a throwaway copy Bruk made for this session alone,
+    /// which goes once the session closes: a read-only session's, on an agent that doesn't keep
+    /// read-only sessions from changing files. Keep nothing about the folder past the session,
+    /// such as a trust entry naming it. Since API 0.3.
+    #[serde(default)]
+    pub is_throwaway_copy: bool,
     pub sandbox_mode: SandboxMode,
     /// The Bruk agent's instructions, sent ahead of the first prompt.
     #[serde(default)]
@@ -230,6 +236,7 @@ impl SessionStartRequest {
             project_root: None,
             additional_dirs: Vec::new(),
             is_isolated_worktree: false,
+            is_throwaway_copy: false,
             sandbox_mode,
             system_instructions: None,
             include_repo_instructions: true,
@@ -258,6 +265,7 @@ setters!(SessionStartRequest {
     with_project_root(project_root): some PathBuf;
     with_additional_dir(additional_dirs): push PathBuf;
     with_isolated_worktree(is_isolated_worktree): exact bool;
+    with_throwaway_copy(is_throwaway_copy): exact bool;
     with_system_instructions(system_instructions): some String;
     with_repo_instructions(include_repo_instructions): exact bool;
     with_model(model): some String;

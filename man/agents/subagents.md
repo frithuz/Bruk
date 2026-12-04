@@ -70,15 +70,18 @@ that finds the agent signed out doesn't report: it stops its step or chat instea
 ## Read-only subagents on Antigravity
 
 Antigravity doesn't keep a read-only session from changing files, so after a read-only step's or
-chat's turn Bruk checks the workspace and puts back whatever changed (see
+chat's turn in a worktree of its own Bruk checks the worktree and puts back whatever changed (see
 [Antigravity](google-antigravity.md#sandbox)). That can't work for a subagent: while it runs, the
 step's or chat's agent and its other subagents keep working in the same folder, and putting back
 what changed would undo their work.
 
-So a read-only subagent on Antigravity works in a throwaway copy of the working directory, made
-when it starts and removed when it ends: a worktree at the commit checked out there, with the
-uncommitted and untracked changes copied in. Files git ignores, such as dependencies, aren't
-copied, since a read-only subagent runs no commands.
+So a read-only subagent on Antigravity works in a throwaway copy of the working directory, as a
+read-only step or chat without a worktree of its own does, whatever its step or chat works in: a
+worktree at the commit checked out there, with the uncommitted and untracked changes copied in, and
+each checked-out submodule at its checked-out commit with its changes. Files git ignores, such as
+dependencies, aren't copied, since a read-only subagent runs no commands. The copy is made when it
+starts and removed when it ends, when Bruk gives up on it because it won't stop, or when Bruk
+quits; one left behind by a Bruk that crashed is removed the next time Bruk launches.
 
 - **Nothing it does reaches the working directory.** Whatever it writes goes with its copy, so
   there's nothing to put back, and Bruk doesn't fail it for writing.

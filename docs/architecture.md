@@ -28,7 +28,8 @@ Every agent and integration is a module, in every build. The runner and chat see
 API: they reach agents through the module host, which stands between modules and the rest of Bruk.
 The host checks manifests and capabilities, provides processes, folders, downloads, settings and
 Keychain secrets, removes secrets from everything a module says, answers agents' permission
-requests from the sandbox mode and the project's network policy, and checks read-only steps. Work
+requests from the sandbox mode and the project's network policy, and checks read-only steps or
+runs them in throwaway copies. Work
 takes the host when it reaches an agent, not when it's queued, so work started while modules load,
 or while a host for another Bruk folder starts, waits for it.
 

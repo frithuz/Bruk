@@ -9,13 +9,18 @@ model, an effort when the agent offers effort levels, an optional agent from the
 declares), what the agent may do (Read-only, Workspace write, Full access; changeable later), and
 where it works:
 
-- **Project checkout**: the agent works in your checkout, next to your own edits.
+- **Project checkout**: the agent works in your checkout, next to your own edits. A Read-only chat
+  on Antigravity, which can't keep itself from writing, works in a throwaway copy of the checkout
+  made for each message instead, with your uncommitted changes in it, so nothing it writes reaches
+  your files and nothing it does undoes yours (see
+  [Antigravity](../agents/google-antigravity.md#sandbox)).
 - **New worktree** (git projects): the first message creates a worktree in
   `chats/<chat-id>/worktree` in the [Bruk folder](../projects/README.md), on a new branch from
   `HEAD` named after the message (`<branch prefix>chat-<title>`, with `-2`, `-3`, … when that
   name is taken). The checkout is left alone. Deleting the chat (which stops it first if it's
   replying) removes the worktree, including uncommitted changes; the branch and its commits stay.
-  A worktree with submodules checked out is kept, and the status line says why.
+  A worktree with submodules checked out is kept, and the status line says why. A Read-only chat on
+  Antigravity works in the worktree, and Bruk puts back what it changed there after each reply.
 
 See [Worktrees and changes](worktrees.md) for the Changes drawer, pruning merged worktrees and
 archiving chats.

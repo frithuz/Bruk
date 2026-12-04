@@ -2071,7 +2071,7 @@ fn a_chat_turn_isnt_stopped_while_it_works_or_waits_for_the_user() {
     );
 }
 
-// ---- Read-only chats on an agent that doesn't enforce read-only (BRUK-131) ------------------
+// ---- Read-only chats on an agent that doesn't enforce read-only (BRUK-131, BRUK-150) --------
 
 /// What Antigravity's module declares: it doesn't keep a read-only chat read-only itself.
 fn read_only_unenforced() -> AgentCapabilities {
@@ -2081,12 +2081,99 @@ fn read_only_unenforced() -> AgentCapabilities {
         .with_mcp_stdio(true)
 }
 
-/// A read-only chat turn in a repository whose `README.md` says "demo".
+/// A read-only chat turn in a worktree of its own, of a repository whose `README.md` says "demo":
+/// Bruk checks it after each turn.
 fn read_only_request(temp: &Path, host: &Arc<ModuleHost>) -> ChatTurnRequest {
     let mut req = request(temp, modules(host));
-    git_repo(&req.working_dir);
+    let repo = req.working_dir.clone();
+    git_repo(&repo);
+    let worktree = req.runtime_dir.join("worktree");
+    req.working_dir = worktree.clone();
+    req.worktree = Some(ChatWorktreeSetup {
+        project_root: repo,
+        path: worktree,
+        branch: "agent/chat-read-only".to_owned(),
+    });
     req.sandbox = ProjectSandboxMode::ReadOnly;
     req
+}
+
+/// A read-only chat in the user's checkout works in a throwaway copy of it, made as each turn
+/// starts with the user's uncommitted work in it, and removed as the turn ends (BRUK-150). What
+/// the user does in the checkout meanwhile (editing a file, creating one, committing) is left
+/// alone, nothing the agent writes reaches it, and the reply names the checkout's paths.
+#[test]
+fn a_read_only_chat_in_the_checkout_works_in_a_copy_and_undoes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let checkout = temp.path().join("repo");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script: Arc<Script> = {
+        let checkout = checkout.clone();
+        let seen = Arc::clone(&seen);
+        Arc::new(move |turn: &Turn<'_>| {
+            let copy = lock(&turn.rec.starts).last().unwrap().working_dir.clone();
+            assert_ne!(copy, checkout);
+            lock(&seen).push(fs::read_to_string(copy.join("README.md")).unwrap());
+            // The user works in the checkout while the agent replies.
+            fs::write(checkout.join("README.md"), "edited by the user\n").unwrap();
+            fs::write(checkout.join("todo.txt"), "untracked\n").unwrap();
+            let committed = format!("notes-{}.txt", lock(&seen).len());
+            fs::write(checkout.join(&committed), "notes\n").unwrap();
+            git_in(&checkout, &["add", &committed]);
+            git_in(&checkout, &["commit", "-m", "notes"]);
+            // The agent writes anyway, where it works, and commits.
+            fs::write(copy.join("README.md"), "vandalised\n").unwrap();
+            fs::write(copy.join("agent.txt"), "x").unwrap();
+            git_in(&copy, &["add", "."]);
+            git_in(&copy, &["commit", "-m", "agent"]);
+            turn.send(AgentEvent::message(format!(
+                "Wrote {}",
+                copy.join("agent.txt").display()
+            )));
+            Ok(PromptOutcome::new(StopReason::EndTurn))
+        })
+    };
+    let (host, rec) = fake_host(temp.path(), read_only_unenforced(), script);
+    let mut req = request(temp.path(), modules(&host));
+    git_repo(&checkout);
+    req.sandbox = ProjectSandboxMode::ReadOnly;
+    // Uncommitted work, which the copy has.
+    fs::write(checkout.join("README.md"), "a draft\n").unwrap();
+
+    let (status, events) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle, "{events:#?}");
+    let notes = notices(&events);
+    assert!(notes.iter().all(|note| !note.contains("put")), "{notes:?}");
+    let shown = format!("{events:?}");
+    assert!(
+        shown.contains(&checkout.join("agent.txt").display().to_string()),
+        "{shown}"
+    );
+    // The next turn gets a fresh copy, with what the user did since.
+    let (status, _) = run(&req);
+    assert_eq!(status, ChatSessionStatus::Idle);
+    assert_eq!(*lock(&seen), ["a draft\n", "edited by the user\n"]);
+
+    let read = |name: &str| fs::read_to_string(checkout.join(name)).ok();
+    assert_eq!(read("README.md").as_deref(), Some("edited by the user\n"));
+    assert_eq!(read("todo.txt").as_deref(), Some("untracked\n"));
+    assert_eq!(read("agent.txt"), None);
+    let log = git_in(&checkout, &["log", "--format=%s"]);
+    assert_eq!(log, "notes\nnotes\ninitial\n");
+    // Each copy went as its turn ended, and git's record of it with it.
+    let starts = lock(&rec.starts).clone();
+    assert_eq!(starts.len(), 2);
+    assert_ne!(starts[0].working_dir, starts[1].working_dir);
+    for start in &starts {
+        assert!(start.is_throwaway_copy);
+        assert!(
+            !start.working_dir.exists(),
+            "{}",
+            start.working_dir.display()
+        );
+    }
+    let listed = git_in(&checkout, &["worktree", "list"]);
+    assert_eq!(listed.lines().count(), 1, "{listed}");
 }
 
 const PUT_BACK: &str =

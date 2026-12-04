@@ -50,9 +50,11 @@ modules from outside Bruk:
   module leaves `supports_command_sandbox` off counts as a sandbox escape. Each refusal shows in the
   transcript as a `Warning` event. For agents with `refusal_cancels_turn`, a turn that a refusal
   ended (rather than Stop) is followed by a prompt telling the agent to carry on without it, up to
-  three times before the step fails. For agents that don't enforce read-only, the host notes the
-  repository's state when a read-only session opens, and from then on each file the session's tool
-  calls name (the locations and diffs of `ToolCall`, `ToolCallUpdate` and `PermissionRequest`) as
+  three times before the step fails. For agents that don't enforce read-only, a read-only
+  session whose working directory people or other sessions may work in meanwhile opens in a
+  throwaway copy of it (below). For one in a worktree of its own
+  (`SessionRequest::is_isolated_worktree`), the host notes the repository's state when the session
+  opens, and from then on each file the session's tool calls name (the locations and diffs of `ToolCall`, `ToolCallUpdate` and `PermissionRequest`) as
   it is when first named. After every turn, however it ended, it undoes commits made on top of
   where the session started on the branch it started on, puts back what changed (keeping any
   uncommitted work that was there before, and covering named files git ignores or outside the
@@ -60,10 +62,18 @@ modules from outside Bruk:
   every file a tool call writes in its locations or diffs, and send the call before the tool runs: a file no call names is only checked
   when git sees it. Another branch checked out, or the branch's history rewritten, isn't undone: the
   runner holds the run at that step. A read-only
-  subagent's session on such an agent opens in a throwaway copy of the working directory instead
-  (a detached worktree with the uncommitted and untracked changes copied in), so its
-  `SessionStartRequest::working_dir` is the copy's. The host doesn't check the copy, removes it
-  once the session has closed, and shows the copy's paths in the session's events and report as
+  session on such an agent without a worktree of its own (a chat in someone's checkout, a step of
+  a run without worktrees) and a read-only subagent's session, wherever it works, open in a
+  throwaway copy of the working directory instead: a detached worktree with the uncommitted and
+  untracked changes copied in, but not ignored files, and each checked-out submodule as a detached
+  worktree of the submodule at its checked-out commit, with its changes, made without the network.
+  Its `SessionStartRequest::working_dir` is the copy's, and `SessionStartRequest::is_throwaway_copy`
+  says so: keep nothing about that folder past the session, such as an entry in a list of trusted
+  folders. The host makes the copy as the session opens (a session it can't make one for doesn't
+  open, saying why), doesn't check it, and removes it once the session has closed, or as the host
+  shuts down, waiting a few seconds at most. What's left of copies when a Bruk that has ended didn't
+  get to remove them goes, with git's records of their worktrees, as the next host starts. The paths
+  in what the session is asked name the copy's, and those in its events, reply, errors and questions
   the working directory's.
 - **Workspaces.** Before the agent starts in a git working directory, a worktree or someone's own
   checkout alike, the paths in `WorkspaceSideEffects::git_exclude_paths` are added to git's

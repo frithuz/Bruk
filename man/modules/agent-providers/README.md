@@ -42,8 +42,10 @@ fn descriptor(&self) -> AgentDescriptor {
 A few capabilities change what Bruk does:
 
 - `enforces_read_only`: leave it off unless the agent itself keeps a read-only session from
-  changing files. When it's off, Bruk checks the workspace after a read-only step and reverts what
-  changed, and runs read-only subagents in a throwaway copy of the working directory.
+  changing files. When it's off, Bruk runs a read-only session in a throwaway copy of the working
+  directory when people or other sessions may work there meanwhile (a chat in the checkout, a step
+  of a run without worktrees, a subagent), saying so in `SessionStartRequest::is_throwaway_copy`,
+  and checks a read-only step in a worktree of its own afterwards and reverts what changed.
 - `supports_command_sandbox`: set it only when the agent runs commands in a sandbox of its own.
   When it's off, Bruk counts every command the agent asks to run as a sandbox escape, which the
   project's policy denies in workspace-write sessions unless it asks.

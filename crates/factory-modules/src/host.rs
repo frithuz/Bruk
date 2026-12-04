@@ -49,8 +49,12 @@ use crate::{
     steps::{LoadedStepType, collect_step_types},
     storage::HostStorageService,
     views::{HostUiRefreshService, HostWorkspaceService, ViewCenter},
-    workspace::AgentFiles,
+    workspace::{self, AgentFiles, LiveCopies},
 };
+
+/// How long shutting down waits for the throwaway copies of read-only sessions to be removed
+/// (BRUK-150): the ones it doesn't get to are swept at the next launch.
+pub(crate) const COPY_REMOVAL_WAIT: Duration = Duration::from_secs(3);
 
 /// Runs `f`, turning a panic in module code into an error so one module can't take Bruk down.
 pub(crate) fn guard<T>(what: &str, f: impl FnOnce() -> T) -> Result<T, ModuleError> {
@@ -450,6 +454,9 @@ pub struct ModuleHost {
     /// The files agents write in the folders their open sessions work in, deleted once no
     /// session writes them there (BRUK-139).
     pub(crate) agent_files: Arc<AgentFiles>,
+    /// The throwaway copies of read-only sessions that haven't gone yet, removed as the host shuts
+    /// down at the latest (BRUK-150).
+    pub(crate) copies: LiveCopies,
     pub(crate) shut_down: AtomicBool,
     /// Fires when the host shuts down, cancelling the commands still running.
     pub(crate) quit: CancelToken,
@@ -475,6 +482,12 @@ impl ModuleHost {
     /// lists commands, and a view provider exactly when it lists views. A module people turned
     /// off is checked as far as its manifest and kept, but not initialised until it is turned on.
     pub fn start(config: ModuleHostConfig, modules: Vec<Arc<dyn Module>>) -> Self {
+        // What a Bruk that has ended left of read-only sessions' throwaway copies goes first, so
+        // that modules starting find the folders gone (BRUK-150). Another Bruk's are left alone.
+        let swept = workspace::sweep_left_over_copies();
+        if swept > 0 {
+            log::info!(target: "bruk::modules", "host.copies_swept count={swept}");
+        }
         let transport = config
             .transport
             .unwrap_or_else(|| Arc::new(UreqTransport::new(&config.app_version)));
@@ -516,6 +529,7 @@ impl ModuleHost {
             sign_ins: SignIns::new(config.sign_in_stop_grace),
             sessions: Mutex::new(Vec::new()),
             agent_files: Arc::default(),
+            copies: LiveCopies::default(),
             shut_down: AtomicBool::new(false),
             quit: CancelToken::new(),
         };
@@ -1086,9 +1100,11 @@ impl ModuleHost {
             .count()
     }
 
-    /// Closes every open session, newest first so a subagent's closes before its parent's, then
-    /// shuts the modules that are on down in reverse load order. Called when Bruk quits, and when
-    /// the host is dropped. Later calls do nothing.
+    /// Closes every open session, newest first so a subagent's closes before its parent's, removes
+    /// the throwaway copies of read-only sessions still there, waiting [`COPY_REMOVAL_WAIT`] at
+    /// most (the rest are swept at the next launch), then shuts the modules that are on down in
+    /// reverse load order. Called when Bruk quits, and when the host is dropped. Later calls do
+    /// nothing.
     pub fn shutdown(&self) {
         if self.shut_down.swap(true, Ordering::SeqCst) {
             return;
@@ -1101,7 +1117,14 @@ impl ModuleHost {
             .filter_map(|session| session.upgrade())
             .collect();
         for session in sessions {
-            session.close();
+            session.close_session();
+        }
+        let (removed, left) = self.copies.remove_all(COPY_REMOVAL_WAIT);
+        if removed + left > 0 {
+            log::info!(
+                target: "bruk::modules",
+                "host.copies_removed removed={removed} left={left}"
+            );
         }
         self.shared.bruk_mcp.shut_down();
         for loaded in self.modules.iter().rev() {

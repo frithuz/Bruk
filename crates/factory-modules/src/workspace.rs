@@ -1,22 +1,28 @@
 //! What the host does to a session's workspace: hides the files an agent writes there from git,
 //! saying why, and deletes them from the user's own checkout once no session uses them
-//! (BRUK-139), checks a read-only step's workspace afterwards for agents that don't enforce read-only
-//! themselves, putting back what they changed (the files `git status` shows, the files the
-//! step's tool calls named, and commits made on top of where it started: BRUK-131), and makes the
-//! throwaway copies that read-only subagents on those agents work in instead (BRUK-122).
+//! (BRUK-139), checks a read-only step's worktree afterwards for agents that don't enforce
+//! read-only themselves, putting back what they changed (the files `git status` shows, the files
+//! the step's tool calls named, and commits made on top of where it started: BRUK-131), and makes
+//! the throwaway copies that read-only sessions on those agents work in instead when they share
+//! their folder with people or other sessions: subagents' (BRUK-122), and chats' and steps' without
+//! a worktree of their own (BRUK-150). No copy outlives Bruk: what a Bruk that has ended left is
+//! swept at launch.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
+    sync::{Arc, Mutex, OnceLock, Weak, mpsc},
+    thread,
+    time::{Duration, Instant, SystemTime},
 };
 
 use factory_module_api::agent::{
-    AgentEvent, FileDiff, FileLocation, GitExcludePath, PermissionRequest,
+    AgentError, AgentEvent, FileDiff, FileLocation, GitExcludePath, PermissionRequest,
+    PromptRequest,
 };
 use factory_types::ChildCommand;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -37,8 +43,25 @@ const OLD_EXCLUDE_HEADER: &str = "# Files Bruk's agent modules write into worktr
 /// How the comment above each file Bruk hides from git starts ([`exclude_comment`]).
 const EXCLUDE_COMMENT: &str = "# Added by Bruk: ";
 
-/// The folder of the system's temporary one that throwaway copies go in.
-const COPIES_DIR: &str = "bruk-subagent-copies";
+/// The folder of the system's temporary one that throwaway copies go in, each process's in a
+/// folder of its own ([`CopiesDir`]).
+pub(crate) const COPIES_DIR: &str = "bruk-copies";
+
+/// The folder of the system's temporary one that throwaway copies went in before each process had
+/// a folder of its own (BRUK-122). What's left there is swept at launch.
+const OLD_COPIES_DIR: &str = "bruk-subagent-copies";
+
+/// In a process's folder of copies: locked while the process runs, so that a sweep leaves the
+/// folder alone.
+pub(crate) const LOCK_FILE: &str = ".lock";
+
+/// Beside each copy in a process's folder, named after the copy with this extension: the git
+/// folders that record the worktrees in it, one a line.
+const RECORD_EXTENSION: &str = "worktrees";
+
+/// How old a process's folder of copies has to be before a sweep takes it for left over, so that
+/// one being made right now, before its lock is held, is left alone.
+pub(crate) const SWEEP_MIN_AGE: Duration = Duration::from_secs(10);
 
 fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = ChildCommand::new("git")
@@ -1087,55 +1110,302 @@ fn revert_named(path: &Path, before: &Kept) -> Result<(), String> {
     }
 }
 
-/// A throwaway copy of a working directory, for a read-only subagent on an agent that doesn't
-/// enforce read-only (BRUK-122), so that nothing it does reaches the working directory, where its
-/// parent and its other subagents may be working: a worktree of the repository, detached at the
-/// commit checked out there, with the uncommitted and untracked changes copied in. Ignored files,
-/// such as dependencies, aren't copied: a read-only session runs no commands.
-///
-/// Dropping it removes the copy, and git's record of it.
+/// Where throwaway copies go ([`ThrowawayCopy`]): a folder in the system's temporary one, with a
+/// folder of each Bruk process's own in it, locked while the process runs (BRUK-150). The copies
+/// a process didn't get to remove, as it crashed or quit before they were gone, are swept at the
+/// next launch with the entries git keeps for their worktrees ([`sweep_left_over_copies`]), and a
+/// sweep never takes the folder of a Bruk that is still running.
 #[derive(Debug)]
-pub(crate) struct ThrowawayCopy {
-    /// The repository's top folder, where git keeps its record of the copy.
-    repo: PathBuf,
-    /// The copy's top folder, as git made it.
-    root: PathBuf,
-    /// The working directory's copy, where the session works.
-    working_dir: PathBuf,
-    /// Paths in the copy as they read in the working directory.
-    shown: PathMap,
-    /// Paths in the working directory as they read in the copy.
-    copied: PathMap,
-    removed: bool,
+pub(crate) struct CopiesDir {
+    dir: PathBuf,
+    /// This process's folder in it, made with its first copy.
+    own: Mutex<Option<Arc<OwnFolder>>>,
 }
 
-/// Makes a throwaway copy of `working_dir`, named after `name` (a subagent's id). Fails outside a
-/// git repository, and in one with no commit yet.
-pub(crate) fn throwaway_copy(working_dir: &Path, name: &str) -> Result<ThrowawayCopy, String> {
-    let top = PathBuf::from(git_line(working_dir, &["rev-parse", "--show-toplevel"])?);
-    let prefix = git_line(working_dir, &["rev-parse", "--show-prefix"])?;
-    let head = git_line(&top, &["rev-parse", "--verify", "--quiet", "HEAD"]).map_err(|_| {
-        "the repository has no commit yet, so Bruk can't make a worktree of it".to_owned()
-    })?;
-    let parent = std::env::temp_dir().join(COPIES_DIR);
-    fs::create_dir_all(&parent)
-        .map_err(|err| format!("couldn't create {}: {err}", parent.display()))?;
-    let safe: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
-            }
+/// A process's folder of copies, locked for as long as it's held: by its [`CopiesDir`], and by
+/// each copy in it.
+#[derive(Debug)]
+struct OwnFolder {
+    path: PathBuf,
+    _lock: fs::File,
+}
+
+impl CopiesDir {
+    pub(crate) fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            own: Mutex::new(None),
+        }
+    }
+
+    /// `bruk-copies` in the system's temporary folder, where Bruk's copies go.
+    pub(crate) fn system() -> &'static Self {
+        static SYSTEM: OnceLock<CopiesDir> = OnceLock::new();
+        SYSTEM.get_or_init(|| Self::new(std::env::temp_dir().join(COPIES_DIR)))
+    }
+
+    /// This process's folder, made and locked the first time it's needed.
+    fn own(&self) -> Result<Arc<OwnFolder>, String> {
+        let mut own = crate::lock(&self.own);
+        if let Some(folder) = own.as_ref() {
+            return Ok(Arc::clone(folder));
+        }
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let path = self
+            .dir
+            .join(format!("{}-{}", std::process::id(), &unique[..8]));
+        fs::create_dir_all(&path)
+            .map_err(|err| format!("couldn't create {}: {err}", path.display()))?;
+        let lock_path = path.join(LOCK_FILE);
+        let file = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|err| format!("couldn't create {}: {err}", lock_path.display()))?;
+        file.try_lock()
+            .map_err(|err| format!("couldn't lock {}: {err}", lock_path.display()))?;
+        let folder = Arc::new(OwnFolder { path, _lock: file });
+        *own = Some(Arc::clone(&folder));
+        Ok(folder)
+    }
+
+    /// Makes a throwaway copy of `working_dir` in this process's folder, named after `name` (a
+    /// subagent's id), or else after the repository's top folder. Fails outside a git repository,
+    /// and in one with no commit yet.
+    pub(crate) fn copy(
+        &self,
+        working_dir: &Path,
+        name: Option<&str>,
+    ) -> Result<ThrowawayCopy, String> {
+        let top = PathBuf::from(git_line(working_dir, &["rev-parse", "--show-toplevel"])?);
+        let prefix = git_line(working_dir, &["rev-parse", "--show-prefix"])?;
+        let head = git_line(&top, &["rev-parse", "--verify", "--quiet", "HEAD"]).map_err(|_| {
+            "the repository has no commit yet, so Bruk can't make a worktree of it".to_owned()
+        })?;
+        let own = self.own()?;
+        let name = name.map_or_else(
+            || {
+                top.file_name().map_or_else(
+                    || "copy".to_owned(),
+                    |name| name.to_string_lossy().into_owned(),
+                )
+            },
+            str::to_owned,
+        );
+        let safe: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let file_name = format!("{safe}-{}", &unique[..8]);
+        // From here on, a failure drops `folders`, which removes what was made.
+        let folders = Arc::new(CopyFolders {
+            root: own.path.join(&file_name),
+            record: own.path.join(format!("{file_name}.{RECORD_EXTENSION}")),
+            state: Mutex::new(CopyState::default()),
+            _own: own,
+        });
+        let root = folders.root.clone();
+        add_worktree(&top, &root, &head)?;
+        folders.note_worktree(&root)?;
+        // Where the agent works: the copy as the system names it, without symbolic links
+        // (`/private/var` rather than `/var` on macOS), as agents report paths.
+        let resolved = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let working_dir_copy = match prefix.trim_end_matches('/') {
+            "" => resolved.clone(),
+            relative => resolved.join(relative),
+        };
+        // The repository's top folder as the working directory names it, for what people see.
+        let shown_top = top_as_named(working_dir, &prefix).unwrap_or_else(|| top.clone());
+        copy_changes(&top, &resolved)?;
+        copy_submodules(&top, &resolved, &folders)?;
+        if !working_dir_copy.is_dir() {
+            return Err(format!(
+                "{} isn't in the repository's last commit or its changes",
+                prefix.trim_end_matches('/')
+            ));
+        }
+        Ok(ThrowawayCopy {
+            shown: PathMap::new(
+                [&resolved, &root]
+                    .into_iter()
+                    .map(|from| (from.clone(), shown_top.clone())),
+            ),
+            copied: PathMap::new(
+                [&shown_top, &top]
+                    .into_iter()
+                    .map(|from| (from.clone(), resolved.clone())),
+            ),
+            working_dir: working_dir_copy,
+            folders,
         })
-        .collect();
-    let unique = uuid::Uuid::new_v4().simple().to_string();
-    let root = parent.join(format!("{safe}-{}", &unique[..8]));
-    let root_arg = root.to_string_lossy().into_owned();
-    // The repository's hooks don't run for a copy nobody keeps.
+    }
+
+    /// Removes what the Bruk processes that have ended left here: each process's folder whose
+    /// lock nobody holds, once it's older than [`SWEEP_MIN_AGE`], with the copies in it and the
+    /// entries git keeps for their worktrees. Returns how many copies it removed.
+    pub(crate) fn sweep(&self) -> usize {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let folder = entry.path();
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) || !left_over(&folder) {
+                continue;
+            }
+            removed += sweep_copies_in(&folder);
+            remove_folder(&folder);
+        }
+        removed
+    }
+}
+
+/// Removes the throwaway copies that Bruk processes that have ended left behind (BRUK-150), and
+/// those of versions of Bruk that kept them all in one folder (BRUK-122), with the entries git
+/// keeps for their worktrees. For launch. Returns how many it removed.
+pub(crate) fn sweep_left_over_copies() -> usize {
+    let mut removed = CopiesDir::system().sweep();
+    let old = std::env::temp_dir().join(OLD_COPIES_DIR);
+    if old.is_dir() {
+        removed += sweep_copies_in(&old);
+        let _ = fs::remove_dir(&old);
+    }
+    removed
+}
+
+/// Whether `folder`, a process's folder of copies, was left by a process that has ended: nobody
+/// holds its lock, and it isn't one being made right now.
+fn left_over(folder: &Path) -> bool {
+    let old_enough = |path: &Path| {
+        fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= SWEEP_MIN_AGE)
+    };
+    let lock = folder.join(LOCK_FILE);
+    match fs::File::open(&lock) {
+        // Its process holds it until it ends. Let go of again as `file` is dropped.
+        Ok(file) => file.try_lock().is_ok() && old_enough(&lock),
+        // Never locked: its process ended before it made a copy.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => old_enough(folder),
+        Err(_) => false,
+    }
+}
+
+/// Removes the copies in `folder` (a process's folder of them, or the old shared one) and the
+/// entries git keeps for their worktrees: those each copy's record names, and the copy's own, as
+/// its `.git` file names it. An entry only goes when it records a worktree in the copy. Returns
+/// how many copies it removed.
+fn sweep_copies_in(folder: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return 0;
+    };
+    let suffix = format!(".{RECORD_EXTENSION}");
+    let mut names = BTreeSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(copy) = name.strip_suffix(&suffix) {
+            names.insert(copy.to_owned());
+        } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            names.insert(name);
+        }
+    }
+    // As the system names it too, as git records where a worktree is.
+    let canonical = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    for name in &names {
+        let copy = folder.join(name);
+        let record = folder.join(format!("{name}{suffix}"));
+        let mut worktrees: Vec<PathBuf> = fs::read_to_string(&record)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(PathBuf::from)
+            .collect();
+        worktrees.extend(worktree_entry(&copy));
+        remove_folder(&copy);
+        let places = [copy.clone(), canonical.join(name)];
+        for entry in worktrees {
+            if records_worktree_in(&entry, &places) {
+                remove_folder(&entry);
+            }
+        }
+        let _ = fs::remove_file(&record);
+        log::info!(
+            target: "bruk::modules",
+            "workspace.copy_swept path={}",
+            copy.display()
+        );
+    }
+    names.len()
+}
+
+/// Whether `entry`, a git folder recording a worktree, records one inside one of `places`.
+fn records_worktree_in(entry: &Path, places: &[PathBuf]) -> bool {
+    let Ok(text) = fs::read_to_string(entry.join("gitdir")) else {
+        return false;
+    };
+    let named = lexically_normal(&entry.join(text.trim()));
+    places.iter().any(|place| named.starts_with(place))
+}
+
+/// The git folder that records the worktree at `path` (`<repository>/.git/worktrees/<name>`), as
+/// its `.git` file names it.
+fn worktree_entry(path: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(path.join(".git")).ok()?;
+    let named = text
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:"))?
+        .trim();
+    (!named.is_empty()).then(|| lexically_normal(&path.join(named)))
+}
+
+/// `path` with its `.` and `..` worked out without asking the system, for paths whose folders
+/// may be gone.
+fn lexically_normal(path: &Path) -> PathBuf {
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normal.pop();
+            }
+            other => normal.push(other),
+        }
+    }
+    normal
+}
+
+/// Removes `folder` and everything in it, saying in the log why it couldn't. Whether it's gone.
+fn remove_folder(folder: &Path) -> bool {
+    match fs::remove_dir_all(folder) {
+        Ok(()) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+        Err(err) => {
+            log::warn!(
+                target: "bruk::modules",
+                "workspace.copy_remove_failed path={} error={err}",
+                folder.display()
+            );
+            false
+        }
+    }
+}
+
+/// Adds a worktree of the repository at `repo` at `path`, detached at `commit`. The repository's
+/// hooks don't run for a copy nobody keeps.
+fn add_worktree(repo: &Path, path: &Path, commit: &str) -> Result<(), String> {
+    let path = path.to_string_lossy().into_owned();
     git(
-        &top,
+        repo,
         &[
             "-c",
             "core.hooksPath=/dev/null",
@@ -1143,45 +1413,209 @@ pub(crate) fn throwaway_copy(working_dir: &Path, name: &str) -> Result<Throwaway
             "add",
             "--detach",
             "--quiet",
-            &root_arg,
-            &head,
+            &path,
+            commit,
         ],
-    )?;
-    // Where the agent works: the copy as the system names it, without symbolic links
-    // (`/private/var` rather than `/var` on macOS), as agents report paths.
-    let resolved = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    let working_dir_copy = match prefix.trim_end_matches('/') {
-        "" => resolved.clone(),
-        folders => resolved.join(folders),
-    };
-    // The repository's top folder as the working directory names it, for what people see.
-    let shown_top = top_as_named(working_dir, &prefix).unwrap_or_else(|| top.clone());
-    let mut copy = ThrowawayCopy {
-        repo: top.clone(),
-        shown: PathMap::new(
-            [&resolved, &root]
-                .into_iter()
-                .map(|from| (from.clone(), shown_top.clone())),
-        ),
-        copied: PathMap::new(
-            [&shown_top, &top]
-                .into_iter()
-                .map(|from| (from.clone(), resolved.clone())),
-        ),
-        root,
-        working_dir: working_dir_copy,
-        removed: false,
-    };
-    // From here on, a failure drops the copy, which removes it.
-    copy_changes(&top, &resolved)?;
-    if !copy.working_dir.is_dir() {
-        copy.remove();
-        return Err(format!(
-            "{} isn't in the repository's last commit or its changes",
-            prefix.trim_end_matches('/')
-        ));
+    )
+    .map(|_| ())
+}
+
+/// Copies each submodule checked out in `top` into `copy`, a copy of it (BRUK-150): a worktree of
+/// the submodule detached at the commit checked out there, with its uncommitted and untracked
+/// changes, and the submodules checked out in it in turn. Nothing goes to the network. One that
+/// isn't checked out stays the empty folder git leaves for it.
+fn copy_submodules(top: &Path, copy: &Path, folders: &CopyFolders) -> Result<(), String> {
+    let index = git(top, &["ls-files", "-z", "--stage"])?;
+    let mut seen = BTreeSet::new();
+    for entry in index.split(|byte| *byte == 0) {
+        // `<mode> <object> <stage>\t<path>`, a submodule's mode being 160000.
+        if !entry.starts_with(b"160000 ") {
+            continue;
+        }
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        let path = String::from_utf8_lossy(&entry[tab + 1..]).into_owned();
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let checkout = top.join(&path);
+        let Some(commit) = checked_out_commit(&checkout) else {
+            continue;
+        };
+        let to = copy.join(&path);
+        match fs::remove_dir(&to) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("couldn't make way for submodule {path}: {err}")),
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("couldn't create {}: {err}", parent.display()))?;
+        }
+        add_worktree(&checkout, &to, &commit)
+            .map_err(|err| format!("couldn't copy submodule {path}: {err}"))?;
+        folders.note_worktree(&to)?;
+        copy_changes(&checkout, &to)?;
+        copy_submodules(&checkout, &to, folders)?;
     }
-    Ok(copy)
+    Ok(())
+}
+
+/// The commit checked out in `dir` when it's a submodule's own checkout, rather than the empty
+/// folder its superproject has for it until it's checked out.
+fn checked_out_commit(dir: &Path) -> Option<String> {
+    let top = git_line(dir, &["rev-parse", "--show-toplevel"]).ok()?;
+    if fs::canonicalize(top).ok()? != fs::canonicalize(dir).ok()? {
+        return None;
+    }
+    git_line(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok()
+}
+
+/// What a throwaway copy made, to remove once it goes: its folder, the entries git keeps for the
+/// worktrees in it (its own and its submodules'), and its record of them. Removed once, when its
+/// copy is dropped, when the last thing holding it lets go, or before that as its host shuts down
+/// ([`LiveCopies::remove_all`]).
+#[derive(Debug)]
+struct CopyFolders {
+    /// The copy's top folder, as git made it.
+    root: PathBuf,
+    /// Beside it in its process's folder: the git folders recording its worktrees, one a line, so
+    /// that a sweep can remove them should Bruk not get to.
+    record: PathBuf,
+    state: Mutex<CopyState>,
+    /// Keeps its process's folder locked while it's there.
+    _own: Arc<OwnFolder>,
+}
+
+#[derive(Debug, Default)]
+struct CopyState {
+    /// The git folders recording the copy's worktrees (`<repository>/.git/worktrees/<name>`), its
+    /// own first.
+    worktrees: Vec<PathBuf>,
+    removed: bool,
+}
+
+impl CopyFolders {
+    /// Notes the worktree git made at `path` in the copy, so its entry goes with the copy.
+    fn note_worktree(&self, path: &Path) -> Result<(), String> {
+        let entry = worktree_entry(path)
+            .ok_or_else(|| format!("git made no worktree at {}", path.display()))?;
+        let mut line = entry.to_string_lossy().into_owned();
+        line.push('\n');
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.record)
+            .and_then(|mut file| io::Write::write_all(&mut file, line.as_bytes()))
+            .map_err(|err| format!("couldn't write {}: {err}", self.record.display()))?;
+        crate::lock(&self.state).worktrees.push(entry);
+        Ok(())
+    }
+
+    /// Removes the copy's folder and its worktrees' entries, once.
+    fn remove(&self) {
+        let mut state = crate::lock(&self.state);
+        if std::mem::replace(&mut state.removed, true) {
+            return;
+        }
+        let gone = remove_folder(&self.root);
+        for entry in &state.worktrees {
+            remove_folder(entry);
+        }
+        // A folder that wouldn't go stays in the record, for the next launch's sweep.
+        if gone {
+            let _ = fs::remove_file(&self.record);
+        }
+    }
+}
+
+impl Drop for CopyFolders {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+/// The throwaway copies a host has made that haven't gone yet, so that it removes them as it shuts
+/// down, waiting a few seconds at most (BRUK-150).
+#[derive(Debug, Default)]
+pub(crate) struct LiveCopies(Mutex<Vec<Weak<CopyFolders>>>);
+
+impl LiveCopies {
+    /// Counts `copy` until it goes.
+    pub(crate) fn add(&self, copy: &ThrowawayCopy) {
+        let mut live = crate::lock(&self.0);
+        live.retain(|folders| folders.strong_count() > 0);
+        live.push(Arc::downgrade(&copy.folders));
+    }
+
+    /// Removes every copy still there, on a thread of its own, and waits up to `limit` for it.
+    /// Returns how many it removed, and how many it was still removing when the wait ran out:
+    /// those are swept at the next launch, should Bruk be quitting.
+    pub(crate) fn remove_all(&self, limit: Duration) -> (usize, usize) {
+        let live: Vec<Arc<CopyFolders>> = crate::lock(&self.0)
+            .drain(..)
+            .filter_map(|folders| folders.upgrade())
+            .collect();
+        let total = live.len();
+        if total == 0 {
+            return (0, 0);
+        }
+        let (done, removed) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("bruk-copy-removal".to_owned())
+            .spawn(move || {
+                for folders in live {
+                    folders.remove();
+                    let _ = done.send(());
+                }
+            });
+        if spawned.is_err() {
+            return (0, total);
+        }
+        let deadline = Instant::now() + limit;
+        let mut count = 0;
+        while count < total {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if removed.recv_timeout(left).is_err() {
+                break;
+            }
+            count += 1;
+        }
+        (count, total - count)
+    }
+}
+
+/// A throwaway copy of a working directory, for a read-only session on an agent that doesn't
+/// enforce read-only, so that nothing it does reaches the working directory, where people and
+/// other sessions may be working meanwhile: a read-only subagent's (BRUK-122), and a read-only
+/// chat's or step's without a worktree of its own (BRUK-150). It's a worktree of the repository,
+/// detached at the commit checked out there, with the uncommitted and untracked changes copied
+/// in, and each checked-out submodule copied the same way. Ignored files, such as dependencies,
+/// aren't copied: a read-only session runs no commands.
+///
+/// Dropping it removes the copy, and git's records of its worktrees.
+#[derive(Debug)]
+pub(crate) struct ThrowawayCopy {
+    folders: Arc<CopyFolders>,
+    /// The working directory's copy, where the session works.
+    working_dir: PathBuf,
+    /// Paths in the copy as they read in the working directory.
+    shown: PathMap,
+    /// Paths in the working directory as they read in the copy.
+    copied: PathMap,
+}
+
+/// Makes a throwaway copy of `working_dir` where Bruk's copies go ([`CopiesDir::system`]), named
+/// after `name` (a subagent's id), or else after the repository's top folder. Fails outside a git
+/// repository, and in one with no commit yet.
+pub(crate) fn throwaway_copy(
+    working_dir: &Path,
+    name: Option<&str>,
+) -> Result<ThrowawayCopy, String> {
+    CopiesDir::system().copy(working_dir, name)
 }
 
 /// `working_dir`'s repository's top folder as `working_dir` names it: `working_dir` less the
@@ -1216,7 +1650,7 @@ fn copy_changes(top: &Path, copy: &Path) -> Result<(), String> {
                     .map(|_| ())
                     .map_err(|err| err.to_string())
             }),
-            // A folder: a submodule, which the copy has as git checks it out.
+            // A folder: a submodule, which `copy_submodules` copies.
             Ok(_) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => remove_if_there(&to),
             Err(err) => Err(err.to_string()),
@@ -1258,6 +1692,11 @@ impl ThrowawayCopy {
         &self.working_dir
     }
 
+    /// The copy's top folder.
+    pub(crate) fn root(&self) -> &Path {
+        &self.folders.root
+    }
+
     /// Rewrites paths in the copy as the working directory's, for what people and the parent's
     /// agent see.
     pub(crate) fn shown(&self) -> &PathMap {
@@ -1268,33 +1707,11 @@ impl ThrowawayCopy {
     pub(crate) fn copied(&self) -> &PathMap {
         &self.copied
     }
-
-    /// Removes the copy and git's record of it.
-    fn remove(&mut self) {
-        if std::mem::replace(&mut self.removed, true) {
-            return;
-        }
-        let root = self.root.to_string_lossy().into_owned();
-        if git(&self.repo, &["worktree", "remove", "--force", &root]).is_ok() && !self.root.exists()
-        {
-            return;
-        }
-        match fs::remove_dir_all(&self.root) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => log::warn!(
-                target: "bruk::modules",
-                "workspace.copy_remove_failed path={} error={err}",
-                self.root.display()
-            ),
-        }
-        let _ = git(&self.repo, &["worktree", "prune"]);
-    }
 }
 
 impl Drop for ThrowawayCopy {
     fn drop(&mut self) {
-        self.remove();
+        self.folders.remove();
     }
 }
 
@@ -1359,15 +1776,35 @@ impl PathMap {
         }
     }
 
-    /// `event` with the folders rewritten in every text and path it carries.
-    fn event(&self, event: AgentEvent) -> AgentEvent {
-        let Ok(mut json) = serde_json::to_value(&event) else {
-            return event;
+    /// `value` with the folders rewritten in every text and path it carries, through its JSON.
+    fn via_json<T: Serialize + DeserializeOwned>(&self, value: T) -> T {
+        let Ok(mut json) = serde_json::to_value(&value) else {
+            return value;
         };
         if !self.json(&mut json) {
-            return event;
+            return value;
         }
-        serde_json::from_value(json).unwrap_or(event)
+        serde_json::from_value(json).unwrap_or(value)
+    }
+
+    /// `event` with the folders rewritten in every text and path it carries.
+    fn event(&self, event: AgentEvent) -> AgentEvent {
+        self.via_json(event)
+    }
+
+    /// `request` with the folders rewritten in its texts, files and steering notes.
+    pub(crate) fn prompt(&self, request: PromptRequest) -> PromptRequest {
+        self.via_json(request)
+    }
+
+    /// `error` with the folders rewritten in what it says.
+    pub(crate) fn error(&self, error: AgentError) -> AgentError {
+        self.via_json(error)
+    }
+
+    /// `path` rewritten, when it's in one of the folders.
+    pub(crate) fn path(&self, path: &Path) -> PathBuf {
+        PathBuf::from(self.text(&path.to_string_lossy()))
     }
 
     /// How much of the end of `text` could be the start of one of the folders, in bytes.
@@ -2005,7 +2442,7 @@ mod tests {
         std::os::unix::fs::symlink("tracked.txt", path.join("link")).unwrap();
         let status = git(path, &["status", "--porcelain"]).unwrap();
 
-        let copy = throwaway_copy(&path.join("pkg"), "helper-1").unwrap();
+        let copy = throwaway_copy(&path.join("pkg"), Some("helper-1")).unwrap();
         let root = copy.working_dir().parent().unwrap().to_path_buf();
         assert_eq!(copy.working_dir().file_name().unwrap(), "pkg");
         assert!(
@@ -2058,10 +2495,193 @@ mod tests {
     }
 
     #[test]
+    fn a_throwaway_copy_has_each_checked_out_submodule_with_its_changes() {
+        let dir = repo();
+        let path = dir.path();
+        // A repository to have as a submodule, twice.
+        let origin = tempfile::tempdir().unwrap();
+        run(origin.path(), &["init", "--quiet", "--initial-branch=main"]);
+        run(origin.path(), &["config", "user.email", "test@example.com"]);
+        run(origin.path(), &["config", "user.name", "Test"]);
+        run(origin.path(), &["config", "commit.gpgsign", "false"]);
+        fs::write(origin.path().join("lib.rs"), "committed\n").unwrap();
+        run(origin.path(), &["add", "."]);
+        run(origin.path(), &["commit", "--quiet", "-m", "lib"]);
+        let origin_arg = origin.path().to_string_lossy().into_owned();
+        for at in ["vendor/lib", "vendor/other"] {
+            run(
+                path,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "--quiet",
+                    &origin_arg,
+                    at,
+                ],
+            );
+        }
+        run(path, &["commit", "--quiet", "-m", "add submodules"]);
+        // One isn't checked out, and the other has someone's changes in it.
+        run(
+            path,
+            &["submodule", "deinit", "--quiet", "-f", "vendor/other"],
+        );
+        let sub = path.join("vendor/lib");
+        fs::write(sub.join("lib.rs"), "changed\n").unwrap();
+        fs::write(sub.join("new.rs"), "new\n").unwrap();
+
+        let copy = throwaway_copy(path, None).unwrap();
+        let root = copy.working_dir().to_path_buf();
+        // Named after the repository's folder, in characters safe anywhere.
+        let repo_name: String = path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        assert!(
+            root.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&format!("{repo_name}-")),
+            "{}",
+            root.display()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("vendor/lib/lib.rs")).unwrap(),
+            "changed\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("vendor/lib/new.rs")).unwrap(),
+            "new\n"
+        );
+        // A worktree of the submodule, at the commit checked out there.
+        assert_eq!(
+            git_line(&root.join("vendor/lib"), &["rev-parse", "HEAD"]).unwrap(),
+            git_line(&sub, &["rev-parse", "HEAD"]).unwrap()
+        );
+        assert_eq!(worktrees(&sub), 2);
+        // The one that isn't checked out is the empty folder git leaves for it.
+        assert_eq!(fs::read_dir(root.join("vendor/other")).unwrap().count(), 0);
+        // What's done in the copy stays there.
+        fs::write(root.join("vendor/lib/lib.rs"), "written in the copy\n").unwrap();
+        assert_eq!(fs::read_to_string(sub.join("lib.rs")).unwrap(), "changed\n");
+
+        drop(copy);
+        assert!(!root.exists());
+        assert_eq!(worktrees(path), 1);
+        assert_eq!(worktrees(&sub), 1);
+    }
+
+    /// A process's folder of copies as one that has ended left it: its lock held by nobody, and old
+    /// enough, with a copy whose worktree is in its record. Returns the copy.
+    fn left_over_folder(copies: &Path, repo: &Path, name: &str) -> PathBuf {
+        let folder = copies.join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::File::create(folder.join(LOCK_FILE))
+            .unwrap()
+            .set_modified(SystemTime::now() - SWEEP_MIN_AGE * 2)
+            .unwrap();
+        let copy = folder.join("repo-12345678");
+        let head = git_line(repo, &["rev-parse", "HEAD"]).unwrap();
+        add_worktree(repo, &copy, &head).unwrap();
+        let entry = worktree_entry(&copy).unwrap();
+        fs::write(
+            folder.join(format!("repo-12345678.{RECORD_EXTENSION}")),
+            format!("{}\n", entry.display()),
+        )
+        .unwrap();
+        copy
+    }
+
+    #[test]
+    fn a_sweep_removes_what_processes_that_have_ended_left_and_nothing_else() {
+        let dir = repo();
+        let path = dir.path();
+        let place = tempfile::tempdir().unwrap();
+        let copies = CopiesDir::new(place.path());
+        // This process's copy: its folder is locked, however old.
+        let live = copies.copy(path, Some("live")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(live.folders._own.path.join(LOCK_FILE))
+            .unwrap()
+            .set_modified(SystemTime::now() - SWEEP_MIN_AGE * 2)
+            .unwrap();
+        // What a process that has ended left.
+        let left = left_over_folder(place.path(), path, "999-ended");
+        // A process's folder being made right now, before its lock is held.
+        let fresh = place.path().join("998-starting");
+        fs::create_dir(&fresh).unwrap();
+        fs::File::create(fresh.join(LOCK_FILE)).unwrap();
+        assert_eq!(worktrees(path), 3);
+
+        assert_eq!(copies.sweep(), 1);
+        assert!(!left.exists());
+        assert!(!place.path().join("999-ended").exists());
+        assert!(live.working_dir().exists());
+        assert!(fresh.exists());
+        assert_eq!(worktrees(path), 2);
+        drop(live);
+        assert_eq!(worktrees(path), 1);
+    }
+
+    #[test]
+    fn a_sweep_of_the_old_folder_removes_its_copies_and_only_their_worktrees_entries() {
+        let dir = repo();
+        let path = dir.path();
+        let old = tempfile::tempdir().unwrap();
+        let head = git_line(path, &["rev-parse", "HEAD"]).unwrap();
+        let copy = old.path().join("helper-1-12345678");
+        add_worktree(path, &copy, &head).unwrap();
+        // Someone's own worktree: a record naming it doesn't get it removed.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let theirs = elsewhere.path().join("mine");
+        add_worktree(path, &theirs, &head).unwrap();
+        let entry = worktree_entry(&theirs).unwrap();
+        fs::write(
+            old.path()
+                .join(format!("helper-1-12345678.{RECORD_EXTENSION}")),
+            format!("{}\n", entry.display()),
+        )
+        .unwrap();
+        assert_eq!(worktrees(path), 3);
+
+        assert_eq!(sweep_copies_in(old.path()), 1);
+        assert!(!copy.exists());
+        assert!(entry.exists());
+        assert!(theirs.exists());
+        assert_eq!(worktrees(path), 2);
+    }
+
+    #[test]
+    fn copies_still_there_as_the_host_shuts_down_are_removed_within_the_wait() {
+        let dir = repo();
+        let live = LiveCopies::default();
+        let first = throwaway_copy(dir.path(), Some("one")).unwrap();
+        let second = throwaway_copy(dir.path(), Some("two")).unwrap();
+        live.add(&first);
+        live.add(&second);
+        assert_eq!(worktrees(dir.path()), 3);
+
+        assert_eq!(live.remove_all(Duration::from_secs(10)), (2, 0));
+        assert!(!first.working_dir().exists());
+        assert!(!second.working_dir().exists());
+        assert_eq!(worktrees(dir.path()), 1);
+        // Dropped afterwards, they have nothing left to remove.
+        drop(first);
+        drop(second);
+        assert_eq!(live.remove_all(Duration::from_secs(10)), (0, 0));
+    }
+
+    #[test]
     fn paths_in_a_copy_read_as_the_working_directorys_and_the_tasks_as_the_copys() {
         let dir = repo();
         let path = dir.path();
-        let copy = throwaway_copy(path, "helper-1").unwrap();
+        let copy = throwaway_copy(path, Some("helper-1")).unwrap();
         let copied = copy.working_dir().display().to_string();
         let original = path.display().to_string();
         assert_eq!(
@@ -2129,9 +2749,9 @@ mod tests {
     fn a_repository_without_a_commit_has_no_throwaway_copy() {
         let dir = tempfile::tempdir().unwrap();
         run(dir.path(), &["init", "--quiet"]);
-        let err = throwaway_copy(dir.path(), "helper-1").unwrap_err();
+        let err = throwaway_copy(dir.path(), Some("helper-1")).unwrap_err();
         assert!(err.contains("no commit yet"), "{err}");
-        assert!(throwaway_copy(tempfile::tempdir().unwrap().path(), "helper-1").is_err());
+        assert!(throwaway_copy(tempfile::tempdir().unwrap().path(), Some("helper-1")).is_err());
     }
 
     #[test]

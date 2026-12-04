@@ -12,6 +12,7 @@ use factory_module_api::{
 
 use crate::{
     adapter::{SignInPrompts, TurnFailures, TurnReport},
+    home::CopyTrust,
     login::{BROWSER_SIGN_IN, Login},
 };
 
@@ -19,11 +20,13 @@ use crate::{
 /// start again without that server; notes a login a turn found gone (the server's auth error, a
 /// reply saying its model calls lost the login, or a Google sign-in it started by itself), so the
 /// status says signed out and the error says how to sign in again, and one a turn proved, so the
-/// status says signed in; and keeps the installed version while the server runs.
+/// status says signed in; keeps the installed version while the server runs; and removes the trust
+/// entry of the throwaway copy it works in, if it does, once it closes (BRUK-150).
 pub(crate) struct AntigravitySession {
-    // Dropped in this order: the session (which stops the server), then the lease on the version
-    // it ran.
+    // Dropped in this order: the session (which stops the server), the copy's trust entry, then
+    // the lease on the version it ran.
     inner: Arc<AcpSession>,
+    copy_trust: Option<CopyTrust>,
     failures: TurnFailures,
     prompts: SignInPrompts,
     login: Login,
@@ -33,6 +36,7 @@ pub(crate) struct AntigravitySession {
 impl AntigravitySession {
     pub(crate) fn new(
         inner: Arc<AcpSession>,
+        copy_trust: Option<CopyTrust>,
         failures: TurnFailures,
         prompts: SignInPrompts,
         login: Login,
@@ -40,6 +44,7 @@ impl AntigravitySession {
     ) -> Self {
         Self {
             inner,
+            copy_trust,
             failures,
             prompts,
             login,
@@ -107,6 +112,10 @@ impl AgentSession for AntigravitySession {
     }
 
     fn close(&self) -> Result<(), AgentError> {
-        self.inner.close()
+        let closed = self.inner.close();
+        if let Some(copy_trust) = &self.copy_trust {
+            copy_trust.forget();
+        }
+        closed
     }
 }

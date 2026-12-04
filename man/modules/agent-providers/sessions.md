@@ -338,7 +338,9 @@ policy sees what it has to decide, and the agent's own sandbox stops the rest:
   server are waiting names only the server. Declare `refusal_cancels_turn`, since refusing ends
   the whole turn.
 - **Antigravity.** It has no read-only mode or command sandbox, and not every write asks, so leave
-  `enforces_read_only` off and let Bruk check read-only steps. `antigravity::refine_permission`
+  `enforces_read_only` off and let Bruk run read-only sessions in a throwaway copy or check them.
+  A session in a copy (`SessionStartRequest::is_throwaway_copy`) removes the copy's entry from
+  the trust list once it closes. `antigravity::refine_permission`
   names the MCP server and tool of a tool call and marks every `execute` request
   `escapes_sandbox`, so the project's sandbox-escape policy decides each command: denied unless
   the project asks.

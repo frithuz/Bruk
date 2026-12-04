@@ -295,7 +295,8 @@ fn the_descriptor_says_what_antigravity_does_and_doesnt() {
     assert!(caps.machine_wide_login);
     // No steering, and no cost: the host prices its tokens.
     assert!(!caps.supports_steering && !caps.supports_cost_reporting);
-    // No command sandbox and no read-only mode: the host checks read-only steps itself.
+    // No command sandbox and no read-only mode: the host runs read-only sessions in a throwaway
+    // copy, or checks them itself.
     assert!(!caps.supports_command_sandbox && !caps.enforces_read_only);
     assert!(!caps.refusal_cancels_turn);
     assert!(caps.prompt.images && caps.prompt.audio && caps.prompt.embedded_resources);
@@ -785,6 +786,75 @@ fn every_session_trusts_its_folders_unless_it_leaves_the_repository_out() {
     assert!(listed["untrusted"].as_array().unwrap().contains(&workspace));
     assert!(!listed["trusted"].as_array().unwrap().contains(&workspace));
     third.close().unwrap();
+}
+
+/// A session in a throwaway copy of its working directory (BRUK-150) leaves no trust entry for
+/// the copy behind once it closes, or is dropped without closing, and every other folder keeps
+/// its entry. Entries for folders that are gone, such as the copies of sessions Bruk didn't get to
+/// close, go when the module starts.
+#[test]
+fn a_throwaway_copys_trust_entry_goes_with_it_and_missing_folders_go_at_launch() {
+    let f = Fixture::new();
+    f.install(VERSION);
+    let real = |dir: &Path| dir.canonicalize().unwrap().display().to_string();
+    let entries = || {
+        let listed = read_json(f.trust_file());
+        let mut all: Vec<String> = ["trusted", "untrusted"]
+            .into_iter()
+            .flat_map(|key| listed[key].as_array().cloned().unwrap_or_default())
+            .map(|dir| dir.as_str().unwrap().to_owned())
+            .collect();
+        all.sort();
+        all
+    };
+    let checkout = tempfile::tempdir().unwrap();
+    let copies = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let in_copy = |copy: &TempDir| {
+        SessionStartRequest::new(
+            copy.path(),
+            SandboxMode::ReadOnly,
+            SessionEnvToken::new("t"),
+        )
+        .with_project_root(checkout.path())
+        .with_throwaway_copy(true)
+    };
+
+    let worktree = f.open(
+        f.request(SandboxMode::ReadOnly),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    let closed = f.open(
+        in_copy(&copies[0]),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    let dropped = f.open(
+        in_copy(&copies[1]),
+        &Arc::new(RecordingSessionCallbacks::new()),
+    );
+    let mut all = vec![
+        real(f.workspace.path()),
+        real(checkout.path()),
+        real(copies[0].path()),
+        real(copies[1].path()),
+    ];
+    all.sort();
+    assert_eq!(entries(), all);
+
+    closed.close().unwrap();
+    drop(dropped);
+    worktree.close().unwrap();
+    let mut kept = vec![real(f.workspace.path()), real(checkout.path())];
+    kept.sort();
+    assert_eq!(entries(), kept);
+
+    // Folders that are gone by the next launch lose their entries; the rest keep theirs.
+    let gone = real(checkout.path());
+    drop(checkout);
+    let module = AntigravityModule::new();
+    f.host.load(&module).unwrap();
+    module.shutdown().unwrap();
+    assert_eq!(entries(), [real(f.workspace.path())]);
+    assert!(!entries().contains(&gone));
 }
 
 #[test]

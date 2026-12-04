@@ -14,7 +14,10 @@
 //!   session works in (its working directory, the project's own checkout and its extra folders)
 //!   as trusted, so the repository's hooks run, or as untrusted when the session leaves the
 //!   repository's settings out ([`SessionStartRequest::include_repo_instructions`]). The last
-//!   session to open in a folder decides its entry; other folders keep theirs.
+//!   session to open in a folder decides its entry; other folders keep theirs. A session's
+//!   throwaway copy ([`SessionStartRequest::is_throwaway_copy`]) loses its entry once the session
+//!   closes, and entries for folders that no longer exist go when the module starts
+//!   ([`sweep_trust`]), so the list doesn't grow with folders that are gone (BRUK-150).
 //! - **The environment** sets `GEMINI_HOME` (the process doesn't start if the host would
 //!   override it) and never has `AGY_ACP_DISABLE_WORKSPACE_TRUST` (which trusts every
 //!   workspace), `ANTIGRAVITY_HARNESS_PATH` (which swaps in another harness) or
@@ -26,12 +29,16 @@
 //! other's entries.
 //!
 //! [`SessionStartRequest::include_repo_instructions`]: factory_module_api::agent::SessionStartRequest::include_repo_instructions
+//! [`SessionStartRequest::is_throwaway_copy`]: factory_module_api::agent::SessionStartRequest::is_throwaway_copy
 
 use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -188,15 +195,51 @@ impl HomeLock<'_> {
         dirs: impl IntoIterator<Item = &'p Path>,
         trusted: bool,
     ) -> Result<(), ModuleError> {
-        let mut real = Vec::new();
-        for dir in dirs {
-            let canonical = dir.canonicalize().map_err(io_error)?;
-            let canonical = canonical
-                .to_str()
-                .ok_or_else(|| ModuleError::other("Antigravity needs a UTF-8 workspace path"))?
-                .to_owned();
-            real.push(canonical);
-        }
+        let real = dirs
+            .into_iter()
+            .map(trust_entry)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.update_trust(|trusted_dirs, untrusted| {
+            untrusted.retain(|dir| !real.contains(dir));
+            trusted_dirs.retain(|dir| !real.contains(dir) && !untrusted.contains(dir));
+            if trusted {
+                trusted_dirs.extend(real);
+            } else {
+                untrusted.extend(real);
+            }
+        })
+    }
+
+    /// Removes the entries of `dirs` (as [`trust_entry`] names them), trusted or not, and keeps
+    /// every other folder's.
+    pub(crate) fn forget_trust(&self, dirs: &[String]) -> Result<(), ModuleError> {
+        self.update_trust(|trusted, untrusted| {
+            for list in [trusted, untrusted] {
+                list.retain(|dir| !dirs.contains(dir));
+            }
+        })
+    }
+
+    /// Removes the entries of folders that no longer exist, such as the throwaway copies of
+    /// sessions that didn't get to close, and returns how many it removed.
+    pub(crate) fn forget_missing(&self) -> Result<usize, ModuleError> {
+        let mut removed = 0;
+        self.update_trust(|trusted, untrusted| {
+            for list in [trusted, untrusted] {
+                let before = list.len();
+                list.retain(|dir| Path::new(dir).exists());
+                removed += before - list.len();
+            }
+        })?;
+        Ok(removed)
+    }
+
+    /// Changes the trust list's two lists (trusted, untrusted) with `change`, and writes them back,
+    /// sorted, when that changed them.
+    fn update_trust(
+        &self,
+        change: impl FnOnce(&mut Vec<String>, &mut Vec<String>),
+    ) -> Result<(), ModuleError> {
         let path = self.home.trust_path();
         let current = read_object(&path);
         let listed = |key: &str| -> Vec<String> {
@@ -212,20 +255,18 @@ impl HomeLock<'_> {
                 })
                 .unwrap_or_default()
         };
+        let mut trusted = listed("trusted");
         let mut untrusted = listed("untrusted");
-        untrusted.retain(|dir| !real.contains(dir));
-        let mut trusted_dirs = listed("trusted");
-        trusted_dirs.retain(|dir| !real.contains(dir) && !untrusted.contains(dir));
-        if trusted {
-            trusted_dirs.extend(real);
-        } else {
-            untrusted.extend(real);
-        }
-        for list in [&mut trusted_dirs, &mut untrusted] {
+        change(&mut trusted, &mut untrusted);
+        for list in [&mut trusted, &mut untrusted] {
             list.sort();
             list.dedup();
         }
-        let wanted = json!({ "trusted": trusted_dirs, "untrusted": untrusted });
+        // No list yet, and nothing to put in one.
+        if current.is_empty() && trusted.is_empty() && untrusted.is_empty() {
+            return Ok(());
+        }
+        let wanted = json!({ "trusted": trusted, "untrusted": untrusted });
         if Value::Object(current) == wanted {
             return Ok(());
         }
@@ -245,6 +286,76 @@ impl HomeLock<'_> {
         }
         write_json(&path, &Value::Object(settings))
     }
+}
+
+/// `dir` as the trust list names it: canonical, and UTF-8.
+fn trust_entry(dir: &Path) -> Result<String, ModuleError> {
+    let canonical = dir.canonicalize().map_err(io_error)?;
+    canonical
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ModuleError::other("Antigravity needs a UTF-8 workspace path"))
+}
+
+/// The trust entry of a session's throwaway copy, which goes with the copy once the session
+/// closes (BRUK-150).
+pub(crate) struct CopyTrust {
+    ctx: ModuleContext,
+    home: GeminiHome,
+    /// Until it's removed.
+    dir: Mutex<Option<String>>,
+}
+
+impl CopyTrust {
+    /// The entry of `dir`, the session's copy.
+    pub(crate) fn new(
+        ctx: &ModuleContext,
+        home: &GeminiHome,
+        dir: &Path,
+    ) -> Result<Self, ModuleError> {
+        Ok(Self {
+            ctx: ctx.clone(),
+            home: home.clone(),
+            dir: Mutex::new(Some(trust_entry(dir)?)),
+        })
+    }
+
+    /// Removes the entry, once.
+    pub(crate) fn forget(&self) {
+        let Some(dir) = self
+            .dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        let forgotten = self
+            .home
+            .lock(&CancelToken::new())
+            .and_then(|home| home.forget_trust(std::slice::from_ref(&dir)));
+        if let Err(err) = forgotten {
+            self.ctx.log().warn(
+                "trust",
+                &format!("couldn't remove the trust entry of the throwaway copy {dir}: {err}"),
+            );
+        }
+    }
+}
+
+impl Drop for CopyTrust {
+    fn drop(&mut self) {
+        self.forget();
+    }
+}
+
+/// Removes the trust entries of folders that no longer exist, for when the module starts: the
+/// throwaway copies of sessions Bruk didn't get to close, before it quit or crashed, are gone by
+/// then (BRUK-150). Returns how many it removed.
+pub(crate) fn sweep_trust(ctx: &ModuleContext) -> Result<usize, ModuleError> {
+    let home = GeminiHome::locate(ctx)?;
+    let lock = home.lock(&CancelToken::new())?;
+    lock.forget_missing()
 }
 
 /// The settings page's Google Cloud project and location.

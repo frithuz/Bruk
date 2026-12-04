@@ -49,7 +49,10 @@ use crate::{
     process::ProcessTracker,
     redaction::EventRedactor,
     subagents::is_subagent_tool_call,
-    workspace::{self, AgentFilesLease, NamedFiles, ReadOnlyCheck, WorkspaceSnapshot},
+    workspace::{
+        self, AgentFilesLease, EventPaths, NamedFiles, PathMap, ReadOnlyCheck, ThrowawayCopy,
+        WorkspaceSnapshot,
+    },
 };
 
 /// Hands out each session's key in the host's broker of questions.
@@ -146,10 +149,10 @@ pub struct SessionRequest {
     pub permission_timeout: Duration,
     /// Tools of Bruk's for the agent to call, through Bruk's own MCP server (BRUK-110).
     pub bruk_tools: Option<BrukTools>,
-    /// `working_dir` is a throwaway copy that goes once the session is done: a read-only
-    /// subagent's, on an agent that doesn't enforce read-only (BRUK-122). Nothing done there
-    /// reaches the folder it was copied from, so a read-only session there isn't checked.
-    pub(crate) in_throwaway_copy: bool,
+    /// The id of the subagent whose session this is. A read-only one on an agent that doesn't
+    /// enforce read-only works in a throwaway copy named after it even in a worktree of its own,
+    /// where its parent and its other subagents work alongside it (BRUK-122).
+    pub(crate) subagent_id: Option<String>,
 }
 
 /// When a turn last heard from its agent, whether a question of its waits for a person, and which
@@ -293,7 +296,7 @@ impl SessionRequest {
             permission_timeout: SandboxNetworkPolicy::default().prompt_timeout(),
             tool_policy: ToolPolicy::default(),
             bruk_tools: None,
-            in_throwaway_copy: false,
+            subagent_id: None,
         }
     }
 
@@ -463,9 +466,9 @@ pub struct TurnOutcome {
     pub recovery_prompts: u32,
     /// The agent kept asking for what the step doesn't allow, past [`MAX_REFUSAL_RECOVERIES`].
     pub gave_up_after_refusals: bool,
-    /// For a read-only session with an agent that doesn't enforce read-only itself: what the
-    /// host found changed after the turn, and put back. A turn that fails has it in
-    /// [`TurnError::read_only_check`].
+    /// For a read-only session with an agent that doesn't enforce read-only itself, in a worktree
+    /// of its own: what the host found changed after the turn, and put back. A turn that fails has
+    /// it in [`TurnError::read_only_check`]. A session in a throwaway copy has none.
     pub read_only_check: Option<ReadOnlyCheck>,
 }
 
@@ -591,14 +594,54 @@ pub(crate) struct HostCallbacks {
     /// as they were when first named, so the check covers those `git status` doesn't see
     /// (BRUK-131).
     named_files: Option<Mutex<NamedFiles>>,
+    /// For a session in a throwaway copy (BRUK-122, BRUK-150): the copy's paths as the working
+    /// directory's, in what it shows and says.
+    copy_paths: Option<CopyPaths>,
     state: Mutex<CallbackState>,
+}
+
+/// How a session in a throwaway copy names the copy's paths in what it shows and says: as the
+/// working directory's, so that nothing names a folder that goes once the session closes.
+struct CopyPaths {
+    shown: PathMap,
+    /// For events, whose message and thought chunks can end in the middle of a path.
+    events: Mutex<EventPaths>,
 }
 
 impl HostCallbacks {
     fn emit_locked(&self, state: &mut CallbackState, event: AgentEvent) {
         for event in state.redactor.event(event) {
-            self.sink.on_event(event);
+            self.deliver(event);
         }
+    }
+
+    /// Hands `event` to the sink, the copy's paths in it as the working directory's for a
+    /// session in a throwaway copy.
+    fn deliver(&self, event: AgentEvent) {
+        match &self.copy_paths {
+            None => self.sink.on_event(event),
+            Some(paths) => {
+                for event in lock(&paths.events).push(event) {
+                    self.sink.on_event(event);
+                }
+            }
+        }
+    }
+
+    /// Hands the sink what was held back in case a path of the copy started there.
+    fn flush_paths(&self) {
+        if let Some(paths) = &self.copy_paths {
+            for event in lock(&paths.events).flush() {
+                self.sink.on_event(event);
+            }
+        }
+    }
+
+    /// `text` with the copy's paths in it as the working directory's.
+    fn shown(&self, text: &str) -> String {
+        self.copy_paths
+            .as_ref()
+            .map_or_else(|| text.to_owned(), |paths| paths.shown.text(text))
     }
 
     fn emit(&self, event: AgentEvent) {
@@ -680,7 +723,7 @@ impl HostCallbacks {
 
     fn close_streams_locked(&self, state: &mut CallbackState) {
         for event in state.redactor.close_streams() {
-            self.sink.on_event(event);
+            self.deliver(event);
         }
     }
 
@@ -690,17 +733,22 @@ impl HostCallbacks {
         let mut state = lock(&self.state);
         let (events, text) = state.redactor.finish_turn();
         for event in events {
-            self.sink.on_event(event);
+            self.deliver(event);
         }
+        self.flush_paths();
         (
-            text,
+            self.shown(&text),
             std::mem::take(&mut state.refusals),
             state.turn_usage.take(),
         )
     }
 
     fn redact_error(&self, err: AgentError) -> AgentError {
-        lock(&self.state).redactor.error(err)
+        let err = lock(&self.state).redactor.error(err);
+        match &self.copy_paths {
+            Some(paths) => paths.shown.error(err),
+            None => err,
+        }
     }
 }
 
@@ -814,9 +862,9 @@ impl HostCallbacks {
     /// prompt.
     fn refused(&self, request: &PermissionRequest, reason: String) {
         let mut state = lock(&self.state);
-        let title = state.redactor.text(&request.title);
+        let title = self.shown(&state.redactor.text(&request.title));
         // A reason can quote the command, which can hold a secret.
-        let reason = state.redactor.text(&reason);
+        let reason = self.shown(&state.redactor.text(&reason));
         log::info!(
             target: "bruk::modules",
             "{} permission=refused kind={:?} tool={} mode={:?} reason={reason}",
@@ -864,18 +912,21 @@ impl HostCallbacks {
                 id: id.clone(),
                 agent: self.agent_name.clone(),
                 tool_call_id: request.tool_call_id.clone(),
-                title: state.redactor.text(&request.title),
+                title: self.shown(&state.redactor.text(&request.title)),
                 kind: request.kind,
                 network_host: request
                     .network_host
                     .as_deref()
-                    .map(|host| state.redactor.text(host)),
+                    .map(|host| self.shown(&state.redactor.text(host))),
                 command: request
                     .command
                     .as_deref()
-                    .map(|command| state.redactor.text(command)),
+                    .map(|command| self.shown(&state.redactor.text(command))),
                 escapes_sandbox: request.escapes_sandbox,
-                working_dir: self.policy.working_dir().to_path_buf(),
+                working_dir: self.copy_paths.as_ref().map_or_else(
+                    || self.policy.working_dir().to_path_buf(),
+                    |paths| paths.shown.path(self.policy.working_dir()),
+                ),
                 timeout: self.permission_timeout,
                 subagent: None,
             }
@@ -1020,6 +1071,11 @@ pub(crate) struct SessionInner {
     /// In the user's own checkout or a folder without git: the session counted among those that
     /// write its agent's files there, which go once the last of them has closed (BRUK-139).
     agent_files: Mutex<Option<AgentFilesLease>>,
+    /// The throwaway copy the session works in (BRUK-122, BRUK-150), removed once it has closed.
+    copy: Mutex<Option<ThrowawayCopy>>,
+    /// For a session in a throwaway copy: the working directory's paths as the copy's, for what
+    /// it's asked.
+    copied: Option<PathMap>,
 }
 
 impl SessionInner {
@@ -1077,7 +1133,15 @@ impl SessionInner {
         self.cancel_unless_closed();
     }
 
+    /// Closes the session, then removes its throwaway copy if it has one.
     pub(crate) fn close(&self) {
+        self.close_session();
+        self.remove_copy();
+    }
+
+    /// [`SessionInner::close`], leaving the session's throwaway copy for the host to remove as it
+    /// shuts down, waiting a few seconds at most.
+    pub(crate) fn close_session(&self) {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1107,6 +1171,30 @@ impl SessionInner {
             self.callbacks.label
         );
         drop(lock(&self.leases).take());
+    }
+
+    /// Removes the session's throwaway copy, if it has one that's still there.
+    fn remove_copy(&self) {
+        let Some(copy) = lock(&self.copy).take() else {
+            return;
+        };
+        let root = copy.root().to_path_buf();
+        drop(copy);
+        log::info!(
+            target: "bruk::modules",
+            "{} session.copy_removed path={}",
+            self.callbacks.label,
+            root.display()
+        );
+    }
+
+    /// `request` with the working directory's paths in it as the copy's, for a session in a
+    /// throwaway copy.
+    fn asked(&self, request: PromptRequest) -> PromptRequest {
+        match &self.copied {
+            Some(copied) => copied.prompt(request),
+            None => request,
+        }
     }
 }
 
@@ -1244,8 +1332,8 @@ impl HostSession {
     /// ([`refusal_cancels_turn`](factory_module_api::agent::AgentCapabilities::refusal_cancels_turn)),
     /// and neither `cancel` nor [`HostSession::cancel`] stopped it, the host tells the agent
     /// what was refused and prompts it to carry on, up to [`MAX_REFUSAL_RECOVERIES`] times. After
-    /// a read-only turn with an agent that doesn't enforce read-only, it checks the workspace and
-    /// puts back what changed, for a turn that fails too. [`TurnOutcome::failure`] says when
+    /// a read-only turn with an agent that doesn't enforce read-only, in a worktree of its own, it
+    /// checks the worktree and puts back what changed, for a turn that fails too. [`TurnOutcome::failure`] says when
     /// either should fail the step. A turn that fails keeps what it used until then in
     /// [`TurnError::usage`], and what the check found in [`TurnError::read_only_check`].
     pub fn prompt(
@@ -1269,7 +1357,7 @@ impl HostSession {
             .map(|limit| QuietWatch::start(&self.inner, limit));
         let refusal_cancels_turn = inner.agent.descriptor.capabilities.refusal_cancels_turn;
 
-        let mut request = request;
+        let mut request = inner.asked(request);
         let mut outcome = TurnOutcome::new(StopReason::EndTurn);
         loop {
             inner.callbacks.begin_turn();
@@ -1319,7 +1407,10 @@ impl HostSession {
                 inner.callbacks.label,
                 outcome.recovery_prompts
             );
-            request = PromptRequest::text(recovery_prompt(&refusals, inner.sandbox_mode));
+            request = inner.asked(PromptRequest::text(recovery_prompt(
+                &refusals,
+                inner.sandbox_mode,
+            )));
         }
         outcome.read_only_check = self.check_read_only();
         Ok(outcome)
@@ -1383,7 +1474,11 @@ impl HostSession {
                 operation: "steering".to_owned(),
             }));
         }
-        guard("steering", || inner.session.steer(note))
+        let note = inner
+            .copied
+            .as_ref()
+            .map_or_else(|| note.to_owned(), |copied| copied.text(note));
+        guard("steering", || inner.session.steer(&note))
             .map_err(AgentError::from)
             .and_then(|result| result)
             .map_err(|err| HostError::Agent(inner.callbacks.redact_error(err)))
@@ -1518,10 +1613,15 @@ impl ModuleHost {
     ///   exclude file, each under a comment saying Bruk added it, which agent writes it and why;
     ///   in the user's own checkout, and in a folder without git, it deletes them once the last
     ///   session that writes them there has closed (BRUK-139);
-    /// - for a read-only session with an agent that doesn't enforce read-only, notes the
-    ///   workspace's state so it can be checked after each turn, and from then on the files the
-    ///   session's tool calls name (BRUK-131), unless the session works in a throwaway copy (a
-    ///   read-only subagent's, BRUK-122);
+    /// - for a read-only session with an agent that doesn't enforce read-only, makes a throwaway
+    ///   copy of the working directory for it to work in, when people or other sessions may work
+    ///   in that folder meanwhile: a subagent's (BRUK-122), or a chat's or step's without a
+    ///   worktree of its own (BRUK-150). It refuses to open the session when the copy can't be
+    ///   made, saying why. The copy goes once the session closes, or as the host shuts down, and
+    ///   the paths in what the session shows and says name the working directory's, and those in
+    ///   what it's asked the copy's. A session in a worktree of its own works there instead: the
+    ///   host notes the worktree's state so it can be checked after each turn, and from then on
+    ///   the files the session's tool calls name (BRUK-131);
     /// - fills in the MCP servers' `${VAR}`s from the session's environment and leaves out
     ///   servers the agent can't start, with a warning;
     /// - for a read-only session, leaves out the servers neither the agent nor the step names,
@@ -1543,7 +1643,7 @@ impl ModuleHost {
     /// `cancel` covers starting up; each prompt gets its own token.
     pub fn open_session(
         &self,
-        request: SessionRequest,
+        mut request: SessionRequest,
         sink: Arc<dyn SessionEventSink>,
         cancel: &CancelToken,
     ) -> Result<HostSession, HostError> {
@@ -1558,18 +1658,51 @@ impl ModuleHost {
 
         // The files the agent writes where it works: never over a file the repository tracks,
         // kept out of git, and in the user's own checkout deleted once the last session writing
-        // them there has closed (BRUK-139). A worktree (a run's or chat's, or a read-only
-        // subagent's throwaway copy) keeps them until it goes.
+        // them there has closed (BRUK-139). A worktree (a run's or chat's, or a throwaway copy)
+        // keeps them until it goes.
         let agent_files = &descriptor.side_effects.git_exclude_paths;
         workspace::prepare_agent_files(&request.working_dir, &descriptor.name, agent_files)
             .map_err(HostError::Workspace)?;
-        let agent_files = (!agent_files.is_empty()
-            && !request.is_isolated_worktree
-            && !request.in_throwaway_copy)
-            .then(|| self.agent_files.hold(&request.working_dir, agent_files));
+        // A read-only session on an agent that doesn't enforce read-only, where people or other
+        // sessions may work meanwhile, works in a throwaway copy: a subagent's (BRUK-122), and a
+        // chat's or step's without a worktree of its own (BRUK-150). What it does never reaches
+        // the working directory, so there's nothing to check or put back afterwards.
+        let copy = if request.sandbox_mode == SandboxMode::ReadOnly
+            && !capabilities.enforces_read_only
+            && (request.subagent_id.is_some() || !request.is_isolated_worktree)
+        {
+            let copy = workspace::throwaway_copy(
+                &request.working_dir,
+                request.subagent_id.as_deref(),
+            )
+            .map_err(|err| {
+                HostError::Workspace(format!(
+                    "{} doesn't keep a read-only {} from changing files, so it works in a throwaway copy of the working directory, which Bruk couldn't make: {err}",
+                    descriptor.name,
+                    if request.subagent_id.is_some() {
+                        "subagent"
+                    } else {
+                        "session"
+                    }
+                ))
+            })?;
+            self.copies.add(&copy);
+            log::info!(
+                target: "bruk::modules",
+                "{label} session.copied path={}",
+                copy.root().display()
+            );
+            request.working_dir = copy.working_dir().to_path_buf();
+            Some(copy)
+        } else {
+            None
+        };
+        let agent_files =
+            (!agent_files.is_empty() && !request.is_isolated_worktree && copy.is_none())
+                .then(|| self.agent_files.hold(&request.working_dir, agent_files));
         let baseline = if request.sandbox_mode == SandboxMode::ReadOnly
             && !capabilities.enforces_read_only
-            && !request.in_throwaway_copy
+            && copy.is_none()
         {
             Some(workspace::snapshot(&request.working_dir).map_err(|err| {
                 HostError::Workspace(format!(
@@ -1721,6 +1854,10 @@ impl ModuleHost {
             named_files: baseline
                 .as_ref()
                 .map(|_| Mutex::new(NamedFiles::new(&request.working_dir))),
+            copy_paths: copy.as_ref().map(|copy| CopyPaths {
+                shown: copy.shown().clone(),
+                events: Mutex::new(EventPaths::new(copy.shown().clone())),
+            }),
             state: Mutex::new(CallbackState {
                 redactor: EventRedactor::new(redactor),
                 refusals: Vec::new(),
@@ -1747,6 +1884,7 @@ impl ModuleHost {
         start.project_root = request.project_root.clone();
         start.additional_dirs = request.additional_dirs.clone();
         start.is_isolated_worktree = request.is_isolated_worktree;
+        start.is_throwaway_copy = copy.is_some();
         start.system_instructions = request.system_instructions.clone();
         start.include_repo_instructions = request.include_repo_instructions;
         start.model = request.model.clone();
@@ -1783,9 +1921,10 @@ impl ModuleHost {
         callbacks.close_streams();
         log::info!(
             target: "bruk::modules",
-            "{label} session.opened mode={:?} isolated={} mcp={} bruk_tools={}",
+            "{label} session.opened mode={:?} isolated={} copy={} mcp={} bruk_tools={}",
             request.sandbox_mode,
             request.is_isolated_worktree,
+            copy.is_some(),
             mcp.servers.len(),
             bruk_mcp.is_some()
         );
@@ -1806,6 +1945,8 @@ impl ModuleHost {
             quiet_timeout: request.quiet_timeout,
             went_quiet: Mutex::new(None),
             agent_files: Mutex::new(agent_files),
+            copied: copy.as_ref().map(|copy| copy.copied().clone()),
+            copy: Mutex::new(copy),
         });
         let mut sessions = lock(&self.sessions);
         sessions.retain(|session| session.strong_count() > 0);

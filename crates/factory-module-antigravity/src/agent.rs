@@ -24,7 +24,7 @@ use factory_module_api::{
 use crate::{
     PROVIDER_ID, REGISTRY_ID,
     adapter::{AntigravityAdapter, SignInPrompts, TurnFailures},
-    home::GeminiHome,
+    home::{CopyTrust, GeminiHome},
     login::{self, BROWSER_SIGN_IN, Login, LoginProof},
     session::AntigravitySession,
     settings,
@@ -206,8 +206,8 @@ fn caveats() -> [Notice; 4] {
         Notice::new(
             "read-only",
             NoticeTone::Info,
-            "Read-only steps are checked afterwards",
-            "Antigravity has no read-only mode, and not every write asks first. In a read-only step Bruk refuses its edits and commands, checks the workspace after every turn, puts back whatever changed anyway, and fails the step.",
+            "Read-only sessions work in a copy or are checked afterwards",
+            "Antigravity has no read-only mode, and not every write asks first. In read-only, Bruk refuses its edits and commands. A read-only chat in your checkout, a step of a run without worktrees, or a subagent works in a throwaway copy of the folder, made as it starts and removed when it ends, so nothing it writes reaches your files. A read-only step in a worktree of its own is checked after every turn instead: Bruk puts back whatever changed anyway, and fails the step.",
         ),
         Notice::new(
             "helper-outside-home",
@@ -394,6 +394,11 @@ impl AgentProvider for AntigravityAgent {
             .chain(request.additional_dirs.iter().map(PathBuf::as_path));
         home.lock(cancel)?
             .set_trust(folders, request.include_repo_instructions)?;
+        // A throwaway copy goes once the session closes, and its entry with it (BRUK-150).
+        let copy_trust = request
+            .is_throwaway_copy
+            .then(|| CopyTrust::new(ctx, &home, &request.working_dir))
+            .transpose()?;
         // A login it can't refresh makes it start a Google sign-in by itself: it gets no browser to
         // open, and is stopped once it says so.
         let (browser, no_browser) = sign_in::NO_BROWSER;
@@ -424,7 +429,7 @@ impl AgentProvider for AntigravityAgent {
                 }
             })?;
         Ok(Arc::new(AntigravitySession::new(
-            session, failures, prompts, login, launch,
+            session, copy_trust, failures, prompts, login, launch,
         )))
     }
 }

@@ -36,7 +36,7 @@ use serde_json::json;
 use crate::{
     BrukTool, BrukToolCall, BrukTools, HostError, HostSession, MAX_REFUSAL_RECOVERIES, McpRelay,
     MemorySettings, ModuleHost, ModuleHostConfig, ModuleHostSlot, SessionEnvironment,
-    SessionRequest, SettingsBackend, TurnError, lock, session::QUIET_STOP_GRACE,
+    SessionRequest, SettingsBackend, TurnError, lock, session::QUIET_STOP_GRACE, workspace,
 };
 
 const SECRET: &str = "lin_api_SECRET0123456789";
@@ -2053,6 +2053,7 @@ fn a_user_stop_is_not_mistaken_for_a_refusal() {
     assert_eq!(lock(&f.agent.prompts).len(), 1);
 }
 
+/// A read-only session in a worktree of its own works there, and is checked after each turn.
 #[test]
 fn read_only_turns_of_agents_that_dont_enforce_it_are_checked_and_reverted() {
     let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
@@ -2070,7 +2071,8 @@ fn read_only_turns_of_agents_that_dont_enforce_it_are_checked_and_reverted() {
             AgentProviderId::from_static("fake"),
             &repo,
             SandboxMode::ReadOnly,
-        ),
+        )
+        .with_isolated_worktree(true),
     );
     let outcome = session
         .prompt(PromptRequest::text("look around"), &CancelToken::new())
@@ -2086,25 +2088,29 @@ fn read_only_turns_of_agents_that_dont_enforce_it_are_checked_and_reverted() {
     let failure = outcome.failure().unwrap();
     assert!(failure.contains("read-only"), "{failure}");
 
-    // Outside a repository there is nothing to check against, so the session doesn't start.
+    // Outside a repository there is nothing to check against, nor to copy, so the session
+    // doesn't start.
     let plain = f.home.path().join("plain");
     std::fs::create_dir(&plain).unwrap();
-    let (_, sink) = collecting();
-    assert!(matches!(
-        f.host.open_session(
-            SessionRequest::new(
-                AgentProviderId::from_static("fake"),
-                &plain,
-                SandboxMode::ReadOnly
+    for isolated in [true, false] {
+        let (_, sink) = collecting();
+        assert!(matches!(
+            f.host.open_session(
+                SessionRequest::new(
+                    AgentProviderId::from_static("fake"),
+                    &plain,
+                    SandboxMode::ReadOnly
+                )
+                .with_isolated_worktree(isolated),
+                sink,
+                &CancelToken::new()
             ),
-            sink,
-            &CancelToken::new()
-        ),
-        Err(HostError::Workspace(_))
-    ));
+            Err(HostError::Workspace(_))
+        ));
+    }
 }
 
-/// A read-only repository for the fake agent, which doesn't enforce read-only: `README.md`
+/// A read-only worktree for the fake agent, which doesn't enforce read-only: `README.md`
 /// committed, and `build/` ignored, with `build/out.txt` in it.
 fn read_only_repo(f: &Fixture) -> (PathBuf, HostSession) {
     let repo = f.home.path().join("repo");
@@ -2121,7 +2127,8 @@ fn read_only_repo(f: &Fixture) -> (PathBuf, HostSession) {
             AgentProviderId::from_static("fake"),
             &repo,
             SandboxMode::ReadOnly,
-        ),
+        )
+        .with_isolated_worktree(true),
     );
     (repo, session)
 }
@@ -2196,6 +2203,244 @@ fn a_failed_read_only_turn_still_puts_back_what_it_changed_and_says_so() {
         check.report().unwrap(),
         "The agent changed the workspace in a read-only step (README.md); Bruk put the files back."
     );
+}
+
+/// How many worktrees `repo` has, its own included.
+fn worktrees(repo: &Path) -> usize {
+    let out = std::process::Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.starts_with("worktree "))
+        .count()
+}
+
+/// A read-only session without a worktree of its own (a chat in the user's checkout, a step of a
+/// run without worktrees), on an agent that doesn't enforce read-only, works in a throwaway copy of
+/// the checkout as it was when the session opened (BRUK-150). What people do in the checkout
+/// meanwhile (editing a file, creating one, committing) is left alone, nothing the agent writes
+/// reaches it, and what the session shows and says names the checkout's paths.
+#[test]
+fn a_read_only_session_in_the_users_checkout_works_in_a_copy_and_undoes_nobodys_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+    // Uncommitted work, which the copy has.
+    std::fs::write(repo.join("draft.txt"), "a draft\n").unwrap();
+    let checkout = repo.clone();
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        let copy = turn.working_dir;
+        assert_ne!(copy, checkout);
+        assert_eq!(
+            std::fs::read_to_string(copy.join("draft.txt")).unwrap(),
+            "a draft\n"
+        );
+        // Someone works in the checkout while the agent replies.
+        std::fs::write(checkout.join("README.md"), "edited by someone\n").unwrap();
+        std::fs::write(checkout.join("notes.txt"), "their notes\n").unwrap();
+        std::fs::write(checkout.join("feature.txt"), "a feature\n").unwrap();
+        git(&checkout, &["add", "feature.txt"]);
+        git(&checkout, &["commit", "--quiet", "-m", "theirs"]);
+        // The agent writes anyway, commits, and says where.
+        std::fs::write(copy.join("README.md"), "vandalised\n").unwrap();
+        let written = copy.join("agent.txt");
+        std::fs::write(&written, "x").unwrap();
+        git(copy, &["add", "."]);
+        git(copy, &["commit", "--quiet", "-m", "agent"]);
+        turn.callbacks.on_event(AgentEvent::ToolCallStarted(
+            ToolCall::new("t1", format!("Write {}", written.display()), ToolKind::Edit)
+                .with_location(FileLocation::new(&written)),
+        ));
+        turn.callbacks
+            .on_event(AgentEvent::message(format!("Wrote {}", written.display())));
+        turn.callbacks.on_event(AgentEvent::MessageBoundary);
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let f = host_with(FakeAgent::new("fake", AgentCapabilities::new(), script));
+    let (session, events) = open(
+        &f,
+        SessionRequest::new(
+            AgentProviderId::from_static("fake"),
+            &repo,
+            SandboxMode::ReadOnly,
+        ),
+    );
+    let start = lock(&f.agent.starts)[0].clone();
+    assert!(start.is_throwaway_copy);
+    let copy = start.working_dir.clone();
+    let outcome = session
+        .prompt(
+            PromptRequest::text(format!("Look at {}.", repo.join("README.md").display())),
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+    // It was asked about the copy's paths.
+    assert_eq!(
+        lock(&f.agent.prompts)[0],
+        PromptRequest::text(format!("Look at {}.", copy.join("README.md").display()))
+    );
+    // Nothing to check or put back, and nobody's work undone.
+    assert_eq!(outcome.read_only_check, None);
+    assert_eq!(outcome.failure(), None);
+    let read = |name: &str| std::fs::read_to_string(repo.join(name)).ok();
+    assert_eq!(read("README.md").as_deref(), Some("edited by someone\n"));
+    assert_eq!(read("notes.txt").as_deref(), Some("their notes\n"));
+    assert_eq!(read("draft.txt").as_deref(), Some("a draft\n"));
+    assert_eq!(read("agent.txt"), None);
+    let log = std::process::Command::new("git")
+        .args(["log", "--format=%s"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&log.stdout), "theirs\ninit\n");
+    // What it shows and says names the checkout's paths.
+    let written = repo.join("agent.txt").display().to_string();
+    assert_eq!(outcome.message_text, format!("Wrote {written}"));
+    let shown = format!("{:?}", lock(&events));
+    assert!(shown.contains(&written), "{shown}");
+    assert!(!shown.contains(&copy.display().to_string()), "{shown}");
+
+    // The copy goes once the session closes, and git's record of it with it.
+    assert!(copy.exists());
+    session.close();
+    assert!(!copy.exists(), "{}", copy.display());
+    assert_eq!(worktrees(&repo), 1);
+}
+
+/// A read-only subagent's session works in a throwaway copy named after it even in a worktree of
+/// its own, where its parent works alongside it (BRUK-122). On an agent that enforces read-only,
+/// no session needs one.
+#[test]
+fn a_read_only_subagent_works_in_a_copy_named_after_it_even_in_a_worktree() {
+    for enforced in [false, true] {
+        let f = host_with(FakeAgent::new(
+            "fake",
+            AgentCapabilities::new().with_enforced_read_only(enforced),
+            Arc::new(end_turn),
+        ));
+        let repo = f.home.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo);
+        let mut request = SessionRequest::new(
+            AgentProviderId::from_static("fake"),
+            &repo,
+            SandboxMode::ReadOnly,
+        )
+        .with_isolated_worktree(true);
+        request.subagent_id = Some("helper-1".to_owned());
+        let (session, _) = open(&f, request);
+        let start = lock(&f.agent.starts)[0].clone();
+        assert_eq!(start.is_throwaway_copy, !enforced);
+        if enforced {
+            assert_eq!(start.working_dir, repo);
+        } else {
+            let name = start.working_dir.file_name().unwrap().to_string_lossy();
+            assert!(name.starts_with("helper-1-"), "{name}");
+        }
+        session.close();
+        assert!(start.working_dir.exists() == enforced);
+    }
+}
+
+/// What a Bruk that has ended left of read-only sessions' throwaway copies goes as the next one's
+/// host starts, and git's records of their worktrees with it (BRUK-150).
+#[test]
+fn copies_a_bruk_that_has_ended_left_go_as_the_host_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+    // A process's folder as one that has ended leaves it: a copy, and a lock held by nobody, old
+    // enough. The lock goes in last, as hosts that other tests start sweep the same place.
+    let folder = std::env::temp_dir()
+        .join(workspace::COPIES_DIR)
+        .join(format!("1-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let copy = folder.join("repo-12345678");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            "--quiet",
+            copy.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(worktrees(&repo), 2);
+    std::fs::File::create(folder.join(workspace::LOCK_FILE))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - workspace::SWEEP_MIN_AGE * 2)
+        .unwrap();
+
+    let _f = host_with(FakeAgent::new(
+        "fake",
+        AgentCapabilities::new(),
+        Arc::new(end_turn),
+    ));
+    assert!(!folder.exists(), "{}", folder.display());
+    assert_eq!(worktrees(&repo), 1);
+}
+
+/// A session's throwaway copy goes as soon as Bruk gives up on the session, closing it while its
+/// turn still runs (as it does with a subagent that won't end), and as the host shuts down with
+/// the session still open (BRUK-150).
+#[test]
+fn a_copy_goes_when_bruk_gives_up_on_its_session_and_as_the_host_shuts_down() {
+    let release = Arc::new(AtomicBool::new(false));
+    let held = Arc::clone(&release);
+    let script: Arc<Script> = Arc::new(move |_turn: &Turn<'_>| {
+        // A turn that won't end, whatever it's told, until the test lets it.
+        while !held.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let f = host_with(FakeAgent::new("fake", AgentCapabilities::new(), script));
+    let repo = f.home.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+    let ask = || {
+        SessionRequest::new(
+            AgentProviderId::from_static("fake"),
+            &repo,
+            SandboxMode::ReadOnly,
+        )
+    };
+
+    let (stuck, _) = open(&f, ask());
+    let stuck = Arc::new(stuck);
+    let first = lock(&f.agent.starts)[0].working_dir.clone();
+    let turn = {
+        let stuck = Arc::clone(&stuck);
+        thread::spawn(move || {
+            let _ = stuck.prompt(PromptRequest::text("go"), &CancelToken::new());
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while lock(&f.agent.prompts).is_empty() {
+        assert!(Instant::now() < deadline, "the turn never started");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(first.exists());
+    stuck.close();
+    assert!(!first.exists(), "{}", first.display());
+    release.store(true, Ordering::SeqCst);
+    turn.join().unwrap();
+
+    // One still open as the host shuts down.
+    let (left_open, _) = open(&f, ask());
+    let second = lock(&f.agent.starts)[1].working_dir.clone();
+    assert!(second.exists());
+    f.host.shutdown();
+    assert!(!second.exists(), "{}", second.display());
+    assert_eq!(worktrees(&repo), 1);
+    drop(left_open);
 }
 
 const SKILL_FILE: &str = "skills/system/run-workflow/SKILL.md";

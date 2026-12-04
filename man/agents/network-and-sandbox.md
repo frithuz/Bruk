@@ -35,9 +35,13 @@ both. Full access allows everything.
 ## Read-only on Antigravity
 
 Claude and Codex keep a read-only step or chat from changing anything themselves. Antigravity
-doesn't, so Bruk refuses its edits and commands and, after each turn, puts back what changed
-anyway: what `git status` shows, the files its tool calls named (even ignored ones and ones outside
-the repository), and commits made on top of where the step or chat started. Other writes to ignored
-files or to paths outside the repository aren't checked, and another branch checked out holds the
-run, or fails the chat's reply, rather than being undone. See
-[Antigravity](google-antigravity.md#sandbox).
+doesn't, so Bruk refuses its edits and commands, and keeps what it writes anyway from your files.
+A read-only chat in your project checkout, a step of a run without isolated worktrees, and a
+read-only subagent work in a throwaway copy of their folder, made as the session opens and removed
+as it closes (or the next time Bruk launches, after a crash), so nothing they write reaches it. A
+read-only step in its run's own worktree, or a chat in a worktree of its own, works there, and after
+each turn Bruk puts back what changed: what `git status` shows, the files its tool calls named
+(even ignored ones and ones outside the repository), and commits made on top of where the step or
+chat started. Other writes to ignored files or to paths outside the repository aren't checked
+there, and another branch checked out holds the run, or fails the chat's reply, rather than being
+undone. See [Antigravity](google-antigravity.md#sandbox).

@@ -26,7 +26,7 @@ use factory_acp::{
 };
 use factory_chat::{
     ChatEntry, ChatEvent, ChatSession, ChatSessionStatus, ChatSubagentRun, ChatTurnControl,
-    ChatTurnRequest, UsageCount, spawn_chat_turn,
+    ChatTurnRequest, ChatWorktreeSetup, UsageCount, spawn_chat_turn,
 };
 use factory_config::{SandboxNetworkPolicy, SandboxRequestAnswer};
 use factory_module_api::{
@@ -1581,9 +1581,9 @@ fn a_read_only_child_leaves_the_edits_of_its_chat_and_its_siblings_alone() {
     );
 }
 
-/// A read-only chat's own check puts back what its agent changed when the turn ends, before its
-/// subagents end. A subagent that started after the change, and ends after that check, doesn't
-/// put the change back again (BRUK-122).
+/// A read-only chat's own check, in a worktree of its own (BRUK-150), puts back what its agent
+/// changed when the turn ends, before its subagents end. A subagent that started after the change,
+/// and ends after that check, doesn't put the change back again (BRUK-122).
 #[test]
 fn a_read_only_chats_child_that_ends_after_its_turn_doesnt_put_its_change_back() {
     let started = Arc::new(AtomicBool::new(false));
@@ -1606,6 +1606,13 @@ fn a_read_only_chats_child_that_ends_after_its_turn_doesnt_put_its_change_back()
     });
     let mut req = f.request(Duration::from_secs(10));
     req.sandbox = ProjectSandboxMode::ReadOnly;
+    let worktree = req.runtime_dir.join("worktree");
+    req.working_dir = worktree.clone();
+    req.worktree = Some(ChatWorktreeSetup {
+        project_root: f.repo.clone(),
+        path: worktree.clone(),
+        branch: "agent/chat-read-only".to_owned(),
+    });
     let events = turn(req);
     // The turn fails for its own change, which Bruk put back.
     let (status, error) = finished(&events);
@@ -1613,7 +1620,8 @@ fn a_read_only_chats_child_that_ends_after_its_turn_doesnt_put_its_change_back()
     let error = error.unwrap_or_default();
     assert!(error.contains("chat.txt"), "{error}");
     // Helper, stopped after that, didn't write it again.
-    assert!(!f.repo.join("chat.txt").exists());
+    assert!(worktree.is_dir());
+    assert!(!worktree.join("chat.txt").exists());
     let chat = chat_after(&events);
     assert_eq!(chat_run(&chat, "helper-1").status, SubagentStatus::Stopped);
 }

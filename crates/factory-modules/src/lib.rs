@@ -24,9 +24,10 @@
 //!   (flushing streamed text only at its boundaries), answers permission requests from the
 //!   session's sandbox mode and the project's network policy, asking people about the network
 //!   requests and sandbox escapes that policy leaves to them ([`PermissionPrompter`],
-//!   [`ModuleHost::answer_permission`]), prompts again after a refusal ends a turn, checks read-only turns
-//!   of agents that don't enforce read-only themselves, and estimates the cost of turns the agent
-//!   reports only tokens for from Bruk's price list ([`pricing`]).
+//!   [`ModuleHost::answer_permission`]), prompts again after a refusal ends a turn, runs read-only
+//!   sessions of agents that don't enforce read-only themselves in a throwaway copy of the working
+//!   directory, or checks their turns in a worktree of their own, and estimates the cost of turns
+//!   the agent reports only tokens for from Bruk's price list ([`pricing`]).
 //! - **Bruk's own tools.** A session can be given tools of Bruk's
 //!   ([`SessionRequest::with_bruk_tools`]), which its agent calls through Bruk's own MCP server: a
 //!   relay the agent starts ([`McpRelay`]) and a private socket for the session, with a token

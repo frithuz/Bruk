@@ -16,6 +16,8 @@
 //!   the repository's own hooks run (in every mode, outside the host's permission questions) and
 //!   the server never stops a turn to ask whether to trust them. A Bruk agent with
 //!   `include_repo_instructions: false` records them as untrusted instead, so the hooks don't run.
+//!   A session's throwaway copy loses its entry once the session closes, and entries for folders
+//!   that are gone go when the module starts ([`home::sweep_trust`]).
 //! - **MCP servers.** The server never reads the repository's `.agents/mcp_config.json`, so the
 //!   session's servers (with every `${VAR}` already filled in by the host) go in every
 //!   `session/new` and `session/load`. The server starts them at the first prompt, not while the
@@ -32,8 +34,10 @@
 //!   exclude file, doesn't open a session where the repository tracks a file at that path, and
 //!   deletes it from the user's own checkout once the last session using the folder has closed.
 //! - **Read-only.** It has no read-only mode and not every write asks, so the host refuses its
-//!   edits and commands in read-only steps, checks the workspace afterwards, and puts back what
-//!   changed.
+//!   edits and commands in read-only sessions, and runs those that share their folder with people
+//!   or other sessions (a chat in the checkout, a step of a run without worktrees, a subagent) in
+//!   a throwaway copy of it, removed once the session closes. One in a worktree of its own is
+//!   checked afterwards instead, and what changed put back.
 //! - **Commands.** It has no command sandbox, so every command it asks to run is a sandbox escape
 //!   ([`factory_acp::sandbox::antigravity::refine_permission`]): in a workspace-write step the
 //!   project's sandbox-escape policy refuses it or asks people about it, and the settings page
@@ -122,8 +126,21 @@ impl Module for AntigravityModule {
         .with_agent_provider(AgentProviderId::from_static(PROVIDER_ID))
     }
 
-    /// Fetches the registry now, then every hour, so the agent's status shows updates.
+    /// Fetches the registry now, then every hour, so the agent's status shows updates, and drops
+    /// the trust entries of folders that are gone, such as throwaway copies Bruk didn't get to
+    /// remove before it last quit (BRUK-150).
     fn init(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+        match home::sweep_trust(ctx) {
+            Ok(0) => {}
+            Ok(swept) => ctx.log().info(
+                "trust",
+                &format!("dropped the trust entries of {swept} folders that are gone"),
+            ),
+            Err(err) => ctx.log().warn(
+                "trust",
+                &format!("couldn't drop the trust entries of folders that are gone: {err}"),
+            ),
+        }
         let refresher = RegistryRefresher::start(self.agent.registry().clone(), ctx.clone());
         let previous = self
             .refresher

@@ -1790,9 +1790,9 @@ fn a_read_only_child_leaves_the_edits_of_its_step_and_its_siblings_alone() {
     );
 }
 
-/// A read-only step's own check puts back what the step changed when its turn ends, before its
-/// subagents end. A read-only subagent that started after the change, and ends after that check,
-/// doesn't put the change back again (BRUK-122).
+/// A read-only step's own check, in the run's worktree (BRUK-150), puts back what the step changed
+/// when its turn ends, before its subagents end. A read-only subagent that started after the
+/// change, and ends after that check, doesn't put the change back again (BRUK-122).
 #[test]
 fn a_read_only_steps_child_that_ends_after_it_doesnt_put_its_change_back() {
     let started = Arc::new(AtomicBool::new(false));
@@ -1818,14 +1818,18 @@ fn a_read_only_steps_child_that_ends_after_it_doesnt_put_its_change_back() {
         READ_ONLY_LEAD,
     )
     .unwrap();
-    let events = run(f.request(Duration::from_secs(10)));
+    let mut req = f.request(Duration::from_secs(10));
+    req.use_isolated_worktrees = true;
+    let events = run(req);
     // The step fails for its own change, which Bruk put back.
     let (status, error) = run_status(&events);
     assert_eq!(status, RunExecutionState::Failed, "{error:?}");
     let error = error.unwrap_or_default();
     assert!(error.contains("step.txt"), "{error}");
     // Helper, stopped after that, didn't write it again.
-    assert!(!f.repo.join("step.txt").exists());
+    let worktree = f.repo.parent().unwrap().join("rt").join("worktree");
+    assert!(worktree.is_dir());
+    assert!(!worktree.join("step.txt").exists());
     let step = shown_step(&events);
     assert_eq!(
         subagent_run(&step, "helper-1").status,

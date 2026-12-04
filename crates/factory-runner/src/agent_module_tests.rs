@@ -3761,7 +3761,7 @@ fn a_stopped_run_whose_turn_finds_its_agent_signed_out_is_stopped() {
     );
 }
 
-// ---- Read-only steps on an agent that doesn't enforce read-only (BRUK-131) ------------------
+// ---- Read-only steps on an agent that doesn't enforce read-only (BRUK-131, BRUK-150) --------
 
 /// What Antigravity's module declares: it doesn't keep a read-only step read-only itself.
 fn read_only_unenforced() -> AgentCapabilities {
@@ -3775,7 +3775,7 @@ fn session_dir(turn: &Turn<'_>) -> PathBuf {
     lock(&turn.rec.starts).last().unwrap().working_dir.clone()
 }
 
-/// Bruk checks a read-only step's workspace after its turn, however it ended, and puts back what
+/// Bruk checks a read-only step's worktree after its turn, however it ended, and puts back what
 /// changed: a turn that fails says what Bruk put back in the step's transcript too.
 #[test]
 fn a_read_only_step_whose_turn_fails_still_shows_what_bruk_put_back() {
@@ -3786,20 +3786,23 @@ fn a_read_only_step_whose_turn_fails_still_shows_what_bruk_put_back() {
         fs::write(session_dir(turn).join("README.md"), "vandalised\n").unwrap();
         Err(AgentError::other("the model is overloaded"))
     });
-    let (host, _rec) = fake_host(temp.path(), read_only_unenforced(), script);
-    let req = module_request(
+    let (host, rec) = fake_host(temp.path(), read_only_unenforced(), script);
+    let mut req = module_request(
         &repo,
         vec![agent_step("review", Some("reviewer"), "Review it", &[])],
         temp.path().join("rt"),
         modules(&host),
     );
+    req.use_isolated_worktrees = true;
     let events = run_with(req, |_, _| {});
 
     let (status, error, _, _) = run_finished(&events);
     assert_eq!(status, RunExecutionState::Failed);
     assert!(error.unwrap().contains("overloaded"));
+    let start = lock(&rec.starts)[0].clone();
+    assert!(start.is_isolated_worktree && !start.is_throwaway_copy);
     assert_eq!(
-        fs::read_to_string(repo.join("README.md")).unwrap(),
+        fs::read_to_string(start.working_dir.join("README.md")).unwrap(),
         "hello\n"
     );
     let notes = notices(&events, 0);
@@ -3814,8 +3817,86 @@ fn a_read_only_step_whose_turn_fails_still_shows_what_bruk_put_back() {
     );
 }
 
-/// A read-only step whose agent checks out another branch, which Bruk doesn't undo, holds the run
-/// at it, frozen, saying what moved, rather than going on in the wrong checkout.
+/// A read-only step of a run without worktrees works in a throwaway copy of the project's
+/// checkout, with the uncommitted work in it, made as its session opens and removed as it closes
+/// (BRUK-150). What people do in the checkout meanwhile (editing a file, creating one, committing)
+/// is left alone, nothing the agent writes reaches it, and the run goes on.
+#[test]
+fn a_read_only_step_without_a_worktree_works_in_a_copy_and_undoes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    fs::write(repo.join("draft.txt"), "a draft\n").unwrap();
+    let checkout = repo.clone();
+    let script: Arc<Script> = Arc::new(move |turn: &Turn<'_>| {
+        let copy = session_dir(turn);
+        assert_ne!(copy, checkout);
+        assert_eq!(
+            fs::read_to_string(copy.join("draft.txt")).unwrap(),
+            "a draft\n"
+        );
+        // Someone works in the checkout while the step runs.
+        fs::write(checkout.join("README.md"), "edited by someone\n").unwrap();
+        fs::write(checkout.join("notes.txt"), "their notes\n").unwrap();
+        fs::write(checkout.join("feature.txt"), "a feature\n").unwrap();
+        git(&checkout, &["add", "feature.txt"]);
+        git(&checkout, &["commit", "--quiet", "-m", "theirs"]);
+        // The agent writes anyway, where it works, and commits.
+        fs::write(copy.join("README.md"), "vandalised\n").unwrap();
+        fs::write(copy.join("agent.txt"), "x").unwrap();
+        git(&copy, &["add", "."]);
+        git(&copy, &["commit", "--quiet", "-m", "agent"]);
+        turn.send(AgentEvent::message("Looked around."));
+        turn.send(AgentEvent::MessageBoundary);
+        Ok(PromptOutcome::new(StopReason::EndTurn))
+    });
+    let (host, rec) = fake_host(temp.path(), read_only_unenforced(), script);
+    let req = module_request(
+        &repo,
+        vec![
+            agent_step("review", Some("reviewer"), "Review it", &[]),
+            shell("after", "echo after > after.txt"),
+        ],
+        temp.path().join("rt"),
+        modules(&host),
+    );
+    let events = run_with(req, |_, _| {});
+
+    let (status, error, ..) = run_finished(&events);
+    assert_eq!(status, RunExecutionState::Succeeded, "{error:?}");
+    assert!(repo.join("after.txt").exists());
+    let read = |name: &str| fs::read_to_string(repo.join(name)).ok();
+    assert_eq!(read("README.md").as_deref(), Some("edited by someone\n"));
+    assert_eq!(read("notes.txt").as_deref(), Some("their notes\n"));
+    assert_eq!(read("draft.txt").as_deref(), Some("a draft\n"));
+    assert_eq!(read("agent.txt"), None);
+    let log = Command::new("git")
+        .args(["log", "--format=%s"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&log.stdout), "theirs\ninit\n");
+    let notes = notices(&events, 0);
+    assert!(notes.iter().all(|note| !note.contains("put")), "{notes:?}");
+    // The copy went with the step's session, and git's record of it with it.
+    let start = lock(&rec.starts)[0].clone();
+    assert!(start.is_throwaway_copy && !start.is_isolated_worktree);
+    assert!(
+        !start.working_dir.exists(),
+        "{}",
+        start.working_dir.display()
+    );
+    let listed = Command::new("git")
+        .args(["worktree", "list"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&listed.stdout).lines().count(), 1);
+}
+
+/// A read-only step whose agent checks out another branch in the run's worktree, which Bruk
+/// doesn't undo, holds the run at it, frozen, saying what moved, rather than going on in the wrong
+/// checkout.
 #[test]
 fn a_read_only_step_that_checks_out_another_branch_holds_the_run_at_it() {
     let temp = tempfile::tempdir().unwrap();
@@ -3830,7 +3911,7 @@ fn a_read_only_step_that_checks_out_another_branch_holds_the_run_at_it() {
         Ok(PromptOutcome::new(StopReason::EndTurn))
     });
     let (host, _rec) = fake_host(temp.path(), read_only_unenforced(), script);
-    let req = module_request(
+    let mut req = module_request(
         &repo,
         vec![
             agent_step("review", Some("reviewer"), "Review it", &[]),
@@ -3839,6 +3920,8 @@ fn a_read_only_step_that_checks_out_another_branch_holds_the_run_at_it() {
         temp.path().join("rt"),
         modules(&host),
     );
+    req.use_isolated_worktrees = true;
+    let worktree = temp.path().join("rt").join("worktree");
     let mut view = WorkflowRunViewData::empty("repo", "Work");
     let events = run_with(req, |_, event| {
         apply_runner_event_to_view_data(&mut view, event, 500)
@@ -3849,7 +3932,7 @@ fn a_read_only_step_that_checks_out_another_branch_holds_the_run_at_it() {
     let report = held(&events);
     assert_eq!(
         report.moved.as_deref(),
-        Some("checked out `elsewhere` in place of `main`")
+        Some("checked out `elsewhere` in place of `agent/work-run-1`")
     );
     assert_eq!(
         report.before,
@@ -3860,23 +3943,23 @@ fn a_read_only_step_that_checks_out_another_branch_holds_the_run_at_it() {
     );
     assert_eq!(
         report.hold.cause,
-        "Claude checked out `elsewhere` in place of `main` in a read-only step"
+        "Claude checked out `elsewhere` in place of `agent/work-run-1` in a read-only step"
     );
     assert_eq!(report.state(), RunExecutionState::Frozen);
     // Going on runs the step again.
     assert_eq!(report.resume.unwrap().next_step_index, 0);
     assert_eq!(step_finished(&events, 0).0, RunStepStatus::Failed);
     assert_eq!(started_steps(&events), [0]);
-    assert!(!repo.join("after.txt").exists());
+    assert!(!worktree.join("after.txt").exists());
     // The file is put back, the branch left as it is.
     assert_eq!(
-        fs::read_to_string(repo.join("README.md")).unwrap(),
+        fs::read_to_string(worktree.join("README.md")).unwrap(),
         "hello\n"
     );
     let notes = notices(&events, 0);
     assert!(
         notes.iter().any(|note| note
-            == "The agent changed the workspace in a read-only step (README.md); it also checked out `elsewhere` in place of `main`, which Bruk left as it is."),
+            == "The agent changed the workspace in a read-only step (README.md); it also checked out `elsewhere` in place of `agent/work-run-1`, which Bruk left as it is."),
         "{notes:?}"
     );
     assert!(

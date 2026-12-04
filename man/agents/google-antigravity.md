@@ -42,7 +42,9 @@ settings, global MCP servers, hooks and trust list stay out. Bruk lists every fo
 in as trusted, so the repository's own hooks run, and the server never stops to ask whether to
 trust them. They run in every mode, read-only included, outside Bruk's permission questions. A
 step or chat whose Bruk agent sets `include_repo_instructions: false` lists its folders as
-untrusted instead, so the hooks don't run. Each session gets the project's
+untrusted instead, so the hooks don't run. A throwaway copy's entry (see [Sandbox](#sandbox)) goes
+with the copy, and entries for folders that no longer exist go when Bruk launches. Each session
+gets the project's
 [MCP servers](mcp-servers.md) and Bruk's instructions from Bruk (the server never reads
 `.agents/mcp_config.json`), and runs in the server's `default` mode for read-only and workspace write,
 or `yolo` for full access, never `auto_edit`. The model and thinking level are set for each session.
@@ -77,9 +79,35 @@ Antigravity's harness also writes `~/.gemini/antigravity/bin/`.
 ## Sandbox
 
 Antigravity has no read-only mode or command sandbox. In read-only steps and chats Bruk refuses its
-edits and commands, and checks the workspace after each turn, whether the turn finished, failed, was
-stopped or timed out. It puts back what changed anyway and says so in the step's transcript or the
-chat, naming the files, and a step or turn that would have finished fails. The check covers:
+edits and commands, and since not every write asks first, it keeps what Antigravity writes anyway
+from your files in one of two ways.
+
+**In a throwaway copy.** A read-only session whose folder you or other sessions may work in
+meanwhile works in a throwaway copy of that folder: a chat in your project checkout, a step of a run
+without isolated worktrees, and every read-only subagent (see
+[Subagents](subagents.md#read-only-subagents-on-antigravity)). Bruk makes the copy as the session
+opens, so each message of a chat gets a fresh one, with what you did since the last: a worktree at
+the commit checked out there, with your uncommitted and untracked changes copied in, and each
+checked-out submodule as a worktree of the submodule at the commit checked out there, with its
+changes (nothing is fetched). Files git ignores, such as dependencies or a `.env` file, aren't
+copied, so the session doesn't see them. Whatever Antigravity writes or commits stays in the copy:
+nothing it does reaches your checkout or undoes what you or other sessions do there meanwhile, so
+there's nothing to check or put back, and the step or reply doesn't fail for writing. Paths into
+your folder in its prompt are given to it as the copy's, and what it shows and says names your
+folder's paths. The copy is a worktree, so in a repository with no commit yet, or a folder outside
+git, the step or message doesn't start, and says why.
+
+The copy goes when the session closes: at the end of the step or the chat's reply, when Bruk gives
+up on a subagent that won't stop, and when Bruk quits, which waits a few seconds at most for it. A
+copy left behind, by a Bruk that crashed or didn't get to remove it, is removed the next time Bruk
+launches, with git's record of its worktree. Copies are kept in `bruk-copies` in the system's
+temporary folder.
+
+**Checked afterwards.** A read-only step in its run's own worktree, or a read-only chat in a worktree
+of its own, works there, and Bruk checks the worktree after each turn, whether the turn finished,
+failed, was stopped or timed out. It puts back what changed anyway and says so in the step's
+transcript or the chat, naming the files, and a step or turn that would have finished fails. The
+check covers:
 
 - every file `git status` shows: changed, new, deleted and staged files, keeping any uncommitted
   work that was there before;
@@ -96,12 +124,9 @@ checkout back and retry the step (see
 [Held runs](../workflows/held-runs.md#read-only-steps-that-move-their-checkout)), and a chat's
 reply fails, saying what moved.
 
-A read-only subagent works in a throwaway copy of the working
-directory instead, so nothing it writes reaches the working directory and nothing it does can undo
-the work of the step, the chat or their other subagents (see
-[Subagents](subagents.md#read-only-subagents-on-antigravity)). Every command it asks to run counts as leaving the sandbox,
-which the project's sandbox-escape policy decides in workspace-write steps and chats: under the
-default policy it can't run commands there, and its session says so when it starts (see
+Every command Antigravity asks to run counts as leaving the sandbox, which the project's
+sandbox-escape policy decides in workspace-write steps and chats: under the default policy it can't
+run commands there, and its session says so when it starts (see
 [Network access and sandbox escapes](network-and-sandbox.md)). A command you allow, and any command
 in full access, runs with your full access to this Mac. Its settings page says all of this.
 
