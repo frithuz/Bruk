@@ -18,7 +18,11 @@ doesn't need Claude Code).
 
 Settings › Providers lists only the agents you added there; a new Bruk folder has none, Claude
 included. **Add Account** adds Claude, Codex or Antigravity, and each agent's page can remove it;
-what its module installed stays, for when it's added again. An agent whose module is turned off in
+what its module installed stays, for when it's added again. Removing an agent deletes the secrets
+its module keeps for it, which the confirmation names, so it isn't signed in with them when it's
+added again: Claude's API key, and nothing of Codex's or Antigravity's, whose logins stay. **Reset
+Preferences to Defaults** in Preferences › Advanced takes every agent off the list the same way,
+and its message says what goes. An agent whose module is turned off in
 Preferences › Modules leaves the list and the Add Account menu until the module is on again.
 Only added agents run workflow steps and chats: a workflow with a step whose agent isn't added
 starts no new run (see [Held-back workflows](../workflows/held-runs.md#held-back-workflows)), a run

@@ -57,6 +57,26 @@ What Bruk does with the status:
   `AuthStatus::needs_sign_in(reason, methods)`, a `SignedOut` whose `reason` (since API 0.3) the
   page shows under "Not signed in", saying what to fix.
 
+## Removing the agent
+
+When people remove the agent in Settings › Providers, or reset Preferences, which takes every agent
+off the list, Bruk calls `forget_secrets` (since API 0.3) on a worker thread. Delete the secrets the
+module keeps for the agent with `ctx.secrets()`, such as an API key it signs in with, so the agent
+added again isn't signed in with them, and say what goes in `AgentDescriptor::removal_note`, as
+sentences that name the agent: Bruk shows them when it asks people to confirm removing the agent,
+and in its message once Preferences are reset. Leave what's installed, and a login the agent keeps
+itself, alone, and never touch another app's login. An error is shown on Preferences. By default
+nothing is deleted and there's no note.
+
+Claude's deletes only the key it keeps (`"The API key Bruk keeps for Claude is deleted from the
+Keychain. Claude's own login stays until you sign out, and Claude Code's isn't touched."`):
+
+```rust
+fn forget_secrets(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+    ctx.secrets().delete("anthropic-api-key")
+}
+```
+
 ## Sign-in errors
 
 A session that won't open, or a turn that fails, with `AgentError::AuthRequired`, a subagent's as

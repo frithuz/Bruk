@@ -662,6 +662,23 @@ fn agent_detail_pane(
         );
     }
     if is_confirming_remove {
+        // What removing it deletes, as its module says it (Claude's API key).
+        let removal_note = store::agent_module_page(provider)
+            .descriptor
+            .map(|descriptor| descriptor.removal_note)
+            .filter(|note| !note.trim().is_empty());
+        let mut question = view().flex_1().min_w(px(0.0)).gap(px(4.0)).child(
+            text(format!("Remove {} from Bruk?", provider.label()))
+                .text_size(px(12.5))
+                .text_color(palette::text_primary()),
+        );
+        if let Some(note) = removal_note {
+            question = question.child(
+                text(note)
+                    .text_size(px(12.0))
+                    .text_color(palette::text_muted()),
+            );
+        }
         pane = pane.child(
             view()
                 .flex_row()
@@ -673,11 +690,7 @@ fn agent_detail_pane(
                 .border_1()
                 .border_color(palette::destructive_text())
                 .bg(palette::card_bg())
-                .child(
-                    text(format!("Remove {} from Bruk?", provider.label()))
-                        .text_size(px(12.5))
-                        .text_color(palette::text_primary()),
-                )
+                .child(question)
                 .child(
                     view()
                         .flex_row()

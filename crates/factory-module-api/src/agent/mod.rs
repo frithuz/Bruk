@@ -142,6 +142,17 @@ pub trait AgentProvider: Send + Sync {
         Err(ModuleError::unsupported("signing out of this agent"))
     }
 
+    /// Deletes the secrets the module keeps for the agent
+    /// ([`SecretsService`](crate::services::SecretsService)), such as an API key it signs in
+    /// with, so the agent isn't signed in with them when it's added again. Bruk calls it when
+    /// people remove the agent in Settings › Providers, and for every agent when they reset
+    /// Preferences. Leave what's installed, and a login the agent keeps itself, alone, and never
+    /// touch another app's. Say what goes in [`AgentDescriptor::removal_note`]. Since API 0.3; by
+    /// default nothing goes.
+    fn forget_secrets(&self, _ctx: &ModuleContext) -> Result<(), ModuleError> {
+        Ok(())
+    }
+
     /// Starts a session (or loads one, with [`SessionStartRequest::resume_session_id`]).
     ///
     /// The session sends everything it reports through `callbacks`, which it keeps until it is

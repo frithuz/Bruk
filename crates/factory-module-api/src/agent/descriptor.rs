@@ -233,6 +233,12 @@ pub struct AgentDescriptor {
     /// Shown on the agent's settings page.
     #[serde(default)]
     pub caveats: Vec<Notice>,
+    /// What removing the agent deletes ([`AgentProvider::forget_secrets`](super::AgentProvider::forget_secrets)),
+    /// as sentences that name the agent (`"The API key Bruk keeps for Claude is deleted from the
+    /// Keychain."`): Bruk shows them when it asks people to confirm removing the agent, and once
+    /// they have reset Preferences. Empty when the module keeps no secrets for it. Since API 0.3.
+    #[serde(default)]
+    pub removal_note: String,
 }
 
 impl AgentDescriptor {
@@ -256,6 +262,7 @@ impl AgentDescriptor {
             capabilities: AgentCapabilities::default(),
             side_effects: WorkspaceSideEffects::default(),
             caveats: Vec::new(),
+            removal_note: String::new(),
         }
     }
 }
@@ -268,6 +275,7 @@ setters!(AgentDescriptor {
     with_capabilities(capabilities): exact AgentCapabilities;
     with_side_effects(side_effects): exact WorkspaceSideEffects;
     with_caveat(caveats): push Notice;
+    with_removal_note(removal_note): into String;
 });
 
 #[cfg(test)]
@@ -291,6 +299,32 @@ mod tests {
             serde_json::from_value::<AgentCapabilities>(json).unwrap(),
             codex
         );
+    }
+
+    #[test]
+    fn a_removal_note_is_kept_and_descriptors_from_older_modules_have_none() {
+        let id = AgentProviderId::from_static("claude");
+        let claude = AgentDescriptor::new(id.clone(), "Claude", "Cl")
+            .with_removal_note("The API key Bruk keeps for Claude is deleted from the Keychain.");
+        let json = serde_json::to_value(&claude).unwrap();
+        assert_eq!(
+            json["removal_note"],
+            "The API key Bruk keeps for Claude is deleted from the Keychain."
+        );
+        assert_eq!(
+            serde_json::from_value::<AgentDescriptor>(json).unwrap(),
+            claude
+        );
+
+        // As API 0.2 sent it.
+        let older: AgentDescriptor = serde_json::from_value(serde_json::json!({
+            "id": "codex",
+            "name": "Codex",
+            "short_badge": "Cx",
+            "icon": { "kind": "monogram", "text": "Cx" },
+        }))
+        .unwrap();
+        assert!(older.removal_note.is_empty());
     }
 
     #[test]

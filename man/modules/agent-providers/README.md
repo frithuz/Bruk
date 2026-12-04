@@ -3,7 +3,7 @@
 An agent provider implements `AgentProvider`. Only `descriptor`, `status` and `open_session` are
 required. The other methods (`settings_schema`, `invoke_setting_action`, `install_or_update`,
 `pin_version`, `rollback_version`, `sign_in`, `sign_out`) default to "not supported" or an empty
-settings page.
+settings page, and `forget_secrets` (since API 0.3) to deleting nothing.
 
 The shapes follow the Agent Client Protocol (sessions, prompt turns, streamed updates, tool calls
 and permission requests), so an ACP agent maps onto them directly, but nothing in the API depends on
@@ -77,6 +77,10 @@ A few capabilities change what Bruk does:
   paths, which the agent would overwrite (`HostError::Workspace`, saying why). In someone's own
   checkout, and in a folder without git, it deletes them once the last session that writes them
   there has closed. Nothing asks people first.
+- `removal_note` (since API 0.3): what removing the agent deletes, as sentences that name the
+  agent, for the secrets `forget_secrets` deletes (see
+  [Removing the agent](signing-in.md#removing-the-agent)). Leave it empty when the module keeps
+  none.
 
 ## More on agent providers
 

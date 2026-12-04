@@ -1458,6 +1458,16 @@ impl ModuleHost {
         let agent = self.loaded(provider)?;
         self.call("signing out", || agent.provider.sign_out(&agent.ctx))
     }
+
+    /// Has the agent's module delete the secrets it keeps for it, such as an API key
+    /// ([`AgentProvider::forget_secrets`]), so it isn't signed in with them when it's added again:
+    /// when people remove it, or reset Preferences. Blocks; call it from a worker thread.
+    pub fn forget_secrets(&self, provider: &str) -> Result<(), HostError> {
+        let agent = self.loaded(provider)?;
+        self.call("deleting the agent's secrets", || {
+            agent.provider.forget_secrets(&agent.ctx)
+        })
+    }
 }
 
 fn info(agent: &LoadedAgent) -> AgentInfo {

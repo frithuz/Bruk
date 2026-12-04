@@ -976,6 +976,105 @@ fn modules_keep_their_secrets_in_bruks_secret_store() {
     assert!(store.is_empty());
 }
 
+#[test]
+fn forgetting_an_agents_secrets_deletes_only_what_its_module_keeps() {
+    use factory_secrets::SecretStore as _;
+
+    const NOTE: &str = "The API key Bruk keeps for Keeper is deleted from the Keychain.";
+    struct Keeper;
+    impl AgentProvider for Keeper {
+        fn descriptor(&self) -> AgentDescriptor {
+            AgentDescriptor::new(AgentProviderId::from_static("keeper"), "Keeper", "Kp")
+                .with_removal_note(NOTE)
+        }
+        fn status(&self, _ctx: &ModuleContext) -> Result<AgentStatus, ModuleError> {
+            Ok(AgentStatus::new(
+                InstallStatus::installed("1.0"),
+                AuthStatus::signed_in(),
+            ))
+        }
+        fn open_session(
+            &self,
+            _ctx: &ModuleContext,
+            _request: SessionStartRequest,
+            _callbacks: Arc<dyn AgentSessionCallbacks>,
+            _cancel: &CancelToken,
+        ) -> Result<Arc<dyn AgentSession>, AgentError> {
+            Err(AgentError::other("no sessions here"))
+        }
+        fn forget_secrets(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+            ctx.secrets().delete("api-key")
+        }
+    }
+    struct KeeperModule {
+        ctx: Mutex<Option<ModuleContext>>,
+    }
+    impl Module for KeeperModule {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::new(ModuleId::from_static("bruk.keeper"), "Keeper", "1")
+                .with_capability(Capability::Secrets)
+                .with_agent_provider(AgentProviderId::from_static("keeper"))
+        }
+        fn init(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+            *lock(&self.ctx) = Some(ctx.clone());
+            Ok(())
+        }
+        fn agent_providers(&self) -> Vec<Arc<dyn AgentProvider>> {
+            vec![Arc::new(Keeper)]
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let store = Arc::new(factory_secrets::MemoryStore::new());
+    // One of Bruk's own secrets, which no module's forgetting reaches.
+    store
+        .set(
+            "db-7:secret-1",
+            "Bruk: GITHUB_TOKEN",
+            &secrecy::SecretString::from("ghp_0123456789".to_owned()),
+        )
+        .unwrap();
+    let keeper = Arc::new(KeeperModule {
+        ctx: Mutex::new(None),
+    });
+    let host = ModuleHost::start(
+        ModuleHostConfig::new(home.path().join("modules")).with_secret_store(store.clone(), "db-7"),
+        vec![
+            Arc::clone(&keeper) as Arc<dyn Module>,
+            Arc::new(FakeModule::new(
+                "bruk.fake",
+                FakeAgent::new("fake", AgentCapabilities::new(), Arc::new(end_turn)),
+            )),
+        ],
+    );
+    assert!(host.failures().is_empty(), "{:?}", host.failures());
+    assert_eq!(host.agent("keeper").unwrap().descriptor.removal_note, NOTE);
+    let ctx = lock(&keeper.ctx).clone().unwrap();
+    ctx.secrets()
+        .set(
+            "api-key",
+            "Keeper API key",
+            &factory_module_api::secret::SecretString::new("sk-test-0123456789abcdef"),
+        )
+        .unwrap();
+
+    host.forget_secrets("keeper").unwrap();
+    assert_eq!(store.keys(), ["db-7:secret-1"]);
+    assert_eq!(ctx.secrets().get("api-key").unwrap(), None);
+    // An agent whose module keeps none has nothing to delete.
+    host.forget_secrets("fake").unwrap();
+    assert!(
+        host.agent("fake")
+            .unwrap()
+            .descriptor
+            .removal_note
+            .is_empty()
+    );
+    assert!(matches!(
+        host.forget_secrets("nobody"),
+        Err(HostError::UnknownAgent(_))
+    ));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Sessions
 // ---------------------------------------------------------------------------------------------

@@ -15,7 +15,11 @@ apart from Claude Code's. It signs in:
   `gcloud auth application-default login`.
 
 Each sign-in replaces the one before it, a kept key included. **Sign Out** signs Claude's own login
-out and deletes a kept key; your Claude Code, AWS and Google logins aren't touched. With a key or a
+out and deletes a kept key; your Claude Code, AWS and Google logins aren't touched. Removing Claude
+from Settings › Providers, or **Reset Preferences to Defaults** in Preferences › Advanced, deletes
+the kept key too, as the confirmation and the reset's message say, so Claude added again isn't
+signed in with it. Only that key goes: Claude's own login stays in its config folder, as what's
+installed does, until you sign out, and Claude Code's login isn't touched. With a key or a
 cloud sign-in, Claude starts with it in its environment (`ANTHROPIC_API_KEY`, `AWS_PROFILE` and
 the like), so commands it runs may be able to read it, as they can a project's secrets.
 

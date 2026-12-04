@@ -21,6 +21,9 @@ use crate::settings;
 pub(crate) const API_KEY_SECRET: &str = "anthropic-api-key";
 const API_KEY_LABEL: &str = "Claude API key";
 
+/// What removing Claude, or resetting Preferences, deletes: the key, and only the key.
+pub(crate) const REMOVAL_NOTE: &str = "The API key Bruk keeps for Claude is deleted from the Keychain. Claude's own login stays until you sign out, and Claude Code's isn't touched.";
+
 /// The variables Claude reads its sign-in from.
 pub(crate) const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 pub(crate) const USE_BEDROCK_ENV: &str = "CLAUDE_CODE_USE_BEDROCK";

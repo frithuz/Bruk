@@ -1294,6 +1294,77 @@ pub fn sign_out_agent_module(provider: &AgentProviderId) {
     );
 }
 
+/// Every agent the modules that are on provide, with what removing it deletes as its module says
+/// it ([`AgentDescriptor::removal_note`], empty when it keeps nothing), for Reset Preferences,
+/// which takes every agent off the list. None in Demo Mode, or while the module host isn't up.
+pub(crate) fn agents_to_forget() -> Vec<(AgentProviderId, String)> {
+    if core().with_untracked(|s| s.demo_mode) {
+        return Vec::new();
+    }
+    let HostState::Ready(host) = module_host_slot().state() else {
+        return Vec::new();
+    };
+    host.agents()
+        .into_iter()
+        .map(|agent| (agent.descriptor.id, agent.descriptor.removal_note))
+        .collect()
+}
+
+/// Has their modules delete the secrets they keep for `providers`, such as Claude's API key
+/// ([`ModuleHost::forget_secrets`]), each on a worker thread, so an agent added again isn't
+/// signed in with them: an agent's when it's removed, and every agent's when Preferences are
+/// reset. Nothing is deleted in Demo Mode, or while the module host isn't up. A secret a module
+/// couldn't delete (the Keychain was locked, say) is shown on Preferences.
+pub(crate) fn forget_agent_secrets(providers: Vec<AgentProviderId>) {
+    if providers.is_empty() || core().with_untracked(|s| s.demo_mode) {
+        return;
+    }
+    let HostState::Ready(host) = module_host_slot().state() else {
+        log::warn!(
+            target: "bruk::modules",
+            "agent.secrets_kept reason=host_not_ready agents={providers:?}"
+        );
+        return;
+    };
+    for provider in providers {
+        let host = Arc::clone(&host);
+        let id = provider.clone();
+        run_in_background(
+            move || host.forget_secrets(id.as_str()),
+            move |result| {
+                let agent = provider.as_str();
+                match host_answer(result) {
+                    Ok(()) => {
+                        log::info!(target: "bruk::modules", "agent.secrets_forgotten agent={agent}")
+                    }
+                    // No module that is on provides it now, or the host has shut down: there's
+                    // nothing to ask.
+                    Err(
+                        err @ (HostError::UnknownAgent(_)
+                        | HostError::ModuleOff { .. }
+                        | HostError::ShutDown),
+                    ) => log::info!(
+                        target: "bruk::modules",
+                        "agent.secrets_kept agent={agent} reason={err}"
+                    ),
+                    Err(err) => {
+                        log::warn!(
+                            target: "bruk::modules",
+                            "agent.forget_secrets_failed agent={agent} error={err}"
+                        );
+                        preferences_window().update(|prefs_window| {
+                            prefs_window.preferences_error = Some(format!(
+                                "Couldn't delete the secrets Bruk keeps for {}: {err}",
+                                provider.label()
+                            ));
+                        });
+                    }
+                }
+            },
+        );
+    }
+}
+
 /// Forgets the pages read so far (only `provider`'s, when given), so they're read again from their
 /// modules the next time they're shown: when Preferences opens again. Pages with an install,
 /// sign-in or action still running are kept.

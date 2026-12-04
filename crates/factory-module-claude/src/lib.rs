@@ -30,7 +30,8 @@
 //!   project on its settings page), which the adapter has no methods for: the adapter starts with
 //!   them in its environment, for sessions and status checks alike, and the status checks that
 //!   Claude reports using them (`credentials.rs`). Signing out forgets those and sends ACP
-//!   `logout`.
+//!   `logout`. Removing Claude, or resetting Preferences, deletes only the key
+//!   (`forget_secrets`): Claude's own login stays, as what's installed does.
 //! - **Cost.** Claude reports the session's running cost; each turn gets the change, marked as an
 //!   estimate unless the login is an Anthropic Console one or an API key, and the total is kept
 //!   per session so a reopened session's first turn is counted too.

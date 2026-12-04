@@ -400,7 +400,8 @@ impl AgentProvider for ClaudeAgent {
                 .with_description(
                     "Anthropic's Claude, through the ACP Registry's claude-agent-acp. It brings its own claude, so Claude Code needn't be installed.",
                 )
-                .with_capabilities(capabilities),
+                .with_capabilities(capabilities)
+                .with_removal_note(credentials::REMOVAL_NOTE),
             AgentDescriptor::with_caveat,
         )
     }
@@ -511,6 +512,14 @@ impl AgentProvider for ClaudeAgent {
         Ok(AuthStatus::signed_out(sign_in::methods(
             running.connection.agent_info(),
         )))
+    }
+
+    /// Deletes the API key from the Keychain, when Bruk keeps one, so Claude added again isn't
+    /// signed in with it; the next check forgets that it signed in with a key. Claude's own login,
+    /// in its config folder, stays, as what's installed does, and Claude Code's isn't touched:
+    /// nothing starts the adapter or sends `logout`.
+    fn forget_secrets(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+        credentials::forget_api_key(ctx)
     }
 
     fn open_session(

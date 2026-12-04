@@ -59,6 +59,8 @@ const CHECK: &str = "id:prefs-claude-module-check";
 const LOGIN_URL: &str = "https://fake.example.com/login";
 const DEVICE_URL: &str = "https://fake.example.com/device";
 const WAIT: Duration = Duration::from_secs(10);
+/// The secret the fake keeps an API key it signs in with as.
+const KEPT_KEY: &str = "api-key";
 
 /// One test at a time: the module host and the modules it loads are the process's.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -126,6 +128,8 @@ struct FakeState {
     bruk_answer: Option<PermissionDecision>,
     /// What each of the agent's waits for its subagents answered, in order.
     waits: Vec<String>,
+    /// Signed in with an API key, which the module keeps with `ctx.secrets()`, as Claude's does.
+    key_login: bool,
 }
 
 /// A chat session as the fake opened it.
@@ -192,6 +196,15 @@ impl Fake {
             .collect()
     }
 
+    /// The API key the module keeps, as Claude's keeps one in the Keychain.
+    fn kept_key(&self) -> Option<String> {
+        let ctx = self.state().ctx.clone().expect("the module has started");
+        ctx.secrets()
+            .get(KEPT_KEY)
+            .unwrap()
+            .map(|key| key.expose().to_owned())
+    }
+
     /// What the host saved for the module's page.
     fn saved(&self) -> SettingsMap {
         let ctx = self.state().ctx.clone().expect("the module has started");
@@ -256,6 +269,7 @@ impl Module for FakeModule {
         )
         .with_capability(Capability::Storage)
         .with_capability(Capability::Settings)
+        .with_capability(Capability::Secrets)
         .with_agent_provider(AgentProviderId::from_static(id))
     }
 
@@ -348,6 +362,9 @@ impl AgentProvider for FakeAgent {
                 NoticeTone::Info,
                 "Signs in apart from Claude Code",
                 "Your Claude Code login doesn't carry over.",
+            ))
+            .with_removal_note(format!(
+                "The API key Bruk keeps for {name} is deleted from the Keychain."
             ))
     }
 
@@ -534,11 +551,12 @@ impl AgentProvider for FakeAgent {
 
     fn sign_in(
         &self,
-        _ctx: &ModuleContext,
+        ctx: &ModuleContext,
         request: SignInRequest,
         events: &dyn AuthEventSink,
         cancel: &CancelToken,
     ) -> Result<AuthStatus, ModuleError> {
+        self.0.state().key_login = false;
         match request.method_id.as_str() {
             "browser" => {
                 events.emit(AuthEvent::open_url(LOGIN_URL));
@@ -557,7 +575,11 @@ impl AgentProvider for FakeAgent {
                 Ok(self.signed_in_as("device@example.com"))
             }
             "key" => match request.secret_input {
-                Some(key) if key.expose() == "sk-test-123" => Ok(self.signed_in_as("API key user")),
+                Some(key) if key.expose() == "sk-test-123" => {
+                    ctx.secrets().set(KEPT_KEY, "API key", &key)?;
+                    self.0.state().key_login = true;
+                    Ok(self.signed_in_as("API key user"))
+                }
                 _ => Err(ModuleError::invalid_input("that key didn't work")),
             },
             other => Err(ModuleError::unsupported(format!("signing in with {other}"))),
@@ -567,6 +589,16 @@ impl AgentProvider for FakeAgent {
     fn sign_out(&self, _ctx: &ModuleContext) -> Result<AuthStatus, ModuleError> {
         self.0.state().account = None;
         Ok(self.auth())
+    }
+
+    /// Deletes the kept key, which signs out a login made with it, as Claude's does.
+    fn forget_secrets(&self, ctx: &ModuleContext) -> Result<(), ModuleError> {
+        ctx.secrets().delete(KEPT_KEY)?;
+        let mut state = self.0.state();
+        if std::mem::take(&mut state.key_login) {
+            state.account = None;
+        }
+        Ok(())
     }
 
     /// A session that answers each prompt as the test's script says, unless it's given the MCP
@@ -1581,6 +1613,92 @@ fn installing_and_signing_in_and_out_check_the_agent_again_and_save_it() {
     wait_until(&mut app, "checking again after signing out", || {
         fake.state().status_calls > calls && saved_check(&db_path) == Some(signed_out.clone())
     });
+}
+
+/// What the fake Claude's removal note says.
+const REMOVAL_NOTE: &str = "The API key Bruk keeps for Claude is deleted from the Keychain.";
+
+/// Signs Claude in on its open page with an API key, which its module keeps.
+fn sign_in_with_key(app: &mut Headless, fake: &Fake) {
+    app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
+        .unwrap();
+    app.type_text("id:prefs-claude-module-api-key-key", "sk-test-123")
+        .unwrap();
+    app.press("id:prefs-claude-module-sign-in-key").unwrap();
+    app.wait_for_within("Signed in to Claude as API key user.", WAIT)
+        .unwrap();
+    assert_eq!(fake.kept_key().as_deref(), Some("sk-test-123"));
+    // Let the status read after signing in land before pressing anything.
+    app.idle(Duration::from_millis(500)).unwrap();
+}
+
+/// Adds Claude again from an empty Settings › Providers and waits for its page to say it isn't
+/// signed in.
+fn add_claude_again(app: &mut Headless) {
+    app.wait_for_within("No agents yet", WAIT).unwrap();
+    app.press("role:button[Add Account]").unwrap();
+    app.wait_for_within("role:button[Add Claude]", WAIT)
+        .unwrap();
+    app.press("role:button[Add Claude]").unwrap();
+    app.wait_for_within("Added Claude.", WAIT).unwrap();
+    app.wait_for_within("Not signed in", WAIT).unwrap();
+    app.wait_for_within("id:prefs-claude-module-api-key-key", WAIT)
+        .unwrap();
+    assert!(!app.shows("API key user"));
+}
+
+/// Removing an agent says what its module deletes, then has it delete the key it keeps, so added
+/// again the agent isn't signed in with it (BRUK-135).
+#[test]
+fn removing_an_agent_deletes_the_key_its_module_keeps_so_added_again_it_isnt_signed_in() {
+    let fake = Fake::installed("1.2.0");
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let mut app = open_module_page(temp.path().join("factory.db"));
+    sign_in_with_key(&mut app, &fake);
+
+    press_until(
+        &mut app,
+        "id:prefs-claude-remove",
+        "id:prefs-claude-confirm-remove",
+    );
+    assert!(app.shows("Remove Claude from Bruk?"));
+    assert!(app.shows(REMOVAL_NOTE));
+    assert_eq!(fake.kept_key().as_deref(), Some("sk-test-123"));
+    app.press("id:prefs-claude-confirm-remove").unwrap();
+    app.wait_for_within("No agents yet", WAIT).unwrap();
+    wait_until(&mut app, "the module deleting the key", || {
+        fake.kept_key().is_none()
+    });
+
+    add_claude_again(&mut app);
+}
+
+/// Resetting Preferences takes every agent off the list, so their modules delete the keys they
+/// keep, and the message says so (BRUK-135).
+#[test]
+fn resetting_preferences_deletes_the_key_an_agents_module_keeps() {
+    let fake = Fake::installed("1.2.0");
+    let _serial = with_fake(&fake);
+    let temp = TempDir::new().unwrap();
+    let mut app = open_module_page(temp.path().join("factory.db"));
+    sign_in_with_key(&mut app, &fake);
+
+    app.press("id:prefs-tab-advanced").unwrap();
+    app.wait_for_within("id:prefs-reset-defaults", WAIT)
+        .unwrap();
+    app.press("id:prefs-reset-defaults").unwrap();
+    app.wait_for_within(
+        &format!("Restored default preferences. {REMOVAL_NOTE}"),
+        WAIT,
+    )
+    .unwrap();
+    wait_until(&mut app, "the module deleting the key", || {
+        fake.kept_key().is_none()
+    });
+
+    app.press("id:prefs-tab-providers").unwrap();
+    add_claude_again(&mut app);
 }
 
 /// The models a module lists in the agent's status, checked at launch, fill the agent's model

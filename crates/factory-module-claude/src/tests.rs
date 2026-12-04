@@ -296,6 +296,14 @@ fn the_descriptor_says_what_claude_does() {
     assert!(caps.prompt.additional_directories);
     // Claude writes nothing into the workspace.
     assert!(descriptor.side_effects.git_exclude_paths.is_empty());
+    // Removing it deletes the key it keeps, and says so, and that only the key goes.
+    let note = &descriptor.removal_note;
+    assert!(
+        note.contains("The API key Bruk keeps for Claude is deleted from the Keychain.")
+            && note.contains("Claude's own login stays")
+            && note.contains("Claude Code's isn't touched"),
+        "{note}"
+    );
 
     let caveats: Vec<_> = descriptor.caveats.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(
@@ -1134,6 +1142,55 @@ fn signing_in_another_way_deletes_the_kept_key() {
     let (spec, usage) = f.run_turn();
     assert!(!spec.env.contains_key("ANTHROPIC_API_KEY"));
     assert!(usage.cost_is_estimate);
+}
+
+#[test]
+fn removing_claude_deletes_its_api_key_so_added_again_it_isnt_signed_in_with_it() {
+    let f = cloud_fixture();
+    f.sign_in(SignInRequest::new(API_KEY_LOGIN).with_secret_input(API_KEY))
+        .unwrap();
+    assert_eq!(f.host.secrets().names(), ["anthropic-api-key"]);
+    let started = f.fake.spawned().len();
+
+    f.agent.forget_secrets(&f.ctx()).unwrap();
+    assert!(f.host.secrets().names().is_empty());
+    // Only the key goes: nothing starts Claude to log it out.
+    assert_eq!(f.fake.spawned().len(), started);
+    assert!(f.fake.received("logout").is_empty());
+
+    // Added again, Claude isn't signed in with the old key, and its sessions don't get it.
+    let status = f.agent.status(&f.ctx()).unwrap();
+    assert!(
+        matches!(status.auth, AuthStatus::SignedOut { .. }),
+        "{:?}",
+        status.auth
+    );
+    assert_eq!(login::method(&f.ctx()), None);
+    assert!(!f.last_adapter_spec().env.contains_key("ANTHROPIC_API_KEY"));
+    let (spec, usage) = f.run_turn();
+    assert!(!spec.env.contains_key("ANTHROPIC_API_KEY"));
+    assert!(usage.cost_is_estimate);
+
+    // With no key kept, there's nothing to delete.
+    f.agent.forget_secrets(&f.ctx()).unwrap();
+}
+
+#[test]
+fn removing_claude_leaves_its_own_login_signed_in() {
+    let f = Fixture::on(
+        "macos",
+        FakeAcpAgent::new().with_auth_methods(claude_methods()),
+    );
+    f.install(VERSION);
+    f.fake.set_signed_in(true);
+    login::remember(&f.ctx(), SUBSCRIPTION_LOGIN).unwrap();
+
+    f.agent.forget_secrets(&f.ctx()).unwrap();
+    assert!(f.fake.spawned().is_empty());
+    assert!(f.fake.is_signed_in());
+    assert_eq!(login::method(&f.ctx()).as_deref(), Some(SUBSCRIPTION_LOGIN));
+    let status = f.agent.status(&f.ctx()).unwrap();
+    assert!(status.auth.is_signed_in(), "{:?}", status.auth);
 }
 
 #[test]

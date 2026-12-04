@@ -257,9 +257,11 @@ pub fn add_agent_account(provider: &AgentProviderId) {
     }
 }
 
-/// Takes an agent off Settings › Providers. What its module installed stays, for when it's
-/// added again.
+/// Takes an agent off Settings › Providers, and has its module delete the secrets it keeps for
+/// it (Claude's API key), so it isn't signed in with them when it's added again. What its module
+/// installed stays, for when it's added again.
 pub fn remove_agent_account(provider: &AgentProviderId) {
+    let mut removed = false;
     batch(|| {
         core().update(|core| {
             preferences_window().update(|prefs_window| {
@@ -271,6 +273,7 @@ pub fn remove_agent_account(provider: &AgentProviderId) {
                             prefs_window.preferences_feedback =
                                 Some(format!("Removed {}.", provider.label()));
                             core.persist_preferences(prefs_window, secrets);
+                            removed = true;
                         }
                         Err(err) => prefs_window.preferences_error = Some(err.to_string()),
                     },
@@ -278,6 +281,9 @@ pub fn remove_agent_account(provider: &AgentProviderId) {
             })
         })
     });
+    if removed {
+        crate::agent_pages::forget_agent_secrets(vec![provider.clone()]);
+    }
 }
 
 pub fn set_default_landing_view(view: DefaultLandingView) {
@@ -455,9 +461,21 @@ pub fn step_max_concurrent_subagents(delta: i32) {
 
 /// Restores default preferences. Outside Demo Mode, the secrets only preferences referred to (the
 /// 1Password service account token, command managers' auth variables) are deleted with their
-/// Keychain items on a worker thread.
+/// Keychain items on a worker thread, and so are the secrets each agent's module keeps for it
+/// (Claude's API key), since no agent is on the list any more: the message says what goes, as the
+/// modules put it.
 pub fn reset_preferences_to_defaults() {
     let mut unreferenced: Vec<SecretId> = Vec::new();
+    let agents = crate::agent_pages::agents_to_forget();
+    let feedback = std::iter::once("Restored default preferences.")
+        .chain(
+            agents
+                .iter()
+                .map(|(_, note)| note.trim())
+                .filter(|note| !note.is_empty()),
+        )
+        .collect::<Vec<_>>()
+        .join(" ");
     batch(|| {
         core().update(|core| {
             preferences_window().update(|prefs_window| {
@@ -476,8 +494,7 @@ pub fn reset_preferences_to_defaults() {
                     prefs_window.selected_provider_id =
                         default_selected_provider_id(&core.preferences);
                     prefs_window.preferences_error = None;
-                    prefs_window.preferences_feedback =
-                        Some("Restored default preferences.".to_owned());
+                    prefs_window.preferences_feedback = Some(feedback.clone());
                     core.persist_preferences(prefs_window, secrets);
                 })
             })
@@ -485,6 +502,7 @@ pub fn reset_preferences_to_defaults() {
     });
     // Only once the preferences no longer refer to them.
     delete_secrets_in_background(unreferenced);
+    crate::agent_pages::forget_agent_secrets(agents.into_iter().map(|(id, _)| id).collect());
     apply_appearance_settings(&AppearanceSettings::default());
     check_agents_async();
 }
