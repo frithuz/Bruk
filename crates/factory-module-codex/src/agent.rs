@@ -24,9 +24,6 @@ use crate::{
     settings,
 };
 
-/// The longest Codex waits for one MCP server to start, by default.
-const MCP_START_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Codex provider backed by the ACP Registry’s npm distribution.
 pub struct CodexAgent {
     pub(crate) installer: NpmAgentInstaller,
@@ -65,11 +62,12 @@ impl CodexAgent {
         let launch = self.installer.launch(ctx)?;
         home.write_config(request, &ctx.host().os)?;
         let spec = home.process(launch.process_spec(), request)?;
-        // Codex gives each MCP server 10 s to start (its `startup_timeout_sec` default). It answers
-        // `session/new` without waiting for them, so opening keeps the usual limit.
-        let options = ClientOptions::for_host(ctx.host())
-            .with_elicitation_url(true)
-            .with_mcp_start_timeout(MCP_START_TIMEOUT);
+        // Codex gives each MCP server 30 s to start (its `startup_timeout_sec` default), but
+        // `codex-acp` answers `session/new` without waiting for them unless asked to with
+        // `_meta.mcpStartupAwaitTimeoutMs`, which Bruk doesn't send. So opening keeps the usual
+        // limit, and a server that fails comes after the session opens, as a failed
+        // `mcp__<server>__startup` tool call (`StartupReports`).
+        let options = ClientOptions::for_host(ctx.host()).with_elicitation_url(true);
         AcpConnection::spawn(
             ctx,
             spec,

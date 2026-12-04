@@ -107,30 +107,30 @@ Inbox gets a **Setup** item with **Set Variable…** or **Open MCP Servers…** 
 macOS shows a notification. The item clears once the server starts. A server an agent or step
 names stops the work when it fails; otherwise the agent carries on without it.
 
+**When the agent reports it.** No agent waits for its servers before it opens a session: each
+starts them alongside, and says which failed in its own way once the session is open. Claude says
+so as the first turn starts (one server by name, or several at once), Codex as soon as the session
+is open, and Antigravity, which starts its servers at the first turn, in its reply to it. So a
+server that fails shows as the step's or message's turn starts, not while the session opens, and
+a server that never finishes starting doesn't hold the session up: Claude gives up on it after its
+MCP start timeout (**Start timeout (ms)** under MCP servers on its settings page, 5 seconds unless
+changed) and Codex after 30 seconds, and then report it like any other failure.
+
 **Start without it.** A server an agent couldn't start that stops the work (one an agent or
 step names, or one that keeps its whole session from starting, as with Antigravity) can be left
-out instead. So can a server that holds up a session's start. When a session doesn't open in
-time, Bruk names the servers the agent hadn't yet reported as started or failed: when only one is
-left, it is what holds the session up; when several are, any of them may be, and the banners say
-so. An agent that reports the servers that came up narrows them down. A session gets at least a
-minute to open, or longer when its agent waits longer for each server (**Start timeout (ms)**
-under MCP servers on Claude's settings page, 5 seconds unless changed, plus 30 seconds), so a
-server isn't blamed while the agent may still be waiting for it.
+out instead. A workflow step waits, paused, with **Start Without It** for one server, or a
+**Start Without '…'** button for each and **Start Without All of Them** when there are several,
+and **Stop Run**. It applies to that step only; the run's later steps get the server again. A
+chat's red banner for each server has **Start Without It**, which leaves that server out of the
+chat from then on (a new chat gets it again) and sends the message again, and **Start Without All
+of Them** when other servers stopped the same message; when the agent went on without a server,
+**Leave It Out** keeps the chat's later turns from waiting for it. Codex can't reach SSE servers:
+such a server is reported the same way before Codex starts, and only that server is left out.
 
-A workflow step waits, paused, with **Start Without It** for one server, or a **Start Without
-'…'** button for each and **Start Without All of Them** when there are several, and **Stop
-Run**. Starting without one server lets you find the one at fault without losing the others: if
-the session is still held up, the step waits again, naming what's left. It applies to that step
-only; the run's later steps get the server again. A chat's red banner for each server has **Start
-Without It**, which leaves that server out of the chat from then on (a new chat gets it again)
-and sends the message again, and **Start Without All of Them** when other servers stopped the
-same message; when the agent went on without a server, **Leave It Out** keeps the chat's later
-turns from waiting for it. Codex can't reach SSE servers: such a server is reported the same way
-before Codex starts, and only that server is left out.
-
-**A session that doesn't open in time** once every server has started or failed blames no
-server: the step waits with **Try Again** and **Stop Run** ("Claude didn't open the session
-within 60 s"), and the chat's error has **Try Again**, which sends the message again.
+**A session that doesn't open in time** (a minute) blames no server, whatever its servers are
+doing, since no agent waits for them: the step waits with **Try Again** and **Stop Run** ("Claude
+didn't open the session within 60 s. Try again, or stop the run."), and the chat's error has
+**Try Again**, which sends the message again. Neither leaves a server out.
 
 **Project Settings › MCP servers** shows the file as the project's checkout has it, read-only,
 with an **Open** button that opens it in its default app: each server's kind (stdio, http or

@@ -18,8 +18,10 @@
 //!   `include_repo_instructions: false` records them as untrusted instead, so the hooks don't run.
 //! - **MCP servers.** The server never reads the repository's `.agents/mcp_config.json`, so the
 //!   session's servers (with every `${VAR}` already filled in by the host) go in every
-//!   `session/new` and `session/load`. One that fails to start fails every prompt; the module
-//!   reports it as [`AgentError::McpServerFailed`](factory_module_api::agent::AgentError) with
+//!   `session/new` and `session/load`. The server starts them at the first prompt, not while the
+//!   session opens, and one that fails to start fails every prompt, saying so only in the reply's
+//!   text; the module reports it as
+//!   [`AgentError::McpServerFailed`](factory_module_api::agent::AgentError) with
 //!   `blocks_session`, so the host offers to start again without it ([`adapter`], [`session`]).
 //! - **Sessions.** Bruk's instructions go in `_meta.antigravity.systemPrompt.append`; the model,
 //!   thinking level and mode go through the session's config options (`model`,

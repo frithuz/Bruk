@@ -71,8 +71,8 @@ An agent step's `output` and `stdout` are the agent's reply text, its `stderr` s
 and its `exit_code` is 0, or 1 when the step failed. A failed step fails the run, except in a loop,
 whose exit conditions judge it.
 
-A step whose agent couldn't start an MCP server the step needs (or any server, when that keeps the
-session from starting, or holds it up) waits for you, with **Start Without It** (or **Start Without
-'<server>'** for each server, and **Start Without All of Them**) and **Stop Run**. A step whose
-session didn't open in time, with no server to blame, waits with **Try Again** and **Stop Run**
-(see [MCP servers](../agents/mcp-servers.md)).
+A step whose agent reports that it couldn't start an MCP server the step needs (or any server,
+when that keeps the session from starting) waits for you, with **Start Without It** (or **Start
+Without '<server>'** for each server, and **Start Without All of Them**) and **Stop Run**. A step
+whose session didn't open in time waits with **Try Again** and **Stop Run**, whatever its servers
+were doing (see [MCP servers](../agents/mcp-servers.md)).

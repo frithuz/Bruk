@@ -115,9 +115,8 @@ an abandoned browser), fail with an error, or run a fake terminal command (`Term
 for one that never finishes), and its `auth/status` can depend on the variables the process starts
 with (`with_status_for_env`, as Claude reports a key in its environment). Opening a session can
 report an MCP server connected (`with_ready_mcp_server`) or failed (`with_mcp_notice`), fail over
-one (`failing_mcp_server`), never answer while one hangs (`with_hanging_mcp_server`), or answer late
-(`with_slow_open`). With `starting_mcp_servers`, it starts the stdio MCP servers a session is given,
-from ACP `mcpServers` or from `mcp_servers` in a `CODEX_CONFIG` it was started with, as real
+one (`failing_mcp_server`), or never answer while one hangs (`with_hanging_mcp_server`). With
+`starting_mcp_servers`, it starts the stdio MCP servers a session is given, from ACP `mcpServers` or from `mcp_servers` in a `CODEX_CONFIG` it was started with, as real
 processes, and a turn lists and calls their tools (`turn.mcp_server("bruk")`, then `tools()`,
 `call`, or `start_call` and `cancel`); closing the session closes their stdin, unless
 `leaving_mcp_servers_running` says otherwise. Agents from one `FakeAcpAgent` share who is signed in

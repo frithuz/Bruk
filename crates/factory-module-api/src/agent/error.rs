@@ -26,19 +26,6 @@ pub enum AgentError {
         message: String,
         blocks_session: bool,
     },
-    /// The session didn't open in time while these MCP servers were still starting: the agent
-    /// had reported neither that they started nor that they failed. With one server, every other
-    /// server had reported, so it is the one holding the start up; with several, any of them may
-    /// be. The session didn't start, and the host can offer to start it again without each of
-    /// them, or without all of them. An open that times out once every server has reported is a
-    /// plain [`Timeout`](Self::Timeout).
-    #[error("{}", stalled_message(.server_names, *.after_secs))]
-    McpServersStalled {
-        server_names: Vec<String>,
-        /// How long the session was given to open.
-        #[serde(default)]
-        after_secs: Option<u64>,
-    },
     #[error("{message}")]
     QuotaExceeded {
         message: String,
@@ -48,6 +35,10 @@ pub enum AgentError {
     },
     #[error("cancelled")]
     Cancelled,
+    /// The agent didn't answer in time. A session that didn't open in time is one too, whatever
+    /// its MCP servers were doing: agents open sessions without waiting for their servers, so a
+    /// slow open is never put down to one, and a server that fails is reported once the agent
+    /// says so (`McpServerFailed`, or an `McpServerStatus` event). The host offers to try again.
     #[error("the agent didn't finish in time")]
     Timeout {
         #[serde(default)]
@@ -80,28 +71,6 @@ impl AgentError {
         Self::Other {
             message: message.into(),
         }
-    }
-}
-
-/// What [`AgentError::McpServersStalled`] says: "the session didn't open within 60 s while MCP
-/// server `a` was starting, so it is what holds it up", or, for several, "... while MCP servers
-/// `a` and `b` were starting; one of these may be holding it up".
-fn stalled_message(server_names: &[String], after_secs: Option<u64>) -> String {
-    let within = after_secs.map_or_else(String::new, |secs| format!(" within {secs} s"));
-    let quoted: Vec<String> = server_names
-        .iter()
-        .map(|name| format!("`{name}`"))
-        .collect();
-    let opening = format!("the session didn't open{within}");
-    match quoted.split_last() {
-        Some((last, [])) => {
-            format!("{opening} while MCP server {last} was starting, so it is what holds it up")
-        }
-        Some((last, rest)) => format!(
-            "{opening} while MCP servers {} and {last} were starting; one of these may be holding it up",
-            rest.join(", ")
-        ),
-        None => format!("{opening} while MCP servers were starting"),
     }
 }
 
@@ -185,28 +154,5 @@ mod tests {
             serde_json::to_value(&err).unwrap()["kind"],
             "mcp_server_failed"
         );
-    }
-
-    #[test]
-    fn stalled_servers_are_named_in_the_message() {
-        let one = AgentError::McpServersStalled {
-            server_names: vec!["docs".into()],
-            after_secs: Some(60),
-        };
-        assert_eq!(
-            one.to_string(),
-            "the session didn't open within 60 s while MCP server `docs` was starting, so it is what holds it up"
-        );
-        let three = AgentError::McpServersStalled {
-            server_names: vec!["a".into(), "b".into(), "c".into()],
-            after_secs: None,
-        };
-        assert_eq!(
-            three.to_string(),
-            "the session didn't open while MCP servers `a`, `b` and `c` were starting; one of these may be holding it up"
-        );
-        let value = serde_json::to_value(&three).unwrap();
-        assert_eq!(value["kind"], "mcp_servers_stalled");
-        assert_eq!(serde_json::from_value::<AgentError>(value).unwrap(), three);
     }
 }

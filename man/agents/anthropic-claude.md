@@ -40,9 +40,10 @@ a missing login.
 Its settings page has the default model, effort, `fast` and `ultracode`, how long Claude waits
 for an MCP server to start (`MCP_TIMEOUT`, 5 seconds unless changed, from 1 second to 5 minutes),
 the Amazon Bedrock and Google Vertex AI settings, and the config folder where Bruk's Claude keeps
-its login, settings and transcripts. Opening a session waits that long plus 30 seconds when that's
-more than a minute (330 seconds for the page's longest, 300), so a server Claude may still be
-waiting for isn't blamed for holding the session up.
+its login, settings and transcripts. Claude opens a session without waiting for its MCP servers,
+so the timeout doesn't change the minute Bruk gives a session to open: Claude gives up on a server
+that hasn't started within the timeout, and says which servers failed or need signing in as the
+next turn starts (see [MCP servers](mcp-servers.md)).
 
 ## Sessions
 

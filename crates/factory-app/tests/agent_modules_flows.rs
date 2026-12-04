@@ -105,7 +105,7 @@ struct FakeState {
     release_status: bool,
     /// The MCP servers each session was opened with, by name.
     session_servers: Vec<Vec<String>>,
-    /// How many more opens time out with every MCP server reported.
+    /// How many more opens time out, whatever the MCP servers are doing.
     open_timeouts: u32,
     /// Each chat session that opened, in order.
     sessions: Vec<OpenedSession>,
@@ -568,9 +568,8 @@ impl AgentProvider for FakeAgent {
     }
 
     /// A session that answers each prompt as the test's script says, unless it's given the MCP
-    /// server `broken`, which keeps it from starting, as Antigravity does, or `stuck`, which
-    /// never finishes starting (nor does `slow`, given with it, report in), or the test has opens
-    /// time out with nothing to blame (`open_timeouts`).
+    /// server `broken`, which keeps it from starting, as Antigravity does, or the test has opens
+    /// time out (`open_timeouts`).
     fn open_session(
         &self,
         _ctx: &ModuleContext,
@@ -584,12 +583,6 @@ impl AgentProvider for FakeAgent {
             .map(|server| server.name.clone())
             .collect();
         let broken = servers.iter().any(|name| name == "broken");
-        let stalled: Vec<String> = servers
-            .iter()
-            .filter(|name| *name == "slow" || *name == "stuck")
-            .cloned()
-            .collect();
-        let stuck = servers.iter().any(|name| name == "stuck");
         let mut state = self.0.state();
         state.session_servers.push(servers);
         if broken {
@@ -597,12 +590,6 @@ impl AgentProvider for FakeAgent {
                 server_name: "broken".to_owned(),
                 message: "MCP load failed for broken".to_owned(),
                 blocks_session: true,
-            });
-        }
-        if stuck {
-            return Err(AgentError::McpServersStalled {
-                server_names: stalled,
-                after_secs: Some(60),
             });
         }
         if state.open_timeouts > 0 {
@@ -1583,12 +1570,13 @@ fn the_models_an_agents_module_lists_are_offered_for_a_new_chat() {
 }
 
 #[test]
-fn a_chat_held_up_by_servers_starting_starts_without_all_of_them() {
+fn a_chat_whose_session_didnt_open_tries_again() {
     let fake = Fake::ready();
+    fake.state().open_timeouts = 1;
     let _serial = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
-    let repo_dir = temp.path().join("mcp-stalled-chat");
+    let repo_dir = temp.path().join("open-timeout-chat");
     std::fs::create_dir_all(repo_dir.join(".agents")).unwrap();
     std::fs::write(
         repo_dir.join(".agents/mcp_config.json"),
@@ -1597,70 +1585,19 @@ fn a_chat_held_up_by_servers_starting_starts_without_all_of_them() {
     .unwrap();
 
     let mut app = start_with_claude(db_path);
-    open_chats_for(&mut app, "mcp-stalled-chat", &repo_dir);
-    app.type_text("id:chat-composer-input", "Look something up")
-        .unwrap();
-    app.press("id:chat-send-btn").unwrap();
-
-    // Neither server reported in: each banner says it may be the one, and offers to start
-    // without it or without both.
-    app.wait_for_within("id:chat-mcp-start-without-all", WAIT)
-        .unwrap();
-    assert!(
-        app.screen().shows(
-            "MCP server 'slow' (.agents/mcp_config.json) may be holding up the session's start: it and 'stuck' were still starting when the session gave up opening after 60 s"
-        ),
-        "{:?}",
-        app.screen().texts()
-    );
-    assert_eq!(app.screen().count("id:chat-mcp-start-without").unwrap(), 2);
-    assert_eq!(
-        app.screen().count("id:chat-mcp-start-without-all").unwrap(),
-        2
-    );
-
-    // Start Without All of Them leaves both out and sends the message again.
-    press_until(
-        &mut app,
-        "id:chat-mcp-start-without-all >> nth=0",
-        "Hello without broken.",
-    );
-    assert!(
-        app.screen()
-            .shows("This chat starts without MCP servers 'slow', 'stuck' from now on.")
-    );
-    assert_eq!(
-        fake.state().session_servers,
-        [
-            vec!["ok".to_owned(), "slow".to_owned(), "stuck".to_owned()],
-            vec!["ok".to_owned()]
-        ]
-    );
-}
-
-#[test]
-fn a_chat_whose_session_didnt_open_tries_again() {
-    let fake = Fake::ready();
-    fake.state().open_timeouts = 1;
-    let _serial = with_fake(&fake);
-    let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("factory.db");
-    let repo_dir = temp.path().join("open-timeout-chat");
-    std::fs::create_dir_all(&repo_dir).unwrap();
-
-    let mut app = start_with_claude(db_path);
     open_chats_for(&mut app, "open-timeout-chat", &repo_dir);
     app.type_text("id:chat-composer-input", "Look something up")
         .unwrap();
     app.press("id:chat-send-btn").unwrap();
 
-    // Nothing to blame: no MCP banner, and Try Again.
+    // A plain timeout, whatever the project's servers were doing: no MCP banner, and Try Again.
     app.wait_for_within("id:chat-try-again", WAIT).unwrap();
     assert!(
         app.screen()
             .shows("Claude didn't open the session within 60 s.")
     );
     assert!(!app.screen().shows("MCP server missing — stopped"));
+    assert!(!app.screen().matches("id:chat-mcp-start-without").unwrap());
     let shown = app.screen().count("text:Look something up").unwrap();
 
     press_until(&mut app, "id:chat-try-again", "Hello without broken.");
@@ -1673,26 +1610,39 @@ fn a_chat_whose_session_didnt_open_tries_again() {
     assert_eq!(fake.state().session_servers.len(), 2);
 }
 
-/// A step whose session didn't open while MCP servers were starting waits: it can start again
+/// A step whose agent reports that MCP servers the step needs failed waits: it can start again
 /// without each of them, or without all of them.
 #[test]
-fn a_step_held_up_by_servers_starting_starts_without_each_one_chosen() {
+fn a_step_whose_servers_fail_starts_without_the_one_chosen() {
     let fake = Fake::ready();
+    // As Claude does on the first turn after the session opened: `slow` and `stuck` failed.
+    fake.script(|turn| {
+        if turn.fake.state().prompts.len() == 1 {
+            for server in ["slow", "stuck"] {
+                turn.emit(AgentEvent::McpServerStatus {
+                    server_name: server.to_owned(),
+                    state: McpServerState::Failed,
+                    message: Some("exited with 1".to_owned()),
+                });
+            }
+            return PromptOutcome::new(StopReason::Cancelled);
+        }
+        default_turn(turn)
+    });
     let _serial = with_fake(&fake);
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
-    let repo_dir = temp.path().join("stalled-step");
+    let repo_dir = temp.path().join("failed-servers-step");
     write_mcp_workflow(&repo_dir, "look-it-up");
     let mut app = start_with_claude(db_path);
-    link_project(&mut app, "stalled-step", &repo_dir);
+    link_project(&mut app, "failed-servers-step", &repo_dir);
 
     start_run(&mut app, "look-it-up");
-    // Neither server reported in, so either may be holding it up.
     app.wait_for_within("id:wf-mcp-start-without-one", WAIT)
         .unwrap();
     assert!(
         app.screen().shows(
-            "Claude didn't open the session within 60 s while MCP servers 'slow' and 'stuck' were starting. One of these may be holding it up. Start the step again without one of them, or without all of them, or stop the run."
+            "Claude couldn't start MCP servers 'slow' and 'stuck', which this step needs. Start the step again without one of them, or without all of them, or stop the run."
         ),
         "{:?}",
         app.screen().texts()
@@ -1703,16 +1653,10 @@ fn a_step_held_up_by_servers_starting_starts_without_each_one_chosen() {
     );
     assert!(app.screen().shows("Start Without All of Them"));
 
-    // Without `slow`, the step is held up again, by `stuck` alone.
+    // Without `slow`, the step starts again with `stuck`, which works this time.
     press_until(
         &mut app,
         "id:wf-mcp-start-without-one >> nth=0",
-        "Claude didn't open the session within 60 s while MCP server 'stuck' was starting, so it is what holds it up. Start the step again without it, or stop the run.",
-    );
-    assert!(!app.screen().matches("id:wf-mcp-start-without-one").unwrap());
-    press_until(
-        &mut app,
-        "id:wf-mcp-start-without",
         "Completed 'look-it-up' (1 step)",
     );
     assert_eq!(
@@ -1720,12 +1664,12 @@ fn a_step_held_up_by_servers_starting_starts_without_each_one_chosen() {
         [
             vec!["ok".to_owned(), "slow".to_owned(), "stuck".to_owned()],
             vec!["ok".to_owned(), "stuck".to_owned()],
-            vec!["ok".to_owned()],
         ]
     );
 }
 
-/// A step whose session didn't open in time, with no MCP server to blame, waits to try again.
+/// A step whose session didn't open in time waits to try again, whatever its MCP servers were
+/// doing.
 #[test]
 fn a_step_whose_session_didnt_open_tries_again() {
     let fake = Fake::ready();
@@ -1735,14 +1679,21 @@ fn a_step_whose_session_didnt_open_tries_again() {
     let db_path = temp.path().join("factory.db");
     let repo_dir = temp.path().join("open-timeout-step");
     write_held_workflow(&repo_dir, "review-it", false, None);
+    std::fs::write(
+        repo_dir.join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"slow":{"command":"sleep"},"ok":{"command":"sh"}}}"#,
+    )
+    .unwrap();
     let mut app = start_with_claude(db_path);
     link_project(&mut app, "open-timeout-step", &repo_dir);
 
     start_run(&mut app, "review-it");
     app.wait_for_within("id:wf-open-try-again", WAIT).unwrap();
-    assert!(app.screen().shows(
-        "Claude didn't open the session within 60 s, and no MCP server was still starting. Try again, or stop the run."
-    ));
+    assert!(
+        app.screen()
+            .shows("Claude didn't open the session within 60 s. Try again, or stop the run.")
+    );
+    assert!(!app.screen().matches("id:wf-mcp-start-without").unwrap());
     press_until(
         &mut app,
         "id:wf-open-try-again",

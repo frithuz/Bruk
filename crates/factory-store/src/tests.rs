@@ -734,7 +734,7 @@ fn a_chats_mcp_banner_offers_to_start_without_a_server_its_agent_couldnt_start()
 }
 
 #[test]
-fn a_chat_held_up_by_servers_starting_offers_to_start_without_each_or_all_of_them() {
+fn a_chat_stopped_by_servers_that_failed_offers_to_start_without_each_or_all_of_them() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
     let mut s = AppState::from_database_result_with_path(
@@ -744,10 +744,10 @@ fn a_chat_held_up_by_servers_starting_offers_to_start_without_each_or_all_of_the
         Arc::new(MemoryStore::new()),
         Vec::new(),
     );
-    let stalled = |server: &str, other: &str| factory_config::mcp::McpProblem {
+    let failed = |server: &str| factory_config::mcp::McpProblem {
         server: Some(server.to_owned()),
         origin: None,
-        reason: factory_config::mcp::stalled_start_reason(&[other.to_owned()], Some(60)),
+        reason: factory_config::mcp::start_failure_reason(Some("exited with 1")),
         fix: factory_config::mcp::McpFix::None,
         blocking: true,
     };
@@ -763,12 +763,12 @@ fn a_chat_held_up_by_servers_starting_offers_to_start_without_each_or_all_of_the
     );
     chat.push_user_message("Look it up", 1);
     chat.apply_event(&ChatEvent::TurnStarted, 1);
-    chat.apply_event(&ChatEvent::McpServerFailed(stalled("slow", "stuck")), 1);
-    chat.apply_event(&ChatEvent::McpServerFailed(stalled("stuck", "slow")), 1);
+    chat.apply_event(&ChatEvent::McpServerFailed(failed("slow")), 1);
+    chat.apply_event(&ChatEvent::McpServerFailed(failed("stuck")), 1);
     chat.apply_event(
         &ChatEvent::TurnFinished {
             status: ChatSessionStatus::Failed,
-            error: Some("held up".to_owned()),
+            error: Some("needs them".to_owned()),
         },
         1,
     );

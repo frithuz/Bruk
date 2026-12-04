@@ -39,7 +39,7 @@ allows: only those its `mcp:` list names when it names any, and not those its to
 (a server the list names counts as allowed, though a deny rule still keeps it out, and the chat
 says so). A Read-only chat gets only the servers its agent's `mcp:` list names, and none without
 one. See [MCP servers](../agents/mcp-servers.md), which also says what a chat shows when a server
-fails.
+fails: the agent reports it once the session is open, usually as the reply starts.
 
 The [subagents](../agents/subagents.md) the chat's agent declares don't enter its context: it gets
 a tool to start each, described by the subagent's `description`, and hands them work. Each runs in
@@ -69,7 +69,10 @@ says nothing until it ends doesn't stop the reply, though one that hangs does. W
 subagents do counts as its own, but its agent's waits for them don't: a reply whose agent only
 waits for subagents that have gone quiet is stopped too, and the notice names them.
 What the reply used still counts, and your next message
-carries on the same conversation. A chat whose agent's module isn't loaded fails, naming the agent.
+carries on the same conversation. A message whose session its agent doesn't open within a minute
+fails ("Claude didn't open the session within 60 s.") with **Try Again**, which sends it again;
+that's never put down to an MCP server, since no agent waits for its servers before it opens a
+session. A chat whose agent's module isn't loaded fails, naming the agent.
 A chat from before agents ran through their modules starts a new conversation with its next
 message, and says so: a module can't reopen a session its agent's CLI started. So does every
 message to an agent whose module can't reopen conversations.

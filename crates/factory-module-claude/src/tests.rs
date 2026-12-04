@@ -323,20 +323,20 @@ fn the_mcp_timeout_from_the_settings_page_reaches_the_adapter() {
 }
 
 #[test]
-fn opening_a_session_waits_out_the_mcp_start_timeout() {
+fn opening_a_session_gets_the_usual_minute_whatever_the_mcp_start_timeout() {
     let f = Fixture::new();
-    // Claude's 5 s default fits in the minute any open gets.
     assert_eq!(
-        ClaudeAgent::client_options(&f.ctx()).open_timeout(),
+        ClaudeAgent::client_options(&f.ctx()).request_timeout,
         Duration::from_secs(60)
     );
-    // Allowed the page's longest, 300 s for each server, an open gets 330 s.
+    // Claude connects its MCP servers after it answers, so the page's longest, 300 s for each
+    // server, doesn't make an open wait longer.
     f.host
         .settings()
         .set_value(SettingsScope::Global, "mcp_timeout_ms", 300_000);
     assert_eq!(
-        ClaudeAgent::client_options(&f.ctx()).open_timeout(),
-        Duration::from_secs(330)
+        ClaudeAgent::client_options(&f.ctx()).request_timeout,
+        Duration::from_secs(60)
     );
 }
 

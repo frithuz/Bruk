@@ -215,7 +215,6 @@ struct Config {
     notice_mcp_server: Option<String>,
     hanging_mcp_server: Option<String>,
     ready_mcp_servers: Vec<String>,
-    open_delay: Option<Duration>,
     open_error: Option<(i32, String, Option<Value>)>,
     stderr_on_open: Vec<String>,
     hang_opens: bool,
@@ -339,7 +338,6 @@ impl FakeAcpAgent {
                     notice_mcp_server: None,
                     hanging_mcp_server: None,
                     ready_mcp_servers: Vec::new(),
-                    open_delay: None,
                     open_error: None,
                     stderr_on_open: Vec::new(),
                     hang_opens: false,
@@ -448,27 +446,20 @@ impl FakeAcpAgent {
     }
 
     /// `session/new`, `session/load` and `session/resume` never answer when the session asks for
-    /// this MCP server, as an agent waiting for a server that hangs while it starts.
+    /// this MCP server: an open that takes too long while a server hangs. No real agent waits for
+    /// its servers before it answers, but this shows the host doesn't put a slow open down to one.
     #[must_use]
     pub fn with_hanging_mcp_server(self, name: impl Into<String>) -> Self {
         self.configure(|config| config.hanging_mcp_server = Some(name.into()))
     }
 
     /// `session/new`, `session/load` and `session/resume` report that this MCP server connected,
-    /// when the session asks for it: a notice shaped like Claude's MCP status notices
-    /// (`_meta.claudeCode` with `kind: "mcpServerStatus"` and `status: "connected"`). Call it once
-    /// for each server.
+    /// when the session asks for it: a notice titled `MCP server "<name>" connected`, with no
+    /// `_meta`, as Claude's MCP notices have none. Call it once for each server.
     #[must_use]
     pub fn with_ready_mcp_server(self, name: impl Into<String>) -> Self {
         let name = name.into();
         self.configure(|config| config.ready_mcp_servers.push(name))
-    }
-
-    /// `session/new`, `session/load` and `session/resume` answer only after `delay`, as an agent
-    /// that waits for its MCP servers to start before it answers.
-    #[must_use]
-    pub fn with_slow_open(self, delay: Duration) -> Self {
-        self.configure(|config| config.open_delay = Some(delay))
     }
 
     #[must_use]
@@ -1408,24 +1399,7 @@ impl Proc {
             return;
         }
         self.start_mcp_servers(config, &session_id, params);
-        self.answer_open(
-            config,
-            id,
-            Self::session_answer(config, Some(&session_id), &record),
-        );
-    }
-
-    /// Answers an open, after [`FakeAcpAgent::with_slow_open`]'s delay when there is one.
-    fn answer_open(&self, config: &Config, id: &Value, answer: Value) {
-        let Some(delay) = config.open_delay else {
-            return self.respond(id, answer);
-        };
-        let out = self.out.clone();
-        let id = id.clone();
-        thread::spawn(move || {
-            thread::sleep(delay);
-            out.json(&json!({ "jsonrpc": "2.0", "id": id, "result": answer }));
-        });
+        self.respond(id, Self::session_answer(config, Some(&session_id), &record));
     }
 
     /// Starts the session's stdio MCP servers, when the agent is set to
@@ -1458,9 +1432,6 @@ impl Proc {
                 json!({
                     "sessionUpdate": "notice", "severity": "info",
                     "title": format!("MCP server \"{name}\" connected"),
-                    "_meta": { "claudeCode": {
-                        "kind": "mcpServerStatus", "server": name, "status": "connected",
-                    } },
                 }),
             );
         }
@@ -1534,7 +1505,7 @@ impl Proc {
                 );
             }
         }
-        self.answer_open(config, id, Self::session_answer(config, None, &record));
+        self.respond(id, Self::session_answer(config, None, &record));
     }
 
     fn set_option(&self, config: &Config, id: &Value, params: &Value) {

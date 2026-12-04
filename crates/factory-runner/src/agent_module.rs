@@ -53,7 +53,7 @@ use std::{
 
 use factory_config::mcp::{
     McpFailureTracker, McpProblem, McpRuntimeFailure, ResolvedMcpSet, runtime_problem,
-    stalled_start_reason, start_failure_reason,
+    start_failure_reason,
 };
 use factory_module_api::{
     AgentProviderId, CancelToken,
@@ -554,10 +554,6 @@ struct StepTranscript<'a> {
     mcp_failures: McpFailureTracker,
     /// Servers the step needs that the agent couldn't start.
     mcp_blocking: Vec<McpProblem>,
-    /// The servers the agent was still starting when the step's session last gave up opening,
-    /// and how long it was given, rather than ones it reported failed.
-    mcp_stalled: Vec<String>,
-    open_timeout_secs: Option<u64>,
     /// The step timeout after which the host cancelled the step's last turn, because its agent
     /// and subagents sent nothing for that long (BRUK-116).
     went_quiet: Option<Duration>,
@@ -1144,40 +1140,18 @@ fn run_session(
         Ok(session) => Arc::new(session),
         Err(err) => {
             close_children(transcript);
-            match &err {
-                HostError::Agent(AgentError::McpServerFailed {
-                    server_name,
-                    message,
-                    blocks_session,
-                }) => transcript.mcp_failure(
+            if let HostError::Agent(AgentError::McpServerFailed {
+                server_name,
+                message,
+                blocks_session,
+            }) = &err
+            {
+                transcript.mcp_failure(
                     cursor,
                     server_name.clone(),
                     start_failure_reason(Some(message)),
                     *blocks_session,
-                ),
-                // The session didn't open while these were starting: one alone is what held it
-                // up, and any of several may be, so the step can start again without each.
-                HostError::Agent(AgentError::McpServersStalled {
-                    server_names,
-                    after_secs,
-                }) => {
-                    for server in server_names {
-                        let others: Vec<String> = server_names
-                            .iter()
-                            .filter(|other| *other != server)
-                            .cloned()
-                            .collect();
-                        transcript.mcp_failure(
-                            cursor,
-                            server.clone(),
-                            stalled_start_reason(&others, *after_secs),
-                            true,
-                        );
-                    }
-                    transcript.mcp_stalled.clone_from(server_names);
-                    transcript.open_timeout_secs = *after_secs;
-                }
-                _ => {}
+                );
             }
             transcript.finish(cursor, false);
             return SessionEnd::NotOpened(err);
@@ -1385,12 +1359,6 @@ fn wait_to_start_without(
     if servers.is_empty() {
         return false;
     }
-    let stalled: Vec<String> = servers
-        .iter()
-        .filter(|server| transcript.mcp_stalled.contains(server))
-        .cloned()
-        .collect();
-    let open_timeout_secs = transcript.open_timeout_secs.filter(|_| !stalled.is_empty());
     let gate_id = format!("mcp-{}-{step_index}-{waits}", cursor.request.run_id);
     // Open the gate before announcing it: listeners may resolve it as soon as they hear of it.
     cursor.control.open_gate(&gate_id);
@@ -1400,8 +1368,6 @@ fn wait_to_start_without(
         step_title: transcript.step_name.to_owned(),
         provider: transcript.provider.clone(),
         servers: servers.clone(),
-        stalled,
-        open_timeout_secs,
     });
     // As at an approval gate, no decrypted secret waits in memory for the user; the step's
     // environment is resolved again if it starts again.
@@ -1430,8 +1396,6 @@ fn wait_to_start_without(
     }
     transcript.mcp.leave_out(&left_out);
     transcript.mcp_blocking.clear();
-    transcript.mcp_stalled.clear();
-    transcript.open_timeout_secs = None;
     let _ = cursor.tx.send(RunnerEvent::StepResumed { step_index });
     let names = left_out
         .iter()
@@ -1449,9 +1413,9 @@ fn wait_to_start_without(
     true
 }
 
-/// The step's session didn't open in time though every MCP server had reported, so the step
-/// waits for the user: Try Again resolves the gate with `Approve` and the step opens a new
-/// session (`true`). Anything else leaves the step to fail, and Stop ends the run.
+/// The step's session didn't open in time, whatever its MCP servers were doing, so the step waits
+/// for the user: Try Again resolves the gate with `Approve` and the step opens a new session
+/// (`true`). Anything else leaves the step to fail, and Stop ends the run.
 fn wait_to_try_again(
     cursor: &mut ExecutionCursor<'_>,
     transcript: &mut StepTranscript<'_>,
@@ -1586,8 +1550,6 @@ pub(crate) fn execute_module_step(
         tools: Vec::new(),
         mcp_failures: McpFailureTracker::default(),
         mcp_blocking: Vec::new(),
-        mcp_stalled: Vec::new(),
-        open_timeout_secs: None,
         went_quiet: None,
         quiet_subagents: Vec::new(),
         child_signed_out: None,
@@ -1658,7 +1620,8 @@ pub(crate) fn execute_module_step(
         if cursor.control.is_stopped() {
             break end;
         }
-        // A session that didn't open in time, with no MCP server to blame, can be tried again.
+        // A session that didn't open in time can be tried again, unless the agent reported that a
+        // server the step needs failed meanwhile: then the step can start again without it.
         let open_timeout = match &end {
             SessionEnd::NotOpened(HostError::Agent(AgentError::Timeout { after_secs }))
                 if transcript.mcp_blocking.is_empty() =>

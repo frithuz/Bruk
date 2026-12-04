@@ -100,8 +100,8 @@ tool it is, so Bruk holds it to the agent's tool lists the same way as Claude (s
 [MCP servers](mcp-servers.md)). In full access it doesn't ask, so rules about some of a server's
 tools don't hold it there.
 
-An MCP server that fails to start fails the whole turn, naming the server, so Bruk offers to start
-without it.
+Antigravity starts the session's MCP servers at its first turn, not when the session opens. One
+that fails to start fails the whole turn, naming the server, so Bruk offers to start without it.
 
 ## Cost
 

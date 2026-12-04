@@ -137,17 +137,19 @@ impl AcpAdapter for ClaudeAdapter {
     }
 }
 
-/// Claude's reports about the session's MCP servers. A client that takes `session.notices` (Bruk)
-/// gets a `notice` (`MCP server "x" failed to start`), which the client turns into the failed
-/// server's status itself. One that doesn't gets the report in the reply: a quoted
-/// `agent_message_chunk` with `_meta.claudeCode.kind: "mcpServerStatus"`, which older adapters may
-/// still send, and which becomes the server's status instead of part of the reply. Either may name
-/// the servers in `_meta.claudeCode` (`server`, or `servers` for several) with their `status`.
+/// Claude's reports about the session's MCP servers. `claude-agent-acp` 0.114.0 connects them in
+/// the background after it answers `session/new`, and reports only those that failed or need
+/// signing in, on the first turn that starts once it knows. A client that takes
+/// `session.notices` (Bruk) gets a `notice` with no `_meta`, only a title and a description:
+/// `MCP server "x" failed to start`, or `2 MCP servers failed to start` with the servers named in
+/// the description, which the client turns into the failed servers' statuses itself. One that
+/// doesn't gets the report in the reply: a quoted `agent_message_chunk` with
+/// `_meta.claudeCode.kind: "mcpServerStatus"`, naming the servers (`server`, or `servers` for
+/// several) with their `status`, which becomes the servers' status instead of part of the reply.
 ///
-/// A server reported `connected` is ready, so a session that doesn't open in time names only the
-/// servers still starting. `claude-agent-acp` 0.114.0 reports only the servers that failed or need
-/// signing in; this takes the others as they come, should Claude report them, in `_meta` or as a
-/// notice titled `MCP server "x" connected`.
+/// A server reported `connected` is ready, which clears the last error Bruk shows for it. Claude
+/// doesn't report those today; this takes them as they come, should it start to, in `_meta` or as
+/// a notice titled `MCP server "x" connected`.
 struct McpStatus {
     servers: Vec<String>,
 }

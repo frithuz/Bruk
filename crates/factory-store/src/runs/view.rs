@@ -542,17 +542,11 @@ pub struct RunStartGate {
 /// Why a step waits for the user before its session opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartGateReason {
-    /// Its agent couldn't start MCP servers the step needs, by name: the step can start again
-    /// without each, or without all of them. `stalled` are those the agent was still starting
-    /// when the session gave up opening after `open_timeout_secs` (one alone is what held it up,
-    /// and any of several may be), rather than ones it reported failed.
-    McpServers {
-        servers: Vec<String>,
-        stalled: Vec<String>,
-        open_timeout_secs: Option<u64>,
-    },
-    /// Its session didn't open within `after_secs`, though every MCP server had reported: the
-    /// step can try again.
+    /// Its agent reported that it couldn't start MCP servers the step needs, by name: the step can
+    /// start again without each, or without all of them.
+    McpServers { servers: Vec<String> },
+    /// Its session didn't open within `after_secs`, whatever its MCP servers were doing: the step
+    /// can try again.
     OpenTimedOut { after_secs: Option<u64> },
 }
 

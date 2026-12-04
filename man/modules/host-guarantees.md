@@ -120,17 +120,16 @@ one too). When the step's agent declares subagents, each runs in a child session
 same agent, never in a wider mode than the step's, and Stop ends them before the step's own turn.
 Report a server that fails to start with `McpServerStatus` (or `AgentError::McpServerFailed`): a
 server the step names, or one with `blocks_session`, stops the step's turn (or keeps it from being
-prompted), as do the servers of an `AgentError::McpServersStalled`, and the step waits for the user,
-who can start it again in a new session without that server (Start Without It), or, when there are
-several, without one of them (Start Without '…', a button for each) or all of them (Start Without
-All of Them), or stop the run (Stop Run). A session that timed out while opening
-(`AgentError::Timeout`) with no server to blame waits for the user to try again (Try Again). A step
-whose turn the host cancelled for going quiet shows as timed out and holds its run at that step, to
-run it again in a new session (Retry Step) or stop. A step whose session or turn fails with
-`AgentError::AuthRequired` shows as needing sign-in and holds its run at that step the same way, and
-Bruk checks the agent again at once; so does a step one of whose subagents' sessions or turns fails
-with it, which also stops the step's other subagents and its own turn. The tokens of every session
-the step opened count toward it.
+prompted), and the step waits for the user, who can start it again in a new session without that
+server (Start Without It), or, when there are several, without one of them (Start Without '…', a
+button for each) or all of them (Start Without All of Them), or stop the run (Stop Run). A session
+that timed out while opening (`AgentError::Timeout`), whatever its MCP servers were doing, waits
+for the user to try again (Try Again). A step whose turn the host cancelled for going quiet shows
+as timed out and holds its run at that step, to run it again in a new session (Retry Step) or stop.
+A step whose session or turn fails with `AgentError::AuthRequired` shows as needing sign-in and
+holds its run at that step the same way, and Bruk checks the agent again at once; so does a step
+one of whose subagents' sessions or turns fails with it, which also stops the step's other
+subagents and its own turn. The tokens of every session the step opened count toward it.
 
 Chats work the same way, one session per message: a new session for a chat's first message, and
 after that the chat's own session reopened with `resume_session_id` and `replay_history: false`, so
@@ -151,8 +150,9 @@ within the turn that started it. An MCP server that stops a chat's turn fails it
 offering Start Without It, which leaves the server out of that chat's later sessions and sends the
 message again, and Start Without All of Them when several stopped it; one that failed without
 stopping the reply gets Leave It Out, which only leaves it out of later sessions. A turn whose
-session timed out while opening, with no server to blame, fails with Try Again, which sends the
-message again. A turn the host cancelled for going quiet fails saying how long the agent sent
-nothing, naming the subagents it was waiting for when they had gone quiet too. A turn whose session or turn fails with `AgentError::AuthRequired`, or one of whose subagents'
-sessions or turns does (which also stops its other subagents and the turn), fails and freezes the
-chat as needing sign-in, and Bruk checks the agent again at once.
+session timed out while opening fails with Try Again, which sends the message again. A turn the
+host cancelled for going quiet fails saying how long the agent sent nothing, naming the subagents
+it was waiting for when they had gone quiet too. A turn whose session or turn fails with
+`AgentError::AuthRequired`, or one of whose subagents' sessions or turns does (which also stops its
+other subagents and the turn), fails and freezes the chat as needing sign-in, and Bruk checks the
+agent again at once.

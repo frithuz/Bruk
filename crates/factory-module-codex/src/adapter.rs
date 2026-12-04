@@ -94,8 +94,10 @@ impl AcpAdapter for CodexAdapter {
     }
 }
 
-/// Codex reports a failed MCP startup as a synthetic tool call. Remember the id
-/// so a later update without a title stays out of the transcript as well.
+/// Codex reports an MCP server that failed to start, once the session is open, as a failed tool
+/// call titled `mcp__<server>__startup`, which becomes the server's failed status rather than a
+/// tool call. Remember the id so a later update without a title stays out of the transcript as
+/// well.
 #[derive(Default)]
 struct StartupReports {
     calls: HashMap<String, String>,

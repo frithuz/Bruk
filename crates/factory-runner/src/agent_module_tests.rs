@@ -1262,7 +1262,7 @@ fn a_session_a_server_keeps_from_starting_waits_then_starts_without_it() {
 }
 
 #[test]
-fn a_session_that_doesnt_open_while_servers_start_waits_then_starts_without_them() {
+fn a_step_whose_servers_fail_starts_again_without_the_one_chosen() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     init_repo(&repo);
@@ -1272,32 +1272,38 @@ fn a_session_that_doesnt_open_while_servers_start_waits_then_starts_without_them
         r#"{"mcpServers":{"slow":{"command":"sleep"},"stuck":{"command":"cat"},"ok":{"command":"sh"}}}"#,
     )
     .unwrap();
+    // As Claude does on the first turn after the session opened: it reports `slow` and `stuck`,
+    // which the step needs, as failed.
     let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
+        if lock(&turn.rec.prompts).len() == 1 {
+            for server in ["slow", "stuck"] {
+                turn.send(AgentEvent::McpServerStatus {
+                    server_name: server.into(),
+                    state: McpServerState::Failed,
+                    message: Some("exited with 1".into()),
+                });
+            }
+            turn.wait_for_stop(Duration::from_secs(10));
+            return Ok(PromptOutcome::new(StopReason::Cancelled));
+        }
         turn.send(AgentEvent::message("Worked."));
         Ok(PromptOutcome::new(StopReason::EndTurn))
     });
-    // The agent never answered the open while it started `slow` and `stuck`, and said nothing
-    // about either, so either could be holding it up.
-    let check: Arc<OpenCheck> = Arc::new(|request: &SessionStartRequest| {
-        request
-            .mcp_servers
-            .iter()
-            .any(|server| server.name == "slow")
-            .then(|| AgentError::McpServersStalled {
-                server_names: vec!["slow".into(), "stuck".into()],
-                after_secs: Some(60),
-            })
-    });
-    let (host, rec) = fake_host_opening(temp.path(), caps(), script, Some(check));
+    let (host, rec) = fake_host(temp.path(), caps(), script);
     let req = module_request(
         &repo,
-        vec![agent_step("work", None, "Go", &[])],
+        vec![agent_step("work", None, "Go", &["slow", "stuck", "ok"])],
         temp.path().join("rt"),
         modules(&host),
     );
     let events = run_with(req, |control, event| {
         if let RunnerEvent::McpServersBlocked { gate_id, .. } = event {
-            assert!(control.resolve_gate(gate_id, GateDecision::Approve { note: None }));
+            assert!(control.resolve_gate(
+                gate_id,
+                GateDecision::StartWithout {
+                    servers: vec!["slow".to_owned()]
+                }
+            ));
         }
     });
 
@@ -1305,133 +1311,36 @@ fn a_session_that_doesnt_open_while_servers_start_waits_then_starts_without_them
         blocked(&events),
         [(0, vec!["slow".to_owned(), "stuck".to_owned()])]
     );
-    let problems = mcp_problems(&events);
-    assert_eq!(problems.len(), 2, "{problems:?}");
-    assert!(
-        problems.iter().all(|problem| problem.blocking),
-        "{problems:?}"
-    );
-    assert_eq!(
-        problems[0].title(),
-        "MCP server 'slow' (.agents/mcp_config.json) may be holding up the session's start: it and 'stuck' were still starting when the session gave up opening after 60 s"
-    );
-    assert_eq!(
-        problems[1].reason,
-        "may be holding up the session's start: it and 'slow' were still starting when the session gave up opening after 60 s"
-    );
     let starts = lock(&rec.starts).clone();
     assert_eq!(starts.len(), 2);
-    assert_eq!(server_names(&starts[1]), ["ok"]);
+    assert_eq!(server_names(&starts[1]), ["ok", "stuck"]);
+    assert!(
+        notices(&events, 0)
+            .iter()
+            .any(|notice| notice == "Starting the step again without MCP server 'slow'."),
+        "{:?}",
+        notices(&events, 0)
+    );
     assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
 }
 
-/// The gates a run's steps waited at for MCP servers: the servers, those still starting, and how
-/// long the session was given to open.
-fn blocked_gates(events: &[RunnerEvent]) -> Vec<(Vec<String>, Vec<String>, Option<u64>)> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            RunnerEvent::McpServersBlocked {
-                servers,
-                stalled,
-                open_timeout_secs,
-                ..
-            } => Some((servers.clone(), stalled.clone(), *open_timeout_secs)),
-            _ => None,
-        })
-        .collect()
-}
-
 #[test]
-fn a_step_held_up_by_servers_starting_starts_again_without_each_one_chosen() {
+fn a_session_that_doesnt_open_in_time_offers_to_try_again_whatever_its_servers_are_doing() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     init_repo(&repo);
     fs::create_dir_all(repo.join(".agents")).unwrap();
     fs::write(
         repo.join(".agents/mcp_config.json"),
-        r#"{"mcpServers":{"slow":{"command":"sleep"},"stuck":{"command":"cat"},"ok":{"command":"sh"}}}"#,
+        r#"{"mcpServers":{"slow":{"command":"sleep"},"ok":{"command":"sh"}}}"#,
     )
     .unwrap();
     let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
         turn.send(AgentEvent::message("Worked."));
         Ok(PromptOutcome::new(StopReason::EndTurn))
     });
-    // `ok` reports in, `slow` and `stuck` don't, and it's `stuck` that holds the open up.
-    let check: Arc<OpenCheck> = Arc::new(|request: &SessionStartRequest| {
-        let names = server_names(request);
-        let stalled: Vec<String> = ["slow", "stuck"]
-            .into_iter()
-            .filter(|name| names.iter().any(|named| named == name))
-            .map(str::to_owned)
-            .collect();
-        names
-            .iter()
-            .any(|name| name == "stuck")
-            .then_some(AgentError::McpServersStalled {
-                server_names: stalled,
-                after_secs: Some(330),
-            })
-    });
-    let (host, rec) = fake_host_opening(temp.path(), caps(), script, Some(check));
-    let req = module_request(
-        &repo,
-        vec![agent_step("work", None, "Go", &[])],
-        temp.path().join("rt"),
-        modules(&host),
-    );
-    let mut gates = 0;
-    let events = run_with(req, |control, event| {
-        if let RunnerEvent::McpServersBlocked { gate_id, .. } = event {
-            gates += 1;
-            // Without `slow` first, which wasn't it; then without `stuck`, which was.
-            let server = if gates == 1 { "slow" } else { "stuck" };
-            assert!(control.resolve_gate(
-                gate_id,
-                GateDecision::StartWithout {
-                    servers: vec![server.to_owned()]
-                }
-            ));
-        }
-    });
-
-    let both = vec!["slow".to_owned(), "stuck".to_owned()];
-    let stuck = vec!["stuck".to_owned()];
-    assert_eq!(
-        blocked_gates(&events),
-        [
-            (both.clone(), both, Some(330)),
-            (stuck.clone(), stuck, Some(330)),
-        ]
-    );
-    let starts = lock(&rec.starts).clone();
-    assert_eq!(starts.len(), 3);
-    assert_eq!(server_names(&starts[1]), ["ok", "stuck"]);
-    assert_eq!(server_names(&starts[2]), ["ok"]);
-    let notices: Vec<String> = transcript(&events, 0)
-        .into_iter()
-        .filter_map(|entry| match entry {
-            StepTranscriptEntry::Notice { message } => Some(message),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        notices.contains(&"Starting the step again without MCP server 'slow'.".to_owned()),
-        "{notices:?}"
-    );
-    assert_eq!(run_finished(&events).0, RunExecutionState::Succeeded);
-}
-
-#[test]
-fn a_session_that_doesnt_open_with_every_server_reported_offers_to_try_again() {
-    let temp = tempfile::tempdir().unwrap();
-    let repo = temp.path().join("repo");
-    init_repo(&repo);
-    let script: Arc<Script> = Arc::new(|turn: &Turn<'_>| {
-        turn.send(AgentEvent::message("Worked."));
-        Ok(PromptOutcome::new(StopReason::EndTurn))
-    });
-    // The first open times out with nothing to blame; the next one opens.
+    // The first open times out, while the project's servers may still be starting: no agent
+    // waits for them before it answers, so none is blamed. The next one opens.
     let opens = Arc::new(AtomicU32::new(0));
     let check: Arc<OpenCheck> = Arc::new({
         let opens = Arc::clone(&opens);

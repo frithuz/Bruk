@@ -639,14 +639,9 @@ pub enum RunnerEvent {
         provider: AgentProviderId,
         /// The servers, by name.
         servers: Vec<String>,
-        /// Those of `servers` the agent was still starting when the session gave up opening
-        /// after `open_timeout_secs`, rather than ones it reported failed: one alone is what held
-        /// the session up, and any of several may be.
-        stalled: Vec<String>,
-        open_timeout_secs: Option<u64>,
     },
     /// The session of a step running through its module didn't open within `after_secs`,
-    /// though every MCP server it was given had reported, and the step waits for the user:
+    /// whatever its MCP servers were doing, and the step waits for the user:
     /// [`RunControlHandle::resolve_gate`] with `gate_id` and `GateDecision::Approve` ("Try Again")
     /// opens it again, anything else fails the step, and Stop ends the run.
     SessionOpenTimedOut {

@@ -938,8 +938,8 @@ fn output_tab_view(
 
 /// Under a step that waits for the user before its session opens: what happened, and what the
 /// step can do. When its agent couldn't start MCP servers the step needs, it can start again
-/// without each of them, or without all of them; when the session didn't open in time with no
-/// server to blame, it can try again. Either way the run can be stopped.
+/// without each of them, or without all of them; when the session didn't open in time, it can try
+/// again. Either way the run can be stopped.
 fn start_gate_card(gate: &store::RunStartGate) -> impl IntoElement {
     let agent = gate.provider.label();
     let quoted = |servers: &[String]| -> String {
@@ -955,41 +955,18 @@ fn start_gate_card(gate: &store::RunStartGate) -> impl IntoElement {
     };
     let mut actions = view().flex_row().flex_wrap().items_center().gap(px(8.0));
     let message = match &gate.why {
-        store::StartGateReason::McpServers {
-            servers,
-            stalled,
-            open_timeout_secs,
-        } => {
-            let failed: Vec<String> = servers
-                .iter()
-                .filter(|server| !stalled.contains(server))
-                .cloned()
-                .collect();
-            let mut parts = Vec::new();
-            match failed.len() {
-                0 => {}
-                1 => parts.push(format!(
+        store::StartGateReason::McpServers { servers } => {
+            let mut parts = vec![if servers.len() == 1 {
+                format!(
                     "{agent} couldn't start MCP server {}, which this step needs.",
-                    quoted(&failed)
-                )),
-                _ => parts.push(format!(
+                    quoted(servers)
+                )
+            } else {
+                format!(
                     "{agent} couldn't start MCP servers {}, which this step needs.",
-                    quoted(&failed)
-                )),
-            }
-            match stalled.len() {
-                0 => {}
-                1 => parts.push(format!(
-                    "{agent} didn't open the session{} while MCP server {} was starting, so it is what holds it up.",
-                    within(*open_timeout_secs),
-                    quoted(stalled)
-                )),
-                _ => parts.push(format!(
-                    "{agent} didn't open the session{} while MCP servers {} were starting. One of these may be holding it up.",
-                    within(*open_timeout_secs),
-                    quoted(stalled)
-                )),
-            }
+                    quoted(servers)
+                )
+            }];
             if servers.len() == 1 {
                 parts.push("Start the step again without it, or stop the run.".to_owned());
                 actions = actions.child(gate_button(
@@ -1029,7 +1006,7 @@ fn start_gate_card(gate: &store::RunStartGate) -> impl IntoElement {
                 store::try_run_step_again,
             ));
             format!(
-                "{agent} didn't open the session{}, and no MCP server was still starting. Try again, or stop the run.",
+                "{agent} didn't open the session{}. Try again, or stop the run.",
                 within(*after_secs)
             )
         }

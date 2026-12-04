@@ -93,6 +93,9 @@ several calls to one server are waiting, Codex asks without naming the tool, and
 call only when the tool lists allow every tool of that server. In full access Codex doesn't ask, so
 rules about some of a server's tools don't hold it there (see [MCP servers](mcp-servers.md)).
 
+Codex starts the session's MCP servers once the session is open, giving each 30 seconds, and
+reports one that doesn't start as failed (see [MCP servers](mcp-servers.md)).
+
 Codex can't reach SSE servers. Bruk reports such a server before the session starts and leaves only
 that server out.
 

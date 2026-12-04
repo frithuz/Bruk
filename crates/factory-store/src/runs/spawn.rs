@@ -956,8 +956,6 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         step_index,
                         provider,
                         servers,
-                        stalled,
-                        open_timeout_secs,
                         ..
                     } => Some(RunStartGate {
                         gate_id: gate_id.clone(),
@@ -965,8 +963,6 @@ fn launch_run(launch: RunLaunch, open_run_view: bool) -> (String, u32) {
                         provider: provider.clone(),
                         why: StartGateReason::McpServers {
                             servers: servers.clone(),
-                            stalled: stalled.clone(),
-                            open_timeout_secs: *open_timeout_secs,
                         },
                     }),
                     RunnerEvent::SessionOpenTimedOut {

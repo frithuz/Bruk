@@ -159,8 +159,8 @@ pub enum ChatEntry {
         text: String,
         #[serde(default)]
         tone: ChatNoticeTone,
-        /// The turn failed because its agent didn't open the session in time, though every MCP
-        /// server had reported, so the chat can send the message again (Try Again).
+        /// The turn failed because its agent didn't open the session in time, so the chat can send
+        /// the message again (Try Again).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         try_again: bool,
     },
@@ -1288,8 +1288,8 @@ pub enum ChatEvent {
     McpServerFailed(McpProblem),
     /// MCP servers that started for this turn, so earlier notifications about them can clear.
     McpServersReady(Vec<(String, McpOrigin)>),
-    /// The agent didn't open the turn's session in time, though every MCP server it was given had
-    /// reported: an error after which the chat can send the message again (Try Again).
+    /// The agent didn't open the turn's session in time, whatever its MCP servers were doing: an
+    /// error after which the chat can send the message again (Try Again).
     OpenTimedOut {
         text: String,
     },

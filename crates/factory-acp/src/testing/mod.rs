@@ -14,10 +14,9 @@
 //! with a [`FakeTurn`] to stream updates, ask for permission, switch modes by itself, wait for
 //! Stop or for steering, and end the turn with usage, with an error, or with a cost reported only
 //! after the answer. Opening a session can fail over an MCP server it asks for, report that the
-//! server failed to start or that others connected, never answer while it waits for the server,
-//! or answer only after a delay. A terminal sign-in
-//! command can be faked too ([`TerminalLogin`]). A test can also have it refuse to change an
-//! option from then on, or send a session update between turns. It can also start the stdio MCP
+//! server failed to start or that others connected, or never answer while a server hangs. A
+//! terminal sign-in command can be faked too ([`TerminalLogin`]). A test can also have it refuse
+//! to change an option from then on, or send a session update between turns. It can also start the stdio MCP
 //! servers a session is given, from ACP `mcpServers` or Codex's `CODEX_CONFIG`, as real processes,
 //! and call their tools during a turn ([`FakeAcpAgent::starting_mcp_servers`],
 //! [`FakeTurn::mcp_server`]).
