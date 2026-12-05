@@ -69,7 +69,7 @@ pub(crate) fn builtin_commands(snapshot: &MenuSnapshot) -> Vec<BuiltinCommand> {
     ];
     let has_projects = snapshot.has_projects;
     if has_projects {
-        commands.extend([
+        commands.push(
             BuiltinCommand::new(
                 "work-queue",
                 "Go to Work Queue",
@@ -77,8 +77,14 @@ pub(crate) fn builtin_commands(snapshot: &MenuSnapshot) -> Vec<BuiltinCommand> {
             )
             .shortcut("mod+0")
             .keywords(&["issues"]),
-            BuiltinCommand::new("run-history", "Go to Run History", menu::open_run_history)
-                .shortcut("mod+y"),
+        );
+        if factory_flags::workspace_page() {
+            commands.push(
+                BuiltinCommand::new("run-history", "Go to Run History", menu::open_run_history)
+                    .shortcut("mod+y"),
+            );
+        }
+        commands.extend([
             BuiltinCommand::new("new-chat", "New Chat", menu::open_new_chat).shortcut("mod+t"),
             BuiltinCommand::new("new-workflow", "New Workflow", menu::open_new_workflow)
                 .shortcut("mod+n"),

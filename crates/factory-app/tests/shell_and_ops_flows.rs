@@ -184,8 +184,15 @@ fn registers_project_in_sqlite_and_reloads_on_restart() {
     let mut reopened = start_with_db(db_path);
     reopened.wait_for("billing-api").unwrap();
     reopened.press("billing-api >> nth=0").unwrap();
-    reopened.wait_for("/workspace/billing-api").unwrap();
-    assert!(reopened.screen().shows("Feature Implementation"));
+    // A project opens on its Work queue, or on its Workspace page in builds with that flag.
+    if Flag::WorkspacePage.enabled() {
+        reopened.wait_for("/workspace/billing-api").unwrap();
+        assert!(reopened.screen().shows("Feature Implementation"));
+    } else {
+        reopened
+            .wait_for("billing-api · No issue source connected")
+            .unwrap();
+    }
 }
 
 #[test]
@@ -300,7 +307,7 @@ fn preferences_window_manages_providers_tabs_and_persists_to_sqlite() {
 }
 
 #[test]
-fn application_menu_shortcuts_navigate_views_toggle_sidebar_and_control_runs() {
+fn application_menu_shortcuts_navigate_views_and_toggle_sidebar() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
 
@@ -333,46 +340,6 @@ fn application_menu_shortcuts_navigate_views_toggle_sidebar_and_control_runs() {
     // File › New Project… (⇧⌘N) opens project registration.
     app.press_key("mod+shift+n").unwrap();
     app.wait_for("Add a project").unwrap();
-
-    // Run › Run History (⌘Y) opens the project workspace.
-    app.press_key("mod+y").unwrap();
-    app.wait_for("Workflow runs").unwrap();
-
-    // Start the 4-step Feature Implementation workflow (ends with a Human Gate).
-    app.type_text(
-        "text:Describe work for the AI workflow to execute...",
-        "Ship menubar commands",
-    )
-    .unwrap();
-    app.press("role:button[Run Workflow]").unwrap();
-    app.wait_for("Run #1 · Queued (0/4)").unwrap();
-
-    // Advance 4 times to reach the WaitingForApproval gate.
-    app.press("role:button[Advance Step]").unwrap();
-    app.wait_for("Run #1 · Running (1/4)").unwrap();
-    app.press("role:button[Advance Step]").unwrap();
-    app.wait_for("Run #1 · Running (2/4)").unwrap();
-    app.press("role:button[Advance Step]").unwrap();
-    app.wait_for("Run #1 · Running (3/4)").unwrap();
-    app.press("role:button[Advance Step]").unwrap();
-    app.wait_for("Run #1 · Awaiting Approval (3/4)").unwrap();
-
-    // Run › Approve Step (⌘↩) approves the waiting human gate.
-    app.press_key("mod+enter").unwrap();
-    app.wait_for("Run #1 · Succeeded (4/4)").unwrap();
-
-    // Start a second run and cancel it via Run › Stop (⇧⌘.).
-    app.type_text(
-        "text:Describe work for the AI workflow to execute...",
-        "Cancelable run",
-    )
-    .unwrap();
-    app.press("role:button[Run Workflow]").unwrap();
-    app.wait_for("Run #2 · Queued (0/4)").unwrap();
-
-    app.press_key("mod+shift+.").unwrap();
-    app.wait_for("Cancelled run #2").unwrap();
-    assert!(app.screen().shows("Run #2 · Cancelled (0/4)"));
 }
 
 #[test]
@@ -410,7 +377,7 @@ fn machines_stay_unreachable_without_the_machines_build_flag() {
         assert!(!app.screen().matches("id:prefs-tab-machines").unwrap());
         app.press("id:prefs-tab-general").unwrap();
         app.wait_for("Default landing view").unwrap();
-        assert!(app.screen().shows("Workspace"));
+        assert!(app.screen().shows("Inbox"));
         assert!(!app.screen().shows("Machines"));
     }
 
@@ -459,6 +426,73 @@ fn run_pause_controls_stay_hidden_without_the_run_pause_build_flag() {
     assert!(app.screen().shows("Snooze Notifications for 1 Hour"));
     assert!(!app.screen().matches("id:menubar-pause-agents").unwrap());
     assert!(!app.screen().shows("Pause All Agents"));
+}
+
+#[test]
+fn projects_open_on_their_work_queue_without_the_workspace_page_build_flag() {
+    // Flags are fixed per build, so there is nothing to hide when the feature is compiled in.
+    if Flag::WorkspacePage.compiled_in() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+
+    {
+        // A Workspace landing view saved by a build with the flag opens on the Dashboard instead
+        // (`start_with_demo_db` waits for it).
+        let db_path = temp.path().join("demo.db");
+        let db = factory_core::ProjectDatabase::open(&db_path).unwrap();
+        let mut prefs = factory_core::AppPreferences::empty();
+        prefs.general.default_landing_view = factory_core::DefaultLandingView::Workspace;
+        db.save_preferences(&prefs).unwrap();
+        drop(db);
+        let mut app = start_with_demo_db(db_path);
+        assert!(!app.screen().shows("Run inspector"));
+
+        // A project opens on its Work queue, and no project has a Run history row.
+        app.press("id:sidebar-project-1").unwrap();
+        app.wait_for("api-gateway · GitHub Issues · acme/api-gateway")
+            .unwrap();
+        assert!(!app.screen().matches("id:sidebar-run-history-1").unwrap());
+        assert!(!app.screen().shows("Run history"));
+
+        // Run › Run History (⌘Y) is gone, and the command palette doesn't offer it.
+        let _ = app.press_key("mod+y");
+        app.idle(std::time::Duration::from_millis(200)).unwrap();
+        assert!(
+            app.screen()
+                .shows("api-gateway · GitHub Issues · acme/api-gateway")
+        );
+        assert!(!app.screen().shows("Run inspector"));
+        app.press_key("mod+k").unwrap();
+        app.wait_for("id:command-palette-input").unwrap();
+        app.type_text("id:command-palette-input", "go to").unwrap();
+        app.wait_for("Go to Work Queue").unwrap();
+        assert!(!app.screen().shows("Go to Run History"));
+        app.press_key("escape").unwrap();
+
+        // Preferences doesn't offer the Workspace as a landing view.
+        app.press_key("mod+,").unwrap();
+        app.wait_for("id:prefs-tab-general").unwrap();
+        app.press("id:prefs-tab-general").unwrap();
+        app.wait_for("Default landing view").unwrap();
+        assert!(app.screen().shows("Inbox"));
+        assert!(!app.screen().shows("Workspace"));
+    }
+
+    // Register Project opens a project's Work queue rather than its Workspace.
+    let mut app = start_with_db(temp.path().join("fresh.db"));
+    app.press("role:button[Register Project]").unwrap();
+    app.wait_for("Add a project").unwrap();
+    app.press("id:register-mode-link").unwrap();
+    app.type_text("text:Project name", "payments").unwrap();
+    app.type_text("text:Repository path", "/workspace/payments")
+        .unwrap();
+    app.press("role:button[Link Project]").unwrap();
+    app.wait_for("Registered project 'payments'").unwrap();
+    assert!(!app.screen().shows("Open Workspace"));
+    app.press("role:button[Open Work Queue]").unwrap();
+    app.wait_for("payments · No issue source connected")
+        .unwrap();
 }
 
 #[test]

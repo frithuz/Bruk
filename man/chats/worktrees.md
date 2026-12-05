@@ -28,9 +28,9 @@ commits and uncommitted edits asks you to commit first.
 
 ## Pruning merged worktrees
 
-**Prune Merged Worktrees** on the project page removes the worktree of every chat whose branch
-has merged into the project's default branch, deletes that branch, and archives those chats. A
-branch counts as merged
+**Prune Merged Worktrees**, the branch button beside **New chat** at the top of a git project's
+chat list, removes the worktree of every chat whose branch has merged into the project's default
+branch, deletes that branch, and archives those chats. A branch counts as merged
 when its commits are in the default branch's history (merge commit or fast-forward), were rebased
 onto it, or were squashed into one commit on it (checked against the local branch and
 `origin/<default branch>`, fetched first), or when `gh` reports a merged pull request from it at

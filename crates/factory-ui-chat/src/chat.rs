@@ -169,33 +169,43 @@ fn chat_list_panel(active_id: Memo<Option<String>>) -> impl IntoElement {
                     .text_color(palette::text_secondary()),
                 )
                 .child(
-                    button()
-                        .test_id("chat-new-btn")
-                        .accessibility_label("New chat")
-                        .on_press(store::start_new_chat)
+                    view()
                         .flex_row()
                         .items_center()
-                        .gap(px(5.0))
-                        .px(px(9.0))
-                        .py(px(4.5))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(palette::border_color())
-                        .bg(move || {
-                            if active_id.get().is_none() {
-                                palette::card_selected_bg()
-                            } else {
-                                palette::control_bg()
-                            }
-                        })
-                        .hover(|s| s.bg(palette::subtle_surface_bg()))
-                        .active(|s| s.opacity(0.8))
-                        .child(icons::plus(palette::text_secondary()))
+                        .gap(px(6.0))
+                        .child(when(
+                            store::can_prune_merged_worktrees,
+                            prune_worktrees_button,
+                        ))
                         .child(
-                            text("New chat")
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::text_primary()),
+                            button()
+                                .test_id("chat-new-btn")
+                                .accessibility_label("New chat")
+                                .on_press(store::start_new_chat)
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(9.0))
+                                .py(px(4.5))
+                                .rounded(px(7.0))
+                                .border_1()
+                                .border_color(palette::border_color())
+                                .bg(move || {
+                                    if active_id.get().is_none() {
+                                        palette::card_selected_bg()
+                                    } else {
+                                        palette::control_bg()
+                                    }
+                                })
+                                .hover(|s| s.bg(palette::subtle_surface_bg()))
+                                .active(|s| s.opacity(0.8))
+                                .child(icons::plus(palette::text_secondary()))
+                                .child(
+                                    text("New chat")
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette::text_primary()),
+                                ),
                         ),
                 ),
         )
@@ -226,6 +236,42 @@ fn chat_list_panel(active_id: Memo<Option<String>>) -> impl IntoElement {
                     )),
             ),
         )
+}
+
+/// Removes the worktrees of the project's chats whose branches merged, deletes those branches,
+/// and archives those chats (`store::prune_merged_worktrees`).
+fn prune_worktrees_button() -> impl IntoElement {
+    let tooltip = view()
+        .px(px(8.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .bg(palette::card_bg())
+        .border_1()
+        .border_color(palette::border_color())
+        .child(
+            text("Prune Merged Worktrees")
+                .text_size(px(11.5))
+                .text_color(palette::text_primary()),
+        );
+    view().tooltip(tooltip).child(
+        button()
+            .test_id("chat-prune-worktrees")
+            .accessibility_label("Prune Merged Worktrees")
+            .disabled(store::pruning_merged_worktrees)
+            .on_press(store::prune_merged_worktrees)
+            .w(px(26.0))
+            .h(px(26.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(palette::border_color())
+            .bg(palette::control_bg())
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(palette::subtle_surface_bg()))
+            .active(|s| s.opacity(0.8))
+            .disabled_style(|s| s.opacity(0.5))
+            .child(icons::git_branch(palette::text_secondary())),
+    )
 }
 
 /// The project's archived chats, folded away under their count; unfolded while one is open,

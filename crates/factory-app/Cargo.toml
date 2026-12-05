@@ -13,6 +13,7 @@ machines = ["factory-flags/machines"]
 pending-settings = ["factory-flags/pending-settings"]
 run-pause = ["factory-flags/run-pause"]
 workflow-overview-actions = ["factory-flags/workflow-overview-actions"]
+workspace-page = ["factory-flags/workspace-page"]
 unreleased = ["factory-flags/unreleased"]
 
 [dependencies]

@@ -14,7 +14,14 @@ machines = []
 pending-settings = []
 run-pause = []
 workflow-overview-actions = []
+workspace-page = []
 # Every flag that gates work not ready to ship; development builds turn this on.
-unreleased = ["machines", "pending-settings", "run-pause", "workflow-overview-actions"]
+unreleased = [
+    "machines",
+    "pending-settings",
+    "run-pause",
+    "workflow-overview-actions",
+    "workspace-page",
+]
 # Lets a test binary force flags at run time. Only ever enabled from dev-dependencies.
 test-override = []

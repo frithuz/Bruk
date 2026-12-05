@@ -1496,7 +1496,7 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                         })),
                 )
         })
-        .child({
+        .child(when(factory_flags::workspace_page, move || {
             let run_history_test_id = format!("sidebar-run-history-{id}");
             button()
                 .test_id(&run_history_test_id)
@@ -1536,7 +1536,7 @@ fn sidebar_project_children(id: ProjectId) -> impl IntoElement {
                             .text_color(palette::text_muted()),
                         ),
                 )
-        })
+        }))
 }
 
 // --- Content Router ---------------------------------------------------------------------

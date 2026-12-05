@@ -62,7 +62,9 @@ pub(crate) fn landing_to_active_view(landing: DefaultLandingView) -> ActiveView 
         DefaultLandingView::Machines if factory_flags::machines() => ActiveView::Machines,
         // A saved Machines landing view from a build that had the flag on.
         DefaultLandingView::Machines => ActiveView::Dashboard,
-        DefaultLandingView::Workspace => ActiveView::Workspace,
+        DefaultLandingView::Workspace if factory_flags::workspace_page() => ActiveView::Workspace,
+        // A saved Workspace landing view from a build that had the flag on.
+        DefaultLandingView::Workspace => ActiveView::Dashboard,
     }
 }
 
@@ -201,7 +203,12 @@ pub fn open_register_project() {
     });
 }
 
+/// Opens the Workspace page on the selected project, or the first one. Does nothing in builds
+/// without the `workspace-page` flag.
 pub fn open_workspace() {
+    if !factory_flags::workspace_page() {
+        return;
+    }
     batch(|| {
         core().update(|core| {
             shell().update(|shell| {
@@ -212,6 +219,16 @@ pub fn open_workspace() {
             })
         })
     });
+}
+
+/// Opens the selected project, or the first one: on the Workspace page in builds with the
+/// `workspace-page` flag, on its Work queue otherwise.
+pub fn open_selected_project() {
+    if factory_flags::workspace_page() {
+        open_workspace();
+    } else {
+        open_work_queue();
+    }
 }
 
 pub fn open_work_queue() {
@@ -284,7 +301,12 @@ pub fn open_project_workflow(project_id: ProjectId, workflow_name: &str) {
     crate::runs::hold::recheck_shown_held_run_agents();
 }
 
+/// Opens the Workspace page on project `project_id`. Does nothing in builds without the
+/// `workspace-page` flag.
 pub fn open_run_history_for_project(project_id: ProjectId) {
+    if !factory_flags::workspace_page() {
+        return;
+    }
     batch(|| {
         core().update(|core| {
             shell().update(|shell| {

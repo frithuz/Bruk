@@ -15,6 +15,7 @@ machines = ["factory-app/machines"]
 pending-settings = ["factory-app/pending-settings"]
 run-pause = ["factory-app/run-pause"]
 workflow-overview-actions = ["factory-app/workflow-overview-actions"]
+workspace-page = ["factory-app/workspace-page"]
 unreleased = ["factory-app/unreleased"]
 
 [dependencies]

@@ -2748,7 +2748,7 @@ fn deleting_a_chat_mid_reply_keeps_its_worktree_until_the_turn_ends_and_counts_w
 }
 
 #[test]
-fn project_page_prunes_merged_chat_worktrees_and_archives_their_chats() {
+fn chat_list_prunes_merged_chat_worktrees_and_archives_their_chats() {
     let fake = Fake::ready();
     // The agent commits a file named after its chat wherever it works.
     fake.script(|turn| {
@@ -2825,9 +2825,7 @@ fn project_page_prunes_merged_chat_worktrees_and_archives_their_chats() {
         ],
     );
 
-    app.press("id:sidebar-project-1").unwrap();
-    app.wait_for("Prune Merged Worktrees").unwrap();
-    app.press("id:workspace-prune-worktrees").unwrap();
+    app.press("id:chat-prune-worktrees").unwrap();
     app.wait_for(
         "Pruned 1 merged worktree and archived its chat: 'Add release notes'. Deleted 1 local branch and 1 remote branch. 1 branch not merged yet.",
     )
@@ -2913,8 +2911,7 @@ fn project_page_prunes_merged_chat_worktrees_and_archives_their_chats() {
             &open_worktree.branch,
         ],
     );
-    app.press("id:sidebar-project-1").unwrap();
-    app.press("id:workspace-prune-worktrees").unwrap();
+    app.press("id:chat-prune-worktrees").unwrap();
     app.wait_for(
         "Pruned 1 merged worktree and archived its chat: 'Draft the roadmap'. Deleted 1 local branch.",
     )
@@ -2973,9 +2970,7 @@ fn pruning_leaves_a_chat_worktree_on_another_branch_alone_and_says_why() {
     );
     git(&worktree.path, &["switch", "-q", "-c", "agent/elsewhere"]);
 
-    app.press("id:sidebar-project-1").unwrap();
-    app.wait_for("Prune Merged Worktrees").unwrap();
-    app.press("id:workspace-prune-worktrees").unwrap();
+    app.press("id:chat-prune-worktrees").unwrap();
     app.wait_for_within(
         &format!(
             "No merged chat worktrees to prune in prune-repo. Left 'Add release notes' and its \

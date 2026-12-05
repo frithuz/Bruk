@@ -9,46 +9,6 @@ use tempfile::TempDir;
 use common::*;
 
 #[test]
-fn opens_registered_project_and_runs_workflow_to_completion() {
-    let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("factory.db");
-
-    let mut app = start_with_db(db_path);
-
-    // Open project registration, save a project, then open its workspace.
-    app.press("role:button[Register Project]").unwrap();
-    app.wait_for("Add a project").unwrap();
-    app.press("id:register-mode-link").unwrap();
-
-    app.type_text("text:Project name", "payments").unwrap();
-    app.type_text("text:Repository path", "/workspace/payments")
-        .unwrap();
-    app.press("role:button[Link Project]").unwrap();
-    app.wait_for("Registered project 'payments'").unwrap();
-
-    app.press("role:button[Open Workspace]").unwrap();
-    app.wait_for("Run Workflow").unwrap();
-
-    // Select the 3-step Bug Triage & Fix workflow and run it through completion.
-    app.press("Bug Triage & Fix").unwrap();
-    app.type_text(
-        "text:Describe work for the AI workflow to execute...",
-        "Fix retry backoff jitter",
-    )
-    .unwrap();
-    app.press("role:button[Run Workflow]").unwrap();
-    app.wait_for("Started run #1").unwrap();
-    app.wait_for("Run #1 · Queued (0/3)").unwrap();
-
-    app.press("role:button[Advance Step]").unwrap();
-    app.wait_for("Run #1 · Running (1/3)").unwrap();
-    app.press("role:button[Advance Step]").unwrap();
-    app.wait_for("Run #1 · Running (2/3)").unwrap();
-    app.press("role:button[Advance Step]").unwrap();
-    app.wait_for("Run #1 · Succeeded (3/3)").unwrap();
-}
-
-#[test]
 fn work_queue_renders_reference_board_inspector_and_interactive_flows() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("factory.db");
@@ -190,7 +150,6 @@ fn workflow_run_page_renders_reference_release_prep_and_interactive_flows() {
     assert!(app.screen().shows("Search or run a command"));
     assert!(app.screen().shows("Edit Workflow"));
     assert!(!app.screen().shows("Deploy Watch"));
-    assert!(app.screen().shows("Run history"));
     assert!(
         app.screen()
             .shows("Codex running in worktree run-42 on release/2.8 · attempt 2 of 5")
