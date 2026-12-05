@@ -77,9 +77,10 @@ own checkout alike, and Bruk keeps it out of git. It adds the file to the reposi
 Antigravity writes it and why, and deletes it from your own checkout once the last Antigravity
 session using the folder has closed: a chat, a step and their subagents can share the folder, so
 one ending doesn't delete it while another still works there. A worktree keeps the file, hidden,
-until the worktree goes. In a folder without git, Bruk only deletes the file afterwards. If the
-repository tracks a file at exactly that path, Antigravity would overwrite it, so a step or chat turn
-there doesn't start, and says why: move or rename that file to use Antigravity there.
+until the worktree goes. In a folder without git, where only steps and chats that can write work
+(see [Sandbox](#sandbox)), Bruk only deletes the file afterwards. If the repository tracks a file
+at exactly that path, Antigravity would overwrite it, so a step or chat turn there doesn't start,
+and says why: move or rename that file to use Antigravity there.
 Antigravity's harness also writes `~/.gemini/antigravity/bin/`.
 
 ## Sandbox
@@ -100,8 +101,10 @@ copied, so the session doesn't see them. Whatever Antigravity writes or commits 
 nothing it does reaches your checkout or undoes what you or other sessions do there meanwhile, so
 there's nothing to check or put back, and the step or reply doesn't fail for writing. Paths into
 your folder in its prompt are given to it as the copy's, and what it shows and says names your
-folder's paths. The copy is a worktree, so in a repository with no commit yet, or a folder outside
-git, the step or message doesn't start, and says why.
+folder's paths. The copy is a worktree, so these sessions need a git repository with at least one
+commit: in a repository with no commit yet, or a folder outside git, a read-only step, chat message
+or subagent without a worktree of its own doesn't start, and says why. Steps and chats that can
+write work there.
 
 The copy goes when the session closes: at the end of the step or the chat's reply, when Bruk gives
 up on a subagent that won't stop, and when Bruk quits, which waits a few seconds at most for it. A

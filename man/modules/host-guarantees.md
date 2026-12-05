@@ -32,26 +32,40 @@ modules from outside Bruk:
 
   | Mode | Allowed | Asked about | Refused |
   |---|---|---|---|
-  | Read-only | reads, searches, fetches, other tools, the tools of the MCP servers the session started | — | edits, deletes, moves, commands, `network_host` requests, `escapes_sandbox` requests, a named tool of an MCP server the session didn't start |
-  | Workspace write | the above, edits inside the working directory, sandboxed commands, `network_host` requests for the project's trusted hosts | other `network_host` requests and `escapes_sandbox` requests, when the project says to ask | edits elsewhere (or that name no file), and those requests when it doesn't (the default) |
-  | Full access | everything | — | — |
+  | Read-only | reads, searches, fetches, other tools, the tools of the MCP servers the session started | — | edits, deletes, moves, commands, `network_host` requests, `escapes_sandbox` requests, the tools of MCP servers the session didn't start |
+  | Workspace write | the above, edits inside the working directory, sandboxed commands, `network_host` requests for the project's trusted hosts | other `network_host` requests, `escapes_sandbox` requests and edits in the agent's `protected_folders`, when the project says to ask | edits elsewhere (or that name no file), those requests and edits when it doesn't (the default), the tools of MCP servers the session didn't start |
+  | Full access | everything else | edits in the agent's `protected_folders`, when the project says to ask | those edits when it doesn't (the default), the tools of MCP servers the session didn't start |
 
   A question goes to the Inbox for a workflow step and into the chat for a chat turn, and
   `request_permission` blocks until someone answers it, its wait runs out (it's then refused), or
   the turn is stopped (it's then cancelled). People can only allow it once or deny it: Bruk never
   offers or picks the agent's "always" options, and doesn't ask about a request whose agent offers
   only those. Each question has an id of its own, and an answer for one that no longer waits is
-  ignored. A module's part is only to fill in `network_host`, `escapes_sandbox` and `tool_name`.
+  ignored. A module's part is only to fill in `network_host`, `escapes_sandbox`, `tool_name`,
+  `mcp_server` and `mcp_server_unknown`.
+
+  A request that names an MCP server (`mcp_server`) or an MCP tool (a `tool_name` of
+  `mcp__<server>__<tool>`) is an MCP call, whatever its `kind` (Codex asks about one with an
+  `execute` request): never an edit, a command or a sandbox escape, so neither the mode's rules for
+  those nor the network policy apply, and nobody is asked. In every mode it's allowed when the
+  session started its server and the tool lists allow the call, and refused otherwise. The lists
+  check it by its tool when it names one, and by its server when it names only that: allowed when
+  they allow every tool of the server, and refused when they allow only some of them. An edit,
+  delete or move inside one of the agent's `protected_folders` (Codex's `.codex`, `.agents` and
+  `.git`) isn't approved as one elsewhere in the working directory would be: in workspace write and
+  full access it's asked about when the project's setting for sandbox escapes says to ask, and
+  refused otherwise.
 
   Every mode refuses `ToolKind::SwitchMode`, an MCP call whose server the module couldn't tell
   (`mcp_server_unknown`), and whatever the tool lists rule out; the tools of an
   MCP server the agent's or step's `mcp:` list names count as allowed, so only a deny rule keeps
   them out. A call to a tool of Bruk's own MCP server (`bruk`), in a session Bruk serves it to, is
   allowed in every mode before any of this, and nobody is asked. Every command of an agent whose
-  module leaves `supports_command_sandbox` off counts as a sandbox escape. Each refusal shows in the
-  transcript as a `Warning` event. For agents with `refusal_cancels_turn`, a turn that a refusal
-  ended (rather than Stop) is followed by a prompt telling the agent to carry on without it, up to
-  three times before the step fails. For agents that don't enforce read-only, a read-only
+  module leaves `supports_command_sandbox` off counts as a sandbox escape, but an MCP call never
+  does. Each refusal shows in the transcript as a `Warning` event. For agents with
+  `refusal_cancels_turn`, a turn that a refusal ended (rather than Stop) is followed by a prompt
+  telling the agent to carry on without it, up to three times before the step fails. For agents
+  that don't enforce read-only, a read-only
   session whose working directory people or other sessions may work in meanwhile opens in a
   throwaway copy of it (below). For one in a worktree of its own
   (`SessionRequest::is_isolated_worktree`), the host notes the repository's state when the session
@@ -98,13 +112,14 @@ modules from outside Bruk:
   ones. An effort the page's `reasoning_effort` choice doesn't offer moves to the nearest level it
   does, with a warning. Stop calls `AgentSession::cancel`, and if the turn hasn't ended after a
   grace period (5 s), the host stops every process the module started with the session's
-  environment; closing a session stops them too. A turn that sends no event for the project's step
-  timeout, not counting the time a permission question waits for a person nor, for up to twice the
-  timeout, the time one of its tool calls runs (from `ToolCallStarted` to the `ToolCallUpdated`
-  that says it completed or failed), with the events of
+  environment; closing a session stops them too. A turn that sends no event other than a `Usage`
+  report for the project's step timeout, not counting the time a permission question waits for a
+  person nor, for up to twice the timeout, the time one of its tool calls runs (from
+  `ToolCallStarted` to the `ToolCallUpdated` that says it completed or failed), with the events of
   its subagents' sessions counting as its own, and without those about its calls of Bruk's own
-  tools (an agent that only waits for its subagents isn't working), is cancelled the same way,
-  grace period and all. Send
+  tools, nor, while its subagents run, anything but its other tool calls and questions (an agent
+  that only waits for its subagents isn't working, whatever it writes between waits), is cancelled
+  the same way, grace period and all. Send
   events as the turn goes, and end a cancelled turn promptly with `StopReason::Cancelled` and what
   it used.
 - **Process containment.** Every process a module starts runs in its own process group and
@@ -137,6 +152,11 @@ step's tokens and cost, keeping `cost_is_estimate`; a report with no cost counts
 cost, since the host keeps no price list. When the step's agent declares subagents, each runs in a
 child session of its own on the same agent, never in a wider mode than the step's, and Stop ends
 them before the step's own turn.
+After a step that can write (workspace write or full access), however its turn ended, the runner
+compares the agents' settings, hooks and rules at the top of its working directory with what they
+were before it, what its subagents changed included, and when anything changed, holds the run before
+its next agent step until someone keeps or undoes the change (`RunState::SettingsChanged`); a chat's
+next message waits the same way.
 Report a server that fails to start with `McpServerStatus` (or `AgentError::McpServerFailed`): a
 server the step names, or one with `blocks_session`, stops the step's turn (or keeps it from being
 prompted), and the step waits for the user, who can start it again in a new session without that

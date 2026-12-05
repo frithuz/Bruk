@@ -5,7 +5,13 @@
 - macOS 14 or later. macOS is the only platform the app targets.
 - Releases are built for Apple silicon (arm64), signed and notarized. A universal (arm64 and x86_64)
   bundle can be packaged locally.
-- The domain and module crates don't depend on AppKit, and CI tests them on Linux as well as macOS.
+- The domain and module crates don't depend on AppKit, so CI tests them on Linux. On a pull
+  request it tests only the crates the change affects and those that depend on them: the domain
+  and module crates on Linux, and on macOS the app's crates and the few domain crates with
+  macOS-only code that `scripts/ci-affected-crates.py` names. So most domain and module crates
+  run on Linux only. Pushes to `main`, and pull requests that change the workspace's manifests,
+  lock file, toolchain or CI setup, test every domain and module crate on Linux and the whole
+  workspace on macOS.
 
 ## Tools
 

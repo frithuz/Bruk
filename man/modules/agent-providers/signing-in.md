@@ -99,18 +99,34 @@ runs the step again once the agent is signed in), or locks its chat as needing s
 out until the check answers, so its other chats, runs and held-back workflows follow straight away.
 So return `AuthRequired` only when signing in would help: ACP's authentication error (`-32000`),
 which `factory_acp`'s client turns into it, or what the module itself knows means it (a cloud
-sign-in missing a setting, say). Never decide it from an error's wording alone: an MCP server's
-error the agent passes on can say "not logged in" or "please sign in" too, and `factory_acp`
-doesn't. Nor is every `-32000` the agent's: the MCP TypeScript SDK uses it for a closed
-connection, so the client takes a `-32000` that names one of the session's MCP servers (or passes
-on the SDK's own `MCP error`) as that server's failure.
+sign-in missing a setting, say). Don't decide it from what any error or reply happens to say: an
+MCP server's error the agent passes on can say "not logged in" or "please sign in" too, and so can
+the model's reply, and `factory_acp`'s client never reads them that way. Nor is every `-32000` the
+agent's: the MCP TypeScript SDK uses it for a closed connection, so the client takes a `-32000`
+that names one of the session's MCP servers (or passes on the SDK's own `MCP error`) as that
+server's failure.
 
 `-32000` is only the general sign. Agents send it for things signing in won't fix, and report some
 sign-outs another way, so each module corrects it in `AcpAdapter::classify_error`, both ways: with
 the fields its agent sends where it sends any (Claude's `data.startupFailureReason` and
-`data.errorKind`, Antigravity's `data.reason`), and otherwise by matching the agent's exact text,
-with a test that names the adapter version it was checked against. Return an error signing in won't
-fix as `AgentError::Other` with the agent's own message, so the step or reply fails saying why.
+`data.errorKind`, Antigravity's `data.reason`), and where it sends none, by matching the agent's
+own exact words, only where the agent itself puts them, with a test that names the adapter version
+it was checked against. The built-in modules match these:
+
+- Codex's `LOGGED_OUT` sentence, which codex-acp adds to the `data` of the `-32603` it fails a
+  session or turn with once it has logged Codex out (`sign_in::codex::classify_error`).
+- Antigravity's `NO_METHOD` message on a `-32000` without a `data.reason`, and ACP's bare
+  wording for one with no message of the server's own (`sign_in::antigravity::classify_error`).
+- Antigravity's `SIGN_IN_PROMPT`, which the server prints on stderr when it starts a Google
+  sign-in by itself (`starts_sign_in`): no error carries it, so the module stops the server and
+  fails the session or turn with `AuthRequired` itself.
+- Antigravity's error for a login lost mid-turn (`reply_reports_lost_login`), which the server
+  sends as the turn's last message rather than as an error: the module counts it only as the turn's
+  last message, and only when the server logged during the turn that the turn failed, so a reply
+  that quotes it is only a reply.
+
+Return an error signing in won't fix as `AgentError::Other` with the agent's own message, so the
+step or reply fails saying why.
 
 ## Signing in over ACP
 

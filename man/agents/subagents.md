@@ -103,8 +103,8 @@ quits; one left behind by a Bruk that crashed is removed the next time Bruk laun
   given to it as the copy's, and its report and its run in the transcript name the working
   directory's paths rather than the copy's. A file its run shows as edited was only changed in its
   copy.
-- **It needs a commit.** The copy is a worktree, so in a repository with no commit yet the
-  subagent fails to start, saying why.
+- **It needs git and a commit.** The copy is a worktree, so in a repository with no commit yet, or
+  a folder outside git, the subagent fails to start, saying why.
 
 Subagents on Claude and Codex, which keep read-only sessions read-only themselves, and subagents
 that can write, work in the working directory itself.

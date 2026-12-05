@@ -101,17 +101,22 @@ Run**. Once it's signed in again (or its check no longer finds it signed out), *
 the whole step again, its subagents included, as the same step of the run view and with what the
 steps before it gave. Restart Fresh isn't offered.
 
-Only the agent's own sign-in error counts (ACP's authentication error, or what its module knows to
-be one), never wording: an MCP server's error that says "please sign in", or that carries the
-authentication error's code itself, fails the step as any other error does. So does an error the
-agent reports as a sign-in error that signing in won't fix, with the agent's own message: Claude
-refusing a session for its organization, or Antigravity unable to get a Gemini Enterprise licence
-or read its settings. Antigravity reports a login lost during a turn only in words, as its error at
-the end of the turn's reply, so Bruk counts those words only there, when Antigravity also logged
-that the turn failed: a reply that quotes them, even as its first words, holds nothing (see
-[Antigravity](../agents/google-antigravity.md#failed-turns)). Codex's other failures, which it
-sends as the last message of the turn's reply, fail the step with Codex's words whatever they say
-(see [Codex](../agents/openai-codex.md#failed-turns)). A sign-in that can't work (Claude through Amazon Bedrock with no region, say)
+Only the agent's own sign-in error counts: ACP's authentication error, or what the agent's module
+knows to be one. Where the agent says why in its error's details, Bruk goes by those. Some
+sign-outs the agent reports only in words, and Bruk matches those exact words, but only where the
+agent itself puts them: Codex's sentence saying it has logged you out, in the error it fails the
+session or turn with; Antigravity's prompt to sign in, which it prints when it starts a Google
+sign-in by itself; and Antigravity's error saying it couldn't get a token or that the login isn't
+valid, as the last message of a turn's reply, when Antigravity also logged that the turn failed
+(see [Antigravity](../agents/google-antigravity.md#failed-turns)). The same words anywhere else
+hold nothing: a reply that quotes them, even as its first words, is only a reply, and an MCP
+server's error that says "please sign in", or that carries the authentication error's code itself,
+fails the step as any other error does. So does an error the agent reports as a sign-in error that
+signing in won't fix, with the agent's own message: Claude refusing a session for its
+organization, or Antigravity unable to get a Gemini Enterprise licence or read its settings.
+Codex's other failures, which it sends as the last message of the turn's reply, fail the step with
+Codex's words whatever they say (see [Codex](../agents/openai-codex.md#failed-turns)). A sign-in
+that can't work (Claude through Amazon Bedrock with no region, say)
 holds runs before their steps saying why, as the agent's page does. An agent whose sign-in Bruk can't check (Antigravity's, until a run or chat has
 used it since Bruk started) holds nothing back for that: only a session or turn that finds it
 signed out does.

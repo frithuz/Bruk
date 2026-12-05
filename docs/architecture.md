@@ -41,13 +41,15 @@ to a Unix socket the host opens for that session, in a `0700` folder per host un
 sends the session's token first. A socket can't be reached from another machine, another user or
 a web page, which a loopback HTTP port could be, and its `0600` mode in a `0700` folder keeps it
 to the user's own processes. The token alone doesn't keep those out, a command the model runs
-outside a sandbox among them: it's in the relay's environment, which they can read (`ps -E`).
-What does is that a socket serves one connection with its token at a time, and the relay connects
-as soon as the agent starts it, so a process that reads the token after that is refused while the
-relay runs. Before the relay connects, or after its connection drops and before the agent starts
-it again, a process with the token could get in, and start subagents in that session, in its mode
-and at its cost. A socket keeps a few connections at most waiting for the token, 10 s each, and
-closes the rest as they come.
+outside a sandbox among them: it's in the relay's environment, which they can read (`ps -E`), and
+for Codex also in codex-acp's own for the whole session, since Codex is given the server in
+`CODEX_CONFIG` (the commands Codex runs don't inherit that variable, but `ps -E` shows it on the
+adapter). What does is that a socket serves one connection with its token at a time, and the relay
+connects as soon as the agent starts it, so a process that reads the token after that is refused
+while the relay runs. Before the relay connects (for Codex, from the moment its adapter starts), or
+after its connection drops and before the agent starts it again, a process with the token could get
+in, and start subagents in that session, in its mode and at its cost. A socket keeps a few
+connections at most waiting for the token, 10 s each, and closes the rest as they come.
 
 The relay is the app's own binary in helper mode, `<binary> --bruk-mcp-relay <socket>`, so nothing
 more ships. Every build looks for that flag (`McpRelay::run_if_asked`) before it starts the app:
