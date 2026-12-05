@@ -234,7 +234,7 @@ mod tests {
         assert!(
             !InstallError::NoBuildForPlatform {
                 name: "Claude".into(),
-                platform: "darwin-x86_64".into()
+                platform: "darwin-aarch64".into()
             }
             .is_retryable()
         );

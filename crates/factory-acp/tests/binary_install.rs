@@ -22,8 +22,8 @@ use factory_module_api::{
     testing::{HttpFixture, RecordingProgress, TestHost},
 };
 use support::{
-    AGENT_ID, Entry, INTEL_MAC, MAC, agent_archive, archive_url, binary_agent, file, registry,
-    serve_registry, serve_version,
+    AGENT_ID, Entry, MAC, agent_archive, archive_url, binary_agent, file, registry, serve_registry,
+    serve_version,
 };
 
 const ESTIMATED_SIZE: u64 = 200 * 1024 * 1024;
@@ -208,33 +208,6 @@ fn installs_the_archive_for_this_mac_whole_into_its_version_folder() {
     assert_eq!(
         spec.env.get("TEST_AGENT_AUTO_UPDATE").map(String::as_str),
         Some("0")
-    );
-}
-
-#[test]
-fn an_intel_mac_gets_the_intel_build() {
-    let dir = tempfile::tempdir().unwrap();
-    let host = support::host_on(dir.path(), "x86_64");
-    let arm = agent_archive("1.0.0");
-    let intel = support::zip(&[file("test-agent-acp", "intel", 0o755)]);
-    serve_registry(
-        &host,
-        &registry(vec![binary_agent(
-            "1.0.0",
-            &[(MAC, &arm), (INTEL_MAC, &intel)],
-        )]),
-    );
-    host.http()
-        .respond(archive_url("1.0.0", INTEL_MAC), HttpFixture::ok(intel));
-
-    install(&installer(), &host.context()).unwrap();
-    assert_eq!(
-        host.http().downloads()[0].url,
-        archive_url("1.0.0", INTEL_MAC)
-    );
-    assert_eq!(
-        fs::read_to_string(versions_dir(&host).join("1.0.0/test-agent-acp")).unwrap(),
-        "intel"
     );
 }
 

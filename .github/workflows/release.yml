@@ -328,7 +328,13 @@ jobs:
           # .cargo/config.toml), so the app's executable is stripped here, before it's signed.
           bash scripts/strip-macos-app.sh ".nsh/out/Bruk.app"
           bash scripts/apply-macos-icon.sh ".nsh/out/Bruk.app" "assets/Bruk.icon"
-          lipo -archs ".nsh/out/Bruk.app/Contents/MacOS/Bruk"
+          # Bruk runs on Apple silicon only, so its executable holds arm64 and nothing else.
+          archs="$(lipo -archs ".nsh/out/Bruk.app/Contents/MacOS/Bruk")"
+          echo "Bruk.app's executable is built for: ${archs}"
+          if [ "$archs" != "arm64" ]; then
+            echo "error: Bruk.app's executable is built for '${archs}', not arm64 alone" >&2
+            exit 1
+          fi
 
       - name: Check the app's updater public key
         # nsh package copies nsh.json's updater section into the app, which checks update

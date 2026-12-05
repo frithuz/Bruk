@@ -83,8 +83,8 @@ let agent = launch
   (`InstallRequest::CheckForUpdate`) fetches the registry first. Nothing updates by itself, and an
   install or update fetches the registry again before it downloads anything.
 - **Before the first install**, `status` is `NotInstalled` with a `DownloadPreview` of the archive
-  for this Mac (`darwin-aarch64` or `darwin-x86_64`): where it comes from, the estimated size, and
-  the vendor's license or terms, which Bruk links rather than ships.
+  for this Mac (`darwin-aarch64`): where it comes from, the estimated size, and the vendor's
+  license or terms, which Bruk links rather than ships.
 - **Installing** downloads the archive through `download_file` with the registry's SHA-256, checks
   it again before unpacking, and unpacks it whole into `<data>/versions/<version>/`, so files the
   program runs from beside it stay together. Entries without a SHA-256 aren't installed, and an

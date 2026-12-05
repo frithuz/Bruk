@@ -50,7 +50,6 @@ pub(super) struct PnpmRelease {
 fn platform(host: &HostInfo) -> Option<&'static str> {
     Some(match (host.os.as_str(), host.arch.as_str()) {
         ("macos", "aarch64") => "darwin-arm64",
-        ("macos", "x86_64") => "darwin-x64",
         ("linux", "aarch64") => "linux-arm64",
         ("linux", "x86_64") => "linux-x64",
         _ => return None,
@@ -468,8 +467,9 @@ mod tests {
     fn platforms_use_npm_names() {
         let mac = HostInfo::new("1").with_os("macos").with_arch("aarch64");
         assert_eq!(platform(&mac), Some("darwin-arm64"));
-        let intel = HostInfo::new("1").with_os("macos").with_arch("x86_64");
-        assert_eq!(platform(&intel), Some("darwin-x64"));
+        // Bruk runs on Apple silicon only, so a Mac on another architecture gets nothing.
+        let other_mac = HostInfo::new("1").with_os("macos").with_arch("x86_64");
+        assert_eq!(platform(&other_mac), None);
         assert_eq!(
             platform(&HostInfo::new("1").with_os("freebsd").with_arch("x86_64")),
             None

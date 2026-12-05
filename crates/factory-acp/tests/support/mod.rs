@@ -21,21 +21,20 @@ use sha2::{Digest, Sha256};
 pub const AGENT_ID: &str = "test-acp";
 pub const ARCHIVE_HOST: &str = "github.com";
 pub const MAC: &str = "darwin-aarch64";
-pub const INTEL_MAC: &str = "darwin-x86_64";
 
 /// A host for an Apple silicon Mac that grants what an agent module asks for: storage, and the
 /// registry's and the archives' hosts.
 pub fn host(dir: &Path) -> TestHost {
-    host_on(dir, "aarch64")
-}
-
-pub fn host_on(dir: &Path, arch: &str) -> TestHost {
     TestHost::new(ModuleId::from_static("bruk.test-agent"), dir)
         .with_capabilities([
             Capability::Storage,
             Capability::network([REGISTRY_HOST, ARCHIVE_HOST]),
         ])
-        .with_host_info(HostInfo::new("0.0.0-test").with_os("macos").with_arch(arch))
+        .with_host_info(
+            HostInfo::new("0.0.0-test")
+                .with_os("macos")
+                .with_arch("aarch64"),
+        )
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

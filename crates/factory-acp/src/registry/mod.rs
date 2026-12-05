@@ -225,7 +225,7 @@ impl PackageTarget {
     }
 }
 
-/// A platform, by the registry's name for it (`"darwin-aarch64"`, `"darwin-x86_64"`).
+/// A platform, by the registry's name for it (`"darwin-aarch64"`, `"linux-x86_64"`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Platform(String);
@@ -235,20 +235,19 @@ impl Platform {
         Self(name.into())
     }
 
-    /// The registry's name for the platform `host` runs on, if the registry has one.
+    /// The registry's name for the platform `host` runs on, if the registry has one and Bruk
+    /// installs from it there. Bruk runs on Apple silicon only, so the only Mac is
+    /// `"darwin-aarch64"`.
     pub fn of_host(host: &HostInfo) -> Option<Self> {
-        let os = match host.os.as_str() {
-            "macos" => "darwin",
-            "linux" => "linux",
-            "windows" => "windows",
+        let name = match (host.os.as_str(), host.arch.as_str()) {
+            ("macos", "aarch64") => "darwin-aarch64",
+            ("linux", "aarch64") => "linux-aarch64",
+            ("linux", "x86_64") => "linux-x86_64",
+            ("windows", "aarch64") => "windows-aarch64",
+            ("windows", "x86_64") => "windows-x86_64",
             _ => return None,
         };
-        let arch = match host.arch.as_str() {
-            "aarch64" => "aarch64",
-            "x86_64" => "x86_64",
-            _ => return None,
-        };
-        Some(Self(format!("{os}-{arch}")))
+        Some(Self(name.to_owned()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -418,12 +417,13 @@ mod tests {
             Platform::of_host(&mac("aarch64")).unwrap().as_str(),
             "darwin-aarch64"
         );
-        assert_eq!(
-            Platform::of_host(&mac("x86_64")).unwrap().to_string(),
-            "darwin-x86_64"
-        );
+        // Bruk runs on Apple silicon only, so a Mac on another architecture gets nothing.
+        assert!(Platform::of_host(&mac("x86_64")).is_none());
         assert!(Platform::of_host(&mac("powerpc")).is_none());
         let linux = HostInfo::new("1.0.0").with_os("linux").with_arch("x86_64");
-        assert_eq!(Platform::of_host(&linux).unwrap().as_str(), "linux-x86_64");
+        assert_eq!(
+            Platform::of_host(&linux).unwrap().to_string(),
+            "linux-x86_64"
+        );
     }
 }

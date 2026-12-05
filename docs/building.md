@@ -2,9 +2,9 @@
 
 ## Platform targets
 
-- macOS 14 or later. macOS is the only platform the app targets.
-- Releases are built for Apple silicon (arm64), signed and notarized. A universal (arm64 and x86_64)
-  bundle can be packaged locally.
+- macOS 14 or later, on Apple silicon (arm64). macOS is the only platform the app targets and arm64
+  its only architecture: the toolchain, the tasks and the release workflow build for nothing else.
+- Releases are signed and notarized.
 - The domain and module crates don't depend on AppKit, so CI tests them on Linux. On a pull
   request it tests only the crates the change affects and those that depend on them: the domain
   and module crates on Linux, and on macOS the app's crates and the few domain crates with
@@ -18,9 +18,9 @@
 - Xcode Command Line Tools.
 - [pnpm](https://pnpm.io), at the version `packageManager` in `package.json` pins; another pnpm 12
   switches to it on its own. `pnpm install` is the one setup step. It installs Rust at the version
-  `rust-toolchain.toml` pins, with rustfmt, clippy and the standard library for both Mac
-  architectures, so rustup isn't needed. It checks the crates `Cargo.lock` locks against their
-  checksums and links them where Cargo builds them from offline. And it installs the tools
+  `rust-toolchain.toml` pins, with rustfmt, clippy and the standard library for Apple silicon, so
+  rustup isn't needed. It checks the crates `Cargo.lock` locks against their checksums and links
+  them where Cargo builds them from offline. And it installs the tools
   `package.json` lists, from their publishers' releases, with each download's checksum in
   `pnpm-lock.yaml`: [Task](https://taskfile.dev), which runs the project's tasks,
   [cargo-nextest](https://nexte.st), which runs the tests, and sccache, git-cliff, zizmor and jq.

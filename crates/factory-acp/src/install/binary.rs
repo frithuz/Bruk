@@ -115,10 +115,10 @@ impl AgentLaunch {
 ///   size, the license and a link to it); while it installs, its progress; after, the version,
 ///   any update, the pinned and rollback versions; and after a failed install, the error with
 ///   whether retrying might help.
-/// - **Installing.** The archive for this Mac (`darwin-aarch64` or `darwin-x86_64`) is downloaded
-///   through the host's [`HttpService::download_file`] with the registry's SHA-256, checked again
-///   before it is unpacked, and unpacked whole into `versions/<version>/` in the module's data
-///   folder, so files the program needs beside it stay there.
+/// - **Installing.** The archive for this Mac (`darwin-aarch64`) is downloaded through the host's
+///   [`HttpService::download_file`] with the registry's SHA-256, checked again before it is
+///   unpacked, and unpacked whole into `versions/<version>/` in the module's data folder, so files
+///   the program needs beside it stay there.
 /// - **Updating.** A new version is installed beside the current one and becomes current when it
 ///   is complete, so sessions already running keep their version and the next session starts the
 ///   new one. The previous version is kept for rolling back; older ones are pruned once no

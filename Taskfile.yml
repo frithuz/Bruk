@@ -91,18 +91,6 @@ tasks:
       - bash scripts/apply-macos-icon.sh ".nsh/out/Bruk.app" "assets/Bruk.icon"
       - open -n ".nsh/out/Bruk.app"
 
-  package:universal:
-    desc: Package a universal (arm64 + x86_64) macOS .app bundle
-    preconditions:
-      - sh: '[ -x "{{.NSH_BIN}}" ]'
-        msg: "nsh CLI not found. Run `pnpm exec task nsh:install` first."
-      - sh: '"{{.NSH_BIN}}" --version | grep -qE "^nsh {{.NSH_VERSION}}( |$)"'
-        msg: "{{.NSH_BIN}} isn't nsh {{.NSH_VERSION}}, the nsh-core version in Cargo.lock. Run `pnpm exec task nsh:install`."
-    cmds:
-      - NSH_BIN="{{.NSH_BIN}}" bash scripts/nsh.sh package --target macos --arch universal {{.CLI_ARGS}}
-      - bash scripts/strip-macos-app.sh ".nsh/out/Bruk.app"
-      - bash scripts/apply-macos-icon.sh ".nsh/out/Bruk.app" "assets/Bruk.icon"
-
   test:
     desc: Run all unit tests and headless Native Shell UI tests, listing failures only (VERBOSE=1, DEBUG=1 for more)
     # Shared by the test tasks. They list only the tests that fail; VERBOSE lists every test, and

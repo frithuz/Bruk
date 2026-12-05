@@ -51,7 +51,6 @@ impl NodeRelease {
 fn platform(host: &HostInfo) -> Option<(&'static str, &'static str)> {
     Some(match (host.os.as_str(), host.arch.as_str()) {
         ("macos", "aarch64") => ("osx-arm64-tar", "darwin-arm64"),
-        ("macos", "x86_64") => ("osx-x64-tar", "darwin-x64"),
         ("linux", "aarch64") => ("linux-arm64", "linux-arm64"),
         ("linux", "x86_64") => ("linux-x64", "linux-x64"),
         _ => return None,
@@ -257,8 +256,9 @@ mod tests {
     fn tarballs_are_named_for_the_platform() {
         let mac = HostInfo::new("1").with_os("macos").with_arch("aarch64");
         assert_eq!(platform(&mac), Some(("osx-arm64-tar", "darwin-arm64")));
-        let intel = HostInfo::new("1").with_os("macos").with_arch("x86_64");
-        assert_eq!(platform(&intel), Some(("osx-x64-tar", "darwin-x64")));
+        // Bruk runs on Apple silicon only, so a Mac on another architecture gets nothing.
+        let other_mac = HostInfo::new("1").with_os("macos").with_arch("x86_64");
+        assert_eq!(platform(&other_mac), None);
         let windows = HostInfo::new("1").with_os("windows").with_arch("x86_64");
         assert_eq!(platform(&windows), None);
         let release = NodeRelease {
