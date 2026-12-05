@@ -3002,6 +3002,125 @@ fn a_runs_events_are_saved_in_order_and_rebuild_its_view() {
     );
 }
 
+/// A run's view draws its workflow's diagram with the run's path over it (BRUK-168): its steps
+/// left to right, its loop as a block at its latest attempt with a pick of the others and what it
+/// does once out of attempts, and the step after it, which never ran, as not started. Picking an
+/// attempt shows its steps, and the view draws the same after Bruk restarts.
+#[test]
+fn a_runs_view_draws_its_path_over_the_workflows_diagram_also_after_a_restart() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("factory.db");
+    let repo_dir = temp.path().join("diagram-repo");
+    std::fs::create_dir_all(repo_dir.join(".agents/bruk/workflows")).unwrap();
+    std::fs::write(
+        repo_dir.join(".agents/bruk/workflows/retry.yaml"),
+        "id: retry
+name: Retry
+description: Tries twice, then reports
+nodes:
+  - { kind: shell_command, id: prep, name: Prepare, command: echo ready }
+  - kind: loop
+    id: fix
+    name: Fix
+    max_attempts: 2
+    on_exhausted: go_to_fallback_step
+    fallback: { kind: shell_command, id: report, name: Report, command: echo gave up }
+    steps:
+      - { kind: shell_command, id: check, name: Check, command: exit 1 }
+  - { kind: shell_command, id: ship, name: Ship, command: echo shipped }
+",
+    )
+    .unwrap();
+
+    let assert_diagram = |app: &mut nsh_testing::Headless| {
+        app.wait_for("id:wf-diagram-block-fix").unwrap();
+        let screen = app.screen();
+        assert!(screen.matches("id:wf-run-diagram").unwrap());
+        assert!(
+            screen
+                .matches("id:wf-step-card-1 >> text:1. Prepare")
+                .unwrap()
+        );
+        assert!(
+            screen
+                .matches("id:wf-diagram-block-fix >> text:Attempt 2 of 2")
+                .unwrap()
+        );
+        assert!(screen.matches("id:wf-diagram-attempt-fix-1").unwrap());
+        assert!(screen.matches("id:wf-diagram-attempt-fix-2").unwrap());
+        // The second attempt's Check, not the first's.
+        assert!(screen.matches("id:wf-step-card-3 >> text:Failed").unwrap());
+        assert!(!screen.matches("id:wf-step-card-2").unwrap());
+        assert!(
+            screen
+                .matches("id:wf-diagram-handler-fix >> text:If out of attempts")
+                .unwrap()
+        );
+        assert!(
+            screen
+                .matches("id:wf-step-card-4 >> text:4. Report")
+                .unwrap()
+        );
+        assert!(
+            screen
+                .matches("id:wf-diagram-handler-fix >> text:Then the run fails.")
+                .unwrap()
+        );
+        assert!(
+            screen
+                .matches("id:wf-diagram-step-ship >> text:Ship")
+                .unwrap()
+        );
+    };
+
+    {
+        let mut app = start_with_db(db_path.clone());
+        app.press("id:dashboard-empty-register-project").unwrap();
+        app.wait_for("Add a project").unwrap();
+        app.press("id:register-mode-link").unwrap();
+        app.type_text("text:Project name", "diagram-repo").unwrap();
+        app.type_text("text:Repository path", &repo_dir.display().to_string())
+            .unwrap();
+        app.press("role:button[Link Project]").unwrap();
+        app.wait_for("Registered project 'diagram-repo'").unwrap();
+
+        app.press("id:sidebar-workflows-1").unwrap();
+        app.wait_for("id:wfo-row-retry").unwrap();
+        app.press("id:wfo-row-retry").unwrap();
+        app.press("id:wfo-inspector-run").unwrap();
+        app.wait_for("id:wfo-run-start").unwrap();
+        app.press("id:wfo-run-start").unwrap();
+        app.wait_for("Failed 'Retry': process execution failed: loop 'Fix' exhausted 2 attempts")
+            .unwrap();
+        assert_diagram(&mut app);
+
+        // Picking the first attempt shows its Check, and selects it.
+        app.press("id:wf-diagram-attempt-fix-1").unwrap();
+        app.wait_for("id:wf-diagram-block-fix >> text:Attempt 1 of 2")
+            .unwrap();
+        assert!(app.screen().matches("id:wf-step-card-2").unwrap());
+        assert!(!app.screen().matches("id:wf-step-card-3").unwrap());
+    }
+
+    let runs = factory_core::ProjectDatabase::open(&db_path)
+        .unwrap()
+        .list_all_workflow_runs()
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert!(!runs[0].view.diagram.is_empty());
+    assert_view_rebuilds_from_history(&db_path, &runs[0]);
+
+    // After a restart, the run's view draws the same.
+    let mut app = start_with_db(db_path);
+    app.wait_for("id:sidebar-workflows-1").unwrap();
+    app.press("id:sidebar-workflows-1").unwrap();
+    app.wait_for("id:wfo-row-retry").unwrap();
+    app.press("id:wfo-row-retry").unwrap();
+    app.wait_for("id:wfo-recent-run-1").unwrap();
+    app.press("id:wfo-recent-run-1").unwrap();
+    assert_diagram(&mut app);
+}
+
 /// The startup sweep deletes run folders nothing touched for longer than Log retention, and
 /// leaves newer ones.
 #[cfg(unix)]

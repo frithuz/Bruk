@@ -18,7 +18,7 @@ use crate::{
         SubagentProblem, TRIGGERS_DO_NOTHING, WorkflowDef, WorkflowInputSpec, WorkflowNodeDef,
         invalid_module_steps, invalid_step_ids,
     },
-    graph::{GraphProblem, WorkflowGraph},
+    graph::{BlockKind, DiagramItem, GraphProblem, HandlerThen, WorkflowDiagram, WorkflowGraph},
     shell_safety::{ShellStepProblem, workflow_shell_step_problems},
     workflows_overview::{
         WorkflowOverviewEntry, WorkflowStepGroup, WorkflowStepPreview, module_step_actor,
@@ -425,6 +425,21 @@ impl EditorLoopBlock {
 pub enum EditorNode {
     Step(EditorStep),
     Loop(EditorLoopBlock),
+}
+
+/// One item of the editor's spine, top to bottom, laid out from the workflow's diagram
+/// ([`WorkflowEditorDocument::spine`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpineItem<'d> {
+    Step(&'d EditorStep),
+    Loop {
+        block: &'d EditorLoopBlock,
+        /// Its steps, in the order its block draws them.
+        steps: Vec<&'d EditorStep>,
+        /// Whether its block has a fallback step, which runs once it runs out of attempts and
+        /// fails the run.
+        fallback: bool,
+    },
 }
 
 /// Currently selected element in the Visual Workflow Editor.
@@ -851,6 +866,76 @@ impl WorkflowEditorDocument {
         doc.workflow_name = workflow_name.to_owned();
         doc.has_unsaved_changes = false;
         doc
+    }
+
+    /// The workflow's diagram, from its graph (BRUK-168), as the run view draws a run's: its
+    /// composite steps stay steps, as the editor edits them.
+    pub fn diagram(&self) -> WorkflowDiagram {
+        WorkflowGraph::compile(&self.to_workflow_def(), &BrukCatalog::default()).diagram()
+    }
+
+    /// The editor's spine, laid out from [`Self::diagram`] so that the editor draws the structure
+    /// the run view does (BRUK-168): each step and loop of the diagram as the editor's step or loop
+    /// with its id (the second with an id another has too as the second, and so on). A loop
+    /// inside a loop, which the editor shows as a step, is that step.
+    pub fn spine(&self) -> Vec<SpineItem<'_>> {
+        let steps: Vec<&EditorStep> = self
+            .nodes
+            .iter()
+            .flat_map(|node| match node {
+                EditorNode::Step(step) => std::slice::from_ref(step).iter(),
+                EditorNode::Loop(block) => block.steps.iter(),
+            })
+            .collect();
+        let loops: Vec<&EditorLoopBlock> = self
+            .nodes
+            .iter()
+            .filter_map(|node| match node {
+                EditorNode::Loop(block) => Some(block),
+                EditorNode::Step(_) => None,
+            })
+            .collect();
+        let mut seen_steps: BTreeMap<String, usize> = BTreeMap::new();
+        let mut seen_loops: BTreeMap<String, usize> = BTreeMap::new();
+        let nth = |seen: &mut BTreeMap<String, usize>, id: &str| {
+            let count = seen.entry(id.to_owned()).or_default();
+            *count += 1;
+            *count - 1
+        };
+        let mut step_for = |item: &DiagramItem| {
+            let id = item.path().id().unwrap_or_default();
+            let n = nth(&mut seen_steps, id);
+            steps.iter().copied().filter(|step| step.id == id).nth(n)
+        };
+
+        let mut spine = Vec::new();
+        for item in &self.diagram().items {
+            if let DiagramItem::Block(diagram_block) = item
+                && let BlockKind::Loop { .. } = diagram_block.kind
+            {
+                let id = item.path().id().unwrap_or_default();
+                let n = nth(&mut seen_loops, id);
+                if let Some(block) = loops.iter().copied().filter(|lp| lp.id == id).nth(n) {
+                    spine.push(SpineItem::Loop {
+                        block,
+                        steps: diagram_block
+                            .rows
+                            .iter()
+                            .flatten()
+                            .filter_map(&mut step_for)
+                            .collect(),
+                        fallback: diagram_block.on_failure.as_ref().is_some_and(|handler| {
+                            handler.then == HandlerThen::Fail && !handler.steps.is_empty()
+                        }),
+                    });
+                    continue;
+                }
+            }
+            if let Some(step) = step_for(item) {
+                spine.push(SpineItem::Step(step));
+            }
+        }
+        spine
     }
 
     /// Returns the step number (1-indexed) for a given step ID across top-level and loop steps.
@@ -3493,6 +3578,114 @@ mod tests {
             ]
         );
         assert!(doc.module_step_warnings(&[]).is_empty());
+    }
+
+    /// The editor's spine is laid out from the workflow's diagram, as the run view's is (BRUK-168):
+    /// its steps and loops in order, each loop with its steps and whether it has a fallback step,
+    /// and each the editor's own step or loop, the second of two with one id included.
+    #[test]
+    fn the_editors_spine_is_laid_out_from_the_workflows_diagram() {
+        let catalog = BrukCatalog::builtin_only();
+        let node = |value: Value| -> WorkflowNodeDef { serde_json::from_value(value).unwrap() };
+        let original = shell_workflow(vec![
+            node(json!({ "kind": "comment_on_issue", "id": "plan", "name": "Plan", "body": "Hi" })),
+            node(json!({
+                "kind": "loop", "id": "fix", "name": "Fix", "on_exhausted": "go_to_fallback_step",
+                "fallback": { "kind": "comment_on_issue", "id": "report", "name": "Report", "body": "No" },
+                "steps": [
+                    { "kind": "shell_command", "id": "patch", "name": "Patch", "command": "true" },
+                    { "kind": "shell_command", "id": "test", "name": "Test", "command": "true" }
+                ]
+            })),
+            node(json!({
+                "kind": "loop", "id": "ask", "name": "Ask", "on_exhausted": "ask_approval",
+                "steps": [{ "kind": "shell_command", "id": "poll", "name": "Poll", "command": "true" }]
+            })),
+            node(
+                json!({ "kind": "composite", "id": "review", "name": "Review", "uses": "review-and-open-pr" }),
+            ),
+            node(json!({ "kind": "comment_on_issue", "id": "late", "name": "Late", "body": "1" })),
+            node(
+                json!({ "kind": "comment_on_issue", "id": "late", "name": "Late again", "body": "2" }),
+            ),
+        ]);
+        let doc = WorkflowEditorDocument::from_workflow_def("app", &original, &catalog);
+
+        let drawn: Vec<String> = doc
+            .spine()
+            .iter()
+            .map(|item| match item {
+                SpineItem::Step(step) => step.name.clone(),
+                SpineItem::Loop {
+                    block,
+                    steps,
+                    fallback,
+                } => format!(
+                    "{} [{}]{}",
+                    block.name,
+                    steps
+                        .iter()
+                        .map(|step| step.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    if *fallback { " + fallback" } else { "" }
+                ),
+            })
+            .collect();
+        assert_eq!(
+            drawn,
+            [
+                "Plan",
+                "Fix [Patch, Test] + fallback",
+                "Ask [Poll]",
+                // The editor edits a composite step as one step, so it draws as one.
+                "Review",
+                "Late",
+                "Late again",
+            ]
+        );
+        let tops: Vec<String> = doc
+            .diagram()
+            .items
+            .iter()
+            .map(|item| item.path().to_string())
+            .collect();
+        assert_eq!(tops, ["plan", "fix", "ask", "review", "late", "late"]);
+    }
+
+    /// A step whose id isn't one yet, while it's being edited, stays on the editor's spine.
+    #[test]
+    fn the_editors_spine_keeps_steps_whose_ids_arent_valid_yet() {
+        let mut doc = WorkflowEditorDocument::sample_fix_issue("app");
+        let mut renamed = 0;
+        for node in &mut doc.nodes {
+            let steps = match node {
+                EditorNode::Step(step) => std::slice::from_mut(step),
+                EditorNode::Loop(block) => block.steps.as_mut_slice(),
+            };
+            for step in steps {
+                step.id = ["", "has space", "a/b"][renamed % 3].to_owned();
+                renamed += 1;
+            }
+        }
+        assert!(renamed > 0);
+        let shown = doc
+            .spine()
+            .iter()
+            .map(|item| match item {
+                SpineItem::Step(_) => 1,
+                SpineItem::Loop { steps, .. } => 1 + steps.len(),
+            })
+            .sum::<usize>();
+        let listed = doc
+            .nodes
+            .iter()
+            .map(|node| match node {
+                EditorNode::Step(_) => 1,
+                EditorNode::Loop(block) => 1 + block.steps.len(),
+            })
+            .sum::<usize>();
+        assert_eq!(shown, listed);
     }
 
     /// Validate in the editor reports what the workflow's graph finds wrong with its shape

@@ -690,3 +690,237 @@ nodes:
         ]
     );
 }
+
+/// The diagram's items, each as one line: a step by its path, a block as `[kind path: …]` with
+/// its rows, and a loop's `passes when` and what it does once out of attempts.
+fn draw(items: &[DiagramItem]) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| match item {
+            DiagramItem::Step(step) => step.path.to_string(),
+            DiagramItem::Block(block) => {
+                let rows: Vec<String> = block.rows.iter().map(|row| draw(row).join(", ")).collect();
+                let mut drawn = match &block.kind {
+                    BlockKind::Loop {
+                        max_attempts,
+                        passes_when,
+                        ..
+                    } => format!(
+                        "[loop {} max {max_attempts}, passes when {}: {}",
+                        block.path,
+                        passes_when.as_deref().unwrap_or("-"),
+                        rows.join(" | ")
+                    ),
+                    BlockKind::Composite { uses } => {
+                        format!(
+                            "[composite {} uses {uses}: {}",
+                            block.path,
+                            rows.join(" | ")
+                        )
+                    }
+                };
+                if let Some(handler) = &block.on_failure {
+                    drawn.push_str(&format!(
+                        "; on failure {} then {:?}",
+                        draw(&handler.steps).join(", "),
+                        handler.then
+                    ));
+                }
+                drawn.push(']');
+                drawn
+            }
+        })
+        .collect()
+}
+
+/// The steps a run going straight through the diagram reaches, in order: every step but those of
+/// the failure handlers.
+fn straight_through(items: &[DiagramItem]) -> Vec<String> {
+    items
+        .iter()
+        .flat_map(|item| match item {
+            DiagramItem::Step(step) => vec![step.path.to_string()],
+            DiagramItem::Block(block) => block
+                .rows
+                .iter()
+                .flat_map(|row| straight_through(row))
+                .collect(),
+        })
+        .collect()
+}
+
+/// The fix-issue workflow's diagram, from its graph (BRUK-168): its composites and the loop in
+/// one of them as blocks with their steps inside, the loop's fallback step as what runs once it
+/// runs out of attempts, each step with its title, kind and who runs it.
+#[test]
+fn the_fix_issue_workflow_draws_its_composites_and_loop_as_blocks() {
+    let catalog = BrukCatalog::builtin_only();
+    let workflow = catalog.resolve_workflow("fix-issue").unwrap();
+    let diagram = WorkflowGraph::compile(workflow, &catalog).diagram();
+
+    assert_eq!(
+        draw(&diagram.items),
+        [
+            "read_plan",
+            "[composite fix_loop uses fix-until-tests-pass: [loop fix_loop/fix_loop max 5, passes \
+             when steps.run_tests.exit_code = 0: fix_loop/fix_loop/implement, \
+             fix_loop/fix_loop/run_tests; on failure fix_loop/fix_loop/report_failure then Fail]]",
+            "[composite review_pr uses review-and-open-pr: review_pr/review_gate, review_pr/open_pr]",
+        ]
+    );
+    let DiagramItem::Step(read_plan) = &diagram.items[0] else {
+        panic!("a step");
+    };
+    assert_eq!(read_plan.title, "Read issue & plan");
+    assert_eq!(read_plan.step_kind, "agent_task");
+    assert_eq!(read_plan.actor_badge, "planner");
+    let DiagramItem::Block(fix_loop) = &diagram.items[1] else {
+        panic!("a block");
+    };
+    assert_eq!(fix_loop.title, "Fix until tests pass");
+}
+
+/// Every built-in workflow draws each step a run plans once, in the order it plans them, and
+/// keeps its failure handlers' steps out of the way (BRUK-168).
+#[test]
+fn every_built_in_workflow_draws_the_steps_a_run_plans_in_order() {
+    let catalog = BrukCatalog::builtin_only();
+    for workflow in catalog.effective_workflows() {
+        let graph = WorkflowGraph::compile(workflow, &catalog);
+        assert_eq!(
+            straight_through(&graph.diagram().items),
+            planned(&graph),
+            "{}",
+            workflow.id
+        );
+    }
+}
+
+/// A loop's block says when an attempt passes and what happens once it runs out of attempts: its
+/// fallback step and then the run fails, its gate and then the run goes on, the run going on at
+/// once, or nothing for a loop that fails the run or never runs out (BRUK-168).
+#[test]
+fn a_loops_block_says_when_an_attempt_passes_and_what_happens_once_it_runs_out() {
+    let graph = compile(
+        "id: wf
+name: Wf
+nodes:
+  - kind: loop
+    id: rescue
+    name: Rescue
+    max_attempts: 2
+    on_exhausted: go_to_fallback_step
+    fallback: { kind: comment_on_issue, id: report, name: Report, body: Ran out }
+    exit_conditions:
+      - { step: test, field: exit_code, operator: equals, expected: \"0\" }
+      - { step: test, field: stdout, operator: contains, expected: ok }
+    steps:
+      - { kind: shell_command, id: test, name: Test, command: cargo test }
+  - kind: loop
+    id: ask
+    name: Ask
+    on_exhausted: ask_approval
+    steps:
+      - { kind: shell_command, id: poll, name: Poll, command: \"true\" }
+  - kind: loop
+    id: go_on
+    name: Go on
+    on_exhausted: continue_next
+    steps:
+      - { kind: shell_command, id: try_it, name: Try it, command: \"true\" }
+  - kind: loop
+    id: give_up
+    name: Give up
+    steps:
+      - { kind: shell_command, id: once, name: Once, command: \"true\" }
+  - kind: loop
+    id: thrice
+    name: Thrice
+    repeat: fixed_count
+    max_attempts: 3
+    on_exhausted: continue_next
+    steps:
+      - { kind: shell_command, id: again, name: Again, command: \"true\" }
+",
+        &[],
+    );
+    assert_eq!(
+        draw(&graph.diagram().items),
+        [
+            "[loop rescue max 2, passes when steps.test.exit_code = 0 && steps.test.stdout ~ ok: \
+             rescue/test; on failure rescue/report then Fail]",
+            "[loop ask max 3, passes when its last step succeeds: ask/poll; on failure \
+             ask/ask_exhausted then Continue]",
+            "[loop go_on max 3, passes when its last step succeeds: go_on/try_it; on failure  then \
+             Continue]",
+            "[loop give_up max 3, passes when its last step succeeds: give_up/once]",
+            "[loop thrice max 3, passes when -: thrice/again]",
+        ]
+    );
+}
+
+/// A loop inside a loop, and a loop inside a composite inside a loop, draw as blocks inside their
+/// blocks; a composite the catalog doesn't have, as a step (BRUK-168).
+#[test]
+fn blocks_draw_inside_the_blocks_they_are_in() {
+    let graph = compile(
+        "id: wf
+name: Wf
+nodes:
+  - kind: loop
+    id: outer
+    name: Outer
+    steps:
+      - { kind: shell_command, id: first, name: First, command: \"true\" }
+      - kind: loop
+        id: inner
+        name: Inner
+        max_attempts: 2
+        steps:
+          - { kind: shell_command, id: deep, name: Deep, command: \"true\" }
+      - { kind: composite, id: pair, name: Pair, uses: pair }
+  - { kind: composite, id: missing, name: Missing, uses: nowhere }
+",
+        &[(
+            "pair",
+            "id: pair
+name: Pair
+nodes:
+  - kind: loop
+    id: again
+    name: Again
+    steps:
+      - { kind: approval_gate, id: check, name: Check, prompt: Ok? }
+",
+        )],
+    );
+    assert_eq!(
+        draw(&graph.diagram().items),
+        [
+            "[loop outer max 3, passes when its last step succeeds: outer/first, [loop outer/inner \
+             max 2, passes when its last step succeeds: outer/inner/deep], [composite outer/pair \
+             uses pair: [loop outer/pair/again max 3, passes when its last step succeeds: \
+             outer/pair/again/check]]]",
+            "missing",
+        ]
+    );
+    let DiagramItem::Step(missing) = &graph.diagram().items[1] else {
+        panic!("a step");
+    };
+    assert_eq!(missing.actor_badge, "Composite · nowhere");
+}
+
+/// A diagram is saved with a run, and reads back as it was.
+#[test]
+fn a_diagram_reads_back_as_it_was_saved() {
+    let catalog = BrukCatalog::builtin_only();
+    let workflow = catalog.resolve_workflow("fix-issue").unwrap();
+    let diagram = WorkflowGraph::compile(workflow, &catalog).diagram();
+    let saved = serde_json::to_string(&diagram).unwrap();
+    assert_eq!(
+        serde_json::from_str::<WorkflowDiagram>(&saved).unwrap(),
+        diagram
+    );
+    assert!(!diagram.is_empty());
+    assert!(WorkflowDiagram::default().is_empty());
+}

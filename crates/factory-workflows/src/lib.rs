@@ -1,6 +1,7 @@
 //! Layered Bruk workflow/agent/skill definitions (YAML + embedded builtins),
-//! the graph a workflow compiles into, visual workflow editor, workflows overview, dry-run engine,
-//! run view models, and per-step context compilation.
+//! the graph a workflow compiles into and its diagram, visual workflow editor, workflows overview,
+//! dry-run engine, run view models and a run's path over its diagram, and per-step context
+//! compilation.
 
 pub mod definitions;
 pub mod engine;
@@ -8,6 +9,7 @@ pub mod graph;
 pub mod node_path;
 pub mod repository_deny_rules;
 pub mod repository_hooks;
+pub mod run_diagram;
 pub mod run_hold;
 pub mod run_status;
 pub mod shell_safety;
@@ -32,12 +34,15 @@ pub use definitions::{
 };
 pub use engine::{DryRunExecutor, FactoryError, FactoryState, StepExecutor, StepOutcome};
 pub use graph::{
-    EdgeKind, EdgeTarget, GraphEdge, GraphNode, GraphProblem, NodeId, NodeKind, Region, RegionId,
-    RegionKind, RunEnd, STEP_OUTPUTS, StepOutputProblem, WorkflowGraph, loop_exhausted_gate,
+    BlockKind, DiagramBlock, DiagramHandler, DiagramItem, DiagramStep, EdgeKind, EdgeTarget,
+    GraphEdge, GraphNode, GraphProblem, HandlerThen, NodeId, NodeKind, Region, RegionId,
+    RegionKind, RunEnd, STEP_OUTPUTS, StepOutputProblem, WorkflowDiagram, WorkflowGraph,
+    loop_exhausted_gate, step_actor_badge,
 };
 pub use node_path::{InvalidNodePath, NodePath};
 pub use repository_deny_rules::{ClaudeBrukDenials, claude_bruk_denial_warning};
 pub use repository_hooks::{ClaudeRepositoryHooks, claude_hook_warning};
+pub use run_diagram::{LoopAttempts, RunPath};
 pub use run_hold::{
     AgentStepRef, HeldRunRecord, HeldStep, LoopStepCapture, ResumeFrame, RunResume, StepAgent,
     StepAgentDefaults, StepSettingsChange, agent_steps, loop_fallback, visit_agent_steps,
@@ -54,7 +59,7 @@ pub use step_context::{
 pub use workflow_editor::{
     EditorFallbackStep, EditorLoopBlock, EditorModuleStep, EditorNode, EditorRevision,
     EditorSelection, EditorStep, ExitField, ExitOperator, LoopExhaustedAction, LoopExitCondition,
-    LoopRepeatMode, LoopWaitBetween, ModuleStepType, PaletteCategory, StepTypeKind,
+    LoopRepeatMode, LoopWaitBetween, ModuleStepType, PaletteCategory, SpineItem, StepTypeKind,
     ValidationReport, WorkflowEditorDocument, inputs_summary,
 };
 pub use workflow_run::{

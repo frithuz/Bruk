@@ -38,7 +38,7 @@ use factory_types::{
 };
 use factory_workflows::{
     definitions::{BrukCatalog, CompositeStepDef, LoopNodeDef, WorkflowDef, WorkflowNodeDef},
-    graph::{GraphProblem, WorkflowGraph, loop_exhausted_gate},
+    graph::{GraphProblem, WorkflowDiagram, WorkflowGraph, loop_exhausted_gate, step_actor_badge},
     node_path::NodePath,
     run_hold::{
         AgentStepRef, HeldStep, LoopStepCapture, ResumeFrame, RunResume, StepAgent,
@@ -51,7 +51,6 @@ use factory_workflows::{
         RunExecutionState, RunStepDetail, RunStepStatus, RunUsage, StepAgentInfo, StepGitInfo,
         StepOutputChip, StepProgressInfo, StepTranscriptEntry, WorkflowRunViewData,
     },
-    workflows_overview::module_step_actor,
 };
 
 #[cfg(test)]
@@ -604,6 +603,10 @@ pub enum RunnerEvent {
         /// project's checkout.
         is_isolated_worktree: bool,
         steps: Vec<PlannedStepSummary>,
+        /// The workflow's diagram, from the graph the run compiled (BRUK-168), which its view
+        /// draws its path over; empty in a run an older Bruk saved.
+        #[serde(default, skip_serializing_if = "WorkflowDiagram::is_empty")]
+        diagram: WorkflowDiagram,
     },
     /// A step is running. An agent step that waited for Bruk's agents to start is announced
     /// again once they have, with the module that runs it in its `agent_info`.
@@ -922,6 +925,7 @@ pub fn execute_workflow_blocking(
     // The workflow's graph, compiled once: what the run plans to run, and whether it can.
     let graph = WorkflowGraph::compile(&request.workflow, &request.catalog);
     let planned = planned_steps(&graph);
+    let diagram = graph.diagram();
     let resume = request.resume.clone();
 
     // A run that would stop before its first step doesn't start: nothing is checked out and no
@@ -929,7 +933,7 @@ pub fn execute_workflow_blocking(
     if resume.is_none()
         && let Some(held) = hold_before_start(&request, &planned)
     {
-        return finish_held_before_start(&request, &tx, planned, *held);
+        return finish_held_before_start(&request, &tx, planned, diagram, *held);
     }
 
     // A workflow its graph refuses (its composites use themselves, or a step's id isn't an
@@ -1012,6 +1016,7 @@ pub fn execute_workflow_blocking(
                 worktree_path: working_dir.clone(),
                 is_isolated_worktree,
                 steps: planned,
+                diagram,
             });
         }
     }
@@ -1271,6 +1276,7 @@ fn finish_held_before_start(
     request: &WorkflowRunRequest,
     tx: &mpsc::Sender<RunnerEvent>,
     planned: Vec<PlannedStepSummary>,
+    diagram: WorkflowDiagram,
     held: RunHeldAt,
 ) -> RunOutcomeSummary {
     let status = end_status(request, RunStatusEvent::Held(held.held_as()));
@@ -1291,6 +1297,7 @@ fn finish_held_before_start(
         worktree_path: request.project_root.clone(),
         is_isolated_worktree: false,
         steps: planned,
+        diagram,
     });
     let _ = tx.send(RunnerEvent::RunHeld {
         report: Box::new(RunHoldReport {
@@ -2375,24 +2382,11 @@ fn planned_steps(graph: &WorkflowGraph) -> Vec<PlannedStepSummary> {
 
 /// How the run view lists `step`, at `path`, before the run starts.
 fn planned_step(path: &NodePath, step: &WorkflowNodeDef) -> PlannedStepSummary {
-    let actor_badge = match step {
-        WorkflowNodeDef::Composite(s) => format!("Composite · {}", s.uses),
-        WorkflowNodeDef::AgentTask(s) => s.agent.clone().unwrap_or_else(|| "Agent".to_owned()),
-        WorkflowNodeDef::ShellCommand(_) => "Shell".to_owned(),
-        WorkflowNodeDef::ApprovalGate(_) => "You".to_owned(),
-        WorkflowNodeDef::CommentOnIssue(_) | WorkflowNodeDef::SetIssueStatus(_) => {
-            "Issue source".to_owned()
-        }
-        WorkflowNodeDef::OpenPullRequest(_) => "GitHub PR".to_owned(),
-        WorkflowNodeDef::Condition(_) => "Condition".to_owned(),
-        WorkflowNodeDef::ModuleStep(s) => module_step_actor(&s.uses),
-        WorkflowNodeDef::Loop(_) => "Loop".to_owned(),
-    };
     PlannedStepSummary {
         step_id: step.id().to_owned(),
         node_path: path.clone(),
         title: step.name().to_owned(),
-        actor_badge,
+        actor_badge: step_actor_badge(step),
         step_kind: step
             .step_kind()
             .map(|kind| kind.to_string())
@@ -2462,9 +2456,11 @@ pub fn apply_runner_event_to_view_data(view: &mut WorkflowRunViewData, event: &R
             worktree_path,
             is_isolated_worktree,
             steps,
+            diagram,
             ..
         } => {
             view.run_number = *run_number;
+            view.diagram = diagram.clone();
             let _ = view.change_status(RunStatusEvent::Started);
             view.branch_name = branch_name.clone();
             view.worktree_name = worktree_path
@@ -2858,6 +2854,9 @@ mod tests {
         ApprovalGateStepDef, CommentOnIssueStepDef, OpenPullRequestStepDef, SetIssueStatusStepDef,
         ShellCommandStepDef,
     };
+    use factory_workflows::graph::{
+        BlockKind, DiagramBlock, DiagramHandler, DiagramItem, DiagramStep, HandlerThen,
+    };
     use secrecy::SecretString;
 
     fn path(text: &str) -> NodePath {
@@ -3058,6 +3057,27 @@ mod tests {
                     actor_badge: "Claude".to_owned(),
                     step_kind: "agent_task".to_owned(),
                 }],
+                diagram: WorkflowDiagram {
+                    items: vec![DiagramItem::Block(DiagramBlock {
+                        path: path("again"),
+                        title: "Again".to_owned(),
+                        kind: BlockKind::Loop {
+                            repeat: LoopRepeatMode::UntilCheckPasses,
+                            max_attempts: 3,
+                            passes_when: Some("its last step succeeds".to_owned()),
+                        },
+                        rows: vec![vec![DiagramItem::Step(DiagramStep {
+                            path: path("again/review"),
+                            title: "Review".to_owned(),
+                            step_kind: "agent_task".to_owned(),
+                            actor_badge: "Claude".to_owned(),
+                        })]],
+                        on_failure: Some(DiagramHandler {
+                            steps: Vec::new(),
+                            then: HandlerThen::Continue,
+                        }),
+                    })],
+                },
             },
             RunnerEvent::TranscriptAppended {
                 step_index: 0,
@@ -3284,6 +3304,7 @@ mod tests {
             worktree_path: PathBuf::from("/repo"),
             is_isolated_worktree: false,
             steps: vec![planned("plan"), planned("review")],
+            diagram: WorkflowDiagram::default(),
         };
         let finished = |status, total_duration_ms, summary: &str| RunnerEvent::RunFinished {
             status,
@@ -3418,6 +3439,7 @@ mod tests {
             worktree_path: PathBuf::from("/repo"),
             is_isolated_worktree: false,
             steps: vec![planned("plan"), planned("review")],
+            diagram: WorkflowDiagram::default(),
         };
         let step_started = |step_index: usize, step_id: &str| RunnerEvent::StepStarted {
             step_index,
@@ -3601,6 +3623,7 @@ mod tests {
             worktree_path: PathBuf::from("/tmp/run-1/worktree"),
             is_isolated_worktree: true,
             steps: Vec::new(),
+            diagram: WorkflowDiagram::default(),
         };
         apply_runner_event_to_view_data(&mut view, &started);
         assert_eq!(view.usage, RunUsage::default());
@@ -3626,6 +3649,7 @@ mod tests {
                 planned("plan", "agent_task"),
                 planned("test", "shell_command"),
             ],
+            diagram: WorkflowDiagram::default(),
         };
         apply_runner_event_to_view_data(&mut view, &started);
         let kinds: Vec<(&str, Option<StepKind>)> = view
@@ -4912,6 +4936,93 @@ mod tests {
                 "fix/rescue"
             ]
         );
+    }
+
+    /// A run starts with its workflow's diagram, from the graph it compiled, and its view draws its
+    /// path over it (BRUK-168): each step at its last run, the loop at its latest attempt or the
+    /// selected step's, its fallback step, and nothing for the step after the loop, which never
+    /// ran. The view rebuilt from the run's history draws the same, as after Bruk restarts.
+    #[test]
+    fn a_runs_view_draws_its_path_over_the_diagram_it_started_with() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        let composites = repo.join(".agents/bruk/composites");
+        fs::create_dir_all(&composites).unwrap();
+        fs::write(
+            composites.join("pair.yaml"),
+            "id: pair\nname: Pair\nnodes:\n  - kind: shell_command\n    id: look\n    name: Look\n    command: echo looked\n",
+        )
+        .unwrap();
+        let mut nodes = vec![
+            shell_step("build", "echo built"),
+            WorkflowNodeDef::Composite(CompositeStepDef {
+                id: "review".to_owned(),
+                name: "Review".to_owned(),
+                uses: "pair".to_owned(),
+                with: BTreeMap::new(),
+            }),
+        ];
+        nodes.extend(loop_with_fallback(shell_step("rescue", "echo rescued")));
+        let mut req = tool_only_request(&repo, nodes, temp.path().join("rt"));
+        req.catalog = BrukCatalog::load_for_project(&repo);
+        let diagram = WorkflowGraph::compile(&req.workflow, &req.catalog).diagram();
+
+        let events = run_to_end(req);
+
+        assert_eq!(run_status(&events), Some(RunExecutionState::Failed));
+        let started_with = events
+            .iter()
+            .find_map(|e| match e {
+                RunnerEvent::RunStarted { diagram, .. } => Some(diagram.clone()),
+                _ => None,
+            })
+            .expect("the run started");
+        assert_eq!(started_with, diagram);
+        let tops: Vec<String> = diagram
+            .items
+            .iter()
+            .map(|item| item.path().to_string())
+            .collect();
+        assert_eq!(tops, ["build", "review", "fix", "after"]);
+
+        let mut view = WorkflowRunViewData::empty("repo", "Fix");
+        for event in &events {
+            apply_runner_event_to_view_data(&mut view, event);
+        }
+        assert_eq!(view.diagram, diagram);
+        let shown = |view: &WorkflowRunViewData, selected: usize| {
+            let run_path = view.path_over_diagram(selected);
+            let steps: Vec<(&str, Option<usize>)> =
+                ["build", "review/look", "fix/check", "fix/rescue", "after"]
+                    .into_iter()
+                    .map(|step| (step, run_path.step(&path(step))))
+                    .collect();
+            let attempts = run_path
+                .attempts(&path("fix"))
+                .map(|attempts| (attempts.picks.clone(), attempts.shown));
+            (steps, attempts)
+        };
+        // Selecting the fallback step shows the loop's latest attempt.
+        assert_eq!(
+            shown(&view, 4),
+            (
+                vec![
+                    ("build", Some(0)),
+                    ("review/look", Some(1)),
+                    ("fix/check", Some(3)),
+                    ("fix/rescue", Some(4)),
+                    ("after", None),
+                ],
+                Some((vec![2, 3], 1)),
+            )
+        );
+        // Selecting the first attempt's step shows that attempt.
+        assert_eq!(shown(&view, 2).0[2], ("fix/check", Some(2)));
+        assert_eq!(shown(&view, 2).1, Some((vec![2, 3], 0)));
+
+        let rebuilt = run_view_from_history("repo", "Fix", 1, &events);
+        assert_eq!(rebuilt.diagram, diagram);
+        assert_eq!(shown(&rebuilt, 4), shown(&view, 4));
     }
 
     /// The gate a loop out of attempts asks with is the loop's own, so it is in the loop, as a

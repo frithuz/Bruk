@@ -144,6 +144,16 @@ editor's `validate_with_catalog` report the problems of each workflow's graph, a
 composite's. The runner still runs a workflow by walking its steps, until it runs the graph
 (BRUK-169).
 
+A graph draws as a `WorkflowDiagram` (`WorkflowGraph::diagram`, BRUK-168): its steps in order, and
+each loop and composite a block of its steps in rows (one row for now; lanes and cases will stack
+theirs), a loop's block with its attempts, when one passes, and what runs once it's out of them.
+The runner sends the diagram with `RunStarted` and the run's view keeps it, so a run draws as its
+workflow was when it started, after a restart too; a run saved before has none, and its view lists
+its steps in a row. `WorkflowRunViewData::path_over_diagram` (`run_diagram.rs`) lays the run's
+steps over the diagram: each step at its path's last run in the attempt its loop shows, a loop's
+attempts split where its steps come again. The workflow editor lays out its spine from its
+workflow's diagram too (`WorkflowEditorDocument::spine`).
+
 ## Boundaries
 
 - `factory-module-api` depends on no other `factory-*` crate.

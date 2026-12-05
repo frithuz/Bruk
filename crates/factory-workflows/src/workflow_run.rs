@@ -6,6 +6,7 @@ use factory_types::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::graph::WorkflowDiagram;
 use crate::node_path::NodePath;
 use crate::run_status::{RunStatusEvent, RunStatusRefused};
 
@@ -472,6 +473,10 @@ pub struct WorkflowRunViewData {
     #[serde(alias = "active_extensions_count")]
     pub active_modules_count: usize,
     pub steps: Vec<RunStepDetail>,
+    /// The diagram of the run's workflow as it was when the run started (BRUK-168), which the run
+    /// view draws its path over ([`Self::path_over_diagram`]). Empty for a run an older Bruk
+    /// saved, whose view shows its steps in a row.
+    pub diagram: WorkflowDiagram,
     pub diffs: Vec<DiffFileChange>,
     /// Saved as `budget_guard` while Bruk had spending limits.
     #[serde(alias = "budget_guard")]
@@ -503,6 +508,7 @@ impl WorkflowRunViewData {
             total_elapsed: "0:00".to_owned(),
             active_modules_count: 0,
             steps: Vec::new(),
+            diagram: WorkflowDiagram::default(),
             diffs: Vec::new(),
             usage: RunUsage::default(),
         }
@@ -1037,6 +1043,8 @@ impl WorkflowRunViewData {
             total_elapsed: "4:02".to_owned(),
             active_modules_count: 4,
             steps,
+            // Drawn as its steps in a row, as a run an older Bruk saved is.
+            diagram: WorkflowDiagram::default(),
             diffs,
             usage: RunUsage {
                 tokens: 101_400,

@@ -58,6 +58,12 @@ impl NodePath {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Whether it is in the block `block`, at any depth: `fix/test` is in `fix`, and no path is
+    /// in itself.
+    pub fn is_within(&self, block: &NodePath) -> bool {
+        self.0.len() > block.0.len() && self.0.starts_with(&block.0)
+    }
 }
 
 impl fmt::Display for NodePath {
@@ -122,6 +128,19 @@ mod tests {
         assert_eq!(path.pop().as_deref(), Some("fix_loop"));
         assert!(path.is_empty());
         assert_eq!(path.pop(), None);
+    }
+
+    #[test]
+    fn a_path_is_within_the_blocks_it_names_and_not_within_itself() {
+        let path = |text: &str| text.parse::<NodePath>().unwrap();
+        assert!(path("fix/test").is_within(&path("fix")));
+        assert!(path("review/again/look").is_within(&path("review")));
+        assert!(path("review/again/look").is_within(&path("review/again")));
+        assert!(path("plan").is_within(&NodePath::new()));
+        assert!(!path("fix").is_within(&path("fix")));
+        assert!(!path("fix").is_within(&path("fix/test")));
+        assert!(!path("fixes/test").is_within(&path("fix")));
+        assert!(!NodePath::new().is_within(&NodePath::new()));
     }
 
     #[test]

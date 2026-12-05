@@ -1,6 +1,7 @@
-//! Live Workflow Run view: run header, 5-step pipeline strip, Output/Diff tabs and the tabs modules
-//! add (`run.tab`), transcript tool cards, steering composer, and right-hand step inspector, with
-//! the panels modules add for the selected step (`inspector.panel`), matching `02 Main.png`.
+//! Live Workflow Run view: run header, the workflow's diagram with the run's path over it, Output/Diff
+//! tabs and the tabs modules add (`run.tab`), transcript tool cards, steering composer, and
+//! right-hand step inspector, with the panels modules add for the selected step
+//! (`inspector.panel`), matching `02 Main.png`.
 
 use std::collections::BTreeSet;
 
@@ -9,9 +10,10 @@ use factory_types::{
 };
 use factory_ui_common::module_slots::{module_inspector_panels, shown_module_view_card};
 use factory_workflows::{
-    RunDetailTab, RunExecutionState, RunStepDetail, RunStepStatus, StepTranscriptEntry,
-    TerminalBadgeTone, TerminalLine, ToolStatusTone, WorkflowRunViewData,
-    workflow_run::StepSubagentRun,
+    BlockKind, DiagramBlock, DiagramHandler, DiagramItem, DiagramStep, HandlerThen, LoopAttempts,
+    LoopRepeatMode, NodePath, RunDetailTab, RunExecutionState, RunPath, RunStepDetail,
+    RunStepStatus, StepTranscriptEntry, TerminalBadgeTone, TerminalLine, ToolStatusTone,
+    WorkflowRunViewData, workflow_run::StepSubagentRun,
 };
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
@@ -20,6 +22,8 @@ use factory_store as store;
 use factory_ui_kit::{icons, palette};
 
 const INSPECTOR_WIDTH: f32 = 286.0;
+/// The width of a step's card in the run's diagram.
+const DIAGRAM_STEP_WIDTH: f32 = 188.0;
 
 /// A transcript card people open and close: its step, its entry in the step's transcript, and
 /// for an entry of a subagent's run, its place in that run plus one (0 for the step's own).
@@ -79,7 +83,7 @@ pub fn workflow_run_view() -> impl IntoElement {
                                         .child(held_run_banner(banner, collapsed_settings_files));
                                 }
                                 canvas = canvas
-                                    .child(step_pipeline_strip(&run, selected_idx))
+                                    .child(run_diagram(&run, selected_idx))
                                     .child(detail_tab_bar(&run, &active_tab));
 
                                 canvas = match active_tab {
@@ -444,12 +448,361 @@ fn held_banner_button(
         )
 }
 
-fn step_pipeline_strip(run: &WorkflowRunViewData, selected_idx: usize) -> impl IntoElement {
-    let mut row = view().flex_row().items_stretch().gap(px(8.0));
-    for (idx, step) in run.steps.iter().enumerate() {
-        row = row.child(step_card(step, idx, idx == selected_idx));
+// --- Diagram ---------------------------------------------------------------------------
+
+/// The run's workflow, left to right, with the run's path over it (BRUK-168): each step as its run
+/// in the attempt its loop shows, blocks with their steps inside, scrolling sideways when it's
+/// long. A run an older Bruk saved has no diagram, and shows its steps in a row, in the order they
+/// started.
+fn run_diagram(run: &WorkflowRunViewData, selected_idx: usize) -> impl IntoElement {
+    let content = if run.diagram.is_empty() {
+        let mut row = view().flex_row().items_center();
+        for (idx, step) in run.steps.iter().enumerate() {
+            if idx > 0 {
+                row = row.child(diagram_connector());
+            }
+            row = row.child(step_card(step, idx, idx == selected_idx));
+        }
+        row.into_element()
+    } else {
+        let path = run.path_over_diagram(selected_idx);
+        diagram_row(run, &run.diagram.items, &path, selected_idx)
+    };
+    scroll()
+        .horizontal()
+        .test_id("wf-run-diagram")
+        .child(view().flex_row().items_start().pb(px(2.0)).child(content))
+}
+
+/// `items` one after another, left to right.
+fn diagram_row(
+    run: &WorkflowRunViewData,
+    items: &[DiagramItem],
+    path: &RunPath,
+    selected_idx: usize,
+) -> AnyElement {
+    let mut row = view().flex_row().items_center();
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            row = row.child(diagram_connector());
+        }
+        row = match item {
+            DiagramItem::Step(step) => row.child(diagram_step(run, step, path, selected_idx)),
+            DiagramItem::Block(block) => row.child(diagram_block(run, block, path, selected_idx)),
+        };
+    }
+    row.into_element()
+}
+
+fn diagram_connector() -> impl IntoElement {
+    view()
+        .w(px(16.0))
+        .h(px(1.5))
+        .flex_shrink_0()
+        .bg(palette::editor_connector_color())
+}
+
+/// A step of the diagram: the card of its run, which selects it, or a card saying it hasn't
+/// started when the run hasn't come to it (in the attempt its loop shows).
+fn diagram_step(
+    run: &WorkflowRunViewData,
+    step: &DiagramStep,
+    path: &RunPath,
+    selected_idx: usize,
+) -> AnyElement {
+    match path
+        .step(&step.path)
+        .and_then(|index| Some((index, run.steps.get(index)?)))
+    {
+        Some((index, detail)) => step_card(detail, index, index == selected_idx).into_element(),
+        None => unstarted_step_card(step).into_element(),
+    }
+}
+
+/// A step the run hasn't come to: its title and who runs it, queued, and nothing to select.
+fn unstarted_step_card(step: &DiagramStep) -> impl IntoElement {
+    view()
+        .test_id(&format!("wf-diagram-step-{}", step.path))
+        .w(px(DIAGRAM_STEP_WIDTH))
+        .flex_shrink_0()
+        .min_h(px(96.0))
+        .p(px(10.0))
+        .rounded(px(9.5))
+        .border_1()
+        .border_color(palette::divider_color())
+        .bg(palette::card_inset_bg())
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            view()
+                .gap(px(5.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.5))
+                        .child(icons::status_queued(palette::text_muted()))
+                        .child(
+                            text(RunStepStatus::Queued.label())
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette::text_muted()),
+                        ),
+                )
+                .child(
+                    text(step.title.clone())
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_secondary()),
+                ),
+        )
+        .child(
+            view().flex_row().child(
+                view()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(5.5))
+                    .border_1()
+                    .border_color(palette::divider_color())
+                    .bg(palette::tag_pill_bg())
+                    .child(
+                        text(step.actor_badge.clone())
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::text_muted()),
+                    ),
+            ),
+        )
+}
+
+/// A block of the diagram: what it is and, for a loop, the attempt it shows with a pick of the
+/// others; its steps, a row each set of them stacked; when a loop's attempt passes; and what runs
+/// once it fails.
+fn diagram_block(
+    run: &WorkflowRunViewData,
+    block: &DiagramBlock,
+    path: &RunPath,
+    selected_idx: usize,
+) -> AnyElement {
+    let is_loop = matches!(block.kind, BlockKind::Loop { .. });
+    let (icon, badge) = match &block.kind {
+        BlockKind::Loop {
+            repeat,
+            max_attempts,
+            ..
+        } => (
+            icons::loop_arrows(palette::link_blue()).into_element(),
+            match path.attempts(&block.path) {
+                Some(attempts) => format!("Attempt {} of {max_attempts}", attempts.shown + 1),
+                None if *repeat == LoopRepeatMode::FixedCount => format!("{max_attempts} times"),
+                None => format!("Up to {max_attempts} attempts"),
+            },
+        ),
+        BlockKind::Composite { uses } => (
+            icons::composite_grid(palette::text_muted()).into_element(),
+            format!("Composite · {uses}"),
+        ),
+    };
+    let mut header = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(12.0))
+        .pt(px(10.0))
+        .pb(px(8.0))
+        .child(icon)
+        .child(
+            text(block.title.clone())
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_primary()),
+        )
+        .child(
+            view()
+                .px(px(8.0))
+                .py(px(2.5))
+                .rounded_full()
+                .bg(palette::editor_loop_pill_bg())
+                .child(
+                    text(badge)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .tabular_nums()
+                        .text_color(if is_loop {
+                            palette::link_blue()
+                        } else {
+                            palette::text_muted()
+                        }),
+                ),
+        );
+    if let Some(attempts) = path
+        .attempts(&block.path)
+        .filter(|attempts| attempts.picks.len() > 1)
+    {
+        header = header.child(attempt_picker(&block.path, attempts));
+    }
+
+    let mut rows = view().gap(px(10.0)).px(px(12.0)).pb(px(12.0));
+    for row in &block.rows {
+        rows = rows.child(diagram_row(run, row, path, selected_idx));
+    }
+
+    let mut frame = view()
+        .test_id(&format!("wf-diagram-block-{}", block.path))
+        .flex_shrink_0()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(if is_loop {
+            palette::editor_loop_divider()
+        } else {
+            palette::border_color()
+        })
+        .bg(if is_loop {
+            palette::editor_loop_bg()
+        } else {
+            palette::card_inset_bg()
+        })
+        .child(header)
+        .child(rows);
+    if let BlockKind::Loop {
+        passes_when: Some(passes_when),
+        ..
+    } = &block.kind
+    {
+        frame = frame.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(12.0))
+                .pb(px(10.0))
+                .child(icons::check(palette::success_text()))
+                .child(
+                    text("Exit when")
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::success_text()),
+                )
+                .child(
+                    text(passes_when.clone())
+                        .app_class("font-mono")
+                        .text_size(px(11.0))
+                        .text_color(palette::text_secondary()),
+                ),
+        );
+    }
+    if let Some(handler) = &block.on_failure {
+        frame = frame.child(failure_handler(run, block, handler, path, selected_idx));
+    }
+    frame.into_element()
+}
+
+/// The attempts a loop has started, one button each, the one its block shows marked: picking one
+/// selects the selected step's run in it, or its first step.
+fn attempt_picker(loop_path: &NodePath, attempts: &LoopAttempts) -> impl IntoElement {
+    let mut row = view().flex_row().items_center().gap(px(4.0));
+    for (idx, &pick) in attempts.picks.iter().enumerate() {
+        let shown = idx == attempts.shown;
+        let number = idx + 1;
+        row = row.child(
+            button()
+                .test_id(&format!("wf-diagram-attempt-{loop_path}-{number}"))
+                .accessibility_label(format!("Attempt {number}"))
+                .on_press(move || store::select_workflow_run_step(pick))
+                .min_w(px(22.0))
+                .h(px(22.0))
+                .px(px(6.0))
+                .rounded(px(6.0))
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(if shown {
+                    palette::card_selected_border()
+                } else {
+                    palette::divider_color()
+                })
+                .bg(if shown {
+                    palette::card_selected_bg()
+                } else {
+                    palette::card_bg()
+                })
+                .hover(move |s| {
+                    if shown {
+                        s
+                    } else {
+                        s.bg(palette::card_inset_bg())
+                    }
+                })
+                .child(
+                    text(number.to_string())
+                        .text_size(px(11.0))
+                        .font_weight(if shown {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .tabular_nums()
+                        .text_color(if shown {
+                            palette::text_primary()
+                        } else {
+                            palette::text_muted()
+                        }),
+                ),
+        );
     }
     row
+}
+
+/// What runs once `block` fails (for a loop, once it runs out of attempts), and how the run goes
+/// on from there.
+fn failure_handler(
+    run: &WorkflowRunViewData,
+    block: &DiagramBlock,
+    handler: &DiagramHandler,
+    path: &RunPath,
+    selected_idx: usize,
+) -> impl IntoElement {
+    let when = match block.kind {
+        BlockKind::Loop { .. } => "If out of attempts",
+        BlockKind::Composite { .. } => "If it fails",
+    };
+    let then = match (handler.then, handler.steps.is_empty()) {
+        (HandlerThen::Fail, true) => "The run fails.",
+        (HandlerThen::Fail, false) => "Then the run fails.",
+        (HandlerThen::Continue, true) => "The run goes on.",
+        (HandlerThen::Continue, false) => "Then the run goes on.",
+    };
+    let mut handler_view = view()
+        .test_id(&format!("wf-diagram-handler-{}", block.path))
+        .mx(px(12.0))
+        .mb(px(12.0))
+        .p(px(10.0))
+        .gap(px(8.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(palette::editor_fallback_border())
+        .bg(palette::editor_fallback_bg())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(icons::alert_circle(palette::editor_unsaved_text()))
+                .child(
+                    text(when)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::editor_unsaved_text()),
+                ),
+        );
+    if !handler.steps.is_empty() {
+        handler_view = handler_view.child(diagram_row(run, &handler.steps, path, selected_idx));
+    }
+    handler_view.child(
+        text(then)
+            .text_size(px(11.0))
+            .text_color(palette::text_muted()),
+    )
 }
 
 fn step_card(step: &RunStepDetail, index: usize, selected: bool) -> impl IntoElement {
@@ -557,8 +910,8 @@ fn step_card(step: &RunStepDetail, index: usize, selected: bool) -> impl IntoEle
         .test_id(&card_test_id)
         .accessibility_label(card_a11y)
         .on_press(move || store::select_workflow_run_step(index))
-        .flex_1()
-        .min_w(px(0.0))
+        .w(px(DIAGRAM_STEP_WIDTH))
+        .flex_shrink_0()
         .min_h(px(96.0))
         .p(px(10.0))
         .rounded(px(9.5))

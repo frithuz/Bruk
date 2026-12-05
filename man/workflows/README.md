@@ -32,6 +32,21 @@ why (see [Definitions](../projects/definitions.md)).
   at a step that went quiet or moved its checkout, and workflows held back from new runs.
 - [Costs](../costs/README.md): what a run uses, and the costs its agents and services report.
 
+## A run's view
+
+A run's view draws its workflow left to right, as it was when the run started, with the run's path
+over it. Each step's card says how the step went (done, running, waiting or failed) and selects it
+for the inspector; a step the run hasn't come to shows as **Queued**, with nothing to select. A loop
+is a box around its steps that says how many attempts it has ("Up to 5 attempts", or "Attempt 2 of
+5" once it starts), when an attempt passes (**Exit when**), and what runs once it's out of attempts:
+its fallback step, and whether the run then fails or goes on. It shows its latest attempt, or the
+attempt of the step you selected; the numbered buttons beside it pick another attempt, selecting
+the selected step's run in it, or else its first step. A composite step is a box around its steps
+too. The diagram scrolls sideways when it's long, and a run's view draws the same after Bruk
+restarts. A run an older Bruk saved shows its steps in a row, in the order they started.
+
+The workflow editor lays out its steps from the same diagram, top to bottom.
+
 ## Agent steps
 
 Each agent step opens one session with its agent, in the run's working directory, with the step's

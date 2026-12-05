@@ -4,7 +4,8 @@
 //!
 //! [`WorkflowGraph::compile`] compiles a workflow with the catalog its composites come from, once,
 //! and what needs the workflow's shape reads it from the graph: the steps a run plans to run
-//! ([`WorkflowGraph::planned_steps`]) and the checks of the shape itself
+//! ([`WorkflowGraph::planned_steps`]), its diagram, which the run view and the editor draw
+//! ([`WorkflowGraph::diagram`], BRUK-168), and the checks of the shape itself
 //! ([`WorkflowGraph::problems`]): composites that use themselves, step ids, steps that never run,
 //! and step outputs read where they may be missing. Validate reports them, and the runner refuses
 //! a workflow with one that stops it from running ([`WorkflowGraph::refusal`]). A composite is
@@ -17,6 +18,7 @@
 
 mod checks;
 mod compile;
+mod diagram;
 mod outputs;
 #[cfg(test)]
 mod tests;
@@ -29,6 +31,10 @@ use crate::definitions::{
 use crate::node_path::NodePath;
 
 pub use checks::GraphProblem;
+pub use diagram::{
+    BlockKind, DiagramBlock, DiagramHandler, DiagramItem, DiagramStep, HandlerThen,
+    WorkflowDiagram, step_actor_badge,
+};
 pub use outputs::{STEP_OUTPUTS, StepOutputProblem};
 
 /// A node's place in its graph.

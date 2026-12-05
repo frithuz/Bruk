@@ -8,8 +8,8 @@ use factory_types::{
 };
 use factory_ui_common::settings_form::{SettingsForm, SettingsFormState};
 use factory_workflows::{
-    EditorLoopBlock, EditorNode, EditorSelection, EditorStep, LoopExitCondition, ModuleStepType,
-    PaletteCategory, StepTypeKind, WorkflowEditorDocument,
+    EditorLoopBlock, EditorSelection, EditorStep, LoopExitCondition, ModuleStepType,
+    PaletteCategory, SpineItem, StepTypeKind, WorkflowEditorDocument,
 };
 use nsh_base::{ButtonElement, SelectItem, SelectValue, button, input, select};
 use nsh_core::prelude::*;
@@ -1042,13 +1042,16 @@ fn inputs_header_card(doc: &WorkflowEditorDocument) -> impl IntoElement {
     )
 }
 
+/// The workflow's steps top to bottom, laid out from its diagram as the run view draws a run's
+/// (BRUK-168): each loop with its steps inside, and its fallback step beside the steps after it.
 fn canvas_nodes_spine(doc: &WorkflowEditorDocument) -> impl IntoElement {
+    let items = doc.spine();
     let mut spine = view().w_full().gap(px(0.0));
     let mut idx = 0;
 
-    while idx < doc.nodes.len() {
-        match &doc.nodes[idx] {
-            EditorNode::Step(step) => {
+    while idx < items.len() {
+        match &items[idx] {
+            SpineItem::Step(step) => {
                 let number = doc.step_number(&step.id).unwrap_or(1);
                 let is_selected = doc.selected == EditorSelection::Step(step.id.clone());
                 spine = spine.child(vertical_connector(18.0)).child(step_card(
@@ -1058,30 +1061,27 @@ fn canvas_nodes_spine(doc: &WorkflowEditorDocument) -> impl IntoElement {
                 ));
                 idx += 1;
             }
-            EditorNode::Loop(block) => {
+            SpineItem::Loop {
+                block,
+                steps,
+                fallback,
+            } => {
                 let is_loop_selected = doc.selected == EditorSelection::Loop(block.id.clone());
                 spine = spine
                     .child(vertical_connector(18.0))
-                    .child(loop_container_card(doc, block, is_loop_selected));
+                    .child(loop_container_card(doc, block, steps, is_loop_selected));
 
-                let has_fallback_branch =
-                    block.on_exhausted == LoopExhaustedAction::GoToFallbackStep;
-
-                // Collect any immediately trailing Step nodes so they align cleanly beside the
+                // Collect any immediately trailing steps so they align cleanly beside the
                 // right-hand `If out of attempts` fallback branch, matching `13 WorkflowEditor.png`.
                 let mut trailing_steps: Vec<&EditorStep> = Vec::new();
                 let mut lookahead = idx + 1;
-                while lookahead < doc.nodes.len() {
-                    if let EditorNode::Step(next_step) = &doc.nodes[lookahead] {
-                        trailing_steps.push(next_step);
-                        lookahead += 1;
-                    } else {
-                        break;
-                    }
+                while let Some(SpineItem::Step(next_step)) = items.get(lookahead) {
+                    trailing_steps.push(next_step);
+                    lookahead += 1;
                 }
 
-                if has_fallback_branch && !trailing_steps.is_empty() {
-                    let is_last_segment = lookahead == doc.nodes.len();
+                if *fallback && !trailing_steps.is_empty() {
+                    let is_last_segment = lookahead == items.len();
                     spine = spine.child(post_loop_split_section(
                         doc,
                         block,
@@ -1093,7 +1093,7 @@ fn canvas_nodes_spine(doc: &WorkflowEditorDocument) -> impl IntoElement {
                         return spine;
                     }
                 } else {
-                    if has_fallback_branch {
+                    if *fallback {
                         let is_fb_selected =
                             doc.selected == EditorSelection::Fallback(block.id.clone());
                         spine = spine.child(
@@ -1280,6 +1280,7 @@ fn step_card(step: &EditorStep, number: u32, is_selected: bool) -> impl IntoElem
 fn loop_container_card(
     doc: &WorkflowEditorDocument,
     block: &EditorLoopBlock,
+    steps: &[&EditorStep],
     is_selected: bool,
 ) -> impl IntoElement {
     let loop_id_header = block.id.clone();
@@ -1288,7 +1289,7 @@ fn loop_container_card(
     let (exhausted_prefix, exhausted_target) = block.exhausted_prefix_and_target();
 
     let mut inner_steps_col = view().flex_1().min_w(px(0.0)).gap(px(0.0));
-    for (idx, child_step) in block.steps.iter().enumerate() {
+    for (idx, child_step) in steps.iter().enumerate() {
         if idx > 0 {
             inner_steps_col = inner_steps_col.child(vertical_connector(10.0));
         }
