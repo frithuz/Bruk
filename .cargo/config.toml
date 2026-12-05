@@ -10,6 +10,15 @@
 GIT_CONFIG_GLOBAL = { value = "/dev/null", force = true }
 GIT_CONFIG_NOSYSTEM = { value = "1", force = true }
 
+# Cargo's release profile strips debug info, which rustc does on macOS with the toolchain's
+# rust-objcopy. Rust 1.100's can't load libLLVM.dylib, so rustc only warns and the debug info stays
+# (rust-lang/rust#164063, fixed in Rust 1.101.0). Until rust-toolchain.toml moves to 1.101.0, release
+# builds don't strip, and the packaging tasks and the release workflow strip the app's executable
+# with Xcode's strip instead (scripts/strip-macos-app.sh). Being in this file rather than in
+# Cargo.toml, this also covers the workspace nsh writes in .nsh/rust.
+[profile.release]
+strip = false
+
 # >>> pnpm-managed cargo sources >>>
 [[include]]
 path = "../.pnpm/crates/config.toml"

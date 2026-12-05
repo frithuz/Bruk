@@ -26,6 +26,10 @@ tasks:
     preconditions:
       - sh: '[ -n "{{.NSH_VERSION}}" ]'
         msg: "Cargo.lock locks no nsh-core, so there's no nsh version to install."
+    env:
+      # pnpm builds the CLI outside this repository, where .cargo/config.toml doesn't turn off the
+      # release profile's stripping, which Rust 1.100 can't do on macOS (see there).
+      CARGO_PROFILE_RELEASE_STRIP: "false"
     cmds:
       - pnpm add -g "crate:nsh-cli@{{.NSH_VERSION}}"
       - '"{{.NSH_BIN}}" --version'
@@ -71,6 +75,7 @@ tasks:
         msg: "{{.NSH_BIN}} isn't nsh {{.NSH_VERSION}}, the nsh-core version in Cargo.lock. Run `pnpm exec task nsh:install`."
     cmds:
       - NSH_BIN="{{.NSH_BIN}}" bash scripts/nsh.sh package --target macos {{.CLI_ARGS}}
+      - bash scripts/strip-macos-app.sh ".nsh/out/Bruk.app"
       - bash scripts/apply-macos-icon.sh ".nsh/out/Bruk.app" "assets/Bruk.icon"
 
   package:run:
@@ -82,6 +87,7 @@ tasks:
         msg: "{{.NSH_BIN}} isn't nsh {{.NSH_VERSION}}, the nsh-core version in Cargo.lock. Run `pnpm exec task nsh:install`."
     cmds:
       - NSH_BIN="{{.NSH_BIN}}" bash scripts/nsh.sh package --target macos {{.CLI_ARGS}}
+      - bash scripts/strip-macos-app.sh ".nsh/out/Bruk.app"
       - bash scripts/apply-macos-icon.sh ".nsh/out/Bruk.app" "assets/Bruk.icon"
       - open -n ".nsh/out/Bruk.app"
 
@@ -94,6 +100,7 @@ tasks:
         msg: "{{.NSH_BIN}} isn't nsh {{.NSH_VERSION}}, the nsh-core version in Cargo.lock. Run `pnpm exec task nsh:install`."
     cmds:
       - NSH_BIN="{{.NSH_BIN}}" bash scripts/nsh.sh package --target macos --arch universal {{.CLI_ARGS}}
+      - bash scripts/strip-macos-app.sh ".nsh/out/Bruk.app"
       - bash scripts/apply-macos-icon.sh ".nsh/out/Bruk.app" "assets/Bruk.icon"
 
   test:

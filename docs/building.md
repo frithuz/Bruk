@@ -45,6 +45,18 @@ folder: it fails at the workspace root, which is a virtual manifest with no pack
 pnpm's Cargo support is experimental and may change what it writes, so its version is pinned exactly
 and moved on purpose.
 
+## Release builds
+
+Cargo's release profile strips debug info, which rustc does on macOS with the toolchain's
+`rust-objcopy`. Rust 1.100's can't load `libLLVM.dylib`
+([rust-lang/rust#164063](https://github.com/rust-lang/rust/issues/164063), fixed in Rust 1.101.0),
+so rustc would only warn and leave the debug info in. Until `rust-toolchain.toml` moves to 1.101.0,
+`.cargo/config.toml` turns that stripping off, for nsh's workspace in `.nsh/rust` too, and
+`task nsh:install` turns it off for the nsh CLI, which pnpm builds outside this repository. The
+packaging tasks and the release workflow strip the app's executable with Xcode's `strip` instead,
+before it's signed, and fail if it still has debug map entries (`scripts/strip-macos-app.sh`).
+After the move, drop both settings.
+
 ## Build flags
 
 Work that isn't ready to ship sits behind build flags: Cargo features declared in

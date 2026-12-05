@@ -335,6 +335,9 @@ jobs:
           # Drop the pre-signing ad-hoc archive created by `nsh package`; we re-archive
           # Bruk.app below after applying Assets.car, Developer ID signing, and stapling.
           rm -f .nsh/out/*.tar.gz
+          # Cargo doesn't strip release builds while Rust 1.100's rust-objcopy can't run (see
+          # .cargo/config.toml), so the app's executable is stripped here, before it's signed.
+          bash scripts/strip-macos-app.sh ".nsh/out/Bruk.app"
           bash scripts/apply-macos-icon.sh ".nsh/out/Bruk.app" "assets/Bruk.icon"
           lipo -archs ".nsh/out/Bruk.app/Contents/MacOS/Bruk"
 
